@@ -1992,6 +1992,11 @@ class RenameCL(Component):
                     if inst_idx >= num_accepted:
                         break
                     _, ri_inst = collected[inst_idx]
+                    # ADR 0034 §4: thread the ROB-assigned SRE ID through
+                    # the per-instruction rename bundle so Dispatch can tag
+                    # the IQDispatchReq. The ROB populates resp.sre_id[i]
+                    # at insert time (DISPATCHING SRE allocation).
+                    ri_inst.ri_inst_sre_id = rob_insert_resp.sre_id[inst_idx]
                     s._pre_rename_to_iew_req.ri_valid[
                         to_iew_index + inst_idx
                     ] = True

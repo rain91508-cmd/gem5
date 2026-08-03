@@ -105,9 +105,6 @@ class MemIQCL(Component):
         # (5 clusters × ~2 completions each ≤ 10 ≤ 16).
         s.cfg_max_pending_wakeups = cfg_dispatch_width * 2
         s.cfg_max_pending_nacks = cfg_dispatch_width * 2
-        # ADR 0034: SRE decrement requests per cycle ≤ deallocations per
-        # cycle (bounded by dispatch_width).
-        s.cfg_max_pending_sre_decrements = cfg_dispatch_width
 
         # -------------------------------------------------------------------
         # Persistent state (only @update_ff writes these).
@@ -150,6 +147,9 @@ class MemIQCL(Component):
                 # Identifies which speculation epoch this entry belongs to.
                 # -1 means SRE tracking inactive (old boundary mechanism used).
                 "sre_id": -1,
+                # ADR 0034 §5 (SRE recycle race fix): sticky flag, see
+                # int_iq_cl.py for full documentation.
+                "was_squashed": False,
             }
 
         # cl_check: const_func
@@ -178,17 +178,6 @@ class MemIQCL(Component):
         # -------------------------------------------------------------------
         s.pending_sre_shadow = [None] * s.cfg_max_threads
         s.state_sre_shadow = [None] * s.cfg_max_threads
-        # ADR 0034: pending SRE decrement requests — buffered by @update_ff
-        # (entry deallocation), fired by up_sre_decrement (@update_once).
-        # R_FV07: pre-allocated with explicit size + count.
-        s._state_pending_sre_decrement_reqs = [
-            None
-        ] * s.cfg_max_pending_sre_decrements
-        s._state_pending_sre_decrement_reqs_count = 0
-        s._state_next_pending_sre_decrement_reqs = [
-            None
-        ] * s.cfg_max_pending_sre_decrements
-        s._state_next_pending_sre_decrement_reqs_count = 0
 
         # -------------------------------------------------------------------
         # Layer 1 pending: dispatch insert, squash delta
@@ -239,6 +228,8 @@ class MemIQCL(Component):
         # constant) with a len() guard — no R_FV02/R24 violation. Kept as a
         # dynamic list since += (AugAssign) is not flagged by R24.
         s.pending_issues = []
+        # ADR 0034 §5: pending was_squashed sticky-flag sets, see int_iq_cl.py.
+        s.pending_was_squashed = []
 
         # -------------------------------------------------------------------
         # CallerIfcCL outputs
@@ -248,9 +239,6 @@ class MemIQCL(Component):
         s.broadcast_wakeup = CallerIfcCL(Type=object)  # (producer_gid, mask)
         # ADR 0033 §12: broadcast nack mask to IQ parent
         s.broadcast_nack = CallerIfcCL(Type=object)  # (producer_gid, mask)
-        # ADR 0034: sre_decrement — notify IQ parent of entry deallocation so
-        # the SRE counter can be decremented. Wired to parent's sre_decrement.
-        s.sre_decrement = CallerIfcCL(Type=object)  # (sre_id, tid)
 
         # R32: Local helper wrapping external constructor.
         # cl_check: const_func
@@ -346,6 +334,7 @@ class MemIQCL(Component):
             # ADR 0034: Store SRE ID assigned by IQ parent at dispatch time.
             # -1 means SRE tracking inactive.
             entry["sre_id"] = getattr(req, "sre_id", -1)
+            entry["was_squashed"] = False  # ADR 0034 §5: clear for new entry
             # STA/STD pairing: reset; set by @update_ff section 3 after both
             # STA and STD are initialized for the same store req.
             entry["paired_idx"] = -1
@@ -857,12 +846,39 @@ class MemIQCL(Component):
                     entry = s.state_entries[i]
                     if not entry["valid"] or entry["issued"]:
                         continue
-                    if entry["is_non_spec"]:
+                    # ADR 0034 §5: SRE dynamic check (mirrors int_iq_cl.py).
+                    # Check was_squashed sticky flag first, then live SRE.
+                    entry_sq = entry["was_squashed"]
+                    if not entry_sq and entry.get("sre_id", -1) >= 0:
+                        _stid = entry["tid"]
+                        _sre_shadow = (
+                            s.pending_sre_shadow[_stid]
+                            if s.pending_sre_shadow[_stid] is not None
+                            else s.state_sre_shadow[_stid]
+                        )
+                        if _sre_shadow is not None and entry["sre_id"] < len(
+                            _sre_shadow
+                        ):
+                            _sre = _sre_shadow[entry["sre_id"]]
+                            if (
+                                _sre["state"] == 2
+                                and entry["inst"]
+                                and entry["inst"].seqnum > _sre["boundary"]
+                            ):
+                                entry_sq = True
+                                s.pending_was_squashed += [i]
+                    # Skip non-spec entries ONLY if NOT squashed.
+                    if not entry_sq and entry["is_non_spec"]:
                         continue
-                    # Honor source dependencies for ALL entries (including
-                    # squashed). Squashed entries still wait for producers
-                    # so that producers deallocate (clearing their
-                    # consumer_mask) before the consumer's slot is recycled.
+                    # Trap #5 / ADR 0034 §5 (compliant): ALL entries including
+                    # squashed ones must wait for all_srcs_ready before issuing
+                    # as NOPs. Producers (older squashed entries) drain first
+                    # as NOPs, clearing consumer_mask, so dependents wake in age
+                    # order. The lost-wakeup case (producer already deallocated)
+                    # is handled by the producer_in_flight check in
+                    # iq_cl._iq_set_dependency_method (skips increment_src_count
+                    # when the producer is gone, since the scoreboard already
+                    # marked the source ready at insert). Mirrors int_iq_cl.py.
                     if not entry["all_srcs_ready"]:
                         continue
                     is_oldest = True
@@ -897,10 +913,11 @@ class MemIQCL(Component):
                 # valid sre_id and the SRE shadow shows SQUASHING with
                 # seqnum > boundary, the entry is squashed. Uses
                 # pending_sre_shadow (same-cycle from set_sre_shadow) with
-                # state_sre_shadow fallback.
+                # state_sre_shadow fallback. Also check was_squashed sticky
+                # flag (persists after SRE recycle to IDLE).
                 tid = entry["tid"]
-                squashed = False
-                if entry.get("sre_id", -1) >= 0:
+                squashed = entry["was_squashed"]
+                if not squashed and entry.get("sre_id", -1) >= 0:
                     _sre_shadow = (
                         s.pending_sre_shadow[tid]
                         if s.pending_sre_shadow[tid] is not None
@@ -1005,28 +1022,6 @@ class MemIQCL(Component):
         s.up_fu_nack = up_fu_nack
 
         # -------------------------------------------------------------------
-        # Layer 4: @update_once — fire sre_decrement for entry deallocations
-        # ADR 0034: @update_ff (sections 1 and 3c) buffers (sre_id, tid) into
-        # _state_next_pending_sre_decrement_reqs when an entry is deallocated (STA/STD at
-        # issue, LDA at fu_real_complete). This @update_once block (same
-        # cycle, runs AFTER @update_ff) fires s.sre_decrement CallerIfcCL for
-        # each buffered request, notifying the IQ parent to decrement the SRE
-        # counter. Mirrors int_iq_cl.py.
-        # -------------------------------------------------------------------
-        @update_once
-        def up_sre_decrement():
-            # ADR 0034 (1-cycle): state_ holds the previous tick's buffer,
-            # committed by up_commit. No in-place clear here.
-            # R_FV02: range bound is cfg_ max (constant), not count.
-            for di in range(s.cfg_max_pending_sre_decrements):
-                if di >= s._state_pending_sre_decrement_reqs_count:
-                    break
-                _sre_id, _sre_tid = s._state_pending_sre_decrement_reqs[di]
-                s.sre_decrement(_sre_id, _sre_tid)
-
-        s.up_sre_decrement = up_sre_decrement
-
-        # -------------------------------------------------------------------
         # Layer 5: @update_ff — apply all deferred state mutations
         #
         # Order:
@@ -1050,6 +1045,7 @@ class MemIQCL(Component):
                 s.pending_inserts = [None] * s.cfg_max_pending_inserts
                 s.pending_inserts_count = 0
                 s.pending_issues = []
+                s.pending_was_squashed = []
                 s.pending_non_spec_release = 0
                 s.pending_add_consumers = [
                     None
@@ -1073,31 +1069,11 @@ class MemIQCL(Component):
                 s.pending_fu_nacks_count = 0
                 s.pending_nacks = [None] * s.cfg_max_pending_nacks
                 s.pending_nacks_count = 0
-                # ADR 0034: SRE shadow + decrement buffer
+                # ADR 0034: SRE shadow (decrement buffer removed — ROB owns
+                # drain detection via committed_seqnum, no counter needed).
                 s.pending_sre_shadow = [None] * s.cfg_max_threads
                 s.state_sre_shadow = [None] * s.cfg_max_threads
-                s._state_pending_sre_decrement_reqs = [
-                    None
-                ] * s.cfg_max_pending_sre_decrements
-                s._state_pending_sre_decrement_reqs_count = 0
-                s._state_next_pending_sre_decrement_reqs = [
-                    None
-                ] * s.cfg_max_pending_sre_decrements
-                s._state_next_pending_sre_decrement_reqs_count = 0
             else:
-                # ADR 0034 (1-cycle): commit previous tick's buffer to state_,
-                # then clear staging. up_sre_decrement (@update_once) reads the
-                # 1-cycle-delayed state_ (no in-place clear, no same-cycle buffer).
-                s._state_pending_sre_decrement_reqs = (
-                    s._state_next_pending_sre_decrement_reqs
-                )
-                s._state_pending_sre_decrement_reqs_count = (
-                    s._state_next_pending_sre_decrement_reqs_count
-                )
-                s._state_next_pending_sre_decrement_reqs = [
-                    None
-                ] * s.cfg_max_pending_sre_decrements
-                s._state_next_pending_sre_decrement_reqs_count = 0
                 # --- 1. STA/STD dealloc-at-issue; LDA mark issued=True ---
                 # ADR 0020 narrowed: STA/STD deallocate at first-issue (no
                 # phys-reg dest, bypass WriteBack, no consumers — safe).
@@ -1112,14 +1088,9 @@ class MemIQCL(Component):
                     uop_str = issue_op["uop_type"]
                     entry = s.state_entries[idx]
                     if uop_str == "STA" or uop_str == "STD":
-                        # ADR 0034: Buffer SRE decrement before clearing.
-                        _sre_id = entry.get("sre_id", -1)
-                        _sre_tid = entry["tid"]
-                        if _sre_id >= 0:
-                            s._state_next_pending_sre_decrement_reqs[
-                                s._state_next_pending_sre_decrement_reqs_count
-                            ] = (_sre_id, _sre_tid)
-                            s._state_next_pending_sre_decrement_reqs_count += 1
+                        # ADR 0034 §2: STA/STD dealloc no longer notifies the
+                        # IQ parent (counter machinery removed). ROB owns SRE
+                        # recycling via committed_seqnum drain detection.
                         # STA/STD: dealloc at issue
                         entry["valid"] = False
                         entry["inst"] = None
@@ -1127,6 +1098,7 @@ class MemIQCL(Component):
                         entry["issued"] = False
                         entry["consumer_mask"] = 0
                         entry["producer_mask"] = 0  # stale-consumer-mask fix
+                        entry["was_squashed"] = False  # ADR 0034 §5
                         entry["acked_mask"] = 0
                         entry["last_ack_mask"] = 0
                         # Clear age_matrix row and col
@@ -1137,6 +1109,15 @@ class MemIQCL(Component):
                         # LDA / other: mark issued=True (don't dealloc)
                         entry["issued"] = True
                 s.pending_issues.clear()
+
+                # --- 1b. Apply was_squashed sticky flags (ADR 0034 §5) ---
+                for wsi in range(s.cfg_iq_size):
+                    if wsi >= len(s.pending_was_squashed):
+                        break
+                    s.state_entries[s.pending_was_squashed[wsi]][
+                        "was_squashed"
+                    ] = True
+                s.pending_was_squashed = []
 
                 # --- 2. (REMOVED) Apply wakeups ---
                 # ADR 0033 §15: Legacy dependGraph-based wakeup application
@@ -1267,16 +1248,10 @@ class MemIQCL(Component):
                     if 0 <= p_idx < s.cfg_iq_size:
                         entry = s.state_entries[p_idx]
                         if entry["valid"]:
-                            # ADR 0034: Buffer SRE decrement before clearing.
-                            _sre_id = entry.get("sre_id", -1)
-                            _sre_tid = entry["tid"]
-                            if _sre_id >= 0:
-                                s._state_next_pending_sre_decrement_reqs[
-                                    s._state_next_pending_sre_decrement_reqs_count
-                                ] = (_sre_id, _sre_tid)
-                                s._state_next_pending_sre_decrement_reqs_count += (
-                                    1
-                                )
+                            # ADR 0034 §2: LDA dealloc no longer notifies
+                            # the IQ parent (counter machinery removed).
+                            # ROB owns SRE recycling via committed_seqnum
+                            # drain detection.
                             entry["valid"] = False
                             entry["inst"] = None
                             entry["uop_type"] = None
@@ -1285,6 +1260,7 @@ class MemIQCL(Component):
                             entry["producer_mask"] = (
                                 0  # stale-consumer-mask fix
                             )
+                            entry["was_squashed"] = False  # ADR 0034 §5
                             entry["producer_seqnums"] = {}  # seqnum-filtering
                             entry["acked_mask"] = 0
                             entry["last_ack_mask"] = 0

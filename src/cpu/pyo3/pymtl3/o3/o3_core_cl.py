@@ -168,6 +168,12 @@ class O3CoreCL(Component):
         # WriteBack.wb_rob_update → ROB.rob_wb_update (via O3Control alias)
         s.iew.wb_rob_update //= s.control.rob_wb_update
 
+        # ADR 0034 §6: IQ parent (inside IEW) queries ROB's SRE list each
+        # cycle (always-ready combinational read). The IQ's rob_sre_query
+        # CallerIfcCL is exposed at IEW boundary; the ROB's rob_sre_query
+        # CalleeIfcCL is exposed at O3Control boundary. Caller→Callee //=.
+        s.iew.rob_sre_query //= s.control.rob_sre_query
+
         # ------------------------------------------------------------------
         # Commit → LSQ pass-through ports (ADR 0008)
         # ------------------------------------------------------------------

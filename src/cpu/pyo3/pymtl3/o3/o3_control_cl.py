@@ -200,6 +200,13 @@ class O3ControlCL(Component):
         # cpu_trap: aliased from Commit
         s.cpu_trap = s.commit.cpu_trap
 
+        # ADR 0034 §6: rob_sre_query aliased from ROB. The IQ parent (inside
+        # IEW) calls this CallerIfcCL→CalleeIfcCL query each cycle to refresh
+        # its SRE shadow. Always-ready, read-only (no cross-component writes),
+        # so no constraint cycle (Trap #14/#16/#17 avoidance). Wired at
+        # O3CoreCL level: s.iew.rob_sre_query //= s.control.rob_sre_query.
+        s.rob_sre_query = s.rob.rob_sre_query
+
         # rename_to_iew: pass-through from Rename's CallerIfcCL to an
         # externally-wired CallerIfcCL. Rename fires its CallerIfcCL →
         # O3Control's intercept CalleeIfcCL → fires O3Control's forward

@@ -490,8 +490,8 @@ class WriteBackCL(Component):
             # and is used to track processed slots for clearing.
             # cl_check: allow=R32
             _rob_update = WBToROBUpdate()
-            _non_squashed_count = 0
             _wb_slot = 0
+            _non_squashed_count = 0
 
             # Pre-scan: find the oldest mispredict and mark all YOUNGER
             # completions in state_completion_buf as squashed BEFORE the
@@ -620,6 +620,9 @@ class WriteBackCL(Component):
                     # issue time (Q12 squashed fast path in FUPool/LSQ).
                     # WriteBack just marks the slot processed so @update_ff
                     # can clear it and decrement in-flight count.
+                    # ADR 0034 §2: Squashed ROB entries already have
+                    # can_commit=True from the squash walk, so no wb_update
+                    # is needed for squashed completions.
                     pass
                 else:
                     # Normal: rf_write → CSR/branch/fault/ROB
@@ -702,7 +705,6 @@ class WriteBackCL(Component):
                     _rob_update.wb_rob_update_seqnum[_wb_slot] = bundle.seqnum
                     _rob_update.wb_rob_update_set_completed[_wb_slot] = True
                     _rob_update.wb_rob_update_set_can_commit[_wb_slot] = True
-                    _non_squashed_count += 1
                     if bundle.fault_detect:
                         # cl_check: allow=R32
                         # Store actual_target in fault_addr so Commit can
@@ -735,12 +737,12 @@ class WriteBackCL(Component):
                                 bundle.result_data[d].data
                             )
                     _wb_slot += 1
+                    _non_squashed_count += 1
 
                 # R15: buffer to pending → committed by @update_ff
                 s.pending_completion_processed[slot] = True
                 processed_count += 1
 
-            # Fire the batched WB→ROB update once (ROB accepts one per cycle).
             # Only fire when at least one non-squashed completion populated
             # a valid slot in the update (squashed-only cycles skip the call).
             if _non_squashed_count > 0:

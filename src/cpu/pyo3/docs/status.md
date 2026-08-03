@@ -10,38 +10,36 @@
 
 ---
 
-Last updated: 2026-08-03 (session: **DEFECT D RESOLVED. Root cause: W-ext
-ISA `compute()` methods missing `sext(..., 32)` sign-extension. The .isa
-source for RI-format W-ext instructions (addiw, slliw, srliw, sraiw,
-roriw) used `Rd_sw`/`Rs1_uw` patterns that the generator only
-sign-extends in `execute()`, NOT in `compute()`. The RR-format sraw/rorw/
-rolw also lacked explicit `sext()`. Fix: changed all W-ext RI-format
-instructions in `decoder.isa` to use `Rd = sext(..., 32)`, and added
-`& 0xFFFFFFFF` masking for srliw/roriw/rorw/rolw where `Rs1_uw` was not
-auto-masked. Regenerated `isa_header.py` via `gen_riscv.py`. All 10
-previously-failing tests now PASS (add/addi/addiw/sub/subw/sllw/srlw/
-sraw/lw + slliw/srliw). Validated across PYMTL3_SCHED_PERM_SEED 0-9
-(40/40 PASS). beq TIMEOUT remains (separate DEFECT C issue). No
-regressions.**)
+Last updated: 2026-08-03 (session: **SRE→ROB migration (ADR 0034 §2)
+MERGED to canonical. Trap #5 fix applied to both int_iq_cl.py and
+mem_iq_cl.py (squashed entries wait for all_srcs_ready — no bypass).
+Counter machinery removed. `rob_sre_query` wired ROB→O3Control→O3Core→
+IEW→IQ. `sre_id` threaded rename→dispatch→IQ entry. `producer_in_flight`
+check in iq_cl prevents lost-wakeup. WAKEUP_TRACE debug instrumentation
+cleaned up (8 blocks removed). 18/22 det=1 tests PASS. NEW: branch/jump
+schedule-sensitivity (DEFECT E) — bne 4/10, jalr 3/10, jal +2 seeds fail
+under PERM_SEED; all pass under det=1. User chose "merge now, fix
+regressions later."**)
 
-Prior: 2026-08-03 (isa-regen follow-up. jal confirmed FUNCTIONAL,
-lbu/or do NOT reproduce. Canonical `isa_header.py` replaced with
-fresh-generated file. DELETED stale legacy `util/pyisa/out/`.)
+Prior: 2026-08-03 (DEFECT D RESOLVED — W-ext `compute()` sext fix; 10/10
+tests pass, 40/40 across seeds 0-9. Logged to session_log.md.)
 
 ## Current Focus
 
-**2026-08-03 DEFECT D RESOLVED.** The "RR-op bypass race" was actually a
-W-ext ISA `compute()` sign-extension bug, not a model-side bypass race.
-The fresh `isa_header.py` correctly applied `signed_word(Rd & 0xFFFFFFFF)`
-in `execute()` for `addiw` (via the `Rd_sw` + `int32_t` .isa pattern), but
-the generator did NOT propagate this to `compute()` - `compute()` returned
-`Rd & 0xFFFFFFFF` (zero-extended). Additionally, `slliw`/`srliw`/`sraiw`
-lacked `sext(..., 32)` entirely in the .isa source, and `srliw`/`roriw`/
-`rorw`/`rolw` used `Rs1_uw` without masking to 32 bits before shift/rotate.
-Fix applied to `pymtl3/pyisa/riscv/isa/decoder.isa` (source), then
-regenerated `pymtl3/pyisa/out/riscv/isa_header.py` via `gen_riscv.py`.
-All changes are in the .isa source and generated output, NOT hand-edited
-on the generated file.
+**2026-08-03 SRE→ROB migration MERGED + DEFECT E opened.** The SRE→ROB
+migration (ADR 0034 §2) is MERGED to canonical `pymtl3/o3/`. All gaps
+closed: A (sre_id wiring), A+ (rob_sre_query wiring), B (counter machinery
+removal), Trap #5 (squashed bypass removed from int_iq_cl.py:842 and
+mem_iq_cl.py:882). 18/22 det=1 tests PASS (add, addi, sub, and, or, xor,
+beq, jal, lbu, lw, ld, sllw, srlw, sraw, slliw, srliw, auipc, lui).
+**DEFECT E (NEW):** branch/jump schedule-sensitivity introduced by the
+migration — bne (4/10 PERM_SEED fail), jalr (3/10), jal (6/10 vs canonical
+4/10). Failing seeds overlap (2,4,7 for bne+jalr), suggesting a common
+missing M<U constraint on `up_distribute_sre_shadow`. All pass under det=1.
+Investigation pending (user deferred: "fix regressions later"). Note: the
+default schedule (det=0) is PATH-DEPENDENT — same source at different
+paths produces stably different results (Trap #13). Always use det=1 or
+PYMTL3_SCHED_PERM_SEED for reliable A/B comparison.
 
 **Open threads (pick one):**
 - **DEFECT A (rv64ui-p-sh FAIL):** pre-existing; prime suspect
@@ -211,6 +209,39 @@ race with BEQ redirect. Next step: trace FENCE.i refetch PC + BEQ redirect
 target in frontend (fetch/BAC/FTQ).
 
 Doc: `docs/reviews/jal-sched-bisect-finding.md` (jal bisection).
+
+### HIGH - DEFECT E (branch/jump schedule-sensitivity, NEW from SRE→ROB migration)
+
+**Introduced by:** SRE→ROB migration (ADR 0034 §2) merge on 2026-08-03.
+The migration changes squash-detection timing (ROB-owned SRE query vs
+IQ-owned counters), shifting which PERM_SEED values trigger the
+FENCE.i/BEQ redirect race (same family as DEFECT C/jal).
+
+**Symptom:** branch/jump tests fail on certain `PYMTL3_SCHED_PERM_SEED`
+values but pass on det=1 and other seeds. Canonical passes all these seeds.
+
+| Test | Canonical fails (PERM_SEED 0-9) | SRE-ROB fails | Delta |
+|------|-------------------------------|---------------|-------|
+| bne  | 0/10 | 4/10 (0,2,4,7) | +4 NEW |
+| jalr | 0/10 | 3/10 (2,4,7) | +3 NEW |
+| jal  | 4/10 (3,6,7,9) | 6/10 (1,3,5,6,8,9) | +2 worse (fixes 7, breaks 1/5/8) |
+
+**Root cause hypothesis:** Missing `M<U` constraint on the new
+`up_distribute_sre_shadow` update block relative to the branch/squash
+pipeline. Failing seeds overlap (2,4,7 for bne+jalr), suggesting a common
+root cause.
+
+**Key finding (2026-08-03):** The default schedule (det=0) is
+PATH-DEPENDENT — byte-identical source at different directory paths
+produces stably different results (e.g., beq: TIMEOUT at `sa-sre-rob-pymtl3/`
+path, PASS at `sa-beq-deadlock-pymtl3/` path, 4/4 stable each). The default
+"stable min-key tie-break" depends on `id()`/memory layout. **Always use
+det=1 or `PYMTL3_SCHED_PERM_SEED` for reliable A/B comparison.**
+
+**Investigation:** Deferred per user direction ("merge now, fix regressions
+later"). Bisection of bne PERM_SEED=0 (most failing test) is the
+recommended next step — hypothesis: a single constraint fix may resolve
+bne+jalr simultaneously.
 
 ### LOW - PendingVarCheckPass host filtering bug
 

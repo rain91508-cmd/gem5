@@ -402,6 +402,13 @@ class DispatchCL(Component):
                 inst_dict.get("IsNonSpeculative", False),
             )
 
+            # --- ADR 0034 §4: SRE ID (from ROB insert via Rename bundle) ---
+            # Identifies which speculation epoch this instruction belongs to.
+            # Stored in the IQ entry and used for the dynamic issue-time
+            # squash check against the SRE shadow. Defaults to 0 (a valid
+            # SRE id; the shadow's IDLE state means no squash).
+            sre_id = inst_dict.get("ri_inst_sre_id", 0)
+
             # --- Machine instruction word (for re-decoding) ---
             # Priority: ri_inst_static_opcode (real Rename) →
             # dr_inst_static_opcode (test harness using Decode format) →
@@ -494,6 +501,7 @@ class DispatchCL(Component):
                 is_load=is_load,
                 is_store=is_store,
                 is_non_speculative=is_non_spec,
+                sre_id=sre_id,
             )
 
         # -------------------------------------------------------------------

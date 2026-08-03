@@ -130,6 +130,22 @@ def _make_entry():
     return ROBEntry()
 
 
+def _apply_squash_to_sres(sre_list, seqnum):
+    """ADR 0034 §2: Apply a squash to the SRE list for one thread.
+
+    For each DISPATCHING SRE whose youngest >= seqnum, transition to
+    SQUASHING and set boundary = seqnum. SREs whose youngest < seqnum
+    are left untouched (older speculation epoch, already drained or
+    still dispatching safely).
+    """
+    for sre in sre_list:
+        if sre["state"] == 1:  # DISPATCHING
+            if sre["youngest"] >= seqnum:
+                sre["state"] = 2  # SQUASHING
+                sre["boundary"] = seqnum
+        # SREs already in SQUASHING or IDLE are not affected.
+
+
 # ---------------------------------------------------------------------------
 # ROBCL
 # ---------------------------------------------------------------------------
@@ -156,6 +172,7 @@ class ROBCL(Component):
         cfg_rob_policy=P.robPolicy,
         cfg_smt_rob_threshold=P.smtROBThreshold,
         cfg_num_checkpoints=P.MaxCheckpoints,
+        cfg_num_sres=4,
     ):
 
         # ------------------------------------------------------------------
@@ -170,6 +187,8 @@ class ROBCL(Component):
         s._cfg_rob_policy = cfg_rob_policy
         s._cfg_smt_rob_threshold = cfg_smt_rob_threshold
         s._cfg_num_checkpoints = cfg_num_checkpoints
+        # ADR 0034 §2: number of SREs per thread maintained in the ROB.
+        s._cfg_num_sres = cfg_num_sres
         # cfg_ aliases for P.* constants (fv-strict range bound recognition)
         s._cfg_max_dest_regs = P.MaxDestRegs
         s._cfg_max_misc_regs = P.MaxMiscRegs
@@ -251,6 +270,44 @@ class ROBCL(Component):
         s._state_entries_changed = [False] * s._cfg_max_threads
 
         # ------------------------------------------------------------------
+        # ADR 0034 §2: SRE (Squash Range Entry) state — lives in the ROB.
+        # Per-thread list of SRE dicts {state, oldest, youngest, boundary}.
+        # NO counter — drain detection uses committed_seqnum vs youngest.
+        # state: 0=IDLE, 1=DISPATCHING, 2=SQUASHING
+        # ------------------------------------------------------------------
+        def _make_sre():
+            return {
+                "state": 0,
+                "oldest": 0,
+                "youngest": 0,
+                "boundary": 0,  # 0 = INVALID (not squashing)
+            }
+
+        s._make_sre = _make_sre
+
+        def _make_sre_list():
+            result = [None] * s._cfg_max_threads
+            for t in range(s._cfg_max_threads):
+                row = [None] * s._cfg_num_sres
+                for sid in range(s._cfg_num_sres):
+                    row[sid] = _make_sre()
+                result[t] = row
+            return result
+
+        s._make_sre_list = _make_sre_list
+
+        s._state_sre_list = _make_sre_list()
+        s._state_dispatching_sre_id = [-1] * s._cfg_max_threads
+        # committed_seqnum[tid]: seqnum of the last retired instruction.
+        # Used for SRE drain detection (ADR 0034 §2: when
+        # committed_seqnum >= sre.youngest, the SRE is fully drained).
+        s._state_committed_seqnum = [0] * s._cfg_max_threads
+        # Pending SRE allocations + youngest updates, buffered by
+        # _rob_insert_method, applied in up_rob_ff.
+        # Each entry: (tid, sre_id, seqnum, is_allocation)
+        s._pending_sre_updates = []
+
+        # ------------------------------------------------------------------
         # Next variables (s._next_* -- written by @update_once)
         # ------------------------------------------------------------------
 
@@ -275,6 +332,10 @@ class ROBCL(Component):
         s._next_ckpt_restore_seqnum = [0] * s._cfg_max_threads
         s._next_rob_entries = _make_entry_list()
         s._next_entries_changed = [False] * s._cfg_max_threads
+        # ADR 0034 §2: SRE next mirrors.
+        s._next_sre_list = _make_sre_list()
+        s._next_dispatching_sre_id = [-1] * s._cfg_max_threads
+        s._next_committed_seqnum = [0] * s._cfg_max_threads
 
         # ------------------------------------------------------------------
         # Pending variables (s._pending_* -- written by CalleeIfcCL,
@@ -319,12 +380,15 @@ class ROBCL(Component):
 
             Combinational ack based on pre-update count. State update
             buffered in pending_insert_req for @update_once.
+            ADR 0034 §2: assigns SRE ID per ack'd slot and returns it in
+            resp.sre_id for Rename → Dispatch → IQ threading.
             """
             resp = s._pre_insert_resp
             tid = req.rob_insert_thread
 
             for i in range(s._cfg_insert_width):
                 resp.rob_insert_ack[i] = False
+                resp.sre_id[i] = 0
             resp.rob_is_full_per_thread = [False] * s._cfg_max_threads
             resp.rob_is_empty_per_thread = [False] * s._cfg_max_threads
             resp.rob_free_entries = 0
@@ -336,6 +400,10 @@ class ROBCL(Component):
                 return resp
 
             virtual_counts = list(s._state_count)
+            # ADR 0034 §2: working copy of dispatching_sre_id so multiple
+            # inserts in the same cycle share the same DISPATCHING SRE
+            # (or allocate a new one for the first inst).
+            work_disp_sre = list(s._state_dispatching_sre_id)
 
             for i in range(s._cfg_insert_width):
                 if req.rob_insert_req_valid[i]:
@@ -346,9 +414,32 @@ class ROBCL(Component):
                     full = s._is_full(virtual_counts, tid)
                     if full:
                         resp.rob_insert_ack[i] = False
+                        continue
+                    resp.rob_insert_ack[i] = True
+                    virtual_counts[tid] += 1
+                    # ADR 0034 §2: SRE ID assignment.
+                    seqnum = inst.get("ri_inst_seqnum", inst.get("seqnum", 0))
+                    sre_id = work_disp_sre[tid]
+                    if sre_id < 0:
+                        # No DISPATCHING SRE — allocate an IDLE one.
+                        for sid in range(s._cfg_num_sres):
+                            if s._state_sre_list[tid][sid]["state"] == 0:
+                                sre_id = sid
+                                work_disp_sre[tid] = sid
+                                s._pending_sre_updates.append(
+                                    (tid, sid, seqnum, True)
+                                )
+                                break
+                    if sre_id < 0:
+                        # No IDLE SRE available — SRE tracking inactive.
+                        # The insert still succeeds (natural backpressure
+                        # is via ROB full, not SRE exhaustion in CL model).
+                        resp.sre_id[i] = 0
                     else:
-                        resp.rob_insert_ack[i] = True
-                        virtual_counts[tid] += 1
+                        resp.sre_id[i] = sre_id
+                        s._pending_sre_updates.append(
+                            (tid, sre_id, seqnum, False)
+                        )
 
             free = s._free_entries(virtual_counts, tid)
             resp.rob_free_entries = free
@@ -1059,6 +1150,33 @@ class ROBCL(Component):
             Type=RenameROBSquashWalkResp,
         )
 
+        # ------------------------------------------------------------------
+        # ADR 0034 §2/§6: rob_sre_query — combinational read of the SRE
+        # list. Always ready (no gating). The IQ parent calls this each
+        # cycle to refresh its shadow for the issue-time squash check.
+        # Returns a list-of-list (per-thread, per-SRE) of
+        # {state, boundary} dicts (deep copy, read-only).
+        # ------------------------------------------------------------------
+        def _rob_sre_query_method():
+            shadow = []
+            for t in range(s._cfg_max_threads):
+                row = []
+                for sid in range(s._cfg_num_sres):
+                    sre = s._state_sre_list[t][sid]
+                    row.append(
+                        {
+                            "state": sre["state"],
+                            "boundary": sre["boundary"],
+                        }
+                    )
+                shadow.append(row)
+            return shadow
+
+        s.rob_sre_query = CalleeIfcCL(
+            method=_rob_sre_query_method,
+            rdy=lambda: True,
+        )
+
         # ==================================================================
         # Layer 4: @update_once -- dispatch pending operations
         # ==================================================================
@@ -1107,6 +1225,20 @@ class ROBCL(Component):
             # directly (not via _next_rob_entries).
             s._next_rob_entries = list(s._state_rob_entries)
 
+            # ADR 0034 §2: mirror SRE state -> next.
+            for tid in range(s._cfg_max_threads):
+                for sid in range(s._cfg_num_sres):
+                    src = s._state_sre_list[tid][sid]
+                    dst = s._next_sre_list[tid][sid]
+                    dst["state"] = src["state"]
+                    dst["oldest"] = src["oldest"]
+                    dst["youngest"] = src["youngest"]
+                    dst["boundary"] = src["boundary"]
+                s._next_dispatching_sre_id[tid] = s._state_dispatching_sre_id[
+                    tid
+                ]
+                s._next_committed_seqnum[tid] = s._state_committed_seqnum[tid]
+
         s.up_rob = up_rob
 
         # ==================================================================
@@ -1151,6 +1283,11 @@ class ROBCL(Component):
                 s._state_ckpt_restore_seqnum = [0] * s._cfg_max_threads
                 s._state_rob_entries = _make_entry_list()
                 s._state_entries_changed = [False] * s._cfg_max_threads
+                # ADR 0034 §2: reset SRE state.
+                s._state_sre_list = _make_sre_list()
+                s._state_dispatching_sre_id = [-1] * s._cfg_max_threads
+                s._state_committed_seqnum = [0] * s._cfg_max_threads
+                s._pending_sre_updates = []
                 # Reset next_* variables (R17: every variable must be reset)
                 s._next_head_ptr = [0] * s._cfg_max_threads
                 s._next_tail_ptr = [0] * s._cfg_max_threads
@@ -1173,6 +1310,10 @@ class ROBCL(Component):
                 s._next_ckpt_restore_seqnum = [0] * s._cfg_max_threads
                 s._next_rob_entries = _make_entry_list()
                 s._next_entries_changed = [False] * s._cfg_max_threads
+                # ADR 0034 §2: reset SRE next mirrors.
+                s._next_sre_list = _make_sre_list()
+                s._next_dispatching_sre_id = [-1] * s._cfg_max_threads
+                s._next_committed_seqnum = [0] * s._cfg_max_threads
                 # Clear pending buffers
                 s._pending_insert_req = None
                 s._pending_retire_req = None
@@ -1291,6 +1432,19 @@ class ROBCL(Component):
                         # from processing new entries inserted after the
                         # squash (which also have seqnum > SQ).
                         s._state_walk_tail[stid] = s._pending_squash_walk_tail
+                    # ADR 0034 §2: apply squash to SREs for this thread.
+                    _apply_squash_to_sres(
+                        s._state_sre_list[stid],
+                        squash_req.seqnum,
+                    )
+                    # Clear dispatching_sre_id if the DISPATCHING SRE
+                    # transitioned to SQUASHING.
+                    disp = s._state_dispatching_sre_id[stid]
+                    if (
+                        disp >= 0
+                        and s._state_sre_list[stid][disp]["state"] == 2
+                    ):
+                        s._state_dispatching_sre_id[stid] = -1
 
             # 4. Process squash invalidation walk (spec Section 3.5)
             for tid in range(s._cfg_max_threads):
@@ -1323,6 +1477,18 @@ class ROBCL(Component):
                         # them now) from entries squashed by an earlier
                         # squash (squash_seq != SQ, already freed, skip).
                         entry.squash_seq = s._state_squashed_seqnum[tid]
+                        # ADR 0034 §2: mark squashed entries can_commit=True
+                        # so they retire normally (advancing head). The SRE
+                        # recycles to IDLE when committed_seqnum passes
+                        # sre.youngest. IQ entries that are still in flight
+                        # when the SRE recycles are handled by the sticky
+                        # was_squashed flag on IQ entries (set when the live
+                        # SRE check first detects them as squashed, persists
+                        # after SRE recycle). This handles both:
+                        #  - Entries NOT in IQ (dispatch FIFO flushed): retire
+                        #    immediately via can_commit=True, no IQ drain needed.
+                        #  - Entries IN IQ: was_squashed flag ensures they issue
+                        #    as NOPs even after SRE recycles to IDLE.
                         entry.can_commit = True
                         if sq_it == s._state_head_ptr[tid]:
                             s._state_done_squashing[tid] = True
@@ -1353,6 +1519,12 @@ class ROBCL(Component):
                                 phys_idx = s._phys_index(tid, lp)
                                 entry = s._state_rob_entries[phys_idx]
                                 if entry.seqnum == target_seq:
+                                    # ADR 0034 §2: Squashed entries have
+                                    # can_commit=True from the squash walk,
+                                    # so WB updates only apply to non-squashed
+                                    # entries. Squashed completions that
+                                    # arrive after the entry retired are
+                                    # silently dropped (seqnum not found).
                                     if not entry.is_squashed:
                                         if wb.wb_rob_update_set_completed[i]:
                                             entry.is_executed = True
@@ -1423,6 +1595,22 @@ class ROBCL(Component):
                             s._state_rob_status[itid] = 1
                 s._pending_insert_req = None
 
+            # 6.5 ADR 0034 §2: Process pending SRE updates (allocations +
+            # youngest updates) buffered by _rob_insert_method.
+            for upd in s._pending_sre_updates:
+                (u_tid, u_sid, u_seq, is_alloc) = upd
+                if u_tid < s._cfg_max_threads and u_sid < s._cfg_num_sres:
+                    sre = s._state_sre_list[u_tid][u_sid]
+                    if is_alloc:
+                        sre["state"] = 1  # DISPATCHING
+                        sre["oldest"] = u_seq
+                        sre["youngest"] = u_seq
+                        s._state_dispatching_sre_id[u_tid] = u_sid
+                    else:
+                        if sre["state"] == 1:
+                            sre["youngest"] = u_seq
+            s._pending_sre_updates = []
+
             # 7. Process retire (spec Section 3.2)
             if retire_req is not None:
                 rtid = retire_req.tid
@@ -1454,6 +1642,33 @@ class ROBCL(Component):
                         s._state_entries_changed[rtid] = True
                         if rcount == 0:
                             s._state_rob_status[rtid] = 0
+                        # ADR 0034 §2: update committed_seqnum to the last
+                        # retired entry's seqnum (for drain detection).
+                        max_e = s._state_max_entries[rtid]
+                        # The last retired entry was at (rhead - 1) before
+                        # the advance; now rhead points past it. We need
+                        # the seqnum of the last retired entry.
+                        if max_e > 0:
+                            last_lp = (rhead - 1) % max_e
+                        else:
+                            last_lp = 0
+                        phys_idx = s._phys_index(rtid, last_lp)
+                        last_entry = s._state_rob_entries[phys_idx]
+                        s._state_committed_seqnum[rtid] = last_entry.seqnum
+
+            # 7.5 ADR 0034 §2: SRE drain detection — when
+            # committed_seqnum >= sre.youngest for a SQUASHING SRE,
+            # all instructions in that SRE's range have left the ROB.
+            for tid in range(s._cfg_max_threads):
+                cs = s._state_committed_seqnum[tid]
+                for sid in range(s._cfg_num_sres):
+                    sre = s._state_sre_list[tid][sid]
+                    if sre["state"] == 2 and sre["youngest"] > 0:
+                        if cs >= sre["youngest"]:
+                            sre["state"] = 0  # IDLE
+                            sre["oldest"] = 0
+                            sre["youngest"] = 0
+                            sre["boundary"] = 0
 
             # 8. Process clear can_commit (spec Section 3.4)
             if clear_cc_req is not None:
@@ -1577,6 +1792,22 @@ class ROBCL(Component):
             return s._state_ckpt_slot_index[tid]
 
         s.get_ckpt_slot_index = get_ckpt_slot_index
+
+        def get_sre_list(tid):
+            """ADR 0034 §2: return the SRE list for a thread (for testing)."""
+            return s._state_sre_list[tid]
+
+        s.get_sre_list = get_sre_list
+
+        def get_dispatching_sre_id(tid):
+            return s._state_dispatching_sre_id[tid]
+
+        s.get_dispatching_sre_id = get_dispatching_sre_id
+
+        def get_committed_seqnum(tid):
+            return s._state_committed_seqnum[tid]
+
+        s.get_committed_seqnum = get_committed_seqnum
 
     # ------------------------------------------------------------------
     # Helper methods (class-level, read-only on s._cfg_*)

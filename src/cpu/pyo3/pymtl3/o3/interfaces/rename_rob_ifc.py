@@ -66,8 +66,7 @@ class RenameROBInsertReq:
                 bool(v) for v in self.rob_insert_set_executed
             ],
             "rob_insert_allocated_new": [
-                [bool(v) for v in row]
-                for row in self.rob_insert_allocated_new
+                [bool(v) for v in row] for row in self.rob_insert_allocated_new
             ],
         }
 
@@ -78,9 +77,7 @@ class RenameROBInsertReq:
                 "rob_insert_req_valid", [False] * P.MaxWidth
             ),
             rob_insert_thread=d.get("rob_insert_thread", 0),
-            rob_insert_inst=d.get(
-                "rob_insert_inst", [None] * P.MaxWidth
-            ),
+            rob_insert_inst=d.get("rob_insert_inst", [None] * P.MaxWidth),
             rob_insert_set_can_commit=d.get(
                 "rob_insert_set_can_commit", [False] * P.MaxWidth
             ),
@@ -89,10 +86,7 @@ class RenameROBInsertReq:
             ),
             rob_insert_allocated_new=d.get(
                 "rob_insert_allocated_new",
-                [
-                    [False] * P.MaxDestRegs
-                    for _ in range(P.MaxWidth)
-                ],
+                [[False] * P.MaxDestRegs for _ in range(P.MaxWidth)],
             ),
         )
 
@@ -119,6 +113,10 @@ class RenameROBInsertResp:
     rob_is_empty_per_thread: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
     )
+    # ADR 0034 §2/§4: SRE ID assigned by the ROB at insert time, identifying
+    # which speculation epoch (SRE) this instruction belongs to. Threaded
+    # through Rename → Dispatch → IQ for the issue-time squash check.
+    sre_id: List[int] = field(default_factory=lambda: [0] * P.MaxWidth)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -128,6 +126,7 @@ class RenameROBInsertResp:
             "rob_is_empty": bool(self.rob_is_empty),
             "rob_is_full_per_thread": list(self.rob_is_full_per_thread),
             "rob_is_empty_per_thread": list(self.rob_is_empty_per_thread),
+            "sre_id": list(self.sre_id),
         }
 
     @classmethod
@@ -143,6 +142,7 @@ class RenameROBInsertResp:
             rob_is_empty_per_thread=d.get(
                 "rob_is_empty_per_thread", [False] * P.MaxThreads
             ),
+            sre_id=d.get("sre_id", [0] * P.MaxWidth),
         )
 
 
@@ -285,7 +285,10 @@ class RenameROBSquashWalkResp:
                 [RegId.from_dict(r) for r in row]
                 for row in d.get(
                     "rob_squash_walk_arch_reg",
-                    [[RegId().to_dict()] * P.MaxDestRegs for _ in range(P.SquashWidth)],
+                    [
+                        [RegId().to_dict()] * P.MaxDestRegs
+                        for _ in range(P.SquashWidth)
+                    ],
                 )
             ],
             rob_squash_walk_allocated_new=[
@@ -299,7 +302,10 @@ class RenameROBSquashWalkResp:
                 [PhysRegId.from_dict(r) for r in row]
                 for row in d.get(
                     "rob_squash_walk_new_phys_reg",
-                    [[PhysRegId().to_dict()] * P.MaxDestRegs for _ in range(P.SquashWidth)],
+                    [
+                        [PhysRegId().to_dict()] * P.MaxDestRegs
+                        for _ in range(P.SquashWidth)
+                    ],
                 )
             ],
             rob_replay_walk_done=d.get("rob_replay_walk_done", False),

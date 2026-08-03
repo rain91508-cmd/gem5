@@ -9,6 +9,29 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-03: **SRE→ROB migration (ADR 0034 §2) MERGED to canonical +
+  DEFECT E opened.** Completed the SRE→ROB migration from the handover
+  document. Applied Trap #5 fix to BOTH int_iq_cl.py:842 AND mem_iq_cl.py:882
+  (squashed entries now wait for `all_srcs_ready` — no bypass; depends on
+  `producer_in_flight` check in iq_cl._iq_set_dependency_method). Cleaned
+  up 8 unreported WAKEUP_TRACE debug blocks from int_iq_cl.py (5) and
+  iq_cl.py (3). 18/22 det=1 tests PASS. **DEFECT E (NEW):** branch/jump
+  schedule-sensitivity — bne (4/10 PERM_SEED fail: 0,2,4,7), jalr (3/10:
+  2,4,7), jal (6/10 vs canonical 4/10). All pass under det=1. Failing seeds
+  overlap (2,4,7) suggesting common missing M<U constraint on
+  `up_distribute_sre_shadow`. User chose "merge now, fix regressions later."
+  **Key discovery:** default schedule (det=0) is PATH-DEPENDENT — byte-
+  identical source at `sa-sre-rob-pymtl3/` (beq 4/4 TIMEOUT) vs
+  `sa-beq-deadlock-pymtl3/` (beq 4/4 PASS). Always use det=1 or
+  PYMTL3_SCHED_PERM_SEED for A/B comparison. Sub-agent confusion: first
+  sub-agent tested at a different path, saw "beq fixed," and recommended
+  abandoning Trap #5 — this was wrong; the Trap #5 fix is correct under
+  det=1. Sub-agent's jal "regression" claim was partially correct (jal
+  PERM_SEED=1 does fail) but mislabeled the schedule. Verified: sre-rob
+  and trap5(int_only) are identical for all branch/jump tests → the
+  mem_iq_cl.py Trap #5 fix is NOT the cause; regression is from the
+  SRE-ROB migration itself (timing shift in squash detection).
+
 - 2026-08-03: **DEFECT D (RR-op bypass race) RESOLVED - W-ext ISA compute()
   sign-extension bug.** The "bypass race" was actually a W-ext ISA
   `compute()` method missing `sext(..., 32)` sign-extension to 64 bits.

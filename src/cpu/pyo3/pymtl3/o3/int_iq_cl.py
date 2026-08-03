@@ -70,7 +70,6 @@ class IntIQCL(Component):
         * 5,  # broadcasts from all 5 clusters
         cfg_max_pending_nacks=P.IssueWidth
         * 5,  # nack broadcasts from all 5 clusters
-        cfg_max_pending_sre_decrement_reqs=P.IssueWidth,  # one per dealloc per cycle
         cfg_max_sb_pending_unset=P.MaxWidth
         * P.MaxDestRegs,  # sibling SB pending_unset
     ):
@@ -94,9 +93,6 @@ class IntIQCL(Component):
         s.cfg_max_pending_fu_nacks = cfg_max_pending_fu_nacks
         s.cfg_max_pending_wakeups = cfg_max_pending_wakeups
         s.cfg_max_pending_nacks = cfg_max_pending_nacks
-        s.cfg_max_pending_sre_decrement_reqs = (
-            cfg_max_pending_sre_decrement_reqs
-        )
         s.cfg_max_sb_pending_unset = cfg_max_sb_pending_unset
 
         # -------------------------------------------------------------------
@@ -112,8 +108,6 @@ class IntIQCL(Component):
                 "all_srcs_ready": False,
                 "is_non_spec": False,  # Non-speculative: wait for commit head
                 "seqnum": 0,  # For scheduleNonSpec CAM lookup
-                "stall_cycles": 0,  # Zombie detection: cycles stuck not-ready not-issued
-                "sq": False,  # Sticky squash flag (zombie flush or SRE detection)
                 # ADR 0033 fields (§3, §4, §9, §12)
                 "consumer_mask": 0,  # 64-bit bit-vector: bit k = consumer global ID k depends on this
                 "pending_src_count": 0,  # Counter: distinct producers this entry depends on
@@ -141,6 +135,15 @@ class IntIQCL(Component):
                 # Identifies which speculation epoch this entry belongs to.
                 # -1 means SRE tracking inactive (old boundary mechanism used).
                 "sre_id": -1,
+                # ADR 0034 §5 (SRE recycle race fix): sticky flag set when the
+                # live SRE dynamic check first detects this entry as squashed
+                # (SRE state == SQUASHING and seqnum > boundary). Persists
+                # after the SRE recycles to IDLE, so the entry is still
+                # detected as squashed and issues as a NOP. This closes the
+                # race between ROB drain (committed_seqnum advances, SRE
+                # recycles) and IQ drain (entry hasn't issued as NOP yet).
+                # Cleared when the entry is deallocated.
+                "was_squashed": False,
             }
 
         # cl_check: const_func
@@ -169,17 +172,6 @@ class IntIQCL(Component):
         # -------------------------------------------------------------------
         s.pending_sre_shadow = [None] * s.cfg_max_threads
         s.state_sre_shadow = [None] * s.cfg_max_threads
-        # ADR 0034: pending SRE decrement requests — buffered by @update_ff
-        # (entry deallocation), fired by up_sre_decrement (@update_once).
-        # R_FV07: pre-allocated with explicit size; R24: count-tracked (no append).
-        s._state_pending_sre_decrement_reqs = [
-            None
-        ] * s.cfg_max_pending_sre_decrement_reqs
-        s._state_pending_sre_decrement_reqs_count = 0
-        s._state_next_pending_sre_decrement_reqs = [
-            None
-        ] * s.cfg_max_pending_sre_decrement_reqs
-        s._state_next_pending_sre_decrement_reqs_count = 0
 
         # -------------------------------------------------------------------
         # Layer 1 pending: dispatch insert, squash delta
@@ -242,6 +234,10 @@ class IntIQCL(Component):
             []
         )  # list of issue-op dicts: {"idx": int, "inst": ref}
         s.pending_free_indices = []  # entry indices to deallocate this cycle
+        # ADR 0034 §5: pending was_squashed sticky-flag sets (entry indices
+        # detected as squashed by the live SRE check in up_process, applied
+        # in @update_ff). Survives SRE recycle to IDLE.
+        s.pending_was_squashed = []
 
         # -------------------------------------------------------------------
         # CallerIfcCL outputs
@@ -251,9 +247,6 @@ class IntIQCL(Component):
         s.broadcast_wakeup = CallerIfcCL(Type=object)  # (producer_gid, mask)
         # ADR 0033 §12: broadcast nack mask to IQ parent (parent broadcasts to all 5 clusters)
         s.broadcast_nack = CallerIfcCL(Type=object)  # (producer_gid, mask)
-        # ADR 0034: sre_decrement — notify IQ parent of entry deallocation so
-        # the SRE counter can be decremented. Wired to parent's sre_decrement.
-        s.sre_decrement = CallerIfcCL(Type=object)  # (sre_id, tid)
 
         # R32: Local helper wrapping external constructor.
         # cl_check: const_func
@@ -758,11 +751,17 @@ class IntIQCL(Component):
                     # checked is_non_spec BEFORE squash, causing squashed
                     # non-spec entries (e.g., CSR instructions) to be skipped
                     # forever — the IQ fills up and blocks dispatch.
-                    # ADR 0034: SRE dynamic check — if entry has a valid sre_id
-                    # and the SRE shadow shows SQUASHING with seqnum > boundary,
-                    # the entry is squashed. Uses pending_sre_shadow (same-cycle
-                    # from set_sre_shadow) with state_sre_shadow fallback.
-                    entry_sq = entry.get("sq", False)
+                    # ADR 0034 §5: SRE dynamic check — if entry has a valid
+                    # sre_id and the SRE shadow shows SQUASHING with
+                    # seqnum > boundary, the entry is squashed. Uses
+                    # pending_sre_shadow (same-cycle from set_sre_shadow)
+                    # with state_sre_shadow fallback.
+                    # ADR 0034 §5 (SRE recycle race fix): also check the sticky
+                    # was_squashed flag, which persists after the SRE recycles
+                    # to IDLE. This ensures entries detected as squashed remain
+                    # squashed even if the ROB drains (committed_seqnum advances)
+                    # and the SRE recycles before the IQ entry issues as a NOP.
+                    entry_sq = entry["was_squashed"]
                     if not entry_sq and entry.get("sre_id", -1) >= 0:
                         _stid = entry["tid"]
                         _sre_shadow = (
@@ -780,38 +779,23 @@ class IntIQCL(Component):
                                 and entry["inst"].seqnum > _sre["boundary"]
                             ):
                                 entry_sq = True
+                                # Buffer sticky flag for @update_ff so it
+                                # persists after SRE recycle.
+                                s.pending_was_squashed += [i]
                     # Skip non-spec entries ONLY if NOT squashed (they need
                     # scheduleNonSpec from Commit to release them).
                     if not entry_sq and entry["is_non_spec"]:
                         continue
-                    # Honor source dependencies for non-squashed entries.
-                    # Squashed entries are issued as NOPs and don't need their
-                    # sources - the producer_seqnums filtering (cleared on
-                    # dealloc at line 1296) handles stale wakeups for recycled
-                    # slots, so bypassing all_srcs_ready for squashed entries
-                    # is safe.  Previously squashed entries waited for
-                    # producers, but this caused permanent deadlocks when
-                    # producers were also squashed or stuck on the wrong path.
-                    if not entry_sq and not entry["all_srcs_ready"]:
-                        # Zombie detection: increment stall counter for entries
-                        # that are stuck (not ready, not issued, not squashed,
-                        # not non-spec). If counter exceeds threshold, the entry
-                        # likely escaped SRE squash detection (SRE was recycled).
-                        # Flush it to prevent permanent Branch IQ deadlock.
-                        if not entry["is_non_spec"]:
-                            entry["stall_cycles"] = (
-                                entry.get("stall_cycles", 0) + 1
-                            )
-                            if entry["stall_cycles"] > 200:
-                                entry["sq"] = True
-                                _sre_id = entry.get("sre_id", -1)
-                                if _sre_id >= 0:
-                                    s._state_pending_sre_decrement_reqs[
-                                        s._state_pending_sre_decrement_reqs_count
-                                    ] = (_sre_id, entry["tid"])
-                                    s._state_pending_sre_decrement_reqs_count += (
-                                        1
-                                    )
+                    # Trap #5 / ADR 0034 §5 (compliant): ALL entries including
+                    # squashed ones must wait for all_srcs_ready before issuing
+                    # as NOPs. Producers (older squashed entries) drain first
+                    # as NOPs, clearing consumer_mask, so dependents wake in age
+                    # order. The lost-wakeup case (producer already deallocated)
+                    # is handled by the producer_in_flight check in
+                    # iq_cl._iq_set_dependency_method (skips increment_src_count
+                    # when the producer is gone, since the scoreboard already
+                    # marked the source ready at insert).
+                    if not entry["all_srcs_ready"]:
                         continue
                     is_oldest = True
                     for j in range(s.cfg_iq_size):
@@ -890,8 +874,10 @@ class IntIQCL(Component):
                                 if not s.state_age_matrix[j][i]:
                                     continue
                                 # ADR 0034: SRE dynamic check for older branch
-                                j_sq = False
-                                if j_entry.get("sre_id", -1) >= 0:
+                                # Also check was_squashed sticky flag (persists
+                                # after SRE recycle to IDLE).
+                                j_sq = j_entry["was_squashed"]
+                                if not j_sq and j_entry.get("sre_id", -1) >= 0:
                                     _jtid = j_entry["tid"]
                                     _jshadow = (
                                         s.pending_sre_shadow[_jtid]
@@ -919,6 +905,7 @@ class IntIQCL(Component):
                         break
                 if best_idx < 0:
                     break
+
                 # Backpressure: ReadOperand's fromIQ has 1 slot. If occupied,
                 # defer issue to next cycle to prevent overwrite.
                 if not s.iq_issue.rdy():
@@ -928,10 +915,11 @@ class IntIQCL(Component):
                 # ADR 0034: SRE dynamic check at issue time (mirrors the
                 # select-time check above). If entry has a valid sre_id and
                 # the SRE shadow shows SQUASHING with seqnum > boundary,
-                # the entry is squashed.
+                # the entry is squashed. Also check was_squashed sticky flag
+                # (persists after SRE recycle to IDLE).
                 tid = entry["tid"]
-                squashed = False
-                if entry.get("sre_id", -1) >= 0:
+                squashed = entry["was_squashed"]
+                if not squashed and entry.get("sre_id", -1) >= 0:
                     _sre_shadow = (
                         s.pending_sre_shadow[tid]
                         if s.pending_sre_shadow[tid] is not None
@@ -1027,30 +1015,6 @@ class IntIQCL(Component):
         s.up_fu_nack = up_fu_nack
 
         # -------------------------------------------------------------------
-        # Layer 4: @update_once — fire sre_decrement for entry deallocations
-        # ADR 0034: @update_ff (section 3c) buffers (sre_id, tid) into
-        # _state_pending_sre_decrement_reqs when an entry is deallocated. This
-        # @update_once block (same cycle, runs AFTER @update_ff) fires
-        # s.sre_decrement CallerIfcCL for each buffered request, notifying
-        # the IQ parent to decrement the SRE counter. The parent's
-        # sre_decrement CalleeIfcCL buffers to pending_sre_decrements,
-        # applied in the parent's up_commit_sre @update_ff (next cycle).
-        # -------------------------------------------------------------------
-        @update_once
-        def up_sre_decrement():
-            # ADR 0034 (1-cycle): state_ holds the previous tick's buffer,
-            # committed by up_commit. No in-place clear here.
-            # R_FV02: range bound is cfg_ MAX; count guards the body so
-            # only valid (non-None) entries are unpacked.
-            for di in range(s.cfg_max_pending_sre_decrement_reqs):
-                if di >= s._state_pending_sre_decrement_reqs_count:
-                    break
-                _sre_id, _sre_tid = s._state_pending_sre_decrement_reqs[di]
-                s.sre_decrement(_sre_id, _sre_tid)
-
-        s.up_sre_decrement = up_sre_decrement
-
-        # -------------------------------------------------------------------
         # Layer 5: @update_ff — apply all deferred state mutations
         #
         # Order: dealloc issued entries → apply insert → apply add_consumer →
@@ -1071,6 +1035,7 @@ class IntIQCL(Component):
                 s.pending_inserts_count = 0
                 s.pending_issues = []
                 s.pending_free_indices = []  # R17
+                s.pending_was_squashed = []  # R17
                 s.pending_non_spec_release = 0
                 s.pending_add_consumers = [
                     None
@@ -1094,33 +1059,13 @@ class IntIQCL(Component):
                 s.pending_fu_nacks_count = 0  # ADR 0033 §12
                 s.pending_nacks = [None] * s.cfg_max_pending_nacks
                 s.pending_nacks_count = 0  # ADR 0033 §12
-                # ADR 0034: SRE shadow + decrement buffer
+                # ADR 0034: SRE shadow (decrement buffer removed — ROB owns
+                # drain detection via committed_seqnum, no counter needed).
                 s.pending_sre_shadow = [None] * s.cfg_max_threads
                 s.state_sre_shadow = [None] * s.cfg_max_threads
-                s._state_pending_sre_decrement_reqs = [
-                    None
-                ] * s.cfg_max_pending_sre_decrement_reqs
-                s._state_pending_sre_decrement_reqs_count = 0
-                s._state_next_pending_sre_decrement_reqs = [
-                    None
-                ] * s.cfg_max_pending_sre_decrement_reqs
-                s._state_next_pending_sre_decrement_reqs_count = 0
                 # R_FV08: clear the diagnostic state error flag.
                 s.state_seqnum_mismatch_error = False
             else:
-                # ADR 0034 (1-cycle): commit previous tick's next_ buffer to
-                # state_, then clear staging. up_sre_decrement (@update_once)
-                # reads the 1-cycle-delayed state_ (no in-place clear, no
-                # same-cycle buffer). R24: element-by-element copy + count
-                # swap (no list reassignment — arrays stay pre-allocated).
-                for sdi in range(s.cfg_max_pending_sre_decrement_reqs):
-                    s._state_pending_sre_decrement_reqs[sdi] = (
-                        s._state_next_pending_sre_decrement_reqs[sdi]
-                    )
-                s._state_pending_sre_decrement_reqs_count = (
-                    s._state_next_pending_sre_decrement_reqs_count
-                )
-                s._state_next_pending_sre_decrement_reqs_count = 0
                 # --- 1. Mark issued entries (ADR 0033 §9: don't dealloc at issue) ---
                 # Entry is marked issued=True (NOT deallocated). The entry
                 # survives to retain consumer_mask for wakeup broadcast at
@@ -1136,6 +1081,18 @@ class IntIQCL(Component):
                     idx = issue_op["idx"]
                     s.state_entries[idx]["issued"] = True
                 s.pending_issues.clear()
+
+                # --- 1b. Apply was_squashed sticky flags (ADR 0034 §5) ---
+                # Set by up_process when the live SRE check detects an entry
+                # as squashed. Persists after SRE recycle to IDLE so the entry
+                # is still detected as squashed and issues as a NOP.
+                for wsi in range(s.cfg_iq_size):
+                    if wsi >= len(s.pending_was_squashed):
+                        break
+                    s.state_entries[s.pending_was_squashed[wsi]][
+                        "was_squashed"
+                    ] = True
+                s.pending_was_squashed = []
 
                 # --- 2. (REMOVED) Apply wakeups ---
                 # ADR 0033 §15: Legacy dependGraph-based wakeup application
@@ -1155,8 +1112,6 @@ class IntIQCL(Component):
                     entry["inst"] = req.inst
                     entry["tid"] = req.inst.tid if req.inst else 0
                     entry["seqnum"] = req.inst.seqnum if req.inst else 0
-                    entry["stall_cycles"] = 0
-                    entry["sq"] = False
                     # Non-speculative: set flag, mark all srcs ready
                     # (no real data dependencies), block issue until
                     # scheduleNonSpec from Commit.
@@ -1237,6 +1192,8 @@ class IntIQCL(Component):
                     # ADR 0034: Store SRE ID assigned by IQ parent at
                     # dispatch time. -1 means SRE tracking inactive.
                     entry["sre_id"] = getattr(req, "sre_id", -1)
+                    # ADR 0034 §5: Clear was_squashed for new entry.
+                    entry["was_squashed"] = False
                     # Update age matrix: new entry is youngest
                     for j in range(s.cfg_iq_size):
                         if s.state_entries[j]["valid"] and j != idx:
@@ -1297,20 +1254,10 @@ class IntIQCL(Component):
                         if 0 <= p_idx < s.cfg_iq_size:
                             entry = s.state_entries[p_idx]
                             if entry["valid"]:
-                                # ADR 0034: Buffer SRE decrement before
-                                # clearing the entry (sre_id/tid needed).
-                                # up_sre_decrement (@update_once, same cycle)
-                                # fires s.sre_decrement to the IQ parent.
-                                # R24: pre-allocated array + count (no .append).
-                                _sre_id = entry.get("sre_id", -1)
-                                _sre_tid = entry["tid"]
-                                if _sre_id >= 0:
-                                    s._state_next_pending_sre_decrement_reqs[
-                                        s._state_next_pending_sre_decrement_reqs_count
-                                    ] = (_sre_id, _sre_tid)
-                                    s._state_next_pending_sre_decrement_reqs_count += (
-                                        1
-                                    )
+                                # ADR 0034 §2: entry dealloc no longer
+                                # notifies the IQ parent (counter machinery
+                                # removed). The ROB's committed_seqnum drain
+                                # detection owns SRE recycling.
                                 entry["valid"] = False
                                 entry["inst"] = None
                                 entry["issued"] = (
@@ -1319,6 +1266,9 @@ class IntIQCL(Component):
                                 entry["consumer_mask"] = 0
                                 entry["producer_mask"] = (
                                     0  # stale-consumer-mask fix
+                                )
+                                entry["was_squashed"] = (
+                                    False  # ADR 0034 §5: clear sticky flag
                                 )
                                 entry["producer_seqnums"] = (
                                     {}

@@ -458,6 +458,12 @@ class IEWCL(Component):
         # (peer of PhysRegFile), so WriteBack→Scoreboard is internal wiring
         # (s.write_back.sb_setReg //= s.scoreboard.wb_set_req above).
         s.wb_rob_update = s.write_back.wb_rob_update
+        # ADR 0034 §6: expose IQ parent's rob_sre_query CallerIfcCL at IEW
+        # boundary so O3CoreCL can wire it to the ROB's rob_sre_query
+        # CalleeIfcCL. Always-ready combinational read (no gating); the IQ
+        # calls this each cycle in up_distribute_sre_shadow to refresh the
+        # SRE shadow distributed to cluster IQs.
+        s.rob_sre_query = s.iq.rob_sre_query
         # R28+R29 (2026-07-13 fix): the legacy wb_mispredict CallerIfcCL was
         # REMOVED from WriteBackCL. IEWCL (merged IEWControl per ADR 0020/0024)
         # consumes mispredicts via the G5 cfg_wb_mispredict_handler callable
@@ -643,6 +649,27 @@ class IEWCL(Component):
             U(up_control) < U(s.iq.branch_iq.up_process),
             U(up_control) < U(s.iq.vector_iq.up_process),
             U(up_control) < U(s.iq.mem_iq.up_process),
+        )
+
+        # Cross-component constraint (lost-wakeup fix, Trap #3 pattern):
+        # Dispatch.up_process calls iq_set_dependency (→ add_consumer →
+        # pending_add_consumers) to register a consumer on a producer's
+        # consumer_mask. FUPool.up_fire_completions calls fu_real_complete
+        # which reads the producer's consumer_mask AND scans
+        # pending_add_consumers for same-cycle adds to build the wakeup_mask.
+        # If fu_real_complete runs BEFORE iq_set_dependency in the same cycle,
+        # the scan finds nothing (add_consumer hasn't fired yet), so
+        # wakeup_mask=0x0 and no wakeup is broadcast. The consumer's
+        # pending_src_count is then incremented (in @update_ff) with no
+        # corresponding wakeup to decrement it — a permanent lost-wakeup
+        # deadlock (observed in rv64ui-p-beq seed=3: sq=455, sq=463).
+        # This U<U constraint ensures Dispatch.up_process (and all its
+        # CalleeIfcCL calls including iq_set_dependency) completes before
+        # FUPool.up_fire_completions (and its fu_real_complete calls) in
+        # the same cycle, so the same-cycle add_consumer scan in
+        # _fu_real_complete_method finds the new consumer's bit.
+        s.add_constraints(
+            U(s.dispatch.up_process) < U(s.fu_pool.up_fire_completions),
         )
 
         # ================================================================

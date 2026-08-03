@@ -71,43 +71,13 @@ class IQCL(Component):
         s.cfg_num_sres = cfg_num_sres
 
         # -------------------------------------------------------------------
-        # ADR 0034: SRE (Squash Range Entry) state — per-thread list of SRE
-        # dicts maintained in the IQ parent. Each SRE tracks one speculation
-        # epoch. The parent distributes a read-only shadow {state, boundary}
-        # to each cluster IQ for the dynamic issue-time squash check.
-        #
-        # SRE fields: state(0=IDLE,1=DISPATCHING,2=SQUASHING), oldest,
-        # youngest, boundary(0=INVALID), counter(entries still in all clusters)
+        # ADR 0034 §2: SRE state lives in the ROB. The IQ parent queries
+        # the ROB's rob_sre_query CallerIfcCL each cycle (always-ready,
+        # no gating) to refresh the shadow {state, boundary} for all
+        # threads, then distributes it to all cluster IQs for the
+        # issue-time squash check. No counter, no drain detection in IQ.
         # -------------------------------------------------------------------
-        def _make_sre():
-            return {
-                "state": 0,  # 0=IDLE, 1=DISPATCHING, 2=SQUASHING
-                "oldest": 0,  # seqnum of first instruction dispatched
-                "youngest": 0,  # seqnum of last instruction dispatched
-                "boundary": 0,  # squash boundary; 0 = INVALID (not squashing)
-                "counter": 0,  # entries from this SRE still in all clusters
-            }
-
-        s._make_sre = _make_sre
-
-        # cl_check: const_func — per-thread SRE list
-        def _make_sre_list():
-            result = [None] * s.cfg_max_threads
-            for t in range(s.cfg_max_threads):
-                row = [None] * s.cfg_num_sres
-                for sid in range(s.cfg_num_sres):
-                    row[sid] = _make_sre()
-                result[t] = row
-            return result
-
-        s.state_sre_list = _make_sre_list()
-        s.state_dispatching_sre_id = [-1] * s.cfg_max_threads
-        # Pending buffers (Layer 1 writes, @update_ff applies, @update_once
-        # reads pending_squash_updates for same-cycle shadow computation).
-        s.pending_squash_updates = []  # list of (tid, seqnum)
-        s.pending_sre_increments = []  # list of (tid, sre_id, seqnum)
-        s.pending_sre_decrements = []  # list of (tid, sre_id)
-        s.pending_sre_allocations = []  # list of (tid, sre_id, seqnum)
+        s.rob_sre_query = CallerIfcCL()
 
         # -------------------------------------------------------------------
         # 5 cluster IQ sub-components with cfg_cluster_base (ADR 0033 §1)
@@ -223,41 +193,9 @@ class IQCL(Component):
             # Result array, one local index per req (default -1 = not allocated)
             results = [-1] * len(reqs)
 
-            # ADR 0034: SRE ID assignment — tag each req with the current
-            # DISPATCHING SRE ID for its thread. If no DISPATCHING SRE exists,
-            # allocate an IDLE one (buffered to pending_sre_allocations, applied
-            # in @update_ff). If no IDLE SRE available, sre_id=-1 (SRE tracking
-            # inactive for this entry — old boundary mechanism still protects).
-            # work_dispatching_sre_id is a per-thread working copy that tracks
-            # same-cycle allocations (not yet committed to state).
-            work_dispatching_sre_id = list(s.state_dispatching_sre_id)
-            for orig_idx in range(len(reqs)):
-                req = reqs[orig_idx]
-                if req.inst is None:
-                    req.sre_id = -1
-                    continue
-                tid = req.inst.tid if hasattr(req.inst, "tid") else 0
-                if not (0 <= tid < s.cfg_max_threads):
-                    req.sre_id = -1
-                    continue
-                sre_id = work_dispatching_sre_id[tid]
-                if sre_id < 0:
-                    # No DISPATCHING SRE — scan for an IDLE one
-                    for sid in range(s.cfg_num_sres):
-                        if s.state_sre_list[tid][sid]["state"] == 0:
-                            sre_id = sid
-                            work_dispatching_sre_id[tid] = sid
-                            s.pending_sre_allocations.append(
-                                (tid, sid, req.inst.seqnum)
-                            )
-                            break
-                if sre_id < 0:
-                    # No IDLE SRE available — SRE tracking inactive
-                    req.sre_id = -1
-                    continue
-                req.sre_id = sre_id
-                # Buffer counter increment + youngest update (applied @update_ff)
-                s.pending_sre_increments.append((tid, sre_id, req.inst.seqnum))
+            # ADR 0034 §2: SRE ID is assigned by the ROB at insert time and
+            # threaded through Rename → Dispatch → here (req.sre_id). No SRE
+            # state machine in the IQ parent — the ROB owns it.
 
             # One batched iq_dispatch call per non-empty cluster, in
             # deterministic first-seen order.
@@ -402,6 +340,18 @@ class IQCL(Component):
                 producer_global_id
             )
             producer_seqnum = 0
+            # ADR 0034 lost-wakeup fix: track whether the producer is still
+            # in flight (valid in state_entries or pending_inserts). If the
+            # producer has already deallocated (completed in a previous
+            # cycle), add_consumer is a no-op (section 3b checks valid=False)
+            # and no fu_real_complete wakeup will ever fire for it. In that
+            # case we MUST NOT call increment_src_count on the consumer —
+            # otherwise pending_src_count is set to 1 with no wakeup to
+            # decrement it, causing a permanent lost-wakeup deadlock.
+            # The consumer's src_ready was already set by _init_entry's
+            # scoreboard check (which queries the scoreboard at insert time
+            # and marks the source ready if the producer has completed).
+            producer_in_flight = False
             if (
                 producer_cluster is not None
                 and 0 <= producer_local_idx < producer_cluster.cfg_iq_size
@@ -415,6 +365,7 @@ class IQCL(Component):
                 p_entry = producer_cluster.state_entries[producer_local_idx]
                 if p_entry["valid"]:
                     producer_seqnum = p_entry["seqnum"]
+                    producer_in_flight = True
                 else:
                     # Check pending_inserts (same-cycle dispatch).
                     # IntIQ format: list of (idx, req)
@@ -427,19 +378,26 @@ class IQCL(Component):
                                 preq.inst, "seqnum"
                             ):
                                 producer_seqnum = preq.inst.seqnum
+                            producer_in_flight = True
                             break
             # Consumer: increment pending_src_count AND set producer_mask bit
             # AND record producer_seqnum for stale-wakeup filtering.
-            consumer_cluster, consumer_local_idx = _resolve_producer_cluster(
-                consumer_global_id
-            )
-            if (
-                consumer_cluster is not None
-                and 0 <= consumer_local_idx < consumer_cluster.cfg_iq_size
-            ):
-                consumer_cluster.increment_src_count(
-                    consumer_local_idx, producer_global_id, producer_seqnum
+            # Skip increment_src_count if the producer has already deallocated
+            # (lost-wakeup fix above). The consumer's src_ready/all_srcs_ready
+            # was already set by _init_entry's scoreboard check.
+            if producer_in_flight:
+                consumer_cluster, consumer_local_idx = (
+                    _resolve_producer_cluster(consumer_global_id)
                 )
+                if (
+                    consumer_cluster is not None
+                    and 0 <= consumer_local_idx < consumer_cluster.cfg_iq_size
+                ):
+                    consumer_cluster.increment_src_count(
+                        consumer_local_idx,
+                        producer_global_id,
+                        producer_seqnum,
+                    )
 
         def _iq_set_dependency_rdy():
             return True
@@ -544,13 +502,15 @@ class IQCL(Component):
 
         # -------------------------------------------------------------------
         # Layer 1: ic_squash CalleeIfcCL (broadcast to ALL clusters)
-        # ADR 0034: Buffers (tid, seqnum) to pending_squash_updates for
-        # the SRE state machine. The broadcast to clusters is kept as a
-        # no-op (clusters' ic_squash is a no-op; squash detection is via
-        # SRE shadow distributed by up_distribute_sre_shadow).
+        # -------------------------------------------------------------------
+        # ADR 0034 §2: ic_squash is now a no-op in the IQ parent. SRE
+        # squash processing happens in the ROB (rob_squash). The shadow
+        # is refreshed next cycle by up_distribute_sre_shadow querying
+        # rob_sre_query. The broadcast to clusters is kept as a no-op
+        # (clusters' ic_squash is a no-op; squash detection is via SRE
+        # shadow).
         # -------------------------------------------------------------------
         def _squash_method(seqnum, tid):
-            s.pending_squash_updates.append((tid, seqnum))
             _clusters = (
                 s.int_iq,
                 s.float_iq,
@@ -570,72 +530,36 @@ class IQCL(Component):
         )
 
         # -------------------------------------------------------------------
-        # Layer 1: sre_decrement CalleeIfcCL (ADR 0034)
-        # Called by cluster IQs on entry deallocation. Decrements the SRE
-        # counter; when counter reaches 0 and SRE is SQUASHING, it goes IDLE.
-        # Buffered to pending_sre_decrements, applied in @update_ff.
-        # -------------------------------------------------------------------
-        def _sre_decrement_method(sre_id, tid):
-            if 0 <= tid < s.cfg_max_threads and 0 <= sre_id < s.cfg_num_sres:
-                s.pending_sre_decrements.append((tid, sre_id))
-
-        def _sre_decrement_rdy():
-            return True
-
-        s.sre_decrement = CalleeIfcCL(
-            method=_sre_decrement_method,
-            rdy=_sre_decrement_rdy,
-        )
-
-        # ADR 0034: Wire each cluster's sre_decrement CallerIfcCL to the
-        # parent's sre_decrement CalleeIfcCL via //= (placed here because
-        # s.sre_decrement must exist before //=).
-        for cluster_iq in (
-            s.int_iq,
-            s.float_iq,
-            s.branch_iq,
-            s.vector_iq,
-            s.mem_iq,
-        ):
-            cluster_iq.sre_decrement //= s.sre_decrement
-
-        # -------------------------------------------------------------------
         # Layer 4: @update_once — distribute SRE shadow to all clusters
-        # ADR 0034: Computes the effected SRE state by applying
-        # pending_squash_updates (written same-cycle by ic_squash) to the
-        # committed state_sre_list, then pushes a read-only shadow
-        # {state, boundary} to each cluster via set_sre_shadow.
-        # Same-cycle visibility: M(ic_squash) < U(up_distribute_sre_shadow)
-        # guarantees pending_squash_updates is written before this block reads
-        # it. U(up_distribute_sre_shadow) < U(cluster.up_process) (added per
+        # ADR 0034 §2: Queries the ROB's rob_sre_query (always-ready,
+        # combinational read) to get the full per-thread SRE list, then
+        # pushes a read-only shadow {state, boundary} to each cluster
+        # via set_sre_shadow. No gating, no filtering — all SREs routed.
+        # U(up_distribute_sre_shadow) < U(cluster.up_process) (per
         # cluster) guarantees the shadow is visible before the cluster's
         # issue-time check.
         # -------------------------------------------------------------------
         @update_once
         def up_distribute_sre_shadow():
+            # Query the ROB for the full SRE list (list-of-list of
+            # {state, boundary} dicts). If unconnected (standalone IQ
+            # tests), skip — clusters keep their last shadow.
+            try:
+                shadow_all = s.rob_sre_query()
+            except Exception:
+                return
+            if shadow_all is None:
+                return
             for tid in range(s.cfg_max_threads):
-                # Build a working copy of this thread's SRE list (full dicts)
-                work = []
-                for sid in range(s.cfg_num_sres):
-                    sre = s.state_sre_list[tid][sid]
-                    work.append(
-                        {
-                            "state": sre["state"],
-                            "oldest": sre["oldest"],
-                            "youngest": sre["youngest"],
-                            "boundary": sre["boundary"],
-                            "counter": sre["counter"],
-                        }
-                    )
-                # Apply pending squash updates combinationally
-                for si in range(len(s.pending_squash_updates)):
-                    sq_tid, sq_seqnum = s.pending_squash_updates[si]
-                    if sq_tid == tid:
-                        _apply_squash_to_sres(work, sq_seqnum)
-                # Extract shadow {state, boundary} and distribute to clusters
+                if tid >= len(shadow_all):
+                    continue
+                row = shadow_all[tid]
                 shadow = [
-                    {"state": w["state"], "boundary": w["boundary"]}
-                    for w in work
+                    {
+                        "state": sr.get("state", 0),
+                        "boundary": sr.get("boundary", 0),
+                    }
+                    for sr in row
                 ]
                 for cluster_iq in (
                     s.int_iq,
@@ -704,71 +628,6 @@ class IQCL(Component):
                         s.pending_ic_drain_valid[tid] = False
 
         s.up_commit_drain = up_commit_drain
-
-        # -------------------------------------------------------------------
-        # @update_ff: commit SRE state machine (ADR 0034)
-        # Applies pending_sre_allocations, pending_sre_increments,
-        # pending_squash_updates, pending_sre_decrements to state_sre_list.
-        # Drain detection: when counter reaches 0 and SRE is SQUASHING → IDLE.
-        # -------------------------------------------------------------------
-        @update_ff
-        def up_commit_sre():
-            if s.reset:
-                s.state_sre_list = _make_sre_list()
-                s.state_dispatching_sre_id = [-1] * s.cfg_max_threads
-                s.pending_squash_updates = []
-                s.pending_sre_increments = []
-                s.pending_sre_decrements = []
-                s.pending_sre_allocations = []
-            else:
-                # 1. Apply SRE allocations (IDLE → DISPATCHING)
-                for ai in range(len(s.pending_sre_allocations)):
-                    atid, asid, aseq = s.pending_sre_allocations[ai]
-                    sre = s.state_sre_list[atid][asid]
-                    sre["state"] = 1  # DISPATCHING
-                    sre["oldest"] = aseq
-                    sre["youngest"] = aseq
-                    sre["boundary"] = 0
-                    sre["counter"] = 0
-                    s.state_dispatching_sre_id[atid] = asid
-                s.pending_sre_allocations.clear()
-
-                # 2. Apply counter increments + youngest updates
-                for ii in range(len(s.pending_sre_increments)):
-                    itid, isid, iseq = s.pending_sre_increments[ii]
-                    sre = s.state_sre_list[itid][isid]
-                    sre["counter"] += 1
-                    if sre["state"] == 1:  # DISPATCHING
-                        sre["youngest"] = iseq
-                s.pending_sre_increments.clear()
-
-                # 3. Apply squash updates (SRE state machine transitions)
-                for si in range(len(s.pending_squash_updates)):
-                    stid, sseq = s.pending_squash_updates[si]
-                    _apply_squash_to_sres(s.state_sre_list[stid], sseq)
-                    # Clear dispatching_sre_id if the DISPATCHING SRE went SQUASHING
-                    for sid in range(s.cfg_num_sres):
-                        if (
-                            s.state_sre_list[stid][sid]["state"] == 2
-                            and s.state_dispatching_sre_id[stid] == sid
-                        ):
-                            s.state_dispatching_sre_id[stid] = -1
-                s.pending_squash_updates.clear()
-
-                # 4. Apply counter decrements + drain detection (SQUASHING → IDLE)
-                for di in range(len(s.pending_sre_decrements)):
-                    dtid, dsid = s.pending_sre_decrements[di]
-                    sre = s.state_sre_list[dtid][dsid]
-                    if sre["counter"] > 0:
-                        sre["counter"] -= 1
-                        if sre["counter"] == 0 and sre["state"] == 2:
-                            sre["state"] = 0  # IDLE
-                            sre["boundary"] = 0
-                            sre["oldest"] = 0
-                            sre["youngest"] = 0
-                s.pending_sre_decrements.clear()
-
-        s.up_commit_sre = up_commit_sre
 
         # -------------------------------------------------------------------
         # Phase 3 (W4): Backward bus contribution.
@@ -860,10 +719,9 @@ class IQCL(Component):
             M(s.wb_wakeup_agg.rdy) < U(s.up_fanout_wakeup),
             M(s.wb_nack_agg) < U(s.up_fanout_nack),
             M(s.wb_nack_agg.rdy) < U(s.up_fanout_nack),
-            # ADR 0034: ic_squash writes pending_squash_updates before
-            # up_distribute_sre_shadow reads it (same-cycle visibility).
-            M(s.ic_squash) < U(s.up_distribute_sre_shadow),
-            M(s.ic_squash.rdy) < U(s.up_distribute_sre_shadow),
+            # ADR 0034 §2: rob_sre_query (ROB read) runs before
+            # up_distribute_sre_shadow distributes the shadow.
+            M(s.rob_sre_query) < U(s.up_distribute_sre_shadow),
             # ADR 0034: up_distribute_sre_shadow distributes the shadow to
             # each cluster before the cluster's up_process reads it.
             U(s.up_distribute_sre_shadow) < U(s.int_iq.up_process),
@@ -872,76 +730,3 @@ class IQCL(Component):
             U(s.up_distribute_sre_shadow) < U(s.vector_iq.up_process),
             U(s.up_distribute_sre_shadow) < U(s.mem_iq.up_process),
         )
-
-
-# =========================================================================
-# ADR 0034: SRE squash processing helper (module-level, pure function)
-# =========================================================================
-
-
-def _apply_squash_to_sres(sre_list, seqnum):
-    """Apply a squash event to a list of SRE dicts (in-place).
-
-    Implements the ADR 0034 §3 squash processing:
-    1. Find containing SRE-k: sre_k.oldest <= seqnum AND (k is last active
-       SRE OR seqnum < sre_{k+1}.oldest).
-    2. SRE-k: DISPATCHING → SQUASHING (set boundary=seqnum); already
-       SQUASHING → boundary = min(boundary, seqnum).
-    3. All SRE-j where j > k (in active order): → SQUASHING, boundary=seqnum
-       (< their oldest, so all entries squashed).
-    4. If no match (all active SREs have oldest > seqnum): all fully squashed.
-
-    Called from up_distribute_sre_shadow (@update_once, on a working copy)
-    and up_commit_sre (@update_ff, on state_sre_list).
-    """
-    # Collect active SRE IDs (state != IDLE) in ID order
-    active_ids = []
-    for i in range(len(sre_list)):
-        if sre_list[i]["state"] != 0:
-            active_ids.append(i)
-    if not active_ids:
-        return
-    # Insertion sort by "oldest" (stable, small N == cfg_num_sres).
-    for a in range(1, len(active_ids)):
-        key_id = active_ids[a]
-        key_oldest = sre_list[key_id]["oldest"]
-        b = a - 1
-        while b >= 0 and sre_list[active_ids[b]]["oldest"] > key_oldest:
-            active_ids[b + 1] = active_ids[b]
-            b -= 1
-        active_ids[b + 1] = key_id
-
-    # Find containing SRE-k
-    k_pos = -1
-    for idx_pos in range(len(active_ids)):
-        sre_id = active_ids[idx_pos]
-        sre = sre_list[sre_id]
-        if sre["oldest"] <= seqnum:
-            if idx_pos == len(active_ids) - 1:
-                k_pos = idx_pos
-                break
-            next_sre = sre_list[active_ids[idx_pos + 1]]
-            if seqnum < next_sre["oldest"]:
-                k_pos = idx_pos
-                break
-
-    if k_pos >= 0:
-        # SRE-k: partial squash
-        sre_k = sre_list[active_ids[k_pos]]
-        if sre_k["state"] == 1:  # DISPATCHING → SQUASHING
-            sre_k["state"] = 2
-            sre_k["boundary"] = seqnum
-        elif sre_k["state"] == 2:  # already SQUASHING → lower boundary
-            if sre_k["boundary"] == 0 or seqnum < sre_k["boundary"]:
-                sre_k["boundary"] = seqnum
-        # All SRE-j where j > k (in active order): full squash
-        for idx_pos in range(k_pos + 1, len(active_ids)):
-            sre_j = sre_list[active_ids[idx_pos]]
-            sre_j["state"] = 2
-            sre_j["boundary"] = seqnum
-    else:
-        # No match: all active SREs have oldest > seqnum → all fully squashed
-        for sre_id in active_ids:
-            sre = sre_list[sre_id]
-            sre["state"] = 2
-            sre["boundary"] = seqnum

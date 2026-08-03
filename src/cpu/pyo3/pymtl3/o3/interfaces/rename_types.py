@@ -79,7 +79,9 @@ class DynInstRename:
     ri_inst_is_non_speculative: bool = False  # Non-speculative instruction
     ri_inst_is_barrier: bool = False  # Barrier instruction
     ri_inst_is_store_conditional: bool = False  # Store conditional instruction
-    ri_inst_branch_confidence_high: bool = False  # Per-instruction branch confidence (review Q10)
+    ri_inst_branch_confidence_high: bool = (
+        False  # Per-instruction branch confidence (review Q10)
+    )
     ri_inst_is_squashed: bool = False  # Squashed instruction flag
 
     # --- Misc / issue / control ---
@@ -88,6 +90,9 @@ class DynInstRename:
     ri_inst_pred_pc: int = 0  # Predicted PC
     ri_inst_size: int = 0  # Instruction size
     ri_inst_fault: int = 0  # Fault code
+    # ADR 0034 §4: SRE ID assigned by the ROB at insert time. Threaded
+    # through Rename → Dispatch → IQ for the issue-time squash check.
+    ri_inst_sre_id: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -141,6 +146,7 @@ class DynInstRename:
             "ri_inst_pred_pc": _u64(self.ri_inst_pred_pc),
             "ri_inst_size": self.ri_inst_size & 0xFF,
             "ri_inst_fault": self.ri_inst_fault,
+            "ri_inst_sre_id": self.ri_inst_sre_id,
         }
 
     @classmethod
@@ -212,4 +218,5 @@ class DynInstRename:
             ri_inst_pred_pc=d.get("ri_inst_pred_pc", 0),
             ri_inst_size=d.get("ri_inst_size", 0),
             ri_inst_fault=d.get("ri_inst_fault", 0),
+            ri_inst_sre_id=d.get("ri_inst_sre_id", 0),
         )
