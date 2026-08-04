@@ -65,12 +65,41 @@ two-squash test ever deadlocks, suspect a missing invalidation branch
 (trap squash uses a separate "invalidate ALL for tid" path; mispredict
 restore uses the seqnum-gated LIFO path above).
 
-### 5. Squashed IQ entry bypass
+### 5. Don't add a parallel mechanism when an existing one already works — debug the existing one
 
-Squashed IQ entries must wait for `all_srcs_ready` before issuing as
-NOPs. Do NOT add an `entry_sq` bypass in select logic — producers must
-deallocate first so they clear their own `consumer_mask` naturally.
-Removed in commit 992f5956fe.
+**General principle.** Before introducing new functional logic to
+clear / forward / squash / deliver / invalidate something, verify that
+no existing path already holds that responsibility (possibly with a
+bug). Adding a *second* mechanism:
+
+1. Duplicates state that must now be kept coherent with the first —
+   every future change has to touch both, or they diverge.
+2. Hides the real bug in the existing path instead of fixing it, so the
+   root cause stays latent and resurfaces under a different symptom.
+3. Leaves a second, less-tested path that future maintainers (or
+   sub-agents) will not know is redundant.
+
+**Checklist before adding new logic:**
+1. Is there an existing path with the same responsibility? (Search for
+   the noun — "clear", "squash", "deliver", "invalidate" — before
+   writing new code.)
+2. If the existing path is buggy, is the bug cheaper to fix than the
+   new path is to maintain? Almost always yes.
+3. If both must genuinely coexist (e.g. push for delivery, polling for
+   training), document *why* and which path owns which invariant, so a
+   future reader does not "simplify" one away.
+
+**Concrete instance — the IQ `entry_sq` bypass.** Squashed IQ entries
+must wait for `all_srcs_ready` before issuing as NOPs. Do NOT add an
+`entry_sq` bypass in select logic to "clear them faster" — the existing
+lazy-squash path already handles it: producers deallocate first and
+clear their own `consumer_mask` naturally, which retires the squashed
+consumers without a second clearing mechanism. The bypass was added
+instead of debugging why lazy squash appeared slow, then removed in
+commit 992f5956fe once the existing mechanism was confirmed correct.
+All IQ-squash ADRs (0033, 0034, IQ_Block_Spec.md §2.5.4) prescribe lazy
+squash; the only "early-clear" wording lived in a stale "current code
+state (gap)" section of ADR 0033 and was removed 2026-08-03.
 
 ### 6. SQ storesToWB underflow
 
