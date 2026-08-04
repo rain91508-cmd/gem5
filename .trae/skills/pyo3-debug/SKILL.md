@@ -109,8 +109,8 @@ sub-agent works only inside that copy:
    The helper never deletes or writes the original `pymtl3/`, and stops if the destination already
    exists (unless `--force`). The main agent then passes `PYO3_PYMTL3_COPY`
    into the sub-agent's environment so every pyo3 tool (`pyo3_run_one.py`,
-   `run_o3_trace.py`, `commit_log.py`, `dump_sched_hq.py`, `probe_resolve.py`,
-   and `_run_one_test_worker.py`) uses the copy and prints
+   `run_o3_trace.py`, `commit_log.py`, `dump_sched_hq.py`, `probe_resolve.py`)
+   uses the copy and prints
    `[pymtl3] using COPY : <path>` at startup. With the variable unset the
    tools fall back to the original `pymtl3/` unchanged.
 2. **Edit only inside the copy.** All changes stay under
@@ -170,6 +170,9 @@ A detailed list of project-specific pitfalls lives in
 - You are about to edit `pyisa/out/` generated files (Trap #1), set
   `inst.pred_target` in tests (Trap #12), or add an IQ bypass for
   squashed entries (Trap #5).
+- You are confused about which seed env var to set, or someone mentioned
+  `PYO3_SCHED_SEED` (Trap #19 — it's a no-op; use
+  `PYMTL3_SCHED_PERM_SEED`).
 
 Do not read the whole TRAPS.md front-to-back; jump to the trap number
 that matches your symptom.

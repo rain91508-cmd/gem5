@@ -89,12 +89,21 @@ status. Same-tick status transitions cause assertion failures.
 Use `& 0x1F` (5 bits), not `& 0xF` (4 bits), in rename and decode
 interfaces. The op_class field is 5 bits.
 
-### 9. Pre-existing rv64ui-p-add/jal failures
+### 9. REMOVED — rv64ui-p-add/jal are no longer pre-existing failures
 
-`tohost=1341` (jal) and `tohost=1343` (add) are PRE-EXISTING — they
-fail identically with the fix stashed. This is the known MRET/trap
-issue, NOT a regression. Always confirm with a `git stash` baseline
-before treating a failure as caused by your change.
+This trap previously claimed `tohost=1341` (jal) and `tohost=1343`
+(add) were PRE-EXISTING failures (the "known MRET/trap issue"). **This
+is stale as of 2026-08-03** — both are now FIXED:
+
+- **jal** — fixed by DEFECT C (GAP-02 decode-squash overwrite guard in
+  `fetch_cl.py`); 10/10 seeds PASS.
+- **add** — fixed by the W-ext `sext(...,32)` `compute()` fix (DEFECT
+  D); 10/10 seeds PASS.
+
+The old advice to "confirm with a `git stash` baseline before treating a
+failure as caused by your change" still stands. But do NOT assume
+jal/add are "supposed to fail" — they are now regression-sensitive, so a
+jal/add TIMEOUT is a real signal that your change broke something.
 
 ### 10. Cluster base consolidation
 
@@ -420,3 +429,49 @@ it. Restructure instead:
 - Merge the two methods (one method does clear-then-pop)
 - Register one stage in `@update_ff` (1-cycle delay)
 - Move the dependency to the reader's state (Trap #17 Pattern 3)
+
+### 19. Environment variables for schedule determinism (seeds cheat-sheet)
+
+There are **four** seed-related env vars in this project. Only **three**
+actually do anything. **`PYO3_SCHED_SEED` is a no-op** — it appears only
+in markdown docs, never in any `.py` file. The doc claim "read at
+`_run_one_test_worker.py:102`" is fabricated; that file does not exist
+(anywhere in the repo). Do not use it.
+
+| Env var | Read where (verified 2026-08-04) | What it does | When to use |
+|---------|----------------------------------|--------------|-------------|
+| `PYMTL3_SCHED_PERM_SEED` | `pymtl3_submodule/pymtl3/passes/sim/DynamicSchedulePass.py:96`; logged by `tools/sched_bisect/dump_sched_hq.py:84` | Forces a reproducible per-seed **permutation** of the update-block schedule. Implicitly enables deterministic scheduling (stable-sort base, then seeded `random.shuffle` of the sorted list). Same seed → byte-identical schedule; different seeds explore different legal orders. | **The primary knob for reproducing schedule-sensitive failures.** Use for seed sweeps and A/B comparison. See [SCHED_BISECT.md](SCHED_BISECT.md). |
+| `PYMTL3_DETERMINISTIC_SCHED` | `DynamicSchedulePass.py:95`, `SimpleSchedulePass.py:66`, `tools/sched_bisect/pyo3_run_one.py:62` | Enables **deterministic scheduling** via stable sort by `(host_component, func_name, src_loc)`. No permutation — just a reproducible base order. Eliminates `random.shuffle` entirely. | Use when you want a reproducible schedule WITHOUT varying the seed (e.g., to confirm a fix is schedule-independent). `PYMTL3_SCHED_PERM_SEED` implicitly enables this. |
+| `PYMTL3_SEED` | `tools/diag/commit_log.py:25` (default 42), `tools/sched_bisect/pyo3_run_one.py:59` (default 42), set by `tools/run_o3_trace.py:216` | Seeds Python's `random.seed()` at the **application level** (component reset test state, test infra). Does NOT control the PyMTL3 schedule pass. | Used by pyo3 tools for reproducible test-state RNG. `run_o3_trace.py --seed N` sets both `PYMTL3_SEED` and `PYTHONHASHSEED` to `N`. |
+| `PYO3_SCHED_SEED` | **NOWHERE** (not read by any `.py` file — verified repo-wide) | **Nothing.** A legacy/harness knob that appears only in markdown docs. | **Do not use.** Use `PYMTL3_SCHED_PERM_SEED` instead. |
+
+**Quick guide — which seed do I set?**
+
+- **"This test sometimes hangs, sometimes passes"** → sweep
+  `PYMTL3_SCHED_PERM_SEED=0..9` to find a failing seed, then bisect
+  (see [SCHED_BISECT.md](SCHED_BISECT.md)).
+- **"I want byte-stable reproducibility for tracing"** →
+  `PYMTL3_DETERMINISTIC_SCHED=1` (or `PYMTL3_SCHED_PERM_SEED=0` for a
+  specific reproducible permutation).
+- **"A/B compare two code versions"** → use `PYMTL3_SCHED_PERM_SEED=<n>`
+  (same `n` for both) OR `PYMTL3_DETERMINISTIC_SCHED=1`. **Never use the
+  default schedule (det=0)** — it is PATH-DEPENDENT: the same
+  byte-identical source at different directory paths produces stably
+  opposite results, because the default "stable min-key tie-break"
+  depends on `id()`/memory layout.
+- **"I need reproducible test RNG (not schedule)"** → `PYMTL3_SEED=<n>`
+  + `PYTHONHASHSEED=<n>`.
+
+**Key lessons (from project memory):**
+
+1. **`PYMTL3_SEED` alone does NOT make runs reproducible under det=0.**
+   SCHEDHASH varied across runs even at `PYMTL3_SEED=0`/`PYTHONHASHSEED=0`
+   (`random.shuffle` schedule). Use `PYMTL3_DETERMINISTIC_SCHED=1` for
+   byte-stable schedules.
+2. **`PYO3_SCHED_SEED` is NOT a real knob.** Every doc that mentions it
+   should be treated with suspicion; the real knobs are the three
+   `PYMTL3_*` vars above. The bisection playbook
+   ([SCHED_BISECT.md](SCHED_BISECT.md)) uses `PYMTL3_SCHED_PERM_SEED`;
+   `PYO3_SCHED_SEED` is a legacy/harness name that was never wired up.
+3. **Default schedule (det=0) is PATH-DEPENDENT.** Always use det=1 or
+   `PYMTL3_SCHED_PERM_SEED` for reliable A/B comparison.

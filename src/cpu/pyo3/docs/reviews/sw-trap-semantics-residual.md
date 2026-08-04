@@ -212,15 +212,19 @@ team-lead at the stated canonical lines (2026-08-02).
 **EXACT REPRO (deterministic):**
 ```
 cd src/cpu/pyo3
-BGE_DEBUG=1 PYO3_SCHED_SEED=0 <run cmd> riscv-tests/isa/rv64ui-p-sd
+BGE_DEBUG=1 PYMTL3_SCHED_PERM_SEED=0 <run cmd> riscv-tests/isa/rv64ui-p-sd
 ```
 Seed 0 only; deterministic, ~1405 cycles, exit=21 FAIL.
 Suspect store sn=1912 (PA=0x2468cd from base 0x2468ad, wrong; expected 0x80002040).
 Younger load sn=1913 read base correctly — isolates the store's own source preg.
 
 **NOTES / FENCES:**
-- `PYO3_SCHED_SEED` is the LIVE env var (read at `_run_one_test_worker.py:102`);
-  the dead harness var of the same name is a separate known bug — don't chase it.
+- `PYMTL3_SCHED_PERM_SEED` is the correct reproducible-schedule knob (read at
+  `pymtl3_submodule/pymtl3/passes/sim/DynamicSchedulePass.py:96`). An earlier
+  version of this doc referenced `PYO3_SCHED_SEED` — that var is a NO-OP (not
+  read by any `.py` file; the claim "read at `_run_one_test_worker.py:102`" was
+  fabricated, that file does not exist). See TRAPS.md Trap #19 for the full
+  seeds cheat-sheet.
 - SB_TRACE_P180 noise in free_list_cl.py (38/304/333/342/415) is pre-existing
   leftover, SEPARATE cleanup ticket, out of scope.
 - Do NOT conflate with sw trap-squash rename fix.
