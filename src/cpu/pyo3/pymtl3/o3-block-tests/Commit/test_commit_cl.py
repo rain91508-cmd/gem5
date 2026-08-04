@@ -16,18 +16,19 @@ Test classes:
   - TestSMTArbitration: RoundRobin and OldestReady (Spec 2.4)
 """
 
+from o3.commit_cl import CommitStatus
+
 from .conftest import (
-    make_commit,
-    make_iew_req,
-    make_rob_resp,
-    make_head_inst,
-    make_fip_write,
     make_bc_in,
+    make_commit,
+    make_fault,
+    make_fip_write,
+    make_head_inst,
+    make_iew_req,
     make_phys_reg,
     make_reg_id,
-    make_fault,
+    make_rob_resp,
 )
-from o3.commit_cl import CommitStatus
 
 
 class TestConstructionAndReset:
@@ -70,8 +71,9 @@ class TestNormalCommit:
 
     def test_commit_single_instruction(self):
         h, c, rob, _, _, _ = make_commit()
-        head = make_head_inst(seqnum=10, pc=0x100, can_commit=True,
-                              executed=True, num_dests=0)
+        head = make_head_inst(
+            seqnum=10, pc=0x100, can_commit=True, executed=True, num_dests=0
+        )
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -85,10 +87,19 @@ class TestNormalCommit:
     def test_commit_multiple_up_to_width(self):
         h, c, rob, _, _, _ = make_commit()
         for sn in range(5):
-            head = make_head_inst(seqnum=sn, pc=0x100 + sn * 4,
-                                  can_commit=True, executed=True, num_dests=0)
-            resp = make_rob_resp(head_valid=True, head_ready=True,
-                                 head_inst=head, youngest_seqnum=[sn])
+            head = make_head_inst(
+                seqnum=sn,
+                pc=0x100 + sn * 4,
+                can_commit=True,
+                executed=True,
+                num_dests=0,
+            )
+            resp = make_rob_resp(
+                head_valid=True,
+                head_ready=True,
+                head_inst=head,
+                youngest_seqnum=[sn],
+            )
             resp.rob_head_valid_per_thread[0] = True
             resp.rob_head_ready_per_thread[0] = True
             c.rob_resp(resp)
@@ -102,11 +113,16 @@ class TestNormalCommit:
         arch_reg = make_reg_id(0, 5)
         phys_reg = make_phys_reg(0, 10, 10)
         prev_reg = make_phys_reg(0, 3, 3)
-        head = make_head_inst(seqnum=1, pc=0x100, can_commit=True,
-                              executed=True, num_dests=1,
-                              flat_dest_reg=[arch_reg],
-                              phys_dest_reg=[phys_reg],
-                              allocated_new=[True])
+        head = make_head_inst(
+            seqnum=1,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=1,
+            flat_dest_reg=[arch_reg],
+            phys_dest_reg=[phys_reg],
+            allocated_new=[True],
+        )
         # M6 Option B: RenameMap returns the OLD phys reg via
         # cmt_map_old_phys_reg[d].  Configure the mock so dest 0 maps to
         # prev_reg (the register being replaced).
@@ -126,11 +142,16 @@ class TestNormalCommit:
         arch_reg = make_reg_id(0, 5)
         phys_reg = make_phys_reg(0, 10, 10)
         prev_reg = make_phys_reg(0, 3, 3)
-        head = make_head_inst(seqnum=1, pc=0x100, can_commit=True,
-                              executed=True, num_dests=1,
-                              flat_dest_reg=[arch_reg],
-                              phys_dest_reg=[phys_reg],
-                              allocated_new=[True])
+        head = make_head_inst(
+            seqnum=1,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=1,
+            flat_dest_reg=[arch_reg],
+            phys_dest_reg=[phys_reg],
+            allocated_new=[True],
+        )
         # M6 Option B: RenameMap returns prev_reg as the OLD phys reg at
         # arch_reg.  Commit must push prev_reg to the FreeList.
         rmap.next_old_phys_reg = [prev_reg]
@@ -146,8 +167,9 @@ class TestNormalCommit:
 
     def test_commit_retires_rob_head(self):
         h, c, rob, _, _, _ = make_commit()
-        head = make_head_inst(seqnum=1, pc=0x100, can_commit=True,
-                              executed=True, num_dests=0)
+        head = make_head_inst(
+            seqnum=1, pc=0x100, can_commit=True, executed=True, num_dests=0
+        )
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -159,8 +181,9 @@ class TestNormalCommit:
 
     def test_commit_broadcasts_done_seqnum(self):
         h, c, _, _, _, _ = make_commit()
-        head = make_head_inst(seqnum=42, pc=0x100, can_commit=True,
-                              executed=True, num_dests=0)
+        head = make_head_inst(
+            seqnum=42, pc=0x100, can_commit=True, executed=True, num_dests=0
+        )
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -170,8 +193,14 @@ class TestNormalCommit:
 
     def test_commit_store_sets_committed_stores(self):
         h, c, _, _, _, _ = make_commit()
-        head = make_head_inst(seqnum=1, pc=0x100, can_commit=True,
-                              executed=True, num_dests=0, is_store=True)
+        head = make_head_inst(
+            seqnum=1,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=0,
+            is_store=True,
+        )
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -181,8 +210,9 @@ class TestNormalCommit:
 
     def test_commit_advances_pc(self):
         h, c, _, _, _, _ = make_commit()
-        head = make_head_inst(seqnum=1, pc=0x200, can_commit=True,
-                              executed=True, num_dests=0)
+        head = make_head_inst(
+            seqnum=1, pc=0x200, can_commit=True, executed=True, num_dests=0
+        )
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -192,8 +222,9 @@ class TestNormalCommit:
 
     def test_commit_no_dest_no_freelist_update(self):
         h, c, _, _, fl, _ = make_commit()
-        head = make_head_inst(seqnum=1, pc=0x100, can_commit=True,
-                              executed=True, num_dests=0)
+        head = make_head_inst(
+            seqnum=1, pc=0x100, can_commit=True, executed=True, num_dests=0
+        )
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -233,8 +264,14 @@ class TestNonSpeculative:
 
     def test_non_spec_broadcasts_seqnum(self):
         h, c, _, _, _, _ = make_commit()
-        head = make_head_inst(seqnum=20, pc=0x100, can_commit=False,
-                              executed=False, status=0, num_dests=0)
+        head = make_head_inst(
+            seqnum=20,
+            pc=0x100,
+            can_commit=False,
+            executed=False,
+            status=0,
+            num_dests=0,
+        )
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -243,23 +280,49 @@ class TestNonSpeculative:
         assert c.get_bc_non_spec_seqnum(0) == 20
 
     def test_non_spec_clears_can_commit(self):
+        """Fix 11 (commit e55ce6a059): rob_clear_can_commit was removed
+        from the non-speculative path because clearing can_commit on a
+        not-yet-executed head (already False) prevented WriteBack from
+        later setting it True, causing deadlock.
+
+        The release signal is now nonSpecInstReady (ADR 0008/0006),
+        fired directly to IEW (fans out to IQ + LSQ). Verify the new
+        behavior: nonSpecInstReady is fired with the head's seqnum,
+        and no rob_clear_can_commit request is issued.
+        """
         h, c, rob, _, _, _ = make_commit()
-        head = make_head_inst(seqnum=20, pc=0x100, can_commit=False,
-                              executed=False, status=0, num_dests=0)
+        head = make_head_inst(
+            seqnum=20,
+            pc=0x100,
+            can_commit=False,
+            executed=False,
+            status=0,
+            num_dests=0,
+        )
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
         c.rob_resp(resp)
         h.sim_tick()
-        req = rob.captured_reqs[-1]
-        assert req.rob_clear_can_commit_req == True
+        # Fix 11: rob_clear_can_commit is no longer issued.
+        for req in rob.captured_reqs:
+            assert not req.rob_clear_can_commit_req
+        # nonSpecInstReady is fired instead to release the instruction.
+        assert len(h.non_spec_mock.captured_seqnums) > 0
+        assert h.non_spec_mock.captured_seqnums[-1] == 20
 
     def test_non_spec_stalls_when_stores_pending(self):
         h, c, _, _, _, _ = make_commit()
         bc_in = make_bc_in(iew_has_stores_to_wb=[True])
         c.backward_ctrl_in(bc_in)
-        head = make_head_inst(seqnum=20, pc=0x100, can_commit=False,
-                              executed=False, status=0, num_dests=0)
+        head = make_head_inst(
+            seqnum=20,
+            pc=0x100,
+            can_commit=False,
+            executed=False,
+            status=0,
+            num_dests=0,
+        )
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -270,9 +333,15 @@ class TestNonSpeculative:
     def test_strictly_ordered_load_sets_bc_flag(self):
         """COMMIT-S1: strictly-ordered flag sets bc flag."""
         h, c, _, _, _, _ = make_commit()
-        head = make_head_inst(seqnum=5, pc=0x100, can_commit=False,
-                              executed=False, status=0, num_dests=0,
-                              strictly_ordered=True)
+        head = make_head_inst(
+            seqnum=5,
+            pc=0x100,
+            can_commit=False,
+            executed=False,
+            status=0,
+            num_dests=0,
+            strictly_ordered=True,
+        )
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -298,8 +367,14 @@ class TestFaultTrap:
         bc_in = make_bc_in(iew_has_stores_to_wb=[True])
         c.backward_ctrl_in(bc_in)
         fault = make_fault(fault_valid=True, fault_code=1)
-        head = make_head_inst(seqnum=5, pc=0x100, can_commit=True,
-                              executed=True, fault=fault, num_dests=0)
+        head = make_head_inst(
+            seqnum=5,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            fault=fault,
+            num_dests=0,
+        )
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -312,8 +387,14 @@ class TestFaultTrap:
     def test_fault_guard_met_triggers_trap(self):
         h, c, _, _, _, trap = make_commit()
         fault = make_fault(fault_valid=True, fault_code=1)
-        head = make_head_inst(seqnum=5, pc=0x100, can_commit=True,
-                              executed=True, fault=fault, num_dests=0)
+        head = make_head_inst(
+            seqnum=5,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            fault=fault,
+            num_dests=0,
+        )
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -325,8 +406,14 @@ class TestFaultTrap:
     def test_trap_sets_trap_pending(self):
         h, c, _, _, _, _ = make_commit()
         fault = make_fault(fault_valid=True, fault_code=1)
-        head = make_head_inst(seqnum=5, pc=0x100, can_commit=True,
-                              executed=True, fault=fault, num_dests=0)
+        head = make_head_inst(
+            seqnum=5,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            fault=fault,
+            num_dests=0,
+        )
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -338,16 +425,23 @@ class TestFaultTrap:
     def test_trap_fsm_to_rob_squashing(self):
         h, c, _, _, _, _ = make_commit()
         fault = make_fault(fault_valid=True, fault_code=1)
-        head = make_head_inst(seqnum=5, pc=0x100, can_commit=True,
-                              executed=True, fault=fault, num_dests=0)
+        head = make_head_inst(
+            seqnum=5,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            fault=fault,
+            num_dests=0,
+        )
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
         c.rob_resp(resp)
         h.sim_tick()
         assert c.get_commit_status(0) == CommitStatus.TrapPending
-        resp2 = make_rob_resp(head_valid=False, head_ready=False,
-                              is_empty=[True])
+        resp2 = make_rob_resp(
+            head_valid=False, head_ready=False, is_empty=[True]
+        )
         c.rob_resp(resp2)
         h.sim_tick()
         assert c.get_commit_status(0) == CommitStatus.ROBSquashing
@@ -362,8 +456,14 @@ class TestFaultTrap:
         """
         h, c, _, _, _, _ = make_commit(trap_latency=3)
         fault = make_fault(fault_valid=True, fault_code=1)
-        head = make_head_inst(seqnum=5, pc=0x100, can_commit=True,
-                              executed=True, fault=fault, num_dests=0)
+        head = make_head_inst(
+            seqnum=5,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            fault=fault,
+            num_dests=0,
+        )
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -397,8 +497,14 @@ class TestFaultTrap:
         """Trap critical section sets noSquashFromTC flag (Spec 3.6)."""
         h, c, _, _, _, _ = make_commit()
         fault = make_fault(fault_valid=True, fault_code=1)
-        head = make_head_inst(seqnum=5, pc=0x100, can_commit=True,
-                              executed=True, fault=fault, num_dests=0)
+        head = make_head_inst(
+            seqnum=5,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            fault=fault,
+            num_dests=0,
+        )
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -451,11 +557,18 @@ class TestIEWSquash:
         h, c, _, _, _, _ = make_commit()
         c.rob_resp(make_rob_resp(youngest_seqnum=[100]))
         from o3.interfaces.iew_commit_ifc import IEWCommitMispredictInst
+
         mp = IEWCommitMispredictInst(
             ic_misp_inst_seqnum=50, ic_misp_inst_tid=0, ic_misp_inst_pc=0x100
         )
-        iew = make_iew_req(squash=True, tid=0, seqnum=50, next_pc=0x200,
-                           branch_taken=True, mispredict_inst=mp)
+        iew = make_iew_req(
+            squash=True,
+            tid=0,
+            seqnum=50,
+            next_pc=0x200,
+            branch_taken=True,
+            mispredict_inst=mp,
+        )
         c.iew_from(iew)
         h.sim_tick()
         mi = c.get_bc_mispredict_inst(0)
@@ -474,7 +587,7 @@ class TestSquashAfter:
     def test_squash_after_phase2_squashes(self):
         """SquashAfter mechanism exists (accessor available)."""
         h, c, _, _, _, _ = make_commit()
-        assert hasattr(c, 'get_squash_after_seqnum')
+        assert hasattr(c, "get_squash_after_seqnum")
 
     def test_squash_after_phase1_sets_pending(self):
         """Committing a serialize_after instruction sets SquashAfterPending.
@@ -483,11 +596,20 @@ class TestSquashAfter:
         to trigger the Phase 1 transition in the commit logic.
         """
         h, c, _, _, _, _ = make_commit()
-        head = make_head_inst(seqnum=10, pc=0x100, can_commit=True,
-                              executed=True, num_dests=0,
-                              serialize_after=True)
-        resp = make_rob_resp(head_valid=True, head_ready=True,
-                             head_inst=head, youngest_seqnum=[10])
+        head = make_head_inst(
+            seqnum=10,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=0,
+            serialize_after=True,
+        )
+        resp = make_rob_resp(
+            head_valid=True,
+            head_ready=True,
+            head_inst=head,
+            youngest_seqnum=[10],
+        )
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
         c.rob_resp(resp)
@@ -499,19 +621,29 @@ class TestSquashAfter:
     def test_squash_after_phase2_initiates_squash(self):
         """After Phase 1, the next cycle initiates Phase 2 squash."""
         h, c, _, _, _, _ = make_commit()
-        head = make_head_inst(seqnum=10, pc=0x100, can_commit=True,
-                              executed=True, num_dests=0,
-                              serialize_after=True)
-        resp = make_rob_resp(head_valid=True, head_ready=True,
-                             head_inst=head, youngest_seqnum=[10])
+        head = make_head_inst(
+            seqnum=10,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=0,
+            serialize_after=True,
+        )
+        resp = make_rob_resp(
+            head_valid=True,
+            head_ready=True,
+            head_inst=head,
+            youngest_seqnum=[10],
+        )
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
         c.rob_resp(resp)
         h.sim_tick()
         assert c.get_commit_status(0) == CommitStatus.SquashAfterPending
         # Phase 2: next cycle triggers squash
-        resp2 = make_rob_resp(head_valid=False, head_ready=False,
-                              is_empty=[True])
+        resp2 = make_rob_resp(
+            head_valid=False, head_ready=False, is_empty=[True]
+        )
         c.rob_resp(resp2)
         h.sim_tick()
         assert c.get_commit_status(0) == CommitStatus.ROBSquashing
@@ -523,14 +655,22 @@ class TestEmptyROB:
 
     def test_empty_rob_four_way_conjunction(self):
         h, c, _, _, _, _ = make_commit()
-        resp = make_rob_resp(head_valid=False, head_ready=False,
-                             is_empty=[True], entries_changed=[True],
-                             free_entries=[16])
+        resp = make_rob_resp(
+            head_valid=False,
+            head_ready=False,
+            is_empty=[True],
+            entries_changed=[True],
+            free_entries=[16],
+        )
         c.rob_resp(resp)
         h.sim_tick()
-        resp2 = make_rob_resp(head_valid=False, head_ready=False,
-                              is_empty=[True], entries_changed=[False],
-                              free_entries=[16])
+        resp2 = make_rob_resp(
+            head_valid=False,
+            head_ready=False,
+            is_empty=[True],
+            entries_changed=[False],
+            free_entries=[16],
+        )
         c.rob_resp(resp2)
         h.sim_tick()
         assert c.get_bc_rob_empty(0) == True
@@ -553,8 +693,12 @@ class TestFIPDrain:
         fip_req = make_fip_write([True], [phys_reg], thread=0)
         c.fip_write(fip_req)
         h.sim_tick()
-        resp = make_rob_resp(head_valid=False, head_ready=False,
-                             is_empty=[True], free_entries=[16])
+        resp = make_rob_resp(
+            head_valid=False,
+            head_ready=False,
+            is_empty=[True],
+            free_entries=[16],
+        )
         c.rob_resp(resp)
         h.sim_tick()
         assert len(fl.captured_reqs) > 0
@@ -570,11 +714,16 @@ class TestFIPDrain:
         arch_reg = make_reg_id(0, 5)
         phys_reg = make_phys_reg(0, 10, 10)
         prev_reg = make_phys_reg(0, 3, 3)
-        head = make_head_inst(seqnum=1, pc=0x100, can_commit=True,
-                              executed=True, num_dests=1,
-                              flat_dest_reg=[arch_reg],
-                              phys_dest_reg=[phys_reg],
-                              allocated_new=[True])
+        head = make_head_inst(
+            seqnum=1,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=1,
+            flat_dest_reg=[arch_reg],
+            phys_dest_reg=[phys_reg],
+            allocated_new=[True],
+        )
         # M6 Option B: RenameMap returns prev_reg as the OLD phys reg.
         rmap.next_old_phys_reg = [prev_reg]
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
@@ -601,8 +750,9 @@ class TestBackwardBus:
 
     def test_bc_done_seqnum(self):
         h, c, _, _, _, _ = make_commit()
-        head = make_head_inst(seqnum=77, pc=0x100, can_commit=True,
-                              executed=True, num_dests=0)
+        head = make_head_inst(
+            seqnum=77, pc=0x100, can_commit=True, executed=True, num_dests=0
+        )
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -612,8 +762,9 @@ class TestBackwardBus:
 
     def test_bc_free_rob_entries(self):
         h, c, _, _, _, _ = make_commit()
-        resp = make_rob_resp(head_valid=False, head_ready=False,
-                             free_entries=[42])
+        resp = make_rob_resp(
+            head_valid=False, head_ready=False, free_entries=[42]
+        )
         c.rob_resp(resp)
         h.sim_tick()
         assert c.get_bc_free_rob_entries(0) == 42
@@ -623,14 +774,26 @@ class TestSMTArbitration:
     """Spec Section 2.4: SMT commit arbitration."""
 
     def test_round_robin_selection(self):
-        h, c, _, _, _, _ = make_commit(max_threads=2,
-                                       commit_policy="RoundRobin")
-        head0 = make_head_inst(seqnum=1, pc=0x100, can_commit=True,
-                               executed=True, num_dests=0, tid=0)
-        resp = make_rob_resp(head_valid=True, head_ready=True,
-                             head_inst=head0, max_threads=2,
-                             free_entries=[16, 16], is_empty=[False, True],
-                             youngest_seqnum=[1, 0])
+        h, c, _, _, _, _ = make_commit(
+            max_threads=2, commit_policy="RoundRobin"
+        )
+        head0 = make_head_inst(
+            seqnum=1,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=0,
+            tid=0,
+        )
+        resp = make_rob_resp(
+            head_valid=True,
+            head_ready=True,
+            head_inst=head0,
+            max_threads=2,
+            free_entries=[16, 16],
+            is_empty=[False, True],
+            youngest_seqnum=[1, 0],
+        )
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
         resp.rob_head_valid_per_thread[1] = False
@@ -640,14 +803,26 @@ class TestSMTArbitration:
         assert c.get_selected_thread() == 0
 
     def test_oldest_ready_selection(self):
-        h, c, _, _, _, _ = make_commit(max_threads=2,
-                                       commit_policy="OldestReady")
-        head1 = make_head_inst(seqnum=5, pc=0x100, can_commit=True,
-                               executed=True, num_dests=0, tid=1)
-        resp = make_rob_resp(head_valid=True, head_ready=True,
-                             head_inst=head1, max_threads=2,
-                             free_entries=[16, 16], is_empty=[False, False],
-                             youngest_seqnum=[10, 5])
+        h, c, _, _, _, _ = make_commit(
+            max_threads=2, commit_policy="OldestReady"
+        )
+        head1 = make_head_inst(
+            seqnum=5,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=0,
+            tid=1,
+        )
+        resp = make_rob_resp(
+            head_valid=True,
+            head_ready=True,
+            head_inst=head1,
+            max_threads=2,
+            free_entries=[16, 16],
+            is_empty=[False, False],
+            youngest_seqnum=[10, 5],
+        )
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
         resp.rob_head_valid_per_thread[1] = True
@@ -771,12 +946,17 @@ class TestADR0005M6OptionB:
         h, c, _, rmap, fl, _ = make_commit()
         arch_reg = make_reg_id(0, 5)
         new_phys = make_phys_reg(0, 10, 10)  # the new phys reg
-        old_phys = make_phys_reg(0, 3, 3)    # the prev phys reg
-        head = make_head_inst(seqnum=1, pc=0x100, can_commit=True,
-                              executed=True, num_dests=1,
-                              flat_dest_reg=[arch_reg],
-                              phys_dest_reg=[new_phys],
-                              allocated_new=[True])
+        old_phys = make_phys_reg(0, 3, 3)  # the prev phys reg
+        head = make_head_inst(
+            seqnum=1,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=1,
+            flat_dest_reg=[arch_reg],
+            phys_dest_reg=[new_phys],
+            allocated_new=[True],
+        )
         # RenameMap returns old_phys as the OLD phys reg at arch_reg.
         rmap.next_old_phys_reg = [old_phys]
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
@@ -808,11 +988,16 @@ class TestADR0005M6OptionB:
         h, c, _, rmap, fl, _ = make_commit()
         arch_reg = make_reg_id(0, 5)
         phys_reg = make_phys_reg(0, 10, 10)
-        head = make_head_inst(seqnum=1, pc=0x100, can_commit=True,
-                              executed=True, num_dests=1,
-                              flat_dest_reg=[arch_reg],
-                              phys_dest_reg=[phys_reg],
-                              allocated_new=[False])  # pinned reuse
+        head = make_head_inst(
+            seqnum=1,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=1,
+            flat_dest_reg=[arch_reg],
+            phys_dest_reg=[phys_reg],
+            allocated_new=[False],
+        )  # pinned reuse
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -882,11 +1067,16 @@ class TestADR0005M6OptionB:
         arch_reg = make_reg_id(0, 5)
         new_phys = make_phys_reg(0, 10, 10)
         old_phys = make_phys_reg(0, 3, 3)
-        head = make_head_inst(seqnum=1, pc=0x100, can_commit=True,
-                              executed=True, num_dests=1,
-                              flat_dest_reg=[arch_reg],
-                              phys_dest_reg=[new_phys],
-                              allocated_new=[True])
+        head = make_head_inst(
+            seqnum=1,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=1,
+            flat_dest_reg=[arch_reg],
+            phys_dest_reg=[new_phys],
+            allocated_new=[True],
+        )
         rmap.next_old_phys_reg = [old_phys]
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
@@ -905,9 +1095,8 @@ class TestADR0005M6OptionB:
         # Commit free (old_phys) must come before FIP free (fip_reg).
         assert old_phys.flat_index in freed_indices
         assert fip_reg.flat_index in freed_indices
-        assert (
-            freed_indices.index(old_phys.flat_index)
-            < freed_indices.index(fip_reg.flat_index)
+        assert freed_indices.index(old_phys.flat_index) < freed_indices.index(
+            fip_reg.flat_index
         )
 
 
@@ -922,8 +1111,14 @@ class TestADR0005BugFixes:
         """
         h, c, _, _, _, _ = make_commit(trap_latency=2)
         fault = make_fault(fault_valid=True, fault_code=1)
-        head = make_head_inst(seqnum=5, pc=0x100, can_commit=True,
-                              executed=True, fault=fault, num_dests=0)
+        head = make_head_inst(
+            seqnum=5,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            fault=fault,
+            num_dests=0,
+        )
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -954,8 +1149,14 @@ class TestADR0005BugFixes:
         """
         h, c, _, _, _, _ = make_commit(trap_latency=1)
         fault = make_fault(fault_valid=True, fault_code=1)
-        head = make_head_inst(seqnum=5, pc=0x100, can_commit=True,
-                              executed=True, fault=fault, num_dests=0)
+        head = make_head_inst(
+            seqnum=5,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            fault=fault,
+            num_dests=0,
+        )
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -983,8 +1184,14 @@ class TestADR0005BugFixes:
         """
         h, c, _, _, _, trap = make_commit(trap_latency=1)
         # robhi_status==3 → noCapableFU MCE path (CL-model convention).
-        head = make_head_inst(seqnum=5, pc=0x100, can_commit=True,
-                              executed=True, num_dests=0, status=3)
+        head = make_head_inst(
+            seqnum=5,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=0,
+            status=3,
+        )
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -1010,10 +1217,12 @@ class TestADR0005BugFixes:
         """
         h, c, rob, _, _, _ = make_commit()
         # Cycle 1: commit instruction at seqnum=1.
-        head1 = make_head_inst(seqnum=1, pc=0x100, can_commit=True,
-                               executed=True, num_dests=0)
-        resp1 = make_rob_resp(head_valid=True, head_ready=True,
-                              head_inst=head1)
+        head1 = make_head_inst(
+            seqnum=1, pc=0x100, can_commit=True, executed=True, num_dests=0
+        )
+        resp1 = make_rob_resp(
+            head_valid=True, head_ready=True, head_inst=head1
+        )
         resp1.rob_head_valid_per_thread[0] = True
         resp1.rob_head_ready_per_thread[0] = True
         c.rob_resp(resp1)
@@ -1025,10 +1234,12 @@ class TestADR0005BugFixes:
         assert c.get_last_committed_seqnum(0) == 1
         # Cycle 2: ROB now exposes the successor (seqnum=2).  No ack
         # pulse — Commit observes the successor via rob_head_inst.
-        head2 = make_head_inst(seqnum=2, pc=0x104, can_commit=True,
-                               executed=True, num_dests=0)
-        resp2 = make_rob_resp(head_valid=True, head_ready=True,
-                              head_inst=head2)
+        head2 = make_head_inst(
+            seqnum=2, pc=0x104, can_commit=True, executed=True, num_dests=0
+        )
+        resp2 = make_rob_resp(
+            head_valid=True, head_ready=True, head_inst=head2
+        )
         resp2.rob_head_valid_per_thread[0] = True
         resp2.rob_head_ready_per_thread[0] = True
         c.rob_resp(resp2)
@@ -1077,8 +1288,12 @@ class TestDedicatedFlagsCOMMIT_S1_S3:
 
         h, c, _, _, _, _ = make_commit()
         head = ROBHeadInst(
-            robhi_seqnum=5, robhi_pc=0x100, robhi_can_commit=False,
-            robhi_status=0, robhi_executed=False, robhi_num_dests=0,
+            robhi_seqnum=5,
+            robhi_pc=0x100,
+            robhi_can_commit=False,
+            robhi_status=0,
+            robhi_executed=False,
+            robhi_num_dests=0,
             robhi_is_store=False,
             robhi_strictly_ordered=True,
             robhi_fault=FaultInfo(),
@@ -1103,14 +1318,22 @@ class TestDedicatedFlagsCOMMIT_S1_S3:
 
         h, c, _, _, _, _ = make_commit()
         head = ROBHeadInst(
-            robhi_seqnum=10, robhi_pc=0x100, robhi_can_commit=True,
-            robhi_status=1, robhi_executed=True, robhi_num_dests=0,
+            robhi_seqnum=10,
+            robhi_pc=0x100,
+            robhi_can_commit=True,
+            robhi_status=1,
+            robhi_executed=True,
+            robhi_num_dests=0,
             robhi_is_store=False,
             robhi_serialize_after=True,
             robhi_fault=FaultInfo(),
         )
-        resp = make_rob_resp(head_valid=True, head_ready=True,
-                             head_inst=head, youngest_seqnum=[10])
+        resp = make_rob_resp(
+            head_valid=True,
+            head_ready=True,
+            head_inst=head,
+            youngest_seqnum=[10],
+        )
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
         c.rob_resp(resp)
@@ -1130,8 +1353,12 @@ class TestDedicatedFlagsCOMMIT_S1_S3:
 
         h, c, _, _, _, _ = make_commit()
         head = ROBHeadInst(
-            robhi_seqnum=5, robhi_pc=0x100, robhi_can_commit=False,
-            robhi_status=0, robhi_executed=False, robhi_num_dests=0,
+            robhi_seqnum=5,
+            robhi_pc=0x100,
+            robhi_can_commit=False,
+            robhi_status=0,
+            robhi_executed=False,
+            robhi_num_dests=0,
             robhi_is_store=True,
             robhi_strictly_ordered=False,
             robhi_fault=FaultInfo(),
@@ -1154,14 +1381,22 @@ class TestDedicatedFlagsCOMMIT_S1_S3:
 
         h, c, _, _, _, _ = make_commit()
         head = ROBHeadInst(
-            robhi_seqnum=10, robhi_pc=0x100, robhi_can_commit=True,
-            robhi_status=1, robhi_executed=True, robhi_num_dests=0,
+            robhi_seqnum=10,
+            robhi_pc=0x100,
+            robhi_can_commit=True,
+            robhi_status=1,
+            robhi_executed=True,
+            robhi_num_dests=0,
             robhi_is_store=True,
             robhi_serialize_after=False,
             robhi_fault=FaultInfo(),
         )
-        resp = make_rob_resp(head_valid=True, head_ready=True,
-                             head_inst=head, youngest_seqnum=[10])
+        resp = make_rob_resp(
+            head_valid=True,
+            head_ready=True,
+            head_inst=head,
+            youngest_seqnum=[10],
+        )
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
         c.rob_resp(resp)

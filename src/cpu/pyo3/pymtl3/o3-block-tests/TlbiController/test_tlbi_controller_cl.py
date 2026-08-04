@@ -4,16 +4,25 @@ TDD RED phase: all tests written before implementation. The block under
 test (o3.tlbi_controller_cl.TlbiControllerCL) does not exist yet, so every
 test fails at import time.
 """
-import os, sys
+
+import os
+import sys
+
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_tlbi_controller
-from pymtl3 import Component, DefaultPassGroup
-from o3.interfaces.lsq_dcache_ifc import LoadDCacheResp, VAProbeResp
-
+from o3.interfaces.lsq_dcache_ifc import (
+    LoadDCacheResp,
+    VAProbeResp,
+)
+from pymtl3 import (
+    Component,
+    DefaultPassGroup,
+)
 
 # ---------------------------------------------------------------------------
 # Unit tests — TlbiControllerCL in isolation (CallerIfcCLs mocked)
 # ---------------------------------------------------------------------------
+
 
 class TestTlbiReq:
     """Step 1-2: tlbi_req callee buffers to pending; @update_ff commits."""
@@ -188,6 +197,7 @@ class TestMultipleTids:
 # Integration test — real LSQ wired to the controller
 # ---------------------------------------------------------------------------
 
+
 def _mock_lsq_externals(lsq):
     """Mock LSQ external CallerIfcCLs that are not under test.
 
@@ -232,8 +242,8 @@ class TestIntegrationWithLSQ:
         lsq.tlbi_sync_comp //= controller.lsq_tlbi_sync_comp. Insert a load,
         give it a valid PA (bypassing mocked DTLB), call controller.tlbi_req(0),
         tick until controller fires tlbi_complete(0)."""
-        from o3.tlbi_controller_cl import TlbiControllerCL
         from o3.lsq_parent_cl import LSQParentCL
+        from o3.tlbi_controller_cl import TlbiControllerCL
 
         # Build a parent harness that wires the two blocks together.
         class _Harness(Component):
@@ -263,12 +273,14 @@ class TestIntegrationWithLSQ:
         #    LSQParent/test_lsq_parent_cl.py TestLLSCWiring).
         lq_idx = lsq.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
         lsq.execute_load(lq_idx, vaddr=0x2000, tid=0)
-        harness.sim_tick(); harness.sim_tick()  # insert processed
+        harness.sim_tick()
+        harness.sim_tick()  # insert processed
         lsq.lq_core.set_phys_addr(idx=0, phys_addr=0x1000)
-        harness.sim_tick(); harness.sim_tick()  # set_phys_addr -> translated
-        assert lsq.lq_core.state_lq[0]["eff_addr_valid"] is True, (
-            "load entry should have a valid PA before TLBI"
-        )
+        harness.sim_tick()
+        harness.sim_tick()  # set_phys_addr -> translated
+        assert (
+            lsq.lq_core.state_lq[0]["eff_addr_valid"] is True
+        ), "load entry should have a valid PA before TLBI"
 
         # 2. Commit an SFENCE.VMA -> controller.tlbi_req(0).
         ctrl.tlbi_req(0)
@@ -278,13 +290,18 @@ class TestIntegrationWithLSQ:
         harness.sim_tick()  # LSQ forwards tlbi_inv, marks stale, re-translates
 
         # Simulate re-translation completing (DTLB hit).
-        lsq.translate_result(tag=0, paddr=0x1500, fault=0,
-                             l1_hit=False, l1_data=0)
-        harness.sim_tick(); harness.sim_tick()  # set_phys_addr -> translated
+        lsq.translate_result(
+            tag=0, paddr=0x1500, fault=0, l1_hit=False, l1_data=0
+        )
+        harness.sim_tick()
+        harness.sim_tick()  # set_phys_addr -> translated
 
         # D-Cache response clears the stale flag.
-        lsq.lq_core.dcache_resp(LoadDCacheResp(idx=0, is_frag1=False, data=0xBEEF, fault=0))
-        harness.sim_tick(); harness.sim_tick()
+        lsq.lq_core.dcache_resp(
+            LoadDCacheResp(idx=0, is_frag1=False, data=0xBEEF, fault=0)
+        )
+        harness.sim_tick()
+        harness.sim_tick()
 
         # 4. Tick until the controller fires tlbi_complete(0).
         for _ in range(10):
@@ -292,10 +309,14 @@ class TestIntegrationWithLSQ:
             if len(complete_calls) >= 1:
                 break
 
-        assert len(complete_calls) >= 1, (
-            "controller never fired tlbi_complete(0)"
-        )
+        assert (
+            len(complete_calls) >= 1
+        ), "controller never fired tlbi_complete(0)"
         assert complete_calls[0][0] == 0  # tid=0
         # Controller state cleared after completion.
+        # up_once_barrier sets pending_complete when tlbi_complete fires;
+        # up_ff_commit_req clears state_* in the NEXT tick.  Add one more
+        # tick to let the @update_ff commit the state clearing.
+        harness.sim_tick()
         assert ctrl.state_tlbi_in_flight[0] is False
         assert ctrl.state_inv_sent[0] is False

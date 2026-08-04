@@ -17,6 +17,7 @@ from conftest import (
     drive_bc_iew_squash,
     drive_stalls_drain,
     make_iew,
+    mock_sre_squash,
 )
 from o3.interfaces.fu_complete_ifc import (
     FUCompleteBundle,
@@ -1787,10 +1788,13 @@ class TestE2EIcSquashFunctional:
     on WriteBack and pending_ic_squash_seqnum on the IEW parent. IQ and
     LSQ entry-level squash effects are not verified.
 
-    IQ squash behavior (IntIQCL): lazy invalidation via state_squash_boundary.
-    Entries are NOT removed from state_entries; instead, at issue time,
-    entries with seqnum > boundary are issued with squashed=True. The
-    boundary is set by up_commit (@update_ff) from pending_squash[tid].
+    IQ squash behavior (IntIQCL, ADR 0034): lazy invalidation via the
+    SRE (Squash Range Entry) state machine.  Entries are NOT removed
+    from state_entries; instead, at issue time, entries whose SRE is in
+    SQUASHING state (2) with seqnum > boundary are issued with
+    squashed=True.  The SRE shadow is distributed by the IQ parent's
+    up_distribute_sre_shadow, which queries rob_sre_query (mocked in
+    standalone IEW tests via mock_sre_squash).
 
     LSQ squash behavior (LSQParentCL): eager invalidation. The squash walk
     in up_process (@update_once) calls lq_squash_entry(idx) for entries
@@ -1805,8 +1809,13 @@ class TestE2EIcSquashFunctional:
     def test_ic_squash_clears_iq_entries(self):
         """Insert an IntALU instruction (seqnum=51), then squash with
         boundary=50. Verify:
-        - IQ state_squash_boundary[0] == 50 (squash received)
         - Entry is issued with squashed=True (functional lazy squash)
+
+        ADR 0034: IQ squash detection is via the SRE state machine, not
+        the removed per-cluster state_squash_boundary array.  The SRE
+        shadow is distributed by mock_sre_squash (mocks rob_sre_query)
+        so the IQ's up_process detects seqnum=51 > boundary=50 and
+        issues with squashed=True.
 
         Pure E2E (2026-07-13): uses IsNonSpeculative=True to block issue
         until the squash boundary is set, then scheduleNonSpec(51) releases
@@ -1875,16 +1884,16 @@ class TestE2EIcSquashFunctional:
             "scheduleNonSpec releases it)"
         )
 
-        # Squash with boundary=50 (entries with seqnum > 50 are squashed)
+        # Squash with boundary=50 (entries with seqnum > 50 are squashed).
+        # ADR 0034: IQ squash detection is via the SRE state machine.
+        # mock_sre_squash installs rob_sre_query so up_distribute_sre_shadow
+        # distributes the SQUASHING shadow (state=2, boundary=50) to all
+        # cluster IQs.  drive_bc_iew_squash still fires bc_iew_squash for
+        # WriteBack/LSQ/FUPool/ReadOperand squash fan-out.
+        mock_sre_squash(dut, 0, 50)
         drive_bc_iew_squash(dut, 0, 50)
-        dut.sim_tick()  # up_control → ic_squash_iq → pending_squash[0]=50
-        dut.sim_tick()  # IQ up_commit → state_squash_boundary[0]=50
-
-        # Verify squash boundary is set (IQ lazy invalidation marker)
-        assert dut.iq.int_iq.state_squash_boundary[0] == 50, (
-            f"IQ state_squash_boundary should be 50 after squash, "
-            f"got {dut.iq.int_iq.state_squash_boundary[0]}"
-        )
+        dut.sim_tick()  # up_control + up_distribute_sre_shadow
+        dut.sim_tick()  # SRE shadow committed to state_sre_shadow
 
         # Release the non-speculative block via external interface.
         # scheduleNonSpec sets pending_non_spec_release on IntIQCL.
@@ -2158,11 +2167,14 @@ class TestE2EVectorCluster:
         dut.sim_tick()  # Dispatch → IQ
 
         # VectorIQ should have the entry (or pending insert)
-        vector_iq_has_entry = len(dut.iq.vector_iq.pending_inserts) > 0 or any(
-            getattr(e, "valid", False) for e in dut.iq.vector_iq.state_entries
+        vector_iq_has_entry = (
+            dut.iq.vector_iq.pending_inserts_count > 0
+            or any(
+                e.get("valid", False) for e in dut.iq.vector_iq.state_entries
+            )
         )
-        int_iq_has_entry = len(dut.iq.int_iq.pending_inserts) > 0 or any(
-            getattr(e, "valid", False) for e in dut.iq.int_iq.state_entries
+        int_iq_has_entry = dut.iq.int_iq.pending_inserts_count > 0 or any(
+            e.get("valid", False) for e in dut.iq.int_iq.state_entries
         )
         assert vector_iq_has_entry, "VEC_ op_class did not route to VectorIQ"
         assert (
@@ -2221,8 +2233,8 @@ class TestE2EMemLoadPath:
         # MemIQ entry is consumed quickly (issued to ReadOperandMem as soon
         # as sources are ready). Verify routing by checking IntIQ has no
         # entry (LSU_ must not route to IntIQ).
-        int_iq_has_entry = len(dut.iq.int_iq.pending_inserts) > 0 or any(
-            getattr(e, "valid", False) for e in dut.iq.int_iq.state_entries
+        int_iq_has_entry = dut.iq.int_iq.pending_inserts_count > 0 or any(
+            e.get("valid", False) for e in dut.iq.int_iq.state_entries
         )
         assert not int_iq_has_entry, "Load incorrectly routed to IntIQ"
 
@@ -2248,8 +2260,8 @@ class TestE2EMemLoadPath:
         dut.rename_to_iew(req)
         dut.sim_tick()
 
-        int_iq_has_entry = len(dut.iq.int_iq.pending_inserts) > 0 or any(
-            getattr(e, "valid", False) for e in dut.iq.int_iq.state_entries
+        int_iq_has_entry = dut.iq.int_iq.pending_inserts_count > 0 or any(
+            e.get("valid", False) for e in dut.iq.int_iq.state_entries
         )
         assert (
             not int_iq_has_entry
@@ -2303,8 +2315,8 @@ class TestE2EStorePath:
 
         # MemIQ entry is consumed quickly. Verify routing by checking
         # IntIQ has no entry (LSU_ must not route to IntIQ).
-        int_iq_has_entry = len(dut.iq.int_iq.pending_inserts) > 0 or any(
-            getattr(e, "valid", False) for e in dut.iq.int_iq.state_entries
+        int_iq_has_entry = dut.iq.int_iq.pending_inserts_count > 0 or any(
+            e.get("valid", False) for e in dut.iq.int_iq.state_entries
         )
         assert not int_iq_has_entry, "Store incorrectly routed to IntIQ"
 
@@ -2349,8 +2361,8 @@ class TestInterSubBlockInterfaces:
         dut.sim_tick()
 
         # IntIQ should have pending_inserts (batched, ADR 0033) or a valid entry
-        assert len(dut.iq.int_iq.pending_inserts) > 0 or any(
-            getattr(e, "valid", False) for e in dut.iq.int_iq.state_entries
+        assert dut.iq.int_iq.pending_inserts_count > 0 or any(
+            e.get("valid", False) for e in dut.iq.int_iq.state_entries
         ), "dispatch.iq_dispatch → iq.iq_dispatch wire broken"
 
     def test_dispatch_to_lsq_insert_load_wire(self):
@@ -2596,7 +2608,7 @@ class TestInterSubBlockInterfaces:
 
         # WriteBack should have received the completion
         assert (
-            len(dut.write_back.pending_completion_inserts) > 0
+            len(dut.write_back._state_pending_completion_inserts) > 0
             or dut.write_back.state_completion_buf[0].valid
         ), "fu_pool.fu_complete → write_back.fu_complete wire broken"
 
@@ -4308,28 +4320,39 @@ class TestE2EPureMemViolationToCommit:
     """
 
     def test_mem_violation_fires_iew_to_commit(self):
-        """Set up LQ entry[0] with PA=0x1000 (in-flight load, seqnum=5,
-        pc=0x2000) + pending_violation (store PA=0x1000, seqnum=10,
+        """Set up LQ entry[0] with PA=0x1000 (in-flight load, seqnum=10,
+        pc=0x2000) + pending_violation (store PA=0x1000, seqnum=5,
         pc=0x3000). Tick once. Assert iew_to_commit fires with:
         - ic_squash[0] = True
-        - ic_squash_seqnum[0] = 5 (load seqnum — squash younger than load)
+        - ic_squash_seqnum[0] = 10 (load seqnum — squash load and younger)
         - ic_next_pc[0] = 0x2000 (load PC — re-fetch from load onwards)
-        - ic_include_squash_inst[0] = False (keep load, squash younger)
+        - ic_include_squash_inst[0] = True (include load in squash —
+          re-fetch from load PC so forward_query can supply store data
+          on re-execution; matches gem5 iew.cc:516 "Must include the
+          memory violator in the squash" + commit.cc:812-814 which does
+          squashed_inst-- when includeSquashInst is true)
         - ic_mispredict_inst = [] (not a branch mispredict)
         - ic_branch_taken[0] = False
+
+        Violation semantics (LQCoreCL §3.3): an OLDER store (seqnum=5)
+        has its PA resolved; a YOUNGER load (seqnum=10) already executed
+        with stale data.  The violation_check requires
+        ``entry.seqnum > store_seqnum`` (load is younger than store), so
+        the load/store seqnums must NOT be swapped.
         """
         dut = make_iew()
 
         # --- One-time initial state setup (strict bar: allowed) ---
 
         # LQ entry[0]: in-flight load (translated, not completed)
+        # Load is YOUNGER (seqnum=10) than the store (seqnum=5).
         lq = dut.lsq.lq_core.state_lq[0]
         lq["valid"] = True
         lq["eff_addr_valid"] = True
         lq["completed"] = False
         lq["phys_addr"] = 0x1000
         lq["size"] = 4
-        lq["seqnum"] = 5
+        lq["seqnum"] = 10
         lq["pc"] = 0x2000
         lq["tid"] = 0
         lq["fsm"] = "translated"
@@ -4340,14 +4363,15 @@ class TestE2EPureMemViolationToCommit:
         dut.lsq.lq_core.state_lq_count[0] = 1
 
         # pending_violation: simulates violation_check being called by SQ
-        # with a store whose PA overlaps the in-flight load.
+        # with an OLDER store (seqnum=5) whose PA overlaps the in-flight
+        # YOUNGER load (seqnum=10).
         # pending_violation_processed=False so @update_ff does NOT clear
         # pending_violation before up_process (@update_once) reads it.
         dut.lsq.lq_core.pending_violation = True
         dut.lsq.lq_core.pending_violation_store_pa = 0x1000
         dut.lsq.lq_core.pending_violation_store_size = 4
         dut.lsq.lq_core.pending_violation_lq_head = 0
-        dut.lsq.lq_core.pending_violation_store_seq = 10
+        dut.lsq.lq_core.pending_violation_store_seq = 5
         dut.lsq.lq_core.pending_violation_store_pc = 0x3000
         dut.lsq.lq_core.pending_violation_tid = 0
         dut.lsq.lq_core.pending_violation_processed = False
@@ -4373,9 +4397,9 @@ class TestE2EPureMemViolationToCommit:
             req.ic_squash[0] is True
         ), f"ic_squash[0]: expected True, got {req.ic_squash[0]}"
 
-        # ic_squash_seqnum[0] = 5 (load seqnum)
-        assert req.ic_squash_seqnum[0] == 5, (
-            f"ic_squash_seqnum[0]: expected 5 (load seqnum), "
+        # ic_squash_seqnum[0] = 10 (load seqnum)
+        assert req.ic_squash_seqnum[0] == 10, (
+            f"ic_squash_seqnum[0]: expected 10 (load seqnum), "
             f"got {req.ic_squash_seqnum[0]}"
         )
 
@@ -4385,10 +4409,13 @@ class TestE2EPureMemViolationToCommit:
             f"got {hex(req.ic_next_pc[0])}"
         )
 
-        # ic_include_squash_inst[0] = False (keep load, squash younger)
-        assert req.ic_include_squash_inst[0] is False, (
-            f"ic_include_squash_inst[0]: expected False, "
-            f"got {req.ic_include_squash_inst[0]}"
+        # ic_include_squash_inst[0] = True (include load in squash —
+        # matches gem5 iew.cc:516 "Must include the memory violator in
+        # the squash"; load is re-fetched so forward_query can supply
+        # store data on re-execution)
+        assert req.ic_include_squash_inst[0] is True, (
+            f"ic_include_squash_inst[0]: expected True (include load in "
+            f"squash), got {req.ic_include_squash_inst[0]}"
         )
 
         # ic_mispredict_inst = [] (not a branch mispredict)
@@ -4401,6 +4428,81 @@ class TestE2EPureMemViolationToCommit:
             f"ic_branch_taken[0]: expected False, "
             f"got {req.ic_branch_taken[0]}"
         )
+
+
+def test_violation_push_sink_to_mempending():
+    """Verify the functional push path: _ViolationSink.pending → up_violation
+    → pending_mem_violation → up_mispredict → iew_to_commit.
+
+    IEW Spec §2.5 (ADR 0003 sticky+ack; ADR 0020 LSQ-owns-reexec): the
+    violation_signal push is the FUNCTIONAL LSQ→IEW delivery path. This test
+    isolates the IEW-side consume path by setting the sink's captured
+    `pending` directly (simulating an LQCoreCL push), bypassing LQCoreCL's
+    detection logic. It complements TestE2EPureMemViolationToCommit (which
+    drives the full LQCoreCL detection → push → consume chain).
+
+    Flow (single tick):
+      violation_sink.pending_violation = (tid=0, load_seq=42, load_pc=0x80000123)
+        → up_violation reads sink.pending_violation, buffers pending_mem_violation
+        → up_mispredict fires iew_to_commit with the squash target
+    """
+    dut = make_iew()
+    commit_calls = _capture_iew_to_commit(dut)
+
+    # Simulate the sink having captured a push (tid, load_seq, load_pc) —
+    # the squash target. This is exactly what LQCoreCL's
+    # s.violation_signal(vtid, violator_seqnum, violator_pc) produces.
+    dut.violation_sink.pending_violation = (0, 42, 0x80000123)
+
+    # One tick: up_violation buffers (constraint: up_violation < up_mispredict),
+    # then up_mispredict consumes pending_mem_violation and fires iew_to_commit.
+    dut.sim_tick()
+
+    assert commit_calls, (
+        "iew_to_commit never fired — _ViolationSink → up_violation → "
+        "up_mispredict path is broken"
+    )
+    req = commit_calls[0]
+
+    # ic_squash[0] = True (squash the violating thread)
+    assert (
+        req.ic_squash[0] is True
+    ), f"ic_squash[0]: expected True, got {req.ic_squash[0]}"
+
+    # ic_squash_seqnum[0] = 42 (load seqnum — squash load and younger)
+    assert req.ic_squash_seqnum[0] == 42, (
+        f"ic_squash_seqnum[0]: expected 42 (load_seq from push), "
+        f"got {req.ic_squash_seqnum[0]}"
+    )
+
+    # ic_next_pc[0] = 0x80000123 (load PC — re-fetch from the load onwards)
+    assert req.ic_next_pc[0] == 0x80000123, (
+        f"ic_next_pc[0]: expected 0x80000123 (load_pc from push), "
+        f"got {hex(req.ic_next_pc[0])}"
+    )
+
+    # ic_include_squash_inst[0] = True (include the load in the squash so
+    # forward_query can supply store data on re-execution — gem5 iew.cc:516)
+    assert req.ic_include_squash_inst[0] is True, (
+        f"ic_include_squash_inst[0]: expected True, "
+        f"got {req.ic_include_squash_inst[0]}"
+    )
+
+    # ic_mispredict_inst = [] (memory violation, not a branch mispredict)
+    assert req.ic_mispredict_inst == [], (
+        f"ic_mispredict_inst: expected [] (memory violation), "
+        f"got {req.ic_mispredict_inst}"
+    )
+
+    # ic_branch_taken[0] = False (not a branch)
+    assert (
+        req.ic_branch_taken[0] is False
+    ), f"ic_branch_taken[0]: expected False, got {req.ic_branch_taken[0]}"
+
+    # The sink's single-slot pulse must be consumed (cleared by up_violation).
+    assert (
+        dut.violation_sink.pending_violation is None
+    ), "violation_sink.pending_violation not consumed — up_violation did not clear it"
 
 
 # ===========================================================================
@@ -4892,9 +4994,15 @@ class TestE2EPureIcSquashFunctional:
 
         # Squash with boundary=4 (entries with seqnum > 4 are squashed).
         # ADD has seqnum=5 > 4, so it will be squashed at issue time.
+        # ADR 0034: IQ squash detection is via the SRE state machine.
+        # mock_sre_squash installs rob_sre_query so up_distribute_sre_shadow
+        # distributes the SQUASHING shadow (state=2, boundary=4) to all
+        # cluster IQs.  drive_bc_iew_squash still fires bc_iew_squash for
+        # WriteBack/LSQ/FUPool/ReadOperand squash fan-out.
+        mock_sre_squash(dut, 0, 4)
         drive_bc_iew_squash(dut, 0, 4)
-        # Tick to propagate squash: up_control → ic_squash_iq →
-        # pending_squash → up_commit → state_squash_boundary.
+        # Tick to propagate squash: up_control + up_distribute_sre_shadow
+        # distribute the SRE shadow to cluster IQs.
         dut.sim_tick()
         dut.sim_tick()
 
@@ -6025,7 +6133,13 @@ class TestE2EPureSquashThreadIsolation:
         # Tick once to dispatch tid=0's instruction into IQ
         dut.sim_tick()
 
-        # Squash tid=0 (boundary=89 squashes seqnum=90)
+        # Squash tid=0 (boundary=89 squashes seqnum=90).
+        # ADR 0034: IQ squash detection is via the SRE state machine.
+        # mock_sre_squash installs rob_sre_query so up_distribute_sre_shadow
+        # distributes the SQUASHING shadow (state=2, boundary=89) to tid=0
+        # and IDLE (state=0) to tid=1.  drive_bc_iew_squash still fires
+        # bc_iew_squash for WriteBack/LSQ/FUPool/ReadOperand squash fan-out.
+        mock_sre_squash(dut, 0, 89)
         drive_bc_iew_squash(dut, 0, 89)
 
         # Tick enough for both instructions to complete
@@ -6382,28 +6496,35 @@ class TestE2EPureViolationBeatsMispredict:
     def test_violation_beats_mispredict_same_cycle(self):
         """Set up both violation and mispredict in the same cycle.
 
-        Memory violation: load seqnum=5, pc=0x2000, PA=0x1000 overlap.
+        Memory violation: load seqnum=10, pc=0x2000, PA=0x1000 overlap
+        with older store seqnum=5.
         Branch mispredict: seqnum=90, tid=0, target=0x5000, taken=True.
 
         Assert iew_to_commit fires with:
         - ic_squash[0] = True
-        - ic_squash_seqnum[0] = 5 (load seqnum — NOT branch seqnum 90)
+        - ic_squash_seqnum[0] = 10 (load seqnum — NOT branch seqnum 90)
         - ic_next_pc[0] = 0x2000 (load PC — NOT branch target 0x5000)
         - ic_mispredict_inst = [] (memory violation, not mispredict)
         - ic_branch_taken[0] = False (NOT True)
+
+        Violation semantics: the store (seqnum=5) is OLDER than the load
+        (seqnum=10).  LQCoreCL's violation_check requires
+        ``entry.seqnum > store_seqnum`` so the load/store seqnums cannot
+        be swapped (the load must be the younger instruction).
         """
         dut = make_iew()
 
         # --- One-time initial state setup (strict bar: allowed) ---
 
         # Memory violation setup (same as TestE2EPureMemViolationToCommit)
+        # Load is YOUNGER (seqnum=10) than the store (seqnum=5).
         lq = dut.lsq.lq_core.state_lq[0]
         lq["valid"] = True
         lq["eff_addr_valid"] = True
         lq["completed"] = False
         lq["phys_addr"] = 0x1000
         lq["size"] = 4
-        lq["seqnum"] = 5
+        lq["seqnum"] = 10
         lq["pc"] = 0x2000
         lq["tid"] = 0
         lq["fsm"] = "translated"
@@ -6416,7 +6537,7 @@ class TestE2EPureViolationBeatsMispredict:
         dut.lsq.lq_core.pending_violation_store_pa = 0x1000
         dut.lsq.lq_core.pending_violation_store_size = 4
         dut.lsq.lq_core.pending_violation_lq_head = 0
-        dut.lsq.lq_core.pending_violation_store_seq = 10
+        dut.lsq.lq_core.pending_violation_store_seq = 5
         dut.lsq.lq_core.pending_violation_store_pc = 0x3000
         dut.lsq.lq_core.pending_violation_tid = 0
         dut.lsq.lq_core.pending_violation_processed = False
@@ -6441,9 +6562,9 @@ class TestE2EPureViolationBeatsMispredict:
         )
         req = commit_calls[0]
 
-        # ic_squash_seqnum = 5 (load seqnum, NOT branch seqnum 90)
-        assert req.ic_squash_seqnum[0] == 5, (
-            f"ic_squash_seqnum[0]: expected 5 (load seqnum — violation "
+        # ic_squash_seqnum = 10 (load seqnum, NOT branch seqnum 90)
+        assert req.ic_squash_seqnum[0] == 10, (
+            f"ic_squash_seqnum[0]: expected 10 (load seqnum — violation "
             f"should win), got {req.ic_squash_seqnum[0]}"
         )
 
@@ -7600,22 +7721,23 @@ class TestCSRWiringWriteBack:
         """write_back.wb_csr_write.rdy() reflects csr_file.write.rdy().
 
         After //= wiring, CallerIfcCL.rdy() delegates to the connected
-        CalleeIfcCL.rdy(). csr_file.write uses a FIFO-based _pending_writes
-        buffer (max 16 entries). rdy() returns True as long as the FIFO
-        has capacity (len < 16).
+        CalleeIfcCL.rdy().  Per ADR 0011, csr_file.write uses a
+        single-slot ``_pending_write`` buffer (CSR instructions are
+        non-speculative and serialize at ROB head, so at most one CSR
+        write is ever in-flight).  rdy() returns True only while the
+        slot is empty (``_pending_write is None``).
         """
         dut = make_iew()
-        # Initially ready (no pending write, FIFO empty)
+        # Initially ready (no pending write, slot empty)
         assert (
             dut.write_back.wb_csr_write.rdy() is True
         ), "wb_csr_write.rdy() should be True initially"
-        # Issue a write — FIFO now has 1 entry, still has capacity
+        # Issue a write — single slot now occupied, NOT ready
         dut.write_back.wb_csr_write(tid=0, csr_num=0x340, value=0x1234)
-        # FIFO-based: rdy() is True while len < 16 (not a single-slot buffer)
         assert (
-            dut.write_back.wb_csr_write.rdy() is True
-        ), "wb_csr_write.rdy() should be True while FIFO has capacity"
-        # Tick to commit — FIFO drained
+            dut.write_back.wb_csr_write.rdy() is False
+        ), "wb_csr_write.rdy() should be False while single slot occupied"
+        # Tick to commit — slot drained, ready again
         dut.sim_tick()
         assert (
             dut.write_back.wb_csr_write.rdy() is True

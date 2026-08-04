@@ -58,6 +58,67 @@ from .scoreboard_cl import ScoreboardCL
 from .write_back_cl import WriteBackCL
 
 
+class ViolationSink(Component):
+    """Functional sink for LSQParent's ``violation_signal`` push CallerIfcCL.
+
+    IEW Spec §2.5 (ADR 0003 sticky+ack; ADR 0020 LSQ-owns-reexec): the
+    ``violation_signal`` push is the functional LSQ→IEW memory-violation
+    delivery path. LQCoreCL fires ``(tid, load_seq, load_pc)`` — the squash
+    target — at each detection site; this sink captures it into a single-slot
+    buffer that IEW's ``up_violation`` @update_once consumes (buffering to
+    ``pending_mem_violation`` for ``up_mispredict`` → commit squash).
+
+    ``pending_violation_commit*`` state on LQCoreCL remains LSQ-internal
+    (StoreSet training per ADR 0017/0024 D2 + the sticky-guard @update_ff
+    commit) — IEW no longer reaches into it.
+
+    This must be a real child Component (not a free-standing ``CalleeIfcCL``
+    hung off IEWCL itself): connecting a child's CallerIfcCL to a port on
+    ``s`` during ``s``'s own construct fails (the self-port's
+    ``_dsl.elaborate_top`` is not set until elaboration completes). As a
+    sibling child of ``s.lsq`` — exactly like ``s.scoreboard`` — its port
+    metadata is fully initialized when IEWCL's ``//=`` runs.
+
+    cl_check: the class name must start with an uppercase letter (no leading
+    ``_``) so the AST checker recognizes ``s.violation_sink = ViolationSink()``
+    as a sub-component instantiation rather than a variable (R_VAR/R_FV12).
+    The buffer is ``pending_violation`` (pending_ prefix) per R_VAR/R19, with
+    an @update_ff reset per R17. ``rdy=lambda: True`` reflects the
+    single-slot overwrite semantics (LQCoreCL fires unconditionally).
+    """
+
+    def construct(s):
+        s.pending_violation = None  # (tid, load_seq, load_pc) or None
+
+        def _capture(tid, load_seq, load_pc):
+            # Single-slot pulse: mirrors LQCoreCL's pending_violation_commit
+            # semantics (a second fire in the same cycle overwrites;
+            # up_violation consumes and clears it each cycle). rdy is always
+            # True because LQCoreCL fires unconditionally (no rdy guard at the
+            # call site).
+            s.pending_violation = (tid, load_seq, load_pc)
+
+        # rdy=True is intentional: this is a single-slot last-wins pulse, not a
+        # bounded queue. The buffer is consumed every cycle by IEWCL.up_violation
+        # (which clears it), so cross-cycle overwrite cannot happen; same-cycle
+        # multi-violation last-wins matches the old pending_violation_commit
+        # single-boolean behavior. R20 (rdy-must-check-availability) is waived
+        # accordingly. @export marks violation_signal as //= connected by the
+        # parent IEWCL (not referenced inside ViolationSink itself).
+        s.violation_signal = CalleeIfcCL(
+            method=_capture, rdy=lambda: True
+        )  # @export  # cl_check: allow=R20
+
+        @update_ff
+        def up_reset():
+            # R17: pending_* variables must have an explicit @update_ff reset
+            # matching the construct initial value.
+            if s.reset:
+                s.pending_violation = None
+
+        s.up_reset = up_reset
+
+
 class IEWCL(Component):
     """IEW parent — composes all execution subsystem blocks."""
 
@@ -77,13 +138,13 @@ class IEWCL(Component):
             None  # (seqnum, tid, actual_target, branch_taken)
         )
 
-        # ADR 0028 (2026-07-13): pending_mem_violation buffers memory-ordering
-        # violation info from LSQ. up_violation (@update_once) reads
-        # lq_core.pending_violation_commit and stores the (tid, load_seq,
-        # load_pc) tuple here. up_mispredict (@update_once) consumes it with
-        # PRIORITY over branch mispredicts (Spec §2.5: memory violation >
-        # branch mispredict). This wires the missing violation_signal →
-        # iew_to_commit path (spec §2.5 line 142).
+        # IEW Spec §2.5 (ADR 0003 sticky+ack; ADR 0020 LSQ-owns-reexec):
+        # pending_mem_violation buffers memory-ordering violation info from
+        # the LSQ. up_violation (@update_once) consumes the _ViolationSink
+        # push capture and stores the (tid, load_seq, load_pc) tuple here.
+        # up_mispredict (@update_once) consumes it with PRIORITY over branch
+        # mispredicts (Spec §2.5: memory violation > branch mispredict) and
+        # fires iew_to_commit with the squash target.
         s.pending_mem_violation = None  # (tid, load_seq, load_pc) or None
 
         def _wb_mispredict_handler(seqnum, tid, actual_target, branch_taken):
@@ -92,6 +153,16 @@ class IEWCL(Component):
         s.lsq = LSQParentCL(
             cfg_max_threads=cfg_max_threads
         )  # cl_check: allow=R30
+        # IEW Spec §2.5: the violation_signal push (LSQ→IEW) is the FUNCTIONAL
+        # memory-violation delivery path. LQCoreCL fires (tid, load_seq,
+        # load_pc) — the squash target — at each detection site; ViolationSink
+        # captures it into a single-slot buffer that up_violation consumes.
+        # `pending_violation_commit*` on LQCoreCL stays LSQ-internal (StoreSet
+        # training per ADR 0017/0024 D2 + the sticky-guard @update_ff commit) —
+        # IEW no longer reaches into it. See ViolationSink for why this must
+        # be a sibling Component (not a bare lambda .method or a self-port //=).
+        s.violation_sink = ViolationSink()
+        s.lsq.violation_signal //= s.violation_sink.violation_signal
         s.dispatch = DispatchCL(  # cl_check: allow=R30
             cfg_max_threads=cfg_max_threads,
             cfg_dispatch_width=cfg_dispatch_width,
@@ -692,21 +763,22 @@ class IEWCL(Component):
 
         # ================================================================
         # @update_once: memory violation → pending_mem_violation buffer
-        # (ADR 0028, 2026-07-13 fix: wires missing violation_signal →
-        # iew_to_commit path per Spec §2.5 line 142).
+        # (IEW Spec §2.5; ADR 0003 sticky+ack; ADR 0020 LSQ-owns-reexec).
         #
-        # Reads LQCoreCL.pending_violation_commit (set by LQCoreCL's
-        # up_process/up_once_load_translated @update_once, cleared by
-        # @update_ff). Buffers (tid, load_seq, load_pc) for up_mispredict
-        # to consume with priority over branch mispredicts.
+        # Consumes the ViolationSink push capture
+        # (s.violation_sink.pending_violation), which LQCoreCL populates by
+        # firing violation_signal(tid, load_seq, load_pc) at each detection
+        # site. Buffers (tid, load_seq, load_pc) for up_mispredict to consume
+        # with priority over branch mispredicts. IEW no longer reaches into
+        # LQCoreCL.pending_violation_commit* — that state is LSQ-internal
+        # (StoreSet training + sticky-guard commit).
         # ================================================================
         @update_once
         def up_violation():
-            if s.lsq.lq_core.pending_violation_commit:
-                tid = s.lsq.lq_core.pending_violation_commit_tid
-                load_seq = s.lsq.lq_core.pending_violation_commit_load_seq
-                load_pc = s.lsq.lq_core.pending_violation_commit_load_pc
+            if s.violation_sink.pending_violation is not None:
+                tid, load_seq, load_pc = s.violation_sink.pending_violation
                 s.pending_mem_violation = (tid, load_seq, load_pc)
+                s.violation_sink.pending_violation = None  # consume the pulse
                 if os.environ.get("BGE_DEBUG"):
                     print(
                         f"[IEW_VIOLATION] buffered tid={tid} load_seq={load_seq} "
@@ -717,15 +789,15 @@ class IEWCL(Component):
         s.up_violation = up_violation
 
         # ================================================================
-        # @update_once: squash → iew_to_commit (R29 + ADR 0028)
+        # @update_once: squash → iew_to_commit (R29 + IEW Spec §2.5)
         # Separated from up_control to avoid scheduling cycle:
         # up_control calls ic_squash_lsq → LSQ → WriteBack → handler →
         # pending_mispredict → up_control would cycle. This separate block
         # has no ic_squash calls, so U(write_back.up_process) < U(up_mispredict)
         # creates no cycle.
         #
-        # ADR 0028 (2026-07-13): now also handles memory-ordering violations
-        # from up_violation's pending_mem_violation buffer. Priority per
+        # IEW Spec §2.5: also handles memory-ordering violations from
+        # up_violation's pending_mem_violation buffer. Priority per
         # Spec §2.5: memory violation > branch mispredict. Only ONE squash
         # direction per thread per cycle (avoids iew_to_commit multi-writer).
         # ================================================================
@@ -781,13 +853,17 @@ class IEWCL(Component):
         s.up_mispredict = up_mispredict
         s.add_constraints(
             U(s.write_back.up_process) < U(up_mispredict),
-            # ADR 0028: up_violation must buffer before up_mispredict consumes
+            # IEW Spec §2.5: up_violation must buffer before up_mispredict
+            # consumes pending_mem_violation.
             U(up_violation) < U(up_mispredict),
-            # ADR 0028: LQCoreCL's violation detection (@update_once blocks
-            # that set pending_violation_commit) must run before up_violation
-            # reads it. up_once_load_translated runs after up_process
-            # (LQCoreCL internal constraint), so constraining against the
-            # later one suffices.
+            # The sink's `pending` is written inside a CalleeIfcCL method
+            # (invisible to PyMTL3 dataflow), so the scheduler cannot infer
+            # detector-before-up_violation. This manual constraint keeps the
+            # LQCoreCL detection blocks (which fire violation_signal) before
+            # up_violation reads the sink. up_once_load_translated is the
+            # latest LQCoreCL detection block (LQCoreCL-internal constraint
+            # up_once_violation_process < up_process < up_once_load_translated),
+            # so constraining against it covers all fire sites.
             U(s.lsq.lq_core.up_once_load_translated) < U(up_violation),
         )
 
@@ -796,7 +872,7 @@ class IEWCL(Component):
             if s.reset:
                 s.pending_ic_squash_seqnum = [0] * s.cfg_max_threads
                 s.pending_mispredict = None
-                s.pending_mem_violation = None  # ADR 0028
+                s.pending_mem_violation = None  # IEW Spec §2.5
                 s.pending_iq_bc = None  # W4 backward bus
                 s.pending_lsq_bc = None
                 s.pending_dispatch_bc = None

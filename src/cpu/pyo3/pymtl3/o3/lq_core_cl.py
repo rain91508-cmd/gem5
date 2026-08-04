@@ -1212,6 +1212,23 @@ class LQCoreCL(Component):
                                         s.pending_violation_commit_load_pc = (
                                             older_pc
                                         )
+                                        # Fire violation_signal for load-on-load
+                                        # violation (snoop-triggered). IEW Spec
+                                        # §2.5 (ADR 0003 sticky+ack; ADR 0020
+                                        # LSQ-owns-reexec): the push is the
+                                        # FUNCTIONAL LSQ→IEW delivery path and
+                                        # carries the squash target
+                                        # (tid, load_seq, load_pc). `older_*` is
+                                        # the invalidated load = squash target
+                                        # (matches pending_violation_commit_load_*).
+                                        # pending_violation_commit* state below
+                                        # stays LSQ-internal (StoreSet training +
+                                        # sticky-guard commit).
+                                        s.violation_signal(
+                                            ltid,
+                                            older_seq,
+                                            older_pc,
+                                        )
                                         break
                         elif os.environ.get("BGE_DEBUG"):
                             print(
@@ -1483,9 +1500,21 @@ class LQCoreCL(Component):
                         )
                         s.pending_violation_commit_load_seq = violator_seqnum
                         s.pending_violation_commit_load_pc = violator_pc
-                        # violation_signal CallerIfcCL is unwired (IEW
-                        # polls pending_violation_commit via up_violation
-                        # @update_once — ADR 0028).
+                        # Fire violation_signal CallerIfcCL — the FUNCTIONAL
+                        # LSQ→IEW delivery path (IEW Spec §2.5; ADR 0003
+                        # sticky+ack; ADR 0020 LSQ-owns-reexec). The push
+                        # carries the squash target (tid, load_seq, load_pc):
+                        # `violator_*` is the invalidated load. IEW's
+                        # _ViolationSink captures it → up_violation →
+                        # pending_mem_violation → up_mispredict → iew_to_commit.
+                        # pending_violation_commit* state above stays
+                        # LSQ-internal (StoreSet training + sticky-guard commit);
+                        # IEW no longer polls it.
+                        s.violation_signal(
+                            vtid,
+                            violator_seqnum,
+                            violator_pc,
+                        )
                 else:
                     s.pending_violation_detected = False
                 s.pending_violation_processed = True

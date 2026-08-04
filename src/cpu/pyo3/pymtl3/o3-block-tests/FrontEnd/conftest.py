@@ -24,6 +24,19 @@ _o3_dir = os.path.abspath(_o3_dir)
 if _o3_dir not in sys.path:
     sys.path.insert(0, _o3_dir)
 
+# Step 2b: Add pyisa paths for riscv.decoder (generated) and
+#          pyisa.riscv.runtime (source). FrontEndCL imports FetchCL which
+#          imports per_thread_fetch_cl.py, which imports these at module
+#          load time. The source files' own path setup points at a
+#          non-existent util/pyisa/out, so the conftest must add the
+#          correct paths here.
+_pyisa_dir = os.path.join(_o3_dir, "pyisa")
+_pyisa_out_dir = os.path.join(_pyisa_dir, "out")
+if _pyisa_dir not in sys.path:
+    sys.path.insert(0, _pyisa_dir)
+if _pyisa_out_dir not in sys.path:
+    sys.path.insert(0, _pyisa_out_dir)
+
 # Step 3: Create dummy 'o3' and 'o3.interfaces' package modules
 _o3_path = os.path.join(_o3_dir, "o3")
 if "o3" in sys.modules:
@@ -45,7 +58,10 @@ if "o3.interfaces" in sys.modules:
     _existing_path = getattr(_existing, "__path__", None)
     if _existing_path is None or _existing_path != [_o3_interfaces_path]:
         _existing.__path__ = [_o3_interfaces_path]
-    if not hasattr(_existing, "__package__") or _existing.__package__ != "o3.interfaces":
+    if (
+        not hasattr(_existing, "__package__")
+        or _existing.__package__ != "o3.interfaces"
+    ):
         _existing.__package__ = "o3.interfaces"
 else:
     _o3_interfaces = types.ModuleType("o3.interfaces")
@@ -59,11 +75,12 @@ import pytest
 # Test helpers
 # ---------------------------------------------------------------------------
 
+
 def make_frontend(**kwargs):
     """Construct a FrontendCL instance with default parameters using real pymtl3.
-    
+
     Applies DefaultPassGroup(), then calls sim_reset().
-    
+
     ADR 0002: FrontendCL now exposes icache_req/decode_to_rename as CallerIfcCL
     aliases (not CalleeIfcCL sinks). To preserve test observability, we spy on
     the CallerIfcCL's .method attribute after apply(). The spy maintains
@@ -72,7 +89,7 @@ def make_frontend(**kwargs):
       _pending_last_icache_req, _pending_last_decode_to_rename_req
     """
     from o3.frontend_cl import FrontendCL
-    
+
     defaults = {
         "cfg_max_threads": 1,
         "cfg_fetch_width": 8,
@@ -105,7 +122,7 @@ def make_frontend(**kwargs):
     fe = FrontendCL(**defaults)
     fe.apply(DefaultPassGroup())
     fe.sim_reset()
-    
+
     # ADR 0002: Spy on CallerIfcCL aliases for test observability.
     # The alias pattern exposes s.fetch.icache_req as s.icache_req (CallerIfcCL).
     # We wrap the CallerIfcCL's .method to capture requests while still
@@ -115,24 +132,24 @@ def make_frontend(**kwargs):
     fe._pending_decode_to_rename_count = 0
     fe._pending_last_icache_req = None
     fe._pending_last_decode_to_rename_req = None
-    
+
     # CallerIfcCL.method is a MethodPort; .method.method is the actual callable
     # (None when the CallerIfcCL is not wired to a CalleeIfcCL partner).
     _orig_icache_callable = fe.icache_req.method.method
     _orig_dtr_callable = fe.decode_to_rename.method.method
-    
+
     def _icache_spy(req):
         fe._pending_icache_req_count += 1
         fe._pending_last_icache_req = req
         if _orig_icache_callable is not None:
             return _orig_icache_callable(req)
-    
+
     def _dtr_spy(req):
         fe._pending_decode_to_rename_count += 1
         fe._pending_last_decode_to_rename_req = req
         if _orig_dtr_callable is not None:
             return _orig_dtr_callable(req)
-    
+
     fe.icache_req.method.method = _icache_spy
     fe.decode_to_rename.method.method = _dtr_spy
     # Provide rdy.method so Fetch/Decode's `s.icache_req.rdy()` calls succeed
@@ -141,23 +158,26 @@ def make_frontend(**kwargs):
         fe.icache_req.rdy.method = lambda: True
     if fe.decode_to_rename.rdy.method is None:
         fe.decode_to_rename.rdy.method = lambda: True
-    
+
     return fe
 
 
 def make_tick_req(**kwargs):
     """Create a BACBackwardCtrlBus with default values (all signals quiesced)."""
     from o3.interfaces.bac_ctrl_ifc import BACBackwardCtrlBus
+
     return BACBackwardCtrlBus(**kwargs)
 
 
 def make_backward_ctrl_bus(**kwargs):
     """Create a BackwardCtrlBus with default values (all signals quiesced)."""
     from o3.interfaces.backward_ctrl_ifc import BackwardCtrlBus
+
     return BackwardCtrlBus(**kwargs)
 
 
 def make_icache_resp(**kwargs):
     """Create an ICacheToFetchResp with default values."""
     from o3.interfaces.fetch_icache_ifc import ICacheToFetchResp
+
     return ICacheToFetchResp(**kwargs)

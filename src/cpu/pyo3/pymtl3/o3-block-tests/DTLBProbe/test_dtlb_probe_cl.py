@@ -1,8 +1,15 @@
 """DTLBProbeCL tests. Spec: DTLBProbeCL_SubBlock_Spec.md"""
-import os, sys
+
+import os
+import sys
+
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_dtlb_probe
-from o3.interfaces.lsq_dcache_ifc import VAProbeReq, VAProbePA, VAProbeResp
+from o3.interfaces.lsq_dcache_ifc import (
+    VAProbePA,
+    VAProbeReq,
+    VAProbeResp,
+)
 
 
 class TestReset:
@@ -115,8 +122,10 @@ class TestVIPTCancellation:
         """
         dut = make_dtlb_probe()
         results = []
+
         def capture(tag, paddr, fault, l1_hit, l1_data):
             results.append((tag, paddr, fault, l1_hit, l1_data))
+
         dut.translate_result.method = capture
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         dut.sim_tick()
@@ -128,21 +137,31 @@ class TestVIPTCancellation:
         # DTLB re-response with PA (page walk complete)
         dut.dtlb_resp(tag=0, paddr=0x4000, fault=0, miss=False)
         dut.sim_tick()
+        # translate_result is a REGISTERED output (dtlb_probe_cl.py lines
+        # 119-136, 341-352): up_process writes pending_result_*, @update_ff
+        # (up_clear) commits to state_result_*, and up_fire_result fires
+        # translate_result from state_result_* on the NEXT cycle.  One extra
+        # sim_tick lets up_fire_result emit the registered result.
+        dut.sim_tick()
         assert len(results) == 1
         # translate_result must have l1_hit=False, l1_data=0
-        assert results[0][0] == 0       # tag
+        assert results[0][0] == 0  # tag
         assert results[0][1] == 0x4000  # paddr
-        assert results[0][2] == 0       # fault
-        assert results[0][3] is False   # l1_hit — must be False (probe cancelled)
-        assert results[0][4] == 0       # l1_data
+        assert results[0][2] == 0  # fault
+        assert (
+            results[0][3] is False
+        )  # l1_hit — must be False (probe cancelled)
+        assert results[0][4] == 0  # l1_data
 
     def test_dtlb_miss_recovery_does_not_send_va_probe_pa(self):
         """After DTLB miss recovery, dcache_va_probe_pa is NOT sent — the
         speculative L1 probe was cancelled and is no longer valid (§3.4)."""
         dut = make_dtlb_probe()
         pa_calls = []
+
         def capture_pa(req):
             pa_calls.append((req.tag, req.paddr))
+
         dut.dcache_va_probe_pa.method = capture_pa
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         dut.sim_tick()
@@ -158,8 +177,10 @@ class TestVIPTCancellation:
         ignored — l1_hit stays False, no translate_result from L1 path."""
         dut = make_dtlb_probe()
         results = []
+
         def capture(tag, paddr, fault, l1_hit, l1_data):
             results.append((tag, paddr, fault, l1_hit, l1_data))
+
         dut.translate_result.method = capture
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         dut.sim_tick()
@@ -255,7 +276,8 @@ class TestMultiThread:
 
     def test_both_threads_independent(self):
         """Both threads can have in-flight translations without interference.
-        Single-port: one translate_req per cycle (multi-port is Task 8 / ADR 0019)."""
+        Single-port: one translate_req per cycle (multi-port is Task 8 / ADR 0019).
+        """
         dut = make_dtlb_probe(cfg_lq_size=8, cfg_sq_size=8, cfg_max_threads=2)
         # Cycle 1: tid=0 translate_req
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
@@ -290,6 +312,7 @@ class TestADR0019Ports:
     def test_dtlb_ports_param_exists(self):
         """O3Params has DTLBPorts parameter (ADR 0019, spec §7 default 1)."""
         from o3.params import O3Params as P
+
         assert hasattr(P, "DTLBPorts")
         assert P.DTLBPorts == 1  # spec §7 default
 

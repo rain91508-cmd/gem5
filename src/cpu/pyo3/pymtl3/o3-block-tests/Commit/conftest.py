@@ -304,13 +304,21 @@ class MockFreeList(Component):
 
 
 class MockCpuTrap(Component):
-    """Mock CPU trap hook callee that captures trap calls."""
+    """Mock CPU trap hook callee that captures trap calls.
+
+    The model's cpu_trap CallerIfcCL is called with 2 args:
+    (fault_info, faulting_pc). The pc is captured alongside the
+    fault_info so tests can verify both. captured_reqs[-1] remains
+    the FaultInfo (for backward compat with existing assertions).
+    """
 
     def construct(s):
         s.captured_reqs = []
+        s.captured_pcs = []
 
-        def _cpu_trap_method(req):
+        def _cpu_trap_method(req, pc=0):
             s.captured_reqs.append(req)
+            s.captured_pcs.append(pc)
 
         def _cpu_trap_rdy():
             return True
@@ -322,6 +330,33 @@ class MockCpuTrap(Component):
 
     def line_trace(s):
         return "MockCpuTrap"
+
+
+class MockNonSpecReady(Component):
+    """Mock callee that captures nonSpecInstReady(seqnum) calls.
+
+    Fix 11 (commit e55ce6a059) replaced rob_clear_can_commit with
+    nonSpecInstReady as the release signal for non-speculative
+    instructions at the ROB head. This mock lets tests verify the
+    new release path.
+    """
+
+    def construct(s):
+        s.captured_seqnums = []
+
+        def _non_spec_ready_method(seqnum):
+            s.captured_seqnums.append(seqnum)
+
+        def _non_spec_ready_rdy():
+            return True
+
+        s.non_spec_inst_ready = CalleeIfcCL(
+            method=_non_spec_ready_method,
+            rdy=_non_spec_ready_rdy,
+        )
+
+    def line_trace(s):
+        return "MockNonSpecReady"
 
 
 # ---------------------------------------------------------------------------
@@ -344,6 +379,7 @@ class CommitTestHarness(Component):
         s.rmap_mock = MockRenameMap()
         s.fl_mock = MockFreeList()
         s.trap_mock = MockCpuTrap()
+        s.non_spec_mock = MockNonSpecReady()
 
         # Connect CallerIfcCL → CalleeIfcCL
         # Split ROB interfaces (ADR: rob_commit split into 4 separate interfaces)
@@ -356,6 +392,9 @@ class CommitTestHarness(Component):
         s.commit.cmt_rmap_req //= s.rmap_mock.commit_set_req
         s.commit.cmt_fl_req //= s.fl_mock.free_req
         s.commit.cpu_trap //= s.trap_mock.cpu_trap
+        # Fix 11: nonSpecInstReady replaces rob_clear_can_commit as the
+        # release signal for non-speculative instructions at the ROB head.
+        s.commit.nonSpecInstReady //= s.non_spec_mock.non_spec_inst_ready
 
     def line_trace(s):
         return "CommitTestHarness"

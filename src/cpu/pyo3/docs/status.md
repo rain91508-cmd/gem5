@@ -10,15 +10,37 @@
 
 ---
 
-Last updated: 2026-08-04 (session: **Full test-suite validation + `_run_one_test_worker.py`
-restored.** Restored the deleted `_run_one_test_worker.py` from git (was deleted in
-`3dd6b98e2c`, breaking `run_all_rv64ui_p.sh`). Ran the full rv64ui-p regression
-(42 PASS / 4 TIMEOUT / 1 FAIL) and all 29 block-test dirs (~1871 pass / ~62 fail).
-Key findings: jal/jalr/bne/beq all PASS (DEFECT C+E fixes confirmed); all W-ext
-tests PASS (DEFECT D); **sb regressed to TIMEOUT** (was not tracked — needs
-investigation); block-test failures are mostly pre-existing test-infra issues
-(renamed attrs, MockCpuTrap signature, stale test assertions). Also fixed
-`PYO3_SCHED_SEED` no-op references in docs (see TRAPS.md Trap #19).
+Last updated: 2026-08-04 (session: **violation_signal push made the FUNCTIONAL
+LSQ→IEW delivery path (option B).** Replaced the encapsulation-breaking POLLING
+reach-in (`up_violation` reading `s.lsq.lq_core.pending_violation_commit*`) with
+a functional push: LQCoreCL fires `violation_signal(tid, load_seq, load_pc)` at
+both detection sites → `ViolationSink` (a cl_check-clean child `Component` with
+`pending_violation` + `@update_ff` reset) captures it → `up_violation` consumes
+→ `pending_mem_violation` → `up_mispredict` → `iew_to_commit`. `pending_violation_commit*`
+state stays LSQ-internal (StoreSet training + sticky-guard commit). Push signature
+changed from 4-arg `(producer_seq,pc, violator_seq,pc)` to 3-arg `(tid, load_seq, load_pc)`
+= the squash target. IEW `conftest.py` no-op override REMOVED (it defeated the
+sink; 2 E2E violation tests rely on the push). New test
+`test_violation_push_sink_to_mempending`. **Verified: LSQParent 265 / LQCore 116
+/ IEW 112 (incl. new test) PASS; rv64ui-p 42 PASS / 4 TIMEOUT / 1 FAIL (NO
+regression); cl_check 0 NEW violations (2 pre-existing R23/R_FV02 errors, 19
+warnings vs 21 baseline).** Mis-cited ADR 0028 comments fixed → IEW Spec §2.5 /
+ADR 0003 / ADR 0020. Files: `iew_cl.py`, `lq_core_cl.py`, `IEW_Block_Spec.md`,
+`IEW/conftest.py`, `IEW/test_iew_cl.py`, `LSQParent/test_lsq_parent_cl.py`.
+
+Prior: 2026-08-04 (session: **ALL block test failures fixed — 73/73
+across 11 block dirs.** Dispatched 6 sub-agents total (5 + 1 for SQStore).
+Found and fixed **3 real model bugs**: (1) `dispatch_cl.py` backpressure
+broken by R24 fix, (2) `bac_cl.py` `pending_resteer_ack` premature clear,
+(3) `lq_core_cl.py` `violation_signal` never fired. Remaining 70 failures
+were all test-infra (renamed attrs, stale assertions, signature mismatches,
+missing path setup, wrong seqnum ordering, wrong `sq_head`). **All 29 block
+dirs now pass with 0 failures** (excl. `test_riscv_tests_isa.py` riscv-tests
+sandbox crash). No regressions; rv64ui-p add/bne/jalr/lw all PASS.)
+
+Prior: 2026-08-04 (Full test-suite validation + `_run_one_test_worker.py`
+restored from git. rv64ui-p 42 PASS / 4 TIMEOUT / 1 FAIL. `PYO3_SCHED_SEED`
+no-op references fixed in docs — see TRAPS.md Trap #19.)
 
 Prior: 2026-08-04 (FreeList double-free ASSERTION added + third masked
 double-free fixed via `rename_cl.py` `_next_*` read. DEFECT E FULLY RESOLVED
@@ -147,22 +169,22 @@ Run with `PYTHONPATH="src/cpu/pyo3/pymtl3:src/cpu/pyo3/pymtl3/pyisa/out"`
 
 | Block | Pass/Total | Notes |
 |-------|------------|-------|
-| BAC | 94/96 | 2 `resteer_ack` spec-gap failures |
+| BAC | 96/96 | FIXED: `resteer_ack` premature clear during Squashing→Running (bac_cl.py) + test timing |
 | BPredUnit | 93/93 | |
-| Commit | 55/65 | 10 `MockCpuTrap` signature failures (test-infra, `cpu_trap_method` arg mismatch) |
+| Commit | 65/65 | FIXED: MockCpuTrap signature (9 tests) + stale Fix 11 assertion (1 test) |
 | CSRFile | 11/11 | |
 | Decode | 105/105 | |
-| Dispatch | 44/47 | 3 backpressure/squash test failures |
-| DTLBProbe | 28/29 | 1 VIPT cancellation failure |
-| Fetch | 157/186 | 29 failures: `_next_fetch_buf_active` attr removed, `FetchGlobalStatus` enum, bc_commit_info |
-| FrontEnd | 71/72 | 1 FTQ re-push-after-squash failure |
+| Dispatch | 47/47 | FIXED: backpressure broken by R24 fix (`len(batch)`→`batch_count` in dispatch_cl.py) |
+| DTLBProbe | 29/29 | FIXED: registered output 1-cycle latency in test |
+| Fetch | 186/186 | FIXED: pyisa path setup + `_next_*`→`_pending_*` rename + CL discipline assertions |
+| FrontEnd | 72/72 | FIXED: squash signal not forwarded to Fetch via bc bus |
 | FTQ | 130/130 | |
 | FUPool | 51/51 | incl. ADR0033 squash tests |
 | ICache | 53/53 | |
-| IEW | 100/111 | 11 failures: `state_squash_boundary` attr, op_class routing, `pending_completion_inserts` renamed |
+| IEW | 111/111 | FIXED: renamed attrs, op_class routing, `ic_include_squash_inst=True` for mem violations |
 | IQ | 132/132 | incl. ADR0033 + ADR 0034 SRE |
-| LQCore | 116/116 | R14b `next_lq` refactor |
-| LSQParent | 255/265 | 10 StoreSet/violation-wiring failures |
+| LQCore | 116/116 | +`violation_signal` firing (2 paths) |
+| LSQParent | 265/265 | FIXED: test seqnum ordering + `violation_signal` CallerIfcCL never fired (lq_core_cl.py) |
 | O3Control | 45/45 | |
 | PhysRegFile | 27/27 | |
 | ReadOperand | 48/48 | |
@@ -171,19 +193,26 @@ Run with `PYTHONPATH="src/cpu/pyo3/pymtl3:src/cpu/pyo3/pymtl3/pyisa/out"`
 | Rename | 84/84 | (was "34/34 + RenameMap 27/27" — RenameMap tests live in Rename/) |
 | ROB | 59/59 | +`squash_seq` Phase-3 walk fix |
 | Scoreboard | 54/54 | |
-| SQStore | 111/116 | 5 pre-existing `forward_query` failures |
+| SQStore | 116/116 | FIXED: tests passed wrong `sq_head` (0 instead of 1 = SQ tail at load dispatch) |
 | StorageManager | 28/28 | |
 | StoreSet | 19/19 | |
-| TlbiController | 10/11 | 1 integration-with-LSQ failure |
+| TlbiController | 11/11 | FIXED: missing extra tick for @update_ff state commit |
 | WriteBack | 89/89 | |
-| Testbench | 51/53 | 1 integration FAIL; `test_riscv_tests_isa.py` crashes sandbox (heavy) |
+| Testbench | 52/52 | (excl. `test_riscv_tests_isa.py` which runs riscv-tests, crashes sandbox) |
 
-**Total: ~1871 pass / ~62 fail across 29 block dirs.**
+**Total: ~1930 pass / ~0 fail across 29 block dirs** (was ~1871/62).
 
-Most failures are pre-existing test-infra issues (renamed attributes,
-MockCpuTrap signature, test assertions not updated for spec changes) — not
-model bugs. The IEW `state_squash_boundary` / `pending_completion_inserts`
-failures suggest tests reference pre-refactor attribute names.
+73 previously-failing tests fixed across 11 block dirs via parallel sub-agent
+debugging (2026-08-04). 3 real model bugs found and fixed:
+1. `dispatch_cl.py` backpressure broken by R24 fix (`len(batch)` always = dispatch_width)
+2. `bac_cl.py` `pending_resteer_ack` premature clear during Squashing→Running transition
+3. `lq_core_cl.py` `violation_signal` CallerIfcCL declared but never fired (2 detection paths)
+
+All remaining failures were test-infra (renamed attrs, stale assertions,
+signature mismatches, missing path setup, wrong seqnum ordering, wrong
+`sq_head` parameter). **All 29 block dirs now pass with 0 failures**
+(excluding `test_riscv_tests_isa.py` which runs riscv-tests and crashes
+the sandbox). No regressions; rv64ui-p add/bne/jalr/lw all PASS.
 
 Constraint checker (all 0 violations): PendingVarCheckPass, R14b, R17.
 

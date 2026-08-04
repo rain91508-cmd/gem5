@@ -685,7 +685,10 @@ class DispatchCL(Component):
                     # check ONCE before starting the batch (not per inst).
                     # If we've already started collecting, keep going; the
                     # per-cluster rdy check below handles the per-inst case.
-                    iq_blocked = (len(batch) == 0) and (
+                    # NOTE: batch is pre-allocated to cfg_dispatch_width
+                    # (R24 fix), so len(batch) is always cfg_dispatch_width.
+                    # Use batch_count to detect "no entries collected yet".
+                    iq_blocked = (batch_count == 0) and (
                         not s.iq_dispatch.rdy()
                     )
 

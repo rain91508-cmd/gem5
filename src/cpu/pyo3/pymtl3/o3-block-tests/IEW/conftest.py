@@ -117,11 +117,14 @@ def make_iew(**kwargs):
     # LSQ CallerIfcCL outputs (not exported by IEWCL but exist on LSQ)
     dut.lsq.squash_complete.method = lambda *a, **kw: None
     dut.lsq.tlbi_sync_comp.method = lambda *a, **kw: None
-    # ADR 0028: violation_signal is exposed on LSQ parent but not wired by
-    # IEWCL (IEW intercepts via pending_violation_commit instead). Mock to
-    # avoid NoneType call when LQCoreCL.up_process fires it on violation
-    # detection.
-    dut.lsq.violation_signal.method = lambda *a, **kw: None
+    # IEW Spec §2.5: violation_signal is //= wired by IEWCL to a functional
+    # _ViolationSink (push → sink.pending → up_violation → pending_mem_violation
+    # → up_mispredict → iew_to_commit). Do NOT mock it to no-op here: two E2E
+    # tests (test_mem_violation_fires_iew_to_commit,
+    # test_violation_beats_mispredict_same_cycle) drive a violation through
+    # LQCoreCL and assert iew_to_commit fires via the push path. Mocking would
+    # defeat the sink and silently break the functional delivery path. Tests
+    # that don't trigger a violation are unaffected (sink.pending stays None).
 
     # LSQ D-Cache/DTLB CallerIfcCL outputs (exported by IEWCL as aliases)
     dut.lsq_dcache_load_pa_req.method = lambda *a, **kw: None
@@ -174,3 +177,41 @@ def drive_stalls_drain(dut, tid):
     bus.stalls_drain = [False] * nt
     bus.stalls_drain[tid] = True
     dut.backward_ctrl_in(bus)
+
+
+def mock_sre_squash(dut, tid, boundary):
+    """Mock rob_sre_query to advertise an SRE squash for one thread.
+
+    ADR 0034 replaced per-cluster ``state_squash_boundary`` with the
+    SRE (Squash Range Entry) state machine owned by the ROB.  The IQ
+    parent queries the ROB each cycle via ``rob_sre_query`` and
+    distributes a read-only shadow to cluster IQs via ``set_sre_shadow``.
+
+    In standalone IEW block tests there is no ROB, so ``rob_sre_query``
+    is unwired and ``up_distribute_sre_shadow`` silently returns (the
+    call is wrapped in ``try/except``).  Cluster IQs therefore never
+    observe a squash, and entries with ``seqnum > boundary`` issue with
+    ``squashed=False``.
+
+    This helper installs a ``rob_sre_query.method`` that returns the SRE
+    list-of-list structure expected by ``up_distribute_sre_shadow``:
+
+        shadow_all[tid] = [ { "state": 2, "boundary": boundary } ]
+
+    ``state == 2`` is the SQUASHING state (see ``int_iq_cl.py``
+    ``up_process``).  One SRE per thread is sufficient because the test
+    harness dispatches with the default ``sre_id=0`` (``dispatch_cl.py``
+    reads ``ri_inst_sre_id`` defaulting to 0).  Threads other than
+    ``tid`` get ``state=0`` (IDLE) so they are not squashed.
+
+    Call this BEFORE the squash tick so the shadow is distributed in the
+    same cycle as ``drive_bc_iew_squash``.
+    """
+    nt = dut.cfg_max_threads
+    shadow_all = []
+    for t in range(nt):
+        if t == tid:
+            shadow_all.append([{"state": 2, "boundary": boundary}])
+        else:
+            shadow_all.append([{"state": 0, "boundary": 0}])
+    dut.rob_sre_query.method = lambda: shadow_all

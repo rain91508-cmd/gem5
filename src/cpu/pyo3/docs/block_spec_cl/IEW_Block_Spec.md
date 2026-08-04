@@ -160,6 +160,8 @@ Priority for simultaneous same-cycle squashes: memory violation > branch mispred
 
 **References:** [IEWControl_Block_Spec.md §3.1–3.3](IEWControl_Block_Spec.md) (origination, priority, broadcast), ADR 0003 (sticky+ack violation).
 
+> **Memory-violation delivery path (§2.5):** The `violation_signal` push `CallerIfcCL` (LSQ→IEW) is the **functional** delivery path. LQCoreCL fires `(tid, load_seq, load_pc)` — the squash target (the invalidated load) — at each detection site (store-on-load and load-on-load/snoop). IEWCL's `_ViolationSink` captures it into a single-slot buffer; `up_violation` (@update_once) buffers it to `pending_mem_violation`, and `up_mispredict` (@update_once) fires `iew_to_commit` with priority over branch mispredicts. `pending_violation_commit*` state on LQCoreCL is **LSQ-internal** (StoreSet training per ADR 0017/0024-D2 + the sticky-guard `@update_ff` commit) — IEW does **not** poll or reach into it.
+
 > **`ic_squash` name collision (deferred to IEWControl child spec):** The token `ic_squash` appears above in two physically distinct roles — (a) the **registered** `iew_to_commit` output to Commit (line "iew_to_commit: ic_squash=1", 1-cycle delayed per `iewToCommitDelay`) and (b) the **combinational** sub-block broadcast fan-out (line "ic_squash broadcast", same cycle). gem5 avoids this collision by using different TimeBuffer wire names (`toCommit->squash` vs `fromCommit->commitInfo.squash`). The IEW overview reflects IEWControl's naming as-is; the rename for clarity (`ic_squash_to_commit` / `ic_squash_broadcast`) is handled in the [IEWControl child spec](IEWControl_Block_Spec.md) §1.1/§1.3 — no IEW-level fix is required beyond this cross-reference.
 
 ### 2.6 Memory Retry Flow

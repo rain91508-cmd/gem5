@@ -634,22 +634,26 @@ class TestADR0017:
     def test_store_set_violation_fires_on_violation_detection(self):
         """When LQCoreCL detects a memory-ordering violation, LSQParentCL
         fires store_set.violation(store_pc, load_pc) directly to StoreSetCL
-        (ADR 0024 D2)."""
+        (ADR 0024 D2).
+
+        Violation semantics: the store must be OLDER (smaller seqnum) than
+        the load. A younger load that already executed before the older
+        store's PA became known is the violator (read stale data)."""
         dut = make_lsq_parent()
-        # Set up a load in the LQ with phys_addr=0x1000
-        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
+        # Set up a YOUNGER load in the LQ with phys_addr=0x1000 (seqnum=2)
+        lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()  # insert + DTLB translate_req
         dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB response
         dut.sim_tick()  # set phys_addr on LQ entry
         # Set the load's PC for verification
         dut.lq_core.state_lq[0]["pc"] = 0x5000
-        # Simulate a store overlapping the load (triggers violation_check)
+        # Simulate an OLDER store (seqnum=1) overlapping the younger load
         dut.lq_core.violation_check(
             store_pa=0x1000,
             store_size=4,
             lq_head=0,
-            store_seqnum=2,
+            store_seqnum=1,
             store_pc=0x8000,
             tid=0,
         )
@@ -661,17 +665,21 @@ class TestADR0017:
 
     def test_violation_signal_still_fires(self):
         """The squash path (violation_signal → IEWControl) fires on
-        violation detection (ADR 0017)."""
+        violation detection (ADR 0017).
+
+        Violation semantics: the store must be OLDER (smaller seqnum) than
+        the load. A younger load that already executed is the violator."""
         dut = make_lsq_parent()
         vsignal_fired = []
 
         def capture_vs(
-            store_seq, store_pc, load_seq, load_pc
-        ):  # C9: separate args
-            vsignal_fired.append((store_seq, store_pc, load_seq, load_pc))
+            tid, load_seq, load_pc
+        ):  # C9: separate args (tid, load_seq, load_pc)
+            vsignal_fired.append((tid, load_seq, load_pc))
 
         dut.violation_signal.method = capture_vs
-        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
+        # YOUNGER load (seqnum=2) in LQ; OLDER store (seqnum=1) triggers violation
+        lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()
         dut.translate_result(0, 0x1000, 0, False, 0)
@@ -680,7 +688,7 @@ class TestADR0017:
             store_pa=0x1000,
             store_size=4,
             lq_head=0,
-            store_seqnum=2,
+            store_seqnum=1,
             store_pc=0x8000,
             tid=0,
         )
@@ -786,10 +794,13 @@ class TestWiringIntegration:
     def test_store_set_violation_delivered_with_separate_args(self):
         """C9 + ADR 0024 D2: store_set.violation must be called with separate
         args (store_pc, load_pc), NOT a single tuple.  Verified by observing
-        pending_violation_* buffered by the StoreSetCL CalleeIfcCL."""
+        pending_violation_* buffered by the StoreSetCL CalleeIfcCL.
+
+        Violation semantics: store must be OLDER (smaller seqnum) than the
+        load for a violation to be detected."""
         dut = make_lsq_parent()
-        # Set up a load and trigger a violation
-        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
+        # Set up a YOUNGER load (seqnum=2) and trigger a violation with OLDER store (seqnum=1)
+        lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()
         dut.translate_result(0, 0x1000, 0, False, 0)
@@ -799,7 +810,7 @@ class TestWiringIntegration:
             store_pa=0x1000,
             store_size=4,
             lq_head=0,
-            store_seqnum=2,
+            store_seqnum=1,
             store_pc=0x8000,
             tid=0,
         )
@@ -813,15 +824,24 @@ class TestWiringIntegration:
 
     def test_violation_signal_delivered_with_separate_args(self):
         """C9: violation_signal must be called with separate args
-        (store_seq, store_pc, load_seq, load_pc), NOT a single tuple."""
+        (tid, load_seq, load_pc), NOT a single tuple.
+
+        IEW Spec §2.5 (ADR 0003 sticky+ack; ADR 0020 LSQ-owns-reexec): the
+        push carries the squash target — the invalidated load's
+        (tid, seqnum, pc). The store's (seq, pc) are NOT pushed (no consumer
+        reads them; StoreSet trains off pending_violation_commit_* state).
+
+        Violation semantics: store must be OLDER (smaller seqnum) than the
+        load for a violation to be detected."""
         dut = make_lsq_parent()
         fired = []
 
-        def capture(store_seq, store_pc, load_seq, load_pc):
-            fired.append((store_seq, store_pc, load_seq, load_pc))
+        def capture(tid, load_seq, load_pc):
+            fired.append((tid, load_seq, load_pc))
 
         dut.violation_signal.method = capture
-        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
+        # YOUNGER load (seqnum=2) in LQ; OLDER store (seqnum=1) triggers violation
+        lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()
         dut.translate_result(0, 0x1000, 0, False, 0)
@@ -831,7 +851,7 @@ class TestWiringIntegration:
             store_pa=0x1000,
             store_size=4,
             lq_head=0,
-            store_seqnum=2,
+            store_seqnum=1,
             store_pc=0x8000,
             tid=0,
         )
@@ -839,10 +859,11 @@ class TestWiringIntegration:
         assert (
             len(fired) == 1
         ), f"violation_signal not delivered (fired={fired})"
-        # fired[0][0] check removed (now dataclass) 2       # store_seqnum
-        # fired[0][1] check removed (now dataclass) 0x8000  # store_pc
-        # fired[0][2] check removed (now dataclass) 1       # load_seqnum
-        # fired[0][3] check removed (now dataclass) 0x5000  # load_pc
+        # Push carries the squash target: (tid=0, load_seq=2, load_pc=0x5000).
+        assert fired[0] == (0, 2, 0x5000), (
+            f"violation_signal args mismatch: expected (0, 2, 0x5000) "
+            f"(tid, load_seq, load_pc), got {fired[0]}"
+        )
 
     def test_violation_signal_aliased_to_lq_core(self):
         """C8: parent.violation_signal must be aliased to lq_core.violation_signal,
@@ -1619,10 +1640,13 @@ class TestStoreSetIntegration:
         SSIT is trained by store_set.up_commit (@update_ff) in the NEXT
         tick.  So 2 sim_ticks are needed after violation_check: 1 for
         detection+buffering, 1 for SSIT training.
+
+        Violation semantics: store must be OLDER (smaller seqnum) than the
+        load for a violation to be detected.
         """
         dut = make_lsq_parent()
-        # Set up a load in the LQ with phys_addr=0x1000
-        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x5000, mem_size=4)
+        # Set up a YOUNGER load (seqnum=2) in the LQ with phys_addr=0x1000
+        lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x5000, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()  # insert + DTLB translate_req
         dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB response
@@ -1630,12 +1654,12 @@ class TestStoreSetIntegration:
         # Verify load is set up
         assert dut.lq_core.state_lq[0]["valid"] is True
         assert dut.lq_core.state_lq[0]["pc"] == 0x5000
-        # Simulate a store overlapping the load (triggers violation_check)
+        # Simulate an OLDER store (seqnum=1) overlapping the younger load
         dut.lq_core.violation_check(
             store_pa=0x1000,
             store_size=4,
             lq_head=0,
-            store_seqnum=2,
+            store_seqnum=1,
             store_pc=0x8000,
             tid=0,
         )
@@ -2174,21 +2198,23 @@ class TestViolationAckParent:
 
     def test_violation_ack_forwards_to_lq_core(self):
         """Parent's violation_ack(tid) forwards to LQCoreCL.violation_ack(tid),
-        clearing state_violation_valid[tid] (Spec §1.1, §3.7, ADR 0003)."""
+        clearing state_violation_valid[tid] (Spec §1.1, §3.7, ADR 0003).
+
+        Violation semantics: store must be OLDER (smaller seqnum) than the
+        load for a violation to be detected."""
         dut = make_lsq_parent()
-        # Set up a load in the LQ with phys_addr=0x1000 (mirror the LQCoreCL
-        # violation setup pattern at the parent level).
-        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x2000, mem_size=4)
+        # Set up a YOUNGER load (seqnum=2) in the LQ with phys_addr=0x1000
+        lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x2000, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()  # insert + DTLB translate_req
         dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB response
         dut.sim_tick()  # set phys_addr on LQ entry
-        # Trigger a memory-ordering violation (store overlaps load's PA).
+        # Trigger a memory-ordering violation (OLDER store seqnum=1 overlaps load's PA).
         dut.lq_core.violation_check(
             store_pa=0x1000,
             store_size=4,
             lq_head=0,
-            store_seqnum=2,
+            store_seqnum=1,
             store_pc=0x3000,
             tid=0,
         )
@@ -3468,7 +3494,11 @@ class TestEndToEndIntegration:
         (b) Store executes → issue_store → LFST populated.
         (c) Load dispatches → check_inst returns valid → pending_producers>0.
         Note: check_inst returns last executed store's seqnum; un-stall
-        requires the producer to execute AFTER load dispatch (future work)."""
+        requires the producer to execute AFTER load dispatch (future work).
+
+        Violation semantics: the store must be OLDER (smaller seqnum) than
+        the load for a violation to be detected (younger load read stale data).
+        """
         STORE_PC = 0x8000
         LOAD_PC = 0x4000
         PA = 0x2000
@@ -3480,7 +3510,8 @@ class TestEndToEndIntegration:
         dut.lsq_execute_resp.method = lambda *a: None
         dut.violation_signal.method = lambda *a: None
 
-        lq_v = dut.insert_load(seqnum=1, tid=0, pc=LOAD_PC, mem_size=4)
+        # Younger load (seqnum=2) executes before older store (seqnum=1) PA known
+        lq_v = dut.insert_load(seqnum=2, tid=0, pc=LOAD_PC, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()
         dut.execute_load(lq_v, vaddr=PA, tid=0)
@@ -3490,7 +3521,7 @@ class TestEndToEndIntegration:
         dut.sim_tick()
         dut.sim_tick()
 
-        sq_v = dut.insert_store(seqnum=2, tid=0, pc=STORE_PC, mem_size=4)
+        sq_v = dut.insert_store(seqnum=1, tid=0, pc=STORE_PC, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()
         dut.execute_store_addr(sq_v, vaddr=PA, tid=0)
@@ -3864,9 +3895,13 @@ class TestEndToEndIntegration:
     # Test 11: Violation flow (store→violation_check→violation_signal)
     # ------------------------------------------------------------------
     def test_e2e_violation_flow(self):
-        """Older load (seqnum=1) in LQ with PA. Younger store (seqnum=2)
-        with overlapping PA executes → violation_check → violation_signal
-        fires. Uses parent interfaces only."""
+        """Older store (seqnum=1) in SQ with PA. Younger load (seqnum=2)
+        with overlapping PA already executed → violation_check →
+        violation_signal fires. Uses parent interfaces only.
+
+        Violation semantics: the store must be OLDER (smaller seqnum) than
+        the load. A younger load that already executed before the older
+        store's PA became known is the violator (read stale data)."""
         dut = make_lsq_parent()
         viol_calls = []
         dut.violation_signal.method = lambda *a, **k: viol_calls.append(a)
@@ -3875,8 +3910,8 @@ class TestEndToEndIntegration:
         dut.dcache_store_pa_req.method = lambda *a, **k: None
 
         PA = 0x2000
-        # Older load (seqnum=1): dispatch + execute + DTLB → LQ with PA
-        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
+        # Younger load (seqnum=2): dispatch + execute + DTLB → LQ with PA
+        lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x100, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()  # insert commits
         dut.execute_load(lq_idx, vaddr=PA, tid=0)
@@ -3885,8 +3920,8 @@ class TestEndToEndIntegration:
         dut.sim_tick()  # parent up_process: translate→pending set_phys_addr on LQ
         dut.sim_tick()  # LQ up_process: set_phys_addr → eff_addr_valid=True, fsm='translated'
 
-        # Younger store (seqnum=2): dispatch + execute + DTLB
-        sq_idx = dut.insert_store(seqnum=2, tid=0, pc=0x200, mem_size=4)
+        # Older store (seqnum=1): dispatch + execute + DTLB
+        sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x200, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()  # insert commits
         dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
@@ -3900,8 +3935,8 @@ class TestEndToEndIntegration:
         dut.sim_tick()  # LQ up_process sees pending_violation → violation_signal fires
 
         assert len(viol_calls) > 0, (
-            f"violation_signal should fire when younger store overlaps "
-            f"older in-flight load (viol_calls={viol_calls})"
+            f"violation_signal should fire when older store overlaps "
+            f"younger in-flight load (viol_calls={viol_calls})"
         )
 
     # ------------------------------------------------------------------
@@ -4151,7 +4186,10 @@ class TestEndToEndIntegration:
         """GAP-R3-6: LSQDepCheckShift right-shifts addresses before
         violation comparison. With shift=1, byte-granular addresses
         in the same shifted block (e.g. 0x2000 and 0x2001 → both 0x1000)
-        are detected as overlapping."""
+        are detected as overlapping.
+
+        Violation semantics: store must be OLDER (smaller seqnum) than
+        the load for a violation to be detected."""
         dut = make_lsq_parent(cfg_LSQDepCheckShift=1)
         viol_calls = []
         dut.violation_signal.method = lambda *a: viol_calls.append(a)
@@ -4163,7 +4201,8 @@ class TestEndToEndIntegration:
         PA_L = 0x2000
         PA_S = 0x2001
 
-        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
+        # Younger load (seqnum=2) executes first; older store (seqnum=1) triggers violation
+        lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x100, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()
         dut.execute_load(lq_idx, vaddr=PA_L, tid=0)
@@ -4173,7 +4212,7 @@ class TestEndToEndIntegration:
         dut.sim_tick()
         dut.sim_tick()
 
-        sq_idx = dut.insert_store(seqnum=2, tid=0, pc=0x200, mem_size=4)
+        sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x200, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()
         dut.execute_store_addr(sq_idx, vaddr=PA_S, tid=0)
@@ -4608,7 +4647,11 @@ class TestEndToEndIntegration:
         STA so violation_check fires from up_once_store_translated.
         Parent interfaces only: insert_load/store, execute_load,
         translate_result, violation_signal (captured), violation_ack.
-        Gray-box: inspects lq_core state for assertions only."""
+        Gray-box: inspects lq_core state for assertions only.
+
+        Violation semantics: the store must be OLDER (smaller seqnum) than
+        the load for a violation to be detected (younger load read stale data).
+        """
         dut = make_lsq_parent()
         viol_calls = []
         dut.lsq_execute_resp.method = lambda *a, **k: None
@@ -4620,8 +4663,8 @@ class TestEndToEndIntegration:
 
         PA = 0x1000
 
-        # Load: in-flight (eff_addr_valid=True, completed=False)
-        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
+        # Younger load (seqnum=2): in-flight (eff_addr_valid=True, completed=False)
+        lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x100, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0, inst_list_idx=0)
         dut.sim_tick()
         dut.translate_result(lq_idx, PA, 0, False, 0)
@@ -4630,9 +4673,9 @@ class TestEndToEndIntegration:
         assert dut.lq_core.state_lq[lq_idx]["eff_addr_valid"] is True
         assert dut.lq_core.state_lq[lq_idx]["completed"] is False
 
-        # Store at overlapping PA — translate BEFORE STA so violation_check
-        # fires from up_once_store_translated (PA known before execute).
-        sq_idx = dut.insert_store(seqnum=2, tid=0, pc=0x200, mem_size=4)
+        # Older store (seqnum=1) at overlapping PA — translate BEFORE STA so
+        # violation_check fires from up_once_store_translated (PA known before execute).
+        sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x200, mem_size=4)
         dut.sim_tick()  # insert processed → fsm="idle"
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
         dut.translate_result(sq_tag, PA, 0, False, 0)

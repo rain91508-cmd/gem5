@@ -23,16 +23,19 @@ import sys
 # Ensure conftest is loaded for real pymtl3 setup
 sys.path.insert(0, os.path.dirname(__file__))
 
-from .conftest import (
-    make_frontend,
-    make_tick_req,
-    make_backward_ctrl_bus,
-    make_icache_resp,
+from o3.bac_cl import (
+    BACStatus,
+    SquashType,
 )
-
-from o3.bac_cl import BACStatus, SquashType
-from o3.fetch_cl import FetchGlobalStatus, FetchStatus
-from o3.decode_cl import DecodeStatus, DecodeBPUCorrectionReq, DecodeSquashToFetchReq
+from o3.decode_cl import (
+    DecodeBPUCorrectionReq,
+    DecodeSquashToFetchReq,
+    DecodeStatus,
+)
+from o3.fetch_cl import (
+    FetchGlobalStatus,
+    FetchStatus,
+)
 from o3.interfaces.backward_ctrl_ifc import (
     BcMispredictInst,
     CommitInfo,
@@ -42,30 +45,41 @@ from o3.interfaces.ftq_fetch_ifc import (
     FtqToFetchReq,
 )
 
+from .conftest import (
+    make_backward_ctrl_bus,
+    make_frontend,
+    make_icache_resp,
+    make_tick_req,
+)
 
 # ======================================================================
 # RISC-V instruction encodings for synthetic sequences
 # ======================================================================
 
-ADDI_X1_X0_1 = 0x00100093   # ADDI x1, x0, 1
-ADDI_X2_X0_2 = 0x00200113   # ADDI x2, x0, 2
-ADDI_X3_X0_3 = 0x00300193   # ADDI x3, x0, 3
-NOP           = 0x00000013   # ADDI x0, x0, 0 (NOP)
-BEQ_ALWAYS_8 = 0x00008063   # BEQ x0, x0, +8 (branch always, offset=8)
-JAL_X0_8     = 0x0000406F   # JAL x0, +8 (unconditional jump, offset=8)
+ADDI_X1_X0_1 = 0x00100093  # ADDI x1, x0, 1
+ADDI_X2_X0_2 = 0x00200113  # ADDI x2, x0, 2
+ADDI_X3_X0_3 = 0x00300193  # ADDI x3, x0, 3
+NOP = 0x00000013  # ADDI x0, x0, 0 (NOP)
+BEQ_ALWAYS_8 = 0x00008063  # BEQ x0, x0, +8 (branch always, offset=8)
+JAL_X0_8 = 0x0000406F  # JAL x0, +8 (unconditional jump, offset=8)
 
 
 # ======================================================================
 # Helpers
 # ======================================================================
 
+
 def _pack_4_instructions(i0, i1, i2, i3):
     """Pack four 32-bit RISC-V instructions into a single 128-bit integer.
 
     Little-endian byte order: i0 is at the lowest address.
     """
-    return (i0 & 0xFFFFFFFF) | ((i1 & 0xFFFFFFFF) << 32) | \
-           ((i2 & 0xFFFFFFFF) << 64) | ((i3 & 0xFFFFFFFF) << 96)
+    return (
+        (i0 & 0xFFFFFFFF)
+        | ((i1 & 0xFFFFFFFF) << 32)
+        | ((i2 & 0xFFFFFFFF) << 64)
+        | ((i3 & 0xFFFFFFFF) << 96)
+    )
 
 
 def _pack_8_instructions(*insts):
@@ -377,7 +391,9 @@ class TestICacheAccessFlow:
         fe = make_frontend()
         resp = make_icache_resp(
             icache_resp_valid=True,
-            icache_resp_data=_pack_4_instructions(ADDI_X1_X0_1, ADDI_X2_X0_2, NOP, NOP),
+            icache_resp_data=_pack_4_instructions(
+                ADDI_X1_X0_1, ADDI_X2_X0_2, NOP, NOP
+            ),
             icache_resp_txn_id=0,
         )
         fe.icache_resp(resp)
@@ -467,15 +483,15 @@ class TestDecodeFlow:
         """
         fe = make_frontend()
         # Verify the wiring exists (no AttributeError)
-        assert hasattr(fe.decode, 'decode_drain_sel')
-        assert hasattr(fe.fetch, 'decode_drain_sel')
+        assert hasattr(fe.decode, "decode_drain_sel")
+        assert hasattr(fe.fetch, "decode_drain_sel")
 
     def test_decode_to_rename_interface_exists(self):
         """Decode's decode_to_rename CallerIfcCL is exposed via Frontend alias."""
         fe = make_frontend()
         # ADR 0002: FrontendCL exposes decode_to_rename as an alias of
         # s.decode.decode_to_rename (CallerIfcCL, not a CalleeIfcCL sink).
-        assert hasattr(fe, 'decode_to_rename')
+        assert hasattr(fe, "decode_to_rename")
         assert fe.decode_to_rename is fe.decode.decode_to_rename
 
 
@@ -557,25 +573,31 @@ class TestSquashFlow:
         # Insert FTQ entries so get_oldest_bpu_anchor works
         # Use realistic range so Fetch doesn't trigger unwanted resteer
         from o3.interfaces.ftq_ctrl_ifc import FTQInsertReq
-        fe.bac.ftq.insert(0, FTQInsertReq(
-            ftq_bb_idx=1,
-            ftq_start_pc=0,
-            ftq_end_pc=0x40,
-        ))
+
+        fe.bac.ftq.insert(
+            0,
+            FTQInsertReq(
+                ftq_bb_idx=1,
+                ftq_start_pc=0,
+                ftq_end_pc=0x40,
+            ),
+        )
         _tick_ftq(fe.bac.ftq)
 
         # Apply commit squash with mispredict
         tick_req = make_tick_req(
             bc_commit_squash=[True],
-            commit_info=[CommitInfo(
-                pc=0x2000,
-                mispredictInst=BcMispredictInst(
-                    bc_misp_inst_seqnum=10,
-                    bc_misp_inst_tid=0,
-                    bc_misp_inst_pc=0x1000,
-                ),
-                branchTaken=True,
-            )],
+            commit_info=[
+                CommitInfo(
+                    pc=0x2000,
+                    mispredictInst=BcMispredictInst(
+                        bc_misp_inst_seqnum=10,
+                        bc_misp_inst_tid=0,
+                        bc_misp_inst_pc=0x1000,
+                    ),
+                    branchTaken=True,
+                )
+            ],
             bc_bb_idx=[100],
         )
         _tick_frontend(fe, tick_req=tick_req)
@@ -693,6 +715,7 @@ class TestBACResteerFlow:
 
         # Issue resteer request
         from o3.interfaces.fetch_bac_ifc import FetchToBACResteerReq
+
         req = FetchToBACResteerReq(
             bac_resteer_req_valid=True,
             bac_resteer_req_pc=0x4000,
@@ -721,6 +744,7 @@ class TestBACResteerFlow:
         _tick_frontend(fe, tick_req=make_tick_req())
 
         from o3.interfaces.fetch_bac_ifc import FetchToBACResteerReq
+
         req = FetchToBACResteerReq(
             bac_resteer_req_valid=True,
             bac_resteer_req_pc=0x4000,
@@ -751,6 +775,7 @@ class TestBACResteerFlow:
         _tick_frontend(fe, tick_req=make_tick_req())
 
         from o3.interfaces.fetch_bac_ifc import FetchToBACResteerReq
+
         req = FetchToBACResteerReq(
             bac_resteer_req_valid=True,
             bac_resteer_req_pc=0x4000,
@@ -778,6 +803,7 @@ class TestBACResteerFlow:
         _tick_frontend(fe, tick_req=make_tick_req())
 
         from o3.interfaces.fetch_bac_ifc import FetchToBACResteerReq
+
         req = FetchToBACResteerReq(
             bac_resteer_req_valid=True,
             bac_resteer_req_pc=0x4000,
@@ -806,6 +832,7 @@ class TestBACResteerFlow:
 
         # First resteer (buffered)
         from o3.interfaces.fetch_bac_ifc import FetchToBACResteerReq
+
         req = FetchToBACResteerReq(
             bac_resteer_req_valid=True,
             bac_resteer_req_pc=0x4000,
@@ -837,8 +864,8 @@ class TestBACResteerFlow:
         """
         fe = make_frontend()
         # Verify wiring exists
-        assert hasattr(fe.fetch, 'bac_resteer_to_bac')
-        assert hasattr(fe.bac, 'bac_resteer_from_fetch')
+        assert hasattr(fe.fetch, "bac_resteer_to_bac")
+        assert hasattr(fe.bac, "bac_resteer_from_fetch")
 
     def test_fetch_resteer_to_bac_end_to_end(self):
         """FetchCL bac_resteer_to_bac -> BAC -> ack visible end-to-end (Section 3.6).
@@ -857,6 +884,7 @@ class TestBACResteerFlow:
         # Call Fetch's bac_resteer_to_bac CallerIfcCL, which is wired to
         # BAC's bac_resteer_from_fetch CalleeIfcCL via //=.
         from o3.interfaces.fetch_bac_ifc import FetchToBACResteerReq
+
         req = FetchToBACResteerReq(
             bac_resteer_req_valid=True,
             bac_resteer_req_pc=0x4000,
@@ -866,12 +894,12 @@ class TestBACResteerFlow:
 
         # Request is buffered; state updates happen on the next tick
         _tick_frontend(fe, tick_req=make_tick_req())
-        assert fe.bac.get_pc(0) == 0x4000, (
-            f"Expected BAC PC=0x4000, got 0x{fe.bac.get_pc(0):x}"
-        )
-        assert fe.bac.get_status(0) == BACStatus.Squashing, (
-            f"Expected BAC Squashing, got {fe.bac.get_status(0)}"
-        )
+        assert (
+            fe.bac.get_pc(0) == 0x4000
+        ), f"Expected BAC PC=0x4000, got 0x{fe.bac.get_pc(0):x}"
+        assert (
+            fe.bac.get_status(0) == BACStatus.Squashing
+        ), f"Expected BAC Squashing, got {fe.bac.get_status(0)}"
 
         # Ack visible one cycle after Squashing -> Running
         _tick_frontend(fe, tick_req=make_tick_req())
@@ -965,8 +993,11 @@ class TestFrontendIntegration:
         _tick_frontend(fe, tick_req=make_tick_req(), bc=bc)
 
         # Fetch per-thread should have trap pending set
-        assert fe.fetch._cfg_per_thread[0]._state_interrupt_pending is True or \
-               fe.fetch._cfg_per_thread[0].get_status() == FetchStatus.TrapPending
+        assert (
+            fe.fetch._cfg_per_thread[0]._state_interrupt_pending is True
+            or fe.fetch._cfg_per_thread[0].get_status()
+            == FetchStatus.TrapPending
+        )
 
     def test_interrupt_pending_via_backward_bus(self):
         """interruptPending from CommitInfo sets Fetch interrupt flag (Section 3.4.6)."""
@@ -1012,12 +1043,16 @@ class TestFrontendIntegration:
         # Use valid start_pc/end_pc ranges so FTQ auto-push to Fetch
         # does not trigger resteer due to invalid range bounds.
         from o3.interfaces.ftq_ctrl_ifc import FTQInsertReq
+
         for i in range(2):
-            fe.bac.ftq.insert(0, FTQInsertReq(
-                ftq_bb_idx=i + 1,
-                ftq_start_pc=i * 0x100,
-                ftq_end_pc=(i + 1) * 0x100,
-            ))
+            fe.bac.ftq.insert(
+                0,
+                FTQInsertReq(
+                    ftq_bb_idx=i + 1,
+                    ftq_start_pc=i * 0x100,
+                    ftq_end_pc=(i + 1) * 0x100,
+                ),
+            )
             _tick_ftq(fe.bac.ftq)
 
         assert fe.bac.ftq.is_full(0) is True
@@ -1109,14 +1144,18 @@ class TestFTQToFetchDataPath:
         # by FTQ's @update_once up_ftq_sm.  Because up_ftq_sm may run before
         # BAC's up_tick in @update_once ordering, the squash takes effect
         # in the NEXT cycle.  Add extra sim_ticks so the flush + refill propagate.
-        _tick_frontend(fe, tick_req=make_tick_req())  # FTQ processes flush; BAC transitions to Running + pushes new entries
-        _tick_frontend(fe, tick_req=make_tick_req())  # FTQ processes new push_back from BAC
+        _tick_frontend(
+            fe, tick_req=make_tick_req()
+        )  # FTQ processes flush; BAC transitions to Running + pushes new entries
+        _tick_frontend(
+            fe, tick_req=make_tick_req()
+        )  # FTQ processes new push_back from BAC
 
         # After the extra ticks: FTQ flush has been processed AND BAC has
         # transitioned Squashing→Running and refilled FTQ entries.
-        assert fe.bac.ftq._pending_squash[0] is False, (
-            "FTQ squash should have been processed"
-        )
+        assert (
+            fe.bac.ftq._pending_squash[0] is False
+        ), "FTQ squash should have been processed"
         resp = fe.bac.ftq.read_head(0)
         assert resp.head_valid is True, (
             "FTQ should have refilled after squash+refill cycle, "
@@ -1131,10 +1170,12 @@ class TestFTQToFetchDataPath:
         """
         fe = make_frontend()
         # Simulate FTQ pushing head entry to Fetch via ftq_from
-        from o3.interfaces.ftq_fetch_ifc import FtqHeadEntry, FtqToFetchReq
-        head_entry = FtqHeadEntry(
-            ft_bb_idx=1, start_pc=0x1000, end_pc=0x1020
+        from o3.interfaces.ftq_fetch_ifc import (
+            FtqHeadEntry,
+            FtqToFetchReq,
         )
+
+        head_entry = FtqHeadEntry(ft_bb_idx=1, start_pc=0x1000, end_pc=0x1020)
         req = FtqToFetchReq(
             ftq_head_valid=True,
             ftq_head_entry=head_entry,
@@ -1160,10 +1201,12 @@ class TestFTQToFetchDataPath:
         """
         fe = make_frontend()
         # Inject FTQ head entry via Fetch's ftq_from CalleeIfcCL
-        from o3.interfaces.ftq_fetch_ifc import FtqHeadEntry, FtqToFetchReq
-        head_entry = FtqHeadEntry(
-            ft_bb_idx=1, start_pc=0x1000, end_pc=0x1020
+        from o3.interfaces.ftq_fetch_ifc import (
+            FtqHeadEntry,
+            FtqToFetchReq,
         )
+
+        head_entry = FtqHeadEntry(ft_bb_idx=1, start_pc=0x1000, end_pc=0x1020)
         req = FtqToFetchReq(
             ftq_head_valid=True,
             ftq_head_entry=head_entry,
@@ -1197,6 +1240,7 @@ class TestFTQToFetchDataPath:
         # required before is_full() (which reads _state_ftq_count) sees the
         # final entry.
         from o3.interfaces.ftq_ctrl_ifc import FTQInsertReq
+
         for i in range(2):
             fe.bac.ftq.insert(0, FTQInsertReq(ftq_bb_idx=i + 1))
             _tick_ftq(fe.bac.ftq)
@@ -1231,6 +1275,7 @@ class TestFTQToFetchDataPath:
 
         # Pop head entry
         from o3.interfaces.ftq_pop_head_ifc import PopHeadReq
+
         pop_resp = fe.bac.ftq.pop_head(PopHeadReq(tid=0))
         assert pop_resp.success is True
         # Three ticks: (1) process pop, (2) resolve SRAM read bubble,
@@ -1282,6 +1327,7 @@ class TestFetchToDecodeDrain:
 
         # Manually push an instruction into Fetch's shared fetch queue
         from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode
+
         inst = DynInstFetchDecode(
             fd_inst_seqnum=1,
             fd_inst_tid=0,
@@ -1298,6 +1344,7 @@ class TestFetchToDecodeDrain:
 
         # Send a decode drain request selecting thread 0
         from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
+
         drain_req = FetchToDecodeReq(
             fd_tid_sel=0,
             fd_tid_sel_valid=True,
@@ -1335,6 +1382,7 @@ class TestFetchToDecodeDrain:
 
         # Push an instruction into Fetch's queue
         from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode
+
         inst = DynInstFetchDecode(
             fd_inst_seqnum=1,
             fd_inst_tid=0,
@@ -1362,6 +1410,7 @@ class TestFetchToDecodeDrain:
 
         # Push an instruction
         from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode
+
         inst = DynInstFetchDecode(
             fd_inst_seqnum=1,
             fd_inst_tid=0,
@@ -1371,6 +1420,7 @@ class TestFetchToDecodeDrain:
 
         # Send drain request AND set drain stall
         from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
+
         drain_req = FetchToDecodeReq(
             fd_tid_sel=0,
             fd_tid_sel_valid=True,
@@ -1399,10 +1449,12 @@ class TestFetchToDecodeDrain:
         fe.fetch._cfg_per_thread[0]._state_pc = 0x1000
 
         # Inject FTQ head entry to give Fetch a fetch target
-        from o3.interfaces.ftq_fetch_ifc import FtqHeadEntry, FtqToFetchReq
-        head_entry = FtqHeadEntry(
-            ft_bb_idx=1, start_pc=0x1000, end_pc=0x1020
+        from o3.interfaces.ftq_fetch_ifc import (
+            FtqHeadEntry,
+            FtqToFetchReq,
         )
+
+        head_entry = FtqHeadEntry(ft_bb_idx=1, start_pc=0x1000, end_pc=0x1020)
         req = FtqToFetchReq(
             ftq_head_valid=True,
             ftq_head_entry=head_entry,
@@ -1433,28 +1485,34 @@ class TestFetchToDecodeDrain:
         if fq_size == 0:
             # Fallback: push instructions directly to test drain path
             from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode
+
             for i in range(4):
                 inst = DynInstFetchDecode(
-                    fd_inst_seqnum=i + 1, fd_inst_tid=0, fd_inst_pc=0x1000 + i * 4,
+                    fd_inst_seqnum=i + 1,
+                    fd_inst_tid=0,
+                    fd_inst_pc=0x1000 + i * 4,
                 )
                 fe.fetch._fq_push_tail(0, inst)
             # FQ push is buffered -- commit it with a sim_tick
             fe.sim_tick()
             fq_size = fe.fetch._fq_size(0)
 
-        assert fq_size > 0, f"Expected instructions in fetch queue, got size={fq_size}"
+        assert (
+            fq_size > 0
+        ), f"Expected instructions in fetch queue, got size={fq_size}"
 
         # Send decode drain request
         from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
+
         drain_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
         fe.fetch.decode_drain_sel(drain_req)
         _tick_frontend(fe, tick_req=make_tick_req())
 
         # Instructions should have drained to Decode (1-cycle latency)
         _tick_frontend(fe, tick_req=make_tick_req())
-        assert fe._pending_decode_to_rename_count > 0, (
-            f"Expected instructions in Decode rename log, got count={fe._pending_decode_to_rename_count}"
-        )
+        assert (
+            fe._pending_decode_to_rename_count > 0
+        ), f"Expected instructions in Decode rename log, got count={fe._pending_decode_to_rename_count}"
 
     def test_fetch_drain_multiple_instructions(self):
         """Fetch drains multiple instructions in one beat (up to decode_width).
@@ -1543,8 +1601,8 @@ class TestFetchToDecodeDrain:
         insts_data = [
             (ADDI_X1_X0_1, 0x1000),  # ADDI x1, x0, 1
             (ADDI_X2_X0_2, 0x1004),  # ADDI x2, x0, 2
-            (NOP, 0x1008),           # NOP
-            (ADDI_X3_X0_3, 0x100C), # ADDI x3, x0, 3
+            (NOP, 0x1008),  # NOP
+            (ADDI_X3_X0_3, 0x100C),  # ADDI x3, x0, 3
         ]
         for i, (opcode, pc) in enumerate(insts_data):
             inst = DynInstFetchDecode(
@@ -1558,12 +1616,13 @@ class TestFetchToDecodeDrain:
             assert _fq_push_direct(0, inst), f"Failed to push instruction {i}"
 
         fq_size = fe.fetch._fq_size(0)
-        assert fq_size > 0, (
-            f"Expected instructions in fetch queue, got size={fq_size}"
-        )
+        assert (
+            fq_size > 0
+        ), f"Expected instructions in fetch queue, got size={fq_size}"
 
         # Cycle 4: Drain to Decode
         from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
+
         drain_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
         fe.fetch.decode_drain_sel(drain_req)
         # In CL, @update_ff runs before @update_once each cycle.  Pending DR
@@ -1578,9 +1637,9 @@ class TestFetchToDecodeDrain:
 
         # Verify decode_to_rename counter captured the request
         dr_count = fe._pending_decode_to_rename_count
-        assert dr_count > 0, (
-            f"Expected decode_to_rename request, got {dr_count}"
-        )
+        assert (
+            dr_count > 0
+        ), f"Expected decode_to_rename request, got {dr_count}"
 
         # Pop instructions from DR buffer via dr_pop.
         # NOTE: DR entries are drained after dispatch to Rename (decode_cl.py
@@ -1588,12 +1647,14 @@ class TestFetchToDecodeDrain:
         # expects 4 entries, but if Rename consumed them, dr_pop returns 0.
         # Accept both: 4 (pre-drain) or 0 (post-drain with DR drain fix).
         from o3.decode_cl import DecodeRenamePopReq
+
         pop_req = DecodeRenamePopReq(tid=0, count=4)
         pop_resp = fe.decode.dr_pop(pop_req)
 
-        assert pop_resp.count in (0, 4), (
-            f"Expected 0 or 4 instructions from dr_pop, got {pop_resp.count}"
-        )
+        assert pop_resp.count in (
+            0,
+            4,
+        ), f"Expected 0 or 4 instructions from dr_pop, got {pop_resp.count}"
         if pop_resp.count == 0:
             # DR was drained by dispatch; skip field verification
             return
@@ -1603,9 +1664,15 @@ class TestFetchToDecodeDrain:
         inst0 = pop_resp.insts[0]
         assert inst0.dr_inst_is_nop is False, "ADDI should not be NOP"
         assert inst0.dr_inst_is_branch is False, "ADDI should not be branch"
-        assert inst0.dr_inst_num_srcs == 1, f"ADDI x1,x0,1: expected 1 src, got {inst0.dr_inst_num_srcs}"
-        assert inst0.dr_inst_num_dests == 1, f"ADDI x1,x0,1: expected 1 dest, got {inst0.dr_inst_num_dests}"
-        assert inst0.dr_inst_branch_type == 0, f"ADDI should have NoBranch type, got {inst0.dr_inst_branch_type}"
+        assert (
+            inst0.dr_inst_num_srcs == 1
+        ), f"ADDI x1,x0,1: expected 1 src, got {inst0.dr_inst_num_srcs}"
+        assert (
+            inst0.dr_inst_num_dests == 1
+        ), f"ADDI x1,x0,1: expected 1 dest, got {inst0.dr_inst_num_dests}"
+        assert (
+            inst0.dr_inst_branch_type == 0
+        ), f"ADDI should have NoBranch type, got {inst0.dr_inst_branch_type}"
 
         # Instruction 1: ADDI x2, x0, 2
         inst1 = pop_resp.insts[1]
@@ -1665,7 +1732,9 @@ class TestEndToEndBTBMissAndTraining:
           6. Verify PlaceholderOnly squash via bpu_squash_req capture
           7. Verify BAC stays in Running state (no FTQ flush)
         """
-        from o3.bac_cl import SquashType  # noqa (used for PlaceholderOnly check)
+        from o3.bac_cl import (  # noqa (used for PlaceholderOnly check)
+            SquashType,
+        )
         from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode
 
         fe = make_frontend()
@@ -1694,15 +1763,16 @@ class TestEndToEndBTBMissAndTraining:
         # latency issues.  The instruction carries FTQ-is_branch=False so
         # Decode's BTB miss detection (Case 3) triggers correctly.
         from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode
+
         inst = DynInstFetchDecode(
             fd_inst_seqnum=1,
             fd_inst_tid=0,
             fd_inst_pc=0,
             fd_inst_pred_pc=4,
-            fd_inst_pred_taken=False,       # FTQ said not-taken (empty BTB)
-            fd_inst_is_branch=True,          # BEQ is a branch (pre-decode)
-            fd_inst_ftq_is_branch=False,     # FTQ said non-branch (BTB miss)
-            fd_inst_branch_type=4,           # DirectCond
+            fd_inst_pred_taken=False,  # FTQ said not-taken (empty BTB)
+            fd_inst_is_branch=True,  # BEQ is a branch (pre-decode)
+            fd_inst_ftq_is_branch=False,  # FTQ said non-branch (BTB miss)
+            fd_inst_branch_type=4,  # DirectCond
             fd_inst_static_opcode=BEQ_ALWAYS_8,
         )
         fe.fetch._fq_push_tail(0, inst)
@@ -1710,6 +1780,7 @@ class TestEndToEndBTBMissAndTraining:
 
         # Cycle 4: Drain to Decode
         from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
+
         drain_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
         fe.fetch.decode_drain_sel(drain_req)
         _tick_frontend(fe, tick_req=make_tick_req())
@@ -1723,14 +1794,16 @@ class TestEndToEndBTBMissAndTraining:
         _tick_frontend(fe, tick_req=make_tick_req())
 
         # Verify: BAC stays in Running (PlaceholderOnly does NOT flush FTQ)
-        assert fe.bac.get_status(0) == BACStatus.Running, (
-            f"Expected Running after PlaceholderOnly, got {fe.bac.get_status(0)}"
-        )
+        assert (
+            fe.bac.get_status(0) == BACStatus.Running
+        ), f"Expected Running after PlaceholderOnly, got {fe.bac.get_status(0)}"
 
         # Verify: PlaceholderOnly squash was issued via bpu_squash_req
         placeholder_calls = [
-            c for c in squash_calls
-            if c.bpu_squash_valid and c.bpu_squash_type == 2  # PlaceholderOnly = 2
+            c
+            for c in squash_calls
+            if c.bpu_squash_valid
+            and c.bpu_squash_type == 2  # PlaceholderOnly = 2
         ]
         assert len(placeholder_calls) > 0, (
             f"Expected PlaceholderOnly squash call, got {len(squash_calls)} calls: "
@@ -1773,7 +1846,9 @@ class TestEndToEndBTBMissAndTraining:
 
         def mock_squash(req):
             squash_calls.append(req)
-            original_squash(req)  # Must call through for bpu_squash_resp to work
+            original_squash(
+                req
+            )  # Must call through for bpu_squash_resp to work
 
         fe.bac.bpu_squash_req.method = mock_squash
 
@@ -1789,6 +1864,7 @@ class TestEndToEndBTBMissAndTraining:
 
         # Push BEQ directly to shared FQ as in test_btb_miss_placeholder_detection
         from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode
+
         inst = DynInstFetchDecode(
             fd_inst_seqnum=1,
             fd_inst_tid=0,
@@ -1805,6 +1881,7 @@ class TestEndToEndBTBMissAndTraining:
 
         # Cycle 4: Drain to Decode
         from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
+
         drain_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
         fe.fetch.decode_drain_sel(drain_req)
         _tick_frontend(fe, tick_req=make_tick_req())
@@ -1817,12 +1894,17 @@ class TestEndToEndBTBMissAndTraining:
 
         # Verify PlaceholderOnly happened
         placeholder_calls = [
-            c for c in squash_calls
+            c
+            for c in squash_calls
             if c.bpu_squash_valid and c.bpu_squash_type == 2
         ]
-        assert len(placeholder_calls) > 0, "PlaceholderOnly squash should have occurred"
+        assert (
+            len(placeholder_calls) > 0
+        ), "PlaceholderOnly squash should have occurred"
 
-        bb_idx = placeholder_calls[0].bpu_squash_bb_idx if placeholder_calls else 42
+        bb_idx = (
+            placeholder_calls[0].bpu_squash_bb_idx if placeholder_calls else 42
+        )
 
         # Phase 2: Training via bc_commit_bb_idx / doneSeqNum
         # Use the bb_idx from the placeholder; doneSeqNum is the trigger.
@@ -1833,16 +1915,16 @@ class TestEndToEndBTBMissAndTraining:
         _tick_frontend(fe, tick_req=tick_req)
 
         # Verify: BPU update request was made
-        assert len(update_calls) >= 1, (
-            f"Expected at least 1 BPU update, got {len(update_calls)}"
-        )
+        assert (
+            len(update_calls) >= 1
+        ), f"Expected at least 1 BPU update, got {len(update_calls)}"
 
         # The most recent update should match our commit bb_idx
         latest_update = update_calls[-1]
         assert latest_update.bpu_update_valid is True
-        assert latest_update.bpu_update_bb_idx == bb_idx, (
-            f"Expected update bb_idx={bb_idx}, got {latest_update.bpu_update_bb_idx}"
-        )
+        assert (
+            latest_update.bpu_update_bb_idx == bb_idx
+        ), f"Expected update bb_idx={bb_idx}, got {latest_update.bpu_update_bb_idx}"
         assert latest_update.bpu_update_tid == 0
 
         # Verify: BAC state unchanged by training (non-squash signal)
@@ -1900,6 +1982,7 @@ class TestEndToEndBTBMissAndTraining:
 
         # Push BEQ directly to shared FQ as in test_btb_miss_placeholder_detection
         from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode
+
         inst = DynInstFetchDecode(
             fd_inst_seqnum=1,
             fd_inst_tid=0,
@@ -1916,6 +1999,7 @@ class TestEndToEndBTBMissAndTraining:
 
         # Cycle 4: Drain to Decode
         from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
+
         drain_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
         fe.fetch.decode_drain_sel(drain_req)
         _tick_frontend(fe, tick_req=make_tick_req())
@@ -1928,26 +2012,33 @@ class TestEndToEndBTBMissAndTraining:
 
         # Verify PlaceholderOnly occurred
         placeholder_calls = [
-            c for c in squash_calls
+            c
+            for c in squash_calls
             if c.bpu_squash_valid and c.bpu_squash_type == 2
         ]
-        assert len(placeholder_calls) > 0, "PlaceholderOnly squash required for training test"
-        bb_idx = placeholder_calls[0].bpu_squash_bb_idx if placeholder_calls else 42
+        assert (
+            len(placeholder_calls) > 0
+        ), "PlaceholderOnly squash required for training test"
+        bb_idx = (
+            placeholder_calls[0].bpu_squash_bb_idx if placeholder_calls else 42
+        )
 
         # Phase 2: Send training with branch_taken=True (commit with taken branch)
         from o3.interfaces.backward_ctrl_ifc import BcMispredictInst
 
         tick_req = make_tick_req(
             bc_commit_bb_idx=[bb_idx],
-            commit_info=[CommitInfo(
-                branchTaken=True,
-                doneSeqNum=1,
-                mispredictInst=BcMispredictInst(
-                    bc_misp_inst_tid=0,
-                    bc_misp_inst_pc=0,
-                    bc_misp_inst_seqnum=1,
-                ),
-            )],
+            commit_info=[
+                CommitInfo(
+                    branchTaken=True,
+                    doneSeqNum=1,
+                    mispredictInst=BcMispredictInst(
+                        bc_misp_inst_tid=0,
+                        bc_misp_inst_pc=0,
+                        bc_misp_inst_seqnum=1,
+                    ),
+                )
+            ],
         )
         _tick_frontend(fe, tick_req=tick_req)
 
@@ -1967,9 +2058,9 @@ class TestEndToEndBTBMissAndTraining:
         # Each update should carry the correct training data
         for i, update in enumerate(update_calls[-2:]):
             assert update.bpu_update_valid is True
-            assert update.bpu_update_bb_idx == bb_idx, (
-                f"Update {i}: expected bb_idx={bb_idx}, got {update.bpu_update_bb_idx}"
-            )
+            assert (
+                update.bpu_update_bb_idx == bb_idx
+            ), f"Update {i}: expected bb_idx={bb_idx}, got {update.bpu_update_bb_idx}"
             assert update.bpu_update_tid == 0
 
         # Verify: BAC remains Running (training is non-squash signal)
@@ -2016,6 +2107,7 @@ class TestBPUSquashInPlaceholder:
 
         # Push BEQ directly to shared FQ as in test_btb_miss_placeholder_detection
         from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode
+
         inst = DynInstFetchDecode(
             fd_inst_seqnum=1,
             fd_inst_tid=0,
@@ -2032,6 +2124,7 @@ class TestBPUSquashInPlaceholder:
 
         # Cycle 4: Drain to Decode
         from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
+
         drain_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
         fe.fetch.decode_drain_sel(drain_req)
         _tick_frontend(fe, tick_req=make_tick_req())
@@ -2044,10 +2137,13 @@ class TestBPUSquashInPlaceholder:
 
         # Verify: PlaceholderOnly squash was issued
         placeholder_calls = [
-            c for c in squash_calls
+            c
+            for c in squash_calls
             if c.bpu_squash_valid and c.bpu_squash_type == 2
         ]
-        assert len(placeholder_calls) > 0, "PlaceholderOnly squash should have occurred"
+        assert (
+            len(placeholder_calls) > 0
+        ), "PlaceholderOnly squash should have occurred"
 
         # Restore
         fe.bac.bpu_squash_req.method = original_squash
@@ -2102,19 +2198,24 @@ class TestInternalInterfaces:
         self._activate_all_blocks(fe)
 
         # After activation, FTQ should have pushed head to Fetch
-        assert fe.fetch._state_ftq_head[0] is not None, (
-            "FTQ head should be pushed to FetchCL._ftq_head after BAC generates entries"
-        )
+        assert (
+            fe.fetch._state_ftq_head[0] is not None
+        ), "FTQ head should be pushed to FetchCL._ftq_head after BAC generates entries"
         assert fe.fetch._state_ftq_head[0].start_pc is not None
         assert fe.fetch._state_ftq_head[0].end_pc is not None
-        assert fe.fetch._state_ftq_head[0].start_pc < fe.fetch._state_ftq_head[0].end_pc, (
+        assert (
+            fe.fetch._state_ftq_head[0].start_pc
+            < fe.fetch._state_ftq_head[0].end_pc
+        ), (
             f"FTQ entry range should be valid: "
             f"start_pc={fe.fetch._state_ftq_head[0].start_pc}, "
             f"end_pc={fe.fetch._state_ftq_head[0].end_pc}"
         )
 
         # FTQ should have entries
-        assert fe.bac.ftq.is_empty(0) is False, "FTQ should have entries after BAC generation"
+        assert (
+            fe.bac.ftq.is_empty(0) is False
+        ), "FTQ should have entries after BAC generation"
 
     def test_ftq_push_head_fields_match_ftq(self):
         """FTQ head fields in FetchCL match the FTQ's read_head response.
@@ -2135,12 +2236,12 @@ class TestInternalInterfaces:
         assert fetch_head is not None, "FetchCL._ftq_head should be populated"
 
         # Verify fields match
-        assert fetch_head.start_pc == ftq_resp.head_entry.start_pc, (
-            f"start_pc mismatch: Fetch={fetch_head.start_pc}, FTQ={ftq_resp.head_entry.start_pc}"
-        )
-        assert fetch_head.end_pc == ftq_resp.head_entry.end_pc, (
-            f"end_pc mismatch: Fetch={fetch_head.end_pc}, FTQ={ftq_resp.head_entry.end_pc}"
-        )
+        assert (
+            fetch_head.start_pc == ftq_resp.head_entry.start_pc
+        ), f"start_pc mismatch: Fetch={fetch_head.start_pc}, FTQ={ftq_resp.head_entry.start_pc}"
+        assert (
+            fetch_head.end_pc == ftq_resp.head_entry.end_pc
+        ), f"end_pc mismatch: Fetch={fetch_head.end_pc}, FTQ={ftq_resp.head_entry.end_pc}"
 
     def test_pop_head_clear_history_dispatched(self):
         """FetchCL dispatches pop_head and clear_head_history to FTQ after
@@ -2162,7 +2263,9 @@ class TestInternalInterfaces:
         _tick_frontend(fe, tick_req=make_tick_req())
 
         # Get the txn_id from the issued icache request
-        assert fe._pending_last_icache_req is not None, "Expected icache_req to be issued"
+        assert (
+            fe._pending_last_icache_req is not None
+        ), "Expected icache_req to be issued"
         icache_req = fe._pending_last_icache_req
         txn_id = icache_req.icache_req_txn_id
 
@@ -2170,7 +2273,14 @@ class TestInternalInterfaces:
         resp = make_icache_resp(
             icache_resp_valid=True,
             icache_resp_data=_pack_8_instructions(
-                NOP, NOP, NOP, NOP, NOP, NOP, NOP, NOP,
+                NOP,
+                NOP,
+                NOP,
+                NOP,
+                NOP,
+                NOP,
+                NOP,
+                NOP,
             ),
             icache_resp_txn_id=txn_id,
         )
@@ -2187,9 +2297,9 @@ class TestInternalInterfaces:
 
         # Per-thread PC should have advanced past start_pc
         pt_pc = fe.fetch._cfg_per_thread[0].get_pc()
-        assert pt_pc > 0, (
-            f"Per-thread PC should have advanced, got {hex(pt_pc)}"
-        )
+        assert (
+            pt_pc > 0
+        ), f"Per-thread PC should have advanced, got {hex(pt_pc)}"
 
         # Per-thread fetch queue should have instructions
         fq_size = fe.fetch._fq_size(0)
@@ -2203,15 +2313,16 @@ class TestInternalInterfaces:
         _tick_frontend(fe, tick_req=make_tick_req())
 
         # FTQ should have processed any pending pop
-        assert fe.bac.ftq._pending_pop_tid is None or fe.bac.ftq._pending_pop_tid == 0, (
-            "FTQ pop should have been processed"
-        )
+        assert (
+            fe.bac.ftq._pending_pop_tid is None
+            or fe.bac.ftq._pending_pop_tid == 0
+        ), "FTQ pop should have been processed"
 
         # Verify FTQ head state (may be valid if cascading pop occurred,
         # or invalid if SRAM read is pending). Either state is acceptable.
-        assert fe.bac.ftq._state_head_valid[0] is not None, (
-            "FTQ head state should be defined after pop processing"
-        )
+        assert (
+            fe.bac.ftq._state_head_valid[0] is not None
+        ), "FTQ head state should be defined after pop processing"
 
     def test_pop_head_clear_history_buffered_before_dispatch(self):
         """I-cache response data is correctly forwarded to per-thread fetch.
@@ -2237,8 +2348,14 @@ class TestInternalInterfaces:
         resp = make_icache_resp(
             icache_resp_valid=True,
             icache_resp_data=_pack_8_instructions(
-                ADDI_X1_X0_1, ADDI_X2_X0_2, ADDI_X3_X0_3, NOP,
-                NOP, NOP, NOP, NOP,
+                ADDI_X1_X0_1,
+                ADDI_X2_X0_2,
+                ADDI_X3_X0_3,
+                NOP,
+                NOP,
+                NOP,
+                NOP,
+                NOP,
             ),
             icache_resp_txn_id=txn_id,
         )
@@ -2250,9 +2367,9 @@ class TestInternalInterfaces:
 
         # Per-thread PC should have advanced to end_pc (0x20)
         pt_pc = fe.fetch._cfg_per_thread[0].get_pc()
-        assert pt_pc >= 0x20, (
-            f"Per-thread PC should have reached end_pc, got {hex(pt_pc)}"
-        )
+        assert (
+            pt_pc >= 0x20
+        ), f"Per-thread PC should have reached end_pc, got {hex(pt_pc)}"
 
     def test_per_thread_round_trip_tick_req(self):
         """PerThreadFetchTickReq carries FTQ head data to per-thread fetch.
@@ -2272,9 +2389,10 @@ class TestInternalInterfaces:
         # Per-thread fetch should have transitioned to Running
         # (after activation, per-thread fetch processes tick_req)
         pt_status = fe.fetch._cfg_per_thread[0].get_status()
-        assert pt_status in (FetchStatus.Running, FetchStatus.IcacheAccessComplete), (
-            f"Per-thread fetch should be Running or IcacheAccessComplete, got {pt_status}"
-        )
+        assert pt_status in (
+            FetchStatus.Running,
+            FetchStatus.IcacheAccessComplete,
+        ), f"Per-thread fetch should be Running or IcacheAccessComplete, got {pt_status}"
 
     def test_per_thread_round_trip_inst_count(self):
         """PerThreadFetchTickResp carries pt_new_num_inst back to FetchCL.
@@ -2295,7 +2413,14 @@ class TestInternalInterfaces:
         resp = make_icache_resp(
             icache_resp_valid=True,
             icache_resp_data=_pack_8_instructions(
-                NOP, NOP, NOP, NOP, NOP, NOP, NOP, NOP,
+                NOP,
+                NOP,
+                NOP,
+                NOP,
+                NOP,
+                NOP,
+                NOP,
+                NOP,
             ),
             icache_resp_txn_id=txn_id,
         )
@@ -2306,9 +2431,9 @@ class TestInternalInterfaces:
 
         # Per-thread PC should have advanced to end_pc (0x20)
         pt_pc = fe.fetch._cfg_per_thread[0].get_pc()
-        assert pt_pc >= 0x20, (
-            f"Per-thread PC should have reached end_pc, got {hex(pt_pc)}"
-        )
+        assert (
+            pt_pc >= 0x20
+        ), f"Per-thread PC should have reached end_pc, got {hex(pt_pc)}"
 
     def test_ftq_empty_after_squash_then_refill(self):
         """After squash, FTQ is empty; BAC refills on next cycle.
@@ -2317,6 +2442,12 @@ class TestInternalInterfaces:
           1. FTQ has entries → squash flushes FTQ
           2. FTQ is empty → BAC generates new entries
           3. FTQ pushes new head to Fetch
+
+        In the real O3CoreCL, the commit squash signal is fanned out to
+        BOTH BAC (via BACBackwardCtrlBus) and Fetch (via BackwardCtrlBus).
+        Fetch needs commit_info[tid].squash to clear its cached FTQ head
+        and squash its per-thread state; without it, Fetch keeps a stale
+        FTQ head and the FTQ push mechanism won't re-push a new head.
         """
         fe = make_frontend()
         self._activate_all_blocks(fe)
@@ -2324,13 +2455,18 @@ class TestInternalInterfaces:
         # Verify FTQ has entries
         assert fe.bac.ftq.is_empty(0) is False, "FTQ should have entries"
 
-        # Apply commit squash
+        # Apply commit squash — send to BOTH BAC (tick_req) and Fetch (bc).
+        # BACBackwardCtrlBus carries bc_commit_squash for BAC's squash logic;
+        # BackwardCtrlBus carries commit_info[tid].squash for Fetch's squash
+        # logic (clears cached FTQ head, squashes per-thread state).
         tick_req = make_tick_req(
             bc_commit_squash=[True],
             commit_info=[CommitInfo(pc=0x2000)],
             bc_bb_idx=[100],
         )
-        _tick_frontend(fe, tick_req=tick_req)
+        bc = make_backward_ctrl_bus()
+        bc.commit_info[0] = CommitInfo(squash=True, pc=0x2000)
+        _tick_frontend(fe, tick_req=tick_req, bc=bc)
 
         # Squash processes in BAC's @update_once and FTQ's @update_ff
         # Next tick: FTQ flush takes effect, BAC refills
@@ -2338,15 +2474,15 @@ class TestInternalInterfaces:
 
         # FTQ should have been refilled (BAC generates new entries after squash)
         # or at least BAC should be Running
-        assert fe.bac.get_status(0) == BACStatus.Running, (
-            "BAC should be Running after squash recovery"
-        )
+        assert (
+            fe.bac.get_status(0) == BACStatus.Running
+        ), "BAC should be Running after squash recovery"
 
         # After refill, FTQ head should be pushed to Fetch
         # (BAC generates entry in one tick, FTQ commits it next tick,
         #  then push to Fetch takes another tick)
         _tick_frontend(fe, tick_req=make_tick_req())
         _tick_frontend(fe, tick_req=make_tick_req())
-        assert fe.fetch._state_ftq_head[0] is not None, (
-            "FTQ head should be re-pushed to Fetch after squash and refill"
-        )
+        assert (
+            fe.fetch._state_ftq_head[0] is not None
+        ), "FTQ head should be re-pushed to Fetch after squash and refill"

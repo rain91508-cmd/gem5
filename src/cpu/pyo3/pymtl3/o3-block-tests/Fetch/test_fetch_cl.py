@@ -213,7 +213,7 @@ class TestGetFetchingThread:
     def test_f30_single_thread_running(self):
         """F-30: Single Running thread is selected (Section 2.10)."""
         fetch = make_fetch(cfg_max_threads=1)
-        fetch._cfg_per_thread[0]._next_status = FetchStatus.Running
+        fetch._cfg_per_thread[0]._pending_status = FetchStatus.Running
         fetch._next_thread_skip[0] = False  # Reset skip flag from sim_reset
         tid = fetch.get_fetching_thread()
         assert tid == 0
@@ -221,7 +221,7 @@ class TestGetFetchingThread:
     def test_f31_single_thread_idle(self):
         """F-31: Idle thread is eligible for selection (Section 2.10)."""
         fetch = make_fetch(cfg_max_threads=1)
-        fetch._cfg_per_thread[0]._next_status = FetchStatus.Idle
+        fetch._cfg_per_thread[0]._pending_status = FetchStatus.Idle
         fetch._next_thread_skip[0] = False  # Reset skip flag from sim_reset
         tid = fetch.get_fetching_thread()
         assert tid == 0
@@ -231,7 +231,7 @@ class TestGetFetchingThread:
         fetch = make_fetch(cfg_max_threads=1)
         # Squashing is now an eligible state (must be ticked to transition out).
         # Use NoGoodAddr — a truly ineligible state.
-        fetch._cfg_per_thread[0]._next_status = FetchStatus.NoGoodAddr
+        fetch._cfg_per_thread[0]._pending_status = FetchStatus.NoGoodAddr
         fetch._next_thread_skip[0] = False
         tid = fetch.get_fetching_thread()
         assert tid == InvalidThreadID
@@ -239,8 +239,8 @@ class TestGetFetchingThread:
     def test_f33_round_robin_rotation(self):
         """F-33: RoundRobin rotates priority after selection (Section 2.10)."""
         fetch = make_fetch(cfg_max_threads=2)
-        fetch._cfg_per_thread[0]._next_status = FetchStatus.Running
-        fetch._cfg_per_thread[1]._next_status = FetchStatus.Running
+        fetch._cfg_per_thread[0]._pending_status = FetchStatus.Running
+        fetch._cfg_per_thread[1]._pending_status = FetchStatus.Running
         fetch._next_thread_skip[0] = False  # Reset skip flags from sim_reset
         fetch._next_thread_skip[1] = False
         # First selection
@@ -254,25 +254,25 @@ class TestGetFetchingThread:
         """F-34: Running, IcacheAccessComplete, Idle, FtqWait are eligible."""
         fetch = make_fetch(cfg_max_threads=1)
         # Running
-        fetch._cfg_per_thread[0]._next_status = FetchStatus.Running
+        fetch._cfg_per_thread[0]._pending_status = FetchStatus.Running
         fetch._next_thread_skip[0] = False  # Reset skip flag from sim_reset
         assert fetch.get_fetching_thread() == 0
         # Reset skip flag for next test
         fetch._next_thread_skip[0] = False
         # IcacheAccessComplete
-        fetch._cfg_per_thread[0]._next_status = (
+        fetch._cfg_per_thread[0]._pending_status = (
             FetchStatus.IcacheAccessComplete
         )
         assert fetch.get_fetching_thread() == 0
         # Reset skip flag for next test
         fetch._next_thread_skip[0] = False
         # Idle
-        fetch._cfg_per_thread[0]._next_status = FetchStatus.Idle
+        fetch._cfg_per_thread[0]._pending_status = FetchStatus.Idle
         assert fetch.get_fetching_thread() == 0
         # Reset skip flag for next test
         fetch._next_thread_skip[0] = False
         # FtqWait (added: FTQ-dependent fetch wait is an eligible/active state)
-        fetch._cfg_per_thread[0]._next_status = FetchStatus.FtqWait
+        fetch._cfg_per_thread[0]._pending_status = FetchStatus.FtqWait
         assert fetch.get_fetching_thread() == 0
 
     def test_f35_ineligible_states(self):
@@ -290,7 +290,7 @@ class TestGetFetchingThread:
             # FtqWait was removed from here — it is now an eligible/active state
             FetchStatus.NoGoodAddr,
         ]:
-            fetch._cfg_per_thread[0]._next_status = status
+            fetch._cfg_per_thread[0]._pending_status = status
             fetch._next_thread_skip[0] = False  # Reset skip flag
             assert fetch.get_fetching_thread() == InvalidThreadID
 
@@ -306,14 +306,14 @@ class TestUpdateFetchStatus:
     def test_f40_active_when_running(self):
         """F-40: Global status is Active when any thread is Running."""
         fetch = make_fetch()
-        fetch._cfg_per_thread[0]._next_status = FetchStatus.Running
+        fetch._cfg_per_thread[0]._pending_status = FetchStatus.Running
         fetch.update_fetch_status()
         assert fetch._next_global_status == FetchGlobalStatus.Active
 
     def test_f41_active_when_icache_access_complete(self):
         """F-41: Global status is Active when IcacheAccessComplete."""
         fetch = make_fetch()
-        fetch._cfg_per_thread[0]._next_status = (
+        fetch._cfg_per_thread[0]._pending_status = (
             FetchStatus.IcacheAccessComplete
         )
         fetch.update_fetch_status()
@@ -322,7 +322,7 @@ class TestUpdateFetchStatus:
     def test_f42_inactive_when_all_idle(self):
         """F-42: Global status is Inactive when all threads are Idle."""
         fetch = make_fetch()
-        fetch._cfg_per_thread[0]._next_status = FetchStatus.Idle
+        fetch._cfg_per_thread[0]._pending_status = FetchStatus.Idle
         fetch.update_fetch_status()
         assert fetch._next_global_status == FetchGlobalStatus.Inactive
 
@@ -331,7 +331,7 @@ class TestUpdateFetchStatus:
         (FtqWait is an eligible/active state — FTQ-dependent fetch wait
         counts as fetching to prevent stalls)."""
         fetch = make_fetch()
-        fetch._cfg_per_thread[0]._next_status = FetchStatus.FtqWait
+        fetch._cfg_per_thread[0]._pending_status = FetchStatus.FtqWait
         fetch.update_fetch_status()
         assert fetch._next_global_status == FetchGlobalStatus.Active
 
@@ -367,9 +367,9 @@ class TestResetClear:
     def test_f52_clear_states(self):
         """F-52: clear_states() resets per-thread state."""
         fetch = make_fetch()
-        active = fetch._cfg_per_thread[0]._next_fetch_buf_active
-        fetch._cfg_per_thread[0]._next_fetch_buf_pc[active] = 0x1000
-        fetch._cfg_per_thread[0]._next_fetch_buf_valid[active] = True
+        active = fetch._cfg_per_thread[0]._pending_fetch_buf_active
+        fetch._cfg_per_thread[0]._pending_fetch_buf_pc[active] = 0x1000
+        fetch._cfg_per_thread[0]._pending_fetch_buf_valid[active] = True
         fetch._state_stalls[0].decode = True
         fetch.clear_states(0)
         assert fetch._cfg_per_thread[0].get_fetch_buffer_pc() == 0
@@ -379,9 +379,9 @@ class TestResetClear:
     def test_f53_clear_states_preserves_other_threads(self):
         """F-53: clear_states(tid) only affects specified thread."""
         fetch = make_fetch(cfg_max_threads=2)
-        active1 = fetch._cfg_per_thread[1]._next_fetch_buf_active
-        fetch._cfg_per_thread[1]._next_fetch_buf_pc[active1] = 0x2000
-        fetch._cfg_per_thread[1]._next_fetch_buf_valid[active1] = True
+        active1 = fetch._cfg_per_thread[1]._pending_fetch_buf_active
+        fetch._cfg_per_thread[1]._pending_fetch_buf_pc[active1] = 0x2000
+        fetch._cfg_per_thread[1]._pending_fetch_buf_valid[active1] = True
         fetch.clear_states(0)
         assert fetch._cfg_per_thread[1].get_fetch_buffer_pc() == 0x2000
         assert fetch._cfg_per_thread[1].get_fetch_buffer_valid() is True
@@ -445,24 +445,24 @@ class TestCountFetchingThreads:
         fetch = make_fetch()
         # Squashing is now an eligible/fetching state (must be ticked).
         # Use NoGoodAddr for a truly inactive state.
-        fetch._cfg_per_thread[0]._next_status = FetchStatus.NoGoodAddr
+        fetch._cfg_per_thread[0]._pending_status = FetchStatus.NoGoodAddr
         assert fetch._count_fetching_threads() == 0
 
     def test_f81_one_when_running(self):
         """F-81: Returns 1 when one thread is Running."""
         fetch = make_fetch()
-        fetch._cfg_per_thread[0]._next_status = FetchStatus.Running
+        fetch._cfg_per_thread[0]._pending_status = FetchStatus.Running
         assert fetch._count_fetching_threads() == 1
 
     def test_f82_counts_eligible_states(self):
         """F-82: Counts Running, IcacheAccessComplete, Idle, FtqWait threads."""
         fetch = make_fetch(cfg_max_threads=4)
-        fetch._cfg_per_thread[0]._next_status = FetchStatus.Running
-        fetch._cfg_per_thread[1]._next_status = (
+        fetch._cfg_per_thread[0]._pending_status = FetchStatus.Running
+        fetch._cfg_per_thread[1]._pending_status = (
             FetchStatus.IcacheAccessComplete
         )
-        fetch._cfg_per_thread[2]._next_status = FetchStatus.Idle
-        fetch._cfg_per_thread[3]._next_status = FetchStatus.FtqWait
+        fetch._cfg_per_thread[2]._pending_status = FetchStatus.Idle
+        fetch._cfg_per_thread[3]._pending_status = FetchStatus.FtqWait
         assert fetch._count_fetching_threads() == 4
 
 
@@ -1165,7 +1165,14 @@ class TestBackwardCtrlBusRestructure:
         assert fetch._next_stalls_drain[0] is True
 
     def test_f330_bc_commit_info_interrupt(self):
-        """F-330: commit_info[tid].interruptPending triggers set_interrupt_pending."""
+        """F-330: commit_info[tid].interruptPending triggers set_interrupt_pending.
+
+        CL discipline: @update_once (up_dispatch) processes the backward ctrl
+        bus and calls set_interrupt_pending(True), which writes
+        _pending_interrupt_pending. @update_ff commits this to
+        _state_interrupt_pending on the NEXT sim_tick. After one sim_tick,
+        check _pending_interrupt_pending for same-cycle visibility.
+        """
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
         pt._state_status = FetchStatus.Running
@@ -1174,7 +1181,7 @@ class TestBackwardCtrlBusRestructure:
         bc.commit_info[0] = CommitInfo(interruptPending=True)
         fetch.backward_ctrl(bc)
         fetch.sim_tick()
-        assert pt._state_interrupt_pending is True
+        assert pt._pending_interrupt_pending is True
 
     def test_f331_bc_commit_info_clear_interrupt(self):
         """F-331: commit_info[tid].clearInterrupt clears interrupt."""

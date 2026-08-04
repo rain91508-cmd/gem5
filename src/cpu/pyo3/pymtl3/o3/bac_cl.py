@@ -369,9 +369,19 @@ class BACCL(Component):
                 # bac_resteer now buffers; up_tick processes the buffer (sets
                 # Squashing via _squash), so this transition is essential to
                 # resume target generation in the following cycle.
-                if s._state_reg_bacStatus[tid] == BACStatus.Squashing:
+                #
+                # Spec §3.2: Priority 1 (commit squash) returns before
+                # Priority 8 (Squashing->Running).  If a higher-priority
+                # squash re-enters Squashing this cycle, the transition does
+                # NOT occur and pending_resteer_ack must remain asserted.
+                # The ack clear is therefore DEFERRED to after
+                # _check_signals_and_update — only clear if the transition
+                # actually stuck (i.e., _next_bacStatus is still Running).
+                was_squashing = (
+                    s._state_reg_bacStatus[tid] == BACStatus.Squashing
+                )
+                if was_squashing:
                     s._next_bacStatus[tid] = BACStatus.Running
-                    s._next_pending_resteer_ack[tid] = False
                     status_change = True
 
                 # Process pending bac_resteer (buffered by bac_resteer
@@ -393,6 +403,21 @@ class BACCL(Component):
                 if tick_req is not None:
                     sc = s._check_signals_and_update(tid, tick_req)
                     status_change = status_change or sc
+
+                # Deferred resteer_ack clear (Spec §3.2: Priority 1 returns
+                # before Priority 8).  Only clear if the Squashing->Running
+                # transition actually stuck — i.e., no higher-priority squash
+                # (Priority 1/3/5) re-entered Squashing this cycle.  If a
+                # commit/decode squash re-entered Squashing, the ack must
+                # remain asserted for the next Squashing->Running transition.
+                # Note: bac_resteer (Priority 4) sets pending_resteer_ack=True
+                # AND _next_bacStatus=Squashing, so this guard also protects
+                # a freshly-set ack from being cleared.
+                if (
+                    was_squashing
+                    and s._next_bacStatus[tid] == BACStatus.Running
+                ):
+                    s._next_pending_resteer_ack[tid] = False
 
                 # Process pending deactivate_thread (buffered by deactivate_thread method)
                 if s._pending_deactivate_thread[tid]:

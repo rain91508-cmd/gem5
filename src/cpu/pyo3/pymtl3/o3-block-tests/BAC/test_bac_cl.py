@@ -22,14 +22,15 @@ from conftest import (
     make_update_req,
     tick_ftq,
 )
-
 from o3.bac_cl import (
     BACStatus,
     BranchType,
     SquashType,
 )
-
-from o3.interfaces.backward_ctrl_ifc import BcMispredictInst, CommitInfo
+from o3.interfaces.backward_ctrl_ifc import (
+    BcMispredictInst,
+    CommitInfo,
+)
 
 
 class TestBACConstruction:
@@ -109,9 +110,7 @@ class TestBACThreadStatusFSM:
 
         # Fill the FTQ
         for i in range(2):
-            bac.ftq.insert(
-                0, make_ftq_insert_req(ftq_bb_idx=i + 1)
-            )
+            bac.ftq.insert(0, make_ftq_insert_req(ftq_bb_idx=i + 1))
             tick_ftq(bac.ftq)
         assert bac.ftq.is_full(0) is True
 
@@ -156,7 +155,13 @@ class TestCheckSignalsAndUpdate:
 
         tick_req = make_tick_req(
             bc_commit_squash=[True],
-            commit_info=[CommitInfo(pc=0x2000, mispredictInst=BcMispredictInst(), branchTaken=True)],
+            commit_info=[
+                CommitInfo(
+                    pc=0x2000,
+                    mispredictInst=BcMispredictInst(),
+                    branchTaken=True,
+                )
+            ],
             bc_bb_idx=[100],
         )
         bac.tick_req_ifc(tick_req)
@@ -254,7 +259,9 @@ class TestCheckSignalsAndUpdate:
 
         tick_req = make_tick_req(
             bc_commit_squash=[True],
-            commit_info=[CommitInfo(pc=0x2000, mispredictInst=BcMispredictInst())],
+            commit_info=[
+                CommitInfo(pc=0x2000, mispredictInst=BcMispredictInst())
+            ],
             bc_bb_idx=[100],
         )
         bac.tick_req_ifc(tick_req)
@@ -268,9 +275,7 @@ class TestSquashHandling:
     def test_squash_flushes_ftq(self):
         """squash() flushes FTQ and redirects bacPC."""
         bac = make_bac()
-        bac.ftq.insert(
-            0, make_ftq_insert_req(ftq_bb_idx=1)
-        )
+        bac.ftq.insert(0, make_ftq_insert_req(ftq_bb_idx=1))
         tick_ftq(bac.ftq)
         assert bac.ftq.is_empty(0) is False
 
@@ -402,9 +407,7 @@ class TestClearStates:
         bac = make_bac()
         bac.set_status(0, BACStatus.Running)
         bac.set_pc(0, 0x1000)
-        bac.ftq.insert(
-            0, make_ftq_insert_req(ftq_bb_idx=1)
-        )
+        bac.ftq.insert(0, make_ftq_insert_req(ftq_bb_idx=1))
         tick_ftq(bac.ftq)
 
         bac.deactivate_thread(0)
@@ -749,9 +752,7 @@ class TestGenerateFetchTargets:
 
         # Fill FTQ to capacity (8 entries default)
         for i in range(7):  # 7 entries, one more will fill it
-            bac.ftq.insert(
-                0, make_ftq_insert_req(ftq_bb_idx=i + 1)
-            )
+            bac.ftq.insert(0, make_ftq_insert_req(ftq_bb_idx=i + 1))
             tick_ftq(bac.ftq)
 
         # Now generate - FTQ has 7/8 entries, one more will make it full.
@@ -975,6 +976,12 @@ class TestBacResteerAck:
         Cycle N: resteer request -> ack=False (not yet visible).
         Cycle N+1: tick() latches registered output -> ack=True.
         Cycle N+2: ack cleared -> ack=False.
+
+        Note: each sim_tick() runs both @update_once and @update_ff (a full
+        cycle).  There is no separate "commit only" step — the @update_ff
+        commit happens at the end of every sim_tick().  The ack is visible
+        during Cycle N+1 (after the second sim_tick) and cleared at Cycle
+        N+2 (after a third sim_tick).
         """
         bac = make_bac()
         bac.set_status(0, BACStatus.Running)
@@ -988,14 +995,11 @@ class TestBacResteerAck:
         )
         resp = bac.bac_resteer_from_fetch(req)
         assert resp.bac_resteer_ack is False
-        bac.sim_tick()  # Process buffered bac_resteer in up_tick
+        bac.sim_tick()  # Cycle N: process buffered bac_resteer in up_tick
         assert bac._next_pending_resteer_ack[0] is True
 
-        # Before tick: get_resteer_ack should return False (1-cycle delay)
+        # Before next tick: get_resteer_ack should return False (1-cycle delay)
         assert bac.get_resteer_ack(0) is False
-
-        # Commit cycle N
-        bac.sim_tick()
 
         # Cycle N+1: tick() latches the ack output from _reg_pending_resteer_ack
         bac.tick_req_ifc(make_tick_req())
@@ -1443,9 +1447,7 @@ class TestSpecCrossCheckGaps:
 
         # Fill FTQ to 7/8 entries
         for i in range(7):
-            bac.ftq.insert(
-                0, make_ftq_insert_req(ftq_bb_idx=i + 1)
-            )
+            bac.ftq.insert(0, make_ftq_insert_req(ftq_bb_idx=i + 1))
             tick_ftq(bac.ftq)
 
         # Mock BPU to produce a fallthrough FT (no branch)
@@ -1782,9 +1784,9 @@ class TestBPUSMTAndValidation:
         from o3.interfaces.ftq_read_head_ifc import FTQHeadEntry
 
         entry = FTQHeadEntry()
-        assert hasattr(entry, "bpu_history_valid"), (
-            "FTQHeadEntry must have bpu_history_valid field"
-        )
+        assert hasattr(
+            entry, "bpu_history_valid"
+        ), "FTQHeadEntry must have bpu_history_valid field"
         assert (
             entry.bpu_history_valid is False
         ), "bpu_history_valid default should be False"
