@@ -5,11 +5,7 @@ Test plan: Fetch_Test_Plan.md F-1 through F-30 (initial batch).
 """
 
 import pytest
-from .conftest import (
-    make_backward_ctrl_bus,
-    make_fetch,
-    make_per_thread_tick_req,
-)
+from o3.decode_cl import DecodeSquashToFetchReq
 from o3.fetch_cl import (
     FetchCL,
     FetchGlobalStatus,
@@ -19,10 +15,15 @@ from o3.fetch_cl import (
 from o3.interfaces.backward_ctrl_ifc import (
     CommitInfo,
 )
-from o3.decode_cl import DecodeSquashToFetchReq
 from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
 from o3.interfaces.per_thread_fetch_ifc import PerThreadFetchTickResp
 from o3.per_thread_fetch_cl import FetchStatus
+
+from .conftest import (
+    make_backward_ctrl_bus,
+    make_fetch,
+    make_per_thread_tick_req,
+)
 
 # ======================================================================
 # F-1: Construction and initial state
@@ -197,8 +198,8 @@ class TestStallsDrain:
     def test_f28_drain_stall_method_removed(self):
         """F-28: drain_stall() and drain_resume() methods are removed (Spec Change 6)."""
         fetch = make_fetch()
-        assert not hasattr(fetch, 'drain_stall')
-        assert not hasattr(fetch, 'drain_resume')
+        assert not hasattr(fetch, "drain_stall")
+        assert not hasattr(fetch, "drain_resume")
 
 
 # ======================================================================
@@ -259,7 +260,9 @@ class TestGetFetchingThread:
         # Reset skip flag for next test
         fetch._next_thread_skip[0] = False
         # IcacheAccessComplete
-        fetch._cfg_per_thread[0]._next_status = FetchStatus.IcacheAccessComplete
+        fetch._cfg_per_thread[0]._next_status = (
+            FetchStatus.IcacheAccessComplete
+        )
         assert fetch.get_fetching_thread() == 0
         # Reset skip flag for next test
         fetch._next_thread_skip[0] = False
@@ -310,7 +313,9 @@ class TestUpdateFetchStatus:
     def test_f41_active_when_icache_access_complete(self):
         """F-41: Global status is Active when IcacheAccessComplete."""
         fetch = make_fetch()
-        fetch._cfg_per_thread[0]._next_status = FetchStatus.IcacheAccessComplete
+        fetch._cfg_per_thread[0]._next_status = (
+            FetchStatus.IcacheAccessComplete
+        )
         fetch.update_fetch_status()
         assert fetch._next_global_status == FetchGlobalStatus.Active
 
@@ -453,7 +458,9 @@ class TestCountFetchingThreads:
         """F-82: Counts Running, IcacheAccessComplete, Idle, FtqWait threads."""
         fetch = make_fetch(cfg_max_threads=4)
         fetch._cfg_per_thread[0]._next_status = FetchStatus.Running
-        fetch._cfg_per_thread[1]._next_status = FetchStatus.IcacheAccessComplete
+        fetch._cfg_per_thread[1]._next_status = (
+            FetchStatus.IcacheAccessComplete
+        )
         fetch._cfg_per_thread[2]._next_status = FetchStatus.Idle
         fetch._cfg_per_thread[3]._next_status = FetchStatus.FtqWait
         assert fetch._count_fetching_threads() == 4
@@ -470,7 +477,8 @@ class TestBuildPerThreadTickReq:
     def test_f90_builds_request(self):
         """F-90: Builds a valid PerThreadFetchTickReq."""
         fetch = make_fetch()
-        fetch._pending_bc = None; fetch._pending_bc_valid = False
+        fetch._pending_bc = None
+        fetch._pending_bc_valid = False
         req = fetch._build_tick_req(0)
         assert req is not None
 
@@ -479,7 +487,8 @@ class TestBuildPerThreadTickReq:
         fetch = make_fetch()
         fetch._next_stalls_decode[0] = True
         fetch._next_stalls_drain[0] = True
-        fetch._pending_bc = None; fetch._pending_bc_valid = False
+        fetch._pending_bc = None
+        fetch._pending_bc_valid = False
         req = fetch._build_tick_req(0)
         assert req.pt_stalls_decode is True
         assert req.pt_stalls_drain is True
@@ -526,7 +535,8 @@ class TestSquashAtFetchCL:
         # so we must manually commit Squashing to _status to simulate the
         # next @update_ff cycle.
         pt._state_status = FetchStatus.Squashing
-        fetch._pending_bc = None; fetch._pending_bc_valid = False
+        fetch._pending_bc = None
+        fetch._pending_bc_valid = False
         req = fetch._build_tick_req(0)
         pt._tick_dispatch(req)
         assert pt.get_status() == FetchStatus.FtqWait
@@ -549,7 +559,8 @@ class TestSquashAtFetchCL:
         # Squashing -> FtqWait transition via _tick_dispatch (see f100).
         # Must manually commit Squashing to _status to simulate @update_ff.
         pt._state_status = FetchStatus.Squashing
-        fetch._pending_bc = None; fetch._pending_bc_valid = False
+        fetch._pending_bc = None
+        fetch._pending_bc_valid = False
         req = fetch._build_tick_req(0)
         pt._tick_dispatch(req)
         assert pt.get_status() == FetchStatus.FtqWait
@@ -571,15 +582,24 @@ class TestSquashAtFetchCL:
     def test_f103_decode_block_removed(self):
         """F-103: bc_decode_block_to_fetch is removed (Spec Change 6)."""
         bc = make_backward_ctrl_bus()
-        assert not hasattr(bc, 'bc_decode_block_to_fetch')
+        assert not hasattr(bc, "bc_decode_block_to_fetch")
 
     def test_f104_decode_unblock_removed(self):
         """F-104: bc_decode_unblock_to_fetch is removed (Spec Change 6)."""
         bc = make_backward_ctrl_bus()
-        assert not hasattr(bc, 'bc_decode_unblock_to_fetch')
+        assert not hasattr(bc, "bc_decode_unblock_to_fetch")
 
     def test_f105_commit_squash_priority_over_decode(self):
-        """F-105: Both commit and decode squash: commit squash is processed first, then decode squash."""
+        """F-105: Both commit and decode squash in the same cycle: commit
+        squash (Priority 2) takes priority over decode squash (Priority 4,
+        "if not already squashing").  The decode squash is SKIPPED when a
+        commit squash already fired for the same thread this cycle, so the
+        fetch PC is the commit redirect (not the decode redirect).
+
+        Regression for rv64ui-p-jal: without this priority guard, the
+        decode squash overwrote the commit serializeAfter redirect
+        (mret), skipping the JAL test block and deadlocking.
+        """
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
         pt._state_status = FetchStatus.Running
@@ -595,15 +615,15 @@ class TestSquashAtFetchCL:
         )
         fetch.decode_squash_to_fetch.method(ds_req)
         fetch.sim_tick()
-        # Both do_squash() calls are applied sequentially:
-        # commit squash first (PC=0x2000), then decode squash (PC=0x3000)
-        # The decode squash overwrites since it's processed second
-        assert pt.get_pc() == 0x3000
+        # Commit squash (Priority 2) wins: decode squash (Priority 4) is
+        # skipped because the thread is already squashing from commit.
+        assert pt.get_pc() == 0x2000
         assert pt.get_status() == FetchStatus.Squashing
         # Squashing -> FtqWait transition via _tick_dispatch (see f100).
         # Must manually commit Squashing to _status to simulate @update_ff.
         pt._state_status = FetchStatus.Squashing
-        fetch._pending_bc = None; fetch._pending_bc_valid = False
+        fetch._pending_bc = None
+        fetch._pending_bc_valid = False
         req = fetch._build_tick_req(0)
         pt._tick_dispatch(req)
         assert pt.get_status() == FetchStatus.FtqWait
@@ -659,7 +679,8 @@ class TestSquashAtFetchCL:
         # Must manually commit Squashing to _status to simulate @update_ff
         # (see f100 for explanation).
         pt._state_status = FetchStatus.Squashing
-        fetch._pending_bc = None; fetch._pending_bc_valid = False
+        fetch._pending_bc = None
+        fetch._pending_bc_valid = False
         req = fetch._build_tick_req(0)
         pt._tick_dispatch(req)
         assert pt.get_delayed_commit() is False
@@ -925,7 +946,7 @@ class TestDrainFetchQueuesPullModel:
         """F-168: _drain_priority_counter is removed (pull model)."""
         fetch = make_fetch()
         # The old round-robin drain counter should not exist
-        assert not hasattr(fetch, '_drain_priority_counter')
+        assert not hasattr(fetch, "_drain_priority_counter")
 
     def test_f169_drain_respects_decode_stall_pull(self):
         """F-169: No drain when decode stall is set (pull model)."""
@@ -966,21 +987,27 @@ class TestSignalRenames:
         from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
 
         req = FetchToDecodeReq()
-        assert not hasattr(req, "fq_count"), "fq_count should be removed, renamed to fd_tid_count"
+        assert not hasattr(
+            req, "fq_count"
+        ), "fq_count should be removed, renamed to fd_tid_count"
 
     def test_f202_fetch_to_decode_no_fq_not_empty(self):
         """F-202: FetchToDecodeReq no longer has fq_not_empty (old name removed)."""
         from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
 
         req = FetchToDecodeReq()
-        assert not hasattr(req, "fq_not_empty"), "fq_not_empty should be removed, renamed to fd_tid_not_empty"
+        assert not hasattr(
+            req, "fq_not_empty"
+        ), "fq_not_empty should be removed, renamed to fd_tid_not_empty"
 
     def test_f203_fetch_to_decode_no_fq_not_full(self):
         """F-203: FetchToDecodeReq no longer has fq_not_full (old name removed)."""
         from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
 
         req = FetchToDecodeReq()
-        assert not hasattr(req, "fq_not_full"), "fq_not_full should be removed, renamed to fd_tid_not_full"
+        assert not hasattr(
+            req, "fq_not_full"
+        ), "fq_not_full should be removed, renamed to fd_tid_not_full"
 
 
 # ======================================================================
@@ -1011,7 +1038,9 @@ class TestCommitInfo:
 
     def test_f302_commit_info_interrupt_flags(self):
         """F-302: CommitInfo interrupt/trap flags can be set."""
-        ci = CommitInfo(interruptPending=True, trapPending=True, clearInterrupt=True)
+        ci = CommitInfo(
+            interruptPending=True, trapPending=True, clearInterrupt=True
+        )
         assert ci.interruptPending is True
         assert ci.trapPending is True
         assert ci.clearInterrupt is True
@@ -1039,37 +1068,37 @@ class TestBackwardCtrlBusRestructure:
     def test_f320_bc_has_commit_info(self):
         """F-320: BackwardCtrlBus has commit_info list."""
         bc = make_backward_ctrl_bus()
-        assert hasattr(bc, 'commit_info')
+        assert hasattr(bc, "commit_info")
         assert isinstance(bc.commit_info, list)
 
     def test_f321_bc_no_dec_to_fetch(self):
         """F-321: BackwardCtrlBus no longer has dec_to_fetch (decode squash via decode_squash_to_fetch interface)."""
         bc = make_backward_ctrl_bus()
-        assert not hasattr(bc, 'dec_to_fetch')
+        assert not hasattr(bc, "dec_to_fetch")
 
     def test_f322_bc_has_stalls_drain(self):
         """F-322: BackwardCtrlBus has stalls_drain list."""
         bc = make_backward_ctrl_bus()
-        assert hasattr(bc, 'stalls_drain')
+        assert hasattr(bc, "stalls_drain")
         assert isinstance(bc.stalls_drain, list)
 
     def test_f323_bc_no_old_flat_arrays(self):
         """F-323: BackwardCtrlBus no longer has old flat arrays."""
         bc = make_backward_ctrl_bus()
-        assert not hasattr(bc, 'bc_fetch_squash')
-        assert not hasattr(bc, 'bc_fetch_next_pc')
-        assert not hasattr(bc, 'bc_commit_pc')
-        assert not hasattr(bc, 'bc_mispredict_inst')
-        assert not hasattr(bc, 'bc_squash_inst')
-        assert not hasattr(bc, 'bc_branch_taken')
-        assert not hasattr(bc, 'bc_interrupt_pending')
-        assert not hasattr(bc, 'bc_clear_interrupt')
-        assert not hasattr(bc, 'bc_trap_pending')
-        assert not hasattr(bc, 'bc_decode_squash_to_fetch')
-        assert not hasattr(bc, 'bc_decode_squash_inst_to_fetch')
-        assert not hasattr(bc, 'bc_decode_next_pc')
-        assert not hasattr(bc, 'bc_decode_block_to_fetch')
-        assert not hasattr(bc, 'bc_decode_unblock_to_fetch')
+        assert not hasattr(bc, "bc_fetch_squash")
+        assert not hasattr(bc, "bc_fetch_next_pc")
+        assert not hasattr(bc, "bc_commit_pc")
+        assert not hasattr(bc, "bc_mispredict_inst")
+        assert not hasattr(bc, "bc_squash_inst")
+        assert not hasattr(bc, "bc_branch_taken")
+        assert not hasattr(bc, "bc_interrupt_pending")
+        assert not hasattr(bc, "bc_clear_interrupt")
+        assert not hasattr(bc, "bc_trap_pending")
+        assert not hasattr(bc, "bc_decode_squash_to_fetch")
+        assert not hasattr(bc, "bc_decode_squash_inst_to_fetch")
+        assert not hasattr(bc, "bc_decode_next_pc")
+        assert not hasattr(bc, "bc_decode_block_to_fetch")
+        assert not hasattr(bc, "bc_decode_unblock_to_fetch")
 
     def test_f324_bc_commit_info_per_thread(self):
         """F-324: BackwardCtrlBus commit_info has per-thread CommitInfo entries."""
@@ -1080,7 +1109,7 @@ class TestBackwardCtrlBusRestructure:
     def test_f325_bc_no_dec_to_fetch_per_thread(self):
         """F-325: BackwardCtrlBus no longer has dec_to_fetch (decode squash via decode_squash_to_fetch interface)."""
         bc = make_backward_ctrl_bus()
-        assert not hasattr(bc, 'dec_to_fetch')
+        assert not hasattr(bc, "dec_to_fetch")
 
     def test_f326_bc_stalls_drain_defaults(self):
         """F-326: BackwardCtrlBus stalls_drain defaults to all False."""
@@ -1163,7 +1192,9 @@ class TestBackwardCtrlBusRestructure:
     def test_f332_bc_to_dict_roundtrip(self):
         """F-332: BackwardCtrlBus to_dict/from_dict roundtrip preserves new fields."""
         bc = make_backward_ctrl_bus()
-        bc.commit_info[0] = CommitInfo(squash=True, pc=0x1000, interruptPending=True)
+        bc.commit_info[0] = CommitInfo(
+            squash=True, pc=0x1000, interruptPending=True
+        )
         bc.stalls_drain[0] = True
         d = bc.to_dict()
         bc2 = type(bc).from_dict(d)

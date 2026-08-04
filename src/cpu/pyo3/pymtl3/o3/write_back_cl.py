@@ -536,6 +536,20 @@ class WriteBackCL(Component):
                 if not b.branch_mispredict:
                     continue
                 tid = b.tid
+                # DEFECT E FIX: Skip WRONG-PATH mispredicts. A mispredict
+                # whose seqnum is in the squash range (bnd < seqnum <=
+                # max_sn) is itself on the wrong path — its redirect is
+                # meaningless. Using it to squash younger completions
+                # incorrectly squashes CORRECT-PATH (redirect-path)
+                # instructions that arrived in the same completion buffer,
+                # dropping their wb_rob_update and stalling the ROB head.
+                # state_squash_boundary / state_squash_max_seqnum are
+                # already read by the main-loop safety net below, so this
+                # does not add new signal dependencies.
+                _bnd = s.state_squash_boundary[tid]
+                _max_sn = s.state_squash_max_seqnum[tid]
+                if _bnd > 0 and _bnd < b.seqnum <= _max_sn:
+                    continue
                 if (
                     _oldest_mispredict_sn[tid] == 0
                     or b.seqnum < _oldest_mispredict_sn[tid]

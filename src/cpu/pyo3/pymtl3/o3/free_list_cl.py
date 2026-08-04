@@ -541,6 +541,48 @@ class FreeListCL(Component):
                         s._state_count[c] + num_pushes[c] - num_pops[c]
                     )
 
+                # --------------------------------------------------------
+                # DOUBLE-FREE GUARD (debug assertion, Spec §3.1 invariant:
+                # every phys reg appears at most once in each per-class
+                # free FIFO). After applying this cycle's frees/allocs,
+                # verify no class's free region holds a duplicate phys
+                # reg. A duplicate means a phys reg was freed while
+                # ALREADY free — the jalr 3/10 double-free bug
+                # (2026-08-04, rob_cl.py Phase-2 squash_seq re-stamp)
+                # was this class of error: the ROB freed an
+                # already-freed phys reg via FIP, polluting the FreeList
+                # so a later allocation handed the SAME phys reg to two
+                # different architectural registers, silently
+                # corrupting state and producing a bad tohost.
+                #
+                # Only checked for classes that received frees this
+                # cycle (num_pushes[c] > 0); allocations only remove
+                # entries and cannot introduce duplicates, and a
+                # duplicate is caught the SAME cycle it is introduced
+                # (before the duplicate can be re-allocated), so there
+                # is no need to re-scan quiescent classes. Style mirrors
+                # the phys_reg_file_cl.py §4.3 N-2 invariant assertion.
+                for c in range(s._cfg_num_renameable_classes):
+                    if num_pushes[c] > 0 and s._state_count[c] > 1:
+                        depth = max(1, s._cfg_num_phys_regs_per_class[c])
+                        _seen_flat = set()
+                        for _k in range(s._state_count[c]):
+                            _idx = (s._state_head[c] + _k) % depth
+                            _fi = s._state_free_list[c][_idx].flat_index
+                            assert _fi not in _seen_flat, (
+                                f"FreeList DOUBLE-FREE DETECTED: phys "
+                                f"reg flat_index={_fi} appears twice in "
+                                f"class {c} free region (head="
+                                f"{s._state_head[c]}, count="
+                                f"{s._state_count[c]}, depth={depth}). "
+                                f"A phys reg was freed while already "
+                                f"free — check the ROB squash "
+                                f"Phase-2/Phase-3 walks for squash_seq "
+                                f"re-stamping bugs (see rob_cl.py "
+                                f"DOUBLE-FREE FIX)."
+                            )
+                            _seen_flat.add(_fi)
+
         s.up_free_list = up_free_list
 
         # ==================================================================

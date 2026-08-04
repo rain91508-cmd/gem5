@@ -1470,13 +1470,29 @@ class ROBCL(Component):
                         if entry.seqnum <= s._state_squashed_seqnum[tid]:
                             s._state_done_squashing[tid] = True
                             break
+                        # DOUBLE-FREE FIX: If this entry was already squashed
+                        # by an EARLIER squash (is_squashed=True), do NOT
+                        # re-stamp squash_seq. The Phase 3 free-collection
+                        # walk uses squash_seq to decide whether to free the
+                        # entry's phys reg: it processes entries where
+                        # `not is_squashed OR squash_seq == SQ`. Re-stamping
+                        # an already-squashed entry with the current SQ makes
+                        # the guard pass, causing the entry's phys reg to be
+                        # freed AGAIN via FIP — a double-free that pollutes
+                        # the FreeList with stale copies of the phys reg.
+                        # Already-squashed entries were already freed by the
+                        # earlier squash's Phase 3 walk; keep their original
+                        # squash_seq so the current squash's Phase 3 skips
+                        # them (squash_seq != SQ).
+                        _was_already_squashed = entry.is_squashed
                         entry.is_squashed = True
-                        # Stamp with the current squash's seqnum so the
-                        # Phase 3 free-collection walk can tell entries
-                        # squashed by THIS squash (squash_seq == SQ, free
-                        # them now) from entries squashed by an earlier
-                        # squash (squash_seq != SQ, already freed, skip).
-                        entry.squash_seq = s._state_squashed_seqnum[tid]
+                        if not _was_already_squashed:
+                            # Stamp with the current squash's seqnum so the
+                            # Phase 3 free-collection walk can tell entries
+                            # squashed by THIS squash (squash_seq == SQ, free
+                            # them now) from entries squashed by an earlier
+                            # squash (squash_seq != SQ, already freed, skip).
+                            entry.squash_seq = s._state_squashed_seqnum[tid]
                         # ADR 0034 §2: mark squashed entries can_commit=True
                         # so they retire normally (advancing head). The SRE
                         # recycles to IDLE when committed_seqnum passes

@@ -638,19 +638,35 @@ class FetchCL(Component):
                     s._next_stalls_drain[tid] = False
 
             # GAP-02: Decode squash (Priority 4)
-            # Spec reference: Fetch Block Spec Section 2.11 Priority 4
-            # Decode squash is driven by decode_squash_to_fetch CalleeIfcCL,
-            # not via backward_ctrl.  Only one thread can squash per cycle.
+            # Spec reference: Fetch Block Spec Section 2.11 Priority 4:
+            #   "dec_squash_valid (if not already squashing)".
+            # The decode squash is SKIPPED if a higher-priority commit squash
+            # (Priority 2, GAP-01) already fired for the same thread this
+            # cycle.  The commit squash redirects fetch to the correct PC
+            # (it is for an older, committing instruction — e.g. a
+            # serializeAfter for mret/fence); the decode squash is for a
+            # younger instruction that the commit squash is already
+            # squashing.  Without this guard, GAP-02 overwrites GAP-01's
+            # redirect in per_thread_fetch.squash_ifc (called twice in the
+            # same cycle), sending fetch to the decode redirect instead of
+            # the commit redirect — which skips correct-path instructions
+            # and produces schedule-dependent deadlocks (rv64ui-p-jal).
             ds = s._pending_decode_squash
             if ds is not None and ds.dec_squash_valid:
                 tid = ds.dec_squash_tid
-                s._cfg_pt_squash[tid](
-                    s._make_squash_req(ds.dec_squash_next_pc, tid)
-                )
-                s._fq_flush_all(tid)
-                s._next_thread_skip[tid] = True
-                # Clear cached FTQ head (same rationale as commit squash)
-                s._pending_clear_ftq_head[tid] = True
+                # Priority 2 (commit) > Priority 4 (decode): if commit
+                # squash already fired for this tid, skip the decode squash
+                # (the commit redirect already set fetchStatus=Squashing and
+                # the fetch PC).  Still consume (clear) the pending request
+                # so it does not linger into the next cycle.
+                if not s._next_thread_skip[tid]:
+                    s._cfg_pt_squash[tid](
+                        s._make_squash_req(ds.dec_squash_next_pc, tid)
+                    )
+                    s._fq_flush_all(tid)
+                    s._next_thread_skip[tid] = True
+                    # Clear cached FTQ head (same rationale as commit squash)
+                    s._pending_clear_ftq_head[tid] = True
                 s._pending_decode_squash = None
                 s._pending_decode_squash_valid = False
 

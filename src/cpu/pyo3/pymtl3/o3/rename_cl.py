@@ -819,8 +819,23 @@ class RenameCL(Component):
 
             cmt_fip_req.cmt_fip_write_thread = tid
 
-            ckpt_seqnum = s._state_ckpt_seqnum[tid]
-            squash_seqnum = s._state_squash_seqnum[tid]
+            # Use _next_* (not _state_*): the squash broadcast handler
+            # (Phase 2 of up_rename, runs BEFORE this Phase-3 walk
+            # processing) sets _next_squash_seqnum / _next_ckpt_seqnum
+            # when a new squash arrives this cycle. The ROB push model
+            # (rob_squash_walk CalleeIfcCL) can deliver the first walk
+            # beat in the SAME cycle as the squash broadcast, so reading
+            # the registered _state_* values would yield the PREVIOUS
+            # squash's seqnum and misclassify survivors (seqnum <= SQ) as
+            # Phase-3 squashed — freeing their still-live new phys regs
+            # via FIP. The re-executed instruction then captures that
+            # reg as the "old" mapping and commit frees it again:
+            # double-free (root cause of the flat_index=80 assertion).
+            # _next_* is the carry-forward default on non-squash cycles
+            # (Phase 1 sets _next = _state), so this is safe on every
+            # cycle of a multi-cycle walk and schedule-independent.
+            ckpt_seqnum = s._next_ckpt_seqnum[tid]
+            squash_seqnum = s._next_squash_seqnum[tid]
 
             has_fip_write = False  # ADR 0005: track valid Phase 3 entries
             for slot_idx in range(s._cfg_squash_width):

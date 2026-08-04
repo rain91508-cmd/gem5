@@ -737,6 +737,54 @@ class IntIQCL(Component):
             # sre_id (assigned at dispatch). At issue time, if the entry's
             # SRE is in SQUASHING state and entry.seqnum > sre.boundary,
             # the entry is squashed and issues as a NOP.
+            # ADR 0034 §5 (jalr fix): PRE-PASS — mark was_squashed for ALL
+            # squashed entries before the select loop. The select loop below
+            # breaks as soon as it finds the oldest-ready entry (best_idx), so
+            # only entries up to best_idx get their live SRE dynamic check run
+            # each cycle. If the SRE recycles SQUASHING→IDLE (ROB drains past
+            # youngest) before the select scan reaches a younger squashed
+            # entry, that entry never gets was_squashed=True and permanently
+            # blocks age-order issue (root cause of rv64ui-p-jalr TIMEOUT: a
+            # non-speculative CSR at the ROB head couldn't issue because a
+            # younger wrong-path entry with an already-recycled SRE was never
+            # marked squashed, so it kept participating in the age matrix and
+            # blocked the CSR).
+            # This pre-pass scans EVERY valid, non-issued entry and buffers
+            # pending_was_squashed for any whose live SRE shows SQUASHING with
+            # seqnum > boundary — ensuring the sticky flag is set regardless
+            # of where the entry falls in the age-order scan. The sticky flag
+            # then persists after SRE recycle, so the entry is detected as
+            # squashed on subsequent cycles via the was_squashed check alone.
+            # (The inline check below may add duplicate indices for entries it
+            # reaches; @update_ff section 1b is idempotent and bounded by
+            # cfg_iq_size, with all unique pre-pass entries at the front.)
+            for _pp_i in range(s.cfg_iq_size):
+                _pp_entry = s.state_entries[_pp_i]
+                if (
+                    not _pp_entry["valid"]
+                    or _pp_entry["issued"]
+                    or _pp_entry["was_squashed"]
+                ):
+                    continue
+                if _pp_entry.get("sre_id", -1) < 0:
+                    continue
+                _pp_tid = _pp_entry["tid"]
+                _pp_shadow = (
+                    s.pending_sre_shadow[_pp_tid]
+                    if s.pending_sre_shadow[_pp_tid] is not None
+                    else s.state_sre_shadow[_pp_tid]
+                )
+                if (
+                    _pp_shadow is not None
+                    and _pp_entry["sre_id"] < len(_pp_shadow)
+                    and _pp_entry["inst"]
+                ):
+                    _pp_sre = _pp_shadow[_pp_entry["sre_id"]]
+                    if (
+                        _pp_sre["state"] == 2
+                        and _pp_entry["inst"].seqnum > _pp_sre["boundary"]
+                    ):
+                        s.pending_was_squashed += [_pp_i]
             claimed = [False] * s.cfg_iq_size
             for _ in range(s.cfg_issue_width):
                 best_idx = -1

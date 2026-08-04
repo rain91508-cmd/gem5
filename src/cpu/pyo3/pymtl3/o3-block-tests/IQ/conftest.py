@@ -22,7 +22,11 @@ _o3_interfaces.__package__ = "o3.interfaces"
 sys.modules["o3.interfaces"] = _o3_interfaces
 
 import pytest
-from pymtl3 import DefaultPassGroup
+from pymtl3 import (
+    CalleeIfcCL,
+    Component,
+    DefaultPassGroup,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -110,14 +114,57 @@ def make_mem_iq(**kwargs):
 def make_iq(**kwargs):
     """Create a standalone IQCL parent with mocked cluster outputs.
 
-    Mocks each cluster's iq_issue CallerIfcCL so the parent can be tested
-    without a downstream ReadOperand connection.
+    Returns an ``_IQCLHarness`` wrapping IQCL. The harness connects
+    ``rob_sre_query`` to a stub CalleeIfcCL (returning an empty SRE
+    shadow) and delegates IQCL-specific attribute access to the inner
+    IQCL via ``__getattr__``, so callers can use the result exactly like
+    a bare IQCL (``dut.int_iq``, ``dut.iq_dispatch(...)``,
+    ``dut.sim_tick()``, ...).
+
+    ADR 0034 §6: IQCL's ``rob_sre_query`` CallerIfcCL must be connected
+    to a CalleeIfcCL *before* the schedule pass, otherwise the constraint
+    ``M(rob_sre_query) < U(up_distribute_sre_shadow)`` cannot resolve and
+    ``apply()`` raises ``UpblkCyclicError`` (``up_distribute_sre_shadow``
+    cycles with each cluster's ``up_process``). In the real model the
+    parent (O3CoreCL) wires ``s.iew.rob_sre_query //= s.control.rob_sre_query``.
+    In standalone block tests there is no ROB, so the harness instantiates
+    IQCL as a child and connects ``rob_sre_query`` to a stub returning an
+    empty SRE shadow. An empty shadow is safe at runtime: the cluster SRE
+    dynamic check is skipped (entries default to ``sre_id=-1`` and the
+    check additionally guards on a ``None`` shadow).
+
+    PyMTL3 ``construct`` runs lazily during ``apply()``/elaboration, so
+    the ``rob_sre_query`` port does not exist on a bare ``IQCL()`` until
+    ``apply()`` — too late to bind from outside. The harness's own
+    construct creates the IQCL child (triggering its construct) and
+    immediately connects the port, all before the schedule pass runs.
     """
     from o3.iq_cl import IQCL
 
-    defaults = {}
-    defaults.update(kwargs)
-    dut = IQCL(**defaults)
+    class _IQCLHarness(Component):
+        """Thin wrapper that wires rob_sre_query for standalone IQCL tests."""
+
+        def construct(s, **kw):
+            s.dut = IQCL(**kw)
+            s.sre_stub = CalleeIfcCL(method=lambda: [], rdy=lambda: True)
+            s.dut.rob_sre_query //= s.sre_stub
+
+        def __getattr__(s, name):
+            # Delegate IQCL-specific attribute access (int_iq, iq_dispatch,
+            # iq_issue_int, state_entries, ...) to the inner dut. Only called
+            # when normal lookup fails — sim_tick/sim_reset/apply are real
+            # methods on the harness (top component owning the schedule), so
+            # they run here, not on the inner dut.
+            try:
+                return getattr(s.dut, name)
+            except AttributeError:
+                raise AttributeError(
+                    "'{}' object has no attribute '{}'".format(
+                        type(s).__name__, name
+                    )
+                )
+
+    dut = _IQCLHarness(**kwargs)
     dut.apply(DefaultPassGroup())
     # W4: bc_contribution fires every cycle - mock before sim_reset.
     dut.bc_contribution.method = lambda *a, **kw: None

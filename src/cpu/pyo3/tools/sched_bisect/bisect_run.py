@@ -21,15 +21,27 @@ import sys
 import time
 
 from pymtl3.dsl.Component import Component
+
 if hasattr(Component, "reset_test_state"):
     Component.reset_test_state()
 
 # pyo3 root = tools/sched_bisect/../..
-_HERE = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir, os.pardir))
+_HERE = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), os.pardir, os.pardir)
+)
+# PYO3_PYMTL3_COPY points tools at an isolated copy (see tools/make_pymtl3_copy.sh).
+# When unset, fall back to the canonical pymtl3/ source. The original is never modified.
+PYMTL3_DIR = os.environ.get("PYO3_PYMTL3_COPY") or os.path.join(
+    _HERE, "pymtl3"
+)
+if os.environ.get("PYO3_PYMTL3_COPY"):
+    print(f"[pymtl3] using COPY : {PYMTL3_DIR}")
+else:
+    print(f"[pymtl3] using ORIGINAL: {PYMTL3_DIR}")
 for p in [
-    os.path.join(_HERE, "pymtl3"),
-    os.path.join(_HERE, "pymtl3", "pyisa"),
-    os.path.join(_HERE, "pymtl3", "pyisa", "out"),
+    PYMTL3_DIR,
+    os.path.join(PYMTL3_DIR, "pyisa"),
+    os.path.join(PYMTL3_DIR, "pyisa", "out"),
 ]:
     sys.path.insert(0, p)
 
@@ -37,7 +49,10 @@ from o3_testbench.o3_core_bare_metal_tb_cl import (
     O3CoreBareMetalTbCL,
     read_elf_entry,
 )
-from pymtl3 import DefaultPassGroup, U
+from pymtl3 import (
+    DefaultPassGroup,
+    U,
+)
 
 
 def resolve(top, qual):
@@ -77,7 +92,11 @@ def run_bisect(pairs, max_cycles=20000, test="rv64ui-p-add", added_out=None):
     BisectTb._BISECT_PAIRS = pairs
     BisectTb._ADDED = 0
 
-    elf = test if os.path.isfile(test) else os.path.join(_HERE, "riscv-tests", "isa", test)
+    elf = (
+        test
+        if os.path.isfile(test)
+        else os.path.join(_HERE, "riscv-tests", "isa", test)
+    )
     entry = read_elf_entry(elf)
 
     dut = BisectTb(
