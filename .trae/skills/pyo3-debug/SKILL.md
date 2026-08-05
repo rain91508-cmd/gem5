@@ -83,6 +83,54 @@ has two phases with a user-review grill gate between them:
    and the PyMTL3 modeling conventions in the `pymtl3-modeling` skill
    (caller/callee wiring, @update_ff discipline, CL interface patterns).
 
+### Sub-agent prompt requirements (main agent MUST include)
+
+A sub-agent is a **fresh context** — it does NOT know its role or any
+restriction in this skill unless the main agent puts it in the prompt.
+If the prompt omits the role or any restriction, the sub-agent defaults
+to the old "diagnose-and-fix everything" behavior and the split is
+defeated. Build every prompt from the checklist below, pulling the
+detail from the referenced sections (point the sub-agent to them, or
+quote them — do not silently paraphrase):
+
+**Spawn config:** use `general-purpose` (write + execute to the copy),
+not a read-only agent like `Explore` — both roles write to their copy
+(analyzer: env-gated diagnostics; implementer: the fix) and run the
+model/tests.
+
+**Both roles:**
+- **Role + place in the flow:** analyzer (Phase 1) or implementer
+  (Phase 2), and that a user-review grill gate sits between them — so
+  the implementer acts only on an authorized plan.
+- **The problem:** failing test name / ELF path, symptom, the ONE
+  test/hypothesis to solve.
+- **Read first:** [IMPORTANT.md](IMPORTANT.md) and the `pymtl3-modeling`
+  skill.
+- **Spec/ADR paths** and the exact commands to run.
+- **Copy discipline** — Dispatch rules §4 + Phase 1 §2.
+- **One problem only** — Dispatch rules §2.
+- **Report concisely** — Context-window discipline (≤5-10 lines quoted).
+
+**Analyzer-only — pull from:**
+- Gold-trace-first — Phase 1 §3 / [WORKFLOW.md](WORKFLOW.md) §D.
+- Diagnostic-only instrumentation, never a behavioral fix — Phase 1 §3.
+- Deliverable = the MECHANISM as a functional spec, not a diff —
+  Phase 1 §4 ("Proposed mechanism").
+- The analyzer report format — Phase 1 §4.
+- On a spec gap: report UP as a flagged finding, do not patch around it
+  or ask the user directly — IMPORTANT.md "STOP when a spec gap…",
+  step 2.
+
+**Implementer-only — pull from:**
+- Authorized mechanism from the plan-set doc section; realize ONCE —
+  Phase 2 §2–3.
+- Translation-only fixes; no test-semantics change — Phase 2 §3.
+- The stop rule (no mechanism iteration; report plan gap on the listed
+  triggers) — Phase 2 §4.
+- Hard budget: 10 fix-test cycles, then "stuck" — Phase 2 §5.
+- Keep the analyzer's diagnostics in the copy — Phase 2 §2.
+- The implementer report format — Phase 2 §6.
+
 ### Phase 1 — Parallel analysis
 
 1. **Start every session with a clean git repo** (`git status` clean on
