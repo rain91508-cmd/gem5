@@ -84,6 +84,7 @@ from pyisa.riscv.phase_dataclasses import (
     VecScalarMoveOperands,
     VecWholeRegMoveOperands,
 )
+from pyisa.riscv.riscv_isa import RiscvISA
 from pymtl3 import (
     CalleeIfcCL,
     CallerIfcCL,
@@ -567,9 +568,40 @@ class FUPoolCL(Component):
                     operands = _build_operands(req.inst, req.operands_data)
                     result = req.inst.compute(operands)
 
+                    # CSR legality check (FUPool §2.4 / Commit §3.6): use
+                    # pyisa's existing validate_csr_access mechanism instead
+                    # of a parallel whitelist (Trap #5: don't add a parallel
+                    # mechanism when an existing one already works).
+                    # is_write=False because the model sets csr_write_valid=True
+                    # for ALL CSR instructions (even CSRR reads); passing
+                    # is_write=True would false-trap on reads of read-only
+                    # CSRs (mhartid, misa). inst.csr_num is set by compute()
+                    # (isa_header.py: self.csr_num = bits(machInst, 31, 20)).
+                    # inst.priv_mode is set by ReadOperandBaseCL for CSR category.
+                    category = getattr(req.inst, "category", None)
+                    if category == "CSR" or (
+                        category and category.startswith("CSR_")
+                    ):
+                        _csr_num = getattr(req.inst, "csr_num", 0) or getattr(
+                            result, "csr_num", 0
+                        )
+                        _priv = getattr(req.inst, "priv_mode", RiscvISA.PRV_M)
+                        _ok, _err, _min_priv = (
+                            RiscvISA.validate_csr_access_for_prv(
+                                _csr_num,
+                                is_write=False,
+                                current_prv=_priv,
+                                rv_type=RiscvISA.RV64,
+                            )
+                        )
+                        if not _ok:
+                            result.fault_detect = True
+                            result.fault_type = (
+                                RiscvISA.FAULT_TYPE_ILLEGAL_INSTRUCTION
+                            )
+
                     # Extract results
                     if _extract_results is not None:
-                        category = getattr(req.inst, "category", None)
                         extracted = _extract_results(category, result)
                     else:
                         extracted = None

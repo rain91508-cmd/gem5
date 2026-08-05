@@ -262,6 +262,9 @@ class ReadOperandBaseCL(Component):
                     )
                     _csr_num = (raw_mach >> 20) & 0xFFF
                     inst.csr_val = s.csr_read(_tid, _csr_num)
+                    # Read privilege mode (MISCREG_PRV=1) for FUPool CSR
+                    # legality check (RiscvISA.validate_csr_access_for_prv).
+                    inst.priv_mode = s.csr_read(_tid, 1)
 
             # Build WBInfo from Instruction object (D1)
             # R_FV04: no ListComp — use explicit loop with pre-allocated array.

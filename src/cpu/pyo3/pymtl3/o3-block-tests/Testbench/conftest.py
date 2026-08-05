@@ -120,10 +120,15 @@ def make_testbench(**kwargs):
           - Write mepc = fault_pc to CSR 0x341
           - Set PRV = M-mode (trap enters M-mode)
           - Update mstatus: MPP=current PRV, MPIE=MIE, MIE=0
+          - Return the trap vector (mtvec, CSR 0x305) so Commit can
+            redirect the frontend to the actual mtvec instead of a
+            hardcoded address (Commit_Block_Spec §3.6: "redirect PC to
+            the trap vector").
 
         For return-from-trap (fault_code == 0, e.g. mret):
           - Restore PRV from mstatus.MPP
           - Update mstatus: MIE=MPIE, MPIE=1, MPP=0
+          - Return None (Commit redirects to fault_addr = mepc/sepc).
         """
         csr = dut.core.iew.csr_file
         tid = 0
@@ -131,6 +136,7 @@ def make_testbench(**kwargs):
         mstatus_csr = 0x300  # standard RISC-V mstatus
         mepc_csr = 0x341  # standard RISC-V mepc
         mcause_csr = 0x342  # standard RISC-V mcause
+        mtvec_csr = 0x305  # standard RISC-V mtvec
         prv_key = 1  # MISCREG_PRV
 
         if fc > 0:
@@ -145,6 +151,8 @@ def make_testbench(**kwargs):
             mstatus = (mstatus & ~(1 << 7)) | (mpie << 7)
             mstatus &= ~(1 << 3)  # MIE = 0
             csr._state_csr[tid][mstatus_csr] = mstatus
+            # Return mtvec so Commit redirects to the actual trap vector.
+            return csr._state_csr[tid].get(mtvec_csr, 0x80000004)
         elif fc == 0:
             # Return-from-trap (mret, sret, mnret)
             mstatus = csr._state_csr[tid].get(mstatus_csr, 0)
@@ -155,9 +163,12 @@ def make_testbench(**kwargs):
             mstatus |= 1 << 7  # MPIE = 1
             mstatus &= ~(0x3 << 11)  # MPP = 0
             csr._state_csr[tid][mstatus_csr] = mstatus
+            return None
 
     dut.core.cpu_trap.method = _cpu_trap_handler
+    dut.core.cpu_trap.rdy.method = lambda: True
     dut.core.wb_fault.method = lambda *a, **kw: None
+    dut.core.wb_fault.rdy.method = lambda: True
 
     # Mock invalidation CalleeIfcCL inputs (no-op - single hart, no coherence).
     dut.core.tlbi_inv.method = lambda *a, **kw: None

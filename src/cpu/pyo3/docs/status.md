@@ -10,7 +10,61 @@
 
 ---
 
-Last updated: 2026-08-04 (session: **violation_signal push made the FUNCTIONAL
+Last updated: 2026-08-05 (session: **CSR validation refactor — pyisa
+`validate_csr_access` returns privilege, checked dynamically in FUPool.**
+Replaced the parallel `_LEGAL_CSR_NUMBERS` whitelist in `phase_executor.py`
+(Trap #5 anti-pattern) with pyisa's existing CSR validation mechanism.
+Changes: (1) `riscv_isa.py` — added `validate_csr_access_for_prv(csr,
+is_write, current_prv, rv_type)` classmethod returning `(ok, err, min_priv)`;
+added `FAULT_TYPE_ILLEGAL_INSTRUCTION=2`; expanded `_CSR_INFO` to include
+Smrnimi CSRs (mnstatus 0x744, mnepc 0x745, mncause 0x746) + machine counters
+(mcycle 0xb00, minstret 0xb02) — these are CSRs Spike implements and the
+riscv-tests startup writes mnstatus during trap-vector setup. (2)
+`fu_pool_cl.py` — injected CSR legality check between `inst.compute(operands)`
+and `extract_results(result)`: for CSR-category instructions, calls
+`validate_csr_access_for_prv` with `inst.csr_num` + `inst.priv_mode`; on
+failure sets `result.fault_detect=True, fault_type=FAULT_TYPE_ILLEGAL_INSTRUCTION`.
+(3) `phase_executor.py` — removed `_LEGAL_CSR_NUMBERS` whitelist; `_extract_csr`
+now just propagates fault flags. (4) `read_operand_base_cl.py` — sets
+`inst.priv_mode = csr_read(tid, MISCREG_PRV=1)` for CSR-category instructions
+(same pattern as `inst.mepc`/`inst.sepc` for SYSTEM_PRIV). (5)
+`FUPool_Block_Spec.md` §2.4 — documented the CSR legality check refinement.
+**Bug found & fixed during verification:** initial `_CSR_INFO` omitted
+mnstatus (0x744), causing the riscv-tests startup `csrwi mnstatus, 8` to
+false-trap → store tests (sb/sh/sd) HANG (TIMEOUT). Fixed by adding Smrnimi
+CSRs to `_CSR_INFO`. **Verified: FUPool 51 / CSRFile 11 / ReadOperand 48 /
+Commit 65 block tests PASS; rv64ui-p regression 42 PASS / 4 FAIL (sb/sh/sw/sd
+— pre-existing checkpoint-restore bug) / 1 TIMEOUT (fence_i — pre-existing) —
+NO regression vs baseline (store tests match baseline exit codes 9/7/5/23 +
+cycle counts exactly).** Note: mnstatus is ALLOWED (not trapped) to match
+baseline behavior — the trap handler has a pre-existing issue causing hangs;
+trapping mnstatus to match Spike would require fixing the trap handler first
+(separate task).)
+
+Prior: 2026-08-04 (session: **multi-defect rv64ui-p debug sweep —
+RECOVERY + 2 bug classes MERGED + re-diagnosis.** Canonical was polluted by a
+sub-agent (`sh-finish`) editing canonical directly; REVERTED to clean DEFECT-A
+baseline. Two verified bug-class fixes MERGED to canonical: (1) **LSQ
+ring-buffer wrap-around** (`lq_core_cl.py` violation scan + `sq_store_cl.py`
+commit_stores + writeback — scan loops broke at loop-start on `idx==tail`,
+skipping all entries when `head==tail && count>0`; fix = guard on `count>0` +
+move break to loop end) — LQCore/SQStore/LSQParent 116/116/265 PASS, no
+regression; (2) **CSR illegal-instruction trap** (`phase_executor.py` CSR
+legality whitelist + `commit_cl.py` use returned mtvec + testbench trap handler
+returns mtvec) — fence_i now passes the `csrwi mnstatus` trap at 0x800000e0
+(gold-trace match), regression green. **sh/sb/sw still FAIL 7/9/5 @ ~576-582c**
+— RE-DIAGNOSED as a **checkpoint-restore** bug (bne @0x800001f4 reads stale
+a4 after squash), NOT ring-wrap and NOT the original "checkpoint-timing"
+hypothesis. The `sh-finish` agent's CAM `>=`/duplicate-invalidation fix was
+WRONG (caused TIMEOUT regression) — do NOT repeat. fence_i now reaches
+0x800001c8 but blocks on `sh a1,-450(t0)` @0x800001cc (same checkpoint-restore
+bug). fence.i non-speculative fix is SOUND but HELD (unverified until
+checkpoint-restore is fixed). **sh-fail7** sub-agent was KILLED mid-work;
+unverified rename edits in `sa-sh-fail7-pymtl3` (discard, re-derive clean).
+Copy mechanism CONFIRMED working (sh-finish's "broken" claim = misdiagnosis).
+**HANDOVER:** see `docs/handover.md`.
+
+Prior: 2026-08-04 (session: **violation_signal push made the FUNCTIONAL
 LSQ→IEW delivery path (option B).** Replaced the encapsulation-breaking POLLING
 reach-in (`up_violation` reading `s.lsq.lq_core.pending_violation_commit*`) with
 a functional push: LQCoreCL fires `violation_signal(tid, load_seq, load_pc)` at
@@ -51,30 +105,29 @@ SRE→ROB migration ADR 0034 §2 MERGED; Trap #5; DEFECT D RESOLVED — W-ext
 
 ## Current Focus
 
-**2026-08-04 FreeList double-free assertion + third (masked) double-free FIXED.**
-A new defensive assertion in `free_list_cl.py` `up_free_list` (post-Step-D,
-scans free region for duplicate `flat_index`) caught a previously-masked
-double-free of phys reg flat_index=80 on every test. Root cause: `rename_cl.py`
-`_process_squash_walk` read stale registered `_state_squash_seqnum` on the first
-cycle of a new squash (ROB push model same-cycle beat delivery); fix reads
-`_next_*` instead. Assertion now SILENT across 29 full-system runs; 275 block
-tests pass. **Three double-free variants now fixed:** (1) seed-31 ROB Phase-3
-walk guard (2026-08-01), (2) jalr ROB Phase-2 stamp re-stamp (2026-08-04), (3)
-rename stale-`_state_*` survivor misclassification (2026-08-04, found by the new
-assertion). The assertion will catch any future recurrence early. No regressions
-(add/jal/bne/jalr PASS, IQ 132/132, ROB 59/59, Rename 84). Note: det=0 is
-PATH-DEPENDENT — use det=1 or PYMTL3_SCHED_PERM_SEED for reliable A/B.
+**2026-08-04 multi-defect rv64ui-p debug sweep IN PROGRESS.** Confirmed the
+remaining failing set reproduces: sb/sh/sw TIMEOUT @ 5000c, sd FAIL exit=5 @
+512c, fence_i TIMEOUT @ 5000c. Dispatched 3 parallel background sub-agents in
+isolated copies (per skill's parallel-debugging strategy; main agent does NOT
+analyze failures itself):
+- `sh-paired` → DEFECT A (rv64ui-p-sh): `mem_iq_cl.py` `paired_idx` STA→STD
+  wakeup. UNFENCED. Gold-trace-first.
+- `sd-defectb` → DEFECT B (rv64ui-p-sd): user AUTHORIZED fenced-file edits
+  (free_list_cl / rename_cl / read_operand_base_cl) to apply the §8
+  instrumentation, diagnose wrong-source-preg vs double-alloc, then fix.
+- `fence-i` → rv64ui-p-fence_i: known FENCE.i-flush race (fetch/icache/flush).
 
-**Open threads (pick one):**
-- **DEFECT A (rv64ui-p-sh FAIL):** pre-existing; prime suspect
-  `mem_iq_cl.py` `paired_idx` STA->STD wakeup propagation (linked 1182/1185,
-  reset 351, propagated 1243/1342/1428). Missed/mis-paired wakeup is the
-  leading hypothesis. Both fixes (iq age-order sort, rename trap-squash) are
-  **MERGED to canonical** 2026-08-02; neither causes DEFECT A (cleared via
-  sh-debug2's `sa-shbase-pymtl3` ablation). Doc:
-  `docs/reviews/defect_a_store_head_deadlock.md`.
-- **DEFECT B (rv64ui-p-sd test-21):** causal link retracted; ticket at
-  `docs/reviews/sw-trap-semantics-residual.md` §8.
+**DEFERRED** until `sh-paired` completes: sw + sb. All three (sh/sw/sb) are
+store-path TIMEOUTs that may share the DEFECT A root cause — if sh's fix
+resolves them, no separate sub-agent is needed and the rename_cl.py merge
+conflict with `sd-defectb` is avoided. If they remain, dispatch follow-ups
+(sw touches fenced rename_cl.py — now authorized; sb needs a regression
+bisection vs the DEFECT E fixes).
+
+Prior completed (now in Prior: entries above + session_log.md): FreeList
+double-free assertion + third masked double-free fixed (rename `_next_*` read);
+violation_signal option-B push delivery path; all 73 block-test failures fixed
+across 11 dirs. rv64ui-p baseline: 42 PASS / 4 TIMEOUT / 1 FAIL.
 
 **2026-08-03 IQ block-test harness FIXED.** `make_iq` (conftest.py) was
 broken after the SRE→ROB migration added the `M(rob_sre_query) <

@@ -131,19 +131,33 @@ def _make_entry():
 
 
 def _apply_squash_to_sres(sre_list, seqnum):
-    """ADR 0034 §2: Apply a squash to the SRE list for one thread.
+    """ADR 0034 §3.2: Apply a squash to the SRE list for one thread.
 
     For each DISPATCHING SRE whose youngest >= seqnum, transition to
     SQUASHING and set boundary = seqnum. SREs whose youngest < seqnum
     are left untouched (older speculation epoch, already drained or
     still dispatching safely).
+
+    For SREs already in SQUASHING, lower the boundary via
+    ``boundary = min(boundary, seqnum)`` (ADR 0034 §3.2: the boundary is
+    monotonic — it can only lower). This handles cascading squashes where
+    a second, more aggressive squash (lower seqnum) fires against an SRE
+    that is already draining. Without this, entries with
+    ``new_boundary < seqnum <= old_boundary`` are not detected as
+    wrong-path at issue time and execute with stale operands, which can
+    deadlock the ROB (e.g. a wrong-path store issuing with a stale 0x0
+    address).
     """
     for sre in sre_list:
         if sre["state"] == 1:  # DISPATCHING
             if sre["youngest"] >= seqnum:
                 sre["state"] = 2  # SQUASHING
                 sre["boundary"] = seqnum
-        # SREs already in SQUASHING or IDLE are not affected.
+        elif sre["state"] == 2:  # SQUASHING
+            # ADR 0034 §3.2: boundary can only lower (monotonic).
+            if seqnum < sre["boundary"]:
+                sre["boundary"] = seqnum
+        # SREs in IDLE are not affected.
 
 
 # ---------------------------------------------------------------------------
@@ -415,9 +429,9 @@ class ROBCL(Component):
                     if full:
                         resp.rob_insert_ack[i] = False
                         continue
-                    resp.rob_insert_ack[i] = True
-                    virtual_counts[tid] += 1
-                    # ADR 0034 §2: SRE ID assignment.
+                    # ADR 0034 §2: SRE ID assignment — check BEFORE ack/count
+                    # so that SRE exhaustion blocks dispatch (ack=False) without
+                    # inflating the ROB count.
                     seqnum = inst.get("ri_inst_seqnum", inst.get("seqnum", 0))
                     sre_id = work_disp_sre[tid]
                     if sre_id < 0:
@@ -431,15 +445,21 @@ class ROBCL(Component):
                                 )
                                 break
                     if sre_id < 0:
-                        # No IDLE SRE available — SRE tracking inactive.
-                        # The insert still succeeds (natural backpressure
-                        # is via ROB full, not SRE exhaustion in CL model).
-                        resp.sre_id[i] = 0
-                    else:
-                        resp.sre_id[i] = sre_id
-                        s._pending_sre_updates.append(
-                            (tid, sre_id, seqnum, False)
-                        )
+                        # ADR 0034 §2: No IDLE SRE available (all in
+                        # SQUASHING). rob_insert returns ack=False → dispatch
+                        # blocks. This provides natural backpressure: no new
+                        # IQ entries until an SRE drains.  Previously the code
+                        # defaulted to sre_id=0 and let the insert succeed,
+                        # which assigned correct-path re-fetched instructions
+                        # to a SQUASHING SRE with a stale boundary, causing
+                        # them to be incorrectly treated as wrong-path at
+                        # issue time and deadlocking the ROB.
+                        resp.rob_insert_ack[i] = False
+                        continue
+                    resp.rob_insert_ack[i] = True
+                    virtual_counts[tid] += 1
+                    resp.sre_id[i] = sre_id
+                    s._pending_sre_updates.append((tid, sre_id, seqnum, False))
 
             free = s._free_entries(virtual_counts, tid)
             resp.rob_free_entries = free
@@ -1572,6 +1592,11 @@ class ROBCL(Component):
                         if ireq.rob_insert_req_valid[i]:
                             inst = ireq.rob_insert_inst[i]
                             if inst is None:
+                                continue
+                            # ADR 0034 §2: Respect combinational ack —
+                            # slots blocked by SRE exhaustion (ack=False)
+                            # must not be inserted into the ROB.
+                            if not s._pre_insert_resp.rob_insert_ack[i]:
                                 continue
                             full = s._is_full(vcounts, itid)
                             if full:

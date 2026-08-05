@@ -1061,14 +1061,34 @@ class CommitCL(Component):
                                 # noSquashFromTC: prevent TC squash during
                                 # trap critical section (Spec Section 3.6)
                                 s._next_no_squash_from_tc[selected_tid] = True
+                                # Call cpu_trap (updates ISA state: CSRs, PC).
+                                # Pass faulting PC as second arg so the
+                                # handler can set mepc correctly.  The handler
+                                # returns the trap redirect PC for exceptions
+                                # (mtvec, read from the CSR file) so Commit
+                                # does not need a separate CSR-read interface
+                                # (Commit_Block_Spec §3.6: "redirect PC to the
+                                # trap vector" — the trap vector is mtvec, not
+                                # a hardcoded address).  For return-from-trap
+                                # (mret/sret/mnret) the handler returns None
+                                # and Commit uses fault_addr (mepc/sepc).
+                                _trap_redirect_pc = None
+                                if (
+                                    s.cpu_trap.rdy.method is not None
+                                    and s.cpu_trap.rdy()
+                                ):
+                                    _trap_redirect_pc = s.cpu_trap(
+                                        head.robhi_fault, head.robhi_pc
+                                    )
                                 # Set trap redirect PC. For return-from-trap
                                 # instructions (mret/sret/mnret), fault_code
                                 # is 0 and fault_addr holds the return target
                                 # (mepc/sepc). For exceptions (ecall/ebreak/
                                 # illegal), fault_code > 0 and fault_addr is
-                                # 0 — redirect to mtvec (hardcoded for
-                                # bare-metal: the reset vector code sets
-                                # mtvec = 0x80000004).
+                                # 0 — redirect to mtvec (the actual mtvec CSR
+                                # value returned by the cpu_trap handler; falls
+                                # back to the reset-vector default 0x80000004
+                                # if the handler returned no value).
                                 if (
                                     head.robhi_fault.fault_code == 0
                                     and head.robhi_fault.fault_addr != 0
@@ -1077,17 +1097,14 @@ class CommitCL(Component):
                                     s._next_trap_pc[selected_tid] = (
                                         head.robhi_fault.fault_addr
                                     )
+                                elif _trap_redirect_pc is not None:
+                                    # Exception: redirect to actual mtvec
+                                    s._next_trap_pc[selected_tid] = (
+                                        _trap_redirect_pc
+                                    )
                                 else:
-                                    # Exception: redirect to mtvec
+                                    # Fallback: reset-vector default mtvec
                                     s._next_trap_pc[selected_tid] = 0x80000004
-                                # Call cpu_trap (updates ISA state: CSRs, PC).
-                                # Pass faulting PC as second arg so the
-                                # handler can set mepc correctly.
-                                if (
-                                    s.cpu_trap.rdy.method is not None
-                                    and s.cpu_trap.rdy()
-                                ):
-                                    s.cpu_trap(head.robhi_fault, head.robhi_pc)
                                 # Bug Fix: retire the faulting head from ROB
                                 # so it doesn't re-trigger the trap after the
                                 # squash redirect completes.  The squash

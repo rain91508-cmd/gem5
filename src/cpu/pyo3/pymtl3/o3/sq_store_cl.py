@@ -1208,7 +1208,10 @@ class SQStoreCL(Component):
                 base = tid * s.cfg_sq_per_thread
                 local_wb_it = s.state_storeWBIt[tid]
                 local_tail = s.state_store_tail[tid]
-                if local_wb_it == local_tail:
+                # BUGFIX (ring-wrap): when head == tail and count > 0 (ring
+                # wrapped), the entry at WBIt (= tail = head) IS valid. Only
+                # skip if the ring is truly empty (count == 0).
+                if local_wb_it == local_tail and s.state_store_count[tid] == 0:
                     continue  # no entries to write back
                 idx = base + local_wb_it
                 entry = s.next_sq_WB[idx]
@@ -1678,21 +1681,32 @@ class SQStoreCL(Component):
                     tid = s.pending_commit_stores_tid
                     youngest = s.pending_commit_stores_youngest
                     base = tid * s.cfg_sq_per_thread
-                    for offset in range(s.cfg_sq_size // s.cfg_max_threads):
-                        local_idx = (
-                            s.state_store_head[tid] + offset
-                        ) % s.cfg_sq_per_thread
-                        if local_idx == s.state_store_tail[tid]:
-                            break
-                        idx = base + local_idx
-                        sq_entry = s.state_sq[idx]
-                        if (
-                            sq_entry["valid"]
-                            and sq_entry["seqnum"] <= youngest
-                            and not sq_entry["canWB"]
+                    # BUGFIX (ring-wrap): guard on count > 0 and move
+                    # break-on-tail to END of loop body. When head == tail
+                    # and count > 0 (ring wrapped), a start-of-iteration
+                    # check would break immediately, skipping all stores.
+                    local_cmt_head = s.state_store_head[tid]
+                    local_cmt_tail = s.state_store_tail[tid]
+                    local_cmt_count = s.state_store_count[tid]
+                    local_cmt_idx = local_cmt_head
+                    if local_cmt_count > 0:
+                        for offset in range(
+                            s.cfg_sq_size // s.cfg_max_threads
                         ):
-                            sq_entry["canWB"] = True
-                            s.state_storesToWB[tid] += 1
+                            idx = base + local_cmt_idx
+                            sq_entry = s.state_sq[idx]
+                            if (
+                                sq_entry["valid"]
+                                and sq_entry["seqnum"] <= youngest
+                                and not sq_entry["canWB"]
+                            ):
+                                sq_entry["canWB"] = True
+                                s.state_storesToWB[tid] += 1
+                            local_cmt_idx = (
+                                local_cmt_idx + 1
+                            ) % s.cfg_sq_per_thread
+                            if local_cmt_idx == local_cmt_tail:
+                                break
                     s.pending_commit_stores = False
                 # Process pending_store_inflight_clear — clear storeInFlight (TSO).
                 # Uses a SEPARATE flag from pending_store_complete to avoid

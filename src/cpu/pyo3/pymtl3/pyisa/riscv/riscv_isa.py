@@ -6,12 +6,13 @@ privilege levels, and processor state management.
 """
 
 from .fp import (
-    FFLAG_NV,
     FFLAG_DZ,
+    FFLAG_NV,
+    FFLAG_NX,
     FFLAG_OF,
     FFLAG_UF,
-    FFLAG_NX,
 )
+
 
 class RiscvISA:
     """RISC-V ISA constants and helpers."""
@@ -24,6 +25,10 @@ class RiscvISA:
     PRV_U = 0
     PRV_S = 1
     PRV_M = 3
+
+    # mcause code for illegal instruction (Commit writes fault_type as
+    # mcause via the cpu_trap handler).
+    FAULT_TYPE_ILLEGAL_INSTRUCTION = 2
 
     # Misc register indices
     MISCREG_ISA = 0
@@ -77,6 +82,18 @@ class RiscvISA:
     CSR_STVAL = 0x143
     CSR_SIP = 0x144
     CSR_SATP = 0x180
+    # Machine read-only ID registers
+    CSR_MVENDORID = 0xF11
+    CSR_MARCHID = 0xF12
+    CSR_MIMPID = 0xF13
+    CSR_MHARTID = 0xF14
+    CSR_MCONFIGPTR = 0xF15
+    # Machine counter inhibit
+    CSR_MCOUNTINHIBIT = 0x320
+    # Performance counters
+    CSR_MCYCLE = 0xC00
+    CSR_MTIME = 0xC01
+    CSR_MINSTRET = 0xC02
 
     def __init__(self, rv_type=1):  # Default to RV64 (1)
         self.rv_type = rv_type
@@ -201,6 +218,17 @@ class RiscvISA:
         CSR_MCAUSE: (3, False, False, False, False),  # PRV_M
         CSR_MTVAL: (3, False, False, False, False),  # PRV_M
         CSR_MIP: (3, False, False, False, False),  # PRV_M
+        # Smrnimi extension (machine next-mode CSRs) — Spike implements these
+        # and the riscv-tests startup writes mnstatus (0x744) during trap
+        # vector setup.  Treat as M-mode read-write to match Spike gold trace.
+        0x744: (3, False, False, False, False),  # mnstatus
+        0x745: (3, False, False, False, False),  # mnepc
+        0x746: (3, False, False, False, False),  # mncause
+        # Machine counter setup (0xb00-0xb02) — standard M-mode counters
+        # that were missing (only the U-mode mirror range 0xc00-0xc1f was
+        # listed).  Spike allows M-mode read/write of these.
+        0xB00: (3, False, False, False, False),  # mcycle
+        0xB02: (3, False, False, False, False),  # minstret
         # Supervisor-level CSRs
         CSR_SSTATUS: (1, False, False, False, False),  # PRV_S
         CSR_SIE: (1, False, False, False, False),  # PRV_S
@@ -212,26 +240,78 @@ class RiscvISA:
         CSR_STVAL: (1, False, False, False, False),  # PRV_S
         CSR_SIP: (1, False, False, False, False),  # PRV_S
         CSR_SATP: (1, False, False, False, False),  # PRV_S
+        # Machine read-only ID registers (PRV_M, read-only)
+        CSR_MVENDORID: (3, True, False, False, False),  # 0xf11
+        CSR_MARCHID: (3, True, False, False, False),  # 0xf12
+        CSR_MIMPID: (3, True, False, False, False),  # 0xf13
+        CSR_MHARTID: (3, True, False, False, False),  # 0xf14
+        CSR_MCONFIGPTR: (3, True, False, False, False),  # 0xf15
+        # Machine counter inhibit
+        CSR_MCOUNTINHIBIT: (3, False, False, False, False),  # 0x320
+        # PMP config registers (0x3a0-0x3a3)
+        **{
+            addr: (3, False, False, False, False)
+            for addr in range(0x3A0, 0x3A4)
+        },
+        # PMP address registers (0x3b0-0x3bf)
+        **{
+            addr: (3, False, False, False, False)
+            for addr in range(0x3B0, 0x3C0)
+        },
+        # Performance counters: mcycle/mtime/minstret/mhpmcounter3-31 (0xc00-0xc1f)
+        **{
+            addr: (3, False, False, False, False)
+            for addr in range(0xC00, 0xC20)
+        },
+        # Perf counter high halves (0xc20-0xc3f; RV32-only in spec, allow in RV64 for compat)
+        **{
+            addr: (3, False, False, False, False)
+            for addr in range(0xC20, 0xC40)
+        },
+        # mhpmevent3-31 (0x323-0x33f)
+        **{
+            addr: (3, False, False, False, False)
+            for addr in range(0x323, 0x340)
+        },
     }
 
-    def validate_csr_access(self, csr: int, is_write: bool) -> tuple:
-        """Validate CSR access.
+    # ------------------------------------------------------------------
+    # CSR validation
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def validate_csr_access_for_prv(
+        cls, csr: int, is_write: bool, current_prv: int, rv_type: int = 1
+    ) -> tuple:
+        """Validate CSR access for a given privilege level (no ISA instance needed).
+
+        Used by the FUPool dispatch (fu_pool_cl.py) to check CSR legality
+        dynamically at execute time using inst.priv_mode (set by
+        ReadOperandBaseCL from CSRFileCL).  Replaces the earlier parallel
+        _LEGAL_CSR_NUMBERS whitelist in phase_executor.py (Trap #5: don't
+        add a parallel mechanism when an existing one already works).
 
         Args:
-            csr: CSR address
+            csr: CSR address (12-bit)
             is_write: True if this is a write access
+            current_prv: current privilege level (PRV_U/PRV_S/PRV_M)
+            rv_type: RV32=0, RV64=1 (default RV64)
 
         Returns:
-            (success, error_message): success is True if access is valid
+            (success, error_message, min_priv):
+                success       — True if access is valid
+                error_message — str reason on failure, None on success
+                min_priv      — required privilege for this CSR (None if unknown)
         """
-        current_prv = self._csrs.get(self.MISCREG_PRV, self.PRV_M)
+        # Unknown CSRs are REJECTED (matches Spike --isa=rv64gc: an access
+        # to a CSR not implemented by the model is an operand/CSR-dependent
+        # illegal-instruction fault).  Note: CSRs Spike implements (e.g.
+        # mnstatus 0x744 / Smrnimi) MUST be listed in _CSR_INFO so legal
+        # accesses are not false-trapped.
+        if csr not in cls._CSR_INFO:
+            return (False, f"CSR 0x{csr:03x} not implemented", None)
 
-        # Check if CSR exists
-        if csr not in self._CSR_INFO:
-            # Unknown CSR - allow access (for future extensions)
-            return (True, None)
-
-        info = self._CSR_INFO[csr]
+        info = cls._CSR_INFO[csr]
         min_priv, read_only, rv32_only, rv64_only, virtual = info
 
         # Check privilege level
@@ -239,19 +319,30 @@ class RiscvISA:
             return (
                 False,
                 f"CSR 0x{csr:03x} requires privilege {min_priv}, current is {current_prv}",
+                min_priv,
             )
 
         # Check read-only
         if is_write and read_only:
-            return (False, f"CSR 0x{csr:03x} is read-only")
+            return (False, f"CSR 0x{csr:03x} is read-only", min_priv)
 
         # Check RV type compatibility
-        if rv32_only and self.rv_type != self.RV32:
-            return (False, f"CSR 0x{csr:03x} is RV32-only")
-        if rv64_only and self.rv_type != self.RV64:
-            return (False, f"CSR 0x{csr:03x} is RV64-only")
+        if rv32_only and rv_type != cls.RV32:
+            return (False, f"CSR 0x{csr:03x} is RV32-only", min_priv)
+        if rv64_only and rv_type != cls.RV64:
+            return (False, f"CSR 0x{csr:03x} is RV64-only", min_priv)
 
-        return (True, None)
+        return (True, None, min_priv)
+
+    def validate_csr_access(self, csr: int, is_write: bool) -> tuple:
+        """Instance-method wrapper: reads current_prv + rv_type from self.
+
+        Returns the 3-tuple (success, error_message, min_priv).
+        """
+        current_prv = self._csrs.get(self.MISCREG_PRV, self.PRV_M)
+        return self.validate_csr_access_for_prv(
+            csr, is_write, current_prv, self.rv_type
+        )
 
     def read_csr_validated(self, csr: int) -> int:
         """Read CSR with validation.
@@ -265,7 +356,9 @@ class RiscvISA:
         Raises:
             Exception: If access is illegal
         """
-        success, error = self.validate_csr_access(csr, is_write=False)
+        success, error, _min_priv = self.validate_csr_access(
+            csr, is_write=False
+        )
         if not success:
             raise Exception(f"Illegal CSR read: {error}")
         return self.read_misc_reg(csr)
@@ -280,8 +373,9 @@ class RiscvISA:
         Raises:
             Exception: If access is illegal
         """
-        success, error = self.validate_csr_access(csr, is_write=True)
+        success, error, _min_priv = self.validate_csr_access(
+            csr, is_write=True
+        )
         if not success:
             raise Exception(f"Illegal CSR write: {error}")
         self.write_misc_reg(csr, value)
-

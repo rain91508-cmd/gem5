@@ -5,50 +5,107 @@
 # Phase B2 (LSU only): mem_access(xc, result, inst) → CategoryResult
 # Phase C: write_results(inst, xc, result) → None
 
-from .phase_dataclasses import (
-    # Operand dataclasses
-    IntAluRROperands, IntAluRIOperands, LuiAuipcOperands, IntAluCmMVSAOperands,
-    LsuIntLoadOperands, LsuIntStoreOperands, LsuFloatLoadOperands, LsuFloatStoreOperands,
-    LsuAtomicOperands, LsuLrScOperands, LsuCboOperands, LsuPrefetchOperands,
-    LsuCmPushPopRetOperands,
-    FpuRROperands, FpuRIOperands, FpuFMAOperands, FpuCompareOperands,
-    FpuFloatToIntOperands, FpuIntToFloatOperands, FpuFmvpDxOperands,
-    FpuFcvtLdOperands, FpuFliOperands,
-    BranchOperands, JumpJalOperands, JumpJalrOperands,
-    JumpCJOperands, JumpCJROperands, JumpCmJaltOperands,
-    CsrOperands, SystemPrivOperands, SystemFenceOperands,
-    SystemFenceIOperands, SystemVsetvlOperands, SystemMiscStubOperands,
-    VecAluVVOperands, VecAluVXOperands, VecMaskOperands,
-    VecWholeRegMoveOperands, VecScalarMoveOperands, VecExtractToScalarOperands,
-    VecLsuUnitStrideLoadOperands, VecLsuUnitStrideStoreOperands, VecLsuStubOperands,
-    # Result dataclasses
-    IntAluRRResult, IntAluRIResult, LuiAuipcResult, IntAluCmMVSAResult,
-    LsuEaResult, LsuIntLoadResult, LsuIntStoreResult,
-    LsuFloatLoadResult, LsuFloatStoreResult, LsuAtomicResult,
-    LsuLrScResult, LsuCboResult, LsuPrefetchResult, LsuCmPushPopRetResult,
-    FpuRRResult, FpuRIResult, FpuFMAResult, FpuCompareResult,
-    FpuFloatToIntResult, FpuIntToFloatResult, FpuFmvpDxResult,
-    FpuFcvtLdResult, FpuFliResult,
-    BranchResult, JumpJalResult, JumpJalrResult,
-    JumpCJResult, JumpCJRResult, JumpCmJaltResult,
-    CsrResult, SystemPrivResult, SystemFenceResult,
-    SystemFenceIResult, SystemVsetvlResult, SystemMiscStubResult,
-    VecAluVVResult, VecAluVXResult, VecMaskResult,
-    VecWholeRegMoveResult, VecScalarMoveResult, VecExtractToScalarResult,
-    VecLsuUnitStrideLoadResult, VecLsuUnitStrideStoreResult, VecLsuStubResult,
-    # Extracted result for FUPool/fu_complete integration
-    ExtractedResult,
-)
+from enum import IntEnum
 
+from .phase_dataclasses import (  # Operand dataclasses; Result dataclasses; Extracted result for FUPool/fu_complete integration
+    BranchOperands,
+    BranchResult,
+    CsrOperands,
+    CsrResult,
+    ExtractedResult,
+    FpuCompareOperands,
+    FpuCompareResult,
+    FpuFcvtLdOperands,
+    FpuFcvtLdResult,
+    FpuFliOperands,
+    FpuFliResult,
+    FpuFloatToIntOperands,
+    FpuFloatToIntResult,
+    FpuFMAOperands,
+    FpuFMAResult,
+    FpuFmvpDxOperands,
+    FpuFmvpDxResult,
+    FpuIntToFloatOperands,
+    FpuIntToFloatResult,
+    FpuRIOperands,
+    FpuRIResult,
+    FpuRROperands,
+    FpuRRResult,
+    IntAluCmMVSAOperands,
+    IntAluCmMVSAResult,
+    IntAluRIOperands,
+    IntAluRIResult,
+    IntAluRROperands,
+    IntAluRRResult,
+    JumpCJOperands,
+    JumpCJResult,
+    JumpCJROperands,
+    JumpCJRResult,
+    JumpCmJaltOperands,
+    JumpCmJaltResult,
+    JumpJalOperands,
+    JumpJalResult,
+    JumpJalrOperands,
+    JumpJalrResult,
+    LsuAtomicOperands,
+    LsuAtomicResult,
+    LsuCboOperands,
+    LsuCboResult,
+    LsuCmPushPopRetOperands,
+    LsuCmPushPopRetResult,
+    LsuEaResult,
+    LsuFloatLoadOperands,
+    LsuFloatLoadResult,
+    LsuFloatStoreOperands,
+    LsuFloatStoreResult,
+    LsuIntLoadOperands,
+    LsuIntLoadResult,
+    LsuIntStoreOperands,
+    LsuIntStoreResult,
+    LsuLrScOperands,
+    LsuLrScResult,
+    LsuPrefetchOperands,
+    LsuPrefetchResult,
+    LuiAuipcOperands,
+    LuiAuipcResult,
+    SystemFenceIOperands,
+    SystemFenceIResult,
+    SystemFenceOperands,
+    SystemFenceResult,
+    SystemMiscStubOperands,
+    SystemMiscStubResult,
+    SystemPrivOperands,
+    SystemPrivResult,
+    SystemVsetvlOperands,
+    SystemVsetvlResult,
+    VecAluVVOperands,
+    VecAluVVResult,
+    VecAluVXOperands,
+    VecAluVXResult,
+    VecExtractToScalarOperands,
+    VecExtractToScalarResult,
+    VecLsuStubOperands,
+    VecLsuStubResult,
+    VecLsuUnitStrideLoadOperands,
+    VecLsuUnitStrideLoadResult,
+    VecLsuUnitStrideStoreOperands,
+    VecLsuUnitStrideStoreResult,
+    VecMaskOperands,
+    VecMaskResult,
+    VecScalarMoveOperands,
+    VecScalarMoveResult,
+    VecWholeRegMoveOperands,
+    VecWholeRegMoveResult,
+)
 
 # ============================================================
 # InstructionCategory enum (kept for backward compatibility)
 # ============================================================
 
-from enum import IntEnum
 
 class InstructionCategory(IntEnum):
     """Instruction category based on operand signature."""
+
     INT_ALU_RR = 1
     INT_ALU_RI = 2
     LSU_INT_LOAD = 3
@@ -83,41 +140,41 @@ class InstructionCategory(IntEnum):
 
 # Map category string to enum (for backward compat)
 _CATEGORY_STR_TO_ENUM = {
-    'INT_ALU_RR': InstructionCategory.INT_ALU_RR,
-    'INT_ALU_RI': InstructionCategory.INT_ALU_RI,
-    'LSU_INT_LOAD': InstructionCategory.LSU_INT_LOAD,
-    'LSU_INT_STORE': InstructionCategory.LSU_INT_STORE,
-    'FPU_RR': InstructionCategory.FPU_RR,
-    'FPU_RI': InstructionCategory.FPU_RI,
-    'FPU_FMA': InstructionCategory.FPU_FMA,
-    'FPU_COMPARE': InstructionCategory.FPU_COMPARE,
-    'FPU_FLOAT_TO_INT': InstructionCategory.FPU_FLOAT_TO_INT,
-    'FPU_INT_TO_FLOAT': InstructionCategory.FPU_INT_TO_FLOAT,
-    'LSU_FLOAT_LOAD': InstructionCategory.LSU_FLOAT_LOAD,
-    'LSU_FLOAT_STORE': InstructionCategory.LSU_FLOAT_STORE,
-    'LSU_ATOMIC': InstructionCategory.LSU_ATOMIC,
-    'LSU_LR_SC': InstructionCategory.LSU_LR_SC,
-    'BRANCH': InstructionCategory.BRANCH,
-    'JUMP_JAL': InstructionCategory.JUMP_JAL,
-    'JUMP_JALR': InstructionCategory.JUMP_JALR,
-    'JUMP_CJ': InstructionCategory.JUMP_CJ,
-    'JUMP_CJR': InstructionCategory.JUMP_CJR,
-    'LUI_AUIPC': InstructionCategory.LUI_AUIPC,
-    'CSR': InstructionCategory.CSR,
-    'SYSTEM_PRIV': InstructionCategory.SYSTEM_PRIV,
-    'SYSTEM_FENCE': InstructionCategory.SYSTEM_FENCE,
-    'SYSTEM_FENCE_I': InstructionCategory.SYSTEM_FENCE_I,
-    'VEC_ALU_VV': InstructionCategory.VEC_ALU_VV,
-    'VEC_ALU_VX': InstructionCategory.VEC_ALU_VX,
-    'VEC_MASK': InstructionCategory.VEC_MASK,
-    'VEC_LSU_UNIT_STRIDE_LOAD': InstructionCategory.VEC_LSU_UNIT_STRIDE_LOAD,
-    'VEC_LSU_UNIT_STRIDE_STORE': InstructionCategory.VEC_LSU_UNIT_STRIDE_STORE,
+    "INT_ALU_RR": InstructionCategory.INT_ALU_RR,
+    "INT_ALU_RI": InstructionCategory.INT_ALU_RI,
+    "LSU_INT_LOAD": InstructionCategory.LSU_INT_LOAD,
+    "LSU_INT_STORE": InstructionCategory.LSU_INT_STORE,
+    "FPU_RR": InstructionCategory.FPU_RR,
+    "FPU_RI": InstructionCategory.FPU_RI,
+    "FPU_FMA": InstructionCategory.FPU_FMA,
+    "FPU_COMPARE": InstructionCategory.FPU_COMPARE,
+    "FPU_FLOAT_TO_INT": InstructionCategory.FPU_FLOAT_TO_INT,
+    "FPU_INT_TO_FLOAT": InstructionCategory.FPU_INT_TO_FLOAT,
+    "LSU_FLOAT_LOAD": InstructionCategory.LSU_FLOAT_LOAD,
+    "LSU_FLOAT_STORE": InstructionCategory.LSU_FLOAT_STORE,
+    "LSU_ATOMIC": InstructionCategory.LSU_ATOMIC,
+    "LSU_LR_SC": InstructionCategory.LSU_LR_SC,
+    "BRANCH": InstructionCategory.BRANCH,
+    "JUMP_JAL": InstructionCategory.JUMP_JAL,
+    "JUMP_JALR": InstructionCategory.JUMP_JALR,
+    "JUMP_CJ": InstructionCategory.JUMP_CJ,
+    "JUMP_CJR": InstructionCategory.JUMP_CJR,
+    "LUI_AUIPC": InstructionCategory.LUI_AUIPC,
+    "CSR": InstructionCategory.CSR,
+    "SYSTEM_PRIV": InstructionCategory.SYSTEM_PRIV,
+    "SYSTEM_FENCE": InstructionCategory.SYSTEM_FENCE,
+    "SYSTEM_FENCE_I": InstructionCategory.SYSTEM_FENCE_I,
+    "VEC_ALU_VV": InstructionCategory.VEC_ALU_VV,
+    "VEC_ALU_VX": InstructionCategory.VEC_ALU_VX,
+    "VEC_MASK": InstructionCategory.VEC_MASK,
+    "VEC_LSU_UNIT_STRIDE_LOAD": InstructionCategory.VEC_LSU_UNIT_STRIDE_LOAD,
+    "VEC_LSU_UNIT_STRIDE_STORE": InstructionCategory.VEC_LSU_UNIT_STRIDE_STORE,
 }
 
 
 def get_instruction_category(inst):
     """Get the instruction category from the generated category attribute."""
-    cat_str = getattr(inst, 'category', None)
+    cat_str = getattr(inst, "category", None)
     if cat_str is None:
         return InstructionCategory.UNKNOWN
     return _CATEGORY_STR_TO_ENUM.get(cat_str, InstructionCategory.UNKNOWN)
@@ -126,6 +183,7 @@ def get_instruction_category(inst):
 # ============================================================
 # Phase A: Read Operands
 # ============================================================
+
 
 def _read_int_alu_rr(inst, xc):
     src_val_1 = 0
@@ -136,11 +194,13 @@ def _read_int_alu_rr(inst, xc):
         src_val_1=src_val_1,
     )
 
+
 def _read_int_alu_ri(inst, xc):
     return IntAluRIOperands(
         src_val_0=xc.get_int_reg(inst.get_src_reg_idx(0)),
         imm=inst.imm,
     )
+
 
 def _read_lui_auipc(inst, xc):
     return LuiAuipcOperands(
@@ -148,10 +208,12 @@ def _read_lui_auipc(inst, xc):
         imm=inst.imm,
     )
 
+
 def _read_lsu_int_load(inst, xc):
     return LsuIntLoadOperands(
         src_val_0=xc.get_int_reg(inst.get_src_reg_idx(0)),
     )
+
 
 def _read_lsu_int_store(inst, xc):
     return LsuIntStoreOperands(
@@ -159,10 +221,12 @@ def _read_lsu_int_store(inst, xc):
         src_val_1=xc.get_int_reg(inst.get_src_reg_idx(1)),
     )
 
+
 def _read_lsu_float_load(inst, xc):
     return LsuFloatLoadOperands(
         src_val_0=xc.get_int_reg(inst.get_src_reg_idx(0)),
     )
+
 
 def _read_lsu_float_store(inst, xc):
     return LsuFloatStoreOperands(
@@ -170,17 +234,24 @@ def _read_lsu_float_store(inst, xc):
         src_val_1=xc.get_float_reg(inst.get_src_reg_idx(1)),
     )
 
+
 def _read_lsu_atomic(inst, xc):
     return LsuAtomicOperands(
         src_val_0=xc.get_int_reg(inst.get_src_reg_idx(0)),
         src_val_1=xc.get_int_reg(inst.get_src_reg_idx(1)),
     )
 
+
 def _read_lsu_lr_sc(inst, xc):
     return LsuLrScOperands(
         src_val_0=xc.get_int_reg(inst.get_src_reg_idx(0)),
-        src_val_1=xc.get_int_reg(inst.get_src_reg_idx(1)) if inst.numSrcRegs > 1 else 0,
+        src_val_1=(
+            xc.get_int_reg(inst.get_src_reg_idx(1))
+            if inst.numSrcRegs > 1
+            else 0
+        ),
     )
+
 
 def _read_fpu_rr(inst, xc):
     return FpuRROperands(
@@ -188,10 +259,12 @@ def _read_fpu_rr(inst, xc):
         src_val_1=xc.get_float_reg(inst.get_src_reg_idx(1)),
     )
 
+
 def _read_fpu_ri(inst, xc):
     return FpuRIOperands(
         src_val_0=xc.get_float_reg(inst.get_src_reg_idx(0)),
     )
+
 
 def _read_fpu_fma(inst, xc):
     return FpuFMAOperands(
@@ -200,21 +273,25 @@ def _read_fpu_fma(inst, xc):
         src_val_2=xc.get_float_reg(inst.get_src_reg_idx(2)),
     )
 
+
 def _read_fpu_compare(inst, xc):
     return FpuCompareOperands(
         src_val_0=xc.get_float_reg(inst.get_src_reg_idx(0)),
         src_val_1=xc.get_float_reg(inst.get_src_reg_idx(1)),
     )
 
+
 def _read_fpu_float_to_int(inst, xc):
     return FpuFloatToIntOperands(
         src_val_0=xc.get_float_reg(inst.get_src_reg_idx(0)),
     )
 
+
 def _read_fpu_int_to_float(inst, xc):
     return FpuIntToFloatOperands(
         src_val_0=xc.get_int_reg(inst.get_src_reg_idx(0)),
     )
+
 
 def _read_branch(inst, xc):
     src_val_1 = 0
@@ -228,12 +305,14 @@ def _read_branch(inst, xc):
         imm=inst.imm,
     )
 
+
 def _read_jump_jal(inst, xc):
     return JumpJalOperands(
         pc_val=xc.get_pc(),
         npc_val=xc.get_npc(),
         imm=inst.imm,
     )
+
 
 def _read_jump_jalr(inst, xc):
     return JumpJalrOperands(
@@ -242,16 +321,19 @@ def _read_jump_jalr(inst, xc):
         imm=inst.imm,
     )
 
+
 def _read_jump_cj(inst, xc):
     return JumpCJOperands(
         pc_val=xc.get_pc(),
         imm=inst.imm,
     )
 
+
 def _read_jump_cjr(inst, xc):
     return JumpCJROperands(
         src_val_0=xc.get_int_reg(inst.get_src_reg_idx(0)),
     )
+
 
 def _read_csr(inst, xc):
     # CSR instructions read source reg + CSR value
@@ -260,12 +342,15 @@ def _read_csr(inst, xc):
         src_val = xc.get_int_reg(inst.get_src_reg_idx(0))
     # Read CSR number from machInst
     from pyisa.riscv.runtime import bits
+
     csr_num = bits(inst.machInst, 31, 20)
     csr_val = xc.read_csr(csr_num)
     return CsrOperands(src_val_0=src_val, csr_val=csr_val, csr_num=csr_num)
 
+
 def _read_system_priv(inst, xc):
     from pyisa.riscv.riscv_isa import RiscvISA
+
     priv_mode = xc.read_misc_reg(RiscvISA.MISCREG_PRV)
     mepc = xc.read_misc_reg(RiscvISA.MISCREG_MEPC)
     sepc = xc.read_misc_reg(RiscvISA.MISCREG_SEPC)
@@ -277,26 +362,36 @@ def _read_system_priv(inst, xc):
         mstatus=mstatus,
     )
 
+
 def _read_system_fence(inst, xc):
     from pyisa.riscv.runtime import bits
+
     succ = bits(inst.machInst, 23, 20)
     pred = bits(inst.machInst, 27, 24)
     fm = bits(inst.machInst, 31, 28)
     return SystemFenceOperands(succ=succ, pred=pred, fm=fm)
 
+
 def _read_system_fence_i(inst, xc):
     return SystemFenceIOperands()
 
+
 def _read_system_vsetvl(inst, xc):
     from pyisa.riscv.riscv_isa import RiscvISA
+
     vl_val = xc.read_misc_reg(RiscvISA.MISCREG_VL)
     vtype_val = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
     return SystemVsetvlOperands(
         src_val_0=xc.get_int_reg(inst.get_src_reg_idx(0)),
-        src_val_1=xc.get_int_reg(inst.get_src_reg_idx(1)) if inst.numSrcRegs > 1 else 0,
+        src_val_1=(
+            xc.get_int_reg(inst.get_src_reg_idx(1))
+            if inst.numSrcRegs > 1
+            else 0
+        ),
         vtype_val=vtype_val,
         csr_vl=vl_val,
     )
+
 
 def _read_system_misc_stub(inst, xc):
     return SystemMiscStubOperands()
@@ -306,31 +401,34 @@ def _read_zcmp_stack(inst, xc):
     """Phase A: read SP for ZCMP stack ops."""
     sp_val = xc.get_int_reg(2)  # x2 = sp
     # Get stack op info from instruction metadata
-    num_regs = getattr(inst, 'num_regs', 0)
-    stack_op = getattr(inst, 'stack_op', 0)
+    num_regs = getattr(inst, "num_regs", 0)
+    stack_op = getattr(inst, "stack_op", 0)
     return LsuCmPushPopRetOperands(
         sp=sp_val,
         num_regs=num_regs,
         stack_op=stack_op,
     )
 
+
 def _read_zcmp_mv(inst, xc):
     """Phase A: read source registers for ZCMP register move ops."""
     from pyisa.riscv.runtime import bits
+
     # Cm.mvsa01: a0->s0, a1->s1 (source = a0=x10, a1=x11)
     # Cm.mva01s: s0->a0, s1->a1 (source = s0=x8, s1=x9)
     # Determine from instruction mnemonic
-    mnemonic = inst.mnemonic.lower() if hasattr(inst, 'mnemonic') else ''
-    if 'mvsa01' in mnemonic or 'mva01s' in mnemonic:
+    mnemonic = inst.mnemonic.lower() if hasattr(inst, "mnemonic") else ""
+    if "mvsa01" in mnemonic or "mva01s" in mnemonic:
         src_0 = xc.get_int_reg(10)  # a0
         src_1 = xc.get_int_reg(11)  # a1
     else:
-        src_0 = xc.get_int_reg(8)   # s0
-        src_1 = xc.get_int_reg(9)   # s1
+        src_0 = xc.get_int_reg(8)  # s0
+        src_1 = xc.get_int_reg(9)  # s1
     return IntAluCmMVSAOperands(
         src_val_0=src_0,
         src_val_1=src_1,
     )
+
 
 def _read_pseudo_op(inst, xc):
     """Phase A: pseudo-ops (m5ops) have no operands."""
@@ -341,12 +439,21 @@ def _read_vec_alu_vv(inst, xc):
     """Phase A: read vector registers and CSRs for VV ALU ops."""
     vl_val = xc.get_vl()
     vtype_val = xc.get_vtype()
-    vm = getattr(inst, 'vm', 1)
+    vm = getattr(inst, "vm", 1)
     vs1_idx = inst.get_src_reg_idx(0) if inst.numSrcRegs > 0 else 0
     vs2_idx = inst.get_src_reg_idx(1) if inst.numSrcRegs > 1 else 0
     from pyisa.riscv.phase_dataclasses import VecBits
-    vec_src_0_val = VecBits.from_bytes(xc.get_vec_reg(vs1_idx)) if vs1_idx > 0 else VecBits()
-    vec_src_1_val = VecBits.from_bytes(xc.get_vec_reg(vs2_idx)) if vs2_idx > 0 else VecBits()
+
+    vec_src_0_val = (
+        VecBits.from_bytes(xc.get_vec_reg(vs1_idx))
+        if vs1_idx > 0
+        else VecBits()
+    )
+    vec_src_1_val = (
+        VecBits.from_bytes(xc.get_vec_reg(vs2_idx))
+        if vs2_idx > 0
+        else VecBits()
+    )
     return VecAluVVOperands(
         vec_src_0=vec_src_0_val,
         vec_src_1=vec_src_1_val,
@@ -355,15 +462,23 @@ def _read_vec_alu_vv(inst, xc):
         vm=vm,
     )
 
+
 def _read_vec_alu_vx(inst, xc):
     """Phase A: read scalar + vector for VX ALU ops."""
     vl_val = xc.get_vl()
     vtype_val = xc.get_vtype()
-    vm = getattr(inst, 'vm', 1)
-    scalar_val = xc.get_int_reg(inst.get_src_reg_idx(0)) if inst.numSrcRegs > 0 else 0
+    vm = getattr(inst, "vm", 1)
+    scalar_val = (
+        xc.get_int_reg(inst.get_src_reg_idx(0)) if inst.numSrcRegs > 0 else 0
+    )
     vs2_idx = inst.get_src_reg_idx(1) if inst.numSrcRegs > 1 else 0
     from pyisa.riscv.phase_dataclasses import VecBits
-    vec_src_val = VecBits.from_bytes(xc.get_vec_reg(vs2_idx)) if vs2_idx > 0 else VecBits()
+
+    vec_src_val = (
+        VecBits.from_bytes(xc.get_vec_reg(vs2_idx))
+        if vs2_idx > 0
+        else VecBits()
+    )
     return VecAluVXOperands(
         scalar_val=scalar_val,
         vec_src=vec_src_val,
@@ -372,67 +487,98 @@ def _read_vec_alu_vx(inst, xc):
         vm=vm,
     )
 
+
 def _read_vec_mask(inst, xc):
     """Phase A: read vector mask operands."""
     vl_val = xc.get_vl()
     vs1_idx = inst.get_src_reg_idx(0) if inst.numSrcRegs > 0 else 0
     vs2_idx = inst.get_src_reg_idx(1) if inst.numSrcRegs > 1 else 0
     from pyisa.riscv.phase_dataclasses import VecBits
-    vec_src_0_val = VecBits.from_bytes(xc.get_vec_reg(vs1_idx)) if vs1_idx > 0 else VecBits()
-    vec_src_1_val = VecBits.from_bytes(xc.get_vec_reg(vs2_idx)) if vs2_idx > 0 else VecBits()
+
+    vec_src_0_val = (
+        VecBits.from_bytes(xc.get_vec_reg(vs1_idx))
+        if vs1_idx > 0
+        else VecBits()
+    )
+    vec_src_1_val = (
+        VecBits.from_bytes(xc.get_vec_reg(vs2_idx))
+        if vs2_idx > 0
+        else VecBits()
+    )
     return VecMaskOperands(
         vec_src_0=vec_src_0_val,
         vec_src_1=vec_src_1_val,
         vl=vl_val,
     )
 
+
 def _read_vec_whole_reg_move(inst, xc):
     """Phase A: read vector register for whole-register move."""
     vs_idx = inst.get_src_reg_idx(0) if inst.numSrcRegs > 0 else 0
     from pyisa.riscv.phase_dataclasses import VecBits
-    vec_src_val = VecBits.from_bytes(xc.get_vec_reg(vs_idx)) if vs_idx > 0 else VecBits()
+
+    vec_src_val = (
+        VecBits.from_bytes(xc.get_vec_reg(vs_idx)) if vs_idx > 0 else VecBits()
+    )
     return VecWholeRegMoveOperands(vec_src=vec_src_val)
+
 
 def _read_vec_scalar_move(inst, xc):
     """Phase A: read scalar value for vector scalar move."""
     vl_val = xc.get_vl()
     vtype_val = xc.get_vtype()
-    scalar_val = xc.get_int_reg(inst.get_src_reg_idx(0)) if inst.numSrcRegs > 0 else 0
+    scalar_val = (
+        xc.get_int_reg(inst.get_src_reg_idx(0)) if inst.numSrcRegs > 0 else 0
+    )
     return VecScalarMoveOperands(
         scalar_val=scalar_val,
         vl=vl_val,
         vtype=vtype_val,
     )
 
+
 def _read_vec_extract(inst, xc):
     """Phase A: read vector register for extract to scalar."""
     vtype_val = xc.get_vtype()
     vs_idx = inst.get_src_reg_idx(0) if inst.numSrcRegs > 0 else 0
     from pyisa.riscv.phase_dataclasses import VecBits
-    vec_src_val = VecBits.from_bytes(xc.get_vec_reg(vs_idx)) if vs_idx > 0 else VecBits()
+
+    vec_src_val = (
+        VecBits.from_bytes(xc.get_vec_reg(vs_idx)) if vs_idx > 0 else VecBits()
+    )
     return VecExtractToScalarOperands(
         vec_src=vec_src_val,
         vtype=vtype_val,
     )
 
+
 def _read_vec_lsu_load(inst, xc):
     """Phase A: read base address for vector load."""
     vl_val = xc.get_vl()
-    base_val = xc.get_int_reg(inst.get_src_reg_idx(0)) if inst.numSrcRegs > 0 else 0
+    base_val = (
+        xc.get_int_reg(inst.get_src_reg_idx(0)) if inst.numSrcRegs > 0 else 0
+    )
     return VecLsuUnitStrideLoadOperands(base=base_val, vl=vl_val)
+
 
 def _read_vec_lsu_store(inst, xc):
     """Phase A: read base address + vector data for vector store."""
     vl_val = xc.get_vl()
-    base_val = xc.get_int_reg(inst.get_src_reg_idx(0)) if inst.numSrcRegs > 0 else 0
+    base_val = (
+        xc.get_int_reg(inst.get_src_reg_idx(0)) if inst.numSrcRegs > 0 else 0
+    )
     vs_idx = inst.get_src_reg_idx(1) if inst.numSrcRegs > 1 else 0
     from pyisa.riscv.phase_dataclasses import VecBits
-    vec_src_val = VecBits.from_bytes(xc.get_vec_reg(vs_idx)) if vs_idx > 0 else VecBits()
+
+    vec_src_val = (
+        VecBits.from_bytes(xc.get_vec_reg(vs_idx)) if vs_idx > 0 else VecBits()
+    )
     return VecLsuUnitStrideStoreOperands(
         base=base_val,
         vec_src=vec_src_val,
         vl=vl_val,
     )
+
 
 def _read_vec_lsu_stub(inst, xc):
     """Phase A: vector LSU stubs have no operands (for now)."""
@@ -443,70 +589,76 @@ def _read_vec_lsu_stub(inst, xc):
 # Phase B2: Memory Access (LSU only)
 # ============================================================
 
+
 def _mem_access_int_load(xc, compute_result, inst):
     """Phase B2: perform memory read using EA from compute."""
-    mem_size = getattr(inst, 'mem_size', 8)
+    mem_size = getattr(inst, "mem_size", 8)
     mem_data = xc.mem_read(compute_result.eff_addr, mem_size)
     return LsuIntLoadResult(result_0=mem_data)
 
+
 def _mem_access_int_store(xc, compute_result, inst):
     """Phase B2: perform memory write using EA and store_data from compute."""
-    mem_size = getattr(inst, 'mem_size', 8)
+    mem_size = getattr(inst, "mem_size", 8)
     xc.mem_write(compute_result.eff_addr, mem_size, compute_result.store_data)
     return LsuIntStoreResult()
 
+
 def _mem_access_float_load(xc, compute_result, inst):
     """Phase B2: perform float memory read using EA from compute."""
-    mem_size = getattr(inst, 'mem_size', 8)
+    mem_size = getattr(inst, "mem_size", 8)
     mem_data = xc.mem_read(compute_result.eff_addr, mem_size)
     return LsuFloatLoadResult(result_0=mem_data)
 
+
 def _mem_access_float_store(xc, compute_result, inst):
     """Phase B2: perform float memory write using EA and store_data from compute."""
-    mem_size = getattr(inst, 'mem_size', 8)
+    mem_size = getattr(inst, "mem_size", 8)
     xc.mem_write(compute_result.eff_addr, mem_size, compute_result.store_data)
     return LsuFloatStoreResult()
+
 
 def _mem_access_atomic(xc, compute_result, inst):
     """Phase B2: perform atomic RMW using EA from compute."""
     EA = compute_result.eff_addr
-    mnemonic = inst.mnemonic.lower() if hasattr(inst, 'mnemonic') else ''
-    size = 4 if '_w' in mnemonic else 8
+    mnemonic = inst.mnemonic.lower() if hasattr(inst, "mnemonic") else ""
+    size = 4 if "_w" in mnemonic else 8
     # Determine AMO operation from mnemonic
-    if 'swap' in mnemonic:
-        op = 'swap'
-    elif 'add' in mnemonic:
-        op = 'add'
-    elif 'xor' in mnemonic:
-        op = 'xor'
-    elif 'or' in mnemonic:
-        op = 'or'
-    elif 'and' in mnemonic:
-        op = 'and'
-    elif 'minu' in mnemonic:
-        op = 'minu'
-    elif 'min' in mnemonic and 'minu' not in mnemonic:
-        op = 'min'
-    elif 'maxu' in mnemonic:
-        op = 'maxu'
-    elif 'max' in mnemonic and 'maxu' not in mnemonic:
-        op = 'max'
+    if "swap" in mnemonic:
+        op = "swap"
+    elif "add" in mnemonic:
+        op = "add"
+    elif "xor" in mnemonic:
+        op = "xor"
+    elif "or" in mnemonic:
+        op = "or"
+    elif "and" in mnemonic:
+        op = "and"
+    elif "minu" in mnemonic:
+        op = "minu"
+    elif "min" in mnemonic and "minu" not in mnemonic:
+        op = "min"
+    elif "maxu" in mnemonic:
+        op = "maxu"
+    elif "max" in mnemonic and "maxu" not in mnemonic:
+        op = "max"
     else:
-        op = 'add'
+        op = "add"
     rs2 = xc.get_int_reg(inst.get_src_reg_idx(1))
     old_val = xc.atomic_rmw(EA, size, rs2, op)
     return LsuAtomicResult(result_0=old_val)
 
+
 def _mem_access_lr_sc(xc, compute_result, inst):
     """Phase B2: perform LR/SC using EA from compute."""
     EA = compute_result.eff_addr
-    mnemonic = inst.mnemonic.lower() if hasattr(inst, 'mnemonic') else ''
-    if 'lr' in mnemonic:
-        size = 4 if '_w' in mnemonic else 8
+    mnemonic = inst.mnemonic.lower() if hasattr(inst, "mnemonic") else ""
+    if "lr" in mnemonic:
+        size = 4 if "_w" in mnemonic else 8
         val = xc.load_reserved(EA, size)
         return LsuLrScResult(result_0=val)
     else:  # sc
-        size = 4 if '_w' in mnemonic else 8
+        size = 4 if "_w" in mnemonic else 8
         rs2 = xc.get_int_reg(inst.get_src_reg_idx(1))
         success = xc.store_conditional(EA, size, rs2)
         return LsuLrScResult(result_0=0 if success else 1)
@@ -516,33 +668,40 @@ def _mem_access_lr_sc(xc, compute_result, inst):
 # Phase C: Write Results
 # ============================================================
 
+
 def _write_int_1d(inst, xc, result):
     """Write 1 int dest register."""
     xc.set_int_reg(inst.get_dest_reg_idx(0), result.result_0)
+
 
 def _write_int_2d(inst, xc, result):
     """Write 2 int dest registers."""
     xc.set_int_reg(inst.get_dest_reg_idx(0), result.result_0)
     xc.set_int_reg(inst.get_dest_reg_idx(1), result.result_1)
 
+
 def _write_float_1d(inst, xc, result):
     """Write 1 float dest register."""
     xc.set_float_reg(inst.get_dest_reg_idx(0), result.result_0)
+
 
 def _write_int_1d_npc(inst, xc, result):
     """Write 1 int dest register + set NPC."""
     xc.set_int_reg(inst.get_dest_reg_idx(0), result.result_0)
     xc.set_npc(result.new_npc)
 
+
 def _write_npc(xc, result):
     """Set NPC only (branches)."""
     xc.set_npc(result.new_npc)
+
 
 def _write_csr(inst, xc, result):
     """Write CSR + 1 int dest register."""
     xc.set_int_reg(inst.get_dest_reg_idx(0), result.result_0)
     if result.new_csr_val != 0 or result.csr_num != 0:
         xc.write_csr(result.csr_num, result.new_csr_val)
+
 
 def _write_system_priv(inst, xc, result):
     """Write NPC for system instructions, or execute trap in functional model."""
@@ -566,13 +725,16 @@ def _write_system_priv(inst, xc, result):
     elif result.new_npc != 0:
         xc.set_npc(result.new_npc)
 
+
 def _write_system_fence(inst, xc, result):
     """Execute fence."""
     inst.execute(xc)
 
+
 def _write_system_fence_i(inst, xc, result):
     """Execute fence.i."""
     inst.execute(xc)
+
 
 def _write_system_vsetvl(inst, xc, result):
     """Write vsetvl result including vl and vtype CSRs."""
@@ -582,9 +744,11 @@ def _write_system_vsetvl(inst, xc, result):
     if result.new_vl != 0:
         xc.setMiscReg(0xC20, result.new_vl)  # MISCREG_VL
 
+
 def _write_system_misc_stub(inst, xc, result):
     """Execute misc system stub."""
     inst.execute(xc)
+
 
 def _write_zcmp_stack(inst, xc, result):
     """Write back ZCMP stack push/pop results."""
@@ -599,6 +763,7 @@ def _write_zcmp_stack(inst, xc, result):
     if result.new_npc != 0:
         xc.set_npc(result.new_npc)
 
+
 def _write_zcmp_mv(inst, xc, result):
     """Write back ZCMP register move results."""
     if inst.numDestRegs > 0:
@@ -606,122 +771,167 @@ def _write_zcmp_mv(inst, xc, result):
     if inst.numDestRegs > 1:
         xc.set_int_reg(inst.get_dest_reg_idx(1), result.result_1)
 
+
 def _write_pseudo_op(inst, xc, result):
     """Pseudo-ops are no-ops."""
     pass
 
+
 def _write_vec_alu_vv(inst, xc, result):
     """Write back vector ALU result."""
     if inst.numDestRegs > 0:
-        from pyisa.riscv.phase_dataclasses import VecBits
         import math
+
+        from pyisa.riscv.phase_dataclasses import VecBits
+
         vb = result.vec_result
         byte_len = max(vb._vlen // 8, 16)
-        xc.set_vec_reg(inst.get_dest_reg_idx(0), vb.value.to_bytes(byte_len, 'little'))
+        xc.set_vec_reg(
+            inst.get_dest_reg_idx(0), vb.value.to_bytes(byte_len, "little")
+        )
+
 
 def _write_vec_alu_vx(inst, xc, result):
     """Write back vector ALU VX result."""
     if inst.numDestRegs > 0:
-        from pyisa.riscv.phase_dataclasses import VecBits
         import math
+
+        from pyisa.riscv.phase_dataclasses import VecBits
+
         vb = result.vec_result
         byte_len = max(vb._vlen // 8, 16)
-        xc.set_vec_reg(inst.get_dest_reg_idx(0), vb.value.to_bytes(byte_len, 'little'))
+        xc.set_vec_reg(
+            inst.get_dest_reg_idx(0), vb.value.to_bytes(byte_len, "little")
+        )
+
 
 def _write_vec_mask(inst, xc, result):
     """Write back vector mask result."""
     if result.vec_result and inst.numDestRegs > 0:
-        from pyisa.riscv.phase_dataclasses import VecBits
         import math
+
+        from pyisa.riscv.phase_dataclasses import VecBits
+
         vb = result.vec_result
         byte_len = max(vb._vlen // 8, 16)
-        xc.set_vec_reg(inst.get_dest_reg_idx(0), vb.value.to_bytes(byte_len, 'little'))
+        xc.set_vec_reg(
+            inst.get_dest_reg_idx(0), vb.value.to_bytes(byte_len, "little")
+        )
     if result.int_result != 0 and inst.numDestRegs > 1:
         xc.set_int_reg(inst.get_dest_reg_idx(1), result.int_result)
+
 
 def _write_vec_whole_reg_move(inst, xc, result):
     """Write back whole-register vector move."""
     if inst.numDestRegs > 0 and result.vec_result:
-        from pyisa.riscv.phase_dataclasses import VecBits
         import math
+
+        from pyisa.riscv.phase_dataclasses import VecBits
+
         vb = result.vec_result
         byte_len = max(vb._vlen // 8, 16)
-        xc.set_vec_reg(inst.get_dest_reg_idx(0), vb.value.to_bytes(byte_len, 'little'))
+        xc.set_vec_reg(
+            inst.get_dest_reg_idx(0), vb.value.to_bytes(byte_len, "little")
+        )
+
 
 def _write_vec_scalar_move(inst, xc, result):
     """Write back vector scalar move result."""
     if inst.numDestRegs > 0 and result.vec_result:
-        from pyisa.riscv.phase_dataclasses import VecBits
         import math
+
+        from pyisa.riscv.phase_dataclasses import VecBits
+
         vb = result.vec_result
         byte_len = max(vb._vlen // 8, 16)
-        xc.set_vec_reg(inst.get_dest_reg_idx(0), vb.value.to_bytes(byte_len, 'little'))
+        xc.set_vec_reg(
+            inst.get_dest_reg_idx(0), vb.value.to_bytes(byte_len, "little")
+        )
+
 
 def _write_vec_extract(inst, xc, result):
     """Write back vector extract to scalar."""
     if inst.numDestRegs > 0:
         xc.set_int_reg(inst.get_dest_reg_idx(0), result.result_0)
 
+
 def _write_vec_lsu_load(inst, xc, result):
     """Write back vector load result."""
     if inst.numDestRegs > 0 and result.vec_result:
-        from pyisa.riscv.phase_dataclasses import VecBits
         import math
+
+        from pyisa.riscv.phase_dataclasses import VecBits
+
         vb = result.vec_result
         byte_len = max(vb._vlen // 8, 16)
-        xc.set_vec_reg(inst.get_dest_reg_idx(0), vb.value.to_bytes(byte_len, 'little'))
+        xc.set_vec_reg(
+            inst.get_dest_reg_idx(0), vb.value.to_bytes(byte_len, "little")
+        )
+
 
 def _write_vec_lsu_store(inst, xc, result):
     """Vector stores have no register writeback."""
     pass
 
+
 def _write_vec_lsu_stub(inst, xc, result):
     """Vector LSU stubs have no register writeback."""
     pass
+
 
 def _write_lsu_int_load(inst, xc, result):
     """Write loaded value to int dest register."""
     xc.set_int_reg(inst.get_dest_reg_idx(0), result.result_0)
 
+
 def _write_lsu_float_load(inst, xc, result):
     """Write loaded value to float dest register."""
     xc.set_float_reg(inst.get_dest_reg_idx(0), result.result_0)
+
 
 def _write_lsu_int_store(inst, xc, result):
     """No register writeback for int stores."""
     pass
 
+
 def _write_lsu_float_store(inst, xc, result):
     """No register writeback for float stores."""
     pass
+
 
 def _write_lsu_atomic(inst, xc, result):
     """Write atomic result to int dest register."""
     if inst.numDestRegs > 0:
         xc.set_int_reg(inst.get_dest_reg_idx(0), result.result_0)
 
+
 def _write_lsu_lr_sc(inst, xc, result):
     """Write LR/SC result to int dest register."""
     if inst.numDestRegs > 0:
         xc.set_int_reg(inst.get_dest_reg_idx(0), result.result_0)
 
+
 def _write_branch(inst, xc, result):
     """Set NPC for branch."""
     xc.set_npc(result.new_npc)
+
 
 def _write_jump_jal(inst, xc, result):
     """Write link register + set NPC."""
     xc.set_int_reg(inst.get_dest_reg_idx(0), result.result_0)
     xc.set_npc(result.new_npc)
 
+
 def _write_jump_jalr(inst, xc, result):
     """Write link register + set NPC."""
     xc.set_int_reg(inst.get_dest_reg_idx(0), result.result_0)
     xc.set_npc(result.new_npc)
 
+
 def _write_jump_cj(inst, xc, result):
     """Set NPC only (compressed jump, no link register)."""
     xc.set_npc(result.new_npc)
+
 
 def _write_jump_cjr(inst, xc, result):
     """Set NPC only (compressed jump register, no link register)."""
@@ -733,96 +943,96 @@ def _write_jump_cjr(inst, xc, result):
 # ============================================================
 
 _PHASE_A_DISPATCH = {
-    'INT_ALU_RR': _read_int_alu_rr,
-    'INT_ALU_CM_MV': _read_int_alu_rr,  # C_MV: 1 src, uses same reader with guard
-    'INT_ALU_RI': _read_int_alu_ri,
-    'LUI_AUIPC': _read_lui_auipc,
-    'LSU_INT_LOAD': _read_lsu_int_load,
-    'LSU_INT_STORE': _read_lsu_int_store,
-    'LSU_FLOAT_LOAD': _read_lsu_float_load,
-    'LSU_FLOAT_STORE': _read_lsu_float_store,
-    'LSU_ATOMIC': _read_lsu_atomic,
-    'LSU_LR_SC': _read_lsu_lr_sc,
-    'FPU_RR': _read_fpu_rr,
-    'FPU_RI': _read_fpu_ri,
-    'FPU_FMA': _read_fpu_fma,
-    'FPU_COMPARE': _read_fpu_compare,
-    'FPU_FLOAT_TO_INT': _read_fpu_float_to_int,
-    'FPU_INT_TO_FLOAT': _read_fpu_int_to_float,
-    'BRANCH': _read_branch,
-    'JUMP_JAL': _read_jump_jal,
-    'JUMP_JALR': _read_jump_jalr,
-    'JUMP_CJ': _read_jump_cj,
-    'JUMP_CJR': _read_jump_cjr,
-    'CSR': _read_csr,
-    'SYSTEM_PRIV': _read_system_priv,
-    'SYSTEM_FENCE': _read_system_fence,
-    'SYSTEM_FENCE_I': _read_system_fence_i,
-    'SYSTEM_VSETVL': _read_system_vsetvl,
-    'SYSTEM_MISC_STUB': _read_system_misc_stub,
-    'ZCMP_STACK': _read_zcmp_stack,
-    'ZCMP_MV': _read_zcmp_mv,
-    'PSEUDO_OP': _read_pseudo_op,
-    'VEC_ALU_VV': _read_vec_alu_vv,
-    'VEC_ALU_VX': _read_vec_alu_vx,
-    'VEC_MASK': _read_vec_mask,
-    'VEC_WHOLE_REG_MOVE': _read_vec_whole_reg_move,
-    'VEC_SCALAR_MOVE': _read_vec_scalar_move,
-    'VEC_EXTRACT_TO_SCALAR': _read_vec_extract,
-    'VEC_LSU_UNIT_STRIDE_LOAD': _read_vec_lsu_load,
-    'VEC_LSU_UNIT_STRIDE_STORE': _read_vec_lsu_store,
-    'VEC_LSU_STUB': _read_vec_lsu_stub,
+    "INT_ALU_RR": _read_int_alu_rr,
+    "INT_ALU_CM_MV": _read_int_alu_rr,  # C_MV: 1 src, uses same reader with guard
+    "INT_ALU_RI": _read_int_alu_ri,
+    "LUI_AUIPC": _read_lui_auipc,
+    "LSU_INT_LOAD": _read_lsu_int_load,
+    "LSU_INT_STORE": _read_lsu_int_store,
+    "LSU_FLOAT_LOAD": _read_lsu_float_load,
+    "LSU_FLOAT_STORE": _read_lsu_float_store,
+    "LSU_ATOMIC": _read_lsu_atomic,
+    "LSU_LR_SC": _read_lsu_lr_sc,
+    "FPU_RR": _read_fpu_rr,
+    "FPU_RI": _read_fpu_ri,
+    "FPU_FMA": _read_fpu_fma,
+    "FPU_COMPARE": _read_fpu_compare,
+    "FPU_FLOAT_TO_INT": _read_fpu_float_to_int,
+    "FPU_INT_TO_FLOAT": _read_fpu_int_to_float,
+    "BRANCH": _read_branch,
+    "JUMP_JAL": _read_jump_jal,
+    "JUMP_JALR": _read_jump_jalr,
+    "JUMP_CJ": _read_jump_cj,
+    "JUMP_CJR": _read_jump_cjr,
+    "CSR": _read_csr,
+    "SYSTEM_PRIV": _read_system_priv,
+    "SYSTEM_FENCE": _read_system_fence,
+    "SYSTEM_FENCE_I": _read_system_fence_i,
+    "SYSTEM_VSETVL": _read_system_vsetvl,
+    "SYSTEM_MISC_STUB": _read_system_misc_stub,
+    "ZCMP_STACK": _read_zcmp_stack,
+    "ZCMP_MV": _read_zcmp_mv,
+    "PSEUDO_OP": _read_pseudo_op,
+    "VEC_ALU_VV": _read_vec_alu_vv,
+    "VEC_ALU_VX": _read_vec_alu_vx,
+    "VEC_MASK": _read_vec_mask,
+    "VEC_WHOLE_REG_MOVE": _read_vec_whole_reg_move,
+    "VEC_SCALAR_MOVE": _read_vec_scalar_move,
+    "VEC_EXTRACT_TO_SCALAR": _read_vec_extract,
+    "VEC_LSU_UNIT_STRIDE_LOAD": _read_vec_lsu_load,
+    "VEC_LSU_UNIT_STRIDE_STORE": _read_vec_lsu_store,
+    "VEC_LSU_STUB": _read_vec_lsu_stub,
 }
 
 _PHASE_B2_DISPATCH = {
-    'LSU_INT_LOAD': _mem_access_int_load,
-    'LSU_INT_STORE': _mem_access_int_store,
-    'LSU_FLOAT_LOAD': _mem_access_float_load,
-    'LSU_FLOAT_STORE': _mem_access_float_store,
-    'LSU_ATOMIC': _mem_access_atomic,
-    'LSU_LR_SC': _mem_access_lr_sc,
+    "LSU_INT_LOAD": _mem_access_int_load,
+    "LSU_INT_STORE": _mem_access_int_store,
+    "LSU_FLOAT_LOAD": _mem_access_float_load,
+    "LSU_FLOAT_STORE": _mem_access_float_store,
+    "LSU_ATOMIC": _mem_access_atomic,
+    "LSU_LR_SC": _mem_access_lr_sc,
 }
 
 _PHASE_C_DISPATCH = {
-    'INT_ALU_RR': _write_int_1d,
-    'INT_ALU_CM_MV': _write_int_1d,  # C_MV: same write as INT_ALU_RR
-    'INT_ALU_RI': _write_int_1d,
-    'LUI_AUIPC': _write_int_1d,
-    'LSU_INT_LOAD': _write_lsu_int_load,
-    'LSU_INT_STORE': _write_lsu_int_store,
-    'LSU_FLOAT_LOAD': _write_lsu_float_load,
-    'LSU_FLOAT_STORE': _write_lsu_float_store,
-    'LSU_ATOMIC': _write_lsu_atomic,
-    'LSU_LR_SC': _write_lsu_lr_sc,
-    'FPU_RR': _write_float_1d,
-    'FPU_RI': _write_float_1d,
-    'FPU_FMA': _write_float_1d,
-    'FPU_COMPARE': _write_int_1d,
-    'FPU_FLOAT_TO_INT': _write_int_1d,
-    'FPU_INT_TO_FLOAT': _write_float_1d,
-    'BRANCH': _write_branch,
-    'JUMP_JAL': _write_jump_jal,
-    'JUMP_JALR': _write_jump_jalr,
-    'JUMP_CJ': _write_jump_cj,
-    'JUMP_CJR': _write_jump_cjr,
-    'CSR': _write_csr,
-    'SYSTEM_PRIV': _write_system_priv,
-    'SYSTEM_FENCE': _write_system_fence,
-    'SYSTEM_FENCE_I': _write_system_fence_i,
-    'SYSTEM_VSETVL': _write_system_vsetvl,
-    'SYSTEM_MISC_STUB': _write_system_misc_stub,
-    'ZCMP_STACK': _write_zcmp_stack,
-    'ZCMP_MV': _write_zcmp_mv,
-    'PSEUDO_OP': _write_pseudo_op,
-    'VEC_ALU_VV': _write_vec_alu_vv,
-    'VEC_ALU_VX': _write_vec_alu_vx,
-    'VEC_MASK': _write_vec_mask,
-    'VEC_WHOLE_REG_MOVE': _write_vec_whole_reg_move,
-    'VEC_SCALAR_MOVE': _write_vec_scalar_move,
-    'VEC_EXTRACT_TO_SCALAR': _write_vec_extract,
-    'VEC_LSU_UNIT_STRIDE_LOAD': _write_vec_lsu_load,
-    'VEC_LSU_UNIT_STRIDE_STORE': _write_vec_lsu_store,
-    'VEC_LSU_STUB': _write_vec_lsu_stub,
+    "INT_ALU_RR": _write_int_1d,
+    "INT_ALU_CM_MV": _write_int_1d,  # C_MV: same write as INT_ALU_RR
+    "INT_ALU_RI": _write_int_1d,
+    "LUI_AUIPC": _write_int_1d,
+    "LSU_INT_LOAD": _write_lsu_int_load,
+    "LSU_INT_STORE": _write_lsu_int_store,
+    "LSU_FLOAT_LOAD": _write_lsu_float_load,
+    "LSU_FLOAT_STORE": _write_lsu_float_store,
+    "LSU_ATOMIC": _write_lsu_atomic,
+    "LSU_LR_SC": _write_lsu_lr_sc,
+    "FPU_RR": _write_float_1d,
+    "FPU_RI": _write_float_1d,
+    "FPU_FMA": _write_float_1d,
+    "FPU_COMPARE": _write_int_1d,
+    "FPU_FLOAT_TO_INT": _write_int_1d,
+    "FPU_INT_TO_FLOAT": _write_float_1d,
+    "BRANCH": _write_branch,
+    "JUMP_JAL": _write_jump_jal,
+    "JUMP_JALR": _write_jump_jalr,
+    "JUMP_CJ": _write_jump_cj,
+    "JUMP_CJR": _write_jump_cjr,
+    "CSR": _write_csr,
+    "SYSTEM_PRIV": _write_system_priv,
+    "SYSTEM_FENCE": _write_system_fence,
+    "SYSTEM_FENCE_I": _write_system_fence_i,
+    "SYSTEM_VSETVL": _write_system_vsetvl,
+    "SYSTEM_MISC_STUB": _write_system_misc_stub,
+    "ZCMP_STACK": _write_zcmp_stack,
+    "ZCMP_MV": _write_zcmp_mv,
+    "PSEUDO_OP": _write_pseudo_op,
+    "VEC_ALU_VV": _write_vec_alu_vv,
+    "VEC_ALU_VX": _write_vec_alu_vx,
+    "VEC_MASK": _write_vec_mask,
+    "VEC_WHOLE_REG_MOVE": _write_vec_whole_reg_move,
+    "VEC_SCALAR_MOVE": _write_vec_scalar_move,
+    "VEC_EXTRACT_TO_SCALAR": _write_vec_extract,
+    "VEC_LSU_UNIT_STRIDE_LOAD": _write_vec_lsu_load,
+    "VEC_LSU_UNIT_STRIDE_STORE": _write_vec_lsu_store,
+    "VEC_LSU_STUB": _write_vec_lsu_stub,
 }
 
 
@@ -834,29 +1044,51 @@ _PHASE_C_DISPATCH = {
 # Other categories fall back to monolithic execute().
 # Start conservative — only categories verified to work correctly.
 _PHASED_COMPATIBLE_CATEGORIES = {
-    'INT_ALU_RR', 'INT_ALU_RI', 'INT_ALU_CM_MV', 'LUI_AUIPC',
-    'BRANCH',
-    'JUMP_JAL', 'JUMP_JALR', 'JUMP_CJ', 'JUMP_CJR',
-    'FPU_RR', 'FPU_RI', 'FPU_FMA',
-    'FPU_COMPARE', 'FPU_FLOAT_TO_INT', 'FPU_INT_TO_FLOAT',
-    'LSU_INT_LOAD', 'LSU_INT_STORE',
-    'LSU_FLOAT_LOAD', 'LSU_FLOAT_STORE',
-    'LSU_ATOMIC', 'LSU_LR_SC',
-    'CSR',
-    'SYSTEM_PRIV',
-    'SYSTEM_FENCE', 'SYSTEM_FENCE_I',
-    'SYSTEM_VSETVL',
-    'PSEUDO_OP',
-    'ZCMP_STACK', 'ZCMP_MV',
-    'VEC_ALU_VV', 'VEC_ALU_VX', 'VEC_MASK',
-    'VEC_WHOLE_REG_MOVE', 'VEC_SCALAR_MOVE', 'VEC_EXTRACT_TO_SCALAR',
-    'VEC_LSU_UNIT_STRIDE_LOAD', 'VEC_LSU_UNIT_STRIDE_STORE', 'VEC_LSU_STUB',
+    "INT_ALU_RR",
+    "INT_ALU_RI",
+    "INT_ALU_CM_MV",
+    "LUI_AUIPC",
+    "BRANCH",
+    "JUMP_JAL",
+    "JUMP_JALR",
+    "JUMP_CJ",
+    "JUMP_CJR",
+    "FPU_RR",
+    "FPU_RI",
+    "FPU_FMA",
+    "FPU_COMPARE",
+    "FPU_FLOAT_TO_INT",
+    "FPU_INT_TO_FLOAT",
+    "LSU_INT_LOAD",
+    "LSU_INT_STORE",
+    "LSU_FLOAT_LOAD",
+    "LSU_FLOAT_STORE",
+    "LSU_ATOMIC",
+    "LSU_LR_SC",
+    "CSR",
+    "SYSTEM_PRIV",
+    "SYSTEM_FENCE",
+    "SYSTEM_FENCE_I",
+    "SYSTEM_VSETVL",
+    "PSEUDO_OP",
+    "ZCMP_STACK",
+    "ZCMP_MV",
+    "VEC_ALU_VV",
+    "VEC_ALU_VX",
+    "VEC_MASK",
+    "VEC_WHOLE_REG_MOVE",
+    "VEC_SCALAR_MOVE",
+    "VEC_EXTRACT_TO_SCALAR",
+    "VEC_LSU_UNIT_STRIDE_LOAD",
+    "VEC_LSU_UNIT_STRIDE_STORE",
+    "VEC_LSU_STUB",
 }
 
 
 # ============================================================
 # Result Extractor Dispatch (for FUPool/fu_complete integration)
 # ============================================================
+
 
 def _extract_int_alu_rr(result):
     """Extract INT_ALU_RR result."""
@@ -866,6 +1098,7 @@ def _extract_int_alu_rr(result):
         fault_type=result.fault_type,
     )
 
+
 def _extract_int_alu_ri(result):
     """Extract INT_ALU_RI result."""
     return ExtractedResult(
@@ -874,12 +1107,14 @@ def _extract_int_alu_ri(result):
         fault_type=result.fault_type,
     )
 
+
 def _extract_lui_auipc(result):
     return ExtractedResult(
         dest_vals=[result.result_0],
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
+
 
 def _extract_int_alu_cm_mv(result):
     return ExtractedResult(
@@ -888,36 +1123,41 @@ def _extract_int_alu_cm_mv(result):
         fault_type=result.fault_type,
     )
 
+
 def _extract_lsu_load(result):
     return ExtractedResult(
-        eff_addr=getattr(result, 'eff_addr', 0),
+        eff_addr=getattr(result, "eff_addr", 0),
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
 
+
 def _extract_lsu_store(result):
     return ExtractedResult(
-        eff_addr=getattr(result, 'eff_addr', 0),
-        store_data=getattr(result, 'store_data', 0),
+        eff_addr=getattr(result, "eff_addr", 0),
+        store_data=getattr(result, "store_data", 0),
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
+
 
 def _extract_lsu_atomic(result):
     return ExtractedResult(
         dest_vals=[result.result_0],
-        eff_addr=getattr(result, 'eff_addr', 0),
+        eff_addr=getattr(result, "eff_addr", 0),
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
 
+
 def _extract_lsu_lr_sc(result):
     return ExtractedResult(
         dest_vals=[result.result_0],
-        eff_addr=getattr(result, 'eff_addr', 0),
+        eff_addr=getattr(result, "eff_addr", 0),
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
+
 
 def _extract_fpu_rr(result):
     return ExtractedResult(
@@ -926,12 +1166,14 @@ def _extract_fpu_rr(result):
         fault_type=result.fault_type,
     )
 
+
 def _extract_fpu_ri(result):
     return ExtractedResult(
         dest_vals=[result.result_0],
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
+
 
 def _extract_fpu_fma(result):
     return ExtractedResult(
@@ -940,12 +1182,14 @@ def _extract_fpu_fma(result):
         fault_type=result.fault_type,
     )
 
+
 def _extract_fpu_compare(result):
     return ExtractedResult(
         dest_vals=[result.result_0],
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
+
 
 def _extract_fpu_float_to_int(result):
     return ExtractedResult(
@@ -954,12 +1198,14 @@ def _extract_fpu_float_to_int(result):
         fault_type=result.fault_type,
     )
 
+
 def _extract_fpu_int_to_float(result):
     return ExtractedResult(
         dest_vals=[result.result_0],
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
+
 
 def _extract_branch(result):
     return ExtractedResult(
@@ -968,6 +1214,7 @@ def _extract_branch(result):
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
+
 
 def _extract_jump_jal(result):
     return ExtractedResult(
@@ -978,6 +1225,7 @@ def _extract_jump_jal(result):
         fault_type=result.fault_type,
     )
 
+
 def _extract_jump_jalr(result):
     return ExtractedResult(
         dest_vals=[result.result_0],
@@ -987,6 +1235,7 @@ def _extract_jump_jalr(result):
         fault_type=result.fault_type,
     )
 
+
 def _extract_jump_cj(result):
     return ExtractedResult(
         actual_target=result.new_npc,
@@ -994,6 +1243,7 @@ def _extract_jump_cj(result):
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
+
 
 def _extract_jump_cjr(result):
     return ExtractedResult(
@@ -1003,17 +1253,25 @@ def _extract_jump_cjr(result):
         fault_type=result.fault_type,
     )
 
+
 def _extract_csr(result):
     # new_csr_val is the value to write to the CSR (rs1 for CSRRW, computed
     # for CSRRS/CSRRC). result_0 is the OLD CSR value for rd. WriteBack must
     # fire wb_csr_write(csr_num, new_csr_val), NOT use result_data[0] (which
     # is the old CSR value for the rd register write).
+    #
+    # CSR legality (unimplemented CSRs like mnstatus 0x744 / Smrnmi,
+    # privilege violations) is checked in the FUPool dispatch via
+    # RiscvISA.validate_csr_access_for_prv — see fu_pool_cl.py §3.2 and
+    # FUPool_Block_Spec.md §2.4. The fault flags are set on the CsrResult
+    # before this extractor runs; we just propagate them.
     return ExtractedResult(
         dest_vals=[result.result_0],
         new_csr_val=result.new_csr_val,
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
+
 
 def _extract_system_priv(result):
     """Extract SYSTEM_PRIV result.
@@ -1046,11 +1304,12 @@ def _extract_system_priv(result):
         actual_target=result.new_npc,
         fault_detect=result.fault_detect or result.trap_detect,
         fault_type=(
-            result.fault_type if result.fault_detect
-            else result.trap_cause if result.trap_detect
-            else 0
+            result.fault_type
+            if result.fault_detect
+            else result.trap_cause if result.trap_detect else 0
         ),
     )
+
 
 def _extract_system_fence(result):
     return ExtractedResult(
@@ -1058,8 +1317,10 @@ def _extract_system_fence(result):
         fault_type=result.fault_type,
     )
 
+
 def _extract_pseudo_op(result):
     return ExtractedResult()
+
 
 def _extract_zcmp_stack(result):
     return ExtractedResult(
@@ -1069,12 +1330,14 @@ def _extract_zcmp_stack(result):
         fault_type=result.fault_type,
     )
 
+
 def _extract_zcmp_mv(result):
     return ExtractedResult(
         dest_vals=[result.result_0, result.result_1],
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
+
 
 def _extract_system_vsetvl(result):
     return ExtractedResult(
@@ -1093,6 +1356,7 @@ def _extract_system_vsetvl(result):
 # to a single physical vector register (dest_vals[0] = vec_result.value).
 # ---------------------------------------------------------------------------
 
+
 def _extract_vec_alu_vv(result):
     """Extract VEC_ALU_VV result: vec_result → dest_vals[0]."""
     return ExtractedResult(
@@ -1101,6 +1365,7 @@ def _extract_vec_alu_vv(result):
         fault_type=result.fault_type,
     )
 
+
 def _extract_vec_alu_vx(result):
     """Extract VEC_ALU_VX result: vec_result → dest_vals[0]."""
     return ExtractedResult(
@@ -1108,6 +1373,7 @@ def _extract_vec_alu_vx(result):
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
+
 
 def _extract_vec_mask(result):
     """Extract VEC_MASK result: vec_result → dest_vals[0].
@@ -1121,6 +1387,7 @@ def _extract_vec_mask(result):
         fault_type=result.fault_type,
     )
 
+
 def _extract_vec_whole_reg_move(result):
     """Extract VEC_WHOLE_REG_MOVE result: vec_result → dest_vals[0]."""
     return ExtractedResult(
@@ -1129,6 +1396,7 @@ def _extract_vec_whole_reg_move(result):
         fault_type=result.fault_type,
     )
 
+
 def _extract_vec_scalar_move(result):
     """Extract VEC_SCALAR_MOVE result: vec_result → dest_vals[0]."""
     return ExtractedResult(
@@ -1136,6 +1404,7 @@ def _extract_vec_scalar_move(result):
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
+
 
 def _extract_vec_extract_to_scalar(result):
     """Extract VEC_EXTRACT_TO_SCALAR result: result_0 → dest_vals[0].
@@ -1148,6 +1417,7 @@ def _extract_vec_extract_to_scalar(result):
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
+
 
 def _extract_vec_lsu_unit_stride_load(result):
     """Extract VEC_LSU_UNIT_STRIDE_LOAD result.
@@ -1163,6 +1433,7 @@ def _extract_vec_lsu_unit_stride_load(result):
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
+
 
 def _extract_vec_lsu_unit_stride_store(result):
     """Extract VEC_LSU_UNIT_STRIDE_STORE result.
@@ -1181,6 +1452,7 @@ def _extract_vec_lsu_unit_stride_store(result):
         fault_type=result.fault_type,
     )
 
+
 def _extract_vec_lsu_stub(result):
     """Extract VEC_LSU_STUB result: no dest data, just fault flags."""
     return ExtractedResult(
@@ -1190,55 +1462,55 @@ def _extract_vec_lsu_stub(result):
 
 
 _RESULT_EXTRACTOR_DISPATCH = {
-    'INT_ALU_RR': _extract_int_alu_rr,
-    'INT_ALU_RI': _extract_int_alu_ri,
-    'INT_ALU_CM_MV': _extract_int_alu_cm_mv,
-    'LUI_AUIPC': _extract_lui_auipc,
-    'LSU_INT_LOAD': _extract_lsu_load,
-    'LSU_INT_STORE': _extract_lsu_store,
-    'LSU_FLOAT_LOAD': _extract_lsu_load,
-    'LSU_FLOAT_STORE': _extract_lsu_store,
-    'LSU_ATOMIC': _extract_lsu_atomic,
-    'LSU_LR_SC': _extract_lsu_lr_sc,
-    'FPU_RR': _extract_fpu_rr,
-    'FPU_RI': _extract_fpu_ri,
-    'FPU_FMA': _extract_fpu_fma,
-    'FPU_COMPARE': _extract_fpu_compare,
-    'FPU_FLOAT_TO_INT': _extract_fpu_float_to_int,
-    'FPU_INT_TO_FLOAT': _extract_fpu_int_to_float,
-    'BRANCH': _extract_branch,
-    'JUMP_JAL': _extract_jump_jal,
-    'JUMP_JALR': _extract_jump_jalr,
-    'JUMP_CJ': _extract_jump_cj,
-    'JUMP_CJR': _extract_jump_cjr,
-    'CSR': _extract_csr,
-    'SYSTEM_PRIV': _extract_system_priv,
-    'SYSTEM_FENCE': _extract_system_fence,
-    'SYSTEM_FENCE_I': _extract_system_fence,
-    'SYSTEM_VSETVL': _extract_system_vsetvl,
-    'PSEUDO_OP': _extract_pseudo_op,
-    'ZCMP_STACK': _extract_zcmp_stack,
-    'ZCMP_MV': _extract_zcmp_mv,
+    "INT_ALU_RR": _extract_int_alu_rr,
+    "INT_ALU_RI": _extract_int_alu_ri,
+    "INT_ALU_CM_MV": _extract_int_alu_cm_mv,
+    "LUI_AUIPC": _extract_lui_auipc,
+    "LSU_INT_LOAD": _extract_lsu_load,
+    "LSU_INT_STORE": _extract_lsu_store,
+    "LSU_FLOAT_LOAD": _extract_lsu_load,
+    "LSU_FLOAT_STORE": _extract_lsu_store,
+    "LSU_ATOMIC": _extract_lsu_atomic,
+    "LSU_LR_SC": _extract_lsu_lr_sc,
+    "FPU_RR": _extract_fpu_rr,
+    "FPU_RI": _extract_fpu_ri,
+    "FPU_FMA": _extract_fpu_fma,
+    "FPU_COMPARE": _extract_fpu_compare,
+    "FPU_FLOAT_TO_INT": _extract_fpu_float_to_int,
+    "FPU_INT_TO_FLOAT": _extract_fpu_int_to_float,
+    "BRANCH": _extract_branch,
+    "JUMP_JAL": _extract_jump_jal,
+    "JUMP_JALR": _extract_jump_jalr,
+    "JUMP_CJ": _extract_jump_cj,
+    "JUMP_CJR": _extract_jump_cjr,
+    "CSR": _extract_csr,
+    "SYSTEM_PRIV": _extract_system_priv,
+    "SYSTEM_FENCE": _extract_system_fence,
+    "SYSTEM_FENCE_I": _extract_system_fence,
+    "SYSTEM_VSETVL": _extract_system_vsetvl,
+    "PSEUDO_OP": _extract_pseudo_op,
+    "ZCMP_STACK": _extract_zcmp_stack,
+    "ZCMP_MV": _extract_zcmp_mv,
     # VEC_* extractors (added 2026-07-05, pyisa ADR 0003)
-    'VEC_ALU_VV': _extract_vec_alu_vv,
-    'VEC_ALU_VX': _extract_vec_alu_vx,
-    'VEC_MASK': _extract_vec_mask,
-    'VEC_WHOLE_REG_MOVE': _extract_vec_whole_reg_move,
-    'VEC_SCALAR_MOVE': _extract_vec_scalar_move,
-    'VEC_EXTRACT_TO_SCALAR': _extract_vec_extract_to_scalar,
-    'VEC_LSU_UNIT_STRIDE_LOAD': _extract_vec_lsu_unit_stride_load,
-    'VEC_LSU_UNIT_STRIDE_STORE': _extract_vec_lsu_unit_stride_store,
-    'VEC_LSU_STUB': _extract_vec_lsu_stub,
+    "VEC_ALU_VV": _extract_vec_alu_vv,
+    "VEC_ALU_VX": _extract_vec_alu_vx,
+    "VEC_MASK": _extract_vec_mask,
+    "VEC_WHOLE_REG_MOVE": _extract_vec_whole_reg_move,
+    "VEC_SCALAR_MOVE": _extract_vec_scalar_move,
+    "VEC_EXTRACT_TO_SCALAR": _extract_vec_extract_to_scalar,
+    "VEC_LSU_UNIT_STRIDE_LOAD": _extract_vec_lsu_unit_stride_load,
+    "VEC_LSU_UNIT_STRIDE_STORE": _extract_vec_lsu_unit_stride_store,
+    "VEC_LSU_STUB": _extract_vec_lsu_stub,
 }
 
 
 def extract_results(category, result):
     """Extract fu_complete fields from a category-typed result dataclass.
-    
+
     Args:
         category: Category string (e.g., 'INT_ALU_RR')
         result: Category-typed result dataclass
-        
+
     Returns:
         ExtractedResult with populated fields
     """
@@ -1259,12 +1531,14 @@ def execute_phased(inst, xc, trace_data=None):
     Falls back to inst.execute(xc) for categories where compute()
     is not yet pure (CSR, system, LSU, vector, etc.).
     """
-    cat = getattr(inst, 'category', None)
+    cat = getattr(inst, "category", None)
 
     if cat is None or cat not in _PHASED_COMPATIBLE_CATEGORIES:
         # Fallback to monolithic execute for incompatible categories
         execute_phased._fallback_count += 1
-        execute_phased._fallback_cats[cat] = execute_phased._fallback_cats.get(cat, 0) + 1
+        execute_phased._fallback_cats[cat] = (
+            execute_phased._fallback_cats.get(cat, 0) + 1
+        )
         inst.execute(xc, trace_data)
         return None
 
@@ -1284,21 +1558,33 @@ def execute_phased(inst, xc, trace_data=None):
         # Phase C: Write results
         _PHASE_C_DISPATCH[cat](inst, xc, result)
         execute_phased._phased_count += 1
-        execute_phased._phased_cats[cat] = execute_phased._phased_cats.get(cat, 0) + 1
+        execute_phased._phased_cats[cat] = (
+            execute_phased._phased_cats.get(cat, 0) + 1
+        )
     except Exception as e:
         import sys
-        print(f"[PHASED ERROR] {inst.mnemonic} cat={cat}: {e}", file=sys.stderr)
+
+        print(
+            f"[PHASED ERROR] {inst.mnemonic} cat={cat}: {e}", file=sys.stderr
+        )
         # Fall back to monolithic execute
         execute_phased._fallback_count += 1
-        execute_phased._error_cats[cat] = execute_phased._error_cats.get(cat, 0) + 1
+        execute_phased._error_cats[cat] = (
+            execute_phased._error_cats.get(cat, 0) + 1
+        )
         inst.execute(xc, trace_data)
 
     total = execute_phased._phased_count + execute_phased._fallback_count
     if total % 1000 == 0 and total > 0:
         import sys
-        print(f"[PHASED STATS] phased={execute_phased._phased_count} fallback={execute_phased._fallback_count} total={total}", file=sys.stderr)
+
+        print(
+            f"[PHASED STATS] phased={execute_phased._phased_count} fallback={execute_phased._fallback_count} total={total}",
+            file=sys.stderr,
+        )
 
     return None
+
 
 # Initialize counters on the function object
 execute_phased._phased_count = 0
@@ -1307,29 +1593,46 @@ execute_phased._phased_cats = {}
 execute_phased._fallback_cats = {}
 execute_phased._error_cats = {}
 
+
 def _print_final_stats():
     """Print final phased execution stats at Python exit."""
     p = execute_phased._phased_count
     f = execute_phased._fallback_count
     if p + f > 0:
         import sys
-        print(f"[PHASED FINAL] phased={p} fallback={f} total={p+f} ({100*p/(p+f):.1f}% phased)", file=sys.stderr)
-        print(f"[PHASED FINAL] Phased by category: {dict(sorted(execute_phased._phased_cats.items(), key=lambda x: -x[1]))}", file=sys.stderr)
-        print(f"[PHASED FINAL] Fallback by category (not compatible): {dict(sorted(execute_phased._fallback_cats.items(), key=lambda x: -x[1]))}", file=sys.stderr)
+
+        print(
+            f"[PHASED FINAL] phased={p} fallback={f} total={p+f} ({100*p/(p+f):.1f}% phased)",
+            file=sys.stderr,
+        )
+        print(
+            f"[PHASED FINAL] Phased by category: {dict(sorted(execute_phased._phased_cats.items(), key=lambda x: -x[1]))}",
+            file=sys.stderr,
+        )
+        print(
+            f"[PHASED FINAL] Fallback by category (not compatible): {dict(sorted(execute_phased._fallback_cats.items(), key=lambda x: -x[1]))}",
+            file=sys.stderr,
+        )
         if execute_phased._error_cats:
-            print(f"[PHASED FINAL] Fallback by category (compute error): {dict(sorted(execute_phased._error_cats.items(), key=lambda x: -x[1]))}", file=sys.stderr)
+            print(
+                f"[PHASED FINAL] Fallback by category (compute error): {dict(sorted(execute_phased._error_cats.items(), key=lambda x: -x[1]))}",
+                file=sys.stderr,
+            )
+
 
 import atexit
+
 atexit.register(_print_final_stats)
 
 
 # Keep these for backward compatibility / export
 def read_operands(inst, xc):
     """Read operands for an instruction. Returns category-typed operands."""
-    cat = getattr(inst, 'category', None)
+    cat = getattr(inst, "category", None)
     if cat is None or cat not in _PHASE_A_DISPATCH:
         return None
     return _PHASE_A_DISPATCH[cat](inst, xc)
+
 
 def write_results(xc, sandbox_or_result):
     """Legacy function - no longer used in new phased dispatch."""
@@ -1339,6 +1642,7 @@ def write_results(xc, sandbox_or_result):
 # SandboxExecContext is kept for backward compat but deprecated
 class SandboxExecContext:
     """Deprecated. Use the true phased dispatch instead."""
+
     def __init__(self, *args, **kwargs):
         raise DeprecationWarning(
             "SandboxExecContext is deprecated. Use execute_phased() "

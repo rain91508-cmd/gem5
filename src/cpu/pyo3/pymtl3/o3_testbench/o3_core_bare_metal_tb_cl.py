@@ -18,6 +18,8 @@ _pymtl3_dir = os.path.dirname(__file__)
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
+from o3.o3_core_cl import O3CoreCL
+from o3.params import O3Params as P
 from pymtl3 import (
     CalleeIfcCL,
     CallerIfcCL,
@@ -25,9 +27,6 @@ from pymtl3 import (
     update_ff,
     update_once,
 )
-
-from o3.o3_core_cl import O3CoreCL
-from o3.params import O3Params as P
 
 
 class O3CoreBareMetalTbCL(Component):
@@ -100,7 +99,12 @@ class O3CoreBareMetalTbCL(Component):
         def up_tlb_resp():
             # Build responses from pending requests
             for tag, vaddr, tid, is_load in s._tlb_pending:
-                resp_args = (tag, vaddr, 0, False)  # paddr=vaddr, fault=0, miss=False
+                resp_args = (
+                    tag,
+                    vaddr,
+                    0,
+                    False,
+                )  # paddr=vaddr, fault=0, miss=False
                 if s._cfg_tlb_latency == 0:
                     s.core.dtlb_resp(*resp_args)
                 else:
@@ -135,6 +139,7 @@ class O3CoreBareMetalTbCL(Component):
         @update_once
         def up_icache_resp():
             from o3.interfaces.fetch_icache_ifc import ICacheToFetchResp
+
             for req in s._icache_pending:
                 if s._is_addr_loaded(req.icache_req_vaddr):
                     # Read a full cache line (64 bytes) so the fetch unit
@@ -194,13 +199,17 @@ class O3CoreBareMetalTbCL(Component):
 
         @update_once
         def up_dcache_process():
-            from o3.interfaces.lsq_dcache_ifc import LoadDCacheResp, StoreDCacheResp
+            from o3.interfaces.lsq_dcache_ifc import (
+                LoadDCacheResp,
+                StoreDCacheResp,
+            )
+
             # Process stores FIRST — write to memory before any load reads.
             # This models a D-Cache store buffer: stores are committed to
             # the cache before same-cycle loads read.
             for req in s._dcache_store_pending:
                 pa = s._norm_addr(req.phys_addr)
-                _is_exit = (pa == (s._cfg_exit_addr & 0xFFFFFFFF))
+                _is_exit = pa == (s._cfg_exit_addr & 0xFFFFFFFF)
                 if _is_exit:
                     s.exit_code = req.data
                     s.halted = True
@@ -220,7 +229,9 @@ class O3CoreBareMetalTbCL(Component):
                 if s._cfg_mem_latency == 0:
                     s.core.lsq_dcache_store_resp(resp)
                 else:
-                    s._dcache_store_resp_fifo.append([resp, s._cfg_mem_latency])
+                    s._dcache_store_resp_fifo.append(
+                        [resp, s._cfg_mem_latency]
+                    )
             s._dcache_store_pending.clear()
             remaining = []
             for entry in s._dcache_store_resp_fifo:
@@ -276,7 +287,7 @@ class O3CoreBareMetalTbCL(Component):
         s.state_va_probe_paddr = 0
         s.state_va_probe_has_pa = False
         s._next_va_probe_req = None  # (tag, vaddr) or None
-        s._next_va_probe_pa = None   # (tag, paddr) or None
+        s._next_va_probe_pa = None  # (tag, paddr) or None
 
         def _va_probe_req_method(req):
             s._next_va_probe_req = (req.tag, req.vaddr)
@@ -291,6 +302,7 @@ class O3CoreBareMetalTbCL(Component):
         def up_va_probe_resp():
             if s.state_va_probe_phase == 2:
                 from o3.interfaces.lsq_dcache_ifc import VAProbeResp
+
                 tag = s.state_va_probe_tag
                 if s.state_va_probe_has_pa:
                     paddr = s.state_va_probe_paddr
@@ -299,7 +311,9 @@ class O3CoreBareMetalTbCL(Component):
                 else:
                     hit = False
                     data = 0
-                s.core.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=hit, data=data))
+                s.core.dcache_va_probe_resp(
+                    VAProbeResp(tag=tag, hit=hit, data=data)
+                )
 
         s.up_va_probe_resp = up_va_probe_resp
 
@@ -445,8 +459,8 @@ class O3CoreBareMetalTbCL(Component):
 
         Spec reference: ADR 0012 §Memory model.
         """
-        from elftools.elf.elffile import ELFFile
         from elftools.elf.constants import P_FLAGS
+        from elftools.elf.elffile import ELFFile
 
         with open(elf_path, "rb") as f:
             elf = ELFFile(f)
@@ -470,17 +484,23 @@ class O3CoreBareMetalTbCL(Component):
         The .method handles the request, and .rdy.method must return True
         (always ready) for the O3 pipeline's rdy() checks to pass.
         """
+
         # cpu_trap: handle trap/fault at commit time by updating CSRFileCL
         # ISA state (mcause, mepc, PRV, mstatus). Without this, exceptions
         # like ecall leave mcause=0 and the trap handler misclassifies them.
+        # For exceptions (fault_code > 0): return mtvec (CSR 0x305) so Commit
+        # redirects to the actual trap vector (Commit_Block_Spec §3.6: "redirect
+        # PC to the trap vector"). For return-from-trap (fault_code == 0):
+        # return None so Commit uses fault_addr (mepc/sepc).
         def _cpu_trap_handler(fault_info, fault_pc=0):
             csr = s.core.iew.csr_file
             tid = 0
             fc = fault_info.fault_code
             mstatus_csr = 0x300  # standard RISC-V mstatus
-            mepc_csr = 0x341     # standard RISC-V mepc
-            mcause_csr = 0x342   # standard RISC-V mcause
-            prv_key = 1          # MISCREG_PRV
+            mepc_csr = 0x341  # standard RISC-V mepc
+            mcause_csr = 0x342  # standard RISC-V mcause
+            mtvec_csr = 0x305  # standard RISC-V mtvec
+            prv_key = 1  # MISCREG_PRV
 
             if fc > 0:
                 # Exception (ecall, ebreak, illegal instruction, etc.)
@@ -494,6 +514,9 @@ class O3CoreBareMetalTbCL(Component):
                 mstatus = (mstatus & ~(1 << 7)) | (mpie << 7)
                 mstatus &= ~(1 << 3)  # MIE = 0
                 csr._state_csr[tid][mstatus_csr] = mstatus
+                # Return mtvec so Commit redirects to the actual trap vector
+                # (falls back to 0x80000004 if mtvec was never written).
+                return csr._state_csr[tid].get(mtvec_csr, 0x80000004)
             elif fc == 0:
                 # Return-from-trap (mret, sret, mnret)
                 mstatus = csr._state_csr[tid].get(mstatus_csr, 0)
@@ -501,9 +524,10 @@ class O3CoreBareMetalTbCL(Component):
                 mpie = (mstatus >> 7) & 0x1
                 csr._state_csr[tid][prv_key] = mpp
                 mstatus = (mstatus & ~(1 << 3)) | (mpie << 3)  # MIE = MPIE
-                mstatus |= (1 << 7)   # MPIE = 1
+                mstatus |= 1 << 7  # MPIE = 1
                 mstatus &= ~(0x3 << 11)  # MPP = 0
                 csr._state_csr[tid][mstatus_csr] = mstatus
+                return None
 
         s.core.cpu_trap.method = _cpu_trap_handler
         s.core.cpu_trap.rdy.method = lambda: True
@@ -531,8 +555,15 @@ class O3CoreBareMetalTbCL(Component):
         return f"TB[halted={s.halted} exit={s.exit_code}]"
 
 
-def run_elf(elf_path, exit_addr=0x80001000, max_cycles=1_000_000,
-            mem_latency=0, tlb_latency=0, max_threads=1, **kwargs):
+def run_elf(
+    elf_path,
+    exit_addr=0x80001000,
+    max_cycles=1_000_000,
+    mem_latency=0,
+    tlb_latency=0,
+    max_threads=1,
+    **kwargs,
+):
     """Run a RISC-V ELF on O3CoreCL bare-metal testbench.
 
     Spec reference: ADR 0012 (refined) §Test API.
@@ -564,7 +595,9 @@ def run_elf(elf_path, exit_addr=0x80001000, max_cycles=1_000_000,
         if dut.halted:
             return dut.exit_code
         dut.sim_tick()
-    raise TimeoutError(f"ELF {elf_path} did not halt within {max_cycles} cycles")
+    raise TimeoutError(
+        f"ELF {elf_path} did not halt within {max_cycles} cycles"
+    )
 
 
 def read_elf_entry(elf_path):
@@ -573,6 +606,7 @@ def read_elf_entry(elf_path):
     Returns the e_entry field from the ELF header.
     """
     from elftools.elf.elffile import ELFFile
+
     with open(elf_path, "rb") as f:
         elf = ELFFile(f)
         return elf.header["e_entry"]
