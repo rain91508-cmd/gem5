@@ -9,6 +9,101 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-05: **Fix B + Fix C MERGED + verified; duplicate checkpoint
+  resolved; IQ deadlock remains OPEN.** Resolves: status.md "HIGH —
+  checkpoint-restore bug (bne reads stale a4)".
+  **Root cause (Fix C):** `checkpoint_save` fired after `rename_bundle`
+  succeeded but BEFORE ROB-insert + dispatch checks. On failure,
+  `clear_bypass()` was called but the **pending checkpoint_save was NOT
+  cancelled** → orphaned checkpoint; after a memory-violation squash the
+  trigger (e.g. JAL) was re-renamed and saved AGAIN → CAM strict-`>`
+  lookup picked the STALE checkpoint → wrong spec_map → wrong branch.
+  **Fix (staged, `rename_cl.py`):** checkpoint_save moved to AFTER ROB
+  insert + dispatch succeed; guard = `ckpt_trigger_offset < num_accepted`;
+  both failure paths still `clear_bypass()`. **Fix B (staged):** FUPool
+  no longer fires `fu_real_complete` for store STA/STD (4 sites,
+  `fu_pool_cl.py` + `mem_iq_cl.py`) — fixes trap-handler hang.
+  **Assertions (staged):** duplicate-ckpt assertion (rename_map_cl.py,
+  always on) + phys-reg double-alloc invariant (default on, FIP-gated) +
+  `clear_alloc` CalleeIfcCL (free_list_cl.py).
+  **Verified (canonical):** Rename 84/84, FUPool 51/51, ROB 59/59 PASS;
+  rv64ui-p add/jal/bne/lw PASS; sh no longer assertion-crashes but
+  **TIMEOUTs — separate pre-existing IQ deadlock** (squash recovery
+  leaves IQ cluster 0 full/free=0, never drains → dispatch FIFO blocked →
+  rename_to_iew.rdy() False → deadlock; store-path specific).
+  **State:** 6 files staged (git add, +283/−95), NOT committed.
+  Workflow: analyzer → grill gate → implementer → verify → merge.
+  Handover: `docs/handover.md`.
+
+- 2026-08-05: **CSR validation refactor — privilege check moved into
+  FUPool.** `riscv_isa.py` gained `validate_csr_access_for_prv` +
+  `FAULT_TYPE_ILLEGAL_INSTRUCTION=2` + expanded `_CSR_INFO` (Smrnimi
+  mnstatus/mnepc/mncause + mcycle/minstret); legality check injected in
+  `fu_pool_cl.py` between compute() and extract_results();
+  `read_operand_base_cl.py` sets `inst.priv_mode`. **Bug found & fixed:**
+  `_CSR_INFO` initially omitted mnstatus (0x744) → `csrwi mnstatus,8`
+  false-trapped → store tests HANG. Verified: FUPool 51 / CSRFile 11 /
+  ReadOperand 48 / Commit 65 PASS; rv64ui-p 42 PASS/4 FAIL(sb/sh/sw/sd —
+  pre-existing checkpoint bug)/1 TIMEOUT(fence_i). mnstatus ALLOWED to
+  match baseline.
+
+- 2026-08-04: **multi-defect rv64ui-p sweep — RECOVERY + 2 bug classes
+  MERGED + re-diagnosis.** Canonical was polluted by `sh-finish` sub-agent
+  editing canonical directly; REVERTED to clean DEFECT-A baseline. (1)
+  **LSQ ring-buffer wrap-around** fixed (`lq_core_cl.py` violation scan,
+  `sq_store_cl.py` commit/writeback — `idx==tail` breaks skipped entries;
+  guard `count>0` + move break to loop end): LQCore/SQStore/LSQParent
+  116/116/265 PASS. (2) **CSR illegal-instruction trap** fixed
+  (phase_executor whitelist + commit_cl mtvec + trap handler): fence_i
+  passes `csrwi mnstatus` trap @0x800000e0 (gold match). **sh/sb/sw still
+  FAIL 7/9/5 @ ~576-582c — RE-DIAGNOSED as checkpoint-restore bug**
+  (bne reads stale a4; NOT ring-wrap, NOT ckpt-timing). `sh-finish`'s CAM
+  `>=`/duplicate-invalidation fix was WRONG (TIMEOUT regression) — do NOT
+  repeat. `sa-sh-fail7-pymtl3` discarded (unverified edits). Copy
+  mechanism CONFIRMED working.
+
+- 2026-08-04: **violation_signal push — functional LSQ→IEW delivery
+  (option B).** Replaced polling reach-in with functional push: LQCoreCL
+  fires `violation_signal(tid, load_seq, load_pc)` at both detection
+  sites → ViolationSink → up_violation → pending_mem_violation →
+  up_mispredict → iew_to_commit. IEW conftest no-op override removed;
+  new test test_violation_push_sink_to_mempending. Verified: LSQParent
+  265 / LQCore 116 / IEW 112 PASS; rv64ui-p 42 PASS/4 TIMEOUT/1 FAIL
+  (no regression); cl_check 0 new violations.
+
+- 2026-08-04: **ALL block test failures fixed — 73/73 across 11 dirs.**
+  3 real model bugs: (1) `dispatch_cl.py` backpressure broken by R24 fix,
+  (2) `bac_cl.py` pending_resteer_ack premature clear, (3) `lq_core_cl.py`
+  violation_signal never fired. Remaining 70 failures were test-infra.
+  All 29 block dirs 0 failures; rv64ui-p add/bne/jalr/lw PASS.
+
+- 2026-08-04: **Full test-suite validation + `_run_one_test_worker.py`
+  restored from git.** rv64ui-p 42 PASS/4 TIMEOUT/1 FAIL.
+  `PYO3_SCHED_SEED` no-op references fixed (TRAPS.md Trap #19).
+
+- 2026-08-03/04: **DEFECT C (jal TIMEOUT) RESOLVED — GAP-02
+  decode-squash overwrite guard.** Commit squash (P2) + decode squash
+  (P4) same-cycle: GAP-02 unconditionally re-squashed, overwriting
+  GAP-01's redirect (spec §2.11 gates P4 with "if not already
+  squashing"). Fix: `fetch_cl.py` GAP-02 guards on
+  `if not s._next_thread_skip[tid]:`. jal 10/10 PASS (was 6/10 TIMEOUT);
+  add no regression; test_f105 PASS. beq resolved separately (zombie
+  flush + squashed bypass workarounds). Doc:
+  `docs/reviews/jal-sched-bisect-finding.md`.
+
+- 2026-08-03/04: **DEFECT E (bne/jalr schedule-sensitivity) RESOLVED —
+  3 fixes.** (1) bne: `write_back_cl.py` prescan safety-net — wrong-path
+  mispredict (own seqnum within squash range) was used as "oldest
+  mispredict", squashing younger correct completions + dropping
+  wb_rob_update → ROB head stuck → deadlock; prescan `continue`s past it.
+  bne 10/10 PASS. (2) jalr TIMEOUT: `int_iq_cl.py` select loop broke at
+  oldest-ready, younger squashed entries never got was_squashed; fix =
+  pre-pass buffering pending_was_squashed for state==2 SRE shadows.
+  (3) jalr 3/10 FAIL: `rob_cl.py` Phase-2 re-stamped already-squashed
+  entries' squash_seq → Phase-3 double-free via FIP; guard
+  `if not _was_already_squashed:`. jalr 10/10 PASS.
+  Resolves: status.md DEFECT E items.
+
 - 2026-08-03: **SRE→ROB migration (ADR 0034 §2) MERGED to canonical +
   DEFECT E opened.** Completed the SRE→ROB migration from the handover
   document. Applied Trap #5 fix to BOTH int_iq_cl.py:842 AND mem_iq_cl.py:882

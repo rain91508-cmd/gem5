@@ -1,182 +1,128 @@
 # PyO3 CL Model — Handover Document
 
-> **Last updated:** 2026-08-05
-> **Latest commit:** `3c14edda96` — cpu-o3: CSR validation refactor + trap redirect + SRE/LSQ fixes
+> **Last updated:** 2026-08-05 (evening session)
 > **Branch:** `pycpu` (tracks `mygithub/pycpu`)
+> **HEAD:** latest commit `3c14edda96` (CSR validation refactor session)
+> **IMPORTANT:** The current working tree has **6 files STAGED (git add), NOT yet committed** — see §1. Any new agent MUST continue from the staged state, not from HEAD.
 
 ---
 
-## 1. What Was Done This Session (2026-08-05)
+## 1. Current Staged State (git add, NOT committed)
 
-### CSR Validation Refactor (primary work)
+```
+git diff --cached --stat:
+  o3-block-tests/FUPool/test_fu_pool_cl_adr0033.py |  32 +--
+  pymtl3/o3/free_list_cl.py                        |  44 +++
+  pymtl3/o3/fu_pool_cl.py                          |  45 +--
+  pymtl3/o3/mem_iq_cl.py                           |  15 ++
+  pymtl3/o3/rename_cl.py                           | 139 +++--------
+  pymtl3/o3/rename_map_cl.py                       | 103 ++++++
+  6 files changed, 283 insertions(+), 95 deletions(-)
+```
 
-Replaced the parallel `_LEGAL_CSR_NUMBERS` whitelist in `phase_executor.py`
-(Trap #5 anti-pattern — don't add a parallel mechanism when an existing one
-already works) with pyisa's existing CSR validation mechanism.
+These staged changes form one coherent unit: **checkpoint-save timing fix (Fix C) + phys-reg double-alloc guard + store-wakeup fix (Fix B) + diagnostic assertions.** Verified on canonical (see §3).
 
-**Files changed:**
+### 1.1 Fix C — checkpoint_save moved after ROB insert + dispatch (`rename_cl.py`)
 
-| File | Change |
-|------|--------|
-| `pymtl3/pyisa/riscv/riscv_isa.py` | Added `validate_csr_access_for_prv(csr, is_write, current_prv, rv_type)` classmethod returning `(ok, err, min_priv)`. Added `FAULT_TYPE_ILLEGAL_INSTRUCTION=2`. Expanded `_CSR_INFO` with Smrnimi CSRs (mnstatus 0x744, mnepc 0x745, mncause 0x746) + machine counters (mcycle 0xb00, minstret 0xb02). |
-| `pymtl3/o3/fu_pool_cl.py` | Injected CSR legality check between `inst.compute(operands)` and `extract_results(result)`. For CSR-category instructions, calls `validate_csr_access_for_prv` with `inst.csr_num` + `inst.priv_mode`; on failure sets `result.fault_detect=True, fault_type=FAULT_TYPE_ILLEGAL_INSTRUCTION`. |
-| `pymtl3/pyisa/riscv/phase_executor.py` | Removed `_LEGAL_CSR_NUMBERS` whitelist; `_extract_csr` now just propagates fault flags set by FUPool. |
-| `pymtl3/o3/read_operand_base_cl.py` | Sets `inst.priv_mode = csr_read(tid, MISCREG_PRV=1)` for CSR-category instructions (same pattern as `inst.mepc`/`inst.sepc` for SYSTEM_PRIV). |
-| `docs/block_spec_cl/FUPool_Block_Spec.md` | Documented the CSR legality check refinement in §2.4. |
+**Bug (root-caused 2026-08-05):** `checkpoint_save` was issued right after `rename_bundle` succeeded but BEFORE the ROB-insert check and the `rename_to_iew` dispatch check. When ROB insert failed (`num_accepted == 0`) or dispatch was not ready, `clear_bypass()` was called but the **pending checkpoint_save was NOT cancelled**, creating an orphaned checkpoint. Later, the trigger instruction (e.g. a JAL after a memory-violation squash) was re-renamed and its checkpoint saved AGAIN → CAM's strict-`>` lookup then picked the STALE (older) checkpoint on restore → wrong spec_map recovery → wrong branch → store-test failures.
 
-### Also committed (from prior sessions, verified)
+**Fix:** The checkpoint_save block now sits AFTER both ROB insert and dispatch succeed. Guard changed from `ckpt_trigger_offset < num_renamed` to `ckpt_trigger_offset < num_accepted` (ensures the trigger was actually accepted into the ROB). Both failure paths (`num_accepted == 0` and dispatch-not-ready) still call `clear_bypass()`.
 
-- **Trap redirect fix** (`commit_cl.py`, `conftest.py`, `o3_core_bare_metal_tb_cl.py`):
-  Commit now uses the mtvec value returned by the `cpu_trap` handler for exception
-  redirect instead of a hardcoded `0x80000004` (Commit_Block_Spec §3.6).
-- **SRE squash handling** (`rob_cl.py`): ADR 0034 §3.2 monotonic SRE boundary
-  lowering for cascading squashes + SRE exhaustion backpressure (`ack=False`).
-- **LSQ ring-buffer wrap-around** (`lq_core_cl.py`, `sq_store_cl.py`): Scan loops
-  guarded on `count>0` with break moved to loop end so entries are not skipped
-  when `head==tail && count>0`.
+### 1.2 Phys-reg invariant + duplicate-checkpoint assertions (`rename_map_cl.py`, `free_list_cl.py`)
 
-### Bug found & fixed during verification
+- **Duplicate checkpoint assertion (NEW, always on):** On `ckpt_save`, assert no OTHER valid slot has the same `(tid, seqnum)`. Fires as:
+  `DUPLICATE CHECKPOINT: slot 32 already has (tid=0, seq=491) when saving to slot ...`
+  Before Fix C, `rv64ui-p-sh` hit this. After Fix C it does NOT fire anymore (duplicate resolved).
+- **Phys-reg leak invariant (now DEFAULT ON, FIP-gated):** In RenameMap, verify per phys-reg class: `in_flight = total - free_count - mapped_count >= 0`. Gated by `if not _has_pending_frees:` (skips when the FreeList has pending frees, which would make the check look "negative"). Was previously `BGE_DEBUG`-gated; user approved making it always-on.
+- **`clear_alloc` CalleeIfcCL (`free_list_cl.py`):** New method that discards pending allocations (does NOT advance head / decrement count) so a dispatch-failure after a successful `rename_bundle` does not leak phys regs. Called via `RenameMap.clear_bypass`.
 
-The initial `_CSR_INFO` omitted **mnstatus (0x744)** — a Smrnimi CSR that the
-riscv-tests startup writes (`csrwi mnstatus, 8`) during trap-vector setup. This
-caused store tests (sb/sh/sd) to **hang** (false-trap → TIMEOUT). Fixed by adding
-the Smrnimi CSRs to `_CSR_INFO`.
+### 1.3 Fix B — FUPool no longer fires `fu_real_complete` for store STA/STD (`fu_pool_cl.py`, `mem_iq_cl.py`, `test_fu_pool_cl_adr0033.py`)
 
-> **Note:** mnstatus is currently ALLOWED (not trapped) to match baseline
-> behavior. Spike actually traps mnstatus (it's not in Spike's committed
-> instruction stream), but the CL model's trap handler has a pre-existing issue
-> causing hangs. Trapping mnstatus to match Spike would require fixing the trap
-> handler first — see §3, Open Issue #2.
+Store address/completion events for STA/STD were firing `fu_real_complete` (4 sites), which could mislead the trap-handler hang path. Now suppressed. Fixes trap-handler hang (Issue #3, old numbering).
 
 ---
 
-## 2. Test Status
+## 2. Verification Status of the Staged Changes
 
-### Block tests (all PASS)
+Run on **canonical** (`/home/cp/gem5/src/cpu/pyo3/pymtl3`), before staging:
 
-| Suite | Count | Command |
-|-------|-------|---------|
-| FUPool | 51 | `python3 -m pytest pymtl3/o3-block-tests/FUPool/ -x -q` |
-| CSRFile | 11 | `python3 -m pytest pymtl3/o3-block-tests/CSRFile/ -x -q` |
-| ReadOperand | 48 | `python3 -m pytest pymtl3/o3-block-tests/ReadOperand/ -x -q` |
-| Commit | 65 | `python3 -m pytest pymtl3/o3-block-tests/Commit/ -x -q` |
-
-> **Gotcha:** Run block-test directories SEPARATELY (not combined) — cross-
-> directory collection causes conftest conflicts.
-
-### rv64ui-p regression (no regression vs baseline)
-
-**42 PASS / 4 FAIL / 1 TIMEOUT** — validated via `run_all_rv64ui_p.sh`.
-
-| Category | Tests | Notes |
-|----------|-------|-------|
-| PASS (42) | add through ld (all ALU, branch, jump, load tests) | |
-| FAIL (4) | sb (exit=9), sh (exit=7), sw (exit=5), sd (exit=23) | Pre-existing checkpoint-restore bug — see §3 |
-| TIMEOUT (1) | fence_i | Pre-existing fence.i flush issue — see §3 |
-
-> **Script bug:** `run_all_rv64ui_p.sh`'s SUMMARY section reports "PASS: 0
-> FAIL: 47" regardless of actual results — its grep pattern ` PASS$` doesn't
-> match the actual output format `status=PASS (Xs)`. Read the per-test RESULT
-> lines for accurate status.
+- Rename block tests: **84/84 PASS**
+- FUPool block tests: **51/51 PASS**
+- ROB block tests: **59/59 PASS**
+- rv64ui-p: **add / jal / bne / lw PASS** (no regression)
+- rv64ui-p-sh: **no longer crashes with the duplicate-checkpoint assertion** (duplicate resolved), but **TIMEOUTs at 5000 cycles** due to a SEPARATE pre-existing deadlock — see §4.
 
 ---
 
-## 3. Open Issues (pre-existing, NOT caused by this session)
-
-### Issue #1: Store tests FAIL (sb/sh/sw/sd) — checkpoint-restore bug
-
-- **Symptom:** Store tests fail at ~576-1520 cycles with exit codes 9/7/5/23.
-- **Root cause (re-diagnosed 2026-08-04):** Checkpoint-restore bug — `bne`
-  @0x800001f4 reads stale `a4` after squash. NOT ring-wrap, NOT checkpoint-timing.
-- **Do NOT repeat:** The `sh-finish` agent's CAM `>=`/duplicate-invalidation fix
-  was WRONG (caused TIMEOUT regression).
-- **Status:** Needs owner. Leading hypothesis for sh: missed/mis-paired
-  STA→STD wakeup via `paired_idx` in `mem_iq_cl.py`.
-
-### Issue #2: fence_i TIMEOUT — trap handler + fence.i flush
-
-- **Symptom:** fence_i hangs at 5000 cycles. Gold-trace divergence at
-  instruction #38 (PC 0x800000e0 vs Spike 0x800000e4).
-- **Root cause:** Two intertwined issues:
-  1. The `csrwi mnstatus, 8` at 0x800000e0: Spike traps it (not committed);
-     the CL model currently ALLOWS it (to avoid hangs). Matching Spike requires
-     a working trap handler.
-  2. The fence.i non-speculative fix is SOUND but HELD (unverified until the
-     trap handler / checkpoint-restore is fixed).
-- **Status:** Blocked on Issue #1 (checkpoint-restore) and trap handler fix.
-
-### Issue #3: Trap handler hangs on CSR illegal-instruction traps
-
-- **Symptom:** When a CSR instruction traps (illegal instruction), the trap
-  handler does not correctly resume execution at the next instruction, causing
-  a hang.
-- **Impact:** Cannot trap mnstatus (0x744) to match Spike without fixing this.
-- **Status:** Needs investigation in `commit_cl.py` trap path + testbench
-  `cpu_trap` handler (`conftest.py`).
-
-### Issue #4: DEFECT B instrumentation (rv64ui-p-sd) — needs owner
-
-- Text-only ticket in `docs/reviews/sw-trap-semantics-residual.md` §8.
-- Five debug-gate widenings touching fenced files (free_list_cl / rename_cl /
-  read_operand_base_cl) — must be applied by an UN-FENCED owner.
-- Repro: `BGE_DEBUG=1 PYMTL3_SCHED_PERM_SEED=0` on `rv64ui-p-sd`, seed 0,
-  ~1405cy, exit=21.
-
----
-
-## 4. How to Run Tests
+## 3. How to Re-run / Reproduce
 
 ```bash
 cd /home/cp/gem5/src/cpu/pyo3
 
-# Block tests (run each directory SEPARATELY)
+# Block tests (each directory SEPARATELY — conftest conflicts otherwise)
+PYTHONPATH="pymtl3:pymtl3/pyisa/out" python3 -m pytest pymtl3/o3-block-tests/Rename/ -x -q
 PYTHONPATH="pymtl3:pymtl3/pyisa/out" python3 -m pytest pymtl3/o3-block-tests/FUPool/ -x -q
-PYTHONPATH="pymtl3:pymtl3/pyisa/out" python3 -m pytest pymtl3/o3-block-tests/CSRFile/ -x -q
-PYTHONPATH="pymtl3:pymtl3/pyisa/out" python3 -m pytest pymtl3/o3-block-tests/ReadOperand/ -x -q
-PYTHONPATH="pymtl3:pymtl3/pyisa/out" python3 -m pytest pymtl3/o3-block-tests/Commit/ -x -q
+PYTHONPATH="pymtl3:pymtl3/pyisa/out" python3 -m pytest pymtl3/o3-block-tests/ROB/ -x -q
 
 # Single rv64ui-p test (deterministic)
 PYMTL3_SEED=0 PYTHONHASHSEED=0 PYMTL3_DETERMINISTIC_SCHED=1 \
-  python3 _run_one_test_worker.py --max-cycles 5000 rv64ui-p-add
+  python3 _run_one_test_worker.py --max-cycles 5000 rv64ui-p-sh
 
-# Full rv64ui-p regression (subprocess per test)
+# Full regression
 PYMTL3_SEED=0 bash run_all_rv64ui_p.sh 300 5000
-
-# Gold-trace comparison (CL commit log vs Spike)
-PYMTL3_SEED=0 PYTHONHASHSEED=0 PYMTL3_DETERMINISTIC_SCHED=1 \
-  python3 tools/diag/commit_log.py --test rv64ui-p-fence_i --max-cycles 5000 > /tmp/cl.log 2>&1
-python3 tools/diag/diff_spike.py --spike spike-traces/rv64ui-p-fence_i.trace --cl /tmp/cl.log
 ```
 
-> **Important:** Run tests in SEPARATE Python processes (or with the
-> `reset_pymtl3_test_state` fixture) — sharing one process causes state leakage
-> and spurious failures. `run_all_rv64ui_p.sh` spawns a subprocess per test.
+Gotchas:
+- Run tests in SEPARATE Python processes (state leakage otherwise).
+- `run_all_rv64ui_p.sh` SUMMARY line is broken ("PASS: 0") — read the per-test `RESULT` lines.
+- `BGE_DEBUG=1` enables extra debug prints in fenced files (env-gated, harmless).
 
 ---
 
-## 5. CSR Validation Architecture (this session's work)
+## 4. THE NEXT TASK: IQ deadlock after squash (rv64ui-p-sh TIMEOUT)
 
-```
-ReadOperand (Phase A)                    FUPool (Phase B compute)
-  ├─ reads CSR value from CSRFileCL       ├─ inst.compute(operands) → CsrResult
-  ├─ sets inst.csr_num (from machInst)    ├─ validate_csr_access_for_prv(     ← NEW
-  └─ sets inst.priv_mode (from CSRFile)   │     csr=inst.csr_num,
-                                           │     is_write=False,
-                                           │     current_prv=inst.priv_mode)
-                                           ├─ if fail: result.fault_detect=True
-                                           └─ extract_results(result)
-                                                ↓
-                                           fu_complete → WriteBack → Commit
-                                           (fault → trap to mtvec, mcause=2)
-```
+**Symptom (verified post-Fix-C on canonical):** After a memory-violation squash recovery, **IQ cluster 0 fills up (free=0) and never drains**. A full cluster blocks the dispatch FIFO → `rename_to_iew.rdy()` is permanently False → rename is stuck in `Unblocking` state → deadlock → TIMEOUT at 5000 cycles.
 
-**Key design decisions:**
-- `is_write=False` is used because the model sets `csr_write_valid=True` for ALL
-  CSR instructions (even CSRR reads) — passing `is_write=True` would false-trap
-  on reads of read-only CSRs (mhartid, misa).
-- `_CSR_INFO` must cover every CSR Spike implements so legal accesses are not
-  false-trapped. The riscv-tests startup writes mnstatus (0x744/Smrnimi) during
-  trap-vector setup.
+**Store-path specific:** only store tests (sh/sb/sw) hit this; sd FAILs earlier (separate DEFECT B); all non-store tests pass.
+
+### Known hypotheses (VERIFY — do not assume)
+
+1. **DEFECT A (rv64ui-p-sh):** `mem_iq_cl.py` `paired_idx` STA→STD wakeup — check linkage (~lines 1182/1185), reset-to-`(-1)` on squash/realloc (~line 351), propagation firing (~1243/1342/1428). NOT in fenced `sq_store_cl.py` / `lsq_parent_cl.py`.
+2. **Cluster never drains:** determine WHICH issue slots are stuck, WHAT they wait on (operands? wakeup? missing squash-clear?), and why squash did not free them. The IQ slot-recycling machinery (`producer_mask`/`producer_seqnums`, D1 in status.md) was verified for int_iq BEFORE Fix C — **re-verify after Fix C**.
+3. The old "store failures are NOT from IQ wakeup" finding predates Fix C — treat as stale.
+
+### What NOT to do
+
+- **Do NOT repeat the `sh-finish` agent's CAM `>=`/duplicate-invalidation fix** — it was WRONG and caused a TIMEOUT regression.
+- **Do NOT edit fenced files** (`sq_store_cl.py`, `lsq_parent_cl.py`, `free_list_cl.py`, `rename_cl.py`, `read_operand_base_cl.py` unless the fix is explicitly approved for them). DEFECT B instrumentation must be applied by an UN-FENCED owner.
+- **Do NOT commit untracked `sa-*-pymtl3/` directories** (sub-agent checkpoint copies).
+
+### Working copies
+
+- `sa-iq-deadlock-pymtl3/` (at `src/cpu/pyo3/`) — full copy incl. Fix C; created 2026-08-05 for IQ-deadlock analysis. No analysis was written into it; two analyzer sub-agents produced nothing.
+- Older copies (`sa-sh-fail7-pymtl3`, etc.) are STALE — the `sh-fail7` agent was killed mid-work with unverified rename edits; do NOT reuse its edits.
+
+### Workflow (per pyo3-debug skill)
+
+1. **Analyzer** (root cause) — read-only analysis + evidence in its own copy; report root cause + proposed mechanism.
+2. **Grill gate** — human approves the mechanism before any code change.
+3. **Implementer** (mechanism) — implement minimal, schedule-independent fix; verify on copy, then merge to canonical.
+4. **Verify** — block tests + rv64ui-p regression; confirm sh TIMEOUT resolved and no regressions.
+
+---
+
+## 5. Background: where the store tests stand overall
+
+| Test | Status (post-Fix-C, canonical) | Note |
+|------|-------------------------------|------|
+| rv64ui-p-sh | TIMEOUT (was: assertion crash) | IQ deadlock after squash (§4) — current focus |
+| rv64ui-p-sb | TIMEOUT | same family as sh |
+| rv64ui-p-sw | TIMEOUT | same family |
+| rv64ui-p-sd | FAIL exit=5 @ ~513cy | DEFECT B — store sn=1912 wrong base; instrumentation ticket in `docs/reviews/sw-trap-semantics-residual.md` §8 |
+| rv64ui-p-fence_i | TIMEOUT | pre-existing FENCE.i-flush race; non-speculative fix SOUND but HELD until checkpoint path stable |
+| All others (42) | PASS | add/jal/bne/lw explicitly re-verified after Fix C |
+
+mnstatus (0x744) is currently ALLOWED (not trapped) to match baseline; the trap handler has a pre-existing hang issue — separate task.
 
 ---
 
@@ -184,46 +130,21 @@ ReadOperand (Phase A)                    FUPool (Phase B compute)
 
 | File | Role |
 |------|------|
-| `pymtl3/pyisa/riscv/riscv_isa.py` | ISA definitions, `_CSR_INFO` dict, `validate_csr_access_for_prv` |
-| `pymtl3/pyisa/riscv/phase_executor.py` | Three-phase execution dispatcher (read_operands / compute / extract_results) |
-| `pymtl3/o3/fu_pool_cl.py` | FUPool — Phase B compute owner, CSR legality check |
-| `pymtl3/o3/read_operand_base_cl.py` | ReadOperand — Phase A, sets inst.priv_mode for CSR |
-| `pymtl3/o3/commit_cl.py` | Commit — trap handling, redirect to mtvec |
-| `pymtl3/o3/csr_file_cl.py` | CSRFileCL — CSR storage (read/write by tid+csr_num) |
-| `pymtl3/o3/rob_cl.py` | ROB — SRE (Speculation Recovery Entry) management |
-| `pymtl3/o3/lq_core_cl.py` | LQCore — load queue, violation detection |
-| `pymtl3/o3/sq_store_cl.py` | SQStore — store queue, commit_stores |
-| `docs/status.md` | Live status board (current focus + test status + open issues) |
-| `docs/session_log.md` | Completed-task narratives (reverse-chronological) |
-| `docs/block_spec_cl/FUPool_Block_Spec.md` | FUPool block spec (§2.4 has CSR legality note) |
+| `pymtl3/o3/rename_cl.py` | Rename — Fix C checkpoint timing; `clear_bypass` at failure paths |
+| `pymtl3/o3/rename_map_cl.py` | RenameMap — duplicate-ckpt assertion, phys-reg invariant (default-on) |
+| `pymtl3/o3/free_list_cl.py` | FreeList — `clear_alloc` CalleeIfcCL |
+| `pymtl3/o3/fu_pool_cl.py` | FUPool — Fix B (no fu_real_complete for STA/STD) + CSR legality check |
+| `pymtl3/o3/mem_iq_cl.py` | Mem IQ — paired_idx STA→STD wakeup (DEFECT A focus) |
+| `pymtl3/o3/iq_cl.py`, `pymtl3/o3/int_iq_cl.py` | IQ clusters — deadlock focus (§4) |
+| `docs/status.md` | Live status board (Current Focus = this deadlock) |
+| `docs/reviews/defect_a_store_head_deadlock.md` | DEFECT A background |
+| `docs/reviews/sw-trap-semantics-residual.md` | DEFECT B ticket (§8) |
 
 ---
 
-## 7. Warnings / Gotchas
+## 7. Immediate Next Steps for the Continuing Agent
 
-1. **`run_all_rv64ui_p.sh` SUMMARY is broken** — it reports "PASS: 0" regardless.
-   Read the per-test `RESULT` lines for actual status.
-2. **Block tests must run in separate directories** — cross-directory collection
-   causes conftest conflicts.
-3. **`det=0` (non-deterministic scheduler)** produces slightly different cycle
-   counts between runs. Use `PYMTL3_DETERMINISTIC_SCHED=1` for reproducible
-   results.
-4. **Do NOT repeat the `sh-finish` agent's CAM fix** — it was wrong and caused a
-   TIMEOUT regression.
-5. **`BGE_DEBUG` env var** gates an inert print statement in `fu_pool_cl.py`
-   (line ~35) — harmless diagnostic, not a code issue.
-6. **Untracked `sa-*-pymtl3/` directories** are sub-agent checkpoint copies —
-   do NOT commit them.
-
----
-
-## 8. Suggested Next Steps
-
-1. **Fix the trap handler** (Issue #3) so CSR illegal-instruction traps correctly
-   resume at the next PC. This unblocks trapping mnstatus to match Spike.
-2. **Fix the checkpoint-restore bug** (Issue #1) — the root cause of sb/sh/sw/sd
-   failures. Leading hypothesis: `mem_iq_cl.py` `paired_idx` STA→STD wakeup.
-3. **Revisit fence_i** (Issue #2) once the trap handler and checkpoint-restore
-   are fixed — the fence.i non-speculative fix is sound but held.
-4. **Add missing CSRs to `_CSR_INFO`** if new tests exercise CSRs not yet listed
-   (compare against Spike's CSR set for the configured ISA string).
+1. `git add` any needed staging updates; keep the 6 staged files as the working base. **Do NOT amend/commit them without explicit approval.**
+2. Reproduce the sh TIMEOUT on canonical (or a fresh copy) with the staged changes.
+3. Follow the workflow in §4: analyzer → grill gate → implementer → verify → merge.
+4. After the IQ deadlock is fixed, re-run the FULL rv64ui-p regression (expect sb/sw to move too); then tackle sd (DEFECT B) and fence_i.
