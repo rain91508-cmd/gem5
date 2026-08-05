@@ -1741,57 +1741,6 @@ class RenameCL(Component):
                         s._next_rename_status[tid] = RenameStatus.Blocked
                     continue
 
-                # ADR 0005: Initiate checkpoint save ONLY after rename_bundle
-                # succeeds (Spec §3.9, §4.8 C5).  Previously this call was
-                # placed BEFORE rename_bundle; if rename_bundle failed
-                # (FreeList empty), the checkpoint_save was orphaned --
-                # buffered but the trigger was NOT renamed.  The orphaned
-                # save was applied in a later cycle, by which time younger
-                # instructions had been renamed, polluting the saved
-                # spec_map snapshot (e.g. li tp,0 from the next test case
-                # overwriting the loop counter's mapping).  Moving it here
-                # guarantees the save is atomic with a successful rename.
-                # Guard ckpt_trigger_offset < num_renamed ensures the
-                # trigger was actually collected (SerializeBefore pops the
-                # trigger before append, so it is NOT in collected).
-                if (
-                    ckpt_trigger_offset >= 0
-                    and ckpt_trigger_offset < num_renamed
-                    and not s._state_ckpt_save_pending[tid]
-                ):
-                    save_slot = s._state_ckpt_next_free_local
-                    if (
-                        s.call_rename_map_ckpt_save.rdy.method is None
-                        or s.call_rename_map_ckpt_save.rdy()
-                    ):
-                        ckpt_save_req = s._pre_ckpt_save_req
-                        ckpt_save_req.rmap_ckpt_save_valid = True
-                        ckpt_save_req.rmap_ckpt_id = save_slot
-                        ckpt_save_req.rmap_ckpt_tid = tid
-                        ckpt_save_req.rmap_ckpt_seqnum = ckpt_trigger_seqnum
-                        s.call_rename_map_ckpt_save(ckpt_save_req)
-                        s._next_ckpt_save_pending[tid] = True
-                        # Buffer metadata update for local mirror
-                        s._pending_ckpt_meta_save = (
-                            save_slot,
-                            tid,
-                            ckpt_trigger_seqnum,
-                        )
-                        # ADR 0005: Notify ROB to update its
-                        # ckpt_seqnum/ckpt_slot_index metadata
-                        # (spec §1.5).  Guarded so standalone Rename
-                        # tests (unconnected CallerIfcCL) do not crash.
-                        if (
-                            s.rob_ckpt_save.rdy.method is not None
-                            and s.rob_ckpt_save.rdy()
-                        ):
-                            s.rob_ckpt_save(
-                                ROBCkptSaveReq(
-                                    tid=tid,
-                                    seqnum=ckpt_trigger_seqnum,
-                                )
-                            )
-
                 # --------------------------------------------------
                 # Build sb_unset request and call (Spec Section 3.4)
                 # MUST be called BEFORE sb_query so the query sees the
@@ -1896,20 +1845,6 @@ class RenameCL(Component):
                             ri_inst.ri_inst_phys_dest_reg[d_idx] = (
                                 rename_resp.rename_new_phys_reg[slot]
                             )
-                            if os.environ.get("BGE_DEBUG"):
-                                _np = rename_resp.rename_new_phys_reg[slot]
-                                _pp = rename_resp.rename_prev_phys_reg[slot]
-                                if _np.flat_index in (208, 209):
-                                    print(
-                                        f"[RENAME_DEST] seq={ri_inst.ri_inst_seqnum} "
-                                        f"pc=0x{ri_inst.ri_inst_pc:x} "
-                                        f"arch={ri_inst.ri_inst_flat_dest_reg[d_idx]} "
-                                        f"new=P{_np.flat_index} "
-                                        f"prev=P{_pp.flat_index} "
-                                        f"tid={tid}",
-                                        flush=True,
-                                    )
-
                 # --------------------------------------------------
                 # Pre-check: rename_to_iew rdy (must succeed before
                 # we commit to ROB insert).  If dispatch is not ready,
@@ -1920,6 +1855,20 @@ class RenameCL(Component):
                     s.rename_to_iew.rdy.method is None or s.rename_to_iew.rdy()
                 )
                 if not _iew_rdy:
+                    # Dispatch failed after rename succeeded: undo the
+                    # rename map changes (clear bypass so spec_map is
+                    # NOT updated) and undo the FreeList allocation
+                    # (clear_alloc so head/count are NOT advanced).
+                    # This prevents both spec_map corruption (stale
+                    # mappings from a failed dispatch) and phys reg
+                    # leak (regs allocated but never mapped or tracked
+                    # by ROB).  The instruction stays in the queue and
+                    # will be re-renamed next cycle.
+                    if (
+                        s.call_rename_map_clear_bypass.rdy.method is None
+                        or s.call_rename_map_clear_bypass.rdy()
+                    ):
+                        s.call_rename_map_clear_bypass()
                     s._next_bc_rename_block[tid] = True
                     if status in (RenameStatus.Running, RenameStatus.Idle):
                         s._next_rename_status[tid] = RenameStatus.Blocked
@@ -1996,7 +1945,14 @@ class RenameCL(Component):
                         break
 
                 if num_accepted == 0:
-                    # No inserts accepted — block
+                    # No inserts accepted - block. Undo rename map changes
+                    # and FreeList allocation (same as dispatch check failure
+                    # above) to prevent phys reg leak.
+                    if (
+                        s.call_rename_map_clear_bypass.rdy.method is None
+                        or s.call_rename_map_clear_bypass.rdy()
+                    ):
+                        s.call_rename_map_clear_bypass()
                     s._next_bc_rename_block[tid] = True
                     if status in (RenameStatus.Running, RenameStatus.Idle):
                         s._next_rename_status[tid] = RenameStatus.Blocked
@@ -2025,6 +1981,57 @@ class RenameCL(Component):
                 # guarantees rdy() is True, so this always succeeds.
                 if s.rename_to_iew.rdy.method is not None:
                     s.rename_to_iew(s._pre_rename_to_iew_req)
+
+                # --------------------------------------------------
+                # ADR 0005 / Fix C: Initiate checkpoint save ONLY after
+                # BOTH ROB insert AND rename_to_iew dispatch succeed.
+                # Previously this call was placed right after rename_bundle
+                # succeeded but BEFORE the ROB insert and dispatch checks.
+                # When ROB insert failed (num_accepted == 0) or dispatch
+                # was not ready, clear_bypass() was called but the pending
+                # checkpoint_save was NOT cancelled, creating an orphaned
+                # checkpoint.  Moving it here guarantees the save fires
+                # only for a successfully dispatched + ROB-inserted trigger.
+                # Guard ckpt_trigger_offset < num_accepted ensures the
+                # trigger was actually accepted by the ROB.
+                # --------------------------------------------------
+                if (
+                    ckpt_trigger_offset >= 0
+                    and ckpt_trigger_offset < num_accepted
+                    and not s._state_ckpt_save_pending[tid]
+                ):
+                    save_slot = s._state_ckpt_next_free_local
+                    if (
+                        s.call_rename_map_ckpt_save.rdy.method is None
+                        or s.call_rename_map_ckpt_save.rdy()
+                    ):
+                        ckpt_save_req = s._pre_ckpt_save_req
+                        ckpt_save_req.rmap_ckpt_save_valid = True
+                        ckpt_save_req.rmap_ckpt_id = save_slot
+                        ckpt_save_req.rmap_ckpt_tid = tid
+                        ckpt_save_req.rmap_ckpt_seqnum = ckpt_trigger_seqnum
+                        s.call_rename_map_ckpt_save(ckpt_save_req)
+                        s._next_ckpt_save_pending[tid] = True
+                        # Buffer metadata update for local mirror
+                        s._pending_ckpt_meta_save = (
+                            save_slot,
+                            tid,
+                            ckpt_trigger_seqnum,
+                        )
+                        # ADR 0005: Notify ROB to update its
+                        # ckpt_seqnum/ckpt_slot_index metadata
+                        # (spec §1.5).  Guarded so standalone Rename
+                        # tests (unconnected CallerIfcCL) do not crash.
+                        if (
+                            s.rob_ckpt_save.rdy.method is not None
+                            and s.rob_ckpt_save.rdy()
+                        ):
+                            s.rob_ckpt_save(
+                                ROBCkptSaveReq(
+                                    tid=tid,
+                                    seqnum=ckpt_trigger_seqnum,
+                                )
+                            )
 
                 # Pop accepted instructions from queue (safe now: both
                 # ROB insert and rename_to_iew dispatch succeeded).

@@ -543,7 +543,16 @@ class FUPoolCL(Component):
                     # iq_local_id) for up_fire_completions to fire
                     # fu_real_complete at issue cycle.
                     # Squashed LDA is owned by LSQ (Q13).
-                    if req.uop_type != MemUopType.LDA:
+                    # Fix B: STA/STD are deallocated at issue (@update_ff
+                    # section 1), so fu_real_complete is always a no-op for
+                    # them. If the IQ slot is reused before the stale
+                    # fu_real_complete fires (1-2 cycles later), the new
+                    # entry would be incorrectly deallocated. Exclude STA/STD.
+                    if req.uop_type not in (
+                        MemUopType.LDA,
+                        MemUopType.STA,
+                        MemUopType.STD,
+                    ):
                         # R24 fix: pre-allocated fixed-size buffer + count.
                         s.pending_fast_path_completes[
                             s.pending_fast_path_completes_count
@@ -740,20 +749,16 @@ class FUPoolCL(Component):
 
                 # ADR 0033 §9 STA/STD dealloc-at-issue: STA and STD have no
                 # phys-reg dest, so no consumer can depend on them (consumer_mask
-                # statically zero). pending_fast_path_completes buffers
-                # (cluster_id, iq_local_id) for up_fire_completions to fire
-                # fu_real_complete at issue cycle.
+                # statically zero). They are deallocated at issue (@update_ff
+                # section 1), so fu_real_complete is always a no-op.
+                # Fix B: Do NOT buffer STA/STD into pending_fast_path_completes.
+                # If the IQ slot is reused between dealloc-at-issue and the
+                # stale fu_real_complete firing (1-2 cycles later), the new
+                # entry would be incorrectly deallocated (store path deadlock).
                 # STA still pipelines through to fire fu_complete_lsq_store
                 # at completion (eff_addr handoff).
-                if (
-                    req.uop_type == MemUopType.STA
-                    or req.uop_type == MemUopType.STD
-                ):
-                    # R24 fix: pre-allocated fixed-size buffer + count.
-                    s.pending_fast_path_completes[
-                        s.pending_fast_path_completes_count
-                    ] = (req.wbinfo.cluster_id, req.wbinfo.iq_local_id)
-                    s.pending_fast_path_completes_count += 1
+                # LDA is NOT deallocated at issue (marked issued=True, deallocated
+                # at fu_real_complete fired by LSQ) - LDA has phys-reg dest.
 
             return method
 
@@ -1152,6 +1157,8 @@ class FUPoolCL(Component):
                             # (cluster_id, iq_local_id) for up_fire_completions
                             # to fire fu_real_complete (fast-path dealloc).
                             # LDA is excluded (LSQ owns fu_real_complete).
+                            # Fix B: STA/STD excluded (deallocated at issue,
+                            # stale fu_real_complete corrupts reused slots).
                             if _dbg:
                                 print(
                                     f"  MARK  arr[{arr_idx}][{fu}] "
@@ -1159,7 +1166,11 @@ class FUPoolCL(Component):
                                     flush=True,
                                 )
                             b.squashed = True
-                            if b.uop_type != MemUopType.LDA:
+                            if b.uop_type not in (
+                                MemUopType.LDA,
+                                MemUopType.STA,
+                                MemUopType.STD,
+                            ):
                                 # R24 fix: pre-allocated fixed-size buffer +
                                 # count instead of .append().
                                 s.pending_fast_path_completes[
@@ -1221,7 +1232,11 @@ class FUPoolCL(Component):
                                         flush=True,
                                     )
                                 b.squashed = True
-                                if b.uop_type != MemUopType.LDA:
+                                if b.uop_type not in (
+                                    MemUopType.LDA,
+                                    MemUopType.STA,
+                                    MemUopType.STD,
+                                ):
                                     # R24 fix: pre-allocated fixed-size buffer +
                                     # count instead of .append().
                                     s.pending_fast_path_completes[

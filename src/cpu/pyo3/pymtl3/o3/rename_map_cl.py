@@ -544,6 +544,12 @@ class RenameMapCL(Component):
         s.call_free_list_alloc = CallerIfcCL(Type=RenameFreeListResp)
         s.call_free_list_alloc //= s.free_list.alloc_req
 
+        # free_list_clear_alloc -> free_list.clear_alloc
+        # Called by clear_bypass to undo pending allocations when
+        # dispatch fails after rename (prevents phys reg leak).
+        s.call_free_list_clear_alloc = CallerIfcCL(Type=None)
+        s.call_free_list_clear_alloc //= s.free_list.clear_alloc
+
         # ==================================================================
         # Layer 1: CalleeIfcCL methods
         # (write pending_* only, read state_* only)
@@ -1073,8 +1079,24 @@ class RenameMapCL(Component):
             the start of its next call, so it does not need to be
             touched here (this also keeps the payload single-writer for
             R14a: only rename_bundle mutates it).
+
+            ALSO forwards to FreeList.clear_alloc to discard pending
+            allocations.  This is needed when dispatch fails after
+            rename_bundle has already allocated phys regs - without
+            this, the FreeList would advance its head and decrement
+            its count for regs that are never mapped (bypass cleared)
+            and never tracked by the ROB (no entry created), causing
+            a phys reg leak.
             """
             s._pending_clear_bypass = True
+            # Also clear FreeList pending allocations (dispatch failure
+            # recovery).  Guarded for standalone tests where FreeList
+            # clear_alloc might not be connected.
+            if (
+                s.call_free_list_clear_alloc.rdy.method is None
+                or s.call_free_list_clear_alloc.rdy()
+            ):
+                s.call_free_list_clear_alloc()
 
         s.clear_bypass = CalleeIfcCL(
             method=_clear_bypass_method,
@@ -1138,6 +1160,63 @@ class RenameMapCL(Component):
                 s._pending_ckpt_restore = None
                 s._pending_arch_restore = None
             else:
+                # 0a. Phys reg invariant assertion (always on, FIP-gated).
+                #     Checks at START of @update_ff (before any updates),
+                #     so both spec_map and FreeList reflect the same
+                #     committed state from the previous cycle.  This
+                #     avoids false positives from pending alloc/bypass
+                #     that haven't been applied yet.
+                #     For each class c: no phys reg in BOTH FreeList and
+                #     spec_map (double-allocation).  Reports in_flight
+                #     count (regs neither free nor mapped - in ROB as
+                #     prev_phys).  Negative in_flight = double-counting.
+                #     SKIPPED when FreeList has pending frees (FIP), since
+                #     those regs are neither in the free list nor in the
+                #     spec_map yet, causing false in_flight positives.
+                _has_pending_frees = any(s.free_list._pending_free_valid)
+                if not _has_pending_frees:
+                    for _c in range(s._cfg_num_renameable_classes):
+                        if s._cfg_num_phys_regs_per_class[_c] == 0:
+                            continue
+                        _depth = max(1, s._cfg_num_phys_regs_per_class[_c])
+                        _fl_count = s.free_list._state_count[_c]
+                        _mapped = set()
+                        for _t in range(s._cfg_max_threads):
+                            for _a in range(
+                                s._cfg_num_arch_regs_per_class[_c]
+                            ):
+                                _pr = s._state_spec_map[_t][_c][_a]
+                                _mapped.add(_pr.flat_index)
+                        _free = set()
+                        for _k in range(_fl_count):
+                            _idx = (s.free_list._state_head[_c] + _k) % _depth
+                            _free.add(
+                                s.free_list._state_free_list[_c][
+                                    _idx
+                                ].flat_index
+                            )
+                        _overlap = _free & _mapped
+                        if _overlap:
+                            print(
+                                f"BGE_DBG PHYS_REG_INVARIANT: "
+                                f"DOUBLE-ALLOC class={_c} "
+                                f"phys_regs={_overlap} "
+                                f"free_count={_fl_count} "
+                                f"mapped_count={len(_mapped)}",
+                                flush=True,
+                            )
+                        _total = s._cfg_num_phys_regs_per_class[_c]
+                        _in_flight = _total - _fl_count - len(_mapped)
+                        if _in_flight < 0:
+                            print(
+                                f"BGE_DBG PHYS_REG_INVARIANT: "
+                                f"class={_c} total={_total} "
+                                f"free={_fl_count} mapped={len(_mapped)} "
+                                f"in_flight={_in_flight} "
+                                f"(NEGATIVE - double counting!)",
+                                flush=True,
+                            )
+
                 # 0. Apply pending commit setEntry (is_commit=True path ONLY).
                 #    MUST run BEFORE arch_map_restore (1a) and
                 #    checkpoint_restore (1b) so that:
@@ -1311,6 +1390,24 @@ class RenameMapCL(Component):
                                 s._state_ckpt_map[save_id][c][a] = (
                                     s._state_spec_map[save_tid][c][a]
                                 )
+                    # Assertion: no duplicate checkpoints for the same
+                    # (tid, seqnum). A duplicate means the same instruction
+                    # was checkpointed twice, which indicates a timing bug
+                    # in the rename/checkpoint-save path. The CAM lookup
+                    # uses strict >, so the first (stale) checkpoint would
+                    # be selected on restore, causing wrong spec_map recovery.
+                    for _m in range(s._cfg_num_checkpoints):
+                        if (
+                            _m != save_id
+                            and s._state_ckpt_valid[_m]
+                            and s._state_ckpt_tid[_m] == save_tid
+                            and s._state_ckpt_seqnum[_m] == save_seqnum
+                        ):
+                            assert False, (
+                                f"DUPLICATE CHECKPOINT: slot {_m} already "
+                                f"has (tid={save_tid}, seq={save_seqnum}) "
+                                f"when saving to slot {save_id}"
+                            )
                     # Store per-slot checkpoint metadata (Spec Section 3.4)
                     s._state_ckpt_seqnum[save_id] = save_seqnum
                     s._state_ckpt_tid[save_id] = save_tid

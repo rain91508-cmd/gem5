@@ -338,6 +338,10 @@ class MemIQCL(Component):
             # STA/STD pairing: reset; set by @update_ff section 3 after both
             # STA and STD are initialized for the same store req.
             entry["paired_idx"] = -1
+            # Fix B-3: Clear producer_seqnums on slot reuse. Without this,
+            # stale producer tracking from the previous occupant persists and
+            # can cause false assertion failures in the seqnum-filtering check.
+            entry["producer_seqnums"] = {}
 
         s._init_entry = _init_entry
 
@@ -837,6 +841,17 @@ class MemIQCL(Component):
             # the need for a cross-IQ stale consumer_mask cleanup bus: by
             # the time a consumer drains and frees its slot, its producer
             # has already deallocated and cleared its own consumer_mask.
+            # NOTE: The per-entry squash detection below (was_squashed sticky
+            # flag + live SRE shadow check) is a CHECKING / ASSERTION mechanism,
+            # NOT part of the functional squash draining path. The functional
+            # squash draining happens through the lazy squash mechanism
+            # (ROB/commit driven): squashed entries issue as NOPs once their
+            # sources are ready, producers drain first clearing consumer_mask,
+            # and dependents wake in age order. The SRE shadow check here
+            # detects entries that should have been squashed but weren't marked
+            # (e.g., trap squash path), allowing them to issue as NOPs instead
+            # of executing wrong-path side effects. It is an assertion safety
+            # net, not the primary squash drain mechanism.
             claimed = [False] * s.cfg_iq_size
             for _ in range(s.cfg_issue_width):
                 best_idx = -1

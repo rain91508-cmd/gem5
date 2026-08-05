@@ -262,6 +262,10 @@ class FreeListCL(Component):
         s._pending_free_valid = [False] * s._cfg_alloc_width
         s._pending_free_reg = _make_pending_free_reg()
         s._pending_fl_trace_cnt = 0
+        # Clear-alloc flag: set by clear_alloc CalleeIfcCL to discard
+        # pending allocations (dispatch failure after rename).  @update_ff
+        # checks this before applying allocations.
+        s._pending_clear_alloc = False
 
         # ------------------------------------------------------------------
         # Pre-allocated response object (reused across alloc_req calls,
@@ -442,6 +446,32 @@ class FreeListCL(Component):
             rdy=lambda: True,
         )
 
+        # ------------------------------------------------------------------
+        # CalleeIfcCL -- clear_alloc (dispatch failure recovery)
+        # Discards pending allocations so @update_ff does NOT advance head
+        # or decrement count.  Called by RenameMap.clear_bypass when
+        # dispatch fails after a successful rename_bundle, to undo the
+        # FreeList allocation and prevent a phys reg leak.
+        # ------------------------------------------------------------------
+
+        def _clear_alloc_method():
+            """Discard all pending allocations for this cycle.
+
+            Called when dispatch fails after rename_bundle has already
+            allocated phys regs.  Sets a flag that up_free_list checks
+            before applying allocations - if set, _pending_alloc_valid
+            is cleared without advancing head or decrementing count,
+            so the allocated phys regs remain in the free pool.
+
+            rdy(): not already pending clear.
+            """
+            s._pending_clear_alloc = True
+
+        s.clear_alloc = CalleeIfcCL(  # cl_check: allow=R20
+            method=_clear_alloc_method,
+            rdy=lambda: not s._pending_clear_alloc,
+        )
+
         # ==================================================================
         # Layer 5: @update_ff -- apply pending operations to state
         # (Spec Sections 4.1-4.2, 4.5)
@@ -474,7 +504,21 @@ class FreeListCL(Component):
                 s._pending_free_reg = _make_pending_free_reg()
                 # R17: reset trace counter to match construct init (0).
                 s._pending_fl_trace_cnt = 0
+                s._pending_clear_alloc = False
             else:
+                # 0. Clear-alloc check (dispatch failure recovery).
+                #    If clear_alloc was called this cycle, discard all
+                #    pending allocations WITHOUT advancing head or
+                #    decrementing count.  This undoes the alloc_req call
+                #    that happened during rename_bundle, preventing a phys
+                #    reg leak when dispatch fails after rename succeeds.
+                #    Frees are still applied (they come from Commit, not
+                #    from the failed rename).
+                if s._pending_clear_alloc:
+                    s._pending_clear_alloc = False
+                    for i in range(s._cfg_alloc_width):
+                        s._pending_alloc_valid[i] = False
+
                 # Unified commit: frees + allocs (Fix C1).
                 #
                 # Fix C1 (count double-write, Spec §4.1/§4.2, R14):
