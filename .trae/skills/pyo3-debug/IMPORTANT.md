@@ -84,12 +84,24 @@ the documented design and will mislead the next debugger.
 Instead:
 1. Clearly state the spec gap in your own words (what situation, what
    the spec says or omits, why a code-only patch is insufficient).
-2. Use `AskUserQuestion` to ask the user for direction. Offer concrete
-   options (e.g., "extend the spec with a new field", "add a new ADR",
-   "treat as out-of-scope and document as known limitation").
-3. Only resume implementation once the user confirms the design
-   direction. If the user directs a spec/ADR change, make that change
-   FIRST, then implement to match.
+2. **If you are a sub-agent (analyzer or implementer):** STOP, and
+   report the spec gap UP to the main agent as a flagged finding (see
+   the analyzer report's "Spec/ADR ref + flags" field in
+   [`SKILL.md`](SKILL.md)). Do NOT patch around it and do NOT ask the
+   user directly.
+3. **The main agent** routes the spec gap through the grill gate (see
+   [`SKILL.md`](SKILL.md) "Spec gaps") — grills the user for design
+   direction via the `grill-with-docs` skill, one decision at a time.
+   The "STOP coding immediately" above still holds — it is a coder-level
+   instruction (do not patch around the gap); the grill gate is the
+   *routing* of the resolution, not a separate ad-hoc STOP channel. No
+   implementation proceeds until the grill sets the direction. If the
+   resolution meets the ADR threshold (hard-to-reverse + surprising +
+   real-trade-off), produce a model ADR under
+   `docs/superpowers/<area>/adr/`.
+4. Resume implementation only once the grill has set the design
+   direction. If a spec/ADR change is directed, make that change FIRST,
+   then implement to match.
 
 ### Block → spec/ADR map
 

@@ -39,6 +39,19 @@ THREE points in a session:
    - The root cause shifts from one block to another (update the
      focus to name the actual culprit block).
    - A previously-passing test starts failing (note the regression).
+   - **Under the two-phase analyze→implement workflow** (see
+     [`SKILL.md`](SKILL.md) "Execution Strategy"), **phase transitions
+     are key-discovery updates**: name the current phase in
+     `## Current Focus` and point to the plan-set doc, so a session
+     handover mid-arc resumes cleanly. Examples:
+     - "Phase 1 complete — analyzer root cause for DEFECT A recorded in
+       `<plan-set doc path>`; pending grill gate."
+     - "Grill gate passed — plan-set authorized; Phase 2 implementers
+       dispatched for problems A/B."
+     - "Phase 2 merged & verified — fix in canonical; narrative moving
+       to `session_log.md`."
+     The `## Test Status` table still updates only on verified runs;
+     phase-progress notes live in `## Current Focus` / `## Open Issues`.
 
 3. **At the end of the session** (whether the task is done or not):
    - If the task is COMPLETE: move the focus paragraph + a summary of
