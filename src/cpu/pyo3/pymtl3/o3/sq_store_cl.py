@@ -1230,10 +1230,31 @@ class SQStoreCL(Component):
                         local_wb_it + 1
                     ) % s.cfg_sq_per_thread
                     if entry["canWB"]:
-                        s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
+                        s.next_storesToWB[tid] = max(
+                            0, s.state_storesToWB[tid] - 1
+                        )
+                    else:
+                        # Entry was invalidated (squash or batch-pop) without
+                        # canWB.  Decrement storesToWB anyway because the entry
+                        # is no longer waiting for writeback.  This prevents
+                        # stale storesToWB counts that deadlock the pipeline
+                        # (iew_has_stores stuck True -> fence.i blocked).
+                        s.next_storesToWB[tid] = max(
+                            0, s.state_storesToWB[tid] - 1
+                        )
                     continue
                 if not entry["canWB"]:
-                    continue  # wait for commit_stores to grant canWB
+                    # Uncommitted store at WBIt: advance past it so it doesn't
+                    # block writeback of other committed stores.  This can happen
+                    # after a SquashAfterPending: old committed stores are popped,
+                    # new uncommitted stores are inserted at the same indices, and
+                    # WBIt lands on a new store with canWB=False.  Without this
+                    # skip, the engine deadlocks: canWB=False -> can't process ->
+                    # storesToWB stays >0 -> iew_has_stores -> fence.i blocked.
+                    s.next_storeWBIt[tid] = (
+                        local_wb_it + 1
+                    ) % s.cfg_sq_per_thread
+                    continue  # skip, don't decrement storesToWB
                 # ADR 0029: FENCE store entries skip D-Cache writeback (no
                 # data/PA).  Advance WBIt + dec storesToWB without firing a
                 # D-Cache write.  No storeInFlight (no D-Cache access to wait).
@@ -1741,8 +1762,22 @@ class SQStoreCL(Component):
                     idx = s.pending_squash_entries[si]
                     if idx < s.cfg_sq_size and s.state_sq[idx]["valid"]:
                         e = s.state_sq[idx]
+                        # Fix: decrement storesToWB for committed-but-unwritten
+                        # stores that are being squashed.  Without this, the old
+                        # storesToWB count persists after the entry is invalidated
+                        # and a new store is inserted at the same index with
+                        # canWB=False, creating a circular deadlock:
+                        # storesToWB>0 -> iew_has_stores -> fence.i blocked ->
+                        # can't commit new store -> canWB stays False.
+                        if e.get("canWB", False) and not e.get(
+                            "completed", False
+                        ):
+                            s.state_storesToWB[e["tid"]] -= 1
                         e["valid"] = False
                         e["data_valid"] = False  # ADR 0027: reset on free
+                        e["canWB"] = False
+                        e["committed"] = False
+                        e["completed"] = False
                         e["dependents"] = [False] * s.cfg_lq_size
                         e["dependents_broadcast"] = False
                         squash_tid = e["tid"]
@@ -1855,6 +1890,23 @@ class SQStoreCL(Component):
                         ]
                     ):
                         s.pending_store_complete = False
+
+                # Recompute storesToWB from scratch: scan SQ for entries with
+                # canWB=True and completed=False.  This is the authoritative
+                # count, fixing stale values from entries that were squashed
+                # or popped before the writeback engine could process them.
+                for tid_r in range(s.cfg_max_threads):
+                    base_r = tid_r * s.cfg_sq_per_thread
+                    count_r = 0
+                    for idx_r in range(s.cfg_sq_per_thread):
+                        e = s.state_sq[base_r + idx_r]
+                        if (
+                            e["valid"]
+                            and e.get("canWB", False)
+                            and not e.get("completed", False)
+                        ):
+                            count_r += 1
+                    s.state_storesToWB[tid_r] = count_r
 
         s.up_clear = up_clear
 

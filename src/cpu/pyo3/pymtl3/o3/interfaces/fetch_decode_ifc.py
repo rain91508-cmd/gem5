@@ -27,7 +27,9 @@ class DynInstFetchDecode:
     fd_inst_pc: int = 0
     fd_inst_pred_pc: int = 0
     fd_inst_is_macroop: bool = False
-    fd_inst_bb_idx: int = 0  # Basic block index for BPU correction (Spec Section 1.5)
+    fd_inst_bb_idx: int = (
+        0  # Basic block index for BPU correction (Spec Section 1.5)
+    )
     fd_inst_static_opcode: int = 0
     fd_inst_op_class: int = 0
     fd_inst_num_srcs: int = 0
@@ -39,10 +41,13 @@ class DynInstFetchDecode:
         default_factory=lambda: [RegId()] * P.MaxSrcRegs
     )  # Flattened architectural source register IDs (Spec Section 1.1)
     fd_inst_is_nop: bool = False
+    fd_inst_serialize_after: bool = False  # Serialize-after flag (fence.i)
     fd_inst_can_issue: bool = False
     fd_inst_pred_taken: bool = False
     fd_inst_is_branch: bool = False
-    fd_inst_ftq_is_branch: bool = False  # FTQ's is_branch (for BTB miss detection)
+    fd_inst_ftq_is_branch: bool = (
+        False  # FTQ's is_branch (for BTB miss detection)
+    )
     fd_inst_is_call: bool = False
     fd_inst_is_return: bool = False
     fd_inst_is_uncond: bool = False
@@ -72,6 +77,7 @@ class DynInstFetchDecode:
                 r.to_dict() for r in self.fd_inst_flat_src_reg
             ],
             "fd_inst_is_nop": bool(self.fd_inst_is_nop),
+            "fd_inst_serialize_after": bool(self.fd_inst_serialize_after),
             "fd_inst_can_issue": bool(self.fd_inst_can_issue),
             "fd_inst_pred_taken": bool(self.fd_inst_pred_taken),
             "fd_inst_is_branch": bool(self.fd_inst_is_branch),
@@ -114,6 +120,7 @@ class DynInstFetchDecode:
                 )
             ],
             fd_inst_is_nop=d.get("fd_inst_is_nop", False),
+            fd_inst_serialize_after=d.get("fd_inst_serialize_after", False),
             fd_inst_can_issue=d.get("fd_inst_can_issue", False),
             fd_inst_pred_taken=d.get("fd_inst_pred_taken", False),
             fd_inst_is_branch=d.get("fd_inst_is_branch", False),
@@ -143,12 +150,16 @@ class FetchToDecodeReq:
     fd_size: int = 0
     fd_tid: int = 0
     # Pull model signals (Spec Change 7): Decode→Fetch
-    fd_tid_sel: int = 0           # Selected thread for draining (from Decode)
+    fd_tid_sel: int = 0  # Selected thread for draining (from Decode)
     fd_tid_sel_valid: bool = False  # Decode has selected a thread
     # Per-thread status (always populated for Decode's thread selection)
-    fd_tid_not_empty: List[bool] = field(default_factory=lambda: [False] * P.MaxThreads)
+    fd_tid_not_empty: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxThreads
+    )
     fd_tid_count: List[int] = field(default_factory=lambda: [0] * P.MaxThreads)
-    fd_tid_not_full: List[bool] = field(default_factory=lambda: [True] * P.MaxThreads)
+    fd_tid_not_full: List[bool] = field(
+        default_factory=lambda: [True] * P.MaxThreads
+    )
 
     def to_dict(self) -> Dict[str, Any]:
         return {

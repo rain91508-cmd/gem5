@@ -2200,7 +2200,19 @@ class LSQParentCL(Component):
                 # (committed stores pending writeback) per the spec.
                 any_stores = False
                 for tid_idx in range(s.cfg_max_threads):
-                    if s.sq_store.state_storesToWB[tid_idx] > 0:
+                    if (
+                        s.sq_store.state_storesToWB[tid_idx] > 0
+                        or s.sq_store.state_storeInFlight[tid_idx]
+                        or (
+                            s.sq_store.pending_store_complete
+                            and s.sq_store.pending_store_complete_tid
+                            == tid_idx
+                        )
+                        or (
+                            s.sq_store.pending_commit_stores
+                            and s.sq_store.pending_commit_stores_tid == tid_idx
+                        )
+                    ):
                         any_stores = True
                         break
                 s.state_has_stores_to_wb = any_stores
@@ -2264,6 +2276,15 @@ class LSQParentCL(Component):
             s.bc_contribution(bus)
 
         s.up_bc_contribute = up_bc_contribute
+
+        # Fence.i fix: ensure pending_commit_stores and pending_store_complete
+        # are visible to up_bc_contribute (which computes iew_has_stores).
+        # Without these, iew_has_stores can be False in the same cycle stores
+        # are committed, releasing fence.i before D-Cache writeback completes.
+        s.add_constraints(
+            M(s.sq_store.commit_stores) < U(up_bc_contribute),
+            M(s.sq_store.store_complete) < U(up_bc_contribute),
+        )
 
     def line_trace(s):
         return "LSQParentCL"

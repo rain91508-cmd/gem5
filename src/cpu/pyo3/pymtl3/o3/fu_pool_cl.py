@@ -525,6 +525,14 @@ class FUPoolCL(Component):
                 else:
                     return
 
+                # Unconditionally clear stale branch metadata so all code paths
+                # (normal compute, squashed bypass, no extractor, no compute
+                # method) start from clean branch metadata.  Existing branch-
+                # specific logic below overwrites these for actual branches.
+                bundle.branch_mispredict = False
+                bundle.actual_target = 0
+                bundle.branch_taken = False
+
                 if req.squashed:
                     # Squashed bypass: skip compute, set squashed=True
                     bundle.valid = True

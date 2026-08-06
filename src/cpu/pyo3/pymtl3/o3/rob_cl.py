@@ -1956,7 +1956,9 @@ class ROBCL(Component):
             "ri_inst_is_store", inst.get("is_store", False)
         )
         entry.strictly_ordered = inst.get("strictly_ordered", False)
-        entry.serialize_after = inst.get("serialize_after", False)
+        entry.serialize_after = inst.get(
+            "ri_inst_serialize_after", inst.get("serialize_after", False)
+        )
         entry.num_misc_dests = inst.get("num_misc_dests", 0)
         idx = inst.get("dest_misc_reg_idx")
         if idx is not None:

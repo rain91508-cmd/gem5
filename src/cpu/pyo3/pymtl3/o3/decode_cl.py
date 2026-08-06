@@ -1009,6 +1009,7 @@ class DecodeCL(Component):
                 dr_inst_flat_dest_reg=list(inst.fd_inst_flat_dest_reg),
                 dr_inst_flat_src_reg=list(inst.fd_inst_flat_src_reg),
                 dr_inst_is_nop=inst.fd_inst_is_nop,
+                dr_inst_serialize_after=inst.fd_inst_serialize_after,
                 dr_inst_can_issue=inst.fd_inst_can_issue,
                 dr_inst_pred_taken=inst.fd_inst_pred_taken,
                 dr_inst_is_branch=inst.fd_inst_is_branch,
@@ -1118,7 +1119,23 @@ class DecodeCL(Component):
             inst.fd_inst_flat_src_reg = src_regs[: P.MaxSrcRegs]
 
             # Per-field: isNop (Spec Section 1.3)
-            inst.fd_inst_is_nop = op_class_str == "No_OpClass"
+            # RISC-V: opClass "No_OpClass" is used by fence/sync instructions
+            # (FENCE, FENCE.I, SFENCE.VMA, etc.), NOT by actual NOPs.
+            # A real RISC-V NOP (addi x0,x0,0) has opClass=IntAluOp.
+            # Marking fence instructions as NOP causes set_executed=True in
+            # the ROB (rename_cl.py:1907), bypassing the serialize-after
+            # squash mechanism. Therefore is_nop must be False for them.
+            inst.fd_inst_is_nop = False
+
+            # Per-field: serialize_after (Mechanism A)
+            # Fence_i has IsSerializeAfter=True (pyisa class attribute).
+            # Detect fence.i by RISC-V encoding: opcode=0x0F (MISC-MEM),
+            # funct3=1. This avoids full instruction decode while correctly
+            # identifying the instruction that needs serialize-after behavior.
+            # Fence (funct3=0) does NOT have IsSerializeAfter.
+            _opcode = machInst & 0x7F
+            _funct3 = (machInst >> 12) & 0x7
+            inst.fd_inst_serialize_after = _opcode == 0x0F and _funct3 == 0x1
 
             # Per-field: canIssue (Spec Section 1.3)
             inst.fd_inst_can_issue = inst.fd_inst_num_srcs == 0

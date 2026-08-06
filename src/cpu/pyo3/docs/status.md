@@ -6,27 +6,9 @@
 
 ---
 
-Last updated: 2026-08-05 (session: **Problem 1+2+3 COMMITTED. Store family
-sh/sb/sw/sd now PASS (det=1). Problem 4 OPEN — det=0 lb/lbu/lhu/ld latent
-missing-scheduling-constraint (from P1/P2, NOT P3); SCHED_BISECT N/A.**)
+Last updated: 2026-08-06 (session: **Problem 4 FIXED (det=0 lb/lbu/lhu/ld PASS). Problem 5 fence_i deadlock FIXED - no more TIMEOUT; now FAIL: exit=5 under det=0 (cycles ~549), exit=7 under det=1 (cycles ~6537). Root cause of remaining FAIL: iew_has_stores drops to False before the self-modifying-code store reaches memory / fetch re-reads stale bytes after fence.i (I-Cache flush + same-cycle store-commit visibility). Investigation NOT continued this session per user request (status update only). No regressions; rv64ui-p-* now has 0 TIMEOUT (fence_i was the last TIMEOUT, now FAIL).**)
 
-## Current Focus
-
-**rv64ui-p-sh — Problem 1 + Problem 2 + Problem 3 FIXED, VERIFIED &
-COMMITTED. Store family (sh/sb/sw/sd) PASS under det=1. Problem 4 (det=0
-load latent nondeterminism) is the open issue.**
-
-- **Problem 1 (mnstatus wrong path) — COMMITTED.** Removed the 3 Smrnimi
-  CSRs (0x744/0x745/0x746) from `_CSR_INFO` in
-  `pymtl3/pyisa/riscv/riscv_isa.py` (reversing commit `3c14edda96`'s
-  wrong-comment addition). **Runtime mechanism is a SILENT NO-OP, NOT a
-  trap:** CSRFile ignores unknown CSRs, so CL falls through to 0x800000e4
-  which equals Spike's mtvec redirect target — converges, but the prior
-  "now traps" narrative was inaccurate (the FUPool
-  `validate_csr_access_for_prv` legality check does not raise a runtime
-  fault for mnstatus). Benign (converges); flagged for a separate CSR-trap
-  follow-up. No regression (add/jal/bne/lw PASS; FUPool 51 / Commit 65 /
-  CSRFile 11 / IQ 132 PASS).
+**Current rv64ui-p-* summary (canonical, 2026-08-06):** 50 tests — 49 PASS, 1 FAIL (fence_i). 0 TIMEOUT. Problem 4 (det=0 lb/lbu/lhu/ld) FULLY FIXED.
 - **Problem 2 (StoreSet LFST redesign) — COMMITTED.** ADR 0035 (reverses
   ADR 0024 D5) realized as 5 parts: LFST keyed by `sq_idx`; populate at
   dispatch; clear at store address translation; in-flight check at
@@ -85,10 +67,12 @@ latent load failures.
 
 - **det=1 (deterministic):** sh/sb/sw/sd PASS, add/lw PASS, lb/lbu/lhu/ld
   PASS. (Store family fixed; the determinism standard is clean.)
-- **det=0 (default, full sweep):** 42 PASS / 4 FAIL / 1 TIMEOUT —
-  sh/sb/sw/sd PASS (+4 vs the 2026-08-04 baseline), but lb/lbu/lhu/ld FAIL
-  exit=19 (Problem 4, latent, was masked in the pre-P1+2 baseline).
-  fence_i TIMEOUT (pre-existing). Same 42-PASS count, different set.
+- **det=0 (default, full sweep, pre-Problem-4-fix baseline):** 42 PASS / 4
+  FAIL / 1 TIMEOUT — sh/sb/sw/sd PASS (+4 vs the 2026-08-04 baseline), but
+  lb/lbu/lhu/ld FAIL exit=19 (Problem 4, latent, was masked in the
+  pre-P1+2 baseline). fence_i TIMEOUT (pre-existing). Same 42-PASS count,
+  different set. **After Problem 4 fix + Problem 5 deadlock fix (current):
+  49 PASS / 1 FAIL (fence_i) / 0 TIMEOUT.**
 
 | Test | det=0 Status | Cycles | Notes |
 |------|--------|--------|-------|
@@ -127,18 +111,18 @@ latent load failures.
 | rv64ui-p-bne | PASS | 1701 | DEFECT E fix |
 | rv64ui-p-jal | PASS | 501 | DEFECT C fix (GAP-02) |
 | rv64ui-p-jalr | PASS | 1173 | DEFECT E fix (int_iq pre-pass + rob_cl squash_seq guard) |
-| rv64ui-p-lb | FAIL | 681 | det=0 exit=19 (Problem 4); det=1 PASS@1182 |
-| rv64ui-p-lbu | FAIL | 681 | det=0 exit=19 (Problem 4); det=1 PASS |
+| rv64ui-p-lb | PASS | 1182 | **Problem 4 FIXED** (was det=0 FAIL exit=19) |
+| rv64ui-p-lbu | PASS | 1182 | **Problem 4 FIXED** (was det=0 FAIL exit=19) |
 | rv64ui-p-lh | PASS | 1198 | det=0 + det=1 PASS |
-| rv64ui-p-lhu | FAIL | 710 | det=0 exit=19 (Problem 4); det=1 PASS |
+| rv64ui-p-lhu | PASS | 1198 | **Problem 4 FIXED** (was det=0 FAIL exit=19) |
 | rv64ui-p-lw | PASS | 1185 | det=0 + det=1 PASS |
 | rv64ui-p-lwu | PASS | 1294 | det=0 + det=1 PASS |
-| rv64ui-p-ld | FAIL | 902 | det=0 exit=19 (Problem 4); det=1 PASS. (Was DEFECT B FAIL@513 — P3 incidentally fixed DEFECT B) |
+| rv64ui-p-ld | PASS | 1185 | **Problem 4 FIXED** (was det=0 FAIL exit=19) |
 | rv64ui-p-sb | PASS | 2154 | Problem 3 fix (was TIMEOUT 5000) |
 | rv64ui-p-sh | PASS | 2719 | Problem 3 fix (was FAIL@2277 exit=45) |
 | rv64ui-p-sw | PASS | 2786 | Problem 3 fix (was TIMEOUT 5000) |
 | rv64ui-p-sd | PASS | 1791 | Problem 3 incidentally fixed DEFECT B (was FAIL@513 exit=5) |
-| rv64ui-p-fence_i | TIMEOUT | 5000 | known FENCE.i-flush race |
+| rv64ui-p-fence_i | FAIL exit=5 | ~549 | **Problem 5 deadlock FIXED (was TIMEOUT).** det=0: exit=5 @ ~549. det=1: exit=7 @ ~6537. Remaining: self-modifying-code store writeback timing (iew_has_stores drops before D-Cache wb lands + fetch reads stale bytes after fence.i) |
 
 ### Block-level unit tests (validated 2026-08-05, PYMTL3_SEED=0)
 
@@ -216,17 +200,27 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
 
 ## Open Issues / TODOs
 
-- **MEDIUM — Problem 4 (det=0 lb/lbu/lhu/ld latent nondeterminism):**
-  Missing scheduling constraint (Trap #13/#19) exposed by Problem 1/2's
-  code-change schedule shift. det=1 + all 50 `PYMTL3_SCHED_PERM_SEED`
-  (0–49) PASS; only canonical's default id()-based det=0 fails (path-
-  dependent — working copy does not reproduce). **SCHED_BISECT N/A** (no
-  failing perm seed). NOT a Problem 3 regression (isolation A/B confirmed
-  P1+2 alone already fails). Diagnosis path: isolate P1 vs P2 (swap
-  `store_set_cl.py` / `sq_store_cl.py` / `lsq_parent_cl.py` /
-  `riscv_isa.py` to HEAD one at a time, det=0), then manual constraint
-  analysis / PendingVarCheckPass. Working copy `sa-lq-ring-pymtl3` retained
-  for this. Diagnose on user request.
+- **FIXED — Problem 4 (det=0 lb/lbu/lhu/ld):** Two complementary fixes
+  (FuPool stale-branch-metadata clear + PerThreadFetch `M(tick_ifc) <
+  M(squash_ifc)` constraint). All 4 tests PASS under det=0 and det=1.
+  Verified 2026-08-06.
+
+- **HIGH — Problem 5 (rv64ui-p-fence_i remaining FAIL):** Deadlock
+  (TIMEOUT) fixed 2026-08-06 via storesToWB recompute + canWB skip + squash
+  cleanup + iew_has_stores same-cycle signal checks (storeInFlight /
+  pending_store_complete / pending_commit_stores) with M<U constraints.
+  Verified current state (2026-08-06): det=0 -> FAIL exit=5 @ ~549 cycles
+  (consistent across runs, seed=42); det=1 -> FAIL exit=7 @ ~6537 cycles
+  (different failure mode than det=0). Remaining root causes: (a) under
+  det=0, SB_DBG trace shows the store-window head stuck at ROB head with
+  `iew_has_stores=True`, `robhi_executed=False` (store writeback to D-Cache
+  not completing / not observed same-cycle); (b) self-modifying-code store
+  reaches memory 1 cycle after `iew_has_stores` drops to False, so
+  SquashAfterPending fires before D-Cache writeback lands and fetch reads
+  stale bytes; (c) possible stale I-Cache — fetch may not re-read modified
+  bytes after fence.i (no I-Cache invalidation/flush observed yet).
+  Investigation NOT continued this session (user asked to only update
+  status.md). Full cycle-level mechanism still OPEN.
 
 - **LOW — Problem 1 CSR-trap follow-up:** `csrwi mnstatus` converges with
   Spike via silent no-op (fall-through PC = mtvec), NOT via an
