@@ -118,25 +118,30 @@ class SQStoreCL(Component):
                     # seqnum for THIS store (the producer that this store
                     # depends on, predicted by check_inst at dispatch).
                     # Set by parent.insert_store via s.store_set.check_inst(pc)
-                    # at dispatch time. Used to set the dependents bit on the
-                    # producer SQ entry.
+                    # at dispatch time. Used as the recycle-guard tag in
+                    # set_dependent (ADR 0024 D5 REVERSAL: was the CAM key for
+                    # set_dependent_by_seq; now a tag — set_dependent direct-
+                    # indexes by predicted_producer_sq_idx and tags with seqnum).
                     "predicted_producer_seq": 0,
-                    # ADR 0024 Decision 5 (N1 fix, 2026-07-08): StoreSet ID
-                    # (SSID) for THIS store. Set by parent.insert_store from
-                    # the second return value of check_inst(pc). When this
-                    # store enters fsm='executed', the parent fires
-                    # issue_store(seqnum, ssid) to populate LFST[ssid]=seqnum.
-                    # 0 means no StoreSet prediction for this store's PC
-                    # (issue_store not fired).  Note: this is SEPARATE from
+                    # ADR 0024 D5 REVERSAL: StoreSet predicted producer SQ entry
+                    # index for THIS store (the producer this store depends on).
+                    # Set by parent.insert_store from check_inst's 3rd return
+                    # (now sq_idx, was seqnum).  Used by set_dependent to direct-
+                    # index the producer SQ entry (no CAM scan).  0 means no
+                    # prediction (set_dependent skipped).
+                    "predicted_producer_sq_idx": 0,
+                    # ADR 0024 D5 REVERSAL (2026-08-05): StoreSet ID (SSID)
+                    # for THIS store.  Set by parent.insert_store from the
+                    # second return value of check_inst(pc).  Used by
+                    # clear_lfst at fsm='translated' (fired by SQStoreCL via
+                    # the clear_lfst CallerIfcCL wired to StoreSetCL).  The
+                    # LFST is now populated at dispatch (parent's up_process
+                    # fires populate_lfst), NOT at fsm='executed'.  0 means
+                    # no StoreSet prediction for this store's PC (populate/
+                    # clear skipped).  Note: this is SEPARATE from
                     # predicted_producer_seq (which holds the producer's
                     # seqnum, NOT the SSID).
                     "ssid": 0,
-                    # ADR 0024 D5 (N1): one-shot gate for store_executed
-                    # CallerIfcCL.  Set True when store_executed fires (when
-                    # fsm transitions to 'executed').  Reset to False on
-                    # insert (entry reuse safety).  Prevents issue_store from
-                    # being called multiple times for the same entry.
-                    "issue_store_called": False,
                     # One-shot gate for lsq_execute_resp (normal store
                     # completion).  Set True when the parent fires
                     # lsq_execute_resp for this store (fsm='executed').
@@ -190,7 +195,6 @@ class SQStoreCL(Component):
         s.next_sq_T = _make_sq_entries()
         s.next_sq_W = _make_sq_entries()
         s.next_sq_dep = _make_sq_entries()
-        s.next_sq_E = _make_sq_entries()
         s.next_sq_WB = _make_sq_entries()
         s.next_sq_tlbi = _make_sq_entries()
         s.next_sq_G = _make_sq_entries()
@@ -369,15 +373,16 @@ class SQStoreCL(Component):
         # One-shot per entry (gated by dependents_broadcast flag).
         s.dependents_broadcast = CallerIfcCL()  # @export  (sq_idx, dependents)
 
-        # ADR 0024 Decision 5 (N1 fix, 2026-07-08): store_executed CallerIfcCL —
-        # fires (seqnum, ssid) to StoreSetCL.issue_store when an SQ entry
-        # transitions to fsm='executed'.  This populates LFST[ssid]=seqnum so
-        # future check_inst calls return a valid producer seqnum, activating
-        # StoreSet prediction and the C3 dependent-loads mechanism.
-        # One-shot per entry (gated by issue_store_called flag).  Only fires
-        # when ssid != 0 (no prediction → no issue_store call needed).
-        # Wired by parent: s.sq_store.store_executed //= s.store_set.issue_store
-        s.store_executed = CallerIfcCL()  # @export  (seqnum, ssid)
+        # ADR 0024 D5 REVERSAL (2026-08-05): clear_lfst CallerIfcCL — fires
+        # (ssid, sq_idx) to StoreSetCL.clear_lfst when an SQ entry transitions
+        # to fsm='translated' (PA known).  This invalidates LFST[ssid] (guard:
+        # LFST[ssid] == sq_idx) and removes the storeList[sq_idx] entry, so
+        # future check_inst calls no longer steer loads at a store whose PA is
+        # already known (forward_query + waiting_sq_idx own post-translation
+        # RAW).  Replaces the removed store_executed → issue_store wiring
+        # (populate now happens at dispatch, not at fsm='executed').
+        # Wired by parent: s.sq_store.clear_lfst //= s.store_set.clear_lfst
+        s.clear_lfst = CallerIfcCL()  # @export  (ssid, sq_idx)
 
         # Layer 1: insert CalleeIfcCL — dispatch insert (no phys_addr)
         # ADR 0024 D1: sq_idx is passed in from the parent (dispatch-time
@@ -488,15 +493,6 @@ class SQStoreCL(Component):
                 local_sq_head = (
                     sq_head - base
                 )  # convert global sq_head to local
-                if os.environ.get("BGE_DEBUG"):
-                    print(
-                        f"[FWD_SCAN] tid={tid} sq_head={sq_head} "
-                        f"local_sq_head={local_sq_head} "
-                        f"store_head={local_store_head} "
-                        f"store_tail={s.state_store_tail[tid]} "
-                        f"req_pa=0x{phys_addr:x} req_size={size}",
-                        flush=True,
-                    )
                 for offset in range(s.cfg_sq_per_thread):
                     local_idx = (
                         local_sq_head - 1 - offset
@@ -508,15 +504,6 @@ class SQStoreCL(Component):
                         break  # reached SQ head — stop
                     idx = base + local_idx
                     entry = s.state_sq[idx]
-                    if os.environ.get("BGE_DEBUG"):
-                        print(
-                            f"[FWD_SCAN]   idx={idx} local_idx={local_idx} "
-                            f"valid={entry['valid']} eff_addr_valid={entry['eff_addr_valid']} "
-                            f"fsm={entry['fsm']} seq={entry['seqnum']} "
-                            f"pa=0x{entry['phys_addr']:x} size={entry['size']} "
-                            f"data=0x{entry['store_data']:x}",
-                            flush=True,
-                        )
                     if not entry["valid"] or not entry["eff_addr_valid"]:
                         continue
                     # H4 (ADR 0024 D3): AMO LQ skips its OWN SQ entry — the AMO
@@ -713,28 +700,50 @@ class SQStoreCL(Component):
             method=_store_complete_method(), rdy=lambda: True
         )
 
-        # Layer 1: set_dependent_by_seq CalleeIfcCL — StoreSet predicted producer
-        # dependents bit setup (Spec §1.13, ADR 0024 D3/C3).  Called by the
-        # parent's up_process to mark LQ entry lq_idx as dependent on the SQ
-        # entry whose seqnum == producer_seq.  Does a CAM search of state_sq
-        # for the matching producer entry and sets the dependents bit.
+        # Layer 1: set_dependent CalleeIfcCL — StoreSet predicted producer
+        # dependents bit setup (Spec §1.13, ADR 0024 D3/C3 + D5 REVERSAL).
+        # Called by the parent's up_process (Cycle N+1 of the two-phase
+        # dependents setup) to mark LQ entry lq_idx as dependent on the SQ
+        # entry at producer_sq_idx, tagged by producer_seqnum (recycle-guard).
+        #
+        # ADR 0024 D5 REVERSAL: replaces set_dependent_by_seq (CAM scan by
+        # seqnum) with a direct-index by producer_sq_idx + in-flight check.
+        # Sets dependents[lq_idx]=True and returns True ONLY if the producer
+        # is still in-flight (entry.valid AND entry.seqnum == producer_seqnum
+        # AND NOT entry.eff_addr_valid — i.e. dispatched but not yet
+        # translated).  Otherwise returns False (does nothing) — the parent
+        # skips set_pending_producers, and the load proceeds via forward_query
+        # + waiting_sq_idx (ADR 0027) for post-translation RAW.  The seqnum
+        # tag guards against recycled sq_idx slots (producer committed + slot
+        # reused on the STD-before-STA fast path between dispatch and the
+        # Cycle N+1 setup).
         #
         # Replaces the parent's direct write to s.sq_store.state_sq[sq_idx]
         # ["dependents"][lq_idx] = True (R15/R26 violation — parent writing
         # child state).  Now the child writes its own state via this method,
         # following the same direct-state-write pattern as store_complete.
-        def _set_dependent_by_seq_method():
-            def method(producer_seq, lq_idx):
-                for sq_idx in range(s.cfg_sq_size):
-                    entry = s.state_sq[sq_idx]
-                    if entry["valid"] and entry["seqnum"] == producer_seq:
+        def _set_dependent_method():
+            def method(producer_sq_idx, producer_seqnum, lq_idx):
+                should_set = False
+                if 0 <= producer_sq_idx < s.cfg_sq_size:
+                    entry = s.state_sq[producer_sq_idx]
+                    if (
+                        entry["valid"]
+                        and entry["seqnum"] == producer_seqnum
+                        and not entry["eff_addr_valid"]
+                    ):
+                        # Producer still in-flight (dispatched, not yet
+                        # translated): set the dependents bit so the one-shot
+                        # dependents_broadcast at fsm='executed' will un-stall
+                        # this load.
                         entry["dependents"][lq_idx] = True
-                        break
+                        should_set = True
+                return should_set
 
             return method
 
-        s.set_dependent_by_seq = CalleeIfcCL(
-            method=_set_dependent_by_seq_method(), rdy=lambda: True
+        s.set_dependent = CalleeIfcCL(
+            method=_set_dependent_method(), rdy=lambda: True
         )
 
         # Layer 1: has_stores_to_wb CalleeIfcCL — combinational read (Spec §1.4)
@@ -893,11 +902,12 @@ class SQStoreCL(Component):
                 # M4: set is_data_prefetch flag from insert arg (Spec §3.5, §3.10).
                 entry["is_data_prefetch"] = s.pending_insert_is_data_prefetch
                 # ADR 0028: done_notified removed (C5 fu_or_lsq_done scan eliminated).
-                # ADR 0024 D5 (N1): set ssid from check_inst (passed by parent
-                # at insert_store).  Reset issue_store_called (one-shot gate
-                # for store_executed CallerIfcCL) on entry reuse.
+                # ADR 0024 D5 REVERSAL: set ssid from check_inst (passed by parent
+                # at insert_store).  ssid is used by clear_lfst at translation
+                # (fsm='translated'); no issue_store_called gate needed anymore
+                # (populate_lfst fires at dispatch from the parent, not at
+                # fsm='executed' from SQStoreCL).
                 entry["ssid"] = s.pending_insert_ssid
-                entry["issue_store_called"] = False
                 entry["execute_resp_notified"] = False  # reset on reuse
                 s.pending_insert_tail = (
                     s.state_store_tail[tid] + 1
@@ -917,6 +927,17 @@ class SQStoreCL(Component):
                     entry["eff_addr_valid"] = True
                     if entry["fsm"] == "idle":
                         entry["fsm"] = "translated"
+                        # ADR 0024 D5 REVERSAL: fire clear_lfst on the
+                        # idle→translated transition (first translation only;
+                        # re-translation of an already-translated entry keeps
+                        # fsm='translated' and does not re-clear — LFST was
+                        # already cleared on first translation, and the guard
+                        # on StoreSetCL makes a repeat clear a no-op anyway).
+                        # Skip when ssid == 0 (no StoreSet prediction → no
+                        # LFST entry to clear).  The SQ entry carries its own
+                        # ssid (set at dispatch), so the clear is CAM-free.
+                        if entry["ssid"] != 0:
+                            s.clear_lfst(entry["ssid"], idx)
                     # C3: clear re-translation in-flight when DTLB completes
                     if entry["has_stale_translation"]:
                         entry["stale_retranslate_in_flight"] = False
@@ -1155,32 +1176,12 @@ class SQStoreCL(Component):
 
         s.up_once_dependents_broadcast = up_once_dependents_broadcast
 
-        # ADR 0024 Decision 5 (N1 fix, 2026-07-08): up_once_store_executed —
-        # fire store_executed(seqnum, ssid) to StoreSetCL.issue_store when an
-        # SQ entry reaches fsm='executed' with a valid SSID (ssid != 0).
-        # One-shot per entry (gated by issue_store_called flag).  Must run
-        # AFTER up_once_store_translated (which sets fsm='executed') — same
-        # constraint pattern as up_once_dependents_broadcast.
-        # cl_check: allow=R15  Same-tick state_sq visibility (issue_store_called
-        # one-shot flag) required to prevent duplicate store_executed calls.
-        @update_once
-        def up_once_store_executed():
-            # Seed E from dep (shallow alias).
-            s.next_sq_E = list(s.next_sq_dep)
-            for idx in range(s.cfg_sq_size):
-                entry = s.next_sq_E[idx]
-                # Valid guard: defense-in-depth — prevents firing store_executed
-                # on a squashed entry that may have fsm='executed'.
-                if (
-                    entry["valid"]
-                    and entry["fsm"] == "executed"
-                    and not entry["issue_store_called"]
-                    and entry["ssid"] != 0
-                ):
-                    s.store_executed(entry["seqnum"], entry["ssid"])
-                    entry["issue_store_called"] = True
-
-        s.up_once_store_executed = up_once_store_executed
+        # ADR 0024 D5 REVERSAL (2026-08-05): up_once_store_executed REMOVED.
+        # LFST is now populated at dispatch (parent fires populate_lfst) and
+        # cleared at translation (SQStoreCL fires clear_lfst at fsm='translated'
+        # in up_process).  The store_executed → issue_store firing at
+        # fsm='executed' is gone.  up_once_writeback_stores now seeds directly
+        # from next_sq_dep (the dependents_broadcast writer's tail).
 
         # Layer 4: @update_once — autonomous writeback engine (Spec §3.5)
         # Scans per-thread SQ in program order starting at storeWBIt; when an
@@ -1191,8 +1192,11 @@ class SQStoreCL(Component):
         # required for writeback pipeline progression within the same cycle.
         @update_once
         def up_once_writeback_stores():
-            # Seed WB from E (shallow alias).
-            s.next_sq_WB = list(s.next_sq_E)
+            # Seed WB from dep (shallow alias).  ADR 0024 D5 REVERSAL: was
+            # list(s.next_sq_E); up_once_store_executed (which seeded E) is
+            # removed, so WB now seeds directly from the dependents_broadcast
+            # writer's tail (next_sq_dep).
+            s.next_sq_WB = list(s.next_sq_dep)
             # Refresh next_* from state_* (state_* was committed in @update_ff
             # this cycle).  writeback_stores modifies next_* only when it
             # fires or advances WBIt; @update_ff commits next_* next cycle.
@@ -1449,27 +1453,26 @@ class SQStoreCL(Component):
             # interface calls inlined in a writer read that writer's own in-progress
             # edits.  Chain order (also satisfies all legacy < orderings below):
             #   B(copy) -> A(process) -> T(translated) -> W(waiting)
-            #   -> dep(broadcast) -> E(executed) -> WB(writeback)
+            #   -> dep(broadcast) -> WB(writeback)
             #   -> tlbi(mark) -> G(scan) -> commit(next_sq_G)
+            # ADR 0024 D5 REVERSAL: up_once_store_executed (and next_sq_E) removed;
+            # WB now seeds directly from dep.
             U(up_copy_sq_state_to_next) < U(up_process),
             U(up_process) < U(up_once_store_translated),
             U(up_once_store_translated) < U(up_once_waiting_data_to_executed),
             U(up_once_waiting_data_to_executed)
             < U(up_once_dependents_broadcast),
-            U(up_once_dependents_broadcast) < U(up_once_store_executed),
-            U(up_once_store_executed) < U(up_once_writeback_stores),
+            U(up_once_dependents_broadcast) < U(up_once_writeback_stores),
             U(up_once_writeback_stores) < U(up_once_tlbi_stale_mark),
             U(up_once_tlbi_stale_mark) < U(up_once_tlbi_stale_scan),
             # --- Legacy data-dependency orderings (subsumed by the chain) ---
             # ADR 0024 D3 (C3): store_translated sets fsm='executed' before
             # dependents_broadcast checks it.
-            # ADR 0024 D5 (N1): store_translated sets fsm='executed' before
-            # store_executed checks it (same pattern as dependents_broadcast).
-            # N1: up_process also sets fsm='executed' (execute path) before
-            # store_executed checks it.
+            # ADR 0024 D5 REVERSAL: up_once_store_executed removed (LFST now
+            # populated at dispatch + cleared at translation, not at execute).
             # ADR 0027: waiting_data_to_executed sets fsm='executed' before
-            # dependents_broadcast + store_executed check it (same cycle the
-            # STD data arrives via parent.up_process).
+            # dependents_broadcast checks it (same cycle the STD data arrives
+            # via parent.up_process).
             M(s.store_complete) < U(up_once_store_complete_notify),
             # C3: tlbi_inv stores before stale_mark reads
             M(s.tlbi_inv) < U(up_once_tlbi_stale_mark),
@@ -1512,7 +1515,6 @@ class SQStoreCL(Component):
                 s.next_sq_T = _make_sq_entries()
                 s.next_sq_W = _make_sq_entries()
                 s.next_sq_dep = _make_sq_entries()
-                s.next_sq_E = _make_sq_entries()
                 s.next_sq_WB = _make_sq_entries()
                 s.next_sq_tlbi = _make_sq_entries()
                 s.next_sq_G = _make_sq_entries()

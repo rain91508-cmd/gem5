@@ -51,12 +51,6 @@ def _sext_load_data(data, size, is_signed):
         result = result & 0xFFFFFFFFFFFFFFFF
     else:
         result = data & ((1 << (size * 8)) - 1)
-    if os.environ.get("BGE_DEBUG"):
-        print(
-            f"[SEXT] data=0x{data:x} size={size} is_signed={is_signed} "
-            f"-> result=0x{result:x}",
-            flush=True,
-        )
     return result
 
 
@@ -1112,13 +1106,6 @@ class LQCoreCL(Component):
                         # either forward from the store or re-issue a
                         # D-Cache request.
                         if entry["fsm"] == "waiting_resp":
-                            if os.environ.get("BGE_DEBUG"):
-                                print(
-                                    f"[DCACHE_RESP] lq_idx={lq_idx} seq={entry['seqnum']} "
-                                    f"pc=0x{entry['pc']:x} data=0x{s.pending_dcache_resp_data:x} "
-                                    f"-> complete",
-                                    flush=True,
-                                )
                             entry["data"] = s.pending_dcache_resp_data
                             entry["completed"] = True
                             entry["fsm"] = "complete"
@@ -1230,12 +1217,6 @@ class LQCoreCL(Component):
                                             older_pc,
                                         )
                                         break
-                        elif os.environ.get("BGE_DEBUG"):
-                            print(
-                                f"[DCACHE_RESP] lq_idx={lq_idx} seq={entry['seqnum']} "
-                                f"fsm={entry['fsm']} -> DROPPED (stale)",
-                                flush=True,
-                            )
                         s.pending_dcache_resp_processed = True
                 else:
                     # GAP-R3-3: entry freed/reused → count discarded response
@@ -1393,110 +1374,80 @@ class LQCoreCL(Component):
                     violator_pc = 0
                     violator_idx = -1
 
-                    # Spec §3.4 Stage C: walk the LQ index range
-                    # [state_lq_head[tid], state_lq_tail[tid]) with ring
-                    # wrap (& (LQSize-1)). This iterates the FULL set of
-                    # in-LQ loads, regardless of fsm/completion state — the
-                    # spec's predicate is only `valid and eff_addr_valid and
-                    # not strictly_ordered` (completion is NOT an exclusion).
-                    # Starting at the LQ head is a correct SUPERSET of the
-                    # spec's store.lqIt start (it also covers older loads,
-                    # which we drop below by the younger-than-store seqnum
-                    # test), so no younger load can fall out of view. The
-                    # previous head+offset walk with a fixed
-                    # cfg_lq_size//cfg_max_threads bound was replaced by an
-                    # explicit ring walk keyed on the live head/tail.  R_FV01:
-                    # a `while` loop is not allowed, so use a compile-time
-                    # bounded `for` over cfg_lq_size (the head/tail ring from
-                    # head to tail always fits in at most LQSize steps) and
-                    # `break` on tail.  R_FV02: cfg_lq_size is a cfg_ variable.
+                    # Part B (defensive hardening, plan §3.3, Spec §3.7
+                    # snoop-scan pattern): scan the FULL per-thread LQ range
+                    # with `valid`/`tid` guards, instead of the previous
+                    # head/tail-bounded walk (`local_idx = head; ...;
+                    # if local_idx == tail: break`). The `valid` guard is the
+                    # key robustness property — it makes the scan correct
+                    # regardless of ring head/tail state. With Part A the
+                    # ring stays well-formed so this scan regains its full
+                    # window; with Part B, even if a future bug malforms the
+                    # ring, the scan still finds all valid younger loads
+                    # (no silent violation-drop). The previous
+                    # head/tail-bounded scan would visit ONLY the hole at
+                    # the head (1 entry) when the ring was malformed
+                    # (head<tail, count>>tail-head), missing all 30 valid
+                    # younger loads for rv64ui-p-sh test 22.
+                    # PRESERVES all per-entry overlap/seqnum/TSO logic
+                    # unchanged — only the ITERATION SCHEDULE changes
+                    # (full-range + guards vs head/tail-bounded). The
+                    # `lq_head` parameter of `violation_check` is now fully
+                    # dead (kept in the signature for interface stability).
+                    # R_FV02: cfg_lq_per_thread is a cfg_ variable.
                     base = vtid * s.cfg_lq_per_thread
-                    local_head = s.state_lq_head[vtid]
-                    local_tail = s.state_lq_tail[vtid]
-                    local_idx = local_head
-                    local_count = s.state_lq_count[vtid]
-                    # BUGFIX (ring-wrap): guard on count > 0 and move
-                    # break-on-tail to END of loop body. When head == tail
-                    # and count > 0 (ring full/wrapped), a start-of-iteration
-                    # break would skip ALL entries, missing memory-order
-                    # violations. Spec §3.4 Stage C (LQCoreCL_SubBlock_Spec).
-                    if local_count > 0:
-                        for _ring_step in range(s.cfg_lq_size):
-                            idx = base + local_idx
-                            entry = s.next_lq_B[idx]
-                            if entry["valid"] and entry["eff_addr_valid"]:
-                                strictly_ordered = entry.get(
-                                    "strictly_ordered", False
-                                )
-                                if not strictly_ordered:
-                                    # Only YOUNGER loads (seqnum > store_seqnum)
-                                    # can be violators. Older/same-seqnum loads
-                                    # are committed (no recovery possible) or are
-                                    # the store itself (AMO LQ+SQ pair).
-                                    if (
-                                        entry["seqnum"]
-                                        > s.pending_violation_store_seq
-                                    ):
-                                        ls = entry["phys_addr"] >> shift
-                                        le2 = (
-                                            entry["phys_addr"]
-                                            + entry["size"]
-                                            - 1
-                                        ) >> shift
-                                        if ls <= se2 and ss <= le2:
-                                            # Address overlap with an older store.
-                                            # Spec §3.4 Stage C: ANY such younger
-                                            # load is a violator — completion state
-                                            # is NOT an exclusion. Flag it for a
-                                            # full pipeline squash+refetch (IEW
-                                            # squashes from violator_seqnum and
-                                            # re-fetches from violator_pc,
-                                            # iew_cl.py up_mispredict). We do NOT
-                                            # silently reset fsm to 'translated'
-                                            # for in-flight loads: the spec models
-                                            # this as a hard violation, and the
-                                            # re-fetch re-executes the load after
-                                            # the store's value is visible
-                                            # (D-Cache writeback / forward). The
-                                            # reset trick dropped the squash and
-                                            # could leave a pending stale D-Cache
-                                            # response in flight.
-                                            # Oldest-wins: explicit seqnum minimum
-                                            # over the whole range (Spec §3.4,
-                                            # `le.seqnum < violator.seqnum`), not
-                                            # positional first-match.
-                                            if (
-                                                not violation_found
-                                                or entry["seqnum"]
-                                                < violator_seqnum
-                                            ):
-                                                violation_found = True
-                                                violator_seqnum = entry[
-                                                    "seqnum"
-                                                ]
-                                                violator_pc = entry["pc"]
-                                                violator_idx = idx
-                                                if os.environ.get("BGE_DEBUG"):
-                                                    print(
-                                                        f"[VIOLATION_HIT] lq_idx={idx} "
-                                                        f"seq={entry['seqnum']} "
-                                                        f"pc=0x{entry['pc']:x} "
-                                                        f"completed={entry['completed']} "
-                                                        f"fsm={entry['fsm']}",
-                                                        flush=True,
-                                                    )
+                    for local_idx in range(s.cfg_lq_per_thread):
+                        idx = base + local_idx
+                        entry = s.next_lq_B[idx]
+                        # Skip invalid (holes) or other-thread entries.
+                        # The `valid` guard makes the scan correct
+                        # regardless of ring head/tail state.
+                        if not entry["valid"] or entry["tid"] != vtid:
+                            continue
+                        if not entry["eff_addr_valid"]:
+                            continue
+                        strictly_ordered = entry.get("strictly_ordered", False)
+                        if strictly_ordered:
+                            continue
+                        # Only YOUNGER loads (seqnum > store_seqnum)
+                        # can be violators. Older/same-seqnum loads
+                        # are committed (no recovery possible) or are
+                        # the store itself (AMO LQ+SQ pair).
+                        if entry["seqnum"] <= s.pending_violation_store_seq:
+                            continue
+                        ls = entry["phys_addr"] >> shift
+                        le2 = (entry["phys_addr"] + entry["size"] - 1) >> shift
+                        if ls <= se2 and ss <= le2:
+                            # Address overlap with an older store.
+                            # Spec §3.4 Stage C: ANY such younger
+                            # load is a violator — completion state
+                            # is NOT an exclusion. Flag it for a
+                            # full pipeline squash+refetch (IEW
+                            # squashes from violator_seqnum and
+                            # re-fetches from violator_pc,
+                            # iew_cl.py up_mispredict). We do NOT
+                            # silently reset fsm to 'translated'
+                            # for in-flight loads: the spec models
+                            # this as a hard violation, and the
+                            # re-fetch re-executes the load after
+                            # the store's value is visible
+                            # (D-Cache writeback / forward). The
+                            # reset trick dropped the squash and
+                            # could leave a pending stale D-Cache
+                            # response in flight.
+                            # Oldest-wins: explicit seqnum minimum
+                            # over the whole range (Spec §3.4,
+                            # `le.seqnum < violator.seqnum`), not
+                            # positional first-match.
+                            if (
+                                not violation_found
+                                or entry["seqnum"] < violator_seqnum
+                            ):
+                                violation_found = True
+                                violator_seqnum = entry["seqnum"]
+                                violator_pc = entry["pc"]
+                                violator_idx = idx
 
-                            local_idx = (local_idx + 1) % s.cfg_lq_per_thread
-                            if local_idx == local_tail:
-                                break
-
-                    if os.environ.get("BGE_DEBUG"):
-                        print(
-                            f"[VIOLATION] tid={vtid} store_seq={s.pending_violation_store_seq} "
-                            f"store_pa=0x{s.pending_violation_store_pa:x} found={violation_found} "
-                            f"violator_seq={violator_seqnum} violator_pc=0x{violator_pc:x}",
-                            flush=True,
-                        )
                     s.pending_violation_detected = violation_found
                     s.pending_violation_seqnum = violator_seqnum
                     if violation_found:
@@ -1810,15 +1761,6 @@ class LQCoreCL(Component):
                     fwd_data = result[2] if len(result) > 2 else 0
                     fwd_stalling_seq = result[3] if len(result) > 3 else 0
                     fwd_waiting_data = result[4] if len(result) > 4 else False
-                    if os.environ.get("BGE_DEBUG"):
-                        pa_str = f"0x{phys_addr:x}"
-                        print(
-                            f"[FWD_QUERY] lq_idx={idx} seq={entry['seqnum']} "
-                            f"pc=0x{entry['pc']:x} pa={pa_str} "
-                            f"hit={fwd_hit} partial={fwd_partial} "
-                            f"waiting={fwd_waiting_data} data=0x{fwd_data:x}",
-                            flush=True,
-                        )
 
                 # ADR 0027: waiting_data store matched — dynamic dependency.
                 # C10: Track the waiting_sq_idx on the LQ entry (instead of
@@ -2385,6 +2327,26 @@ class LQCoreCL(Component):
                     s.pending_ignored_responses_inc[i] = 0
                 # C2: commit_loads — pop LQ head entries with seqnum <= youngest
                 # R_FV01: for-range with bounded iterations (max per-thread LQ size)
+                # Part A (root-cause fix, plan §3.3): distinguish a hole
+                # (squashed invalid head) from a not-ready-to-commit valid head.
+                # Previously both cases were conflated by
+                # `if not entry["valid"] or entry["seqnum"] > cl_seq: break`,
+                # leaving the head parked on a hole forever (ring invariant
+                # corrupted: head<tail but count >> tail-head, observed
+                # head=2/tail=3/count=30 for rv64ui-p-sh test 22). Now three
+                # cases at the head each iteration:
+                #   (1) invalid (hole): advance head mod cfg_lq_per_thread; do
+                #       NOT decrement state_lq_count (already decremented at
+                #       squash); do NOT free (already invalid); `continue`.
+                #   (2) valid and seqnum <= cl_seq: pop as before (free entry,
+                #       advance head, decrement count).
+                #   (3) valid and seqnum > cl_seq, or count == 0: break
+                #       (unchanged — correct not-ready / empty breaks, distinct
+                #       from the hole case).
+                # Invariant restored: state_lq_head[tid] always points at the
+                # oldest VALID LQ entry for tid (or equals state_lq_tail[tid]
+                # when empty). Bounded loop (still capped at cfg_lq_size) —
+                # cannot livelock.
                 for cl_tid in range(s.cfg_max_threads):
                     if s.pending_commit_load[cl_tid]:
                         cl_seq = s.pending_commit_load_seqnum[cl_tid]
@@ -2396,9 +2358,16 @@ class LQCoreCL(Component):
                                 break
                             cl_idx = cl_base + s.state_lq_head[cl_tid]
                             entry = s.state_lq[cl_idx]
-                            if not entry["valid"] or entry["seqnum"] > cl_seq:
+                            # Case (1): hole at head — advance past it, continue.
+                            if not entry["valid"]:
+                                s.state_lq_head[cl_tid] = (
+                                    s.state_lq_head[cl_tid] + 1
+                                ) % s.cfg_lq_per_thread
+                                continue
+                            # Case (3a): valid head but not ready to commit.
+                            if entry["seqnum"] > cl_seq:
                                 break
-                            # Free the entry
+                            # Case (2): pop the entry.
                             entry["valid"] = False
                             entry["completed"] = False
                             entry["fsm"] = "idle"

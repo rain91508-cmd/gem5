@@ -218,12 +218,15 @@ class RiscvISA:
         CSR_MCAUSE: (3, False, False, False, False),  # PRV_M
         CSR_MTVAL: (3, False, False, False, False),  # PRV_M
         CSR_MIP: (3, False, False, False, False),  # PRV_M
-        # Smrnimi extension (machine next-mode CSRs) — Spike implements these
-        # and the riscv-tests startup writes mnstatus (0x744) during trap
-        # vector setup.  Treat as M-mode read-write to match Spike gold trace.
-        0x744: (3, False, False, False, False),  # mnstatus
-        0x745: (3, False, False, False, False),  # mnepc
-        0x746: (3, False, False, False, False),  # mncause
+        # Smrnimi extension (machine next-mode CSRs: mnstatus 0x744 /
+        # mnepc 0x745 / mncause 0x746) is NOT enabled under Spike's
+        # --isa=rv64gc.  Spike raises illegal_instruction on any access
+        # to these CSRs; the riscv-tests startup writes mnstatus precisely
+        # to exercise that trap (mtvec is set up one instruction earlier).
+        # These CSRs are intentionally ABSENT from _CSR_INFO so that
+        # validate_csr_access_for_prv() rejects them, matching Spike.
+        # (Do NOT re-add them — see plan-set 2026-08-05 / commit 3c14edda96
+        # for the wrong-comment history.)
         # Machine counter setup (0xb00-0xb02) — standard M-mode counters
         # that were missing (only the U-mode mirror range 0xc00-0xc1f was
         # listed).  Spike allows M-mode read/write of these.
@@ -305,9 +308,11 @@ class RiscvISA:
         """
         # Unknown CSRs are REJECTED (matches Spike --isa=rv64gc: an access
         # to a CSR not implemented by the model is an operand/CSR-dependent
-        # illegal-instruction fault).  Note: CSRs Spike implements (e.g.
-        # mnstatus 0x744 / Smrnimi) MUST be listed in _CSR_INFO so legal
-        # accesses are not false-trapped.
+        # illegal-instruction fault).  Smrnimi (mnstatus 0x744 / mnepc 0x745
+        # / mncause 0x746) is NOT implemented by Spike under --isa=rv64gc,
+        # so those CSRs are intentionally absent from _CSR_INFO; accesses
+        # correctly raise illegal-instruction (the riscv-tests startup
+        # exercises this trap).
         if csr not in cls._CSR_INFO:
             return (False, f"CSR 0x{csr:03x} not implemented", None)
 

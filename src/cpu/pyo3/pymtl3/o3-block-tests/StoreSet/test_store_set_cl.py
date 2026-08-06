@@ -9,7 +9,10 @@ It is LSQ-private — no CallerIfcCL outputs (purely reactive).
 
 TDD: these tests were written FIRST (RED), before store_set_cl.py existed.
 """
-import os, sys
+
+import os
+import sys
+
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_store_set
 
@@ -49,17 +52,17 @@ class TestReset:
 class TestCheckInst:
     def test_check_inst_no_prediction_after_reset(self):
         dut = make_store_set()
-        # ADR 0024 D5: check_inst returns 3-tuple (valid, ssid, producer_seq)
+        # ADR 0024 D5 REVERSAL: check_inst returns 3-tuple (valid, ssid, producer_sq_idx)
         valid, ssid, sn = dut.check_inst(pc=0x1000)
         assert valid is False
         assert ssid == 0
         assert sn == 0
 
     def test_check_inst_no_prediction_after_training_only(self):
-        """After violation training but before any store issues, LFST is
+        """After violation training but before any store is populated, LFST is
         invalid so check_inst returns (False, ssid, 0) — ssid is returned
         so the parent can store it on the SQ entry for later use by
-        issue_store (ADR 0024 D5)."""
+        populate_lfst/clear_lfst (ADR 0024 D5 REVERSAL)."""
         dut = make_store_set()
         dut.violation(store_pc=0x2000, load_pc=0x1000)
         dut.sim_tick()
@@ -69,19 +72,20 @@ class TestCheckInst:
         assert sn == 0
 
     def test_check_inst_returns_producer_after_training(self):
-        """Train a violation (store_pc=0x2000, load_pc=0x1000), then issue
-        the store with seqnum=5 — check_inst at load_pc returns (True, ssid, 5)."""
+        """Train a violation (store_pc=0x2000, load_pc=0x1000), then populate
+        the LFST with sq_idx=2 — check_inst at load_pc returns (True, ssid, 2).
+        ADR 0024 D5 REVERSAL: 3rd return is now sq_idx (was seqnum)."""
         dut = make_store_set()
         dut.violation(store_pc=0x2000, load_pc=0x1000)
         dut.sim_tick()
         ssit_idx = dut._ssit_idx(0x2000)
         ssid = dut.state_SSIT_ssid[ssit_idx]
-        dut.issue_store(seqnum=5, ssid=ssid)
+        dut.populate_lfst(seqnum=5, ssid=ssid, sq_idx=2)
         dut.sim_tick()
         valid, ret_ssid, sn = dut.check_inst(pc=0x1000)
         assert valid is True
         assert ret_ssid == ssid
-        assert sn == 5
+        assert sn == 2  # ADR 0024 D5 REVERSAL: sq_idx, not seqnum
 
 
 class TestViolation:
@@ -98,7 +102,10 @@ class TestViolation:
         store_ssit_idx = dut._ssit_idx(0x2000)
         assert dut.state_SSIT_valid[load_ssit_idx] is True
         assert dut.state_SSIT_valid[store_ssit_idx] is True
-        assert dut.state_SSIT_ssid[load_ssit_idx] == dut.state_SSIT_ssid[store_ssit_idx]
+        assert (
+            dut.state_SSIT_ssid[load_ssit_idx]
+            == dut.state_SSIT_ssid[store_ssit_idx]
+        )
 
     def test_violation_increments_clear_counter(self):
         dut = make_store_set()
@@ -121,36 +128,42 @@ class TestViolation:
         assert dut.state_SSIT_valid[dut._ssit_idx(0x1800)] is True
 
 
-class TestIssueStore:
-    def test_issue_store_callee_ifc_exists(self):
+class TestPopulateLfst:
+    def test_populate_lfst_callee_ifc_exists(self):
         dut = make_store_set()
-        assert hasattr(dut, "issue_store")
+        assert hasattr(dut, "populate_lfst")
 
-    def test_issue_store_updates_lfst(self):
+    def test_populate_lfst_updates_lfst(self):
+        """populate_lfst(seqnum, ssid, sq_idx) sets LFST[ssid]=sq_idx (ADR 0024
+        D5 REVERSAL: was seqnum) and adds (seqnum, ssid) to storeList[sq_idx].
+        """
         dut = make_store_set()
         dut.violation(store_pc=0x2000, load_pc=0x1000)
         dut.sim_tick()
         ssid = dut.state_SSIT_ssid[dut._ssit_idx(0x2000)]
-        dut.issue_store(seqnum=5, ssid=ssid)
+        dut.populate_lfst(seqnum=5, ssid=ssid, sq_idx=2)
         dut.sim_tick()
         assert dut.state_validLFST[ssid] is True
-        assert dut.state_LFST[ssid] == 5
+        assert (
+            dut.state_LFST[ssid] == 2
+        )  # ADR 0024 D5 REVERSAL: sq_idx, not seqnum
         assert 5 in _storelist_seqnums(dut)
 
-    def test_issue_store_accumulates_multiple(self):
-        """Two issue_store calls accumulate two storeList entries."""
+    def test_populate_lfst_accumulates_multiple(self):
+        """Two populate_lfst calls (distinct sq_idx) accumulate two storeList
+        entries.  LFST points to the most-recently-populated sq_idx."""
         dut = make_store_set()
         dut.violation(store_pc=0x2000, load_pc=0x1000)
         dut.sim_tick()
         ssid = dut.state_SSIT_ssid[dut._ssit_idx(0x2000)]
-        dut.issue_store(seqnum=5, ssid=ssid)
+        dut.populate_lfst(seqnum=5, ssid=ssid, sq_idx=0)
         dut.sim_tick()
-        dut.issue_store(seqnum=10, ssid=ssid)
+        dut.populate_lfst(seqnum=10, ssid=ssid, sq_idx=1)
         dut.sim_tick()
         assert 5 in _storelist_seqnums(dut)
         assert 10 in _storelist_seqnums(dut)
-        # LFST points to the most-recently-issued store
-        assert dut.state_LFST[ssid] == 10
+        # LFST points to the most-recently-populated store's sq_idx
+        assert dut.state_LFST[ssid] == 1  # ADR 0024 D5 REVERSAL: sq_idx
 
 
 class TestSquash:
@@ -163,16 +176,16 @@ class TestSquash:
         dut.violation(store_pc=0x2000, load_pc=0x1000)
         dut.sim_tick()
         ssid = dut.state_SSIT_ssid[dut._ssit_idx(0x2000)]
-        dut.issue_store(seqnum=5, ssid=ssid)
+        dut.populate_lfst(seqnum=5, ssid=ssid, sq_idx=0)
         dut.sim_tick()
-        dut.issue_store(seqnum=10, ssid=ssid)
+        dut.populate_lfst(seqnum=10, ssid=ssid, sq_idx=1)
         dut.sim_tick()
         dut.squash(squashed_num=7, tid=0)
         dut.sim_tick()
         assert 5 in _storelist_seqnums(dut)
         assert 10 not in _storelist_seqnums(dut)
-        # LFST should point to seqnum 5 (the surviving store), not 10
-        assert dut.state_LFST[ssid] == 5
+        # LFST should point to sq_idx 0 (the surviving store), not 1
+        assert dut.state_LFST[ssid] == 0  # ADR 0024 D5 REVERSAL: sq_idx
 
     def test_squash_noop_when_no_younger_stores(self):
         """Squash with no younger entries is a no-op on storeList."""
@@ -180,12 +193,12 @@ class TestSquash:
         dut.violation(store_pc=0x2000, load_pc=0x1000)
         dut.sim_tick()
         ssid = dut.state_SSIT_ssid[dut._ssit_idx(0x2000)]
-        dut.issue_store(seqnum=5, ssid=ssid)
+        dut.populate_lfst(seqnum=5, ssid=ssid, sq_idx=0)
         dut.sim_tick()
         dut.squash(squashed_num=100, tid=0)
         dut.sim_tick()
         assert 5 in _storelist_seqnums(dut)
-        assert dut.state_LFST[ssid] == 5
+        assert dut.state_LFST[ssid] == 0  # ADR 0024 D5 REVERSAL: sq_idx
 
     def test_squash_invalidates_lfst_when_no_survivors(self):
         """Squash removes the only store → LFST invalidated."""
@@ -193,7 +206,7 @@ class TestSquash:
         dut.violation(store_pc=0x2000, load_pc=0x1000)
         dut.sim_tick()
         ssid = dut.state_SSIT_ssid[dut._ssit_idx(0x2000)]
-        dut.issue_store(seqnum=5, ssid=ssid)
+        dut.populate_lfst(seqnum=5, ssid=ssid, sq_idx=0)
         dut.sim_tick()
         dut.squash(squashed_num=4, tid=0)
         dut.sim_tick()

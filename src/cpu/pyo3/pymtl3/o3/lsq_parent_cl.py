@@ -143,12 +143,14 @@ class LSQParentCL(Component):
         # pending_producers on matching entries and un-stalls when 0
         # (Spec §1.13, §3.6, ADR 0024 D3).
         s.sq_store.dependents_broadcast //= s.lq_core.dependents_update
-        # ADR 0024 Decision 5 (N1 fix, 2026-07-08): SQ fires store_executed
-        # (seqnum, ssid) to StoreSetCL.issue_store when a store enters
-        # fsm='executed' (SQ CallerIfcCL -> StoreSetCL CalleeIfcCL).  This
-        # populates LFST[ssid]=seqnum, activating StoreSet prediction and the
-        # C3 dependent-loads mechanism (Spec §3.3, ADR 0024 D5).
-        s.sq_store.store_executed //= s.store_set.issue_store
+        # ADR 0024 D5 REVERSAL (2026-08-05): SQ fires clear_lfst (ssid, sq_idx)
+        # to StoreSetCL.clear_lfst when a store enters fsm='translated' (PA
+        # known).  This invalidates the LFST entry for that SSID (guard: this
+        # sq_idx is still the LFST entry) and removes the storeList entry, so
+        # future check_inst calls no longer steer loads at a store whose PA is
+        # already known.  Replaces the removed store_executed → issue_store
+        # wiring (populate now happens at dispatch via parent_ss_populate_lfst).
+        s.sq_store.clear_lfst //= s.store_set.clear_lfst
         # G4: LL/SC reservation clear on snoop ReExec (Spec §3.7, ADR 0021 C4).
         # LQCoreCL fires ll_sc_clear_reservation on snoop hit of is_lr load;
         # SQStoreCL clears its reservation state via clear_reservation.
@@ -223,11 +225,21 @@ class LSQParentCL(Component):
         # s.sq_store.state_sq[...]["dependents"][...] and
         # s.lq_core.state_lq[...]["pending_producers"] in up_process.
         # Children now own their state writes via CalleeIfcCL methods.
+        # ADR 0024 D5 REVERSAL: parent_sq_set_dependent now wires to
+        # s.sq_store.set_dependent (direct-index + in-flight check, returns
+        # bool); was s.sq_store.set_dependent_by_seq (CAM scan by seqnum).
         s.parent_sq_set_dependent = CallerIfcCL()
-        s.parent_sq_set_dependent //= s.sq_store.set_dependent_by_seq
+        s.parent_sq_set_dependent //= s.sq_store.set_dependent
 
         s.parent_lq_set_pending_producers = CallerIfcCL()
         s.parent_lq_set_pending_producers //= s.lq_core.set_pending_producers
+
+        # ADR 0024 D5 REVERSAL: CallerIfcCL for populate_lfst — fired at
+        # dispatch (up_process processing pending_insert_store) to populate
+        # LFST[ssid]=sq_idx + add to storeList.  Replaces the removed
+        # store_executed → issue_store firing at fsm='executed'.
+        s.parent_ss_populate_lfst = CallerIfcCL()
+        s.parent_ss_populate_lfst //= s.store_set.populate_lfst
 
         # R26: CallerIfcCL for force_complete — routes through an interface
         # port instead of a direct s.lq_core.force_complete(...) sub-component
@@ -407,20 +419,32 @@ class LSQParentCL(Component):
         # Written directly to state_lq[lq_idx] in up_process (same
         # direct-write pattern as predicted_producer_seq below).
         s.pending_insert_load_dest_phys_reg = 0
-        # C2: StoreSet predicted producer seqnum (from check_inst at dispatch).
-        s.pending_insert_load_producer_seq = 0
+        # C2 + ADR 0024 D5 REVERSAL: StoreSet predicted producer.  check_inst
+        # now returns producer_sq_idx (3rd return, was seqnum).  The producer
+        # seqnum (recycle-guard tag for set_dependent) is read from
+        # sq[sq_idx].seqnum in up_process (Cycle N) — at dispatch the producer
+        # is guaranteed alive (LFST valid ⟺ not translated).  _producer_seq
+        # is repurposed as that seqnum tag; _producer_sq_idx is the new index.
+        s.pending_insert_load_producer_sq_idx = 0
+        s.pending_insert_load_producer_seq = (
+            0  # seqnum tag (set in up_process)
+        )
         # C3: Two-phase dependents setup (Spec §1.13, ADR 0024 D3).  In
-        # Cycle N, up_process forwards insert to LQCoreCL and buffers the
+        # Cycle N, up_process forwards insert to LQCoreCL, snapshots the
+        # producer seqnum from sq[producer_sq_idx].seqnum, and buffers the
         # dependents setup to pending_insert_load_dependents_setup.  In
         # Cycle N+1, LQCoreCL.up_process processes the insert (resets
         # pending_producers=0 for entry reuse safety), THEN up_process
-        # (constrained to run after LQCoreCL.up_process) sets
-        # pending_producers=1 + dependents bit on the producer SQ entry.
+        # (constrained to run after LQCoreCL.up_process) calls
+        # set_dependent(producer_sq_idx, producer_seqnum, lq_idx) which
+        # returns True only if the producer is still in-flight (not yet
+        # translated); on True, set pending_producers=1 on the LQ entry.
         # This avoids the parent's write being clobbered by LQCoreCL's
         # insert handler reset.
         s.pending_insert_load_dependents_setup = False
         s.pending_insert_load_dependents_lq_idx = 0
-        s.pending_insert_load_dependents_producer_seq = 0
+        s.pending_insert_load_dependents_producer_sq_idx = 0
+        s.pending_insert_load_dependents_producer_seq = 0  # seqnum tag
 
         s.pending_insert_store = False
         s.pending_insert_store_seqnum = 0
@@ -433,11 +457,18 @@ class LSQParentCL(Component):
         s.pending_insert_store_mem_size = 0
         s.pending_insert_store_is_sc = False
         s.pending_insert_store_is_fence_store = False  # ADR 0029
-        # C2: StoreSet predicted producer seqnum (from check_inst at dispatch).
+        # C2 + ADR 0024 D5 REVERSAL: StoreSet predicted producer.  check_inst
+        # now returns producer_sq_idx (3rd return, was seqnum).  _producer_seq
+        # is informational-only on the SQ entry (stores don't stall on StoreSet
+        # predictions) and stays 0 (no seqnum from check_inst).  _producer_sq_idx
+        # is captured for the SQ entry's predicted_producer_sq_idx field (debug).
         s.pending_insert_store_producer_seq = 0
-        # ADR 0024 D5 (N1 fix, 2026-07-08): SSID for THIS store (from
-        # check_inst's second return value).  Forwarded to sq_store.insert;
-        # used by store_executed CallerIfcCL to fire issue_store(seqnum, ssid).
+        s.pending_insert_store_producer_sq_idx = 0
+        # ADR 0024 D5 REVERSAL: SSID for THIS store (from check_inst's second
+        # return value).  Forwarded to sq_store.insert; used by clear_lfst at
+        # fsm='translated' (SQStoreCL fires clear_lfst via its CallerIfcCL).
+        # populate_lfst is fired by the parent's up_process (dispatch) via
+        # parent_ss_populate_lfst.  ssid=0 means no SSIT entry for this PC.
         s.pending_insert_store_ssid = 0
         # C4: non_spec flag for atomics/SC (Spec §1.13).  Computed in
         # insert_store Layer 1 from is_atomic; forwarded to sq_store.insert.
@@ -599,12 +630,19 @@ class LSQParentCL(Component):
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
                 # check_inst is a plain method (combinational SSIT+LFST read),
                 # NOT a CalleeIfcCL — called directly, returns 3-tuple
-                # (valid, ssid, producer_seq) per ADR 0024 D5 (N1 fix).
-                # The load only needs the producer_seq (for dependents setup);
-                # the ssid is used by insert_store → issue_store.
-                valid, _ssid, producer_seq = s.store_set.check_inst(pc)
+                # (valid, ssid, producer_sq_idx) per ADR 0024 D5 REVERSAL
+                # (3rd return is now sq_idx, was seqnum).  The load needs the
+                # producer_sq_idx (for set_dependent direct-index); the producer
+                # seqnum (recycle-guard tag) is snapshotted in up_process from
+                # sq[producer_sq_idx].seqnum (producer guaranteed alive: LFST
+                # valid ⟺ not translated).  The ssid is used by insert_store
+                # → populate_lfst at dispatch.
+                valid, _ssid, producer_sq_idx = s.store_set.check_inst(pc)
+                s.pending_insert_load_producer_sq_idx = (
+                    producer_sq_idx if valid else 0
+                )
                 s.pending_insert_load_producer_seq = (
-                    producer_seq if valid else 0
+                    0  # snapshot in up_process
                 )
                 s.pending_insert_load = True
                 s.pending_insert_load_seqnum = seqnum
@@ -661,15 +699,25 @@ class LSQParentCL(Component):
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
                 # check_inst is a plain method (combinational SSIT+LFST read),
                 # NOT a CalleeIfcCL — called directly, returns 3-tuple
-                # (valid, ssid, producer_seq) per ADR 0024 D5 (N1 fix).
-                valid, ssid, producer_seq = s.store_set.check_inst(pc)
-                s.pending_insert_store_producer_seq = (
-                    producer_seq if valid else 0
+                # (valid, ssid, producer_sq_idx) per ADR 0024 D5 REVERSAL
+                # (3rd return is now sq_idx, was seqnum).  The store needs its
+                # OWN ssid (for populate_lfst at dispatch + clear_lfst at
+                # translation); the producer_sq_idx is informational (stores
+                # don't stall on StoreSet predictions — only loads do).
+                valid, ssid, _producer_sq_idx = s.store_set.check_inst(pc)
+                # SQ entry's predicted_producer_seq is informational-only (not
+                # read by any mechanism); check_inst no longer returns a seqnum,
+                # so this stays 0.  The producer_sq_idx is captured for the SQ
+                # entry's predicted_producer_sq_idx field (debug).
+                s.pending_insert_store_producer_seq = 0
+                s.pending_insert_store_producer_sq_idx = (
+                    _producer_sq_idx if valid else 0
                 )
-                # ADR 0024 D5 (N1): store the SSID regardless of valid (even
-                # if LFST is not yet populated, the SSID is needed by
-                # issue_store when this store executes).  ssid=0 means no
-                # SSIT entry for this PC (no prediction possible).
+                # ADR 0024 D5 REVERSAL: store the SSID regardless of valid
+                # (the SSID is needed by clear_lfst at translation even if
+                # LFST is not currently populated — a prior same-SSID store
+                # may have populated it).  ssid=0 means no SSIT entry for this
+                # PC (no prediction possible → populate/clear skipped).
                 s.pending_insert_store_ssid = ssid
                 s.pending_insert_store = True
                 s.pending_insert_store_seqnum = seqnum
@@ -1077,12 +1125,19 @@ class LSQParentCL(Component):
                 s.pending_fence_complete_seqnum = 0
 
             # C3: Two-phase dependents setup — Cycle N+1 phase (Spec §1.13,
-            # ADR 0024 D3).  Runs BEFORE insert_load processing so the
-            # setup for the PREVIOUS insert completes in this cycle.  This
+            # ADR 0024 D3 + D5 REVERSAL).  Runs BEFORE insert_load processing so
+            # the setup for the PREVIOUS insert completes in this cycle.  This
             # runs AFTER LQCoreCL.up_process (constraint U(lq_core.up_process)
             # < U(up_process)), which has already processed the insert and
-            # reset pending_producers=0 for entry reuse safety.  Here we
-            # set pending_producers=1 + dependents bit on the producer SQ.
+            # reset pending_producers=0 for entry reuse safety.
+            #
+            # ADR 0024 D5 REVERSAL: set_dependent now direct-indexes the producer
+            # SQ entry by producer_sq_idx (tagged by producer_seqnum for recycle-
+            # guard) and returns True ONLY if the producer is still in-flight
+            # (valid + seqnum matches + NOT eff_addr_valid — dispatched but not
+            # yet translated).  pending_producers=1 is set on the LQ entry ONLY
+            # when set_dependent returns True; otherwise the load proceeds via
+            # forward_query + waiting_sq_idx (ADR 0027) for post-translation RAW.
             #
             # R15/R26 fix: uses CalleeIfcCL methods (parent_sq_set_dependent,
             # parent_lq_set_pending_producers) instead of directly writing
@@ -1090,15 +1145,24 @@ class LSQParentCL(Component):
             # @update_ff (1-cycle delay; safe because load needs DTLB
             # translation before reaching load_translated).
             if s.pending_insert_load_dependents_setup:
-                producer_seq = s.pending_insert_load_dependents_producer_seq
+                producer_sq_idx = (
+                    s.pending_insert_load_dependents_producer_sq_idx
+                )
+                producer_seqnum = s.pending_insert_load_dependents_producer_seq
                 lq_idx = s.pending_insert_load_dependents_lq_idx
-                # CAM search SQ + set dependents bit (delegated to SQStoreCL)
-                s.parent_sq_set_dependent(producer_seq, lq_idx)
-                # Set pending_producers=1 on the LQ entry (after LQCoreCL
-                # insert handler reset it to 0 in this cycle).
-                s.parent_lq_set_pending_producers(lq_idx, 1)
+                # Direct-index SQ + in-flight check (delegated to SQStoreCL).
+                # Returns True only if producer still in-flight (not translated).
+                should_set = s.parent_sq_set_dependent(
+                    producer_sq_idx, producer_seqnum, lq_idx
+                )
+                # Set pending_producers=1 on the LQ entry ONLY when the
+                # producer is still in-flight (after LQCoreCL insert handler
+                # reset it to 0 in this cycle).
+                if should_set:
+                    s.parent_lq_set_pending_producers(lq_idx, 1)
                 s.pending_insert_load_dependents_setup = False
                 s.pending_insert_load_dependents_lq_idx = 0
+                s.pending_insert_load_dependents_producer_sq_idx = 0
                 s.pending_insert_load_dependents_producer_seq = 0
 
             # ADR 0024 Decision 1: Process insert_load — forward to LQCoreCL.insert
@@ -1131,11 +1195,30 @@ class LSQParentCL(Component):
                     sq_head=sq_head,
                     is_atomic=s.pending_insert_load_is_atomic,  # H4: ADR 0024 D3
                 )
-                # C2: Persist StoreSet predicted_producer_seq on the LQ entry
-                # (set combinationally by check_inst in insert_load Layer 1).
+                # C2 + ADR 0024 D5 REVERSAL: Persist StoreSet predicted producer
+                # on the LQ entry.  predicted_producer_sq_idx is from check_inst
+                # (combinational, set in insert_load Layer 1).  predicted_producer_seq
+                # (the seqnum tag for set_dependent's recycle-guard) is snapshotted
+                # HERE from sq[producer_sq_idx].seqnum — at dispatch the producer is
+                # guaranteed alive (LFST valid ⟺ not translated), and one cycle
+                # later (Cycle N) the slot is still alive (translation doesn't free
+                # it).  Capturing the seqnum now (vs Cycle N+1) avoids the
+                # commit+reuse race that could recycle the sq_idx slot by N+1.
+                producer_sq_idx = s.pending_insert_load_producer_sq_idx
+                producer_seqnum = 0
+                if producer_sq_idx != 0:
+                    producer_entry = s.sq_store.state_sq[producer_sq_idx]
+                    if (
+                        producer_entry["valid"]
+                        and not producer_entry["eff_addr_valid"]
+                    ):
+                        producer_seqnum = producer_entry["seqnum"]
+                s.lq_core.state_lq[s.pending_insert_load_lq_idx][
+                    "predicted_producer_sq_idx"
+                ] = producer_sq_idx
                 s.lq_core.state_lq[s.pending_insert_load_lq_idx][
                     "predicted_producer_seq"
-                ] = s.pending_insert_load_producer_seq
+                ] = producer_seqnum
                 # N2 (ADR 0024 D6): Set decode info (size, is_lr) at insert
                 # time, NOT execute time.  Direct write (like
                 # predicted_producer_seq above) so the value is available
@@ -1169,16 +1252,21 @@ class LSQParentCL(Component):
                 # C3: Buffer dependents setup for Cycle N+1 (two-phase
                 # pattern).  LQCoreCL's insert handler resets
                 # pending_producers=0 for entry reuse safety; the parent
-                # sets pending_producers=1 + dependents bit in Cycle N+1
-                # AFTER the reset (guaranteed by U(lq_core.up_process)
-                # < U(up_process) constraint).
-                if s.pending_insert_load_producer_seq != 0:
+                # calls set_dependent (in-flight check) + conditionally sets
+                # pending_producers=1 in Cycle N+1 AFTER the reset (guaranteed
+                # by U(lq_core.up_process) < U(up_process) constraint).  The
+                # producer_seqnum tag is snapshotted above (Cycle N, not N+1)
+                # to avoid the commit+reuse race on the sq_idx slot.
+                if producer_sq_idx != 0 and producer_seqnum != 0:
                     s.pending_insert_load_dependents_setup = True
                     s.pending_insert_load_dependents_lq_idx = (
                         s.pending_insert_load_lq_idx
                     )
+                    s.pending_insert_load_dependents_producer_sq_idx = (
+                        producer_sq_idx
+                    )
                     s.pending_insert_load_dependents_producer_seq = (
-                        s.pending_insert_load_producer_seq
+                        producer_seqnum
                     )
                 s.pending_insert_load_processed = True
 
@@ -1222,6 +1310,21 @@ class LSQParentCL(Component):
                 s.sq_store.state_sq[s.pending_insert_store_sq_idx][
                     "is_fence_store"
                 ] = s.pending_insert_store_is_fence_store  # ADR 0029
+                # ADR 0024 D5 REVERSAL (Part 2): fire populate_lfst at dispatch.
+                # The SQ entry is now allocated (sq_store.insert above) with
+                # sq_idx + seqnum.  populate_lfst buffers to
+                # StoreSetCL.pending_populate_*, committed by StoreSetCL.up_commit
+                # @update_ff next cycle (LFST[ssid] = sq_idx, storeList[sq_idx]
+                # = (seqnum, ssid)).  Skip when ssid == 0 (no SSIT entry for
+                # this PC → no prediction possible).  This is the missing
+                # dispatch-time populate that replaces the removed
+                # up_once_store_executed → issue_store firing at fsm='executed'.
+                if s.pending_insert_store_ssid != 0:
+                    s.parent_ss_populate_lfst(
+                        s.pending_insert_store_seqnum,
+                        s.pending_insert_store_ssid,
+                        s.pending_insert_store_sq_idx,
+                    )
                 s.pending_insert_store_processed = True
 
             # Process execute_load: fill execute-time fields + DTLB translation

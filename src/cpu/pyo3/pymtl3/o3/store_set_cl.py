@@ -6,7 +6,7 @@ SSIT/LFST/storeList/clear-counter predictor logic (extracted from the
 deleted mem_dep_unit_cl.py). LSQ-private — no CallerIfcCL outputs.
 
 5-Layer Design Pattern (pymtl3-modeling skill):
-  Layer 1: CalleeIfcCL methods (violation, issue_store, squash) → pending_*
+  Layer 1: CalleeIfcCL methods (violation, populate_lfst, clear_lfst, squash) → pending_*
   Layer 5: @update_ff up_commit — commits pending_* → state_*
   Plain method: check_inst (combinational SSIT+LFST read, returns tuple)
 
@@ -17,6 +17,15 @@ CalleeIfcCL method bodies (insert_load/insert_store) where R26 does not
 statically traverse.  Leaving it as a plain method avoids the CallerIfcCL
 wiring overhead for a call site that R26 doesn't flag.  The parent calls
 s.store_set.check_inst(pc) directly.  Spec §1.1: combinational (same-cycle).
+
+ADR 0024 D5 REVERSAL (2026-08-05, plan-set-iq-deadlock-sh):
+  LFST is now keyed by `sq_idx` (was `seqnum`), populated at dispatch
+  (`populate_lfst`, replaces `issue_store` at fsm='executed'), and cleared
+  at store address translation (`clear_lfst`).  Invariant restored:
+  *LFST valid ⟺ store dispatched but not yet translated.*  seqnum is
+  RETAINED as a tag for identity/recycle-guard and squash ordering; the
+  LQ entry carries (producer_sq_idx, producer_seqnum).  storeList is
+  direct-indexed by sq_idx (CAM-free clear).
 """
 
 import os
@@ -40,11 +49,12 @@ from .params import O3Params as P
 class StoreSetCL(Component):
     """StoreSet predictor CL (Spec: StoreSetCL_SubBlock_Spec.md).
 
-    Owns the SSIT (PC→SSID), LFST (SSID→seqnum), storeList (seqnum→ssid),
+    Owns the SSIT (PC→SSID), LFST (SSID→sq_idx), storeList (sq_idx→seqnum/ssid),
     and clear-counter. Queried at dispatch via check_inst (combinational),
-    trained on violation, updated on store issue, squashed on LSQ squash.
+    trained on violation, populated at dispatch, cleared at translation,
+    squashed on LSQ squash.
 
-    Layer 1: violation/issue_store/squash CalleeIfcCL → pending_*
+    Layer 1: violation/populate_lfst/clear_lfst/squash CalleeIfcCL → pending_*
     Layer 5: up_commit @update_ff — commits pending_* → state_*
     """
 
@@ -110,11 +120,18 @@ class StoreSetCL(Component):
         s.state_SSIT_valid = _make_ssit_valid()
         s.state_SSIT_ssid = _make_ssit_ssid()
 
-        # LFST (Spec §2.2): SSID → store seqnum (direct-indexed)
+        # LFST (Spec §2.2): SSID → producer SQ entry index (direct-indexed).
+        # ADR 0024 D5 REVERSAL: LFST[ssid] now stores the producer's sq_idx
+        # (was producer seqnum).  seqnum is retained as a tag on the LQ entry
+        # for recycle-guard + squash ordering, NOT in the LFST.
         s.state_LFST = _make_lfst()
         s.state_validLFST = _make_lfst_valid()
 
-        # storeList (Spec §2.3): seqnum → ssid (pre-allocated arrays, R24/R23 fix)
+        # storeList (Spec §2.3): direct-indexed by sq_idx (CAM-free clear).
+        # ADR 0024 D5 REVERSAL: storeList[sq_idx] tracks (seqnum, ssid) for
+        # the store allocated at sq_idx.  Invalidated on clear_lfst (store
+        # translated) or squash (seqnum > squashed_num).  Each sq_idx maps to
+        # at most one live entry (SQ slot is unique per in-flight store).
         s.state_storeList_valid = _make_storeList_valid()
         s.state_storeList_seqnum = _make_storeList_seqnum()
         s.state_storeList_ssid = _make_storeList_ssid()
@@ -131,10 +148,20 @@ class StoreSetCL(Component):
         s.pending_violation_store_pc = 0
         s.pending_violation_load_pc = 0
 
-        # pending_issue: buffered issue_store request
-        s.pending_issue_valid = False
-        s.pending_issue_seqnum = 0
-        s.pending_issue_ssid = 0
+        # pending_populate: buffered populate_lfst request (ADR 0024 D5
+        # REVERSAL: replaces pending_issue_*).  Fired at dispatch by the
+        # parent's up_process (via parent_ss_populate_lfst CallerIfcCL).
+        s.pending_populate_valid = False
+        s.pending_populate_seqnum = 0
+        s.pending_populate_ssid = 0
+        s.pending_populate_sq_idx = 0
+
+        # pending_clear: buffered clear_lfst request (ADR 0024 D5 REVERSAL).
+        # Fired at fsm='translated' by SQStoreCL.up_process (via sq_store's
+        # clear_lfst CallerIfcCL wired to this CalleeIfcCL).
+        s.pending_clear_valid = False
+        s.pending_clear_ssid = 0
+        s.pending_clear_sq_idx = 0
 
         # pending_squash: buffered squash request
         s.pending_squash_valid = False
@@ -158,29 +185,35 @@ class StoreSetCL(Component):
             return (False, 0)
 
         def _lfst_lookup(ssid):
-            """Combinational LFST read. Returns (valid, sn). Spec §2.2."""
+            """Combinational LFST read. Returns (valid, sq_idx). Spec §2.2.
+
+            ADR 0024 D5 REVERSAL: LFST[ssid] stores the producer's sq_idx
+            (was seqnum).  check_inst returns sq_idx as the 3rd tuple element.
+            """
             if s.state_validLFST[ssid]:
                 return (True, s.state_LFST[ssid])
             return (False, 0)
 
         def _calc_ssid(pc):
             """Compute a fresh SSID for violation training. Spec §2.2."""
-            return ((pc ^ (pc >> 10)) % s.cfg_LFSTSize)
+            return (pc ^ (pc >> 10)) % s.cfg_LFSTSize
 
         # -------------------------------------------------------------------
         # Plain method: check_inst (Spec §1.1, §3.1)
-        # Combinational SSIT+LFST read. Returns (valid, ssid, producer_seqnum)
-        # 3-tuple per ADR 0024 Decision 5 (N1 fix, 2026-07-08).
+        # Combinational SSIT+LFST read. Returns (valid, ssid, producer_sq_idx)
+        # 3-tuple (ADR 0024 D5 REVERSAL: 3rd return is now sq_idx, was seqnum).
         #
         # Return value semantics:
         #   - SSIT invalid:                    (False, 0, 0)         — no prediction
         #   - SSIT valid, LFST invalid:        (False, ssid, 0)      — ssid returned so
         #                                                              parent can store on SQ entry
-        #   - SSIT valid, LFST valid:          (True, ssid, sn)      — active prediction
+        #   - SSIT valid, LFST valid:          (True, ssid, sq_idx)  — active prediction
         #
         # The ssid is returned even when LFST is invalid so the parent can store
-        # it on the SQ entry at insert_store time.  When the store later executes,
-        # the parent fires issue_store(seqnum, ssid) to populate LFST.
+        # it on the SQ entry at insert_store time (for clear_lfst at translation).
+        # The producer's seqnum (needed as a recycle-guard tag for set_dependent)
+        # is NOT returned here; the parent reads it from sq[sq_idx].seqnum at
+        # dispatch time (producer is guaranteed alive: LFST valid ⟺ not translated).
         #
         # Plain method (not CalleeIfcCL): called from inside nested
         # factory-function CalleeIfcCL method bodies (insert_load/
@@ -189,16 +222,17 @@ class StoreSetCL(Component):
         # directly to get the prediction same-cycle.
         # -------------------------------------------------------------------
         def _check_inst(pc):
-            """Combinational SSIT+LFST read. Spec §3.1, ADR 0024 D5."""
+            """Combinational SSIT+LFST read. Spec §3.1, ADR 0024 D5 REVERSAL."""
             valid, ssid = _ssit_lookup(pc)
             if not valid:
                 return (False, 0, 0)
-            lfst_valid, sn = _lfst_lookup(ssid)
+            lfst_valid, sq_idx = _lfst_lookup(ssid)
             if not lfst_valid:
-                # SSIT valid but LFST not yet populated (issue_store not called).
-                # Return ssid so parent can store it on SQ entry for later use.
+                # SSIT valid but LFST not yet populated (no in-flight un-translated
+                # store for this SSID).  Return ssid so parent can store it on the
+                # SQ entry for clear_lfst at translation.
                 return (False, ssid, 0)
-            return (True, ssid, sn)
+            return (True, ssid, sq_idx)
 
         s.check_inst = _check_inst
         # Expose _ssit_idx for test/parent access (read SSIT entry by PC).
@@ -220,22 +254,54 @@ class StoreSetCL(Component):
         def _violation_rdy():
             return not s.pending_violation_valid
 
-        s.violation = CalleeIfcCL(method=_violation_method, rdy=_violation_rdy)  # cl_check: allow=R20
+        s.violation = CalleeIfcCL(
+            method=_violation_method, rdy=_violation_rdy
+        )  # cl_check: allow=R20
 
-        def _issue_store_method(seqnum, ssid=-1):
-            """Spec §3.3: record store issue. Buffers to pending_issue_*.
-            ssid is required (parent looks up ssid from SSIT at dispatch via
-            check_inst, stores it on the SQ entry, passes it back at issue).
-            """
-            if not s.pending_issue_valid:
-                s.pending_issue_seqnum = seqnum
-                s.pending_issue_ssid = ssid
-                s.pending_issue_valid = True
+        # ADR 0024 D5 REVERSAL: populate_lfst replaces issue_store.
+        # Fired at dispatch (insert_store) by the parent.  Sets LFST[ssid] =
+        # sq_idx (youngest store wins — matches gem5 insertStore).  Also adds
+        # (seqnum, ssid) to storeList[sq_idx] for squash recompute.  Overwrites
+        # any prior LFST[ssid] and storeList[sq_idx] (entry reuse safe — a
+        # prior store at this sq_idx was either cleared on translation or
+        # squashed, invalidating storeList[sq_idx]).
+        def _populate_lfst_method(seqnum, ssid, sq_idx):
+            """Spec §3.3 (revised): record store dispatch. Buffers to
+            pending_populate_*.  ssid=0 means no SSIT entry — caller skips."""
+            if not s.pending_populate_valid:
+                s.pending_populate_seqnum = seqnum
+                s.pending_populate_ssid = ssid
+                s.pending_populate_sq_idx = sq_idx
+                s.pending_populate_valid = True
 
-        def _issue_store_rdy():
-            return not s.pending_issue_valid
+        def _populate_lfst_rdy():
+            return not s.pending_populate_valid
 
-        s.issue_store = CalleeIfcCL(method=_issue_store_method, rdy=_issue_store_rdy)  # cl_check: allow=R20
+        s.populate_lfst = CalleeIfcCL(
+            method=_populate_lfst_method, rdy=_populate_lfst_rdy
+        )  # cl_check: allow=R20
+
+        # ADR 0024 D5 REVERSAL: clear_lfst — fired at store address translation
+        # (fsm='translated').  Invalidates LFST[ssid] (guard: LFST[ssid] ==
+        # sq_idx, so a younger same-SSID store's entry isn't wrongly cleared)
+        # and removes the storeList[sq_idx] entry (so squash recompute only
+        # sees un-translated stores).  Matches gem5's issued() minus the
+        # LFST recompute (omitted per plan — a missed prediction is recovered
+        # by forward_query + waiting_sq_idx, not a correctness issue).
+        def _clear_lfst_method(ssid, sq_idx):
+            """Spec §3.3 (revised): record store translation. Buffers to
+            pending_clear_*."""
+            if not s.pending_clear_valid:
+                s.pending_clear_ssid = ssid
+                s.pending_clear_sq_idx = sq_idx
+                s.pending_clear_valid = True
+
+        def _clear_lfst_rdy():
+            return not s.pending_clear_valid
+
+        s.clear_lfst = CalleeIfcCL(
+            method=_clear_lfst_method, rdy=_clear_lfst_rdy
+        )  # cl_check: allow=R20
 
         def _squash_method(squashed_num, tid):
             """Spec §3.4: invalidate younger stores. Buffers to pending_squash_*."""
@@ -247,7 +313,9 @@ class StoreSetCL(Component):
         def _squash_rdy():
             return not s.pending_squash_valid
 
-        s.squash = CalleeIfcCL(method=_squash_method, rdy=_squash_rdy)  # cl_check: allow=R20
+        s.squash = CalleeIfcCL(
+            method=_squash_method, rdy=_squash_rdy
+        )  # cl_check: allow=R20
 
         # -------------------------------------------------------------------
         # Constraints: CalleeIfcCL methods write pending_* before @update_ff.
@@ -276,9 +344,13 @@ class StoreSetCL(Component):
                 s.pending_violation_valid = False
                 s.pending_violation_store_pc = 0
                 s.pending_violation_load_pc = 0
-                s.pending_issue_valid = False
-                s.pending_issue_seqnum = 0
-                s.pending_issue_ssid = 0
+                s.pending_populate_valid = False
+                s.pending_populate_seqnum = 0
+                s.pending_populate_ssid = 0
+                s.pending_populate_sq_idx = 0
+                s.pending_clear_valid = False
+                s.pending_clear_ssid = 0
+                s.pending_clear_sq_idx = 0
                 s.pending_squash_valid = False
                 s.pending_squash_num = 0
                 s.pending_squash_tid = 0
@@ -333,33 +405,61 @@ class StoreSetCL(Component):
                     s.pending_violation_valid = False
 
                 # -----------------------------------------------------------
-                # 2. Apply issue_store (Spec §3.3)
+                # 2. Apply populate_lfst (Spec §3.3 revised — dispatch-time)
+                # ADR 0024 D5 REVERSAL: LFST[ssid] = sq_idx (was seqnum).
+                # storeList is direct-indexed by sq_idx (no slot search).
                 # -----------------------------------------------------------
-                if s.pending_issue_valid:
-                    seqnum = s.pending_issue_seqnum
-                    ssid = s.pending_issue_ssid
-                    # Add to storeList: find first empty slot (R24 fix)
-                    for i in range(s.cfg_sq_size):
-                        if not s.state_storeList_valid[i]:
-                            s.state_storeList_valid[i] = True
-                            s.state_storeList_seqnum[i] = seqnum
-                            s.state_storeList_ssid[i] = ssid
-                            break
-                    # Update LFST: this store is the latest-issued for ssid
+                if s.pending_populate_valid:
+                    seqnum = s.pending_populate_seqnum
+                    ssid = s.pending_populate_ssid
+                    sq_idx = s.pending_populate_sq_idx
+                    # Direct-index storeList by sq_idx (each SQ slot is unique
+                    # per in-flight store).  Overwrites prior entry (entry
+                    # reuse: prior store was cleared/squashed → valid=False).
+                    s.state_storeList_valid[sq_idx] = True
+                    s.state_storeList_seqnum[sq_idx] = seqnum
+                    s.state_storeList_ssid[sq_idx] = ssid
+                    # Update LFST: this store is the youngest in-flight store
+                    # for ssid (youngest wins — matches gem5 insertStore).
                     if ssid >= 0:
-                        s.state_LFST[ssid] = seqnum
+                        s.state_LFST[ssid] = sq_idx
                         s.state_validLFST[ssid] = True
-                    s.pending_issue_valid = False
+                    s.pending_populate_valid = False
 
                 # -----------------------------------------------------------
-                # 3. Apply squash (Spec §3.4)
-                # Walk storeList, invalidate entries with seqnum > squashed_num.
-                # For affected SSIDs, recompute LFST = max surviving seqnum
-                # (or invalidate if no survivors).
+                # 3. Apply clear_lfst (Spec §3.3 revised — translation-time)
+                # ADR 0024 D5 REVERSAL: invalidate LFST + remove storeList
+                # entry when the store translates (PA known).  Guard prevents
+                # wrongly clearing a younger same-SSID store's LFST entry.
+                # -----------------------------------------------------------
+                if s.pending_clear_valid:
+                    ssid = s.pending_clear_ssid
+                    sq_idx = s.pending_clear_sq_idx
+                    # Remove storeList entry (store translated → no longer a
+                    # candidate for squash recompute).  Unconditional: the
+                    # store translated regardless of whether it's the current
+                    # LFST entry.
+                    s.state_storeList_valid[sq_idx] = False
+                    # Guard: only invalidate LFST if this sq_idx is still the
+                    # current LFST entry (a younger same-SSID store may have
+                    # overwritten LFST[ssid] since this store's dispatch).
+                    if (
+                        s.state_validLFST[ssid]
+                        and s.state_LFST[ssid] == sq_idx
+                    ):
+                        s.state_validLFST[ssid] = False
+                    s.pending_clear_valid = False
+
+                # -----------------------------------------------------------
+                # 4. Apply squash (Spec §3.4)
+                # Walk storeList (direct-indexed by sq_idx), invalidate entries
+                # with seqnum > squashed_num.  For affected SSIDs, recompute
+                # LFST[ssid] = sq_idx of the max-seqnum surviving store
+                # (seqnum drives ordering; sq_idx is what gets stored).
                 # -----------------------------------------------------------
                 if s.pending_squash_valid:
                     squashed_num = s.pending_squash_num
-                    # R24/R23 fix: pre-allocated tracking array instead of list+append
+                    # Track affected SSIDs (pre-allocated array, R24 fix)
                     removed_ssids_valid = [False] * s.cfg_LFSTSize
                     # Phase 1: Invalidate younger stores in-place, track affected SSIDs
                     for i in range(s.cfg_sq_size):
@@ -373,6 +473,7 @@ class StoreSetCL(Component):
                     for ssid in range(s.cfg_LFSTSize):
                         if removed_ssids_valid[ssid]:
                             max_sn = 0
+                            max_sq_idx = 0
                             found = False
                             for j in range(s.cfg_sq_size):
                                 if s.state_storeList_valid[j]:
@@ -380,9 +481,10 @@ class StoreSetCL(Component):
                                         sn = s.state_storeList_seqnum[j]
                                         if (not found) or (sn > max_sn):
                                             max_sn = sn
+                                            max_sq_idx = j
                                             found = True
                             if found:
-                                s.state_LFST[ssid] = max_sn
+                                s.state_LFST[ssid] = max_sq_idx
                                 s.state_validLFST[ssid] = True
                             else:
                                 s.state_validLFST[ssid] = False

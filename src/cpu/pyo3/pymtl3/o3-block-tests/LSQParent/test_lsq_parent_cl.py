@@ -1592,35 +1592,55 @@ class TestStoreSetIntegration:
         assert hasattr(dut.store_set, "state_clearCounter")
         # CalleeIfcCL methods exist (Spec §1.2-§1.4)
         assert hasattr(dut.store_set, "violation")
-        assert hasattr(dut.store_set, "issue_store")
+        # ADR 0024 D5 REVERSAL: populate_lfst replaces issue_store
+        assert hasattr(dut.store_set, "populate_lfst")
+        assert hasattr(dut.store_set, "clear_lfst")
         assert hasattr(dut.store_set, "squash")
         # Plain method check_inst exists (Spec §1.1)
         assert hasattr(dut.store_set, "check_inst")
 
     def test_insert_load_calls_check_inst(self):
         """insert_load calls store_set.check_inst(pc) at dispatch and
-        persists the predicted producer seqnum on the LQ entry (ADR 0024 D2).
+        persists the predicted producer on the LQ entry (ADR 0024 D2,
+        ADR 0024 D5 REVERSAL).
 
-        Flow: train StoreSet directly (violation + issue_store), then call
-        insert_load with the trained PC — predicted_producer_seq must be
-        nonzero on the LQ entry after the insert commits.
+        Flow: insert stores (so sq[producer_sq_idx] is valid for the parent
+        to recover producer_seqnum), train StoreSet directly (violation +
+        populate_lfst), then call insert_load with the trained PC —
+        predicted_producer_seq must be 5 (recovered from sq[sq_idx].seqnum)
+        on the LQ entry after the insert commits.
         """
         dut = make_lsq_parent()
-        # 1. Train StoreSet directly so check_inst returns a valid prediction.
-        #    violation(store_pc=0x8000, load_pc=0x4000) trains SSIT (both PCs
-        #    alias to SSIT index 0, SSID = _calc_ssid(0x4000) = 16).
+        # 1. Insert stores BEFORE SSIT training so no auto populate_lfst
+        #    fires (ssid=0 when SSIT untrained).  A dummy store at sq_idx=0
+        #    pushes the producer to sq_idx=1 (parent treats sq_idx=0 as
+        #    "no prediction" — the if producer_sq_idx != 0 guard).
+        #    NOTE: insert_store uses a single-slot pending buffer; a sim_tick
+        #    is needed between calls so state_sq_alloc increments.
+        dut.insert_store(seqnum=1, tid=0, pc=0x9999, mem_size=4)  # sq_idx=0
+        dut.sim_tick()
+        dut.sim_tick()  # dummy insert commits, state_sq_alloc→1
+        dut.insert_store(seqnum=5, tid=0, pc=0x8000, mem_size=4)  # sq_idx=1
+        dut.sim_tick()
+        dut.sim_tick()  # producer insert commits
+        # 2. Train StoreSet directly so check_inst returns a valid prediction.
+        #    violation(store_pc=0x8000, load_pc=0x4000) trains SSIT.
         dut.store_set.violation(0x8000, 0x4000)
         dut.sim_tick()  # up_commit trains SSIT
-        #    issue_store(seqnum=5, ssid=16) sets LFST[16] = 5.
-        dut.store_set.issue_store(5, 16)
-        dut.sim_tick()  # up_commit sets LFST[16]=5
-        # 2. Sanity: check_inst(0x4000) now returns (True, ssid, 5)
+        #    populate_lfst(seqnum=5, ssid, sq_idx=1) sets LFST[ssid] = 1.
+        #    ADR 0024 D5 REVERSAL: 3rd arg is sq_idx (was seqnum).
+        ssid = dut.store_set.state_SSIT_ssid[dut.store_set._ssit_idx(0x4000)]
+        dut.store_set.populate_lfst(seqnum=5, ssid=ssid, sq_idx=1)
+        dut.sim_tick()  # up_commit sets LFST[ssid]=1
+        # 3. Sanity: check_inst(0x4000) now returns (True, ssid, 1)
+        #    ADR 0024 D5 REVERSAL: 3rd return is sq_idx, not seqnum.
         valid, _ssid, sn = dut.store_set.check_inst(0x4000)
         assert valid is True
-        assert sn == 5
-        # 3. insert_load with the trained PC — check_inst is called in the
+        assert sn == 1  # sq_idx=1 (ADR 0024 D5 REVERSAL)
+        # 4. insert_load with the trained PC — check_inst is called in the
         #    CalleeIfcCL method (Layer 1) and the result is persisted on the
-        #    LQ entry by up_process (Layer 4).
+        #    LQ entry by up_process (Layer 4).  The parent recovers
+        #    producer_seqnum from sq[1].seqnum (=5).
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x4000)
         dut.sim_tick()  # up_process forwards insert + writes predicted_producer_seq
         dut.sim_tick()  # LQCoreCL up_process commits insert fields
@@ -1680,8 +1700,9 @@ class TestDependentLoadsIntegration:
 
     The parent wires s.sq_store.dependents_broadcast //= s.lq_core.dependents_update.
     At insert_load, if StoreSet predicts a producer (check_inst returns valid=True,
-    producer_seq=X), the parent:
-      1. CAM searches the SQ for the entry with seqnum == producer_seq
+    producer_sq_idx=X), the parent:
+      1. Direct-indexes the SQ at producer_sq_idx (ADR 0024 D5 REVERSAL: was
+         CAM scan by seqnum) via set_dependent
       2. Sets dependents[lq_idx] = True on that SQ entry
       3. Sets pending_producers = 1 on the LQ entry
 
@@ -1689,15 +1710,18 @@ class TestDependentLoadsIntegration:
     pending_producers on squashed LQ entries (entry reuse safety).
     """
 
-    def _train_store_set(self, dut, store_pc, load_pc, store_seqnum):
-        """Train StoreSet so check_inst(load_pc) returns (True, store_seqnum)."""
+    def _train_store_set(self, dut, store_pc, load_pc, store_seqnum, sq_idx):
+        """Train StoreSet so check_inst(load_pc) returns (True, ssid, sq_idx).
+        ADR 0024 D5 REVERSAL: 3rd return is sq_idx (was seqnum)."""
         dut.store_set.violation(store_pc, load_pc)
         dut.sim_tick()  # up_commit trains SSIT
-        # issue_store needs the SSID; read it from the SSIT entry for load_pc
+        # populate_lfst needs the SSID; read it from the SSIT entry for load_pc
         ssit_idx = dut.store_set._ssit_idx(load_pc)
         ssid = dut.store_set.state_SSIT_ssid[ssit_idx]
-        dut.store_set.issue_store(store_seqnum, ssid)
-        dut.sim_tick()  # up_commit sets LFST[ssid]=store_seqnum
+        dut.store_set.populate_lfst(
+            seqnum=store_seqnum, ssid=ssid, sq_idx=sq_idx
+        )
+        dut.sim_tick()  # up_commit sets LFST[ssid]=sq_idx
 
     def test_dependents_broadcast_wired_to_dependents_update(self):
         """Parent wires sq_store.dependents_broadcast //= lq_core.dependents_update
@@ -1718,14 +1742,19 @@ class TestDependentLoadsIntegration:
         """When StoreSet predicts a producer at insert_load, the parent sets
         pending_producers=1 on the LQ entry (after the insert commits)."""
         dut = make_lsq_parent()
-        # 1. Insert a store (seqnum=5) — this is the predicted producer
-        dut.insert_store(seqnum=5, tid=0, pc=0x8000, mem_size=4)
+        # 1. Insert stores: dummy at sq_idx=0 (parent treats sq_idx=0 as
+        #    "no prediction"), producer at sq_idx=1 (seqnum=5).
+        dut.insert_store(seqnum=1, tid=0, pc=0x9999, mem_size=4)  # sq_idx=0
         dut.sim_tick()
-        dut.sim_tick()  # insert commits
-        # 2. Train StoreSet: check_inst(load_pc=0x4000) -> (True, ssid, 5)
-        self._train_store_set(dut, 0x8000, 0x4000, 5)
+        dut.sim_tick()  # dummy insert commits, state_sq_alloc→1
+        dut.insert_store(seqnum=5, tid=0, pc=0x8000, mem_size=4)  # sq_idx=1
+        dut.sim_tick()
+        dut.sim_tick()  # producer insert commits
+        # 2. Train StoreSet: check_inst(load_pc=0x4000) -> (True, ssid, 1)
+        #    ADR 0024 D5 REVERSAL: 3rd return is sq_idx, not seqnum.
+        self._train_store_set(dut, 0x8000, 0x4000, 5, sq_idx=1)
         valid, _ssid, sn = dut.store_set.check_inst(0x4000)
-        assert valid and sn == 5, f"StoreSet training failed: ({valid}, {sn})"
+        assert valid and sn == 1, f"StoreSet training failed: ({valid}, {sn})"
         # 3. Insert a load with the trained PC
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x4000)
         dut.sim_tick()  # parent forwards insert + buffers dependents setup
@@ -1740,24 +1769,28 @@ class TestDependentLoadsIntegration:
         )
 
     def test_insert_load_sets_dependents_bit_on_producer_sq_entry(self):
-        """When StoreSet predicts a producer, the parent CAM searches the SQ
-        for the producer's seqnum and sets dependents[lq_idx]=True."""
+        """When StoreSet predicts a producer, the parent direct-indexes the SQ
+        at producer_sq_idx and sets dependents[lq_idx]=True (ADR 0024 D5
+        REVERSAL: was CAM scan by seqnum)."""
         dut = make_lsq_parent()
-        # 1. Insert a store (seqnum=5) at sq_idx=0
-        dut.insert_store(seqnum=5, tid=0, pc=0x8000, mem_size=4)
+        # 1. Insert stores: dummy at sq_idx=0, producer at sq_idx=1 (seqnum=5)
+        dut.insert_store(seqnum=1, tid=0, pc=0x9999, mem_size=4)  # sq_idx=0
+        dut.sim_tick()
+        dut.sim_tick()  # dummy insert commits, state_sq_alloc→1
+        dut.insert_store(seqnum=5, tid=0, pc=0x8000, mem_size=4)  # sq_idx=1
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.sq_store.state_sq[0]["valid"] is True
-        assert dut.sq_store.state_sq[0]["seqnum"] == 5
+        assert dut.sq_store.state_sq[1]["valid"] is True
+        assert dut.sq_store.state_sq[1]["seqnum"] == 5
         # 2. Train StoreSet
-        self._train_store_set(dut, 0x8000, 0x4000, 5)
-        # 3. Insert a load — parent should set dependents[lq_idx] on SQ entry 0
+        self._train_store_set(dut, 0x8000, 0x4000, 5, sq_idx=1)
+        # 3. Insert a load — parent should set dependents[lq_idx] on SQ entry 1
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x4000)
         dut.sim_tick()
         dut.sim_tick()
         assert (
-            dut.sq_store.state_sq[0]["dependents"][lq_idx] is True
-        ), f"dependents[{lq_idx}] should be True on SQ entry 0 (producer)"
+            dut.sq_store.state_sq[1]["dependents"][lq_idx] is True
+        ), f"dependents[{lq_idx}] should be True on SQ entry 1 (producer)"
 
     def test_insert_load_no_producer_leaves_pending_producers_zero(self):
         """When StoreSet has no prediction (check_inst returns valid=False),
@@ -1824,12 +1857,15 @@ class TestDependentLoadsIntegration:
         dut = make_lsq_parent()
         dcache_fired = []
         dut.dcache_load_pa_req.method = lambda req: dcache_fired.append(req)
-        # 1. Insert store (seqnum=5, the predicted producer)
-        dut.insert_store(seqnum=5, tid=0, pc=0x8000, mem_size=4)
+        # 1. Insert stores: dummy at sq_idx=0, producer at sq_idx=1 (seqnum=5)
+        dut.insert_store(seqnum=1, tid=0, pc=0x9999, mem_size=4)  # sq_idx=0
+        dut.sim_tick()
+        dut.sim_tick()  # dummy insert commits, state_sq_alloc→1
+        dut.insert_store(seqnum=5, tid=0, pc=0x8000, mem_size=4)  # sq_idx=1
         dut.sim_tick()
         dut.sim_tick()
-        # 2. Train StoreSet
-        self._train_store_set(dut, 0x8000, 0x4000, 5)
+        # 2. Train StoreSet (ADR 0024 D5 REVERSAL: sq_idx, not seqnum)
+        self._train_store_set(dut, 0x8000, 0x4000, 5, sq_idx=1)
         # 3. Insert load (seqnum=10, pc=0x4000) — parent sets pending_producers=1
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x4000, mem_size=4)
         dut.sim_tick()
@@ -1847,12 +1883,12 @@ class TestDependentLoadsIntegration:
             f"{dut.lq_core.state_lq[lq_idx]['fsm']}"
         )
         assert len(dcache_fired) == 0  # NO D-Cache request (gated)
-        # 5. Execute the store → SQ fsm='executed' → broadcast → un-stall
-        dut.execute_store_addr(0, vaddr=0x2000, tid=0)
-        dut.execute_store_data(0, data=0xCAFE, tid=0)
+        # 5. Execute the store at sq_idx=1 → SQ fsm='executed' → broadcast → un-stall
+        dut.execute_store_addr(1, vaddr=0x2000, tid=0)
+        dut.execute_store_data(1, data=0xCAFE, tid=0)
         dut.sim_tick()  # DTLB translate_req for store
         # SQ DTLB tag = [is_sq:1][is_frag1:1][idx:N] = (1<<(N+1))|sq_idx
-        sq_tag = (1 << (dut.cfg_tag_n + 1)) | 0
+        sq_tag = (1 << (dut.cfg_tag_n + 1)) | 1
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)  # DTLB response
         dut.sim_tick()  # set_phys_addr → SQ fsm='executed' → dependents_broadcast
         # The broadcast fires dependents_update → pending_producers=0 → un-stall
@@ -2881,19 +2917,22 @@ class TestStatusSignalsM2:
 
 
 class TestN1IssueStoreWiring:
-    """ADR 0024 Decision 5 (N1 fix): issue_store(seqnum, ssid) is fired
-    automatically by the parent when a store enters fsm='executed' — NOT
-    manually by tests.  This activates StoreSet prediction (LFST is populated)
-    and the C3 dependent-loads mechanism (check_inst returns valid producer).
+    """ADR 0024 Decision 5 (N1 fix, ADR 0024 D5 REVERSAL): populate_lfst(seqnum,
+    ssid, sq_idx) is fired automatically by the parent at store DISPATCH — NOT
+    at fsm='executed' as in the old issue_store mechanism.  This activates
+    StoreSet prediction (LFST is populated) and the C3 dependent-loads mechanism
+    (check_inst returns valid producer).  clear_lfst(ssid, sq_idx) fires at
+    fsm='translated' to invalidate the LFST entry (prediction window: dispatch
+    → translation).
 
-    These tests do NOT call dut.store_set.issue_store() directly.  They verify
-    the end-to-end flow: violation training → store executes → issue_store
+    These tests do NOT call dut.store_set.populate_lfst() directly.  They verify
+    the end-to-end flow: violation training → store dispatches → populate_lfst
     fires automatically → check_inst returns valid → C3 un-stalls.
     """
 
     def _train_via_violation_only(self, dut, store_pc, load_pc):
-        """Train StoreSet SSIT via violation only (no issue_store call).
-        After this, SSIT is valid but LFST is NOT (issue_store not yet called).
+        """Train StoreSet SSIT via violation only (no populate_lfst call).
+        After this, SSIT is valid but LFST is NOT (populate_lfst not yet called).
         Returns the SSID allocated for the (store_pc, load_pc) pair.
         """
         dut.store_set.violation(store_pc, load_pc)
@@ -2906,15 +2945,16 @@ class TestN1IssueStoreWiring:
         return ssid
 
     def test_check_inst_returns_3_tuple(self):
-        """N1: check_inst(pc) returns (valid, ssid, producer_seq) 3-tuple
+        """N1: check_inst(pc) returns (valid, ssid, producer_sq_idx) 3-tuple
         (was 2-tuple before ADR 0024 D5).  When no prediction exists, returns
-        (False, 0, 0).  When prediction exists, returns (True, ssid, sn).
+        (False, 0, 0).  When prediction exists, returns (True, ssid, sq_idx).
+        ADR 0024 D5 REVERSAL: 3rd return is sq_idx (was seqnum).
         """
         dut = make_lsq_parent()
         # Before any training: (False, 0, 0)
         result = dut.store_set.check_inst(0x4000)
         assert isinstance(result, tuple) and len(result) == 3, (
-            f"check_inst must return 3-tuple (valid, ssid, producer_seq), "
+            f"check_inst must return 3-tuple (valid, ssid, producer_sq_idx), "
             f"got {result}"
         )
         valid, ssid, sn = result
@@ -2925,9 +2965,9 @@ class TestN1IssueStoreWiring:
     def test_check_inst_returns_ssid_after_violation_only(self):
         """N1: After violation training (SSIT valid, LFST NOT valid),
         check_inst returns (False, ssid, 0) — ssid is non-zero but valid is
-        False because LFST is not yet populated (issue_store not yet called).
+        False because LFST is not yet populated (populate_lfst not yet called).
         The ssid is returned so the parent can store it on the SQ entry for
-        later use by issue_store.
+        later use by populate_lfst (at dispatch) and clear_lfst (at translation).
         """
         dut = make_lsq_parent()
         ssid = self._train_via_violation_only(dut, 0x8000, 0x4000)
@@ -2936,7 +2976,7 @@ class TestN1IssueStoreWiring:
         valid, ret_ssid, sn = dut.store_set.check_inst(0x4000)
         assert (
             valid is False
-        ), "valid should be False before issue_store (LFST not populated)"
+        ), "valid should be False before populate_lfst (LFST not populated)"
         assert ret_ssid == ssid, (
             f"ssid should be returned even when valid=False, got {ret_ssid}, "
             f"expected {ssid}"
@@ -2946,7 +2986,8 @@ class TestN1IssueStoreWiring:
     def test_sq_entry_has_ssid_field(self):
         """N1: SQ entry has an 'ssid' field (default 0), separate from
         predicted_producer_seq.  Set at insert_store from check_inst's ssid
-        return value.
+        return value.  Used by populate_lfst at dispatch and clear_lfst at
+        translation.
         """
         dut = make_lsq_parent()
         # No training — ssid stays 0
@@ -2977,42 +3018,39 @@ class TestN1IssueStoreWiring:
             f"got {entry['ssid']}"
         )
 
-    def test_issue_store_fires_when_store_executes(self):
-        """N1 (CORE): When a store enters fsm='executed', the parent
-        automatically fires issue_store(seqnum, ssid) via the store_executed
-        CallerIfcCL on SQStoreCL.  This populates LFST[ssid]=seqnum so
-        future check_inst calls return a valid producer.
+    def test_populate_lfst_fires_at_dispatch(self):
+        """N1 (CORE, ADR 0024 D5 REVERSAL): When a store is dispatched
+        (insert_store) with a trained PC, the parent automatically fires
+        populate_lfst(seqnum, ssid, sq_idx).  This populates LFST[ssid]=sq_idx
+        so future check_inst calls return a valid producer.
 
-        This test does NOT call dut.store_set.issue_store() — it verifies the
-        parent wiring end-to-end.
+        This test does NOT call dut.store_set.populate_lfst() — it verifies
+        the parent wiring end-to-end (populate_lfst fires at dispatch, NOT
+        at fsm='executed' as in the old issue_store mechanism).
         """
         dut = make_lsq_parent()
         # 1. Train SSIT via violation (store_pc=0x8000, load_pc=0x4000)
         ssid = self._train_via_violation_only(dut, 0x8000, 0x4000)
-        # 2. insert_store with the trained PC — ssid stored on SQ entry
-        sq_idx = dut.insert_store(seqnum=5, tid=0, pc=0x8000, mem_size=4)
+        # 2. Insert a dummy store at sq_idx=0 (pushes producer to sq_idx=1;
+        #    parent treats sq_idx=0 as "no prediction").
+        dut.insert_store(seqnum=1, tid=0, pc=0x9999, mem_size=4)  # sq_idx=0
         dut.sim_tick()
-        dut.sim_tick()  # insert commits
+        dut.sim_tick()  # dummy insert commits, state_sq_alloc→1
+        # 3. insert_store with the trained PC — parent auto-fires
+        #    populate_lfst at dispatch (ssid != 0 from check_inst).
+        sq_idx = dut.insert_store(seqnum=5, tid=0, pc=0x8000, mem_size=4)
+        dut.sim_tick()  # up_process processes insert, fires populate_lfst
+        dut.sim_tick()  # up_commit processes pending_populate → LFST populated
+        assert sq_idx == 1, f"producer should be at sq_idx=1, got {sq_idx}"
         assert dut.sq_store.state_sq[sq_idx]["ssid"] == ssid
-        # 3. Execute the store — triggers DTLB, then set_phys_addr → fsm='executed'
-        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
-        dut.execute_store_data(sq_idx, data=0xCAFE, tid=0)
-        dut.sim_tick()  # process execute_store + DTLB translate_req
-        sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, 0x2000, 0, False, 0)  # DTLB hit
-        dut.sim_tick()  # parent processes translate_result → set_phys_addr (buffered)
-        dut.sim_tick()  # sq_store processes set_phys_addr → fsm='executed' → store_executed fires
-        # 4. issue_store should have fired automatically (via store_executed
-        #    CallerIfcCL wired to store_set.issue_store).  The CallerIfcCL call
-        #    buffers to pending_issue_*; up_commit (@update_ff) processes it
-        #    in the NEXT tick.  Verify LFST is populated after the commit tick.
-        dut.sim_tick()  # up_commit processes pending_issue → LFST populated
+        # 4. populate_lfst should have fired automatically at dispatch.
+        #    LFST[ssid] = sq_idx (ADR 0024 D5 REVERSAL: was seqnum).
         assert dut.store_set.state_validLFST[ssid] is True, (
-            f"LFST[{ssid}] should be valid after store executes (issue_store "
+            f"LFST[{ssid}] should be valid after store dispatch (populate_lfst "
             f"should have fired automatically via parent wiring)"
         )
-        assert dut.store_set.state_LFST[ssid] == 5, (
-            f"LFST[{ssid}] should be 5 (the store's seqnum), got "
+        assert dut.store_set.state_LFST[ssid] == sq_idx, (
+            f"LFST[{ssid}] should be {sq_idx} (the store's sq_idx), got "
             f"{dut.store_set.state_LFST[ssid]}"
         )
         # 5. storeList should contain the entry (3 parallel arrays: R24/R23 fix)
@@ -3033,98 +3071,103 @@ class TestN1IssueStoreWiring:
         )
         assert sl_ssid[idx_5] == ssid
 
-    def test_check_inst_returns_valid_after_store_executes(self):
-        """N1 (END-TO-END): After violation training + store execution,
-        check_inst returns (True, ssid, producer_seq) — the prediction is
-        now active.  This is the key behavior that was DEAD before N1 fix.
+    def test_check_inst_returns_valid_after_store_dispatch(self):
+        """N1 (END-TO-END, ADR 0024 D5 REVERSAL): After violation training +
+        store dispatch, check_inst returns (True, ssid, producer_sq_idx) — the
+        prediction is now active.  This is the key behavior that was DEAD
+        before N1 fix (populate_lfst fires at dispatch, not at execution).
         """
         dut = make_lsq_parent()
         # 1. Train SSIT via violation
         ssid = self._train_via_violation_only(dut, 0x8000, 0x4000)
-        # 2. insert_store + execute → issue_store fires → LFST populated
-        sq_idx = dut.insert_store(seqnum=5, tid=0, pc=0x8000, mem_size=4)
+        # 2. insert_store → populate_lfst fires at dispatch → LFST populated
+        #    Use dummy at sq_idx=0 to push producer to sq_idx=1.
+        dut.insert_store(seqnum=1, tid=0, pc=0x9999, mem_size=4)  # sq_idx=0
         dut.sim_tick()
-        dut.sim_tick()  # insert commits
+        dut.sim_tick()  # dummy insert commits, state_sq_alloc→1
+        sq_idx = dut.insert_store(seqnum=5, tid=0, pc=0x8000, mem_size=4)
+        dut.sim_tick()  # up_process processes insert, fires populate_lfst
+        dut.sim_tick()  # up_commit processes pending_populate → LFST populated
+        # 3. check_inst on the load_pc should now return (True, ssid, sq_idx)
+        valid, ret_ssid, sn = dut.store_set.check_inst(0x4000)
+        assert valid is True, (
+            "check_inst should return valid=True after store dispatch "
+            "(populate_lfst should have populated LFST)"
+        )
+        assert ret_ssid == ssid
+        assert sn == sq_idx, f"producer sq_idx should be {sq_idx}, got {sn}"
+
+    def test_populate_lfst_fires_for_non_spec_then_clear_lfst_at_translation(
+        self,
+    ):
+        """N1 (ADR 0024 D5 REVERSAL): populate_lfst fires at dispatch for ALL
+        stores (including non_spec), populating LFST.  clear_lfst fires at
+        translation (fsm='translated') to invalidate LFST — the prediction
+        window is dispatch → translation, regardless of non_spec status.
+
+        Old mechanism: issue_store did NOT fire for non_spec stores before
+        commit (fsm stayed 'translated', never reaching 'executed').
+        New mechanism: populate_lfst fires at dispatch, clear_lfst at translation.
+        """
+        dut = make_lsq_parent()
+        # 1. Train SSIT via violation
+        ssid = self._train_via_violation_only(dut, 0x8000, 0x4000)
+        # 2. Insert dummy at sq_idx=0, then non_spec store at sq_idx=1
+        dut.insert_store(seqnum=1, tid=0, pc=0x9999, mem_size=4)  # sq_idx=0
+        dut.sim_tick()
+        dut.sim_tick()  # dummy insert commits, state_sq_alloc→1
+        sq_idx = dut.insert_store(
+            seqnum=5, tid=0, pc=0x8000, mem_size=4, is_atomic=True
+        )  # sq_idx=1, non_spec=True
+        dut.sim_tick()  # up_process processes insert, fires populate_lfst
+        dut.sim_tick()  # up_commit processes pending_populate → LFST populated
+        assert dut.sq_store.state_sq[sq_idx]["non_spec"] is True
+        # 3. populate_lfst should have fired at dispatch — LFST IS populated
+        assert (
+            dut.store_set.state_validLFST[ssid] is True
+        ), "populate_lfst should fire at dispatch for non_spec stores"
+        assert dut.store_set.state_LFST[ssid] == sq_idx
+        # 4. Execute + translate the store → clear_lfst fires at fsm='translated'
         dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
         dut.execute_store_data(sq_idx, data=0xCAFE, tid=0)
         dut.sim_tick()  # process execute_store
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)
         dut.sim_tick()  # parent processes translate_result → set_phys_addr (buffered)
-        dut.sim_tick()  # sq_store processes set_phys_addr → fsm='executed' → store_executed fires
-        dut.sim_tick()  # up_commit processes pending_issue → LFST populated
-        # 3. check_inst on the load_pc should now return (True, ssid, 5)
-        valid, ret_ssid, sn = dut.store_set.check_inst(0x4000)
-        assert valid is True, (
-            "check_inst should return valid=True after store executes "
-            "(issue_store should have populated LFST)"
-        )
-        assert ret_ssid == ssid
-        assert sn == 5, f"producer seqnum should be 5, got {sn}"
-
-    def test_issue_store_not_fired_for_non_spec_store_before_commit(self):
-        """N1: non_spec=True stores do NOT transition to fsm='executed' until
-        Commit sends nonSpecInstReady.  Therefore issue_store must NOT fire
-        for non-spec stores before commit.  Verify LFST is NOT populated.
-        """
-        dut = make_lsq_parent()
-        # 1. Train SSIT via violation
-        ssid = self._train_via_violation_only(dut, 0x8000, 0x4000)
-        # 2. insert_store with is_atomic=True (sets non_spec=True)
-        sq_idx = dut.insert_store(
-            seqnum=5, tid=0, pc=0x8000, mem_size=4, is_atomic=True
-        )
-        dut.sim_tick()
-        dut.sim_tick()  # insert commits
-        assert dut.sq_store.state_sq[sq_idx]["non_spec"] is True
-        # 3. Execute the store — fsm does NOT transition to 'executed'
-        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
-        dut.execute_store_data(sq_idx, data=0xCAFE, tid=0)
-        dut.sim_tick()  # process execute_store (stalls on non_spec)
-        sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, 0x2000, 0, False, 0)
-        dut.sim_tick()  # parent processes translate_result → set_phys_addr (buffered)
-        dut.sim_tick()  # sq_store processes set_phys_addr, but fsm stays 'translated' (non_spec)
-        dut.sim_tick()  # extra tick to confirm no issue_store
-        # 4. issue_store should NOT have fired — LFST not populated
+        dut.sim_tick()  # sq_store: fsm='translated' → clear_lfst fires
+        dut.sim_tick()  # up_commit processes pending_clear → LFST invalidated
+        # 5. clear_lfst should have fired — LFST IS invalidated
         assert (
             dut.store_set.state_validLFST[ssid] is False
-        ), "issue_store must NOT fire for non_spec store before commit"
-        # 5. Commit sends nonSpecInstReady → non_spec cleared → fsm='executed'
-        dut.nonSpecInstReady(seqnum=5)
-        dut.sim_tick()  # clear non_spec
-        dut.sim_tick()  # up_once_store_translated → fsm='executed' → issue_store fires
-        dut.sim_tick()  # up_commit processes pending_issue → LFST populated
-        assert (
-            dut.store_set.state_validLFST[ssid] is True
-        ), "issue_store should fire after non_spec cleared and store executes"
+        ), "clear_lfst should fire at translation, invalidating LFST"
 
-    def test_issue_store_one_shot_per_entry(self):
-        """N1: issue_store fires exactly once per SQ entry (one-shot gate,
-        like dependents_broadcast).  Verify LFST is not re-populated
-        spuriously on subsequent cycles.
+    def test_populate_lfst_fires_once_at_dispatch(self):
+        """N1 (ADR 0024 D5 REVERSAL): populate_lfst fires exactly once at
+        dispatch (insert_store).  Verify LFST and storeList are not
+        re-populated spuriously on subsequent cycles (no translation =
+        no clear_lfst = LFST stays stable).
         """
         dut = make_lsq_parent()
         ssid = self._train_via_violation_only(dut, 0x8000, 0x4000)
+        # Insert dummy at sq_idx=0, producer at sq_idx=1
+        dut.insert_store(seqnum=1, tid=0, pc=0x9999, mem_size=4)  # sq_idx=0
+        dut.sim_tick()
+        dut.sim_tick()  # dummy insert commits, state_sq_alloc→1
         sq_idx = dut.insert_store(seqnum=5, tid=0, pc=0x8000, mem_size=4)
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
-        dut.execute_store_data(sq_idx, data=0xCAFE, tid=0)
-        dut.sim_tick()
-        sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, 0x2000, 0, False, 0)
-        dut.sim_tick()  # parent processes translate_result → set_phys_addr (buffered)
-        dut.sim_tick()  # sq_store processes set_phys_addr → fsm='executed' → store_executed fires
-        dut.sim_tick()  # up_commit processes pending_issue → LFST populated
+        dut.sim_tick()  # up_process processes insert, fires populate_lfst
+        dut.sim_tick()  # up_commit processes pending_populate → LFST populated
         assert dut.store_set.state_validLFST[ssid] is True
-        # Capture storeList state (3 parallel arrays: R24/R23 fix)
+        # Capture LFST + storeList state (3 parallel arrays: R24/R23 fix)
+        lfst_after = (
+            dut.store_set.state_validLFST[ssid],
+            dut.store_set.state_LFST[ssid],
+        )
         storeList_after_first = (
             list(dut.store_set.state_storeList_valid),
             list(dut.store_set.state_storeList_seqnum),
             list(dut.store_set.state_storeList_ssid),
         )
-        # Advance several more cycles — issue_store should NOT fire again
+        # Advance several more cycles — populate_lfst should NOT fire again
         for _ in range(3):
             dut.sim_tick()
         storeList_now = (
@@ -3134,42 +3177,44 @@ class TestN1IssueStoreWiring:
         )
         assert (
             storeList_now == storeList_after_first
-        ), "storeList should not change after issue_store already fired"
+        ), "storeList should not change after populate_lfst already fired"
+        assert (
+            dut.store_set.state_validLFST[ssid] == lfst_after[0]
+            and dut.store_set.state_LFST[ssid] == lfst_after[1]
+        ), "LFST should not change without translation (no clear_lfst)"
 
-    def test_end_to_end_dependent_loads_unstall_via_n1(self):
-        """N1 (END-TO-END C3 ACTIVATION): Verify the full dependent-loads
-        mechanism works end-to-end WITHOUT manually calling issue_store.
+    def test_end_to_end_dependent_loads_setup_via_n1(self):
+        """N1 (END-TO-END C3 ACTIVATION, ADR 0024 D5 REVERSAL): Verify the
+        dependent-loads mechanism is set up end-to-end WITHOUT manually
+        calling populate_lfst.
 
         Flow:
         1. Train SSIT via violation (store_pc=0x8000, load_pc=0x4000)
-        2. Insert + execute the store → issue_store fires automatically
-           → LFST populated → check_inst(load_pc) returns (True, ssid, 5)
+        2. Insert the store → populate_lfst fires automatically at dispatch
+           → LFST populated → check_inst(load_pc) returns (True, ssid, sq_idx)
         3. Insert a load with load_pc → parent sets dependents bit on SQ entry
            + pending_producers=1 on LQ entry
-        4. Load stalls (fsm='stalled')
-        5. Store executes (already done in step 2) → dependents_broadcast fires
-           → pending_producers decremented to 0 → load un-stalls
 
-        This test is the TRUE end-to-end verification that N1 activates C3.
+        This test verifies that N1 activates C3 (populate_lfst at dispatch
+        makes the prediction active so the load's dependents are set up).
+        The store is NOT translated (LFST stays populated for check_inst).
         """
         dut = make_lsq_parent()
         # 1. Train SSIT via violation
         ssid = self._train_via_violation_only(dut, 0x8000, 0x4000)
-        # 2. Insert + execute the store → issue_store fires
+        # 2. Insert dummy at sq_idx=0, producer at sq_idx=1 → populate_lfst fires
+        dut.insert_store(seqnum=1, tid=0, pc=0x9999, mem_size=4)  # sq_idx=0
+        dut.sim_tick()
+        dut.sim_tick()  # dummy insert commits, state_sq_alloc→1
         sq_idx = dut.insert_store(seqnum=5, tid=0, pc=0x8000, mem_size=4)
-        dut.sim_tick()
-        dut.sim_tick()  # insert commits
-        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
-        dut.execute_store_data(sq_idx, data=0xCAFE, tid=0)
-        dut.sim_tick()
-        sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-        dut.translate_result(sq_tag, 0x2000, 0, False, 0)
-        dut.sim_tick()  # parent processes translate_result → set_phys_addr (buffered)
-        dut.sim_tick()  # sq_store processes set_phys_addr → fsm='executed' → store_executed fires
-        dut.sim_tick()  # up_commit processes pending_issue → LFST populated
-        # Verify prediction is now active
+        dut.sim_tick()  # up_process processes insert, fires populate_lfst
+        dut.sim_tick()  # up_commit processes pending_populate → LFST populated
+        # Verify prediction is now active (sn == sq_idx, not seqnum)
         valid, _, sn = dut.store_set.check_inst(0x4000)
-        assert valid and sn == 5, "StoreSet prediction should be active"
+        assert valid and sn == sq_idx, (
+            f"StoreSet prediction should be active: valid={valid}, sn={sn}, "
+            f"expected sn={sq_idx}"
+        )
         # 3. Insert a load with the trained PC — dependents bit should be set
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x4000)
         dut.sim_tick()
@@ -3491,10 +3536,11 @@ class TestEndToEndIntegration:
     def test_e2e_storeset_prediction_full_cycle(self):
         """StoreSet prediction via parent interfaces + violation flow.
         (a) Violation trains SSIT (uses test_e2e_violation_flow pattern).
-        (b) Store executes → issue_store → LFST populated.
+        (b) Store A dispatches → populate_lfst → LFST populated (ADR 0024 D5
+            REVERSAL: was issue_store at execution; now at dispatch).
+            Store A is NOT translated — clear_lfst would invalidate LFST.
         (c) Load dispatches → check_inst returns valid → pending_producers>0.
-        Note: check_inst returns last executed store's seqnum; un-stall
-        requires the producer to execute AFTER load dispatch (future work).
+            predicted_producer_seq == 5 (recovered from sq[sq_idx].seqnum).
 
         Violation semantics: the store must be OLDER (smaller seqnum) than
         the load for a violation to be detected (younger load read stale data).
@@ -3532,18 +3578,13 @@ class TestEndToEndIntegration:
         for _ in range(10):  # poll for violation propagation
             dut.sim_tick()
 
-        # (b) Store A (STORE_PC, seq=5) executes → issue_store → LFST
+        # (b) Store A (STORE_PC, seq=5) dispatches → populate_lfst → LFST
+        #     ADR 0024 D5 REVERSAL: populate_lfst fires at dispatch (NOT at
+        #     execution).  Do NOT translate store A — clear_lfst would
+        #     invalidate LFST before the load can use the prediction.
         sq_a = dut.insert_store(seqnum=5, tid=0, pc=STORE_PC, mem_size=4)
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.execute_store_addr(sq_a, vaddr=PA, tid=0)
-        dut.execute_store_data(sq_a, data=0xCAFE, tid=0)
-        dut.sim_tick()
-        sq_tag_a = (1 << (dut.cfg_tag_n + 1)) | sq_a
-        dut.translate_result(sq_tag_a, PA, 0, False, 0)
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.sim_tick()
+        dut.sim_tick()  # up_process processes insert, fires populate_lfst
+        dut.sim_tick()  # up_commit processes pending_populate → LFST populated
 
         # (c) Load (LOAD_PC, seq=10) → check_inst returns valid
         #    → pending_producers set confirming prediction is active
