@@ -78,10 +78,11 @@ has two phases with a user-review grill gate between them:
    work only inside their own copied directory tree
    (`sa-{problem-name}-pymtl3/`), never `src/cpu/pyo3/pymtl3/o3/`
    directly. This prevents collisions when sub-agents run in parallel.
-5. **Sub-agents must read IMPORTANT.md and use pymtl3-modeling
-   conventions.** Before touching code, follow the spec-first iron rule
-   and the PyMTL3 modeling conventions in the `pymtl3-modeling` skill
-   (caller/callee wiring, @update_ff discipline, CL interface patterns).
+5. **Sub-agents must read IMPORTANT.md and load the `pymtl3-modeling`
+   skill** (mandatory — apply its discipline: caller/callee wiring,
+   `@update_ff` boundaries, and the SAME-CYCLE constraint rule). The main
+   agent must put "MUST load `pymtl3-modeling`" in every sub-agent prompt.
+   Violating the constraint rule is the root cause of Traps #14/#16/#17.
 
 ### Sub-agent prompt requirements (main agent MUST include)
 
@@ -104,8 +105,9 @@ model/tests.
   the implementer acts only on an authorized plan.
 - **The problem:** failing test name / ELF path, symptom, the ONE
   test/hypothesis to solve.
-- **Read first:** [IMPORTANT.md](IMPORTANT.md) and the `pymtl3-modeling`
-  skill.
+- **Read first:** [IMPORTANT.md](IMPORTANT.md) AND **MUST load the
+  `pymtl3-modeling` skill** — apply its discipline before any CL/constraint
+  work.
 - **Spec/ADR paths** and the exact commands to run.
 - **Copy discipline** — Dispatch rules §4 + Phase 1 §2.
 - **One problem only** — Dispatch rules §2.
@@ -337,7 +339,8 @@ A detailed list of project-specific pitfalls lives in
   and direct runs (Trap #13 — missing M<U constraints).
 - `PendingVarCheckPass` reports violations (Trap #15).
 - You hit an `UpblkCyclicError` when adding constraints (Traps #14, #16,
-  #17).
+  #17) — caused by violating `pymtl3-modeling`'s SAME-CYCLE constraint
+  rule; load that skill before editing constraints.
 - You are about to edit `pyisa/out/` generated files (Trap #1), set
   `inst.pred_target` in tests (Trap #12), or add an IQ bypass for
   squashed entries (Trap #5).

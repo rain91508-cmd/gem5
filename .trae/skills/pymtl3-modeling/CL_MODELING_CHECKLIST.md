@@ -53,6 +53,16 @@ Items marked with `[x] (R{rule})` are automatically checked by the CL static che
     - No complex processing — only state assignment
   - Layer ordering maintained by constraints: `M(callee) < U(input) < U(caller)` — @update_ff ordering is guaranteed by the scheduler (separate phase)
 
+- [ ] **Constraint discipline — constraints express SAME-CYCLE data dependencies only**
+  - `@update_once` blocks are **combinational logic within one cycle**: they read `pending_*`/`next_*` written earlier in the same tick and produce outputs consumed in the same tick. Constraints (`M<U`, `U<U`) declare the ordering of this combinational data flow — which write must be observed by which read *in the same cycle*.
+  - **Cross-cycle handoff is `@update_ff`'s job, NOT constraints.** `@update_ff` commits `next_*`/`pending_*` → `state_*` at the clock edge, providing the 1-cycle register that carries data to the next cycle. A constraint cannot and must not be used to force "process N-1's data before arming N's data" across cycles — that is exactly what the `@update_ff` register boundary does for free.
+  - **Anti-pattern — U<U parent-child ordering to force cross-cycle serialization.** Do NOT write `U(child.up_process) < U(parent.up_process)` (or the reverse) to make a child process last-cycle's data before the parent writes this cycle's data. This misuses a same-cycle combinational constraint to express a cross-cycle relationship. It forces the wrong order within a cycle and, worse, can create a combinational cycle (it pairs with the legitimate `M(callee) < U(child)` that propagates to `U(parent) < U(child)`).
+  - **The fix, not a constraint, for cross-cycle ordering:**
+    - To order a `CalleeIfcCL` write against the `@update_once` block that consumes it: `M(callee) < U(block)` — a legitimate **same-cycle** (M→U) dependency.
+    - To order two phases of one block's work within a cycle: split the block and add `U(phase1) < U(phase2)`.
+    - To carry data across a cycle: rely on `@update_ff` (the register). Do NOT add a constraint for it.
+  - **Hardware mental model:** `pending_*`/`next_*` are combinational wires (visible same-cycle); `state_*` are registers (committed at the edge). Constraints order wires; registers separate cycles. Using a constraint to span cycles is modeling a combinational loop where hardware has a register — an architectural mismatch that the scheduler will reject (`UpblkCyclicError`) or, if it slips through, will produce wrong same-cycle ordering.
+
 - [ ] **`@update_ff` execution order between components is undefined**
   - Cannot rely on child `@update_ff` running before parent `@update_ff`
   - Cannot rely on parent `@update_ff` running before child `@update_ff`

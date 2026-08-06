@@ -409,6 +409,8 @@ When sub-block A's `@update_once` mutates sub-block B's state in-place (e.g., LQ
 
 5. **Constraint comments must be updated when the code changes.** We found stale comments saying "U(mark)<U(scan) REMOVED - mark now collects indices into pending_stale_mark_indices, @update_ff applies the stale marking" — but the code had been changed to apply directly in `@update_once`. The constraint was then re-added as `U(scan) < U(mark)` (reversed direction). Always update the comment block ABOVE the `s.add_constraints(...)` call to match the current code.
 
+6. **Constraints are SAME-CYCLE only — cross-cycle ordering is `@update_ff`'s job.** The `U(parent.up_process) < U(child.up_process)` anti-pattern in Pattern 1 is a special case of a broader rule: a constraint (M<U or U<U) declares combinational data flow *within one tick* (`@update_once` + CalleeIfcCL are combinational). It cannot and must not express a relationship that spans cycles — the `@update_ff` register boundary does that for free. Using a constraint to "serialize last-cycle's data before this cycle's data" is modeling a combinational loop where hardware has a register; the scheduler rejects it (`UpblkCyclicError`) or, if it slips through, produces wrong same-cycle ordering. For the full discipline + the correct fixes (M<U for same-cycle, U(phase1)<U(phase2) for in-cycle phases, `@update_ff` for cross-cycle), see `pymtl3-modeling` SKILL.md → `### 约束 (add_constraints)` → **约束的边界: 仅同周期数据依赖**.
+
 ### 18. Add data dependency constraints, not AST-order constraints
 
 **The principle:** `U<U` constraints between two `@update_once` blocks

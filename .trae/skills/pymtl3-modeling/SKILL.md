@@ -837,6 +837,20 @@ s.add_constraints(
 )
 ```
 
+**约束的边界: 仅同周期数据依赖 (CRITICAL)**
+
+约束 (`M<U`, `U<U`, `M<M`) 只表达**同一 tick 内**的组合数据依赖。`@update_once` 块与 `CalleeIfcCL` 方法均为**组合逻辑**,在本 tick 内读 `pending_*`/`next_*`、写本 tick 可见的输出——约束只声明"谁写在谁读之前",且都在同一周期。
+
+- **跨周期传递是 `@update_ff` 的职责,不是约束。** `@update_ff` 在时钟沿把 `next_*`/`pending_*` 提交成 `state_*`,提供 1 周期寄存器延迟。用约束强制"先处理上周期数据、再接收本周期数据"是误用组合约束表达跨周期关系——该寄存器边界本就存在。
+- **反面模式: 用 U<U 父-子排序做跨周期序列化。** 勿写 `U(child.up_process) < U(parent.up_process)`(或反向)来让子块先处理上周期数据、父块再写本周期数据。这会把同周期组合约束误用于跨周期关系:既在本周期内强制错误顺序,又会**产生组合环**(与合法的 `M(callee) < U(child)` 配对后传播成 `U(parent) < U(child)` 环)。
+- **跨周期顺序的正确做法(勿用约束):**
+  - 同一周期内排序 `CalleeIfcCL` 写与其消费的 `@update_once`: `M(callee) < U(block)`(合法同周期 M→U 依赖)。
+  - 块内两阶段在同周期排序: 拆分块并加 `U(phase1) < U(phase2)`。
+  - 数据跨周期传递: 依赖 `@update_ff`(寄存器)。**勿为此加约束。**
+- **硬件心智模型:** `pending_*`/`next_*` 是组合线(同周期可见);`state_*` 是寄存器(边沿提交)。约束排序线,寄存器分隔周期。用约束跨越周期 = 在硬件有寄存器的地方建模组合环——调度器会拒绝(`UpblkCyclicError`)或产生错误同周期顺序。
+
+> 完整检查清单见 [CL_MODELING_CHECKLIST.md](CL_MODELING_CHECKLIST.md) → **Constraint discipline — constraints express SAME-CYCLE data dependencies only**。
+
 **方法与方法(M-M)约束**: 两个方法之间的执行顺序
 
 ```python
