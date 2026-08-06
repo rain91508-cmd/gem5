@@ -59,6 +59,14 @@ load latent nondeterminism) is the open issue.**
 **Committed:** Problem 1+2+3 as one unit (user-approved 2026-08-05, handover
 §7). Problem 4 logged as a separate open track (diagnose on user request).
 
+**Fence policy (2026-08-05): LIFTED.** The session-specific file fence is no
+longer in effect — no CL model files are fenced; analyzers/implementers may
+work on any file in their own copies (the grill gate still governs fix
+*mechanisms* before code changes). Previously-fenced files were:
+`lsq_parent_cl.py`, `sq_store_cl.py`, `lq_core_cl.py`, `free_list_cl.py`,
+`rename_cl.py`, `read_operand_base_cl.py`. See plan-set doc
+(`docs/superpowers/plans/2026-08-05-plan-set-iq-deadlock-sh.md`).
+
 ## Test Status
 
 Run tests in SEPARATE Python processes (or `reset_pymtl3_test_state`

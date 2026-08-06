@@ -179,9 +179,11 @@ Both residuals are handed off; do NOT merge as a "sw fix".
 
 ## 8. DEFECT B — Actionable Instrumentation Ticket (filed 2026-08-02)
 
-**Status:** READY FOR ASSIGNMENT. Read-only author (lb-debug2) produced the diff;
-it must be applied + run by an owner NOT fenced on free_list_cl.py / rename_cl.py /
-read_operand_base_cl.py.
+**Status:** READY FOR ASSIGNMENT. (Was blocked on the session file-fence; the
+fence was LIFTED 2026-08-05 — see plan-set doc `2026-08-05-plan-set-iq-deadlock-sh.md`.
+Read-only author (lb-debug2) produced the diff; it can now be applied + run by
+any owner on `free_list_cl.py` / `rename_cl.py` / `read_operand_base_cl.py` —
+these are no longer fenced.)
 
 **What it proves:** whether store `sn=1912` read a wrong SOURCE preg (base
 mismatch) vs whether P227 was double-allocated (free-list). The only source-preg
