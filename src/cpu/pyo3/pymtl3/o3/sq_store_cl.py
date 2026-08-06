@@ -345,6 +345,26 @@ class SQStoreCL(Component):
         s.pending_forward_result_waiting_data = False
         s.pending_forward_result_waiting_sq_idx = 0
 
+        # B3 fix Step 5 (Trap #17 Pattern 1, round 2): Buffer for violation_check
+        # calls extracted from up_once_store_translated into up_once_violation_push.
+        # up_once_store_translated buffers violation info here; up_once_violation_push
+        # reads it and calls violation_check. This breaks the constraint cycle:
+        #   up_process_insert < up_once_store_translated
+        #   → violation_check → lq.up_once_violation_process
+        #   → parent.up_process → insert → up_process_insert
+        # By moving violation_check to up_once_violation_push (which is NOT in the
+        # up_process_insert → up_once_store_translated chain), the cycle is cut.
+        # Mirrors LQ's up_once_violation_process extraction (lq_core_cl.py:1347-1484).
+        s.pending_violation_push_count = 0
+        s.pending_violation_push_paddrs = [0] * (
+            s.cfg_sq_size * 2
+        )  # max 2 per entry (split)
+        s.pending_violation_push_sizes = [0] * (s.cfg_sq_size * 2)
+        s.pending_violation_push_idxs = [0] * (s.cfg_sq_size * 2)
+        s.pending_violation_push_seqnums = [0] * (s.cfg_sq_size * 2)
+        s.pending_violation_push_pcs = [0] * (s.cfg_sq_size * 2)
+        s.pending_violation_push_tids = [0] * (s.cfg_sq_size * 2)
+
         # CallerIfcCL outputs
         # ADR 0022 (G5): dcache_store_pa_req now carries a 5th `tag` arg
         # encoding the SQ entry index for D-Cache response routing.
@@ -841,8 +861,15 @@ class SQStoreCL(Component):
             # waiver is no longer needed.
             s.next_sq_B = s.state_sq
 
+        # B3 fix (Trap #17 Pattern 1): Split up_process into up_process_insert
+        # and up_process_forward to break the constraint cycle.
+        #   up_process_insert — processes pending_insert and
+        #   pending_set_phys_addr (same-cycle M<U with parent's CalleeIfcCL
+        #   calls). Seeds next_sq_A.
+        #   up_process_forward — processes pending_forward (no same-cycle
+        #   M<U dependency on insert/set_phys_addr). Reads next_sq_A.
         @update_once
-        def up_process():
+        def up_process_insert():
             # Seed A from B (shallow alias: same dict objects, preserving pokes).
             s.next_sq_A = list(s.next_sq_B)
             # Process insert — dispatch insert (phys_addr set later by set_phys_addr)
@@ -943,6 +970,12 @@ class SQStoreCL(Component):
                         entry["stale_retranslate_in_flight"] = False
                 s.pending_set_phys_addr_processed = True
 
+        s.up_process_insert = up_process_insert
+
+        @update_once
+        def up_process_forward():
+            # up_process_insert already seeded next_sq_A from next_sq_B;
+            # forward reads next_sq_A but does NOT modify entry fields.
             # Process forward_query — scan SQ for matching store (PA-based)
             # Per-thread partition scan (Spec §2.1, §2.4)
             # ADR 0027: also handles waiting_data dynamic dependency registration.
@@ -1015,7 +1048,7 @@ class SQStoreCL(Component):
                 s.pending_forward_result_waiting_sq_idx = waiting_sq_idx
                 s.pending_forward_processed = True
 
-        s.up_process = up_process
+        s.up_process_forward = up_process_forward
 
         # Layer 2-4: @update_once — store translated continuation (Spec §6.2, §3.4)
         # When fsm=='translated', resume Stage B (EA + canWB) / Stage C (violation scan)
@@ -1032,6 +1065,10 @@ class SQStoreCL(Component):
         def up_once_store_translated():
             # Seed T from A (shallow alias).
             s.next_sq_T = list(s.next_sq_A)
+            # B3 fix Step 5: Buffer violation_check calls for up_once_violation_push.
+            # Reset the buffer at the start of this block; up_once_violation_push
+            # (constrained to run AFTER this block) will read and fire them.
+            s.pending_violation_push_count = 0
             for idx in range(s.cfg_sq_size):
                 if s.next_sq_T[idx]["fsm"] != "translated":
                     continue
@@ -1041,35 +1078,46 @@ class SQStoreCL(Component):
                 if entry["non_spec"]:
                     continue
                 # Stage B: EA capture (eff_addr_valid already set by set_phys_addr)
-                # Stage C: violation scan — trigger violation_check on LQ (skip CBOs)
+                # Stage C: violation scan — buffer violation_check calls for
+                # up_once_violation_push (skip CBOs). B3 fix Step 5: the actual
+                # violation_check CallerIfcCL call is moved to up_once_violation_push
+                # to break the constraint cycle.
                 if entry["eff_addr_valid"] and not entry["cache_maintenance"]:
                     # G3: per-fragment violation_check for split stores
                     if entry["split"] is not None:
-                        s.violation_check(
-                            entry["split"]["frag0_paddr"],
-                            entry["split"]["frag0_size"],
-                            idx,
-                            entry["seqnum"],
-                            entry["pc"],
-                            entry["tid"],
-                        )
-                        s.violation_check(
-                            entry["split"]["frag1_paddr"],
-                            entry["split"]["frag1_size"],
-                            idx,
-                            entry["seqnum"],
-                            entry["pc"],
-                            entry["tid"],
-                        )
+                        c = s.pending_violation_push_count
+                        s.pending_violation_push_paddrs[c] = entry["split"][
+                            "frag0_paddr"
+                        ]
+                        s.pending_violation_push_sizes[c] = entry["split"][
+                            "frag0_size"
+                        ]
+                        s.pending_violation_push_idxs[c] = idx
+                        s.pending_violation_push_seqnums[c] = entry["seqnum"]
+                        s.pending_violation_push_pcs[c] = entry["pc"]
+                        s.pending_violation_push_tids[c] = entry["tid"]
+                        s.pending_violation_push_count = c + 1
+                        c = s.pending_violation_push_count
+                        s.pending_violation_push_paddrs[c] = entry["split"][
+                            "frag1_paddr"
+                        ]
+                        s.pending_violation_push_sizes[c] = entry["split"][
+                            "frag1_size"
+                        ]
+                        s.pending_violation_push_idxs[c] = idx
+                        s.pending_violation_push_seqnums[c] = entry["seqnum"]
+                        s.pending_violation_push_pcs[c] = entry["pc"]
+                        s.pending_violation_push_tids[c] = entry["tid"]
+                        s.pending_violation_push_count = c + 1
                     else:
-                        s.violation_check(
-                            entry["phys_addr"],
-                            entry["size"],
-                            idx,
-                            entry["seqnum"],
-                            entry["pc"],
-                            entry["tid"],
-                        )
+                        c = s.pending_violation_push_count
+                        s.pending_violation_push_paddrs[c] = entry["phys_addr"]
+                        s.pending_violation_push_sizes[c] = entry["size"]
+                        s.pending_violation_push_idxs[c] = idx
+                        s.pending_violation_push_seqnums[c] = entry["seqnum"]
+                        s.pending_violation_push_pcs[c] = entry["pc"]
+                        s.pending_violation_push_tids[c] = entry["tid"]
+                        s.pending_violation_push_count = c + 1
                 # ADR 0027: data_valid gates the executed transition.
                 # If STD already delivered data (STD-before-STA), go directly
                 # to 'executed'; otherwise park in 'waiting_data' until STD.
@@ -1079,6 +1127,30 @@ class SQStoreCL(Component):
                     entry["fsm"] = "waiting_data"
 
         s.up_once_store_translated = up_once_store_translated
+
+        # B3 fix Step 5 (Trap #17 Pattern 1, round 2): up_once_violation_push —
+        # extracted from up_once_store_translated. Reads the pending_violation_push_*
+        # buffer (populated by up_once_store_translated) and fires violation_check
+        # CallerIfcCL calls to LQCoreCL. Mirrors LQ's up_once_violation_process
+        # extraction (lq_core_cl.py:1347-1484).
+        #
+        # The cycle is cut because up_once_store_translated no longer directly
+        # calls violation_check; the M<U on violation_check now propagates only
+        # to up_once_violation_push, which is not in the
+        # up_process_insert → up_once_store_translated chain.
+        @update_once
+        def up_once_violation_push():
+            for i in range(s.pending_violation_push_count):
+                s.violation_check(
+                    s.pending_violation_push_paddrs[i],
+                    s.pending_violation_push_sizes[i],
+                    s.pending_violation_push_idxs[i],
+                    s.pending_violation_push_seqnums[i],
+                    s.pending_violation_push_pcs[i],
+                    s.pending_violation_push_tids[i],
+                )
+
+        s.up_once_violation_push = up_once_violation_push
 
         # ADR 0027: up_once_waiting_data_to_executed — transitions SQ entries
         # from fsm='waiting_data' to fsm='executed' when STD data has arrived
@@ -1478,14 +1550,39 @@ class SQStoreCL(Component):
             #   -> tlbi(mark) -> G(scan) -> commit(next_sq_G)
             # ADR 0024 D5 REVERSAL: up_once_store_executed (and next_sq_E) removed;
             # WB now seeds directly from dep.
-            U(up_copy_sq_state_to_next) < U(up_process),
-            U(up_process) < U(up_once_store_translated),
+            # B3 fix: up_process split into up_process_insert + up_process_forward.
+            #   up_process_insert — processes insert/set_phys_addr (same-cycle
+            #   M<U with parent's CalleeIfcCL calls). Seeds next_sq_A.
+            #   up_process_forward — processes forward_query (reads next_sq_A
+            #   but does NOT modify entry fields — only writes
+            #   pending_forward_result_*). Independent of the main chain.
+            # up_once_store_translated chains from up_process_insert (NOT
+            # up_process_forward) because store_translated reads entry fields
+            # (fsm, eff_addr_valid) written by insert/set_phys_addr, not by
+            # forward.
+            # B3 fix Step 5 (round 2): violation_check call extracted from
+            # up_once_store_translated into up_once_violation_push. The cycle
+            #   up_process_insert < up_once_store_translated
+            #   → violation_check → lq.up_once_violation_process
+            #   → parent.up_process → insert → up_process_insert
+            # is cut because up_once_store_translated no longer calls
+            # violation_check directly. The M<U on violation_check propagates
+            # only to up_once_violation_push, which is NOT in the
+            # up_process_insert → up_once_store_translated chain.
+            U(up_copy_sq_state_to_next) < U(up_process_insert),
+            U(up_process_insert) < U(up_once_store_translated),
             U(up_once_store_translated) < U(up_once_waiting_data_to_executed),
             U(up_once_waiting_data_to_executed)
             < U(up_once_dependents_broadcast),
             U(up_once_dependents_broadcast) < U(up_once_writeback_stores),
             U(up_once_writeback_stores) < U(up_once_tlbi_stale_mark),
             U(up_once_tlbi_stale_mark) < U(up_once_tlbi_stale_scan),
+            # B3 fix Step 5: up_once_violation_push runs AFTER
+            # up_once_store_translated (which buffers violation info into
+            # pending_violation_push_*). Mirrors LQ's
+            # U(up_once_violation_process) < U(up_process) ordering —
+            # the push block reads the buffer populated by store_translated.
+            U(up_once_store_translated) < U(up_once_violation_push),
             # --- Legacy data-dependency orderings (subsumed by the chain) ---
             # ADR 0024 D3 (C3): store_translated sets fsm='executed' before
             # dependents_broadcast checks it.
@@ -1500,25 +1597,48 @@ class SQStoreCL(Component):
             M(s.tlbi_inv.rdy) < U(up_once_tlbi_stale_mark),
             # PendingVarCheckPass: rdy variant for the existing M<U above.
             M(s.store_complete.rdy) < U(up_once_store_complete_notify),
-            # insert/set_phys_addr: called from LSQParentCL.up_process (via
-            # //= wiring). The M<U would propagate to
-            # U(LSQParentCL.up_process) < U(up_process), which cycles with
-            # the symmetric parent-child ordering
-            # U(SQStoreCL.up_process) < U(LSQParentCL.up_process) declared
-            # in lsq_parent_cl.py (mirrors U(LQCoreCL.up_process) < U(parent)).
-            # The parent-child ordering is the data-flow-correct constraint:
-            # parent writes pending_* in cycle N (registered semantics),
-            # SQStoreCL.up_process reads them in cycle N+1.
-            # No M<U needed — parent-child ordering subsumes it.
-            #
-            # forward_query M<U is NOT needed — C10 fix:
-            # forward_query no longer mutates state_sq (the in-place
-            # dependents[lq_idx]=True mutation has been removed). Dynamic
-            # dependency tracking now lives on the LQ entry (waiting_sq_idx
-            # field, set by LQCoreCL.up_once_load_translated based on the
-            # return value). Since forward_query doesn't write to state_sq,
-            # no M(forward_query) < U(up_process) constraint is needed,
-            # and Cycle C is broken.
+            # B3 fix (Trap #17 Pattern 1): Same-cycle M<U constraints for
+            # insert/set_phys_addr → up_process_insert. Mirrors the LQ path
+            # (lq_core_cl.py lines ~2046-2049). The misused cross-cycle U<U
+            # U(s.sq_store.up_process) < U(parent.up_process) in lsq_parent_cl.py
+            # is DELETED — it was forcing cross-cycle ordering via constraints
+            # (that's @update_ff's job). With the split, M(insert) propagates
+            # to U(parent.up_process) < U(up_process_insert), which does NOT
+            # cycle because the misused U<U is gone and up_process_forward is
+            # not constrained against parent.up_process.
+            M(s.insert) < U(up_process_insert),
+            M(s.set_phys_addr) < U(up_process_insert),
+            M(s.insert.rdy) < U(up_process_insert),
+            M(s.set_phys_addr.rdy) < U(up_process_insert),
+            # up_process_forward reads next_sq_A (entry fields written by
+            # up_process_insert via insert/set_phys_addr). Must run AFTER
+            # up_process_insert so it sees the same-cycle edits. But NOT
+            # chained before up_once_store_translated (see comment above).
+            U(up_process_insert) < U(up_process_forward),
+            # forward_query writes pending_forward_* (Layer 1, lines 587-594);
+            # up_process_forward reads them (lines 980-994). Same-cycle data
+            # dependency requires M<U. No cycle: up_process_forward is a pure
+            # sink (only edge is U(up_process_insert) < U(up_process_forward);
+            # it writes only pending_forward_result_* consumed by up_clear
+            # @update_ff next-cycle; no CallerIfcCL back to LQ). The caller of
+            # forward_query is LQCoreCL.up_once_load_translated
+            # (lq_core_cl.py:1749); the M<U propagates to
+            #   U(lq.up_once_load_translated) < U(sq.up_process_forward),
+            # which is safe because no path back exists.
+            M(s.forward_query) < U(up_process_forward),
+            M(s.forward_query.rdy) < U(up_process_forward),
+            # B3 fix Step 5: M(violation_check) < U(up_once_violation_push).
+            # violation_check is a CallerIfcCL on LQCoreCL that writes
+            # pending_violation* (read by lq.up_once_violation_process).
+            # The M<U propagates to
+            #   U(up_once_violation_push) < U(lq.up_once_violation_process)
+            # which is data-flow-correct (SQ pushes violation, LQ processes it).
+            # This does NOT cycle because up_once_violation_push is NOT in the
+            # up_process_insert → up_once_store_translated chain.
+            # Mirrors LQ's M(violation_check) < U(up_once_violation_process)
+            # (lq_core_cl.py:2061-2062).
+            M(s.violation_check) < U(up_once_violation_push),
+            M(s.violation_check.rdy) < U(up_once_violation_push),
         )
 
         # Layer 5: @update_ff
@@ -1624,6 +1744,8 @@ class SQStoreCL(Component):
                 # C1: reset dependents broadcast scan cursor
                 s.state_dependents_scan_cursor = 0
                 s.next_dependents_scan_cursor = 0
+                # B3 fix Step 5: reset violation push buffer
+                s.pending_violation_push_count = 0
             else:
                 s.state_sq = s.next_sq_G  # commit chain tail -> state_
                 # C3: Apply stale markings collected by up_once_tlbi_stale_mark.

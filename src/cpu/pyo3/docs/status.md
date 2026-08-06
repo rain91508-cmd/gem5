@@ -6,9 +6,9 @@
 
 ---
 
-Last updated: 2026-08-06 (session: **Problem 4 FIXED (det=0 lb/lbu/lhu/ld PASS). Problem 5 fence_i deadlock FIXED - no more TIMEOUT; now FAIL: exit=5 under det=0 (cycles ~549), exit=7 under det=1 (cycles ~6537). Root cause of remaining FAIL: iew_has_stores drops to False before the self-modifying-code store reaches memory / fetch re-reads stale bytes after fence.i (I-Cache flush + same-cycle store-commit visibility). Investigation NOT continued this session per user request (status update only). No regressions; rv64ui-p-* now has 0 TIMEOUT (fence_i was the last TIMEOUT, now FAIL).**)
+Last updated: 2026-08-06 (session: **Problem 5b FIXED — rv64ui-p-fence_i now PASS (det=0 + det=1). Root cause: sq_store insert constraint misuse — `U(s.sq_store.up_process) < U(up_process)` in lsq_parent_cl.py:2005 forced cross-cycle ordering via constraints (that's @update_ff's job), causing a pending_insert_processed overwrite race that orphaned the self-modifying-code store, dropped iew_has_stores prematurely, released fence.i, and fetch read stale bytes. Fix: split sq_store.up_process into up_process_insert + up_process_forward, add same-cycle M<U (insert/set_phys_addr/forward_query/violation_check), delete the misused U<U, extract violation_check call from up_once_store_translated into up_once_violation_push (mirrors the already-validated LQ path, Trap #17 Pattern 1). Constraint checker 0 violations, no UpblkCyclicError. ALSO discovered: rv64ui-p-sd TIMEOUTs on canonical (status.md was stale — said PASS@1791 but actually hangs with PHYS_REG DOUBLE-ALLOC livelock; pre-existing, NOT a regression from this fix).**)
 
-**Current rv64ui-p-* summary (canonical, 2026-08-06):** 50 tests — 49 PASS, 1 FAIL (fence_i). 0 TIMEOUT. Problem 4 (det=0 lb/lbu/lhu/ld) FULLY FIXED.
+**Current rv64ui-p-* summary (canonical, 2026-08-06):** 50 tests — 49 PASS, 0 FAIL, 1 TIMEOUT (sd, pre-existing livelock, newly discovered). fence_i FIXED.
 - **Problem 2 (StoreSet LFST redesign) — COMMITTED.** ADR 0035 (reverses
   ADR 0024 D5) realized as 5 parts: LFST keyed by `sq_idx`; populate at
   dispatch; clear at store address translation; in-flight check at
@@ -121,8 +121,8 @@ latent load failures.
 | rv64ui-p-sb | PASS | 2154 | Problem 3 fix (was TIMEOUT 5000) |
 | rv64ui-p-sh | PASS | 2719 | Problem 3 fix (was FAIL@2277 exit=45) |
 | rv64ui-p-sw | PASS | 2786 | Problem 3 fix (was TIMEOUT 5000) |
-| rv64ui-p-sd | PASS | 1791 | Problem 3 incidentally fixed DEFECT B (was FAIL@513 exit=5) |
-| rv64ui-p-fence_i | FAIL exit=5 | ~549 | **Problem 5 deadlock FIXED (was TIMEOUT).** det=0: exit=5 @ ~549. det=1: exit=7 @ ~6537. Remaining: self-modifying-code store writeback timing (iew_has_stores drops before D-Cache wb lands + fetch reads stale bytes after fence.i) |
+| rv64ui-p-sd | TIMEOUT | >5000 | **PRE-EXISTING livelock (newly discovered 2026-08-06).** status.md was stale (said PASS@1791). Actually hangs: HALTED=False at 5000 cycles, repeating PHYS_REG DOUBLE-ALLOC invariant violations. Pre-existing — NOT a regression from Problem 5b fix. New open issue (Problem 6). |
+| rv64ui-p-fence_i | PASS | ~550 | **Problem 5b FIXED (was FAIL exit=5 det=0 / exit=7 det=1).** Root cause: sq_store insert constraint misuse (cross-cycle U<U). Fix: split up_process, add same-cycle M<U, extract violation_check into up_once_violation_push (mirrors LQ path, Trap #17 Pattern 1). PASS both det=0 and det=1. |
 
 ### Block-level unit tests (validated 2026-08-05, PYMTL3_SEED=0)
 
@@ -205,22 +205,17 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
   M(squash_ifc)` constraint). All 4 tests PASS under det=0 and det=1.
   Verified 2026-08-06.
 
-- **HIGH — Problem 5 (rv64ui-p-fence_i remaining FAIL):** Deadlock
-  (TIMEOUT) fixed 2026-08-06 via storesToWB recompute + canWB skip + squash
-  cleanup + iew_has_stores same-cycle signal checks (storeInFlight /
-  pending_store_complete / pending_commit_stores) with M<U constraints.
-  Verified current state (2026-08-06): det=0 -> FAIL exit=5 @ ~549 cycles
-  (consistent across runs, seed=42); det=1 -> FAIL exit=7 @ ~6537 cycles
-  (different failure mode than det=0). Remaining root causes: (a) under
-  det=0, SB_DBG trace shows the store-window head stuck at ROB head with
-  `iew_has_stores=True`, `robhi_executed=False` (store writeback to D-Cache
-  not completing / not observed same-cycle); (b) self-modifying-code store
-  reaches memory 1 cycle after `iew_has_stores` drops to False, so
-  SquashAfterPending fires before D-Cache writeback lands and fetch reads
-  stale bytes; (c) possible stale I-Cache — fetch may not re-read modified
-  bytes after fence.i (no I-Cache invalidation/flush observed yet).
-  Investigation NOT continued this session (user asked to only update
-  status.md). Full cycle-level mechanism still OPEN.
+- **HIGH — Problem 6 (rv64ui-p-sd livelock, newly discovered 2026-08-06):**
+  `rv64ui-p-sd` TIMEOUTs on canonical — `HALTED=False` at 5000 cycles with
+  repeating `PHYS_REG_INVARIANT: DOUBLE-ALLOC` warnings (physical-register
+  double-allocation invariant violation every cycle). status.md was stale
+  (said PASS@1791 from the 2026-08-05 Problem 3 session — that result did
+  not stick / was environment-specific). Pre-existing — confirmed via
+  `git stash` that sd TIMEOUTs both pre- and post-Problem-5b-merge. NOT a
+  regression from the fence_i fix. Root cause: likely a livelock in
+  rename/free-list logic for the store-double test case. Next step:
+  dispatch an analyzer (gold-trace-first) to diagnose the DOUBLE-ALLOC
+  source. This is now the only remaining rv64ui-p-* failure.
 
 - **LOW — Problem 1 CSR-trap follow-up:** `csrwi mnstatus` converges with
   Spike via silent no-op (fall-through PC = mtvec), NOT via an
@@ -228,12 +223,6 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
   legality check does not raise a runtime fault for unknown CSRs. Benign
   for the store family (converges) but the trap-redirect path is
   unverified for genuinely-illegal CSRs. Separate follow-up.
-
-- **HIGH — DEFECT B instrumentation (rv64ui-p-sd):** now MOOT for sd —
-  Problem 3 incidentally fixed rv64ui-p-sd (PASS@1791). The text-only
-  ticket `docs/reviews/sw-trap-semantics-residual.md` §8 (five debug-gate
-  widenings) can be retired or kept for the residual store-base
-  investigation. Re-assess.
 
 - **LOW — PendingVarCheckPass host filtering bug:** pymtl3 submodule
   `23ec3ea5` misattributes reader host for some same-host violations

@@ -43,5 +43,6 @@
             "query": "state:open repo:${owner}/${repository} sort:updated-desc"
         }
     ],
-    "cmake.sourceDirectory": "/home/cp/gem5/z3_submodule"
+    "cmake.sourceDirectory": "/home/cp/gem5/z3_submodule",
+    "diffEditor.renderSideBySide": true
 }

@@ -1995,14 +1995,22 @@ class LSQParentCL(Component):
             # U(parent.up_process) < U(lq_core.up_process). No cycle because
             # up_once_violation_process and up_process are different blocks.
             #
-            # B3: Symmetric parent-child ordering for SQStoreCL. Mirrors
-            # the LQCoreCL insert/set_phys_addr data flow above. Data-flow
-            # justification: parent writes pending_insert* / pending_set_phys_addr*
-            # in cycle N (via //= wiring to sq_store.insert/.set_phys_addr),
-            # SQStoreCL.up_process reads them in cycle N+1. Subsumes the
-            # M(sq_store.insert/.set_phys_addr) < U(sq_store.up_process)
-            # constraints that were dropped (see sq_store_cl.py NOTE).
-            U(s.sq_store.up_process) < U(up_process),
+            # B3 fix (Trap #17 Pattern 1): The misused cross-cycle U<U constraint
+            #   U(s.sq_store.up_process) < U(up_process)
+            # is DELETED. It was forcing cross-cycle child-before-parent ordering
+            # via constraints — cross-cycle handoff is @update_ff's job, NOT
+            # constraints. This caused the pending_insert_processed overwrite race
+            # (see plan-set doc 2026-08-06).
+            #
+            # The SQ path now mirrors the already-validated LQ path:
+            #   - sq_store.up_process is split into up_process_insert +
+            #     up_process_forward (see sq_store_cl.py).
+            #   - M(sq_store.insert) < U(sq_store.up_process_insert) and
+            #     M(sq_store.set_phys_addr) < U(sq_store.up_process_insert)
+            #     are added in sq_store_cl.py (same-cycle M<U, legitimate).
+            #   - These propagate to U(parent.up_process) <
+            #     U(sq_store.up_process_insert), which does NOT cycle because
+            #     this misused U<U is deleted.
             # Store execute_resp: must run AFTER SQStoreCL's FSM transition
             # blocks (which set fsm='executed') so the scan sees the updated
             # state in the same cycle.

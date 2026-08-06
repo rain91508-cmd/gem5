@@ -9,6 +9,73 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-06: **Problem 5b FIXED — rv64ui-p-fence_i now PASS (det=0 +
+  det=1). Resolves: status.md "HIGH — Problem 5 (rv64ui-p-fence_i
+  remaining FAIL)".** Also discovered: rv64ui-p-sd TIMEOUTs (pre-existing
+  livelock, status.md was stale).
+  **Root cause:** The constraint `U(s.sq_store.up_process) <
+  U(up_process)` at `lsq_parent_cl.py:2005` was a MISUSE — it forced
+  cross-cycle ordering ("child processes N-1's data before parent arms
+  N's data") via constraints, but cross-cycle handoff is `@update_ff`'s
+  job, NOT constraints. Constraints enforce same-cycle combinational
+  data-dependency ordering only. This misused constraint created a
+  `pending_insert_processed` overwrite race: at cycle N+1,
+  `sq_store.up_process` set `pending_insert_processed=True` (for the
+  cycle-N insert), then `parent.up_process` called `sq_store.insert` (for
+  the cycle-N+1 store) which overwrote `pending_insert_processed=False`.
+  At cycle N+2's `@update_ff`, `up_clear` saw False and skipped the
+  commit — the cycle-N insert's tail advancement was LOST. The store was
+  orphaned (in SQ array but beyond `tail`), `iew_has_stores` dropped
+  prematurely, fence.i released, and fetch read stale bytes.
+  **Key discovery:** The LQ path was already correctly fixed in a prior
+  A1+B1 fix (deleted the misused U<U, added the legitimate M<U, split
+  violation-checking into `up_once_violation_process`). The SQ path's
+  comment claimed to "mirror LQ" but actually kept the misused U<U and
+  dropped the legitimate M<U — the mirror direction was backwards.
+  **Fix (mirrors the validated LQ pattern, Trap #17 Pattern 1):**
+  1. Split `sq_store.up_process` into `up_process_insert` (processes
+     `pending_insert`/`pending_set_phys_addr`) and `up_process_forward`
+     (processes `pending_forward`).
+  2. Add same-cycle M<U: `M(insert) < U(up_process_insert)`,
+     `M(set_phys_addr) < U(up_process_insert)`,
+     `M(forward_query) < U(up_process_forward)`, + rdy variants.
+  3. Delete the misused `U(s.sq_store.up_process) < U(up_process)` in
+     `lsq_parent_cl.py:2005`.
+  4. Extract the `violation_check` call from `up_once_store_translated`
+     into a new `up_once_violation_push` block (buffers violation info to
+     `pending_violation_push_*`, then pushes). Add
+     `M(violation_check) < U(up_once_violation_push)` +
+     `U(up_once_store_translated) < U(up_once_violation_push)`. This
+     breaks the 6-edge constraint cycle through
+     `up_once_store_translated → violation_check → lq.up_once_violation_process → parent.up_process → insert → up_process_insert → up_once_store_translated`.
+  **Files changed:** `src/cpu/pyo3/pymtl3/o3/sq_store_cl.py` (+176/-48),
+  `src/cpu/pyo3/pymtl3/o3/lsq_parent_cl.py` (+24/-24).
+  **Verification (canonical, post-merge):** fence_i PASS det=0 + det=1.
+  Store+load family (sb sh sw lb lbu lh lhu lw lwu ld) all PASS. SQStore
+  114/2 (same 2 pre-existing failures: `test_has_stores_to_wb_false_after_drain`,
+  `test_prefetch_store_skips_dcache`). LSQParent 265/0, LQCore 116/0,
+  IEW 112/0, Commit 65/0, ROB 59/0. Constraint checker 0 violations, no
+  UpblkCyclicError.
+  **Plan-set doc:**
+  `docs/superpowers/plans/2026-08-06-plan-set-fencei-sq-insert-race.md`.
+  **Workflow:** two-phase analyze→implement with user grill gate. Phase 1
+  round 1 (root cause) → user grill (spec gap + hard decision) → user
+  correction (constraints are NOT for cross-cycle ordering) → Phase 1
+  round 2 (constraint graph vs data dependency) → user authorization →
+  Phase 2 round 1 (hit plan gap: UpblkCyclicError via
+  `up_once_store_translated → violation_check` cycle) → plan revision
+  (in-spec extension: extract violation_check into
+  `up_once_violation_push`) → Phase 2 round 2 (PASS) → merge → verify →
+  7 `missing_m_u` violations flagged → investigate (REAL: forward_query
+  writes pending_forward_*, up_process_forward reads them) → add
+  `M(forward_query) < U(up_process_forward)` → re-verify (0 violations,
+  PASS).
+  **Newly discovered (NOT a regression):** `rv64ui-p-sd` TIMEOUTs on
+  canonical — `HALTED=False` at 5000 cycles with repeating
+  `PHYS_REG_INVARIANT: DOUBLE-ALLOC` warnings. status.md was stale (said
+  PASS@1791). Pre-existing (confirmed via git stash). Logged as Problem 6
+  in Open Issues.
+
 - 2026-08-05: **Fix B + Fix C MERGED + verified; duplicate checkpoint
   resolved; IQ deadlock remains OPEN.** Resolves: status.md "HIGH —
   checkpoint-restore bug (bne reads stale a4)".
