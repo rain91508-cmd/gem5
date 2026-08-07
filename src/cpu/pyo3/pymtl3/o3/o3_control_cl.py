@@ -456,6 +456,8 @@ class O3ControlCL(Component):
             ):
                 s.iew_backward_ctrl(bus)
 
+        s.up_backward_bus = up_backward_bus
+
         # ------------------------------------------------------------------
         # @update_once: Squash walk bridge
         # Calls rob.rob_squash_walk and forwards response to

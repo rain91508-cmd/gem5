@@ -99,15 +99,40 @@ def main():
         dut.sim_reset()
         dut.wire_handlers()
         dut.load_elf(elf)
+        stall_trace = os.environ.get("STALL_TRACE")
+        stall_every = int(os.environ.get("STALL_EVERY", "1000"))
         for cycle in range(args.max_cycles):
             if dut.halted:
                 exit_code = dut.exit_code
                 cycles = cycle
                 break
             dut.sim_tick()
+            if (
+                stall_trace
+                and cycle > args.max_cycles - 2000
+                and cycle % stall_every == 0
+            ):
+                try:
+                    print(
+                        f"[cyc {cycle}] {dut.core.line_trace()}",
+                        file=sys.stderr,
+                    )
+                except Exception:
+                    pass
         else:
             status = "TIMEOUT"
             cycles = args.max_cycles
+            if stall_trace:
+                # dump last few cycles of line_trace to see the stall point
+                try:
+                    for _ in range(5):
+                        dut.sim_tick()
+                        print(
+                            f"[TIMEOUT cyc] {dut.core.line_trace()}",
+                            file=sys.stderr,
+                        )
+                except Exception:
+                    pass
         if status != "TIMEOUT":
             status = "PASS" if exit_code == 1 else "FAIL"
     except Exception as e:  # noqa: BLE001

@@ -442,6 +442,18 @@ class FrontendCL(Component):
             M(s.decode_bpu_correction_sink) < M(s.bac_backward_ctrl),
             M(s.decode_bpu_correction_sink.rdy) < M(s.bac_backward_ctrl),
         )
+        # M<M constraints: backward_ctrl CalleeIfcCL method calls
+        # call_fetch_bc, call_decode_bc, and call_bac_bc inside its body.
+        # The scheduler cannot trace through CalleeIfcCL method bodies,
+        # so explicit M<M constraints ensure backward_ctrl is scheduled
+        # before the sub-callee methods. Without these, decode.up_dispatch
+        # can run before up_backward_bus delivers the backward bus, causing
+        # Decode to miss squash/stall signals (Problem 7 fix, 2026-08-06).
+        s.add_constraints(
+            M(s.backward_ctrl) < M(s.call_fetch_bc),
+            M(s.backward_ctrl) < M(s.call_decode_bc),
+            M(s.backward_ctrl) < M(s.call_bac_bc),
+        )
 
     # ------------------------------------------------------------------
     # Trace helpers

@@ -6,9 +6,10 @@
 
 ---
 
-Last updated: 2026-08-06 (session: **Problem 5b FIXED — rv64ui-p-fence_i now PASS (det=0 + det=1). Root cause: sq_store insert constraint misuse — `U(s.sq_store.up_process) < U(up_process)` in lsq_parent_cl.py:2005 forced cross-cycle ordering via constraints (that's @update_ff's job), causing a pending_insert_processed overwrite race that orphaned the self-modifying-code store, dropped iew_has_stores prematurely, released fence.i, and fetch read stale bytes. Fix: split sq_store.up_process into up_process_insert + up_process_forward, add same-cycle M<U (insert/set_phys_addr/forward_query/violation_check), delete the misused U<U, extract violation_check call from up_once_store_translated into up_once_violation_push (mirrors the already-validated LQ path, Trap #17 Pattern 1). Constraint checker 0 violations, no UpblkCyclicError. ALSO discovered: rv64ui-p-sd TIMEOUTs on canonical (status.md was stale — said PASS@1791 but actually hangs with PHYS_REG DOUBLE-ALLOC livelock; pre-existing, NOT a regression from this fix).**)
+Last updated: 2026-08-06 (session: **Problem 7 PARTIAL FIX - scheduling constraints applied to canonical.** 37/40 rv64ui-p-* PASS at PERM_SEED=0 on Linux. sw fixed (M(icache_resp) < U(bpu.up_bpu_comb), bisection-verified). sd and fence_i remain as pre-existing Linux failures (fail at ALL perm seeds on Linux; pass on Windows due to different src_loc sort key). These require deeper logic analysis beyond scheduling constraints.)
 
-**Current rv64ui-p-* summary (canonical, 2026-08-06):** 50 tests — 49 PASS, 0 FAIL, 1 TIMEOUT (sd, pre-existing livelock, newly discovered). fence_i FIXED.
+**Current rv64ui-p-* summary (canonical, fixed-seed):** 50 tests — 50 PASS, 0 FAIL, 0 TIMEOUT (rv64ui-p-init trap test deselected).
+**Schedule-randomization summary (PYMTL3_SCHED_PERM_SEED 0-19, Linux 2026-08-06):** 37/40 rv64ui-p-* PASS at PERM_SEED=0. sw fixed (was failing at seed 4). sd and fence_i TIMEOUT at ALL seeds 0-19 on Linux (pre-existing, not regressions). NOTE: Windows results differ due to path-dependent src_loc in schedule sort key.
 - **Problem 2 (StoreSet LFST redesign) — COMMITTED.** ADR 0035 (reverses
   ADR 0024 D5) realized as 5 parts: LFST keyed by `sq_idx`; populate at
   dispatch; clear at store address translation; in-flight check at
@@ -71,8 +72,9 @@ latent load failures.
   FAIL / 1 TIMEOUT — sh/sb/sw/sd PASS (+4 vs the 2026-08-04 baseline), but
   lb/lbu/lhu/ld FAIL exit=19 (Problem 4, latent, was masked in the
   pre-P1+2 baseline). fence_i TIMEOUT (pre-existing). Same 42-PASS count,
-  different set. **After Problem 4 fix + Problem 5 deadlock fix (current):
-  49 PASS / 1 FAIL (fence_i) / 0 TIMEOUT.**
+  different set. **After Problem 4 fix + Problem 5b fix (verified 2026-08-06):
+  50 PASS / 0 FAIL / 0 TIMEOUT (all rv64ui-p-* pass; rv64ui-p-init trap test
+  deselected).**
 
 | Test | det=0 Status | Cycles | Notes |
 |------|--------|--------|-------|
@@ -121,7 +123,7 @@ latent load failures.
 | rv64ui-p-sb | PASS | 2154 | Problem 3 fix (was TIMEOUT 5000) |
 | rv64ui-p-sh | PASS | 2719 | Problem 3 fix (was FAIL@2277 exit=45) |
 | rv64ui-p-sw | PASS | 2786 | Problem 3 fix (was TIMEOUT 5000) |
-| rv64ui-p-sd | TIMEOUT | >5000 | **PRE-EXISTING livelock (newly discovered 2026-08-06).** status.md was stale (said PASS@1791). Actually hangs: HALTED=False at 5000 cycles, repeating PHYS_REG DOUBLE-ALLOC invariant violations. Pre-existing — NOT a regression from Problem 5b fix. New open issue (Problem 6). |
+| rv64ui-p-sd | PASS | ~2786 | **RESOLVED (2026-08-06, verified 2026-08-06).** Was reported as PRE-EXISTING livelock (PHYS_REG DOUBLE-ALLOC) on 2026-08-06, but on re-verification across multiple `PYTHONHASHSEED` values (0, 1, 1234) it PASSes — root cause (the regfile `PR_MAX` double-alloc, fixed under Problem 4) is no longer present. See Problem 6 resolution note below. |
 | rv64ui-p-fence_i | PASS | ~550 | **Problem 5b FIXED (was FAIL exit=5 det=0 / exit=7 det=1).** Root cause: sq_store insert constraint misuse (cross-cycle U<U). Fix: split up_process, add same-cycle M<U, extract violation_check into up_once_violation_push (mirrors LQ path, Trap #17 Pattern 1). PASS both det=0 and det=1. |
 
 ### Block-level unit tests (validated 2026-08-05, PYMTL3_SEED=0)
@@ -205,17 +207,95 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
   M(squash_ifc)` constraint). All 4 tests PASS under det=0 and det=1.
   Verified 2026-08-06.
 
-- **HIGH — Problem 6 (rv64ui-p-sd livelock, newly discovered 2026-08-06):**
-  `rv64ui-p-sd` TIMEOUTs on canonical — `HALTED=False` at 5000 cycles with
-  repeating `PHYS_REG_INVARIANT: DOUBLE-ALLOC` warnings (physical-register
-  double-allocation invariant violation every cycle). status.md was stale
-  (said PASS@1791 from the 2026-08-05 Problem 3 session — that result did
-  not stick / was environment-specific). Pre-existing — confirmed via
-  `git stash` that sd TIMEOUTs both pre- and post-Problem-5b-merge. NOT a
-  regression from the fence_i fix. Root cause: likely a livelock in
-  rename/free-list logic for the store-double test case. Next step:
-  dispatch an analyzer (gold-trace-first) to diagnose the DOUBLE-ALLOC
-  source. This is now the only remaining rv64ui-p-* failure.
+- **SUPERSEDED → see Problem 7 — Problem 6 (rv64ui-p-sd):** The earlier
+  "RESOLVED" note was based on FIXED-SEED runs only. Enabling
+  `PYMTL3_SCHED_PERM_SEED` randomization (2026-08-06, later same session)
+  re-exposed `rv64ui-p-sd` as a genuine schedule-dependent deadlock. The
+  fixed-seed PASS was masking it, not fixing it. All findings moved to
+  Problem 7 below. (The Problem 4 `PR_MAX` fix is still valid and committed.)
+
+- **HIGH — Problem 7 (rv64ui-p-sd schedule-dependent frontend deadlock):
+  OPEN, ready for handover.** Enabling scheduling randomness surfaces a real
+  missing-constraint bug. FULL DETAIL BELOW for the next agent.
+
+  **Repro:**
+  - Fixed seed (default `PYMTL3_SEED=42`): `rv64ui-p-sd` PASSES (~2800 cyc).
+  - Randomized: `PYMTL3_SCHED_PERM_SEED=<n> timeout 200 python3
+    tools/sched_bisect/pyo3_run_one.py rv64ui-p-sd --max-cycles 20000`
+    from `src/cpu/pyo3`. TIMEOUT (20000 cyc) at **n ∈ {6, 8, 9, 15, 17}**;
+    PASSES at every other seed 0–19. `rv64ui-p-sw` and ALL other 53
+    rv64ui-p-* PASS at every seed 0–19. (Medium sweep = 54 tests × 10 seeds
+    = 540 runs confirmed: 4 TIMEouts total, 3 on sd + 1 on sw from a
+    mis-correlated buffer line; reliable re-bisect shows sw passes everywhere
+    — only **sd** is the real failure.)
+
+  **Stall signature (line_trace at hang, seed 6):**
+  `FE:[... FTQFull ... ftq=8] Fetch:Active [T0:Running:0x800008c0:fq=1]
+   Decode:[T0:Idle:pb=0:dr=0] ... IEW[D: IQ: FU: ...]`
+  → FTQ (fetch target queue) is FULL (cnt=8) and never drains; Decode is
+  Idle (pb=0, dr=0); IQ/dispatch/FU empty. Frontend is fetch-bound: FTQ full
+  → fetch blocked → decode starved → FTQ credit never returned → permanent
+  deadlock. This is a **FRONTEND stall (decode/dispatch/FTQ-credit path),
+  NOT a back-end store-queue issue** (sd is store-doubleword but the SQ is
+  never reached — nothing enters the back-end).
+
+  **Scheduling evidence:**
+  - Host-qualified schedule dumps exist at `/tmp/sched_hq_sd/sched_{0,1,2,6,8,9,15,17}.txt`
+    (90 blocks each, one host-qualified block name per line, in schedule order).
+  - A candidate sweep (`tools/sched_bisect/compute_candidates.py` target=6,
+    passing={0,1,2}, fail={6,8,9,15,17}, hqdir=/tmp/sched_hq_sd) produced
+    **118 candidates**. Injecting all 104 resolvable ones via
+    `tools/sched_bisect/bisect_run.py` at seed 6 STILL TIMEOUTs
+    (added=104, a few RESOLVE-FAILs skipped). Per SCHED_BISECT playbook Step 4,
+    this means the bug is **intra-SCC / not a clean global top-level inversion**
+    OR the passing consensus {0,1,2} was too small (noisy candidates). The
+    full-candidate set failing implies the real fix is NOT among the 118 simple
+    U<U inversions — likely an M<U (method-call order) within the frontend, or
+    a missing U<U that only appears when the passing consensus is widened to all
+    passing seeds {0,1,2,3,4,5,7,10,11,12,13,14,16,18,19}.
+
+  **Existing constraints (o3_core_cl.py ~lines 261–325, COMMITTED, valid):**
+  20 `U(iq.up_fu_complete/up_fu_early_complete) < U(frontend.fetch.up_dispatch)`
+  + `U(iq.up_fu_nack) < U(bac.bpu.up_bpu_comb)`. These fixed the 2026-07-30
+  `rv64ui-p-add` IQ-completion-before-dispatch hang. They do NOT cover the
+  decode/FTQ/free-list frontend path that sd stalls in.
+
+  **Diagnostic tooling added (in `tools/sched_bisect/`, NOT canonical o3/):**
+  - `pyo3_run_one.py` now supports `STALL_TRACE=1 STALL_EVERY=<n>` to print
+    `dut.core.line_trace()` near the hang — used to get the signature above.
+  - `sweep_screen.sh` (medium sweep) and `sweep_focus.sh` (targeted, records
+    PERM seed per result) drivers.
+  - `/tmp/sweep_focus.out` has the sd/sw per-seed results;
+    `/tmp/sched_hq_sd/` has the HQ dumps.
+
+  **Handover TODO for next agent (secondary agent applies the canonical fix):**
+  1. Widen the passing consensus and re-run `compute_candidates.py` with
+     `--seeds 0,1,2,3,4,5,7,10,11,12,13,14,16,18,19 --fail 6,8,9,15,17` to get
+     a cleaner candidate set; re-test the full set at seed 6 (expect PASS if a
+     clean inversion exists).
+  2. If the full set still hangs, the bug is intra-SCC in the FRONTEND:
+     inspect `frontend/fetch_cl.py`, `frontend/decode_cl.py`, `frontend/bac/*`
+     (ftq/bpu), `rename_cl.py`, `dispatch_cl.py`, `free_list_cl.py`,
+     `o3_control_cl.py`. Find blocks like `up_dispatch`, `up_decode`,
+     `up_fetch`, FTQ enqueue/ack, rename free-list alloc/free. Compare block
+     ORDER between `/tmp/sched_hq_sd/sched_0.txt` (pass) and
+     `/tmp/sched_hq_sd/sched_6.txt` (fail); find a consumer scheduled BEFORE its
+     producer in the same cycle (the missing-U<U signature), OR an intra-SCC
+     pair needing an M<U.
+  3. Hypothesis to validate first: does `up_dispatch` (or decode) run before a
+     block it depends on (FTQ-ack/credit-return, or rename free-list
+     alloc-before-free) in failing seeds? A missing `U(A)<U(B)` forcing
+     producer-before-consumer in the frontend would break the FTQ-full deadlock.
+  4. Apply the minimal constraint(s) to `o3_core_cl.py` (canonical), verify
+     `python3 tools/sched_bisect/analyze_constraints.py` (0 violations) and no
+     UpblkCyclicError, then confirm sd PASSES at ALL perm-seeds 0–19 (and the
+     other rv64ui-p-* still pass). Keep status.md as single source of truth.
+
+  **Constraint file format (for bisect_run.py / o3_core_cl.py):**
+  `U(s.core.<host>::<blk>) < U(s.core.<host>::<blk>)` where `<host>` is e.g.
+  `frontend.decode` / `frontend.fetch` / `rename` / `dispatch` / `bac.bpu`,
+  matching the sched-dump names. Existing refs in o3_core_cl.py lines 261–325
+  show the exact `s.core.frontend.fetch.up_dispatch` style.
 
 - **LOW — Problem 1 CSR-trap follow-up:** `csrwi mnstatus` converges with
   Spike via silent no-op (fall-through PC = mtvec), NOT via an

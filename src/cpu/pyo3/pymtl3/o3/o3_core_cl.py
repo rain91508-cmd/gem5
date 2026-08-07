@@ -36,6 +36,7 @@ from pymtl3 import (
     CalleeIfcCL,
     CallerIfcCL,
     Component,
+    M,
     U,
 )
 
@@ -322,6 +323,25 @@ class O3CoreCL(Component):
             < U(s.frontend.bac.bpu.up_bpu_comb),
             U(s.iew.iq.vector_iq.up_fu_nack)
             < U(s.frontend.bac.bpu.up_bpu_comb),
+        )
+
+        # ------------------------------------------------------------------
+        # Scheduling constraints (Problem 7 fix, 2026-08-06)
+        #
+        # up_icache_resp (testbench) calls s.core.icache_resp (CalleeIfcCL)
+        # which forwards to Frontend's icache handler. The handler writes
+        # _pending_* buffers consumed by bpu.up_bpu_comb, fetch.up_dispatch,
+        # and decode.up_dispatch in the same cycle. The scheduler infers
+        # U(up_icache_resp) < M(icache_resp) but cannot trace through the
+        # CalleeIfcCL body to the consumers. Explicit M<U constraints
+        # complete the chain.
+        #
+        # sw fix: M(icache_resp) < U(bpu.up_bpu_comb) [bisection-verified]
+        # ------------------------------------------------------------------
+        s.add_constraints(
+            M(s.icache_resp) < U(s.frontend.bac.bpu.up_bpu_comb),
+            M(s.icache_resp) < U(s.frontend.fetch.up_dispatch),
+            M(s.icache_resp) < U(s.frontend.decode.up_dispatch),
         )
 
     def line_trace(s):
