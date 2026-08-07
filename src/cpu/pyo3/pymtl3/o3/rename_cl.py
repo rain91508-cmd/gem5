@@ -895,7 +895,17 @@ class RenameCL(Component):
                             )
                         if os.environ.get(
                             "BGE_DEBUG"
-                        ) and new_phys.flat_index in (208, 209, 206, 63, 80):
+                        ) and new_phys.flat_index in (
+                            208,
+                            209,
+                            206,
+                            63,
+                            80,
+                            240,
+                            234,
+                            236,
+                            214,
+                        ):
                             print(
                                 f"[FIP_PUSH] P{new_phys.flat_index} pushed to FIP entry_seqnum={entry_seqnum} arch_reg={arch_reg} squash_sq={squash_seqnum} ckpt_sq={ckpt_seqnum}",
                                 flush=True,
@@ -992,6 +1002,17 @@ class RenameCL(Component):
                     tid
                 ]
                 s._next_interval_counter[tid] = s._state_interval_counter[tid]
+                # BUGFIX (double-alloc): _next_ckpt_forced_clear is a
+                # same-cycle one-shot pulse consumed by @update_ff (it is set
+                # True in @update_once when a forced trigger fires, read in the
+                # SAME cycle's @update_ff to clear _state_ckpt_forced).  It must
+                # be reset every cycle.  Previously it persisted forever after
+                # the first trap's forced save; on a SECOND trap the @update_ff
+                # would latch _state_ckpt_forced=True and then immediately clear
+                # it (the stale flag made the second independent `if` fire),
+                # so no forced checkpoint save was ever taken after the 2nd+
+                # trap -> checkpoint coverage gap -> CAM miss -> DOUBLE-ALLOC.
+                s._next_ckpt_forced_clear[tid] = False
                 s._next_replay_walk_done[tid] = s._state_replay_walk_done[tid]
                 s._next_free_walk_done[tid] = s._state_free_walk_done[tid]
 
@@ -1095,6 +1116,11 @@ class RenameCL(Component):
                             # squash_sq are squashed; survivors (seqnum <=
                             # squash_sq) are the committed instructions whose
                             # mappings are now in arch_map.
+                            if os.environ.get("BGE_DEBUG"):
+                                print(
+                                    f"[TRAP_SQUASH] squash_sq={squash_sq} tid={tid}",
+                                    flush=True,
+                                )
                             s._next_ckpt_seqnum[tid] = squash_sq
                             s._next_restore_pending[tid] = True
                             # Invalidate ALL ckpt metadata for this tid in
@@ -1122,6 +1148,17 @@ class RenameCL(Component):
                             s._next_interval_counter[tid] = (
                                 s._cfg_squash_checkpoint_interval
                             )
+                            # BUGFIX (double-alloc): discard any stale
+                            # checkpoint-save-pending from a WRONG-PATH save
+                            # (e.g. seq=410 saved just before a trap at 369).
+                            # The stale _state_ckpt_save_pending would survive
+                            # the Squashing cycles (line 1498 is skipped while
+                            # status==Squashing) and on the first post-trap
+                            # Running cycle reset the armed interval counter
+                            # (16) back to 0, defeating the arming above.  The
+                            # wrong-path checkpoint is invalidated by
+                            # arch_map_restore anyway.
+                            s._next_ckpt_save_pending[tid] = False
                             # Call arch_map_restore on RenameMap.
                             # Guarded so standalone Rename tests
                             # (unconnected CallerIfcCL) do not crash.
@@ -1220,6 +1257,15 @@ class RenameCL(Component):
                                 # replays all survivors (ckpt_seqnum=0).
                                 s._next_ckpt_seqnum[tid] = 0
                                 s._next_restore_pending[tid] = False
+                                if os.environ.get("BGE_DEBUG"):
+                                    print(
+                                        f"[CKPT_CAM_MISS] squash_sq={squash_sq} tid={tid} "
+                                        f"meta_valid={[s._state_ckpt_meta_valid[m] for m in range(s._cfg_num_checkpoints)]} "
+                                        f"meta_seq={[s._state_ckpt_meta_seqnum[m] if s._state_ckpt_meta_valid[m] else -1 for m in range(s._cfg_num_checkpoints)]} "
+                                        f"meta_tid={[s._state_ckpt_meta_tid[m] if s._state_ckpt_meta_valid[m] else -1 for m in range(s._cfg_num_checkpoints)]} "
+                                        f"next_free_local={s._state_ckpt_next_free_local}",
+                                        flush=True,
+                                    )
 
                         # Reset walk-done flags for new squash (ADR 0005).
                         s._next_replay_walk_done[tid] = False
@@ -2012,6 +2058,14 @@ class RenameCL(Component):
                         ckpt_save_req.rmap_ckpt_seqnum = ckpt_trigger_seqnum
                         s.call_rename_map_ckpt_save(ckpt_save_req)
                         s._next_ckpt_save_pending[tid] = True
+                        if os.environ.get("BGE_DEBUG"):
+                            print(
+                                f"[CKPT_SAVE] slot={save_slot} seqnum={ckpt_trigger_seqnum} "
+                                f"trigger_offset={ckpt_trigger_offset} "
+                                f"ic={s._state_interval_counter[tid]} "
+                                f"forced={s._state_ckpt_forced[tid]}",
+                                flush=True,
+                            )
                         # Buffer metadata update for local mirror
                         s._pending_ckpt_meta_save = (
                             save_slot,

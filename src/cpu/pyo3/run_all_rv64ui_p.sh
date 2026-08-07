@@ -18,9 +18,9 @@ TESTS=(
   rv64ui-p-or rv64ui-p-ori
   rv64ui-p-xor rv64ui-p-xori
   rv64ui-p-slt rv64ui-p-slti rv64ui-p-sltu rv64ui-p-sltiu
-  rv64ui-p-sll rv64ui-p-slli rv64ui-p-sllw
-  rv64ui-p-srl rv64ui-p-srli rv64ui-p-srlw
-  rv64ui-p-sra rv64ui-p-srai rv64ui-p-sraw
+  rv64ui-p-sll rv64ui-p-slli rv64ui-p-slliw rv64ui-p-sllw
+  rv64ui-p-srl rv64ui-p-srli rv64ui-p-srliw rv64ui-p-srlw
+  rv64ui-p-sra rv64ui-p-srai rv64ui-p-sraiw rv64ui-p-sraw
   rv64ui-p-lui rv64ui-p-auipc
   rv64ui-p-beq rv64ui-p-bge rv64ui-p-bgeu
   rv64ui-p-blt rv64ui-p-bltu rv64ui-p-bne

@@ -1414,7 +1414,7 @@ class CommitCL(Component):
                             if i >= fl_free_idx:
                                 break
                             _pf = fl_req.cmt_fl_free_phys_reg[i].flat_index
-                            if _pf in (63, 80, 206, 208):
+                            if _pf in (63, 80, 206, 208, 240, 234, 236, 214):
                                 _src = (
                                     "commit"
                                     if i < commit_free_count

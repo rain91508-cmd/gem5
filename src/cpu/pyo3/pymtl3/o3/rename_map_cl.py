@@ -1108,6 +1108,10 @@ class RenameMapCL(Component):
         # (Spec Sections 4.1-4.7)
         # ==================================================================
 
+        # Debug: capture top component to read the existing simulation
+        # cycle counter (top._sim.simulated_cycles) for invariant prints.
+        _dbg_top = s._dsl.elaborate_top
+
         @update_ff
         def up_rename_map():
             """Apply pending operations to RenameMap state.
@@ -1197,12 +1201,31 @@ class RenameMapCL(Component):
                             )
                         _overlap = _free & _mapped
                         if _overlap:
+                            _src = []
+                            for _t in range(s._cfg_max_threads):
+                                for _a in range(
+                                    s._cfg_num_arch_regs_per_class[_c]
+                                ):
+                                    _pr = s._state_spec_map[_t][_c][_a]
+                                    if _pr.flat_index in _overlap:
+                                        _src.append((_t, _a))
                             print(
-                                f"BGE_DBG PHYS_REG_INVARIANT: "
+                                f"BGE_DBG PHYS_REG_INVARIANT cyc={_dbg_top._sim.simulated_cycles}: "
                                 f"DOUBLE-ALLOC class={_c} "
                                 f"phys_regs={_overlap} "
                                 f"free_count={_fl_count} "
-                                f"mapped_count={len(_mapped)}",
+                                f"mapped_count={len(_mapped)} "
+                                f"arch_src={_src} "
+                                f"fl_head={s.free_list._state_head[_c]} "
+                                f"fl_tail={s.free_list._state_tail[_c]} "
+                                f"pend_bypass={s._pending_bypass_apply is not None} "
+                                f"pend_set={s._pending_set_apply is not None} "
+                                f"pend_commit={s._pending_commit is not None} "
+                                f"pend_ckpt_restore={s._pending_ckpt_restore is not None} "
+                                f"pend_arch_restore={s._pending_arch_restore is not None} "
+                                f"restore_done={s._state_restore_done} "
+                                f"save_done={s._state_save_done} "
+                                f"ckpt_valid={s._state_ckpt_valid}",
                                 flush=True,
                             )
                         _total = s._cfg_num_phys_regs_per_class[_c]

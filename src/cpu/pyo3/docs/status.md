@@ -6,10 +6,10 @@
 
 ---
 
-Last updated: 2026-08-07 (session: **Problem 7 continued - 39/40 rv64ui-p-* PASS.** sd root cause fully diagnosed: trap cycle in Commit re-detects trap after ROBSquashing->Running transition, causing repeated pipeline flushes that prevent ecall from reaching Commit. PC goes past code end, icache returns fault, Decode stays Idle. Fix requires commit-side logic change to prevent trap re-detection for retired instructions.)
+Last updated: 2026-08-07 (session: **Problem 7 RESOLVED — rv64ui-p-sd DOUBLE-ALLOC root cause found and fixed.** Root cause: ADR 0005 forced-checkpoint arming after a TRAP squash was defeated by two stale-state bugs in `rename_cl.py`: (1) `_next_ckpt_forced_clear` (same-cycle one-shot pulse) was never reset per-cycle, so on the 2nd+ trap the `@update_ff` latched `_state_ckpt_forced=True` then IMMEDIATELY cleared it via the stale flag — the forced post-trap checkpoint save never fired; (2) a wrong-path `_state_ckpt_save_pending` survived the Squashing cycles and clobbered the armed interval counter (16) back to 0 on the first post-trap Running cycle. Result: checkpoint coverage gap after the 2nd trap → branch-mispredict CAM lookup misses → no spec_map restore → Phase 3 frees squashed `new_phys` into FreeList while spec_map still maps them → PHYS_REG DOUBLE-ALLOC → deadlock. Fix: reset `_next_ckpt_forced_clear` to False in the per-cycle defaults + clear `_next_ckpt_save_pending` in the trap-squash handler. VERIFIED: all 50 standard rv64ui-p-* PASS (fixed seed) and at ALL `PYMTL3_SCHED_PERM_SEED` 0-9 (500/500 runs; sd was previously TIMEOUT at {6,8,9,15,17}).)
 
-**Current rv64ui-p-* summary (canonical, fixed-seed):** 50 tests — 50 PASS, 0 FAIL, 0 TIMEOUT (rv64ui-p-init trap test deselected).
-**Schedule-randomization summary (PYMTL3_SCHED_PERM_SEED 0-19, Linux 2026-08-06):** 37/40 rv64ui-p-* PASS at PERM_SEED=0. sw fixed (was failing at seed 4). sd and fence_i TIMEOUT at ALL seeds 0-19 on Linux (pre-existing, not regressions). NOTE: Windows results differ due to path-dependent src_loc in schedule sort key.
+**Current rv64ui-p-* summary (canonical, fixed-seed):** 50 standard tests — 50 PASS, 0 FAIL, 0 TIMEOUT. (Test-set accounting: the ISA dir holds 54 `rv64ui-p-*` ELFs = 50 standard riscv-tests + 4 local custom tests `ld_st`/`st_ld`/`ma_data`/`simple`. The standard 50 = 47 in `run_all_rv64ui_p.sh` + `slliw`/`sraiw`/`srliw`. **NOTE:** the older "rv64ui-p-init trap test deselected" wording was stale — no `rv64ui-p-init` test exists in this riscv-tests submodule.)
+**Schedule-randomization summary (PYMTL3_SCHED_PERM_SEED 0-9, Linux 2026-08-07):** 50/50 standard rv64ui-p-* PASS at fixed seed; **500/500 PASS** across all 50 tests × PERM_SEED 0-9 (20000 cyc cap). rv64ui-p-sd PASS at ALL seeds (was TIMEOUT at {6,8,9,15,17} — DOUBLE-ALLOC bug, fixed 2026-08-07, see Problem 7). NOTE: Windows results differ due to path-dependent src_loc in schedule sort key.
 - **Problem 2 (StoreSet LFST redesign) — COMMITTED.** ADR 0035 (reverses
   ADR 0024 D5) realized as 5 parts: LFST keyed by `sq_idx`; populate at
   dispatch; clear at store address translation; in-flight check at
@@ -72,9 +72,9 @@ latent load failures.
   FAIL / 1 TIMEOUT — sh/sb/sw/sd PASS (+4 vs the 2026-08-04 baseline), but
   lb/lbu/lhu/ld FAIL exit=19 (Problem 4, latent, was masked in the
   pre-P1+2 baseline). fence_i TIMEOUT (pre-existing). Same 42-PASS count,
-  different set. **After Problem 4 fix + Problem 5b fix (verified 2026-08-06):
-  50 PASS / 0 FAIL / 0 TIMEOUT (all rv64ui-p-* pass; rv64ui-p-init trap test
-  deselected).**
+  different set. **After Problem 4 fix + Problem 5b fix (verified 2026-08-06)
+  + Problem 7 fix (verified 2026-08-07): 50 PASS / 0 FAIL / 0 TIMEOUT (all 50
+  standard rv64ui-p-* pass).**
 
 | Test | det=0 Status | Cycles | Notes |
 |------|--------|--------|-------|
@@ -214,9 +214,22 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
   fixed-seed PASS was masking it, not fixing it. All findings moved to
   Problem 7 below. (The Problem 4 `PR_MAX` fix is still valid and committed.)
 
-- **HIGH — Problem 7 (rv64ui-p-sd schedule-dependent frontend deadlock):
-  OPEN, ready for handover.** Enabling scheduling randomness surfaces a real
-  missing-constraint bug. FULL DETAIL BELOW for the next agent.
+- **RESOLVED — Problem 7 (rv64ui-p-sd PHYS_REG DOUBLE-ALLOC deadlock):
+  FIXED + VERIFIED 2026-08-07.** Enabling scheduling randomness surfaced a
+  real functional bug (NOT a missing schedule constraint): the ADR 0005
+  forced-checkpoint-after-trap arming was defeated by two stale-state bugs in
+  `rename_cl.py`. See root-cause summary at top of this file. Note: the
+  earlier "frontend FTQ-full" handover theory was a downstream symptom (the
+  pipeline stalls behind the DOUBLE-ALLOC'd rename map), not the root cause.
+  Evidence trail (BGE_DEBUG): `[CKPT_SAVE] slot=18 seq=410 ... forced=False`
+  → `[TRAP_SQUASH] squash_sq=369` → `[CKPT_SAVE] slot=19 seq=473 ... forced=False
+  ic=12` (arming LOST; first trap at 45 correctly produced `forced=True ic=16`)
+  → `[CKPT_CAM_MISS] squash_sq=471` with ALL mirror ckpts > 471
+  (`473,503,506,520,522,580,588`) → FIP_PUSH P240/236/234 with `ckpt_sq=0`
+  → DOUBLE-ALLOC at cyc=370. Fix: (1) reset `_next_ckpt_forced_clear[tid]`
+  per-cycle in `up_rename` Phase-1 defaults; (2) clear stale
+  `_next_ckpt_save_pending[tid]` in the trap-squash handler. Old repro note
+  (kept for reference) below.
 
   **Repro:**
   - Fixed seed (default `PYMTL3_SEED=42`): `rv64ui-p-sd` PASSES (~2800 cyc).
