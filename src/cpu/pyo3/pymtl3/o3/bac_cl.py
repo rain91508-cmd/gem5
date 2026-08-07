@@ -835,14 +835,16 @@ class BACCL(Component):
 
             tid = req.bac_resteer_req_tid
 
-            # Priority 4 guard: skip if already Squashing (BAC Block Spec Section 2.2)
-            # Read from next-state to see same-cycle changes
-            if s._next_bacStatus[tid] == BACStatus.Squashing:
-                return _make_bac_to_fetch_resteer_resp()
-
             # Buffer the request; up_tick processes it (writes _next_* via
             # _squash). The M<U constraint guarantees up_tick runs AFTER
             # this method, so the buffer is populated before consumption.
+            #
+            # Note: do NOT drop the request when BAC is Squashing. up_tick
+            # transitions Squashing -> Running (Priority 11) BEFORE processing
+            # the resteer buffer. The resteer then overrides the transition,
+            # re-entering Squashing with the new PC. This is correct: a
+            # stale FTQ resteer must redirect BAC even if BAC was squashing
+            # in the previous cycle. Dropping causes FTQ drain deadlock.
             s._pending_bac_resteer[tid] = req
             return _make_bac_to_fetch_resteer_resp(ack=False)
 
