@@ -453,6 +453,12 @@ class FrontendCL(Component):
             M(s.backward_ctrl) < M(s.call_fetch_bc),
             M(s.backward_ctrl) < M(s.call_decode_bc),
             M(s.backward_ctrl) < M(s.call_bac_bc),
+            # M<M constraint: icache_resp CalleeIfcCL method calls
+            # call_fetch_icache inside its body. Same pattern as
+            # backward_ctrl above. Without this, the scheduler may
+            # schedule call_fetch_icache before icache_resp delivers
+            # the response, causing silent response drops (Problem 7b).
+            M(s.icache_resp) < M(s.call_fetch_icache),
         )
 
     # ------------------------------------------------------------------

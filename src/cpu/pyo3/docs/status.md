@@ -6,7 +6,7 @@
 
 ---
 
-Last updated: 2026-08-06 (session: **Problem 7 PARTIAL FIX - scheduling constraints applied to canonical.** 37/40 rv64ui-p-* PASS at PERM_SEED=0 on Linux. sw fixed (M(icache_resp) < U(bpu.up_bpu_comb), bisection-verified). sd and fence_i remain as pre-existing Linux failures (fail at ALL perm seeds on Linux; pass on Windows due to different src_loc sort key). These require deeper logic analysis beyond scheduling constraints.)
+Last updated: 2026-08-07 (session: **Problem 7 continued - 39/40 rv64ui-p-* PASS.** fence_i fixed (M(icache_resp) < M(call_fetch_icache) M<M constraint). sd TrapPending fixed (Priority 3a exit transition + TrapPending added to fetch eligibility lists). sd still has remaining FTQ drain deadlock (BAC FTQFull + Decode Idle) requiring further analysis.)
 
 **Current rv64ui-p-* summary (canonical, fixed-seed):** 50 tests — 50 PASS, 0 FAIL, 0 TIMEOUT (rv64ui-p-init trap test deselected).
 **Schedule-randomization summary (PYMTL3_SCHED_PERM_SEED 0-19, Linux 2026-08-06):** 37/40 rv64ui-p-* PASS at PERM_SEED=0. sw fixed (was failing at seed 4). sd and fence_i TIMEOUT at ALL seeds 0-19 on Linux (pre-existing, not regressions). NOTE: Windows results differ due to path-dependent src_loc in schedule sort key.

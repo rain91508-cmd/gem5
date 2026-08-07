@@ -719,6 +719,19 @@ class PerThreadFetchCL(Component):
             s._pending_trap_pending = False
             return True
 
+        # Priority 3a: TrapPending -> Running/FtqWait (when trap_pending cleared)
+        # Spec gap fix (Problem 7a, 2026-08-07): Fetch Block Spec Section 3.8
+        # did not define TrapPending as a source state for -> Running.
+        # Without this, Fetch stays in TrapPending forever when commit's
+        # trap cycle re-asserts trap_pending.
+        if s._state_status == FetchStatus.TrapPending:
+            if not tick_req.pt_stalls_drain:
+                if tick_req.pt_ftq_head_valid:
+                    s._pending_status = FetchStatus.Running
+                else:
+                    s._pending_status = FetchStatus.FtqWait
+                return True
+
         # Priority 4: decode squash -> do_squash(), return
         # Decode squash is also handled at the FetchCL level.
 

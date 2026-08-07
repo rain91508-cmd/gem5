@@ -842,6 +842,7 @@ class FetchCL(Component):
                     FetchStatus.Idle,
                     FetchStatus.FtqWait,
                     FetchStatus.Squashing,
+                    FetchStatus.TrapPending,
                 ):
                     # Mark selected thread as skipped (equivalent to moving to back)
                     s._next_thread_skip[tid] = True
@@ -985,6 +986,7 @@ class FetchCL(Component):
                     FetchStatus.Squashing,
                     FetchStatus.IcacheAccessComplete,
                     FetchStatus.FtqWait,
+                    FetchStatus.TrapPending,
                 ):
                     s._next_global_status = FetchGlobalStatus.Active
                     return
@@ -1135,6 +1137,7 @@ class FetchCL(Component):
                     FetchStatus.Idle,
                     FetchStatus.FtqWait,
                     FetchStatus.Squashing,
+                    FetchStatus.TrapPending,
                 ):
                     count += 1
             return count
