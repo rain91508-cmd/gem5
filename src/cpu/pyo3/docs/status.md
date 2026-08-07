@@ -6,7 +6,7 @@
 
 ---
 
-Last updated: 2026-08-07 (session: **Problem 7 continued - bac_resteer Squashing guard removed.** 39/40 rv64ui-p-* PASS. sd still TIMEOUTs: resteer now works (94 consumed vs 0 before) but FTQ keeps refilling. The test PC advances past code end (0x800008c0 > 0x800008b8) suggesting ecall trap handling or tohost store detection issue. Requires deeper analysis of trap-to-store-to-host path.)
+Last updated: 2026-08-07 (session: **Problem 7 continued - 39/40 rv64ui-p-* PASS.** sd root cause fully diagnosed: trap cycle in Commit re-detects trap after ROBSquashing->Running transition, causing repeated pipeline flushes that prevent ecall from reaching Commit. PC goes past code end, icache returns fault, Decode stays Idle. Fix requires commit-side logic change to prevent trap re-detection for retired instructions.)
 
 **Current rv64ui-p-* summary (canonical, fixed-seed):** 50 tests — 50 PASS, 0 FAIL, 0 TIMEOUT (rv64ui-p-init trap test deselected).
 **Schedule-randomization summary (PYMTL3_SCHED_PERM_SEED 0-19, Linux 2026-08-06):** 37/40 rv64ui-p-* PASS at PERM_SEED=0. sw fixed (was failing at seed 4). sd and fence_i TIMEOUT at ALL seeds 0-19 on Linux (pre-existing, not regressions). NOTE: Windows results differ due to path-dependent src_loc in schedule sort key.
