@@ -908,9 +908,12 @@ class PerThreadFetchCL(Component):
                 s._pending_status = FetchStatus.FtqWait
                 return
             # Upper-bound check: PC has exceeded FTQ entry
+            # Just pop the exhausted head and continue to the next entry.
+            # Do NOT request a BAC resteer here - the resteer would squash
+            # ALL FTQ entries (including valid ones for subsequent PCs),
+            # causing an infinite squash-refill loop. The next FTQ entry
+            # should cover the current PC (BAC generates contiguous entries).
             if s._pending_pc >= tick_req.pt_ftq_end_pc:
-                s._pending_resp.pt_bac_resteer_req_valid = True
-                s._pending_resp.pt_bac_resteer_req_pc = s._pending_pc
                 s._pending_resp.pt_ftq_pop_req = True
                 s._pending_resp.pt_ftq_clear_head_history = True
                 s._pending_status = FetchStatus.FtqWait
