@@ -242,6 +242,10 @@ class CommitCL(Component):
         s._next_squash_after_seqnum = [0] * s._cfg_max_threads
         s._next_squash_after_pc = [0] * s._cfg_max_threads
         s._next_no_squash_from_tc = [False] * s._cfg_max_threads
+        # Track whether the faulting instruction's retire has been sent
+        # during ROBSquashing (deferred from trap-detection time).
+        s._state_trap_retire_sent = [False] * s._cfg_max_threads
+        s._next_trap_retire_sent = [False] * s._cfg_max_threads
         # FIP ring buffer (ADR 0002): data + head + tail + count per thread
         s._next_fip_data = _make_fip_data()
         s._next_fip_head = [0] * s._cfg_max_threads
@@ -618,11 +622,20 @@ class CommitCL(Component):
             commit_selected = 0
 
             # Advance existing ROBSquashing walks (Spec Section 3.1)
+            # Deferred retire: send the faulting instruction's retire
+            # when the ROB has accepted the squash (is in ROBSquashing).
+            # Transition to Running only when BOTH squash done AND retire sent.
             if rob_resp is not None:
                 for tid in range(s._cfg_max_threads):
                     if s._next_commit_status[tid] == CommitStatus.ROBSquashing:
-                        if rob_resp.rob_squash_done[tid]:
+                        if not s._state_trap_retire_sent[tid]:
+                            s._pre_rob_req.rob_retire_req = True
+                            s._pre_rob_req.rob_retire_thread = tid
+                            s._pre_rob_req.rob_retire_count = 1
+                            s._next_trap_retire_sent[tid] = True
+                        elif rob_resp.rob_squash_done[tid]:
                             commit_new_status[tid] = CommitStatus.Running
+                            s._next_trap_retire_sent[tid] = False
 
             # --------------------------------------------------------------
             # 4. Process squash sources (Spec Section 3.7)
@@ -975,12 +988,8 @@ class CommitCL(Component):
                                     and s.cpu_trap.rdy()
                                 ):
                                     s.cpu_trap(mce_fault, head.robhi_pc)
-                                # Retire the faulting head so it doesn't
-                                # re-trigger after the squash (same fix as
-                                # the fault/trap path below).
-                                rob_req.rob_retire_req = True
-                                rob_req.rob_retire_thread = selected_tid
-                                rob_req.rob_retire_count = 1
+                                # Retire deferred to ROBSquashing block
+                                # (after ROB accepts the squash).
                                 s._next_bc_done_seqnum[selected_tid] = (
                                     head.robhi_seqnum
                                 )
@@ -1562,6 +1571,8 @@ class CommitCL(Component):
                 # R17: reset trap_pc state/next to match construct init ([0]).
                 s._state_trap_pc = [0] * s._cfg_max_threads
                 s._next_trap_pc = [0] * s._cfg_max_threads
+                s._state_trap_retire_sent = [False] * s._cfg_max_threads
+                s._next_trap_retire_sent = [False] * s._cfg_max_threads
                 s._next_committed_stores = [False] * s._cfg_max_threads
                 s._next_check_empty_rob = [False] * s._cfg_max_threads
                 s._next_has_stores_to_wb_prev = [False] * s._cfg_max_threads
@@ -1650,6 +1661,9 @@ class CommitCL(Component):
                     s._state_trap_squash[tid] = s._next_trap_squash[tid]
                     s._state_tc_squash[tid] = s._next_tc_squash[tid]
                     s._state_interrupt[tid] = s._next_interrupt[tid]
+                    s._state_trap_retire_sent[tid] = s._next_trap_retire_sent[
+                        tid
+                    ]
                 s._state_selected_thread = s._next_selected_thread
                 s._state_rr_ptr = s._next_rr_ptr
                 s._state_drain_pending = s._next_drain_pending
