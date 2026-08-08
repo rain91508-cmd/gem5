@@ -52,6 +52,47 @@ Original status.md header (at time of split):
   correct. Plan-set:
   `docs/superpowers/plans/2026-08-07-plan-set-rv64uc-c-extension.md`.
 
+- 2026-08-07: **Housekeeping — completed problems archived from status.md
+  (Problems 2/3/4/6/7 + fence-policy lift).** status.md is now a live board
+  (Current Focus + Test Status + Open Issues + Diverge-from-Spec only); these
+  resolutions moved here so history is preserved.
+  - **Problem 2 (StoreSet LFST redesign) — COMMITTED.** ADR 0035 (reverses
+    ADR 0024 D5) realized as 5 parts: LFST keyed by `sq_idx`; populate at
+    dispatch; clear at store address translation; in-flight check at
+    `set_dependent`; squash recompute with `sq_idx`. Verified: sh deadlock
+    broken; block tests 100% (StoreSet 19, SQStore 116, LQCore 116,
+    LSQParent 265). ADR:
+    `docs/superpowers/o3_execute/adr/0035-lfst-reverse-0024-d5.md`.
+  - **Problem 3 (LQ ring head-stuck-at-hole) — VERIFIED + COMMITTED.** Two-part
+    fix in `lq_core_cl.py`: (A) `commit_loads` hole-skip (advance head past
+    squashed invalid entries); (B) `violation_check` full-range scan with
+    `valid`/`tid` guards (matches §3.7 snoop pattern). Verified det=1:
+    sh/sb/sw/sd PASS.
+  - **Problem 4 (det=0 lb/lbu/lhu/ld latent nondeterminism) — FIXED
+    2026-08-06.** Two fixes: FuPool stale-branch-metadata clear +
+    PerThreadFetch `M(tick_ifc) < M(squash_ifc)` constraint. All 4 tests PASS
+    det=0 and det=1.
+  - **Problem 6 (rv64ui-p-sd TIMEOUT) — SUPERSEDED by Problem 7.** Fixed-seed
+    PASS was masking a schedule-dependent deadlock re-exposed under
+    `PYMTL3_SCHED_PERM_SEED` randomization.
+  - **Problem 7 (rv64ui-p-sd PHYS_REG DOUBLE-ALLOC deadlock) — FIXED +
+    VERIFIED 2026-08-07.** Enabling scheduling randomness surfaced a real
+    functional bug (NOT a missing schedule constraint): the ADR 0005
+    forced-checkpoint-after-trap arming was defeated by two stale-state bugs in
+    `rename_cl.py` — (1) reset `_next_ckpt_forced_clear[tid]` per-cycle in
+    `up_rename` Phase-1 defaults; (2) clear stale
+    `_next_ckpt_save_pending[tid]` in the trap-squash handler. sd PASS at ALL
+    PERM seeds 0-19. The earlier "frontend FTQ-full" handover theory was a
+    downstream symptom, not the root cause. Evidence trail: `[CKPT_SAVE]
+    forced=False` → `[TRAP_SQUASH]` → arming lost → `[CKPT_CAM_MISS]` →
+    FIP_PUSH with `ckpt_sq=0` → DOUBLE-ALLOC.
+  - **Fence policy (2026-08-05): LIFTED.** The session-specific file fence is
+    no longer in effect; previously-fenced files (`lsq_parent_cl.py`,
+    `sq_store_cl.py`, `lq_core_cl.py`, `free_list_cl.py`, `rename_cl.py`,
+    `read_operand_base_cl.py`) are open; the grill gate still governs fix
+    mechanisms. See plan-set
+    `docs/superpowers/plans/2026-08-05-plan-set-iq-deadlock-sh.md`.
+
 - 2026-08-07: **Problem 8 RESOLVED — rv64um / M-extension support COMPLETE.
   Resolves: status.md "NEXT — Problem 8 (rv64um / M-extension support)".**
   All 13 `rv64um-p-*` tests now PASS at all `PYMTL3_SCHED_PERM_SEED` 0-9
