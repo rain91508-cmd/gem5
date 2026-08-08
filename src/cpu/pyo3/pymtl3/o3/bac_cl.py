@@ -161,7 +161,7 @@ class BACCL(Component):
         cfg_num_threads=P.MaxThreads,
         cfg_ftq_entries=P.FTQEntries,
         cfg_fetch_target_width=32,
-        cfg_min_inst_size=4,
+        cfg_min_inst_size=2,
         cfg_max_ft_per_cycle=1,
         cfg_max_taken_pred_per_cycle=1,
         cfg_initial_pc=0,
@@ -533,6 +533,7 @@ class BACCL(Component):
                             bpu_squash_bb_idx=bb_idx,
                             bpu_squash_tid=tid,
                             bpu_squash_pc=corrected_pc,
+                            bpu_squash_inst_size=tick_req.dec_bpu_inst_size,
                         )
                     )
                     # BAC remains Running; no status change for this path
@@ -711,10 +712,17 @@ class BACCL(Component):
                             next_pc = pred_resp.bpu_predict_target
                             num_taken += 1
                         else:
-                            next_pc = end_pc + s._cfg_min_inst_size
+                            # Not-taken: fallthrough advances past the branch
+                            # by its actual size (2B for a compressed RVC
+                            # branch, 4B for a base branch).
+                            next_pc = end_pc + (
+                                2 if btb_resp.btb_access_inst_size == 0 else 4
+                            )
                     else:
                         # BPU not ready or no response — use fallthrough
-                        next_pc = end_pc + s._cfg_min_inst_size
+                        next_pc = end_pc + (
+                            2 if btb_resp.btb_access_inst_size == 0 else 4
+                        )
 
                 # Create FTQ entry
                 # Determine if BPU history is valid (when branch_found and

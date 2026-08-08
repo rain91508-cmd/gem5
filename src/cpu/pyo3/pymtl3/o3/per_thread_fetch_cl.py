@@ -938,7 +938,6 @@ class PerThreadFetchCL(Component):
             return
         insts_fetched = 0
         current_pc = s._pending_pc
-        fetch_offset = s._pending_fetch_offset
 
         for _ in range(s._cfg_fetch_width):
             if insts_fetched >= remaining_budget:
@@ -963,19 +962,43 @@ class PerThreadFetchCL(Component):
                 break
 
             # Check if we have enough data in the active buffer
-            remaining = s._cfg_cache_blk_size - fetch_offset
+            # RVC per-instruction size (Fetch Block Spec §2.5): a 32-bit
+            # (base) instruction has bits[1:0] == 0b11; a 16-bit compressed
+            # (RVC) instruction has bits[1:0] != 0b11.  Fetch uses the size
+            # to advance PC and to detect line-boundary spanning.
+            active = s._pending_fetch_buf_active
+            byte_off = current_pc - s._pending_fetch_buf_pc[active]
+            # Keep the state offset in sync so _prepare_merge() (which reads
+            # s._pending_fetch_offset) sees the current byte position.
+            s._pending_fetch_offset = byte_off
+            hw = (s._pending_fetch_buf[active] >> (byte_off * 8)) & 0xFFFF
+            inst_size = 2 if (hw & 0x3) != 0x3 else 4
+            remaining = s._cfg_cache_blk_size - byte_off
 
             # Line boundary handling: prepare merge if near end of line
-            if remaining < s._cfg_inst_size:
+            if remaining == 0:
+                # Exact line boundary: _prepare_merge() swaps to the shadow
+                # buffer (the prefetched next line).
+                if not s._prepare_merge():
+                    # Shadow buffer not ready: stall (data_stall)
+                    break
+                # Recompute size from the new active buffer.
+                active = s._pending_fetch_buf_active
+                byte_off = current_pc - s._pending_fetch_buf_pc[active]
+                hw = (s._pending_fetch_buf[active] >> (byte_off * 8)) & 0xFFFF
+                inst_size = 2 if (hw & 0x3) != 0x3 else 4
+            elif inst_size == 4 and remaining < 4:
+                # A 32-bit instruction can span a 64-byte cache line (e.g.
+                # when a 16-bit RVC instruction leaves it at byte offset 62).
+                # 16-bit instructions are 2-byte aligned and never straddle
+                # a line, so the merge path is only entered for 32-bit ones.
                 if not s._prepare_merge():
                     # Shadow buffer not ready: stall (data_stall)
                     break
                 if s._pending_fetch_buf_merge_valid:
                     # Use merge register data as machInst
-                    next_pc = current_pc + s._cfg_inst_size
-                    merge_machInst = (
-                        s._pending_fetch_buf_merge >> (fetch_offset * 8)
-                    ) & 0xFFFFFFFF
+                    next_pc = current_pc + inst_size
+                    merge_machInst = s._pending_fetch_buf_merge & 0xFFFFFFFF
                     inst = s.build_inst(
                         pc=current_pc,
                         next_pc=next_pc,
@@ -983,25 +1006,23 @@ class PerThreadFetchCL(Component):
                         ftq_predicted_taken=s._pending_ftq_predicted_taken,
                         ftq_pred_target=s._pending_ftq_pred_target,
                         machInst=merge_machInst,
+                        inst_size=inst_size,
                     )
                     insts_fetched += 1
                     s._pending_resp.pt_activity = True
                     s._pending_fetch_buf_merge_valid = False
                     current_pc = next_pc
-                    fetch_offset += s._cfg_inst_size
                     if s._pending_predicted_branch:
                         s._pending_predicted_branch = False
                         break
                     continue
 
-            # For RISC-V: fixed 4-byte instructions, no macro-ops
-            # Spec reference: Section 9.1 RISC-V only
-            next_pc = current_pc + s._cfg_inst_size
+            # For RISC-V: 2-byte (compressed) or 4-byte (base) instructions
+            # Spec reference: Section 9.1 RISC-V only (RVC 2/4-byte support)
+            next_pc = current_pc + inst_size
 
             # Check if we've exhausted the current fetch buffer
-            active = s._pending_fetch_buf_active
-            buffer_offset = current_pc - s._pending_fetch_buf_pc[active]
-            if buffer_offset >= s._cfg_cache_blk_size or buffer_offset < 0:
+            if byte_off >= s._cfg_cache_blk_size or byte_off < 0:
                 s._pending_pc = current_pc
                 s._pending_fetch_offset = 0
                 s._pending_fetch_buf_valid[active] = False
@@ -1017,6 +1038,7 @@ class PerThreadFetchCL(Component):
                 ftq_predicted_taken=s._pending_ftq_predicted_taken,
                 ftq_pred_target=s._pending_ftq_pred_target,
                 machInst=s._extract_inst(current_pc),
+                inst_size=inst_size,
             )
 
             insts_fetched += 1
@@ -1042,12 +1064,12 @@ class PerThreadFetchCL(Component):
 
             # Advance PC
             current_pc = next_pc
-            fetch_offset += s._cfg_inst_size
+            byte_off += inst_size
 
         # Update PC and offset for next cycle
         if insts_fetched > 0:
             s._pending_pc = current_pc
-            s._pending_fetch_offset = fetch_offset
+            s._pending_fetch_offset = byte_off
 
             # Check if we've crossed a buffer boundary --- issue pipelined
             # prefetch for the next cache line
@@ -1243,8 +1265,14 @@ class PerThreadFetchCL(Component):
         shadow = 1 - s._pending_fetch_buf_active
         if resp_data is not None:
             s._pending_fetch_buf[shadow] = resp_data
+            # Use the REQUESTED line address (from the linked-buffer entry),
+            # NOT align(_pending_pc): the response may be for a pipelined
+            # prefetch of the NEXT line while _pending_pc still points into
+            # the active line (RVC merge case).  align(_pending_pc) would
+            # mislabel a prefetched next line as the current line, making
+            # _prepare_merge() unable to find the spanning line.
             s._pending_fetch_buf_pc[shadow] = s._cache_line_alignPC(
-                s._pending_pc
+                s._pending_icache_buf_vaddr[idx]
             )
             s._pending_fetch_buf_valid[shadow] = True
 
@@ -1301,6 +1329,7 @@ class PerThreadFetchCL(Component):
         ftq_predicted_taken=False,
         ftq_pred_target=0,
         machInst=None,
+        inst_size=4,
     ):
         """Create a DynInst and push it to the fetch queue.
 
@@ -1413,7 +1442,7 @@ class PerThreadFetchCL(Component):
             fd_inst_branch_type=int(branch_type),
             fd_inst_fault=fault if fault is not None else 0,
             fd_inst_fetch_tick=0,  # Set by FetchCL
-            fd_inst_size=s._cfg_inst_size,
+            fd_inst_size=inst_size,
         )
 
         # Push to next-cycle fetch queue ring buffer
@@ -1463,10 +1492,20 @@ class PerThreadFetchCL(Component):
                 == s._pending_fetch_buf_pc[active] + s._cfg_cache_blk_size
             ):
                 # Merge tail of active + head of shadow
-                # For RISC-V, this is rare but handle it
-                merge_len = remaining + min(
-                    s._cfg_cache_blk_size, 4 - remaining
+                # For RISC-V (RVC), a 32-bit instruction can span the line
+                # boundary (e.g. after a 16-bit instruction leaves it at
+                # byte offset 62).  Assemble the merged bytes packed from
+                # bit 0: [active tail | shadow head].
+                tail = (
+                    s._pending_fetch_buf[active]
+                    >> (s._pending_fetch_offset * 8)
+                ) & ((1 << (remaining * 8)) - 1)
+                head_len = min(s._cfg_cache_blk_size, 4 - remaining)
+                head = s._pending_fetch_buf[shadow] & (
+                    (1 << (head_len * 8)) - 1
                 )
+                s._pending_fetch_buf_merge = tail | (head << (remaining * 8))
+                merge_len = remaining + head_len
                 s._pending_fetch_buf_merge_valid = True
                 s._pending_fetch_buf_merge_len = merge_len
                 return True

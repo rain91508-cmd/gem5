@@ -1480,7 +1480,7 @@ class C_addiw(Instruction):
 
         if RC1(self.machInst) == 0:
             raise IllegalInstFault("source reg x0", self.machInst)
-        Rc1 = Rc1 + imm
+        Rc1 = sext(Rc1 + imm, 32)
 
         # Write destination operands
         xc.set_int_reg(RC1(self.machInst), Rc1)
@@ -1496,7 +1496,7 @@ class C_addiw(Instruction):
 
         if RC1(self.machInst) == 0:
             raise IllegalInstFault("source reg x0", self.machInst)
-        Rc1 = Rc1 + imm
+        Rc1 = sext(Rc1 + imm, 32)
 
         # Construct and return result dataclass
         _result = IntAluRIResult(result_0=Rc1)
@@ -2053,7 +2053,7 @@ class C_subw(Instruction):
 
         # Execute
 
-        Rp1 = Rp1 - Rp2
+        Rp1 = sext(Rp1 - Rp2, 32)
 
         # Write destination operands
         xc.set_int_reg(RP1(self.machInst) + 8, Rp1 & 0xFFFFFFFFFFFFFFFF)
@@ -2067,7 +2067,7 @@ class C_subw(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rp1 = Rp1 - Rp2
+        Rp1 = sext(Rp1 - Rp2, 32)
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rp1 & 0xFFFFFFFFFFFFFFFF)
@@ -2099,7 +2099,7 @@ class C_addw(Instruction):
 
         # Execute
 
-        Rp1 = Rp1 + Rp2
+        Rp1 = sext(Rp1 + Rp2, 32)
 
         # Write destination operands
         xc.set_int_reg(RP1(self.machInst) + 8, Rp1 & 0xFFFFFFFFFFFFFFFF)
@@ -2113,7 +2113,7 @@ class C_addw(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rp1 = Rp1 + Rp2
+        Rp1 = sext(Rp1 + Rp2, 32)
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rp1 & 0xFFFFFFFFFFFFFFFF)

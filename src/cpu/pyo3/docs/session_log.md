@@ -9,6 +9,49 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-07: **Problem 9 RESOLVED — rv64uc / C-extension support COMPLETE.
+  Resolves: status.md "Next task: pass rv64uc tests" (rv64uc-p-rvc).**
+  `rv64uc-p-rvc` now PASS at det=0 (1614 cyc), det=1 (1605 cyc), and all
+  `PYMTL3_SCHED_PERM_SEED` 0-9 (10/10, 20000 cyc cap). Workflow: Phase-1
+  static analysis (main agent executed the analyzer role — no literal
+  sub-agent spawn tool in this environment) → grill gate (Option A approved)
+  → Phase-2 implement in `sa-rvc-pymtl3/` copy → verified → merged.
+  **Root cause (8 distinct gaps):** the C-extension decode (pyisa 53 C_*
+  classes) and the inst_size plumbing (fd/dr/ri, BTB) were already complete;
+  the frontend and a few semantic paths still assumed fixed 4-byte
+  instructions:
+  (A) fetch hardcoded `_cfg_inst_size=4` for slice/PC/offset + the line-boundary
+  merge register was never assembled + the icache-response shadow-PC was
+  written from `align(_pending_pc)` (mislabeled prefetched next lines — the
+  RVC merge at a 32-bit inst spanning offset 62 stalled forever);
+  (B) BAC `cfg_min_inst_size=4` (BTB scan step + not-taken fallthrough `end_pc+4`);
+  (C) commit `robhi_pc + 4` (ROB carried no inst_size);
+  (D) bpred `btb_update_inst_size=4` hardcoded at 2 commit-time sites;
+  (E) `_extract_mem_size`/`_extract_is_signed` lacked compressed quadrant/
+  COPCODE handling (c.lw/c.ld got size=0 → loads returned 0);
+  (F) pyisa C.ADDW/C.SUBW/C.ADDIW computed 64-bit with no 32-bit wrap+sext;
+  (G) FUPool `INT_ALU_CM_MV` (C.MV) category unhandled + phase_executor
+  `_extract_int_alu_cm_mv` wrongly read `result_1`;
+  (H) testbench fixed `exit_addr=0x80001000` missed rv64uc-p-rvc's tohost at
+  0x80003000 (its `.skip 4094`/`.align 12` shifts the data section).
+  **Files changed (13, +163/−38):** `o3/per_thread_fetch_cl.py`,
+  `o3/bac_cl.py`, `o3/bpred_unit_cl.py`, `o3/commit_cl.py`, `o3/rob_cl.py`,
+  `o3/decode_cl.py`, `o3/fu_pool_cl.py`, `o3/interfaces/bac_ctrl_ifc.py`,
+  `o3/interfaces/commit_rob_ifc.py`, `o3_testbench/o3_core_bare_metal_tb_cl.py`,
+  `pyisa/riscv/isa/decoder.isa` (SOURCE: c_addiw/c_subw/c_addw `sext(...,32)`
+  wrap), `pyisa/out/riscv/isa_header.py` (ONE shared regen; hooks match the
+  checked-in format byte-for-byte when applied with the repo pyproject.toml
+  `line-length=79`), `pyisa/riscv/phase_executor.py`.
+  **Verification (canonical):** rv64uc-p-rvc PASS (det 0/1 + 10 PERM_SEEDs);
+  rv64ui-p-* 49/49 PASS (fence_i TIMEOUT@5000 cyc is PRE-EXISTING, PASSes at
+  6463 cyc @20000 — confirmed via git stash on HEAD); rv64um-p-* 13/13 PASS;
+  block tests for all touched blocks PASS (2 pre-existing failures: Fetch
+  f35, BAC resteer_guard). Also: the run_all_rv64ui_p.sh summary miscounts
+  all tests as FAIL (its `" PASS$"` grep never matches the worker's
+  `status=PASS` output) — pre-existing script bug, per-line results are
+  correct. Plan-set:
+  `docs/superpowers/plans/2026-08-07-plan-set-rv64uc-c-extension.md`.
+
 - 2026-08-07: **Problem 8 RESOLVED — rv64um / M-extension support COMPLETE.
   Resolves: status.md "NEXT — Problem 8 (rv64um / M-extension support)".**
   All 13 `rv64um-p-*` tests now PASS at all `PYMTL3_SCHED_PERM_SEED` 0-9

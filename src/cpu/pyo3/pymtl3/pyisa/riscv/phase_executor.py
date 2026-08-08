@@ -1118,7 +1118,7 @@ def _extract_lui_auipc(result):
 
 def _extract_int_alu_cm_mv(result):
     return ExtractedResult(
-        dest_vals=[result.result_0, result.result_1],
+        dest_vals=[result.result_0],
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )

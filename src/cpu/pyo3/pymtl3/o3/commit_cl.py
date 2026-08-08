@@ -1274,8 +1274,10 @@ class CommitCL(Component):
                             # at writeback, not commit. See CONTEXT.md:
                             # "Non-speculative CSR handling" + WB-G4.
 
-                            # PC advance
-                            commit_new_pc[selected_tid] = head.robhi_pc + 4
+                            # PC advance (RVC: use the instruction's actual size)
+                            commit_new_pc[selected_tid] = (
+                                head.robhi_pc + head.robhi_inst_size
+                            )
 
                             # ADR 0008: fire commit_stores + commit_loads to
                             # LSQ after a normal commit. The LSQ pops entries
@@ -1310,7 +1312,7 @@ class CommitCL(Component):
                                     head.robhi_seqnum
                                 )
                                 s._next_squash_after_pc[selected_tid] = (
-                                    head.robhi_pc + 4
+                                    head.robhi_pc + head.robhi_inst_size
                                 )
 
             # --------------------------------------------------------------

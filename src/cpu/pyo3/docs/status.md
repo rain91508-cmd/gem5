@@ -6,7 +6,16 @@
 
 ---
 
-Last updated: 2026-08-07 (session: **Problem 8 RESOLVED — rv64um / M-extension support COMPLETE.** All 13 `rv64um-p-*` tests now PASS at ALL `PYMTL3_SCHED_PERM_SEED` 0-9 (130/130) + det=1 (13/13); no rv64ui-p regressions (10/10 sampled). Two root causes fixed in pyisa SOURCE (then one shared regen): (A) `mulh/mulhu/mulhsu` helpers were missing from `runtime.py` + hardcoded import list in `isa_parser.py` → NameError; `divuw/remuw` had a malformed `sext(divu(Rs1,Rs2,32))` (missing width arg) in `decoder.isa` → TypeError. (B) `div()/rem()` in `runtime.py` used Python floor semantics instead of RISC-V truncate-toward-zero → wrong negative results; plus `divw/remw` sign-extended from bit 63 (no 32-bit wrap) → fixed via `sext(...,32)` in `decoder.isa`. Regen-drift investigation (user-requested): checked-in `isa_header.py` differs from fresh `gen_riscv.py` output ONLY by pre-commit hook formatting (pyupgrade/isort/black) — raw+hooks = byte-identical; correct runtime path = `pymtl3/pyisa/out/riscv/`; old "regen breaks RR-bypass" race superseded by commit f65434c9a5. See session_log.md + plan-set `docs/superpowers/plans/2026-08-07-plan-set-um-m-extension.md`.)
+Last updated: 2026-08-07 (session: **Problem 9 RESOLVED — rv64uc / C-extension support COMPLETE.** `rv64uc-p-rvc` now PASS at det=0 (1614 cyc), det=1 (1605 cyc), and ALL `PYMTL3_SCHED_PERM_SEED` 0-9 (10/10, 20000 cyc cap). Mechanism (grill Option A): native 2/4-byte per-instruction fetch — the C-extension decode (pyisa) and inst_size plumbing were already complete; the gaps were (A) fetch hardcoded 4-byte slice/PC + unassembled line-merge register + shadow-PC misattribution for prefetched lines; (B) BAC min_inst_size=4 scan/fallthrough; (C) commit/ROB `robhi_pc+4`; (D) bpred `btb_update_inst_size=4` hardcoded; (E) `_extract_mem_size`/`_extract_is_signed` lacked compressed handling (c.lw/c.ld got size=0); (F) pyisa C.ADDW/C.SUBW/C.ADDIW lacked 32-bit wrap+sext (SOURCE fix in decoder.isa + ONE regen, hooks match checked-in format byte-for-byte with pyproject.toml line-length=79); (G) FUPool `INT_ALU_CM_MV` unhandled + phase_executor `_extract_int_alu_cm_mv` read `result_1`; (H) testbench fixed `exit_addr=0x80001000` missed this ELF's tohost at 0x80003000 (auto-detect tohost symbol). No rv64ui/rv64um regressions: 49/49 rv64ui PASS (fence_i TIMEOUT@5000 cyc is pre-existing — PASSes at 6463 cyc @20000), rv64um 13/13 PASS. Block tests for all touched blocks PASS (2 pre-existing failures: Fetch f35, BAC resteer_guard). Plan-set: `docs/superpowers/plans/2026-08-07-plan-set-rv64uc-c-extension.md`.)
+
+## Current Focus
+
+**2026-08-07 — Problem 9 (rv64uc / C-extension support): COMPLETE.** See
+"Last updated" summary above + session_log.md + plan-set
+`docs/superpowers/plans/2026-08-07-plan-set-rv64uc-c-extension.md`. Next
+task (unassigned): rv64ua (A-extension, AMO/lr-sc — FUPool has no
+LSU_ATOMIC operands branch, status.md Test Status rv64ua row).
+
 
 **Current rv64ui-p-* summary (canonical, fixed-seed):** 50 standard tests — 50 PASS, 0 FAIL, 0 TIMEOUT. (Test-set accounting: the ISA dir holds 54 `rv64ui-p-*` ELFs = 50 standard riscv-tests + 4 local custom tests `ld_st`/`st_ld`/`ma_data`/`simple`. The standard 50 = 47 in `run_all_rv64ui_p.sh` + `slliw`/`sraiw`/`srliw`. **NOTE:** the older "rv64ui-p-init trap test deselected" wording was stale — no `rv64ui-p-init` test exists in this riscv-tests submodule.)
 **Schedule-randomization summary (PYMTL3_SCHED_PERM_SEED 0-9, Linux 2026-08-07):** 50/50 standard rv64ui-p-* PASS at fixed seed; **500/500 PASS** across all 50 tests × PERM_SEED 0-9 (20000 cyc cap). rv64ui-p-sd PASS at ALL seeds (was TIMEOUT at {6,8,9,15,17} — DOUBLE-ALLOC bug, fixed 2026-08-07, see Problem 7). NOTE: Windows results differ due to path-dependent src_loc in schedule sort key.
@@ -153,8 +162,10 @@ fixes + one shared regen (see session_log.md 2026-08-07 entry).
 AMO + lrsc: `Unhandled category in _build_operands: LSU_ATOMIC`
 (fu_pool_cl.py:982) — FUPool has no LSU_ATOMIC operands branch.
 
-**rv64uc (C): 1 TIMEOUT — UNIMPLEMENTED (out of scope for Problem 8).**
-`rvc` TIMEOUT (20000 cyc) — 16-bit compressed decode unimplemented in frontend.
+**rv64uc (C): 1/1 PASS — RESOLVED (2026-08-07, Problem 9).** `rvc` PASS
+det=0 (1614 cyc) + det=1 (1605 cyc) + ALL `PYMTL3_SCHED_PERM_SEED` 0-9
+(10/10). Root cause = frontend 4-byte assumptions + pyisa W-variant wrap +
+harness exit_addr (see "Last updated" + plan-set doc).
 
 ### Block-level unit tests (validated 2026-08-05, PYMTL3_SEED=0)
 
@@ -348,9 +359,9 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
   truncate-toward-zero + `divw/remw` sign-extend-from-63 instead of wrap-32.
   Fix: pyisa SOURCE edits + one shared `gen_riscv.py` regen (hook-formatted).
   Details: session_log.md 2026-08-07 entry + plan-set
-  `docs/superpowers/plans/2026-08-07-plan-set-um-m-extension.md`. (rv64ua/A and
-  rv64uc/C remain unimplemented — separate larger feature gaps, see Test
-  Status table.)
+  `docs/superpowers/plans/2026-08-07-plan-set-um-m-extension.md`. (rv64uc/C
+  now IMPLEMENTED 2026-08-07 — Problem 9; rv64ua/A remains unimplemented —
+  separate feature gap, see Test Status table.)
 
 - **LOW — Problem 1 CSR-trap follow-up:** `csrwi mnstatus` converges with
   Spike via silent no-op (fall-through PC = mtvec), NOT via an

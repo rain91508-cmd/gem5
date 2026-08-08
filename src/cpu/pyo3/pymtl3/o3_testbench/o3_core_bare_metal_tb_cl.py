@@ -465,6 +465,18 @@ class O3CoreBareMetalTbCL(Component):
         with open(elf_path, "rb") as f:
             elf = ELFFile(f)
             s.elf_entry = elf.header["e_entry"]
+            # Auto-detect the riscv-tests tohost symbol.  The linker places
+            # it at a fixed offset (0x80001000) for most tests, but tests
+            # with a large code section (e.g. rv64uc-p-rvc's .skip 4094 /
+            # .align 12 data pad) shift it (0x80003000).  The magic-store
+            # exit detector must watch the ACTUAL tohost address, so override
+            # the constructor's default exit_addr with the symbol value.
+            symtab = elf.get_section_by_name(".symtab")
+            if symtab is not None:
+                for sym in symtab.iter_symbols():
+                    if sym.name == "tohost":
+                        s._cfg_exit_addr = sym["st_value"]
+                        break
             for segment in elf.iter_segments():
                 if segment.header["p_type"] == "PT_LOAD":
                     vaddr = segment.header["p_vaddr"]

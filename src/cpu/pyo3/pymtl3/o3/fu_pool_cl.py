@@ -805,6 +805,13 @@ class FUPoolCL(Component):
                 return IntAluCmMVSAOperands(
                     src_val_0=od[0] if len(od) > 0 else 0,
                 )
+            elif category == "INT_ALU_CM_MV":
+                # C.MV (compressed register move): 1 src, 1 dest.  Its
+                # compute() produces an IntAluRRResult from src_val_0 only.
+                return IntAluRROperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                    src_val_1=od[1] if len(od) > 1 else 0,
+                )
 
             # --- CSR/System (Int cluster per IQ spec §2.1) ---
             # csr_val is the OLD CSR value read by ReadOperand at Execute time

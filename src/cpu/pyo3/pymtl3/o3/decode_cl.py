@@ -250,8 +250,23 @@ def _extract_mem_size(machInst):
     For integer load/store ops (opcode 0x03/0x23), funct3 determines size:
       0/4=byte(1), 1/5=halfword(2), 2/6=word(4), 3=doubleword(8).
     Bit 2 of funct3 distinguishes signed/unsigned, not size.
+    For compressed (RVC) load/store ops (bits[1:0] != 0b11), the size comes
+    from the quadrant + COPCODE field (bits[15:13]):
+      Q0/Q2 COPCODE 2 (C.LW / C.LWSP) -> 4, 3 (C.LD / C.LDSP) -> 8,
+      6 (C.SW / C.SWSP) -> 4, 7 (C.SD / C.SDSP) -> 8,
+      4 (C.FLW / C.FLWSP) -> 4, 5 (C.FLD / C.FLDSP) -> 8.
     For non-memory instructions, returns 0.
     """
+    if (machInst & 0x3) != 0x3:
+        # 16-bit compressed (RVC) instruction.
+        quad = machInst & 0x3
+        if quad in (0, 2):  # loads/stores only exist in quadrants 0 and 2
+            cop = (machInst >> 13) & 0x7
+            if cop in (2, 4, 6):  # C.LW/C.FLW/C.SW (+SP forms) -> word
+                return 4
+            if cop in (3, 5, 7):  # C.LD/C.FLD/C.SD (+SP forms) -> dword
+                return 8
+        return 0
     opcode = machInst & 0x7F
     if opcode in (0x03, 0x23):  # LOAD, STORE
         funct3 = (machInst >> 12) & 0x7
@@ -268,8 +283,18 @@ def _extract_is_signed(machInst):
     For loads (opcode 0x03), funct3 bit 2 distinguishes signed vs unsigned:
       funct3 0,1,2,3 = signed (lb, lh, lw, ld)
       funct3 4,5,6   = unsigned (lbu, lhu, lwu)
+    Compressed (RVC) integer loads (C.LW/C.LD/C.LWSP/C.LDSP) are all
+    sign-extending; there are no unsigned compressed loads in the C
+    extension.
     Returns False for non-load instructions.
     """
+    if (machInst & 0x3) != 0x3:
+        # 16-bit compressed (RVC) instruction.
+        quad = machInst & 0x3
+        if quad in (0, 2):
+            cop = (machInst >> 13) & 0x7
+            return cop in (2, 3)  # C.LW / C.LD (+ SP forms), sign-extending
+        return False
     opcode = machInst & 0x7F
     if opcode == 0x03:  # LOAD
         funct3 = (machInst >> 12) & 0x7
@@ -1377,6 +1402,9 @@ class DecodeCL(Component):
             # Signal BAC for BPU correction — internal Frontend (Spec Section 1.5)
             # dec_bpu_squash: any decode-initiated squash (including control miss)
             bpu_req.dec_bpu_squash = True
+            # dec_bpu_inst_size: BTB size encoding 1=32-bit, 0=16-bit (RVC) —
+            # the actual instruction size known by decode (fd_inst_size).
+            bpu_req.dec_bpu_inst_size = 0 if inst.fd_inst_size == 2 else 1
             # dec_bpu_branch_mispredict: only for actual branch mispredicts
             if is_branch_mispredict:
                 bpu_req.dec_bpu_branch_mispredict = True

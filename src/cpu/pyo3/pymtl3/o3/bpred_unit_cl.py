@@ -112,6 +112,8 @@ def _make_hist_entry():
         target=0,
         actuallyTaken=False,
         seqnum=0,
+        # BTB instruction-size encoding: 1=32-bit (4 bytes), 0=16-bit (2B RVC)
+        inst_size=1,
     )
 
 
@@ -677,6 +679,7 @@ class BPredUnitCL(Component):
         is_return = btb_resp.btb_access_is_return
         is_indirect = btb_resp.btb_access_is_indirect
         is_uncond = btb_resp.btb_access_is_uncond
+        btb_inst_size = btb_resp.btb_access_inst_size
 
         # Step 2: Conditional predictor lookup (parallel)
         cpred_req = CPredLookupReq(
@@ -703,6 +706,7 @@ class BPredUnitCL(Component):
                 is_uncond,
                 cond_taken,
                 cond_bb_idx,
+                btb_inst_size,
             )
             return BPUPredictResp(bpu_predict_resp_valid=False)
 
@@ -719,6 +723,7 @@ class BPredUnitCL(Component):
             is_uncond,
             cond_taken,
             cond_bb_idx,
+            btb_inst_size,
         )
 
     def _complete_prediction(
@@ -734,6 +739,7 @@ class BPredUnitCL(Component):
         is_uncond,
         cond_taken,
         cond_bb_idx,
+        btb_inst_size,
     ):
         """Complete the prediction pipeline (Stage 2 in 2-cycle mode,
         or the entire pipeline in 1-cycle mode).
@@ -860,6 +866,7 @@ class BPredUnitCL(Component):
                 "target": target,
                 "actuallyTaken": pred_taken,
                 "seqnum": 0,
+                "inst_size": btb_inst_size,
             }
         )
         bb_idx = s.hist_alloc(tid, data=hist_entry)
@@ -1017,7 +1024,7 @@ class BPredUnitCL(Component):
                             )
                         ),
                         btb_update_is_uncond=entry["uncond"],
-                        btb_update_inst_size=4,
+                        btb_update_inst_size=entry["inst_size"],
                     )
                 )
 
@@ -1181,7 +1188,7 @@ class BPredUnitCL(Component):
                             )
                         ),
                         btb_update_is_uncond=entry["uncond"],
-                        btb_update_inst_size=4,
+                        btb_update_inst_size=entry["inst_size"],
                     )
                 )
 
@@ -1211,6 +1218,7 @@ class BPredUnitCL(Component):
                 "target": req.bpu_squash_target,
                 "actuallyTaken": req.bpu_squash_taken,
                 "seqnum": 0,
+                "inst_size": req.bpu_squash_inst_size,
             }
         )
 

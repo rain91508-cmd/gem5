@@ -13,6 +13,7 @@ from .types import (
     FaultInfo,
     PhysRegId,
     RegId,
+    _u8,
     _u48,
     _u64,
 )
@@ -86,9 +87,7 @@ class CommitToROBReq:
             rob_find_req=d.get("rob_find_req", False),
             rob_find_thread=d.get("rob_find_thread", 0),
             rob_find_seqnum=d.get("rob_find_seqnum", 0),
-            rob_clear_can_commit_req=d.get(
-                "rob_clear_can_commit_req", False
-            ),
+            rob_clear_can_commit_req=d.get("rob_clear_can_commit_req", False),
             rob_clear_can_commit_thread=d.get(
                 "rob_clear_can_commit_thread", 0
             ),
@@ -114,6 +113,7 @@ class CommitToROBReq:
 @dataclass
 class ROBReadHeadReq:
     """Read ROB head entry (combinational, no state mutation)."""
+
     tid: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
@@ -127,6 +127,7 @@ class ROBReadHeadReq:
 @dataclass
 class ROBReadHeadResp:
     """Response for rob_read_head."""
+
     head_inst: "ROBHeadInst" = field(default_factory=lambda: ROBHeadInst())
     head_valid: bool = False
     head_ready: bool = False
@@ -200,9 +201,7 @@ class ROBReadHeadResp:
             is_empty_per_thread=d.get(
                 "is_empty_per_thread", [False] * P.MaxThreads
             ),
-            entries_changed=d.get(
-                "entries_changed", [False] * P.MaxThreads
-            ),
+            entries_changed=d.get("entries_changed", [False] * P.MaxThreads),
             youngest_seqnum=d.get("youngest_seqnum", [0] * P.MaxThreads),
             done_squashing_per_thread=d.get(
                 "done_squashing_per_thread", [True] * P.MaxThreads
@@ -221,6 +220,7 @@ class ROBReadHeadResp:
 @dataclass
 class ROBRetireReq:
     """Retire (pop) ROB head entry (state mutation)."""
+
     tid: int = 0
     count: int = 0  # number of entries to retire
 
@@ -235,6 +235,7 @@ class ROBRetireReq:
 @dataclass
 class ROBFindReq:
     """Find ROB entry by seqnum (combinational, no state mutation)."""
+
     tid: int = 0
     seqnum: int = 0
 
@@ -249,6 +250,7 @@ class ROBFindReq:
 @dataclass
 class ROBFindResp:
     """Response for rob_find."""
+
     found: bool = False
     inst: "ROBHeadInst" = field(default_factory=lambda: ROBHeadInst())
 
@@ -266,6 +268,7 @@ class ROBFindResp:
 @dataclass
 class ROBRetireResp:
     """Response for rob_retire."""
+
     ack: bool = False
     count_actual: int = 0
 
@@ -274,7 +277,9 @@ class ROBRetireResp:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "ROBRetireResp":
-        return cls(ack=d.get("ack", False), count_actual=d.get("count_actual", 0))
+        return cls(
+            ack=d.get("ack", False), count_actual=d.get("count_actual", 0)
+        )
 
 
 @dataclass
@@ -285,6 +290,7 @@ class ROBSquashReq:
         (walk_count = count) instead of the default SquashWidth.
         Used when a thread is exiting.
     """
+
     tid: int = 0
     seqnum: int = 0
     bc_thread_exiting: bool = False
@@ -308,10 +314,9 @@ class ROBSquashReq:
 @dataclass
 class ROBSquashResp:
     """Response for rob_squash."""
+
     ack: bool = False
-    done: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
-    )
+    done: List[bool] = field(default_factory=lambda: [False] * P.MaxThreads)
 
     def to_dict(self) -> Dict[str, Any]:
         return {"ack": bool(self.ack), "done": list(self.done)}
@@ -327,6 +332,7 @@ class ROBSquashResp:
 @dataclass
 class ROBClearCanCommitReq:
     """Clear can_commit flag on ROB head (state mutation)."""
+
     tid: int = 0
     seqnum: int = 0
 
@@ -341,6 +347,7 @@ class ROBClearCanCommitReq:
 @dataclass
 class ROBClearCanCommitResp:
     """Response for rob_clear_can_commit."""
+
     ack: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
@@ -376,6 +383,7 @@ class ROBCkptSaveReq:
     that slot the oldest surviving entry when this checkpoint is later
     restored (Phase 2 walk range: ``ckpt_seqnum < seqnum <= SQ``).
     """
+
     tid: int = 0
     seqnum: int = 0
 
@@ -390,6 +398,7 @@ class ROBCkptSaveReq:
 @dataclass
 class ROBCkptSaveResp:
     """Response for rob_ckpt_save."""
+
     ack: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
@@ -412,6 +421,7 @@ class ROBCkptRestoreReq:
         ``head_ptr[tid]`` if no such entry exists (empty ROB or all
         entries older than the checkpoint).
     """
+
     tid: int = 0
     seqnum: int = 0
 
@@ -426,6 +436,7 @@ class ROBCkptRestoreReq:
 @dataclass
 class ROBCkptRestoreResp:
     """Response for rob_ckpt_restore."""
+
     ack: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
@@ -448,6 +459,7 @@ class ROBHeadInst:
     robhi_seqnum: int = 0
     robhi_tid: int = 0
     robhi_pc: int = 0
+    robhi_inst_size: int = 4
     robhi_fault: FaultInfo = field(default_factory=FaultInfo)
     robhi_can_commit: bool = False
     robhi_status: int = 0
@@ -479,6 +491,7 @@ class ROBHeadInst:
             "robhi_seqnum": _u48(self.robhi_seqnum),
             "robhi_tid": self.robhi_tid,
             "robhi_pc": _u64(self.robhi_pc),
+            "robhi_inst_size": _u8(self.robhi_inst_size),
             "robhi_fault": self.robhi_fault.to_dict(),
             "robhi_can_commit": bool(self.robhi_can_commit),
             "robhi_status": self.robhi_status & 0x3,
@@ -490,9 +503,7 @@ class ROBHeadInst:
             "robhi_phys_dest_reg": [
                 r.to_dict() for r in self.robhi_phys_dest_reg
             ],
-            "robhi_allocated_new": [
-                bool(v) for v in self.robhi_allocated_new
-            ],
+            "robhi_allocated_new": [bool(v) for v in self.robhi_allocated_new],
             "robhi_is_store": bool(self.robhi_is_store),
             "robhi_strictly_ordered": bool(self.robhi_strictly_ordered),
             "robhi_serialize_after": bool(self.robhi_serialize_after),
@@ -509,6 +520,7 @@ class ROBHeadInst:
             robhi_seqnum=d.get("robhi_seqnum", 0),
             robhi_tid=d.get("robhi_tid", 0),
             robhi_pc=d.get("robhi_pc", 0),
+            robhi_inst_size=d.get("robhi_inst_size", 4),
             robhi_fault=FaultInfo.from_dict(
                 d.get("robhi_fault", FaultInfo().to_dict())
             ),
@@ -602,26 +614,16 @@ class ROBToCommitResp:
             "rob_find_inst": self.rob_find_inst.to_dict(),
             "rob_can_commit": bool(self.rob_can_commit),
             "rob_free_entries": self.rob_free_entries,
-            "rob_head_valid_per_thread": list(
-                self.rob_head_valid_per_thread
-            ),
-            "rob_head_ready_per_thread": list(
-                self.rob_head_ready_per_thread
-            ),
+            "rob_head_valid_per_thread": list(self.rob_head_valid_per_thread),
+            "rob_head_ready_per_thread": list(self.rob_head_ready_per_thread),
             "rob_squash_done": list(self.rob_squash_done),
             "rob_free_entries_per_thread": list(
                 self.rob_free_entries_per_thread
             ),
-            "rob_is_empty_per_thread": list(
-                self.rob_is_empty_per_thread
-            ),
+            "rob_is_empty_per_thread": list(self.rob_is_empty_per_thread),
             "rob_entries_changed": list(self.rob_entries_changed),
-            "rob_youngest_seqnum": [
-                _u48(v) for v in self.rob_youngest_seqnum
-            ],
-            "rob_clear_can_commit_ack": bool(
-                self.rob_clear_can_commit_ack
-            ),
+            "rob_youngest_seqnum": [_u48(v) for v in self.rob_youngest_seqnum],
+            "rob_clear_can_commit_ack": bool(self.rob_clear_can_commit_ack),
         }
 
     @classmethod
@@ -648,9 +650,7 @@ class ROBToCommitResp:
                 "rob_head_ready_per_thread",
                 [False] * P.MaxThreads,
             ),
-            rob_squash_done=d.get(
-                "rob_squash_done", [False] * P.MaxThreads
-            ),
+            rob_squash_done=d.get("rob_squash_done", [False] * P.MaxThreads),
             rob_free_entries_per_thread=d.get(
                 "rob_free_entries_per_thread", [0] * P.MaxThreads
             ),
@@ -664,7 +664,5 @@ class ROBToCommitResp:
             rob_youngest_seqnum=d.get(
                 "rob_youngest_seqnum", [0] * P.MaxThreads
             ),
-            rob_clear_can_commit_ack=d.get(
-                "rob_clear_can_commit_ack", False
-            ),
+            rob_clear_can_commit_ack=d.get("rob_clear_can_commit_ack", False),
         )

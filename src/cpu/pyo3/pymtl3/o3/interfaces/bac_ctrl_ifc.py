@@ -49,10 +49,17 @@ class BACBackwardCtrlBus:
     dec_bpu_squash: bool = False  # Decode squash signal
     dec_bpu_tid: int = 0  # Thread being squashed by decode
     dec_bpu_next_pc: int = 0  # Corrected PC from decode-detected mispredict
-    dec_bpu_branch_mispredict: bool = False  # Decode detected branch mispredict
+    dec_bpu_branch_mispredict: bool = (
+        False  # Decode detected branch mispredict
+    )
     dec_bpu_branch_taken: bool = False  # Actual branch direction from decode
     dec_bpu_bb_idx: int = 0  # BasicBlockIdxWidth from decode
-    dec_bpu_btb_miss: bool = False  # BTB missed this branch (decode discovered it)
+    dec_bpu_btb_miss: bool = (
+        False  # BTB missed this branch (decode discovered it)
+    )
+    # BTB instruction-size encoding (1=32-bit, 0=16-bit RVC) for the branch
+    # discovered at decode — used to train the BTB entry with the correct size.
+    dec_bpu_inst_size: int = 1
 
     # --- Stall signals (Section 2.9) ---
     bc_drain_stall: List[bool] = field(
@@ -70,7 +77,8 @@ class BACBackwardCtrlBus:
             "commit_info": [ci.to_dict() for ci in self.commit_info],
             "bc_bb_idx": [_u8(v) for v in self.bc_bb_idx],
             "bc_commit_bb_idx": [
-                _u8(v) if v is not None else None for v in self.bc_commit_bb_idx
+                _u8(v) if v is not None else None
+                for v in self.bc_commit_bb_idx
             ],
             "dec_bpu_squash": bool(self.dec_bpu_squash),
             "dec_bpu_tid": self.dec_bpu_tid,
@@ -79,6 +87,7 @@ class BACBackwardCtrlBus:
             "dec_bpu_branch_taken": bool(self.dec_bpu_branch_taken),
             "dec_bpu_bb_idx": _u8(self.dec_bpu_bb_idx),
             "dec_bpu_btb_miss": bool(self.dec_bpu_btb_miss),
+            "dec_bpu_inst_size": self.dec_bpu_inst_size & 0x1,
             "bc_drain_stall": list(self.bc_drain_stall),
             "bc_committed_pc": [_u64(v) for v in self.bc_committed_pc],
         }
@@ -99,9 +108,12 @@ class BACBackwardCtrlBus:
             dec_bpu_squash=d.get("dec_bpu_squash", False),
             dec_bpu_tid=d.get("dec_bpu_tid", 0),
             dec_bpu_next_pc=d.get("dec_bpu_next_pc", 0),
-            dec_bpu_branch_mispredict=d.get("dec_bpu_branch_mispredict", False),
+            dec_bpu_branch_mispredict=d.get(
+                "dec_bpu_branch_mispredict", False
+            ),
             dec_bpu_branch_taken=d.get("dec_bpu_branch_taken", False),
             dec_bpu_bb_idx=d.get("dec_bpu_bb_idx", 0),
+            dec_bpu_inst_size=d.get("dec_bpu_inst_size", 1),
             bc_drain_stall=d.get("bc_drain_stall", [False] * P.MaxThreads),
             bc_committed_pc=d.get("bc_committed_pc", [0] * P.MaxThreads),
         )
@@ -129,4 +141,3 @@ class BACTickResp:
             status_change=d.get("status_change", False),
             activity=d.get("activity", False),
         )
-

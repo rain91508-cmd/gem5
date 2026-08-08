@@ -191,7 +191,7 @@ decode QUADRANT default Unknown::unknown() {
                 if RC1 == 0:
                     raise IllegalInstFault(
                             "source reg x0", self.machInst)
-                Rc1 = (Rc1 + imm)
+                Rc1 = sext(Rc1 + imm, 32)
             }});
         }
         0x2: CIOp::c_li({{
@@ -269,12 +269,12 @@ decode QUADRANT default Unknown::unknown() {
                     0x1: decode CFUNCT2LOW {
                         0x0: decode RVTYPE {
                             0x1: c_subw({{
-                                Rp1_sd = Rp1_sd - Rp2_sw
+                                Rp1_sd = sext(Rp1_sd - Rp2_sw, 32)
                             }});
                         }
                         0x1: decode RVTYPE {
                             0x1: c_addw({{
-                                Rp1_sd = Rp1_sd + Rp2_sw
+                                Rp1_sd = sext(Rp1_sd + Rp2_sw, 32)
                             }});
                         }
                         0x2: c_mul({{
