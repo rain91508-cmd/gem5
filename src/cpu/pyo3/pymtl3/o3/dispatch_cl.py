@@ -500,6 +500,18 @@ class DispatchCL(Component):
                 ready_src_idx=ready_src,
                 is_load=is_load,
                 is_store=is_store,
+                # rv64ua: memory classification for the MemIQ entry-type split.
+                is_atomic=bool(
+                    getattr(inst, "IsAtomic", False)
+                ) or inst_dict.get(
+                    "ri_inst_is_atomic", inst_dict.get("IsAtomic", False)
+                ),
+                is_sc=bool(
+                    getattr(inst, "IsSC", False)
+                ) or inst_dict.get(
+                    "ri_inst_is_store_conditional",
+                    inst_dict.get("IsSC", False)
+                ),
                 is_non_speculative=is_non_spec,
                 sre_id=sre_id,
             )
@@ -701,6 +713,65 @@ class DispatchCL(Component):
                         s.pending_fsm_next[tid] = FSM_RUNNING
 
                     iq_req = _build_iq_req(head_inst)
+                    # rv64ua: LQ/SQ allocation + MemIQ entry-type are chosen
+                    # STRICTLY from the rename-carried memory classification
+                    # (is_load/is_store), which Decode populates correctly for
+                    # AMO/LR/SC (opcode 0x2F) and is already correct (opclass-
+                    # derived) for all normal and compressed loads/stores.
+                    # Do NOT OR in the pyisa object's IsLoad/IsStore class
+                    # attrs: the generated metadata marks every compressed-
+                    # store class (C_sw/C_sd/C_swsp/C_sdsp) with
+                    # IsLoad=True AND IsStore=True, which would allocate a
+                    # bogus paired LQ entry per C-store, drain the LQ, and
+                    # deadlock dispatch (rv64uc-p-rvc regression).
+                    # The pyisa object below is still consulted for
+                    # AMO/LR/SC-only details (IsAtomic/IsSC/IsLR/aq/rl), which
+                    # are only present on 0x2F classes.
+                    _inst = iq_req.inst
+                    _is_load = is_load
+                    _is_store = is_store
+                    _is_atomic = bool(
+                        getattr(_inst, "IsAtomic", False)
+                    ) or head_inst.get(
+                        "ri_inst_is_atomic",
+                        head_inst.get("IsAtomic", False),
+                    )
+                    _is_sc = bool(getattr(_inst, "IsSC", False)) or head_inst.get(
+                        "ri_inst_is_store_conditional",
+                        head_inst.get("IsSC", False),
+                    )
+                    _is_lr = bool(getattr(_inst, "IsLR", False)) or head_inst.get(
+                        "IsLR", False
+                    )
+                    _is_acquire = bool(getattr(_inst, "IsAcquire", False))
+                    _is_release = bool(getattr(_inst, "IsRelease", False))
+                    # rv64ua: derive the AMO op from the mnemonic (matches
+                    # pyisa _mem_access_atomic check order).
+                    _mnemonic = (
+                        getattr(_inst, "mnemonic", "")
+                        if _inst is not None
+                        else ""
+                    )
+                    _amo_op = "add"
+                    if "swap" in _mnemonic:
+                        _amo_op = "swap"
+                    elif "add" in _mnemonic:
+                        _amo_op = "add"
+                    elif "xor" in _mnemonic:
+                        _amo_op = "xor"
+                    elif "or" in _mnemonic:
+                        _amo_op = "or"
+                    elif "and" in _mnemonic:
+                        _amo_op = "and"
+                    elif "minu" in _mnemonic:
+                        _amo_op = "minu"
+                    elif "min" in _mnemonic:
+                        _amo_op = "min"
+                    elif "maxu" in _mnemonic:
+                        _amo_op = "maxu"
+                    elif "max" in _mnemonic:
+                        _amo_op = "max"
+                    sq_idx = -1  # rv64ua: paired SQ (allocated in the store block)
                     head_seqnum = head_inst.get(
                         "ri_inst_seqnum", head_inst.get("seqnum", 0)
                     )
@@ -803,7 +874,7 @@ class DispatchCL(Component):
                             # helper in decode_cl.py (machInst → mem_size).
                             # cl_check: allow=R32
                             head_mem_size = _extract_mem_size(_mi)
-                    if is_load and head_mem_size > 0:
+                    if _is_load and head_mem_size > 0:
                         _mi = head_inst.get(
                             "ri_inst_static_opcode",
                             head_inst.get("dr_inst_static_opcode", 0),
@@ -815,7 +886,28 @@ class DispatchCL(Component):
                             # helper in decode_cl.py (machInst → is_signed).
                             # cl_check: allow=R32
                             head_is_signed = _extract_is_signed(_mi)
-                    if is_load:
+                    if _is_store:
+                        # rv64ua (ADR 0024 D3): AMO is BOTH a load and a store —
+                        # the independent `if` (not elif) allocates the LQ+SQ pair.
+                        # The SQ is allocated FIRST so the paired LQ can carry
+                        # sq_idx (for the AMO RMW set_amo_data at LQ completion).
+                        sq_idx = s.lsq_insert_store(
+                            head_seqnum,
+                            tid,
+                            head_pc,
+                            is_atomic=_is_atomic,
+                            mem_size=head_mem_size,
+                            is_sc=_is_sc,
+                            is_release=_is_release,
+                            dest_phys_reg=(
+                                iq_req.phys_dest_reg[0].flat_index
+                                if iq_req.phys_dest_reg and _is_sc
+                                else 0
+                            ),
+                            amo_op=_amo_op,
+                        )
+                        iq_req.sq_idx = sq_idx
+                    if _is_load:
                         # Bug 5: pass dest_phys_reg so LSQ can construct
                         # LSQExecuteRespBundle with correct wbinfo.dest_phys_reg
                         # for WriteBack.  Loads have exactly 1 dest reg (even
@@ -830,21 +922,14 @@ class DispatchCL(Component):
                             tid,
                             head_pc,
                             mem_size=head_mem_size,
-                            is_lr=head_inst.get("IsLR", False),
+                            is_lr=_is_lr,
+                            is_atomic=_is_atomic,
                             dest_phys_reg=dest_phys_reg,
                             is_signed=head_is_signed,
+                            is_acquire=_is_acquire,
+                            sq_idx=sq_idx,
                         )
                         iq_req.lq_idx = lq_idx
-                    elif is_store:
-                        sq_idx = s.lsq_insert_store(
-                            head_seqnum,
-                            tid,
-                            head_pc,
-                            is_atomic=head_inst.get("IsAtomic", False),
-                            mem_size=head_mem_size,
-                            is_sc=head_inst.get("IsSC", False),
-                        )
-                        iq_req.sq_idx = sq_idx
 
                     # R24 fix: pre-allocated fixed-size batch + count.
                     batch[batch_count] = (tid, head_inst, iq_req, cluster_id)

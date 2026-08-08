@@ -158,6 +158,8 @@ class LSQParentCL(Component):
             s.lq_core.ll_sc_clear_reservation //= s.sq_store.clear_reservation
         # GAP-4A: LR completion sets reservation
         s.lq_core.set_reservation //= s.sq_store.set_reservation
+        # rv64ua (D4): AMO LQ completion → SQStore RMW write-data update.
+        s.lq_core.set_amo_data //= s.sq_store.set_amo_data
         # C3: Sub-blocks re-issue DTLB for stale re-translation (Spec §1.11,
         # ADR 0021 C3).  Both wire to dtlb_probe.translate_req (same target
         # as parent_translate_req for initial translation).  Conditional on
@@ -299,6 +301,33 @@ class LSQParentCL(Component):
         # translation-fault sites directly on this aliased port.
         # Q13 squashed LDA fast path SUPPRESSES sb_setReg (no dest write).
         s.sb_setReg = s.lq_core.sb_setReg
+        # rv64ua: SC result + wakeup outputs (SC write dependency) — the SQStore
+        # fires the SC 0/1 result to WriteBack and deallocs/wakes the SC's IQ
+        # entry + scoreboard, mirroring the LQCore ports. Direct CallerIfcCL //=
+        # CallerIfcCL is invalid (output→output); bridge each SQStore output via
+        # a forwarding CalleeIfcCL that re-fires on the parent's shared ports.
+
+        def _sq_store_resp_fwd(bundle):
+            s.lsq_execute_resp(bundle)
+
+        def _sq_store_fu_real_fwd(cluster_id, iq_local_id):
+            s.fu_real_complete(cluster_id, iq_local_id)
+
+        def _sq_store_sb_fwd(dest_phys_reg):
+            s.sb_setReg(dest_phys_reg)
+
+        s.sq_store_lsq_execute_resp_bridge = CalleeIfcCL(
+            method=_sq_store_resp_fwd, rdy=lambda: True
+        )
+        s.sq_store_fu_real_complete_bridge = CalleeIfcCL(
+            method=_sq_store_fu_real_fwd, rdy=lambda: True
+        )
+        s.sq_store_sb_setReg_bridge = CalleeIfcCL(
+            method=_sq_store_sb_fwd, rdy=lambda: True
+        )
+        s.sq_store.lsq_execute_resp //= s.sq_store_lsq_execute_resp_bridge
+        s.sq_store.fu_real_complete //= s.sq_store_fu_real_complete_bridge
+        s.sq_store.sb_setReg //= s.sq_store_sb_setReg_bridge
         # ADR 0033 §12 Speculative Wakeup: fu_early_complete — fires at L1
         # hit (when load data returns). C8 alias to sub-block: LQCoreCL fires
         # at L1 hit sites. Parent fires at squashed LDA fast path (no-op —
@@ -412,6 +441,8 @@ class LSQParentCL(Component):
         # N2 (ADR 0024 D6): decode info set at insert (dispatch) time, not execute.
         s.pending_insert_load_mem_size = 0
         s.pending_insert_load_is_lr = False
+        s.pending_insert_load_is_acquire = False  # rv64ua
+        s.pending_insert_load_sq_idx = -1  # rv64ua
         s.pending_insert_load_is_signed = False  # sign-extend lb/lh/lw
         s.pending_insert_load_is_data_prefetch = False  # GAP-R3-2
         s.pending_insert_load_is_fence_load = False  # ADR 0029
@@ -456,6 +487,9 @@ class LSQParentCL(Component):
         # N2 (ADR 0024 D6): decode info set at insert (dispatch) time, not execute.
         s.pending_insert_store_mem_size = 0
         s.pending_insert_store_is_sc = False
+        s.pending_insert_store_is_release = False  # rv64ua
+        s.pending_insert_store_dest_phys_reg = 0  # rv64ua SC
+        s.pending_insert_store_amo_op = ""  # rv64ua
         s.pending_insert_store_is_fence_store = False  # ADR 0029
         # C2 + ADR 0024 D5 REVERSAL: StoreSet predicted producer.  check_inst
         # now returns producer_sq_idx (3rd return, was seqnum).  _producer_seq
@@ -553,7 +587,15 @@ class LSQParentCL(Component):
         # STD: sets store_data + data_valid (from ReadOperand, bypasses FUPool).
         # Both buffer to per-port pending_exec_store_slots with store_uop field.
         def _exec_store_addr_method():
-            def method(sq_idx, vaddr, tid, inst_list_idx=0, squashed=False):
+            def method(
+                sq_idx,
+                vaddr,
+                tid,
+                inst_list_idx=0,
+                squashed=False,
+                cluster_id=0,  # rv64ua: SC entry fu_real_complete routing
+                iq_local_id=0,  # rv64ua: SC entry fu_real_complete routing
+            ):
                 for p in range(s.cfg_store_ports):
                     if s.pending_exec_store_slots[p] is None:
                         s.pending_exec_store_slots[p] = {
@@ -563,6 +605,8 @@ class LSQParentCL(Component):
                             "tid": tid,
                             "inst_list_idx": inst_list_idx,
                             "squashed": squashed,
+                            "cluster_id": cluster_id,
+                            "iq_local_id": iq_local_id,
                             "store_uop": "ADDR",  # ADR 0027
                             "processed": False,
                         }
@@ -625,6 +669,8 @@ class LSQParentCL(Component):
                 is_fence_load=False,
                 dest_phys_reg=0,
                 is_signed=False,
+                is_acquire=False,  # rv64ua: aq acquire barrier (Tier-2)
+                sq_idx=-1,  # rv64ua: paired AMO SQ entry (for set_amo_data)
             ):
                 lq_idx = tid * s.cfg_lq_per_thread + s.state_lq_alloc[tid]
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
@@ -658,6 +704,8 @@ class LSQParentCL(Component):
                 )
                 s.pending_insert_load_is_fence_load = is_fence_load  # ADR 0029
                 s.pending_insert_load_dest_phys_reg = dest_phys_reg  # Bug 5
+                s.pending_insert_load_is_acquire = is_acquire  # rv64ua
+                s.pending_insert_load_sq_idx = sq_idx  # rv64ua
                 s.pending_insert_load_lq_idx = lq_idx
                 s.pending_insert_load_processed = False
                 return lq_idx
@@ -694,6 +742,9 @@ class LSQParentCL(Component):
                 is_fence_store=False,
                 cache_maintenance=False,
                 cbo_type=0,
+                is_release=False,  # rv64ua: aq/rl release barrier (Tier-2)
+                dest_phys_reg=0,  # rv64ua: SC result dest (0/1) writeback
+                amo_op="",  # rv64ua: AMO op (from mnemonic at dispatch)
             ):
                 sq_idx = tid * s.cfg_sq_per_thread + s.state_sq_alloc[tid]
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
@@ -726,14 +777,18 @@ class LSQParentCL(Component):
                 s.pending_insert_store_is_atomic = is_atomic
                 s.pending_insert_store_mem_size = mem_size  # N2: ADR 0024 D6
                 s.pending_insert_store_is_sc = is_sc  # N2: ADR 0024 D6
+                s.pending_insert_store_is_release = is_release  # rv64ua
+                s.pending_insert_store_dest_phys_reg = dest_phys_reg  # rv64ua SC
+                s.pending_insert_store_amo_op = amo_op  # rv64ua
                 s.pending_insert_store_is_fence_store = (
                     is_fence_store  # ADR 0029
                 )
                 s.pending_insert_store_sq_idx = sq_idx
                 s.pending_insert_store_processed = False
-                # C4: atomics are non-speculative (Spec §1.13).  Computed
-                # here and forwarded to sq_store.insert in up_process.
-                s.pending_insert_store_non_spec = is_atomic
+                # rv64ua (D2): PLAIN atomics are SPECULATIVE — drop the blanket
+                # non_spec. Only SC (dest 0/1 produced at writeback => canWB must
+                # not wait for commit) and fences keep the commit-gated path.
+                s.pending_insert_store_non_spec = is_sc or is_fence_store
                 # ADR 0018: CBO-as-store fields forwarded to sq_store.insert.
                 s.pending_insert_store_cache_maintenance = cache_maintenance
                 s.pending_insert_store_cbo_type = cbo_type
@@ -899,11 +954,13 @@ class LSQParentCL(Component):
         # an older UN-completed fence entry (entry.seqnum < seqnum).  A
         # completed fence entry no longer bars younger ops.
         def _is_load_barred(seqnum):
+            # rv64ua (D3): an older un-completed ACQUIRE LQ entry also bars
+            # younger loads (Tier-2 acquire ordering), alongside fence-loads.
             for i in range(s.cfg_lq_size):
                 entry = s.lq_core.state_lq[i]
                 if (
                     entry["valid"]
-                    and entry["is_fence_load"]
+                    and (entry["is_fence_load"] or entry["is_acquire"])
                     and not entry["completed"]
                     and entry["seqnum"] < seqnum
                 ):
@@ -913,11 +970,23 @@ class LSQParentCL(Component):
         s.is_load_barred = _is_load_barred
 
         def _is_store_barred(seqnum):
+            # rv64ua (D3): an older un-completed RELEASE SQ entry OR ACQUIRE LQ
+            # entry bars younger stores (Tier-2 acquire/release ordering),
+            # alongside fence-stores.
             for i in range(s.cfg_sq_size):
                 entry = s.sq_store.state_sq[i]
                 if (
                     entry["valid"]
-                    and entry["is_fence_store"]
+                    and (entry["is_fence_store"] or entry["is_release"])
+                    and not entry["completed"]
+                    and entry["seqnum"] < seqnum
+                ):
+                    return True
+            for i in range(s.cfg_lq_size):
+                entry = s.lq_core.state_lq[i]
+                if (
+                    entry["valid"]
+                    and entry["is_acquire"]
                     and not entry["completed"]
                     and entry["seqnum"] < seqnum
                 ):
@@ -1094,6 +1163,15 @@ class LSQParentCL(Component):
                     sq_entry = s.sq_store.state_sq[sq_idx]
                     if sq_entry["valid"] and sq_entry["seqnum"] == target_seq:
                         sq_entry["non_spec"] = False
+                        # rv64ua (D2/D5): SC canWB=1 at execute (spec §3.3).
+                        # Once the SC is non-speculative, its writeback must NOT
+                        # wait for commit_stores — the SC dest (0/1) is produced
+                        # at writeback, which must precede retirement; canWB-at-
+                        # commit would deadlock. Increment storesToWB so the
+                        # writeback engine fires.
+                        if sq_entry["is_sc"]:
+                            sq_entry["canWB"] = True
+                            s.sq_store.state_storesToWB[sq_entry["tid"]] += 1
                         break
                 s.pending_non_spec_ready = False
                 s.pending_non_spec_ready_seqnum = 0
@@ -1194,6 +1272,8 @@ class LSQParentCL(Component):
                     strictly_ordered=s.pending_insert_load_strictly_ordered,
                     sq_head=sq_head,
                     is_atomic=s.pending_insert_load_is_atomic,  # H4: ADR 0024 D3
+                    is_acquire=s.pending_insert_load_is_acquire,  # rv64ua
+                    sq_idx=s.pending_insert_load_sq_idx,  # rv64ua
                 )
                 # C2 + ADR 0024 D5 REVERSAL: Persist StoreSet predicted producer
                 # on the LQ entry.  predicted_producer_sq_idx is from check_inst
@@ -1235,6 +1315,12 @@ class LSQParentCL(Component):
                 s.lq_core.state_lq[s.pending_insert_load_lq_idx][
                     "is_lr"
                 ] = s.pending_insert_load_is_lr
+                s.lq_core.state_lq[s.pending_insert_load_lq_idx][
+                    "is_acquire"
+                ] = s.pending_insert_load_is_acquire  # rv64ua
+                s.lq_core.state_lq[s.pending_insert_load_lq_idx][
+                    "sq_idx"
+                ] = s.pending_insert_load_sq_idx  # rv64ua
                 s.lq_core.state_lq[s.pending_insert_load_lq_idx][
                     "is_data_prefetch"
                 ] = s.pending_insert_load_is_data_prefetch  # GAP-R3-2
@@ -1283,10 +1369,13 @@ class LSQParentCL(Component):
                     pc=s.pending_insert_store_pc,
                     is_atomic=s.pending_insert_store_is_atomic,
                     sq_head=sq_head,
-                    non_spec=s.pending_insert_store_non_spec,  # C4
+                    non_spec=s.pending_insert_store_non_spec,  # C4 / D2
                     ssid=s.pending_insert_store_ssid,  # ADR 0024 D5 (N1)
                     size=s.pending_insert_store_mem_size,  # N2: ADR 0024 D6
                     is_sc=s.pending_insert_store_is_sc,  # N2: ADR 0024 D6
+                    is_release=s.pending_insert_store_is_release,  # rv64ua
+                    amo_op=s.pending_insert_store_amo_op,  # rv64ua
+                    dest_phys_reg=s.pending_insert_store_dest_phys_reg,  # rv64ua SC
                     cache_maintenance=s.pending_insert_store_cache_maintenance,  # ADR 0018
                     cbo_type=s.pending_insert_store_cbo_type,  # ADR 0018
                 )
@@ -1307,6 +1396,15 @@ class LSQParentCL(Component):
                 s.sq_store.state_sq[s.pending_insert_store_sq_idx][
                     "is_sc"
                 ] = s.pending_insert_store_is_sc
+                s.sq_store.state_sq[s.pending_insert_store_sq_idx][
+                    "is_release"
+                ] = s.pending_insert_store_is_release  # rv64ua
+                s.sq_store.state_sq[s.pending_insert_store_sq_idx][
+                    "dest_phys_reg"
+                ] = s.pending_insert_store_dest_phys_reg  # rv64ua SC
+                s.sq_store.state_sq[s.pending_insert_store_sq_idx][
+                    "amo_op"
+                ] = s.pending_insert_store_amo_op  # rv64ua
                 s.sq_store.state_sq[s.pending_insert_store_sq_idx][
                     "is_fence_store"
                 ] = s.pending_insert_store_is_fence_store  # ADR 0029
@@ -1536,6 +1634,11 @@ class LSQParentCL(Component):
                     # The legacy None (unified) branch is REMOVED.
                     if store_uop == "ADDR":
                         sq_entry["vaddr"] = vaddr
+                        # rv64ua: SC entry carries cluster/iq_local_id for the
+                        # SC-result fu_real_complete wakeup (fired by SQStore at
+                        # SC writeback).
+                        sq_entry["cluster_id"] = slot["cluster_id"]
+                        sq_entry["iq_local_id"] = slot["iq_local_id"]
                     if store_uop == "DATA":
                         sq_entry["store_data"] = slot["data"]
                         sq_entry["data_valid"] = (
@@ -2058,6 +2161,8 @@ class LSQParentCL(Component):
                 s.pending_insert_load_is_atomic = False  # H4: ADR 0024 D3
                 s.pending_insert_load_mem_size = 0  # N2: ADR 0024 D6
                 s.pending_insert_load_is_lr = False  # N2: ADR 0024 D6
+                s.pending_insert_load_is_acquire = False  # rv64ua
+                s.pending_insert_load_sq_idx = -1  # rv64ua
                 s.pending_insert_load_is_signed = False
                 s.pending_insert_load_is_data_prefetch = False  # GAP-R3-2
                 s.pending_insert_load_is_fence_load = False  # ADR 0029
@@ -2077,6 +2182,9 @@ class LSQParentCL(Component):
                 s.pending_insert_store_processed = False
                 s.pending_insert_store_mem_size = 0  # N2: ADR 0024 D6
                 s.pending_insert_store_is_sc = False  # N2: ADR 0024 D6
+                s.pending_insert_store_is_release = False  # rv64ua
+                s.pending_insert_store_dest_phys_reg = 0  # rv64ua SC
+                s.pending_insert_store_amo_op = ""  # rv64ua
                 s.pending_insert_store_is_fence_store = False  # ADR 0029
                 s.pending_insert_store_producer_seq = 0  # C2
                 s.pending_insert_store_ssid = 0  # ADR 0024 D5 (N1)

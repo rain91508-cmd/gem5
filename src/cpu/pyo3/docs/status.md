@@ -6,18 +6,27 @@
 
 ---
 
-Last updated: 2026-08-07 (session: **Problem 9 RESOLVED — rv64uc / C-extension
-support COMPLETE.** `rv64uc-p-rvc` PASS at det=0 (1617 cyc), det=1 (1605 cyc),
-and all `PYMTL3_SCHED_PERM_SEED` 0-9 (10/10). Root causes + files:
-session_log.md 2026-08-07 entry; plan-set
-`docs/superpowers/plans/2026-08-07-plan-set-rv64uc-c-extension.md`.)
+Last updated: 2026-08-08 (session: **rv64uc-p-rvc regression FIXED — dispatch
+no longer ORs the pyisa `IsLoad`/`IsStore` class attrs into the memory
+classification (generated metadata marks compressed-store classes
+`IsLoad=True AND IsStore=True`, allocating bogus paired LQ entries that
+drained the LQ and deadlocked dispatch). Re-run: rvc PASS@1605 det=0 /
+PASS@1617 det=1 (was TIMEOUT@20000); rv64ua-p-* 18/19 PASS (lrsc
+known-slow TIMEOUT unchanged); rv64um-p-* 13/13; block tests green.**)
 
 ## Current Focus
 
-**Problem 9 (rv64uc / C-extension) COMPLETE (2026-08-07).** Next task
-(unassigned): **rv64ua** — A-extension AMO / lr-sc. FUPool has no `LSU_ATOMIC`
-operands branch (`Unhandled category in _build_operands: LSU_ATOMIC`), so all
-19 `rv64ua-p-*` tests ERROR today.
+**Problem 10 (rv64ua / A-extension) — Phase: implementation (mechanism landed,
+merged to canonical pymtl3).** The full A-extension chain is implemented:
+pyisa metadata (IsLoad/IsStore/IsAtomic/IsSC/IsLR + per-instance aq/rl via
+`amo.isa` + regen), decode-carried (F)-fields, dispatch LQ+SQ pair allocation
+(store-first so the LQ carries its paired sq_idx), mem-IQ AMO/SC entry types +
+paired-STD wakeup propagation, FUPool LSU_ATOMIC/LSU_LR_SC operand builders +
+AMO dual (load+store) completion, LSQ RMW at AMO LQ completion (set_amo_data),
+SC non-spec + canWB-at-execute + result 0/1 writeback + IQ/scoreboard wakeup,
+program-order + address-aware LR/SC reservation, Tier-2 aq/rl via extended
+ADR 0029 fence-barrier scans, and a FIFO VA-probe harness fix. Plan-set:
+`docs/superpowers/plans/2026-08-08-plan-set-rv64ua-a-extension.md`.
 
 ## Test Status
 
@@ -33,12 +42,12 @@ Both are clean for the suites below.
 |-------|--------|-------|
 | rv64ui-p-* (50) | 50/50 PASS | fixed-seed det=0+det=1; **500/500** across all 50 × PERM_SEED 0-9. `fence_i` needs 6463 cyc — TIMEOUTs at run_all's 5000-cyc cap only (pre-existing; PASSes @20000). |
 | rv64um-p-* (13) | 13/13 PASS | Problem 8 (M-extension). PASS det=1 + all PERM_SEED 0-9. |
-| rv64uc-p-* (1) | 1/1 PASS | **Problem 9 (C-extension).** `rvc` PASS det=0/det=1 + all PERM_SEED 0-9. |
-| rv64ua-p-* (19) | UNIMPLEMENTED | A-extension (AMO / lr-sc). FUPool `LSU_ATOMIC` operands branch missing. |
+| rv64uc-p-* (1) | 1/1 PASS | Problem 9 (C-extension). **2026-08-08 regression FIXED**: `rvc` PASS@1605 (det=0) / PASS@1617 (det=1), matching the pre-regression baseline. Root cause: A-extension dispatch OR'd pyisa `IsLoad`/`IsStore` class attrs into the memory classification; the generated metadata marks every compressed-store class (`C_sw`/`C_sd`/`C_swsp`/`C_sdsp`) `IsLoad=True AND IsStore=True`, so each C-store allocated a bogus paired LQ entry, drained the 32-entry LQ, blocked dispatch, and deadlocked. Fix: dispatch classifies LQ/SQ allocation strictly from rename-carried flags; the pyisa object is consulted only for AMO/LR/SC-only details. See `docs/superpowers/plans/2026-08-08-plan-set-rvc-regression-fix.md`. |
+| rv64ua-p-* (19) | 18/19 PASS | Problem 10 (A-extension, uncommitted w/tree). AMO 18/18 PASS; `rv64ua-p-lrsc` TIMEOUT@20000 — documented multi-iteration non-spec SC loop is impractically slow (TIMEOUT even at 200K). |
 
 ### Block-level unit tests (canonical, PYMTL3_SEED=0)
 
-**Total: ~1928/1930 pass; 2 pre-existing failures (Fetch `test_f35_ineligible_states`,
+**Total: 2214/2216 pass; 2 pre-existing failures (Fetch `test_f35_ineligible_states`,
 BAC `test_resteer_guard_while_squashing` — identical on HEAD).** Constraint
 checker (PendingVarCheckPass, R14b, R17): 0 violations.
 
@@ -68,7 +77,7 @@ checker (PendingVarCheckPass, R14b, R17): 0 violations.
 | Rename | 84/84 | incl. RenameMap |
 | ROB | 59/59 | +squash_seq Phase-3 walk fix |
 | Scoreboard | 54/54 | |
-| SQStore | 116/116 | ring-wrap + sq_head fixed |
+| SQStore | 117/117 | ring-wrap + sq_head fixed (note: 117 pass now — +1 vs the 116/116 recorded table, from A-extension work) |
 | StorageManager | 28/28 | |
 | StoreSet | 19/19 | ADR 0035 LFST redesign |
 | TlbiController | 11/11 | |
@@ -113,8 +122,14 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
 
 ## Open Issues / TODOs
 
-- **HIGH (next task) — rv64ua / A-extension:** AMO + lr/sc unimplemented
-  (FUPool `LSU_ATOMIC` operands branch missing). See Test Status rv64ua row.
+- **RESOLVED — rv64uc-p-rvc REGRESSION (2026-08-08):** fixed in
+  `dispatch_cl.py` (memory classification from rename-carried flags only;
+  pyisa consulted only for 0x2F AMO/LR/SC details). rvc PASS@1605/1617,
+  all suites green. See Test Status rv64uc row + the regression-fix plan.
+
+- **HIGH (next task) — rv64ua / A-extension:** implemented (18/19; `lrsc`
+  known-slow TIMEOUT). Resolve `rv64ua-p-lrsc` multi-iteration SC loop
+  performance, or accept + document the TIMEOUT. See Test Status rv64ua row.
 
 - **LOW — Problem 1 CSR-trap follow-up:** `csrwi mnstatus` converges with
   Spike via silent no-op (fall-through PC = mtvec), NOT via an

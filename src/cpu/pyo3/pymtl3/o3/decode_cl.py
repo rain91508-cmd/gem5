@@ -274,6 +274,9 @@ def _extract_mem_size(machInst):
     if opcode in (0x07, 0x27):  # FP LOAD, FP STORE
         funct3 = (machInst >> 12) & 0x7
         return 1 << (funct3 & 0x3)
+    if opcode == 0x2F:  # AMO / LR / SC
+        funct3 = (machInst >> 12) & 0x7
+        return 1 << (funct3 & 0x3)
     return 0
 
 
@@ -296,10 +299,31 @@ def _extract_is_signed(machInst):
             return cop in (2, 3)  # C.LW / C.LD (+ SP forms), sign-extending
         return False
     opcode = machInst & 0x7F
-    if opcode == 0x03:  # LOAD
+    if opcode in (0x03, 0x2F):  # LOAD, AMO/LR (W forms sign-extend; funct3 bit 2 = 0)
         funct3 = (machInst >> 12) & 0x7
         return (funct3 & 0x4) == 0
     return False
+
+
+def _extract_mem_flags(machInst):
+    """Derive (is_load, is_store, is_atomic, is_store_conditional) from machInst.
+
+    rv64ua: ALL AMO/LR/SC instructions share opcode 0x2f, distinguished by funct5:
+      funct5=0x2 -> LR  (load with reservation)
+      funct5=0x3 -> SC  (store conditional)
+      else       -> AMO (atomic RMW: both load and store)
+    """
+    if (machInst & 0x3) != 0x3:
+        return (False, False, False, False)  # compressed
+    opcode = machInst & 0x7F
+    if opcode != 0x2F:
+        return (False, False, False, False)
+    funct5 = (machInst >> 27) & 0x1F
+    if funct5 == 0x2:  # LR
+        return (True, False, False, False)
+    if funct5 == 0x3:  # SC
+        return (False, True, False, True)
+    return (True, True, True, False)  # AMO
 
 
 def _extract_jal_imm(machInst):
@@ -1045,6 +1069,13 @@ class DecodeCL(Component):
                 dr_inst_fault=inst.fd_inst_fault,
                 dr_inst_fetch_tick=inst.fd_inst_fetch_tick,
                 dr_inst_size=inst.fd_inst_size,
+                # rv64ua: memory classification (F)-fields carried from Decode.
+                dr_inst_is_load=inst.fd_inst_is_load,
+                dr_inst_is_store=inst.fd_inst_is_store,
+                dr_inst_is_atomic=inst.fd_inst_is_atomic,
+                dr_inst_is_store_conditional=(
+                    inst.fd_inst_is_store_conditional
+                ),
             )
 
         # ===================================================================
@@ -1084,6 +1115,15 @@ class DecodeCL(Component):
             # --- static_opcode: store decoded opcode integer ---
             inst.fd_inst_static_opcode = machInst
             inst.fd_inst_op_class = op_class_int
+
+            # rv64ua: derive memory classification flags (F)-fields from the
+            # machInst (opcode 0x2f AMO/LR/SC region).
+            (
+                inst.fd_inst_is_load,
+                inst.fd_inst_is_store,
+                inst.fd_inst_is_atomic,
+                inst.fd_inst_is_store_conditional,
+            ) = _extract_mem_flags(machInst)
 
             # Per-field: register counts (Spec Section 1.3)
             inst.fd_inst_num_srcs = decode_numSrcRegs(machInst)

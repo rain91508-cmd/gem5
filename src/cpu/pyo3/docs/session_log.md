@@ -9,6 +9,30 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-08: **rv64uc-p-rvc REGRESSION FIXED (dispatch memory-classification
+  fix).** The A-extension (Problem 10) rewrite of `dispatch_cl.py` derived
+  `_is_load`/`_is_store` by OR-ing the rename-carried flags with the pyisa
+  re-decoded object's class attrs. The generated metadata marks every
+  compressed-store class (`C_sw`/`C_sd`/`C_swsp`/`C_sdsp`) with
+  `IsLoad=True AND IsStore=True` (latent quirk), so each C-store in
+  rv64uc-p-rvc's store loop allocated a bogus paired LQ entry that was never
+  issued/completed → 32-entry LQ drained → `lsq_insert_load.rdy()` false →
+  dispatch FSM_BLOCKED → FTQ/ROB fill → deadlock (TIMEOUT@20000 at det=0
+  AND det=1; was PASS@1614). A/B bisect in an isolated copy pinned
+  `dispatch_cl.py` as the culprit; reverting its classification inputs to
+  rename-carried-only made rvc PASS@1617 with all AMO changes intact.
+  **Fix (validated in analyzer copy, then applied to canonical):** LQ/SQ
+  allocation + MemIQ entry-type now come STRICTLY from
+  `ri_inst_is_load`/`ri_inst_is_store` (correctly populated by Decode for
+  AMO/LR/SC opcode 0x2F and opclass-derived for all normal/compressed
+  loads/stores); the pyisa object is consulted only for AMO/LR/SC-only
+  details (`IsAtomic`/`IsSC`/`IsLR`/aq/rl), which are present only on 0x2F
+  classes. **Verified:** rvc PASS@1605 (det=0) / PASS@1617 (det=1);
+  rv64ua-p-* 18/19 (lrsc known-slow TIMEOUT unchanged); rv64um-p-* 13/13;
+  rv64ui-p-* 50/50; block tests green (Dispatch 47/47, IEW 112/112, LQCore
+  116/116, LSQParent 265/265, SQStore 117/117, FUPool 51/51, IQ 132/132).
+  Plan: `docs/superpowers/plans/2026-08-08-plan-set-rvc-regression-fix.md`.
+
 - 2026-08-07: **Problem 9 RESOLVED — rv64uc / C-extension support COMPLETE.
   Resolves: status.md "Next task: pass rv64uc tests" (rv64uc-p-rvc).**
   `rv64uc-p-rvc` now PASS at det=0 (1614 cyc), det=1 (1605 cyc), and all

@@ -273,39 +273,41 @@ class O3CoreBareMetalTbCL(Component):
         s.up_dcache_process = up_dcache_process
 
         # ------------------------------------------------------------------
-        # VA probe coordinator (fixed 2-cycle pipeline)
+        # VA probe coordinator (fixed 2-cycle pipeline + FIFO for back-to-back
+        # probes).  rv64ua: the AMO fires execute_load + execute_store_addr for
+        # the SAME address, so LQ and SQ translations arrive back-to-back — the
+        # single-slot design dropped the second probe, stalling the AMO load.
+        # Now: reqs queue in a FIFO; the PA is matched by tag; one probe is
+        # serviced per 3-cycle slot.
         # ------------------------------------------------------------------
-        # Cycle N:   va_probe_req(tag, vaddr) arrives -> _next_va_probe_req
-        # Cycle N+1: va_probe_pa(tag, paddr) arrives -> _next_va_probe_pa
-        #            @update_ff: phase 1->2, commit pa
-        # Cycle N+2: @update_once: phase==2, fire va_probe_resp, @update_ff: phase 2->0
-        #
-        # If va_probe_pa doesn't arrive on N+1, phase still advances to 2
-        # with has_pa=False -> miss response on N+2.
-        s.state_va_probe_phase = 0  # 0=idle, 1=waiting_pa, 2=ready_resp
+        s.state_va_probe_phase = 0  # 0=idle, 1=in_flight, 2=ready_resp
         s.state_va_probe_tag = 0
-        s.state_va_probe_paddr = 0
-        s.state_va_probe_has_pa = False
-        s._next_va_probe_req = None  # (tag, vaddr) or None
-        s._next_va_probe_pa = None  # (tag, paddr) or None
+        s._va_probe_fifo = []  # list of {"tag":int, "paddr":int, "has_pa":bool}
 
         def _va_probe_req_method(req):
-            s._next_va_probe_req = (req.tag, req.vaddr)
+            s._va_probe_fifo.append(
+                {"tag": req.tag, "paddr": 0, "has_pa": False}
+            )
 
         def _va_probe_pa_method(pa):
-            s._next_va_probe_pa = (pa.tag, pa.paddr)
+            for entry in s._va_probe_fifo:
+                if entry["tag"] == pa.tag:
+                    entry["paddr"] = pa.paddr
+                    entry["has_pa"] = True
+                    break
 
         s._va_probe_req_method = _va_probe_req_method
         s._va_probe_pa_method = _va_probe_pa_method
 
         @update_once
         def up_va_probe_resp():
-            if s.state_va_probe_phase == 2:
+            if s.state_va_probe_phase == 2 and s._va_probe_fifo:
                 from o3.interfaces.lsq_dcache_ifc import VAProbeResp
 
-                tag = s.state_va_probe_tag
-                if s.state_va_probe_has_pa:
-                    paddr = s.state_va_probe_paddr
+                head = s._va_probe_fifo[0]
+                tag = head["tag"]
+                if head["has_pa"]:
+                    paddr = head["paddr"]
                     hit = (paddr >> 6) & 1 == 0
                     data = s.mem_read(paddr, size=8) if hit else 0
                 else:
@@ -336,10 +338,7 @@ class O3CoreBareMetalTbCL(Component):
                 s._dcache_store_resp_fifo.clear()
                 s.state_va_probe_phase = 0
                 s.state_va_probe_tag = 0
-                s.state_va_probe_paddr = 0
-                s.state_va_probe_has_pa = False
-                s._next_va_probe_req = None
-                s._next_va_probe_pa = None
+                s._va_probe_fifo = []
             else:
                 # Decrement countdowns in all response FIFOs
                 s._dbg_cycle += 1
@@ -351,22 +350,17 @@ class O3CoreBareMetalTbCL(Component):
                     entry[1] -= 1
                 for entry in s._dcache_store_resp_fifo:
                     entry[1] -= 1
-                # VA probe phase machine
+                # VA probe phase machine (FIFO head serviced per 3-cycle slot)
                 if s.state_va_probe_phase == 0:
-                    if s._next_va_probe_req is not None:
-                        s.state_va_probe_tag = s._next_va_probe_req[0]
+                    if s._va_probe_fifo:
+                        s.state_va_probe_tag = s._va_probe_fifo[0]["tag"]
                         s.state_va_probe_phase = 1
-                        s.state_va_probe_has_pa = False
-                        s._next_va_probe_req = None
                 elif s.state_va_probe_phase == 1:
-                    if s._next_va_probe_pa is not None:
-                        s.state_va_probe_paddr = s._next_va_probe_pa[1]
-                        s.state_va_probe_has_pa = True
-                        s._next_va_probe_pa = None
                     s.state_va_probe_phase = 2
                 elif s.state_va_probe_phase == 2:
                     s.state_va_probe_phase = 0
-                    s.state_va_probe_has_pa = False
+                    if s._va_probe_fifo:
+                        s._va_probe_fifo.pop(0)
 
         s.up_tb = up_tb
 

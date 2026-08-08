@@ -3734,8 +3734,9 @@ class TestE2EPureNonSpecInstReady:
     def test_non_spec_inst_ready_clears_sq_entry(self):
         """Drive SW x10, 0(x11) with IsAtomic=True (seqnum=1).
 
-        Verify SQ entry has non_spec=True after insert, then call
-        nonSpecInstReady(1) and verify non_spec=False.
+        rv64ua D2: plain atomics are SPECULATIVE (non_spec=False) — only SC
+        + fences keep the commit-gated non_spec path.  Verify non_spec=False
+        after insert, and that nonSpecInstReady is a no-op for it.
         """
         dut = make_iew()
 
@@ -3769,7 +3770,7 @@ class TestE2EPureNonSpecInstReady:
         for _ in range(3):
             dut.sim_tick()
 
-        # Find the SQ entry and verify non_spec=True
+        # Find the SQ entry and verify non_spec=False (D2)
         sq_idx = None
         for i in range(len(dut.lsq.sq_store.state_sq)):
             e = dut.lsq.sq_store.state_sq[i]
@@ -3779,9 +3780,9 @@ class TestE2EPureNonSpecInstReady:
         assert (
             sq_idx is not None
         ), "SQ entry with seqnum=1 not found after insert"
-        assert dut.lsq.sq_store.state_sq[sq_idx]["non_spec"], (
-            f"SQ entry should have non_spec=True (IsAtomic=True maps to "
-            f"non_spec via insert_store), got non_spec={dut.lsq.sq_store.state_sq[sq_idx]['non_spec']}"
+        assert not dut.lsq.sq_store.state_sq[sq_idx]["non_spec"], (
+            f"SQ entry should be speculative (non_spec=False) for a plain AMO "
+            f"per rv64ua D2, got non_spec={dut.lsq.sq_store.state_sq[sq_idx]['non_spec']}"
         )
 
         # Call nonSpecInstReady (external interface)
@@ -5405,6 +5406,10 @@ class TestE2EPureSCPath:
             mem_size=4,
         )
         lr_dict["IsLR"] = True  # Set LR flag
+        # rv64ua: the reservation records the LR's PC — the SC's success check
+        # requires the LR to be program-order-OLDER (lower pc) than the SC.
+        lr_dict["pc"] = 0x800
+        lr_dict["ri_inst_pc"] = 0x800  # dispatch reads ri_inst_pc first
         dut.rename_to_iew(_make_rename_req([lr_dict]))
 
         # Spy on DTLB req to capture tag
@@ -5481,6 +5486,7 @@ class TestE2EPureSCPath:
             mem_size=4,
         )
         sc_dict["IsSC"] = True  # Set SC flag
+        sc_dict["pc"] = 0x1000  # > the LR's pc (0x800)
         dut.rename_to_iew(_make_rename_req([sc_dict]))
 
         # Clear DTLB req spy for SC
@@ -5504,6 +5510,18 @@ class TestE2EPureSCPath:
         dut.dtlb_resp(sc_sq_tag, 0x2000, 0, False)
         dut.dcache_va_probe_resp(VAProbeResp(tag=sc_sq_tag, hit=False, data=0))
 
+        # Tick until the SC's PA is set (eff_addr_valid) BEFORE un-gating it —
+        # otherwise the writeback fires before the translation lands (rv64ua
+        # address-aware reservation check).
+        for _ in range(10):
+            dut.sim_tick()
+            if dut.lsq.sq_store.state_sq[0].get("eff_addr_valid"):
+                break
+
+        # rv64ua D2-SC: the SC is non_spec — fire nonSpecInstReady to un-gate
+        # it (the parent sets canWB + storesToWB at nonSpecInstReady).
+        dut.nonSpecInstReady(2)
+
         # Tick until SC store reaches fsm='executed'
         for _ in range(10):
             dut.sim_tick()
@@ -5511,8 +5529,11 @@ class TestE2EPureSCPath:
             if sq_entry.get("fsm") == "executed":
                 break
 
-        assert dut.lsq.sq_store.state_sq[0]["fsm"] == "executed", (
-            f"SC store fsm never reached 'executed': "
+        # rv64ua D2-SC: after nonSpecInstReady the parent sets canWB, so the
+        # SC's writeback fires immediately — fsm may be 'executed' or already
+        # 'committed' (the SC writes back at execute).
+        assert dut.lsq.sq_store.state_sq[0]["fsm"] in ("executed", "committed"), (
+            f"SC store fsm should advance after nonSpecInstReady: "
             f"{dut.lsq.sq_store.state_sq[0]['fsm']}"
         )
 
@@ -6738,14 +6759,20 @@ class TestE2EPureSCFailurePath:
         dut.dcache_va_probe_resp(VAProbeResp(tag=sc_sq_tag, hit=False, data=0))
 
         # Tick until SC reaches fsm='executed'
+        # rv64ua D2-SC: the SC is non_spec — fire nonSpecInstReady to un-gate
+        # it (the parent sets canWB + storesToWB at nonSpecInstReady).
+        dut.nonSpecInstReady(2)
         for _ in range(10):
             dut.sim_tick()
             sq_entry = dut.lsq.sq_store.state_sq[0]
             if sq_entry.get("fsm") == "executed":
                 break
 
-        assert dut.lsq.sq_store.state_sq[0]["fsm"] == "executed", (
-            f"SC store fsm never reached 'executed': "
+        # rv64ua D2-SC: after nonSpecInstReady the parent sets canWB, so the
+        # SC's writeback fires immediately — fsm may be 'executed' or already
+        # 'committed' (the SC writes back at execute).
+        assert dut.lsq.sq_store.state_sq[0]["fsm"] in ("executed", "committed"), (
+            f"SC store fsm should advance after nonSpecInstReady: "
             f"{dut.lsq.sq_store.state_sq[0]['fsm']}"
         )
 
@@ -7095,14 +7122,16 @@ class TestE2EPureAmoAddWord:
             f"SQ entry should have is_atomic=True for AMO, got "
             f"is_atomic={dut.lsq.sq_store.state_sq[sq_idx]['is_atomic']}"
         )
-        assert dut.lsq.sq_store.state_sq[sq_idx]["non_spec"], (
-            f"SQ entry should have non_spec=True for AMO (is_atomic maps to "
-            f"non_spec per Spec §1.13), got "
-            f"non_spec={dut.lsq.sq_store.state_sq[sq_idx]['non_spec']}"
+        # rv64ua D2: plain atomics are SPECULATIVE (non_spec=False). Only SC
+        # + fences keep the commit-gated non_spec path.
+        assert not dut.lsq.sq_store.state_sq[sq_idx]["non_spec"], (
+            f"SQ entry should be speculative (non_spec=False) for AMO per "
+            f"rv64ua D2, got non_spec={dut.lsq.sq_store.state_sq[sq_idx]['non_spec']}"
         )
 
-        # 2. GAP: NO LQ entry should exist for the AMO (ADR 0024 D3 says
-        # both LQ+SQ should be created, but Dispatch only creates SQ)
+        # 2. NO LQ entry for this SW-inst-with-IsAtomic (the SW encoding has
+        # IsLoad=False, so only the SQ is created; a REAL amoadd encoding
+        # (IsLoad+IsStore) creates the LQ+SQ pair per ADR 0024 D3).
         lq_entries_for_seq1 = [
             i
             for i in range(len(dut.lsq.lq_core.state_lq))
@@ -7110,19 +7139,17 @@ class TestE2EPureAmoAddWord:
             and dut.lsq.lq_core.state_lq[i]["seqnum"] == 1
         ]
         assert not lq_entries_for_seq1, (
-            f"GAP: Dispatch should NOT create LQ entry for AMO (only SQ), "
-            f"but found LQ entries at indices {lq_entries_for_seq1}. "
-            f"Per ADR 0024 D3, BOTH LQ+SQ should be created — this is a "
-            f"Dispatch implementation gap."
+            f"Dispatch should NOT create LQ entry for a SW inst, "
+            f"but found LQ entries at indices {lq_entries_for_seq1}."
         )
 
-        # 3. nonSpecInstReady clears non_spec (same as existing
-        # TestE2EPureNonSpecInstReady, but for AMO context)
+        # 3. nonSpecInstReady is a no-op for a speculative AMO (non_spec is
+        # already False). Verify it stays False.
         dut.nonSpecInstReady(1)
         dut.sim_tick()
 
         assert not dut.lsq.sq_store.state_sq[sq_idx]["non_spec"], (
-            f"SQ entry non_spec should be False after nonSpecInstReady(1), "
+            f"SQ entry non_spec should stay False, "
             f"got non_spec={dut.lsq.sq_store.state_sq[sq_idx]['non_spec']}"
         )
 

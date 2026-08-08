@@ -1142,8 +1142,12 @@ def _extract_lsu_store(result):
 
 
 def _extract_lsu_atomic(result):
+    # rv64ua: the FUPool Phase-B result is LsuEaResult (eff_addr only — the
+    # RMW old value is produced by the LSQ at LQ completion). The result_0
+    # dest is only present on the Phase-B2/C result (LsuAtomicResult); guard
+    # with getattr so the Phase-B extractor does not crash.
     return ExtractedResult(
-        dest_vals=[result.result_0],
+        dest_vals=[getattr(result, "result_0", 0)],
         eff_addr=getattr(result, "eff_addr", 0),
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
@@ -1151,8 +1155,9 @@ def _extract_lsu_atomic(result):
 
 
 def _extract_lsu_lr_sc(result):
+    # rv64ua: same LsuEaResult-vs-result_0 guard as _extract_lsu_atomic.
     return ExtractedResult(
-        dest_vals=[result.result_0],
+        dest_vals=[getattr(result, "result_0", 0)],
         eff_addr=getattr(result, "eff_addr", 0),
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,

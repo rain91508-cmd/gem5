@@ -36,6 +36,9 @@ class IQDispatchReq:
     ready_src_idx: List[bool] = field(default_factory=list)
     is_load: bool = False
     is_store: bool = False
+    # rv64ua: memory classification for the MemIQ entry-type split (ADR 0024 D3).
+    is_atomic: bool = False  # AMO -> primary AMO uop (LDA-lifecycle) + STD
+    is_sc: bool = False  # SC  -> primary SC uop (LDA-lifecycle) + STD
     is_non_speculative: bool = False  # Non-speculative: wait for commit head
     lq_idx: int = -1   # allocated LQ entry index (for LDA/STA load ops)
     sq_idx: int = -1   # allocated SQ entry index (for STA/STD store ops)
@@ -60,6 +63,8 @@ class IQDispatchReq:
             "ready_src_idx": [bool(v) for v in self.ready_src_idx],
             "is_load": bool(self.is_load),
             "is_store": bool(self.is_store),
+            "is_atomic": bool(self.is_atomic),
+            "is_sc": bool(self.is_sc),
             "is_non_speculative": bool(self.is_non_speculative),
         }
 
@@ -74,5 +79,7 @@ class IQDispatchReq:
             ready_src_idx=d.get("ready_src_idx", []),
             is_load=d.get("is_load", False),
             is_store=d.get("is_store", False),
+            is_atomic=d.get("is_atomic", False),
+            is_sc=d.get("is_sc", False),
             is_non_speculative=d.get("is_non_speculative", False),
         )

@@ -6442,47 +6442,47 @@ def decode_opClass(machInst, rv_type=1):
             if FUNCT3(machInst) == 2:
                 if AMOFUNCT(machInst) == 2:
                     
-                    return 'IntAluOp'
+                    return 'MemReadOp'
                     
                 elif AMOFUNCT(machInst) == 3:
                     
-                    return 'IntAluOp'
+                    return 'MemWriteOp'
                     
                 elif AMOFUNCT(machInst) == 0:
                     
-                    return 'IntAluOp'
+                    return 'MemReadOp'
                     
                 elif AMOFUNCT(machInst) == 1:
                     
-                    return 'IntAluOp'
+                    return 'MemReadOp'
                     
                 elif AMOFUNCT(machInst) == 4:
                     
-                    return 'IntAluOp'
+                    return 'MemReadOp'
                     
                 elif AMOFUNCT(machInst) == 8:
                     
-                    return 'IntAluOp'
+                    return 'MemReadOp'
                     
                 elif AMOFUNCT(machInst) == 12:
                     
-                    return 'IntAluOp'
+                    return 'MemReadOp'
                     
                 elif AMOFUNCT(machInst) == 16:
                     
-                    return 'IntAluOp'
+                    return 'MemReadOp'
                     
                 elif AMOFUNCT(machInst) == 20:
                     
-                    return 'IntAluOp'
+                    return 'MemReadOp'
                     
                 elif AMOFUNCT(machInst) == 24:
                     
-                    return 'IntAluOp'
+                    return 'MemReadOp'
                     
                 elif AMOFUNCT(machInst) == 28:
                     
-                    return 'IntAluOp'
+                    return 'MemReadOp'
                     
                 else:
                     return 'No_OpClass'
@@ -6491,47 +6491,47 @@ def decode_opClass(machInst, rv_type=1):
                 if RVTYPE(machInst) == 1:
                     if AMOFUNCT(machInst) == 2:
                         
-                        return 'IntAluOp'
+                        return 'MemReadOp'
                         
                     elif AMOFUNCT(machInst) == 3:
                         
-                        return 'IntAluOp'
+                        return 'MemWriteOp'
                         
                     elif AMOFUNCT(machInst) == 0:
                         
-                        return 'IntAluOp'
+                        return 'MemReadOp'
                         
                     elif AMOFUNCT(machInst) == 1:
                         
-                        return 'IntAluOp'
+                        return 'MemReadOp'
                         
                     elif AMOFUNCT(machInst) == 4:
                         
-                        return 'IntAluOp'
+                        return 'MemReadOp'
                         
                     elif AMOFUNCT(machInst) == 8:
                         
-                        return 'IntAluOp'
+                        return 'MemReadOp'
                         
                     elif AMOFUNCT(machInst) == 12:
                         
-                        return 'IntAluOp'
+                        return 'MemReadOp'
                         
                     elif AMOFUNCT(machInst) == 16:
                         
-                        return 'IntAluOp'
+                        return 'MemReadOp'
                         
                     elif AMOFUNCT(machInst) == 20:
                         
-                        return 'IntAluOp'
+                        return 'MemReadOp'
                         
                     elif AMOFUNCT(machInst) == 24:
                         
-                        return 'IntAluOp'
+                        return 'MemReadOp'
                         
                     elif AMOFUNCT(machInst) == 28:
                         
-                        return 'IntAluOp'
+                        return 'MemReadOp'
                         
                     else:
                         return 'No_OpClass'

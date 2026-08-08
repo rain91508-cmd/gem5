@@ -16,6 +16,8 @@ class MemUopType(Enum):
     STA = 1    # Store Address — compute eff_addr via AddressCalcFU
     STD = 2    # Store Data — deliver data to LSQ
     LDA = 3    # Load Address — compute eff_addr via AddressCalcFU
+    AMO = 4    # rv64ua: AMO combined uop — fire BOTH load + store addr to LSQ
+    SC = 5     # rv64ua: SC persistent uop — store addr + dest result
 
 
 @dataclass

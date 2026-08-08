@@ -431,6 +431,9 @@ def template AtomicMemOpRMWCompleteAcc {{
 // Python-compatible LRSC formats
 def format LoadReserved(memacc_code, postacc_code={{ }},
         ea_code={{ }}, mem_flags=[], inst_flags=[]) {{
+    # rv64ua: LR is a load with a reservation — MemReadOp cluster routing
+    # + IsLoad (LQ allocation) + IsLR (reservation set/clear at LQ completion).
+    inst_flags = inst_flags + ['IsLoad', 'IsLR', 'MemReadOp']
     # For Python, construct code with EA calculation first (if provided)
     import textwrap
     ea_str = ea_code.strip()
@@ -451,6 +454,9 @@ def format LoadReserved(memacc_code, postacc_code={{ }},
 
 def format StoreCond(memacc_code, postacc_code={{ }},
         ea_code={{ }}, mem_flags=[], inst_flags=[]) {{
+    # rv64ua: SC is a store with a 0/1 result — MemWriteOp cluster routing
+    # + IsStore (SQ allocation) + IsSC (reservation check + result writeback).
+    inst_flags = inst_flags + ['IsStore', 'IsSC', 'MemWriteOp']
     # For Python, construct code with EA calculation first (if provided)
     import textwrap
     ea_str = ea_code.strip()
@@ -472,6 +478,10 @@ def format StoreCond(memacc_code, postacc_code={{ }},
 // Python-compatible AMO format
 def format AtomicMemOp(code, postacc_code={{ }},
         ea_code={{ }}, mem_flags=[], inst_flags=[]) {{
+    # rv64ua: AMO is both a load and a store — MemReadOp cluster routing (AMO
+    # reads the old value; the SQ write rides the same eff_addr) + IsLoad/IsStore
+    # (LQ+SQ pair allocation per ADR 0024 D3) + IsAtomic (forward-skip + RMW).
+    inst_flags = inst_flags + ['IsLoad', 'IsStore', 'IsAtomic', 'MemReadOp']
     # For Python, construct code with EA calculation first (if provided)
     import textwrap
     ea_str = ea_code.strip()
@@ -510,6 +520,11 @@ class %(class_name)s(Instruction):
 
     def __init__(self, machInst):
         super().__init__('%(mnemonic)s', machInst)
+        # rv64ua: aq/rl ordering bits (bitfields.isa AQ <26> / RL <25>). Single-core
+        # no-ops for ordering (like Spike), but decode-scope metadata for the
+        # LSQ's barrier scans (Tier-2 acquire/release).
+        self.IsAcquire = bool(bits(self.machInst, 26, 26))
+        self.IsRelease = bool(bits(self.machInst, 25, 25))
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands

@@ -28,7 +28,75 @@ from pymtl3 import (
 )
 
 from .interfaces.lsq_dcache_ifc import StoreToDCacheReq
+from .interfaces.fu_complete_ifc import LSQExecuteRespBundle  # rv64ua SC result
 from .params import O3Params as P
+
+
+def _amo_op_from_mnemonic(mnemonic):
+    """Derive the AMO operation from the mnemonic — MUST match pyisa's
+    `_mem_access_atomic` (phase_executor.py) check ORDER, which is
+    substring-conflict safe: swap/add/xor before or (amoxor contains 'or')."""
+    if "swap" in mnemonic:
+        return "swap"
+    if "add" in mnemonic:
+        return "add"
+    if "xor" in mnemonic:
+        return "xor"
+    if "or" in mnemonic:
+        return "or"
+    if "and" in mnemonic:
+        return "and"
+    if "minu" in mnemonic:
+        return "minu"
+    if "min" in mnemonic and "minu" not in mnemonic:
+        return "min"
+    if "maxu" in mnemonic:
+        return "maxu"
+    if "max" in mnemonic and "maxu" not in mnemonic:
+        return "max"
+    return "add"
+
+
+def _amo_compute_new(old, rs2, op, size):
+    """Compute the AMO RMW new value — MUST match pyisa runtime.atomic_rmw:
+    sign-extend W operands for signed ops, mask the result to size before the
+    memory write.  minu/maxu compare the UNSIGNED (masked) values."""
+    if size == 4:
+        old_s = old & 0xFFFFFFFF
+        if old_s & 0x80000000:
+            old_s |= ~0xFFFFFFFF
+        rs2_s = rs2 & 0xFFFFFFFF
+        if rs2_s & 0x80000000:
+            rs2_s |= ~0xFFFFFFFF
+    else:
+        old_s = old
+        rs2_s = rs2
+    mask = (1 << (size * 8)) - 1
+    if op == "add":
+        new = old_s + rs2_s
+    elif op == "swap":
+        new = rs2
+    elif op == "xor":
+        new = old ^ rs2
+    elif op == "or":
+        new = old | rs2
+    elif op == "and":
+        new = old & rs2
+    elif op == "min":
+        new = old_s if old_s < rs2_s else rs2_s
+    elif op == "max":
+        new = old_s if old_s > rs2_s else rs2_s
+    elif op == "minu":
+        _old_u = old & mask
+        _rs2_u = rs2 & mask
+        new = _old_u if _old_u < _rs2_u else _rs2_u
+    elif op == "maxu":
+        _old_u = old & mask
+        _rs2_u = rs2 & mask
+        new = _old_u if _old_u > _rs2_u else _rs2_u
+    else:
+        raise ValueError(f"Unknown AMO operation: {op}")
+    return new & mask
 
 
 class SQStoreCL(Component):
@@ -83,6 +151,12 @@ class SQStoreCL(Component):
                     "eff_addr_valid": False,
                     "committed": False,
                     "is_atomic": False,
+                    "dest_phys_reg": 0,  # rv64ua: SC result dest (0/1)
+                    "amo_data_ready": False,  # rv64ua: AMO RMW data written to SQ
+                    "amo_op": "",  # rv64ua: AMO op (add/swap/... from mnemonic)
+                    "cluster_id": 0,  # rv64ua: SC result fu_real_complete routing
+                    "iq_local_id": 0,  # rv64ua: SC result fu_real_complete routing
+                    "sc_failed": False,  # rv64ua: SC failure (no memory write)
                     "canWB": False,
                     "pc": 0,
                     "is_sc": False,
@@ -214,6 +288,7 @@ class SQStoreCL(Component):
         # SC/LR reservation registers (Spec §3.9) — per-thread
         s.state_reservation_valid = [False] * s.cfg_max_threads
         s.state_reservation_addr = [0] * s.cfg_max_threads
+        s.state_reservation_pc = [0] * s.cfg_max_threads  # rv64ua: LR's PC
 
         # Two-stage store commit-writeback (Spec §3.5) — per-thread
         s.state_storeInFlight = [False] * s.cfg_max_threads
@@ -272,6 +347,7 @@ class SQStoreCL(Component):
         # G4: clear_reservation pending (Spec §3.7, ADR 0021 C4)
         s.pending_clear_reservation = False
         s.pending_clear_reservation_tid = 0
+        s.pending_clear_reservation_addr = 0  # rv64ua: address-aware clear
         # LSQP-2: squash entry operations — parent buffers squash indices,
         # @update_ff applies them (instead of parent directly mutating state).
         s.pending_squash_entries = []  # list of SQ indices to invalidate
@@ -308,6 +384,9 @@ class SQStoreCL(Component):
         # 0 means no StoreSet prediction (issue_store not fired).
         s.pending_insert_ssid = 0
 
+        s.pending_insert_dest_phys_reg = 0  # rv64ua SC
+        s.pending_insert_amo_op = ""  # rv64ua
+
         s.pending_set_phys_addr = False
         s.pending_set_phys_addr_idx = 0
         s.pending_set_phys_addr_paddr = 0
@@ -322,6 +401,7 @@ class SQStoreCL(Component):
         s.pending_set_reservation = False
         s.pending_set_reservation_addr = 0
         s.pending_set_reservation_tid = 0
+        s.pending_set_reservation_pc = 0  # rv64ua: LR's PC (program-order check)
         s.pending_commit_stores = False
         s.pending_commit_stores_youngest = 0
         s.pending_commit_stores_tid = 0
@@ -404,6 +484,13 @@ class SQStoreCL(Component):
         # Wired by parent: s.sq_store.clear_lfst //= s.store_set.clear_lfst
         s.clear_lfst = CallerIfcCL()  # @export  (ssid, sq_idx)
 
+        # rv64ua: SC/AMO completion outputs — mirror the LQCore pattern so the
+        # SQStore can write the SC result (0/1) to WriteBack and fire the IQ
+        # dealloc + scoreboard wakeup for the SC's dest (SC write dependency).
+        s.lsq_execute_resp = CallerIfcCL(Type=object)  # @export LSQExecuteRespBundle
+        s.fu_real_complete = CallerIfcCL()  # @export (cluster_id, iq_local_id)
+        s.sb_setReg = CallerIfcCL()  # @export (dest_phys_reg)
+
         # Layer 1: insert CalleeIfcCL — dispatch insert (no phys_addr)
         # ADR 0024 D1: sq_idx is passed in from the parent (dispatch-time
         # allocation with combinational return).  size/vaddr are EXECUTE-time
@@ -429,6 +516,8 @@ class SQStoreCL(Component):
                 non_spec=False,
                 is_data_prefetch=False,
                 ssid=0,
+                dest_phys_reg=0,  # rv64ua: SC result dest (0/1) writeback
+                amo_op="",  # rv64ua: AMO op string (from mnemonic at dispatch)
             ):
                 s.pending_insert = True
                 s.pending_insert_sq_idx = sq_idx  # ADR 0024 D1
@@ -448,6 +537,8 @@ class SQStoreCL(Component):
                 s.pending_insert_non_spec = non_spec  # C4
                 s.pending_insert_is_data_prefetch = is_data_prefetch  # M4
                 s.pending_insert_ssid = ssid  # ADR 0024 D5 (N1)
+                s.pending_insert_dest_phys_reg = dest_phys_reg  # rv64ua SC
+                s.pending_insert_amo_op = amo_op  # rv64ua
                 s.pending_insert_processed = False
 
             return method
@@ -526,6 +617,11 @@ class SQStoreCL(Component):
                     entry = s.state_sq[idx]
                     if not entry["valid"] or not entry["eff_addr_valid"]:
                         continue
+                    # rv64ua: a FAILED SC (reservation lost) never wrote to
+                    # memory — its SQ entry must NOT forward its (never-written)
+                    # data to younger loads (lrsc test_3).
+                    if entry.get("sc_failed"):
+                        continue
                     # H4 (ADR 0024 D3): AMO LQ skips its OWN SQ entry — the AMO
                     # needs the OLD value from D-Cache, not the new value from
                     # its paired SQ.  Identified by matching seqnum (the LQ and
@@ -558,6 +654,15 @@ class SQStoreCL(Component):
                             break
                         # Atomic stores: no forward, stall + replay (Spec §3.3)
                         if entry["is_atomic"]:
+                            # rv64ua: a COMPLETED atomic store (writeback ack'd,
+                            # data now in D-Cache) must NOT re-stall the load —
+                            # the un-stall (store_complete_notify) re-runs the
+                            # load's Stage B in the same cycle the store
+                            # completes, but the entry is not popped until
+                            # @update_ff.  Break the scan: the load goes to
+                            # D-Cache, which now holds the atomic store's value.
+                            if entry["completed"]:
+                                break
                             # C1: capture youngest partial stalling seqnum
                             if not found_partial:
                                 found_stalling_seq = entry["seqnum"]
@@ -595,6 +700,18 @@ class SQStoreCL(Component):
                 s.pending_forward_tid = tid
                 s.pending_forward_processed = False
 
+                # C1 / rv64ua fix: a younger partial-overlapping store (an
+                # un-completed ATOMIC store, or a size-based partial) BLOCKS
+                # forwarding from older stores — the load must stall and wait
+                # for the partial store's writeback (store_complete_notify →
+                # un-stall → re-run).  Without this, a load whose range also
+                # overlaps an older full-coverage store would (incorrectly)
+                # forward that older store's data past the younger atomic
+                # store, reading a stale value (amomin/amomax test_5 failure).
+                if found_partial:
+                    found_hit = False
+                    found_data = 0
+
                 return (
                     found_hit,
                     found_partial,
@@ -622,10 +739,15 @@ class SQStoreCL(Component):
 
         # Layer 1: set_reservation CalleeIfcCL — LR sets reservation (Spec §3.9)
         def _set_reservation_method():
-            def method(addr, tid=0):
+            def method(addr, tid=0, pc=0):
                 s.pending_set_reservation = True
                 s.pending_set_reservation_addr = addr
                 s.pending_set_reservation_tid = tid
+                # rv64ua: the setting LR's PC — the SC's success check requires
+                # the LR to be program-order-OLDER than the SC (a younger
+                # speculatively-executed LR must not grant the reservation to an
+                # older re-executed SC — WAR hazard, lrsc test_2).
+                s.pending_set_reservation_pc = pc
 
             return method
 
@@ -807,17 +929,49 @@ class SQStoreCL(Component):
 
         # G4: clear_reservation CalleeIfcCL (Spec §3.7, ADR 0021 C4).
         # Clears state_reservation_valid[tid] via pending buffer processed
-        # in up_clear (@update_ff).
+        # in up_clear (@update_ff).  rv64ua: address-aware — a store/AMO only
+        # clears the reservation when its cache line matches the reserved line
+        # (matches runtime.atomic_rmw lr_reservation cache-line comparison).
         def _clear_reservation_method():
-            def method(tid=0):
+            def method(addr, tid=0):
                 s.pending_clear_reservation = True
                 s.pending_clear_reservation_tid = tid
+                s.pending_clear_reservation_addr = addr
 
             return method
 
         s.clear_reservation = CalleeIfcCL(
             method=_clear_reservation_method(),
             rdy=lambda: True,
+        )
+
+        # rv64ua: set_amo_data CalleeIfcCL — AMO RMW write-data update (D4).
+        # LQCore fires (sq_idx, old_val) at AMO LQ completion (dcache old value
+        # arrived). This computes new = f(old, rs2, amo_op, size) from the SQ
+        # entry's OWN store_data (= rs2, delivered via STD) + amo_op + size,
+        # writes store_data SYNCHRONOUSLY, and marks amo_data_ready. The
+        # synchronous write makes the RMW data visible at the LQ completion
+        # cycle — well before the AMO can commit (its dest writeback is
+        # required first) — so the writeback engine (gated on canWB=commit)
+        # always sees amo_data_ready. Direct state_sq write follows the
+        # store_complete / set_dependent pattern.
+        def _set_amo_data_method():
+            def method(sq_idx, old_val):
+                if 0 <= sq_idx < s.cfg_sq_size:
+                    entry = s.state_sq[sq_idx]
+                    if entry["valid"]:
+                        entry["store_data"] = _amo_compute_new(
+                            old_val,
+                            entry["store_data"],
+                            entry["amo_op"],
+                            entry["size"],
+                        )
+                        entry["amo_data_ready"] = True
+
+            return method
+
+        s.set_amo_data = CalleeIfcCL(
+            method=_set_amo_data_method(), rdy=lambda: True
         )
 
         # LSQP-2: squash_entry CalleeIfcCL — parent queues squash indices.
@@ -935,6 +1089,8 @@ class SQStoreCL(Component):
                 # (populate_lfst fires at dispatch from the parent, not at
                 # fsm='executed' from SQStoreCL).
                 entry["ssid"] = s.pending_insert_ssid
+                entry["dest_phys_reg"] = s.pending_insert_dest_phys_reg  # rv64ua SC
+                entry["amo_op"] = s.pending_insert_amo_op  # rv64ua
                 entry["execute_resp_notified"] = False  # reset on reuse
                 s.pending_insert_tail = (
                     s.state_store_tail[tid] + 1
@@ -1339,9 +1495,58 @@ class SQStoreCL(Component):
                     ) % s.cfg_sq_per_thread
                     s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
                     continue  # no storeInFlight — keep scanning threads
-                # SC reservation check (Spec §3.9) — per-thread
-                if entry["is_sc"] and not s.state_reservation_valid[tid]:
+                # rv64ua (D4/D5): AMO SQ writeback waits for the RMW new value
+                # (set by set_amo_data at the paired LQ completion). Defensive —
+                # canWB(commit) already guarantees LQ completion, but gate
+                # explicitly so a schedule reordering can never write rs2.
+                if entry["is_atomic"] and not entry["amo_data_ready"]:
+                    continue  # retry next cycle
+                # SC reservation check (Spec §3.9) — per-thread.
+                # rv64ua: the reservation only counts if (1) valid, (2) its
+                # cache line matches the SC's address, and (3) set by an LR that
+                # is program-order-OLDER than the SC (state_reservation_pc < SC
+                # pc).  A younger speculatively-executed LR (e.g. a later loop
+                # iteration) must NOT grant the reservation to an older
+                # re-executed SC (WAR hazard — lrsc test_2).
+                if entry["is_sc"] and not (
+                    s.state_reservation_valid[tid]
+                    and (
+                        s.state_reservation_addr[tid] & ~0x3F
+                        == entry["phys_addr"] & ~0x3F
+                    )
+                    and s.state_reservation_pc[tid] < entry["pc"]
+                ):
                     # SC failure: fast-complete, no D-Cache write
+                    # rv64ua: write result 1 to dest + wake IQ + scoreboard.
+                    # sc_failed marks the entry so younger loads never forward
+                    # its (never-written) data. Clear the reservation ONLY if it
+                    # belongs to an OLDER LR — a younger LR's reservation (the
+                    # pc check above failed) must survive (WAR hazard: the loop
+                    # LR's reservation would otherwise be wiped by an older SC).
+                    entry["sc_failed"] = True
+                    if (
+                        s.state_reservation_valid[tid]
+                        and s.state_reservation_pc[tid] < entry["pc"]
+                    ):
+                        s.clear_reservation(entry["phys_addr"], tid)
+                    # SC failure: fast-complete, no D-Cache write
+                    # rv64ua: write result 1 to dest + wake IQ + scoreboard
+                    # (SC write dependency — the dest 0/1 completes here).
+                    if entry["dest_phys_reg"]:
+                        s.lsq_execute_resp(
+                            LSQExecuteRespBundle.create_load(
+                                entry["seqnum"],
+                                tid,
+                                1,
+                                0,
+                                entry["dest_phys_reg"],
+                                is_sc=True,
+                            )
+                        )
+                        s.fu_real_complete(
+                            entry["cluster_id"], entry["iq_local_id"]
+                        )
+                        s.sb_setReg(entry["dest_phys_reg"])
                     entry["completed"] = True
                     entry["committed"] = True
                     entry["fsm"] = "committed"
@@ -1451,6 +1656,35 @@ class SQStoreCL(Component):
                             is_frag1=False,
                         )
                     )
+                    # rv64ua: an AMO's COMMITTED writeback clears the LR
+                    # reservation (cache-line match, like runtime.atomic_rmw).
+                    # This fires ONLY for committed AMOs (canWB gated) — a
+                    # SPECULATIVE AMO re-execution (squashed before commit)
+                    # must not clear a younger LR's reservation (lrsc loop).
+                    if entry["is_atomic"]:
+                        s.clear_reservation(pa_val, tid)
+                    # rv64ua: SC SUCCESS — reservation was valid at the check
+                    # above; the write is issued. Clear the reservation (Spike:
+                    # SC ALWAYS yields) and fire the result (0) + IQ/scoreboard
+                    # wakeup (SC write dependency — the SC's dest 0/1 completes
+                    # here, letting the SC retire).
+                    if entry["is_sc"]:
+                        s.clear_reservation(entry["phys_addr"], tid)
+                        if entry["dest_phys_reg"]:
+                            s.lsq_execute_resp(
+                                LSQExecuteRespBundle.create_load(
+                                    entry["seqnum"],
+                                    tid,
+                                    0,
+                                    0,
+                                    entry["dest_phys_reg"],
+                                    is_sc=True,
+                                )
+                            )
+                            s.fu_real_complete(
+                                entry["cluster_id"], entry["iq_local_id"]
+                            )
+                            s.sb_setReg(entry["dest_phys_reg"])
                 else:
                     s.pending_isStoreBlocked[tid] = False  # R15
                 entry["committed"] = True
@@ -1682,6 +1916,7 @@ class SQStoreCL(Component):
                 s.pending_set_reservation = False
                 s.pending_set_reservation_addr = 0
                 s.pending_set_reservation_tid = 0
+                s.pending_set_reservation_pc = 0  # rv64ua
                 s.pending_commit_stores = False
                 s.pending_commit_stores_youngest = 0
                 s.pending_commit_stores_tid = 0
@@ -1692,6 +1927,7 @@ class SQStoreCL(Component):
                 s.pending_insert_cbo_type = 0
                 s.state_reservation_valid = [False] * s.cfg_max_threads
                 s.state_reservation_addr = [0] * s.cfg_max_threads
+                s.state_reservation_pc = [0] * s.cfg_max_threads  # rv64ua
                 s.state_storeInFlight = [False] * s.cfg_max_threads
                 s.state_storesToWB = [0] * s.cfg_max_threads
                 s.state_storeWBIt = [0] * s.cfg_max_threads
@@ -1716,6 +1952,7 @@ class SQStoreCL(Component):
                 # G4: reset clear_reservation pending state
                 s.pending_clear_reservation = False
                 s.pending_clear_reservation_tid = 0
+                s.pending_clear_reservation_addr = 0  # rv64ua
                 # C3: reset insert vaddr
                 s.pending_insert_vaddr = 0
                 s.pending_insert_pc = 0  # ADR 0024 D1
@@ -1725,6 +1962,8 @@ class SQStoreCL(Component):
                 s.pending_insert_is_data_prefetch = False
                 # ADR 0024 D5 (N1): reset ssid pending flag
                 s.pending_insert_ssid = 0
+                s.pending_insert_dest_phys_reg = 0  # rv64ua SC
+                s.pending_insert_amo_op = ""  # rv64ua
                 s.pending_insert_processed = False
                 s.pending_set_phys_addr_processed = False
                 s.pending_forward_processed = False
@@ -1819,6 +2058,9 @@ class SQStoreCL(Component):
                     s.state_reservation_addr[tid] = (
                         s.pending_set_reservation_addr
                     )
+                    s.state_reservation_pc[tid] = (
+                        s.pending_set_reservation_pc  # rv64ua
+                    )
                     s.pending_set_reservation = False
                 # Process commit_stores (Spec §3.5) — set canWB for entries with seqnum <= youngest
                 # Per-thread partition walk (Spec §2.1)
@@ -1908,12 +2150,23 @@ class SQStoreCL(Component):
                     s.state_store_count[squash_tid] -= squash_count
                 s.pending_squash_entries.clear()
 
-                # G4: Process clear_reservation (Spec §3.7, ADR 0021 C4)
+                # G4: Process clear_reservation (Spec §3.7, ADR 0021 C4).
+                # rv64ua: address-aware — only clear when the store's cache line
+                # matches the reserved line (matches runtime.atomic_rmw).
                 if s.pending_clear_reservation:
-                    s.state_reservation_valid[
-                        s.pending_clear_reservation_tid
-                    ] = False
+                    clr_tid = s.pending_clear_reservation_tid
+                    if s.state_reservation_valid[clr_tid]:
+                        clr_line = (
+                            s.pending_clear_reservation_addr & ~0x3F
+                        )
+                        resv_line = (
+                            s.state_reservation_addr[clr_tid] & ~0x3F
+                        )
+                        if clr_line == resv_line:
+                            s.state_reservation_valid[clr_tid] = False
                     s.pending_clear_reservation = False
+                    s.pending_clear_reservation_tid = 0
+                    s.pending_clear_reservation_addr = 0
 
                 # LSQP-2 holes strategy: advance head past any holes (valid=False)
                 # created by squash.  Holes are NOT counted (squash decremented

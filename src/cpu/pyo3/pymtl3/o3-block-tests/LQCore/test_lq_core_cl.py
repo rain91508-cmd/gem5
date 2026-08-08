@@ -989,8 +989,8 @@ class TestSnoopReExec:
         dut = make_lq_core()
         ll_clears = []
 
-        def capture_ll(tid):
-            ll_clears.append(tid)
+        def capture_ll(addr, tid):
+            ll_clears.append((addr, tid))
 
         dut.ll_sc_clear_reservation.method = capture_ll
         dut.insert(0, seqnum=1, size=4, sq_head=0)
@@ -1003,7 +1003,7 @@ class TestSnoopReExec:
         dut.snoop_inv(addr=0x1000)
         dut.sim_tick()  # snoop ReExec
         assert len(ll_clears) == 1
-        assert ll_clears[0] == 0  # tid=0
+        assert ll_clears[0] == (0x1000, 0)  # (snooped addr, tid=0)
 
 
 class TestPartialForwardingStall:

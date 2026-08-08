@@ -68,6 +68,8 @@ from pyisa.riscv.phase_dataclasses import (
     LsuFloatStoreOperands,
     LsuIntLoadOperands,
     LsuIntStoreOperands,
+    LsuAtomicOperands,
+    LsuLrScOperands,
     LuiAuipcOperands,
     SystemFenceIOperands,
     SystemFenceOperands,
@@ -560,6 +562,8 @@ class FUPoolCL(Component):
                         MemUopType.LDA,
                         MemUopType.STA,
                         MemUopType.STD,
+                        MemUopType.AMO,
+                        MemUopType.SC,
                     ):
                         # R24 fix: pre-allocated fixed-size buffer + count.
                         s.pending_fast_path_completes[
@@ -984,6 +988,22 @@ class FUPoolCL(Component):
                     src_val_0=od[0] if len(od) > 0 else 0,
                     src_val_1=od[1] if len(od) > 1 else 0,
                 )
+            elif category == "LSU_ATOMIC":
+                # rv64ua: AMO compute() reads rs1 (base) + rs2 (data); produces
+                # LsuEaResult(eff_addr). The RMW happens in the LSQ at LQ
+                # completion (D4).
+                return LsuAtomicOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                    src_val_1=od[1] if len(od) > 1 else 0,
+                )
+            elif category == "LSU_LR_SC":
+                # rv64ua: LR reads rs1 only; SC reads rs1 + rs2 (data). Both
+                # produce LsuEaResult(eff_addr); the reservation/result handling
+                # is in the LSQ.
+                return LsuLrScOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                    src_val_1=od[1] if len(od) > 1 else 0,
+                )
 
             # Unhandled category — fail hard (D3)
             raise ValueError(
@@ -1185,6 +1205,8 @@ class FUPoolCL(Component):
                                 MemUopType.LDA,
                                 MemUopType.STA,
                                 MemUopType.STD,
+                                MemUopType.AMO,
+                                MemUopType.SC,
                             ):
                                 # R24 fix: pre-allocated fixed-size buffer +
                                 # count instead of .append().
@@ -1251,6 +1273,8 @@ class FUPoolCL(Component):
                                     MemUopType.LDA,
                                     MemUopType.STA,
                                     MemUopType.STD,
+                                    MemUopType.AMO,
+                                    MemUopType.SC,
                                 ):
                                     # R24 fix: pre-allocated fixed-size buffer +
                                     # count instead of .append().
@@ -1321,7 +1345,7 @@ class FUPoolCL(Component):
             # - Squashed: already fired at issue via Q12 fast path
             # - LDA: LSQ owns fu_real_complete (Layer 4d)
             # - STA/STD: already fired at issue (dealloc-at-issue)
-            _mem_skip = (MemUopType.LDA, MemUopType.STA, MemUopType.STD)
+            _mem_skip = (MemUopType.LDA, MemUopType.STA, MemUopType.STD, MemUopType.AMO, MemUopType.SC)
             # Int cluster
             for fu in range(s.cfg_num_fus_int):
                 if s.state_complete_int[fu].valid:
@@ -1451,9 +1475,49 @@ class FUPoolCL(Component):
                             bundle.tid,
                             bundle.inst_list_idx,
                             bundle.squashed,
+                            bundle.wbinfo.cluster_id,
+                            bundle.wbinfo.iq_local_id,
                         )
                         # ADR 0033 §9: STA fired fu_real_complete at issue
                         # ADR 0033 §10: STA has no dest reg → no sb_setReg
+                    elif bundle.uop_type == MemUopType.AMO:
+                        # rv64ua (D1): AMO combined uop — ONE eff_addr fires
+                        # BOTH the LQ (old-value read) and the SQ (write) via
+                        # ADR 0030. LDA-lifecycle: fu_real_complete + sb_setReg
+                        # are LSQ-owned (fired at LQ completion).
+                        s.fu_complete_lsq_load(
+                            bundle.lq_idx,
+                            bundle.eff_addr,
+                            bundle.tid,
+                            bundle.inst_list_idx,
+                            bundle.squashed,
+                            False,
+                            bundle.wbinfo.cluster_id,
+                            bundle.wbinfo.iq_local_id,
+                        )
+                        s.fu_complete_lsq_store(
+                            bundle.sq_idx,
+                            bundle.eff_addr,
+                            bundle.tid,
+                            bundle.inst_list_idx,
+                            bundle.squashed,
+                            bundle.wbinfo.cluster_id,
+                            bundle.wbinfo.iq_local_id,
+                        )
+                    elif bundle.uop_type == MemUopType.SC:
+                        # rv64ua: SC persistent uop — fires the store address
+                        # (like STA) but is NOT deallocated at issue (LDA
+                        # lifecycle); the LSQ fires fu_real_complete + sb_setReg
+                        # at the SC result writeback (SC write dependency).
+                        s.fu_complete_lsq_store(
+                            bundle.sq_idx,
+                            bundle.eff_addr,
+                            bundle.tid,
+                            bundle.inst_list_idx,
+                            bundle.squashed,
+                            bundle.wbinfo.cluster_id,
+                            bundle.wbinfo.iq_local_id,
+                        )
                     else:
                         # Non-LDA/STA mem uops (e.g. Zcmp push/pop with
                         # sp update, or STD): fire normal fu_complete for

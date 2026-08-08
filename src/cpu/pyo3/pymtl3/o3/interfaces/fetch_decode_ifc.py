@@ -42,6 +42,11 @@ class DynInstFetchDecode:
     )  # Flattened architectural source register IDs (Spec Section 1.1)
     fd_inst_is_nop: bool = False
     fd_inst_serialize_after: bool = False  # Serialize-after flag (fence.i)
+    # --- Memory classification (rv64ua, derived from machInst in Decode) ---
+    fd_inst_is_load: bool = False
+    fd_inst_is_store: bool = False
+    fd_inst_is_atomic: bool = False
+    fd_inst_is_store_conditional: bool = False
     fd_inst_can_issue: bool = False
     fd_inst_pred_taken: bool = False
     fd_inst_is_branch: bool = False
@@ -78,6 +83,12 @@ class DynInstFetchDecode:
             ],
             "fd_inst_is_nop": bool(self.fd_inst_is_nop),
             "fd_inst_serialize_after": bool(self.fd_inst_serialize_after),
+            "fd_inst_is_load": bool(self.fd_inst_is_load),
+            "fd_inst_is_store": bool(self.fd_inst_is_store),
+            "fd_inst_is_atomic": bool(self.fd_inst_is_atomic),
+            "fd_inst_is_store_conditional": bool(
+                self.fd_inst_is_store_conditional
+            ),
             "fd_inst_can_issue": bool(self.fd_inst_can_issue),
             "fd_inst_pred_taken": bool(self.fd_inst_pred_taken),
             "fd_inst_is_branch": bool(self.fd_inst_is_branch),
@@ -121,6 +132,12 @@ class DynInstFetchDecode:
             ],
             fd_inst_is_nop=d.get("fd_inst_is_nop", False),
             fd_inst_serialize_after=d.get("fd_inst_serialize_after", False),
+            fd_inst_is_load=d.get("fd_inst_is_load", False),
+            fd_inst_is_store=d.get("fd_inst_is_store", False),
+            fd_inst_is_atomic=d.get("fd_inst_is_atomic", False),
+            fd_inst_is_store_conditional=d.get(
+                "fd_inst_is_store_conditional", False
+            ),
             fd_inst_can_issue=d.get("fd_inst_can_issue", False),
             fd_inst_pred_taken=d.get("fd_inst_pred_taken", False),
             fd_inst_is_branch=d.get("fd_inst_is_branch", False),

@@ -141,6 +141,8 @@ class LQCoreCL(Component):
                     # LQ's own SQ entry (same seqnum) — the AMO LQ needs the
                     # OLD value from D-Cache, not the new value from its SQ.
                     "is_atomic": False,
+                    "is_acquire": False,  # rv64ua: aq acquire barrier (Tier-2)
+                    "sq_idx": -1,  # rv64ua: paired AMO SQ entry (for set_amo_data)
                     # C1: Partial-forwarding stall (Spec §3.6,
                     # LQCoreCL_SubBlock_Spec.md §3.2).  When forward_query
                     # returns partial=True (a younger store partially overlaps
@@ -329,6 +331,8 @@ class LQCoreCL(Component):
         s.pending_insert_strictly_ordered = False
         s.pending_insert_vaddr = 0  # C3: persist vaddr for re-translation
         s.pending_insert_is_lr = False  # G4: LL/SC load-reserved flag
+        s.pending_insert_is_acquire = False  # rv64ua
+        s.pending_insert_sq_idx = -1  # rv64ua
         s.pending_insert_is_atomic = (
             False  # H4: ADR 0024 D3 AMO LQ+SQ pair flag
         )
@@ -512,6 +516,9 @@ class LQCoreCL(Component):
         s.fu_nack = CallerIfcCL()  # @export  (cluster_id, iq_local_id)
         # GAP-4A: set_reservation CallerIfcCL — fires (addr, tid) when LR completes
         s.set_reservation = CallerIfcCL()  # @export (addr, tid)
+        # rv64ua: set_amo_data CallerIfcCL — fires (sq_idx, old_val) at AMO LQ
+        # completion; wired to SQStore.set_amo_data (computes the RMW new value).
+        s.set_amo_data = CallerIfcCL()  # @export (sq_idx, old_val)
         # ADR 0021 (C4): LL/SC reservation clear on snoop ReExec (Spec §3.7).
         # When a snoop invalidates a cache block containing an in-flight LR
         # (load-reserved), the reservation must be cleared.  The reservation
@@ -544,6 +551,8 @@ class LQCoreCL(Component):
                 is_lr=None,
                 is_atomic=False,
                 is_signed=False,
+                is_acquire=False,  # rv64ua: aq acquire barrier (Tier-2)
+                sq_idx=-1,  # rv64ua: paired AMO SQ entry (for set_amo_data)
             ):
                 s.pending_insert = True
                 s.pending_insert_lq_idx = lq_idx  # ADR 0024 D1
@@ -557,6 +566,8 @@ class LQCoreCL(Component):
                 s.pending_insert_vaddr = vaddr  # C3: persist vaddr
                 s.pending_insert_is_lr = is_lr  # G4: LL/SC
                 s.pending_insert_is_atomic = is_atomic  # H4: ADR 0024 D3
+                s.pending_insert_is_acquire = is_acquire  # rv64ua
+                s.pending_insert_sq_idx = sq_idx  # rv64ua
                 s.pending_insert_processed = False
 
             return method
@@ -903,6 +914,8 @@ class LQCoreCL(Component):
                 # H4 (ADR 0024 D3): AMO LQ+SQ pair flag — set at insert_load
                 # (dispatch) so forward_query can skip this LQ's own SQ entry.
                 entry["is_atomic"] = s.pending_insert_is_atomic
+                entry["is_acquire"] = s.pending_insert_is_acquire  # rv64ua
+                entry["sq_idx"] = s.pending_insert_sq_idx  # rv64ua
                 entry["eff_addr_valid"] = False
                 entry["completed"] = False
                 entry["sq_head"] = s.pending_insert_sq_head
@@ -1036,7 +1049,16 @@ class LQCoreCL(Component):
                             # GAP-4A: LR completion sets reservation
                             if entry.get("is_lr"):
                                 s.set_reservation(
-                                    entry["phys_addr"], entry["tid"]
+                                    entry["phys_addr"],
+                                    entry["tid"],
+                                    entry["pc"],
+                                )
+                            # rv64ua: AMO completion — compute the RMW new value
+                            # in the paired SQ (set_amo_data).  The LR-reservation
+                            # clear is moved to the AMO SQ's COMMITTED writeback.
+                            if entry.get("is_atomic"):
+                                s.set_amo_data(
+                                    entry["sq_idx"], entry["data"]
                                 )
                     s.pending_dcache_resp_processed = True
                 elif lq_idx < s.cfg_lq_size and s.next_lq_A[lq_idx]["valid"]:
@@ -1092,7 +1114,16 @@ class LQCoreCL(Component):
                             # GAP-4A: LR completion sets reservation
                             if entry.get("is_lr"):
                                 s.set_reservation(
-                                    entry["phys_addr"], entry["tid"]
+                                    entry["phys_addr"],
+                                    entry["tid"],
+                                    entry["pc"],
+                                )
+                            # rv64ua: AMO completion — compute the RMW new value
+                            # in the paired SQ (set_amo_data).  The LR-reservation
+                            # clear is moved to the AMO SQ's COMMITTED writeback.
+                            if entry.get("is_atomic"):
+                                s.set_amo_data(
+                                    entry["sq_idx"], entry["data"]
                                 )
                         s.pending_dcache_resp_processed = True
                     else:
@@ -1140,7 +1171,16 @@ class LQCoreCL(Component):
                             # GAP-4A: LR completion sets reservation
                             if entry.get("is_lr"):
                                 s.set_reservation(
-                                    entry["phys_addr"], entry["tid"]
+                                    entry["phys_addr"],
+                                    entry["tid"],
+                                    entry["pc"],
+                                )
+                            # rv64ua: AMO completion — compute the RMW new value
+                            # in the paired SQ (set_amo_data).  The LR-reservation
+                            # clear is moved to the AMO SQ's COMMITTED writeback.
+                            if entry.get("is_atomic"):
+                                s.set_amo_data(
+                                    entry["sq_idx"], entry["data"]
                                 )
                             # Load-on-load violation scan (ADR 0016) — when a
                             # younger load completes, scan OLDER LQ entries
@@ -1315,8 +1355,12 @@ class LQCoreCL(Component):
                     force_squash_per_tid[sn_entry["tid"]] = True
                     # LL/SC: if is_lr, clear reservation.  Reservation lives on
                     # SQStoreCL — signal via CallerIfcCL (Spec §3.7).
+                    # rv64ua: pass the snooped address — clear_reservation is
+                    # address-aware (cache-line match).
                     if sn_entry.get("is_lr", False):
-                        s.ll_sc_clear_reservation(sn_entry["tid"])
+                        s.ll_sc_clear_reservation(
+                            s.pending_snoop_addr, sn_entry["tid"]
+                        )
                 s.pending_snoop_processed = True
 
         s.up_process = up_process
@@ -1808,6 +1852,11 @@ class LQCoreCL(Component):
                     s.fu_real_complete(
                         entry["cluster_id"], entry["iq_local_id"]
                     )
+                    # rv64ua: AMO forward-hit completion — the old value came
+                    # from the forwarding CAM (not D-Cache); compute the RMW new
+                    # value in the paired SQ.
+                    if entry.get("is_atomic"):
+                        s.set_amo_data(entry["sq_idx"], entry["data"])
                     # ADR 0033 §10 Primary path: fire sb_setReg at N
                     # (same cycle as fu_real_complete). See header comment.
                     s.sb_setReg(entry["dest_phys_reg"])
@@ -2146,6 +2195,8 @@ class LQCoreCL(Component):
                 s.pending_insert_vaddr = 0  # C3: reset vaddr
                 s.pending_insert_is_lr = False  # G4: reset LL/SC flag
                 s.pending_insert_is_atomic = False  # H4: reset AMO flag
+                s.pending_insert_is_acquire = False  # rv64ua
+                s.pending_insert_sq_idx = -1  # rv64ua
                 s.pending_dcache_resp = False
                 s.pending_dcache_resp_idx = 0
                 s.pending_dcache_resp_is_frag1 = False

@@ -957,6 +957,10 @@ class MemIQCL(Component):
                     uop = MemUopType.STD
                 elif uop_str == "LDA":
                     uop = MemUopType.LDA
+                elif uop_str == "AMO":
+                    uop = MemUopType.AMO  # rv64ua
+                elif uop_str == "SC":
+                    uop = MemUopType.SC  # rv64ua
                 # Issue via CallerIfcCL (combinational — same cycle)
                 s.iq_issue(
                     _make_iq_issue_req(
@@ -1156,9 +1160,18 @@ class MemIQCL(Component):
                     nps = len(req.phys_src_reg) if req.phys_src_reg else 0
 
                     if req.is_store:
-                        # Insert STA at primary_idx
+                        # rv64ua (D1): primary uop type depends on the memory
+                        # classification — AMO -> combined AMO uop, SC -> SC uop,
+                        # normal store -> STA. AMO/SC are PERSISTENT (LDA
+                        # lifecycle, dealloc at LSQ-fired fu_real_complete).
+                        if req.is_load:
+                            primary_uop = "AMO"
+                        elif req.is_sc:
+                            primary_uop = "SC"
+                        else:
+                            primary_uop = "STA"
                         s._init_entry(
-                            primary_idx, req, "STA", seqnum, tid, _sb, nps
+                            primary_idx, req, primary_uop, seqnum, tid, _sb, nps
                         )
                         # Update age matrix for STA (before STD is inserted,
                         # so STA becomes younger than existing entries only).
@@ -1234,8 +1247,9 @@ class MemIQCL(Component):
                             entry["producer_seqnums"][p_gid] = p_seq
                             if entry["pending_src_count"] > 0:
                                 entry["all_srcs_ready"] = False
-                            # STA→STD propagation: also increment paired STD
-                            if entry["uop_type"] == "STA":
+                            # STA→STD propagation: also increment paired STD.
+                            # rv64ua: AMO/SC primaries propagate the same way.
+                            if entry["uop_type"] in ("STA", "AMO", "SC"):
                                 p_idx = entry["paired_idx"]
                                 if 0 <= p_idx < s.cfg_iq_size:
                                     p_entry = s.state_entries[p_idx]
@@ -1328,8 +1342,9 @@ class MemIQCL(Component):
                                 if entry["pending_src_count"] == 0:
                                     if not entry["issued"]:
                                         entry["all_srcs_ready"] = True
-                            # STA→STD propagation: also decrement paired STD
-                            if entry["uop_type"] == "STA":
+                            # STA→STD propagation: also decrement paired STD.
+                            # rv64ua: AMO/SC primaries propagate the same way.
+                            if entry["uop_type"] in ("STA", "AMO", "SC"):
                                 p_idx = entry["paired_idx"]
                                 if 0 <= p_idx < s.cfg_iq_size:
                                     p_entry = s.state_entries[p_idx]
@@ -1414,8 +1429,9 @@ class MemIQCL(Component):
                             entry["pending_src_count"] += 1
                             if entry["all_srcs_ready"] and not entry["issued"]:
                                 entry["all_srcs_ready"] = False
-                            # STA→STD propagation: also increment paired STD
-                            if entry["uop_type"] == "STA":
+                            # STA→STD propagation: also increment paired STD.
+                            # rv64ua: AMO/SC primaries propagate the same way.
+                            if entry["uop_type"] in ("STA", "AMO", "SC"):
                                 p_idx = entry["paired_idx"]
                                 if 0 <= p_idx < s.cfg_iq_size:
                                     p_entry = s.state_entries[p_idx]

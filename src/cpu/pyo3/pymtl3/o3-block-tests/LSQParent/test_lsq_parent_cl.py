@@ -1950,9 +1950,10 @@ class TestNonSpeculativeHandling:
 
     def test_nonSpecInstReady_clears_sq_non_spec(self):
         """nonSpecInstReady(seqnum) clears non_spec on the matching SQ entry.
-        insert_store with is_atomic=True sets non_spec=True."""
+        insert_store with is_sc=True sets non_spec=True (rv64ua D2: plain
+        atomics are speculative; only SC + fences keep non_spec)."""
         dut = make_lsq_parent()
-        dut.insert_store(seqnum=7, tid=0, pc=0x2000, is_atomic=True)
+        dut.insert_store(seqnum=7, tid=0, pc=0x2000, is_sc=True)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.sq_store.state_sq[0]["non_spec"] is True
@@ -3117,8 +3118,8 @@ class TestN1IssueStoreWiring:
         dut.sim_tick()
         dut.sim_tick()  # dummy insert commits, state_sq_alloc→1
         sq_idx = dut.insert_store(
-            seqnum=5, tid=0, pc=0x8000, mem_size=4, is_atomic=True
-        )  # sq_idx=1, non_spec=True
+            seqnum=5, tid=0, pc=0x8000, mem_size=4, is_sc=True
+        )  # sq_idx=1, non_spec=True (rv64ua D2: SC non-spec)
         dut.sim_tick()  # up_process processes insert, fires populate_lfst
         dut.sim_tick()  # up_commit processes pending_populate → LFST populated
         assert dut.sq_store.state_sq[sq_idx]["non_spec"] is True
@@ -3698,10 +3699,11 @@ class TestEndToEndIntegration:
         assert (
             dut.lq_core.state_lq[lq_idx]["completed"] is True
         ), "AMO LQ should complete after reading old value from D-Cache"
-        # SQ is non_spec until nonSpecInstReady
+        # rv64ua D2: the AMO SQ is SPECULATIVE (non_spec=False); it writes
+        # back at commit (canWB), no nonSpecInstReady gating needed.
         assert (
-            dut.sq_store.state_sq[sq_idx]["non_spec"] is True
-        ), "AMO SQ should have non_spec=True before nonSpecInstReady"
+            dut.sq_store.state_sq[sq_idx]["non_spec"] is False
+        ), "AMO SQ should be speculative (non_spec=False) per rv64ua D2"
         dut.nonSpecInstReady(seqnum=AMO_SEQNUM)
         dut.sim_tick()  # clear non_spec
         dut.sim_tick()  # up_once_store_translated -> fsm='executed'
@@ -4087,7 +4089,7 @@ class TestEndToEndIntegration:
 
         PA = 0x3000
         sq_idx = dut.insert_store(
-            seqnum=1, tid=0, pc=0x100, is_atomic=True, mem_size=4
+            seqnum=1, tid=0, pc=0x100, is_sc=True, mem_size=4
         )
         dut.sim_tick()
         dut.sim_tick()
@@ -4106,12 +4108,17 @@ class TestEndToEndIntegration:
             f"Non-spec store should stall at translated, got "
             + f"fsm={dut.sq_store.state_sq[sq_idx]['fsm']}"
         )
-        # nonSpecInstReady clears non_spec → store advances
+        # nonSpecInstReady clears non_spec → store advances.  rv64ua D2-SC:
+        # the parent also sets canWB + storesToWB at nonSpecInstReady (canWB
+        # at execute), so the SC writes back immediately (fsm='committed').
         dut.nonSpecInstReady(seqnum=1)
-        dut.sim_tick()  # up_process: CAM search clears non_spec
-        dut.sim_tick()  # up_once_store_translated: fsm='executed'
-        assert dut.sq_store.state_sq[sq_idx]["fsm"] == "executed", (
-            f"Store should reach executed after nonSpecInstReady, got "
+        dut.sim_tick()  # up_process: CAM search clears non_spec + canWB
+        dut.sim_tick()  # writeback engine fires (canWB) → 'committed'
+        assert dut.sq_store.state_sq[sq_idx]["fsm"] in (
+            "executed",
+            "committed",
+        ), (
+            f"Store should advance after nonSpecInstReady, got "
             + f"fsm={dut.sq_store.state_sq[sq_idx]['fsm']}"
         )
 

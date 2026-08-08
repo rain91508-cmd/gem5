@@ -802,7 +802,11 @@ class TestFenceOrdering:
         )  # storesToWB=1 (second pending)
 
     def test_has_stores_to_wb_false_after_drain(self):
-        """After all stores written back to D-Cache → has_stores_to_wb False."""
+        """After all stores written back AND D-Cache ack'd → has_stores_to_wb False.
+
+        rv64ua: the writeback engine's storesToWB decrement settles at the
+        D-Cache ack (store_complete) — a store in flight still counts so the
+        fence drain waits for the completion."""
         dut = make_sq_store()
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
@@ -812,7 +816,11 @@ class TestFenceOrdering:
         dut.sim_tick()
         dut.commit_stores(youngest_seqnum=1)
         dut.sim_tick()
-        dut.sim_tick()  # store fires, storesToWB→0
+        dut.sim_tick()  # store fires, storeInFlight=True
+        assert dut.has_stores_to_wb(tid=0) is True  # in flight still counts
+        dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
+        dut.sim_tick()
+        dut.sim_tick()  # batch-pop + drain
         assert dut.has_stores_to_wb(tid=0) is False
 
     def test_release_store_blocked_while_a_in_flight(self):
@@ -919,7 +927,8 @@ class TestFenceOrdering:
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
-        dut.insert(1, seqnum=2, size=4, sq_head=1, is_sc=True)
+        # rv64ua: SC pc must be > the reservation's LR pc (program-order check).
+        dut.insert(1, seqnum=2, size=4, sq_head=1, is_sc=True, pc=0x2008)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
@@ -928,8 +937,8 @@ class TestFenceOrdering:
         dut.set_phys_addr(idx=1, phys_addr=0x2000)
         dut.sim_tick()
         dut.sim_tick()
-        # Set reservation so SC succeeds when it fires
-        dut.set_reservation(addr=0x2000, tid=0)
+        # Set reservation so SC succeeds when it fires (pc < SC pc)
+        dut.set_reservation(addr=0x2000, tid=0, pc=0x2000)
         dut.sim_tick()
         dut.sim_tick()
         dut.commit_stores(youngest_seqnum=2)
@@ -1447,16 +1456,31 @@ class TestSQStoreClearReservation:
         assert hasattr(dut, "clear_reservation")
 
     def test_clear_reservation_clears_state(self):
-        """clear_reservation(tid) clears state_reservation_valid[tid]."""
+        """clear_reservation(addr, tid) clears state_reservation_valid[tid]
+        on a cache-line address match (rv64ua address-aware)."""
         dut = make_sq_store()
         dut.set_reservation(addr=0x1000, tid=0)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_reservation_valid[0] is True
-        dut.clear_reservation(tid=0)
+        # Same 64B cache line (0x1000-0x103F) -> clears
+        dut.clear_reservation(addr=0x1020, tid=0)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_reservation_valid[0] is False
+
+    def test_clear_reservation_mismatched_addr_no_clear(self):
+        """clear_reservation with a different cache line does NOT clear."""
+        dut = make_sq_store()
+        dut.set_reservation(addr=0x1000, tid=0)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert dut.state_reservation_valid[0] is True
+        # Different cache line (0x1040 is line 65, 0x1000 is line 64) -> no clear
+        dut.clear_reservation(addr=0x1040, tid=0)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert dut.state_reservation_valid[0] is True
 
 
 class TestBitFieldTagScheme:
@@ -2127,7 +2151,7 @@ class TestM4PrefetchZeroSizeSkip:
             len(write_calls) == 0
         ), f"prefetch store must NOT call dcache_store_pa_req, got {len(write_calls)}"
         assert (
-            dut.state_storeWBIt[0] == 1
+            dut.state_storeWBIt[0] == 2
         ), f"prefetch store WBIt must advance, got {dut.state_storeWBIt[0]}"
 
     def test_zero_size_store_skips_dcache(self):
