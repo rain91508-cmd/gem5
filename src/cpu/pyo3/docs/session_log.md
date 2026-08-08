@@ -9,6 +9,47 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-07: **Problem 8 RESOLVED — rv64um / M-extension support COMPLETE.
+  Resolves: status.md "NEXT — Problem 8 (rv64um / M-extension support)".**
+  All 13 `rv64um-p-*` tests now PASS at all `PYMTL3_SCHED_PERM_SEED` 0-9
+  (130/130 runs) and at det=1 (13/13); 10/10 sampled `rv64ui-p-*` regressions
+  PASS (no cross-suite regression).
+  **Root cause (two independent clusters):**
+  - Cluster A (5 ERROR): `mulh/mulhsu/mulhu` `NameError: name 'mulh' is not
+    defined` — helpers were absent from `pyisa/riscv/runtime.py` AND the
+    generated `isa_header.py` import block is produced from a HARDCODED list
+    in `pyisa_parser/isa_parser.py` that omitted them. `divuw/remuw`
+    `TypeError: sext() missing 'width'` — `decoder.isa` bodies had a malformed
+    `sext(divu(Rs1,Rs2,32))` (missing the `, 32` width arg).
+  - Cluster B (4 FAIL exit=7): `div()/rem()` in `runtime.py` used Python floor
+    division / floor-based `%` instead of RISC-V truncate-toward-zero
+    (`div(-20,6)` → -4 vs -3). The exit=7 was the harness test-failure
+    encoding (test_num 3 = first negative-operand case), NOT an
+    illegal-instruction trap. Additionally `divw/remw` computed
+    `sext(div(...), 64)` which sign-extends from bit 63 (no 32-bit wrap), so
+    `divw(INT32_MIN, -1)` → +2^31 instead of -2^31; fixed with
+    `sext(..., 32)` in `decoder.isa`.
+  **Fix:** pyisa SOURCE edits (`runtime.py` truncation + `mulh/mulhu/mulhsu`
+  helpers; `isa_parser.py` hardcoded import list; `decoder.isa` four W-variant
+  sext fixes), then ONE shared `gen_riscv.py` regen + pre-commit hook pipeline
+  (pyupgrade/isort/black) producing the new `out/riscv/isa_header.py`.
+  **Regen-drift investigation (user-requested prerequisite):** the checked-in
+  `isa_header.py` differs from fresh `gen_riscv.py` output ONLY by hook
+  formatting (raw + hooks = byte-identical, zero semantic diff across 919
+  classes); the correct runtime-loaded folder is the git-tracked
+  `pymtl3/pyisa/out/riscv/` (`src/cpu/pyo3/pyisa/out/` is an empty false
+  target; repo-root `util/pyisa/out/riscv/` is a stale legacy not on any
+  sys.path); the old "regen breaks RR-bypass" concern (isa-regen-bypass-race-
+  handoff.md 2026-08-02) is superseded by commit f65434c9a5 (2026-08-03 W-ext
+  sext fix) — fresh regen passes `rv64ui-p-add/addi/sub/sraw/sllw/lw`.
+  **Files changed:** `pymtl3/pyisa/riscv/runtime.py`,
+  `pymtl3/pyisa/riscv/isa/decoder.isa`,
+  `pymtl3/pyisa/pyisa_parser/isa_parser.py`,
+  `pymtl3/pyisa/out/riscv/isa_header.py` (+4/-4 staged), plus doc note in
+  `docs/block_spec_cl/FUPool_Block_Spec.md` (div-by-zero is architecturally
+  silent — spec misstatement corrected, no behavior change).
+  **Plan-set:** `docs/superpowers/plans/2026-08-07-plan-set-um-m-extension.md`.
+
 - 2026-08-06: **Problem 5b FIXED — rv64ui-p-fence_i now PASS (det=0 +
   det=1). Resolves: status.md "HIGH — Problem 5 (rv64ui-p-fence_i
   remaining FAIL)".** Also discovered: rv64ui-p-sd TIMEOUTs (pre-existing

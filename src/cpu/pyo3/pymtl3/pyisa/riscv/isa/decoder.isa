@@ -2250,7 +2250,7 @@ decode QUADRANT default Unknown::unknown() {
                     }
                     0x4: decode FUNCT7 {
                         0x1: divw({{
-                            Rd = sext(div(Rs1_sw, Rs2_sw), 64)
+                            Rd = sext(div(Rs1_sw, Rs2_sw), 32)
                         }}, IntDivOp);
                         0x4: packw({{
                             Rd = sext((Rs2_uh << 16) | Rs1_uh, 32)
@@ -2264,7 +2264,7 @@ decode QUADRANT default Unknown::unknown() {
                             Rd = sext((Rs1 & 0xFFFFFFFF) >> bits(Rs2, 4, 0), 32)
                         }});
                         0x1: divuw({{
-                            Rd = sext(divu(Rs1, Rs2, 32))
+                            Rd = sext(divu(Rs1, Rs2, 32), 32)
                         }}, IntDivOp);
                         0x20: sraw({{
                             Rd = sext(Rs1_sw >> bits(Rs2, 4, 0), 32)
@@ -2278,14 +2278,14 @@ decode QUADRANT default Unknown::unknown() {
                     }
                     0x6:  decode FUNCT7 {
                         0x1: remw({{
-                            Rd = sext(rem(Rs1_sw, Rs2_sw), 64)
+                            Rd = sext(rem(Rs1_sw, Rs2_sw), 32)
                         }}, IntDivOp);
                         0x10: sh3add_uw({{
                             Rd = ((Rs1_uw) << 3) + Rs2
                         }});
                     }
                     0x7: remuw({{
-                        Rd = sext(remu(Rs1, Rs2, 32))
+                        Rd = sext(remu(Rs1, Rs2, 32), 32)
                     }}, IntDivOp);
                 }
             }

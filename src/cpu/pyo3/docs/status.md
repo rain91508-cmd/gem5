@@ -6,7 +6,7 @@
 
 ---
 
-Last updated: 2026-08-07 (session: **Problem 7 RESOLVED — rv64ui-p-sd DOUBLE-ALLOC root cause found and fixed.** Root cause: ADR 0005 forced-checkpoint arming after a TRAP squash was defeated by two stale-state bugs in `rename_cl.py`: (1) `_next_ckpt_forced_clear` (same-cycle one-shot pulse) was never reset per-cycle, so on the 2nd+ trap the `@update_ff` latched `_state_ckpt_forced=True` then IMMEDIATELY cleared it via the stale flag — the forced post-trap checkpoint save never fired; (2) a wrong-path `_state_ckpt_save_pending` survived the Squashing cycles and clobbered the armed interval counter (16) back to 0 on the first post-trap Running cycle. Result: checkpoint coverage gap after the 2nd trap → branch-mispredict CAM lookup misses → no spec_map restore → Phase 3 frees squashed `new_phys` into FreeList while spec_map still maps them → PHYS_REG DOUBLE-ALLOC → deadlock. Fix: reset `_next_ckpt_forced_clear` to False in the per-cycle defaults + clear `_next_ckpt_save_pending` in the trap-squash handler. VERIFIED: all 50 standard rv64ui-p-* PASS (fixed seed) and at ALL `PYMTL3_SCHED_PERM_SEED` 0-9 (500/500 runs; sd was previously TIMEOUT at {6,8,9,15,17}).)
+Last updated: 2026-08-07 (session: **Problem 8 RESOLVED — rv64um / M-extension support COMPLETE.** All 13 `rv64um-p-*` tests now PASS at ALL `PYMTL3_SCHED_PERM_SEED` 0-9 (130/130) + det=1 (13/13); no rv64ui-p regressions (10/10 sampled). Two root causes fixed in pyisa SOURCE (then one shared regen): (A) `mulh/mulhu/mulhsu` helpers were missing from `runtime.py` + hardcoded import list in `isa_parser.py` → NameError; `divuw/remuw` had a malformed `sext(divu(Rs1,Rs2,32))` (missing width arg) in `decoder.isa` → TypeError. (B) `div()/rem()` in `runtime.py` used Python floor semantics instead of RISC-V truncate-toward-zero → wrong negative results; plus `divw/remw` sign-extended from bit 63 (no 32-bit wrap) → fixed via `sext(...,32)` in `decoder.isa`. Regen-drift investigation (user-requested): checked-in `isa_header.py` differs from fresh `gen_riscv.py` output ONLY by pre-commit hook formatting (pyupgrade/isort/black) — raw+hooks = byte-identical; correct runtime path = `pymtl3/pyisa/out/riscv/`; old "regen breaks RR-bypass" race superseded by commit f65434c9a5. See session_log.md + plan-set `docs/superpowers/plans/2026-08-07-plan-set-um-m-extension.md`.)
 
 **Current rv64ui-p-* summary (canonical, fixed-seed):** 50 standard tests — 50 PASS, 0 FAIL, 0 TIMEOUT. (Test-set accounting: the ISA dir holds 54 `rv64ui-p-*` ELFs = 50 standard riscv-tests + 4 local custom tests `ld_st`/`st_ld`/`ma_data`/`simple`. The standard 50 = 47 in `run_all_rv64ui_p.sh` + `slliw`/`sraiw`/`srliw`. **NOTE:** the older "rv64ui-p-init trap test deselected" wording was stale — no `rv64ui-p-init` test exists in this riscv-tests submodule.)
 **Schedule-randomization summary (PYMTL3_SCHED_PERM_SEED 0-9, Linux 2026-08-07):** 50/50 standard rv64ui-p-* PASS at fixed seed; **500/500 PASS** across all 50 tests × PERM_SEED 0-9 (20000 cyc cap). rv64ui-p-sd PASS at ALL seeds (was TIMEOUT at {6,8,9,15,17} — DOUBLE-ALLOC bug, fixed 2026-08-07, see Problem 7). NOTE: Windows results differ due to path-dependent src_loc in schedule sort key.
@@ -125,6 +125,36 @@ latent load failures.
 | rv64ui-p-sw | PASS | 2786 | Problem 3 fix (was TIMEOUT 5000) |
 | rv64ui-p-sd | PASS | ~2786 | **RESOLVED (2026-08-06, verified 2026-08-06).** Was reported as PRE-EXISTING livelock (PHYS_REG DOUBLE-ALLOC) on 2026-08-06, but on re-verification across multiple `PYTHONHASHSEED` values (0, 1, 1234) it PASSes — root cause (the regfile `PR_MAX` double-alloc, fixed under Problem 4) is no longer present. See Problem 6 resolution note below. |
 | rv64ui-p-fence_i | PASS | ~550 | **Problem 5b FIXED (was FAIL exit=5 det=0 / exit=7 det=1).** Root cause: sq_store insert constraint misuse (cross-cycle U<U). Fix: split up_process, add same-cycle M<U, extract violation_check into up_once_violation_push (mirrors LQ path, Trap #17 Pattern 1). PASS both det=0 and det=1. |
+
+### rv64um / rv64ua / rv64uc extension suites
+
+**rv64um (M): 13/13 PASS — RESOLVED (2026-08-07, Problem 8).** All 13 tests
+PASS at det=1 and at ALL `PYMTL3_SCHED_PERM_SEED` 0-9 (130/130, max-cycles
+20000). Previously: 4 PASS / 4 FAIL exit=7 / 5 ERROR. Fix = pyisa SOURCE
+fixes + one shared regen (see session_log.md 2026-08-07 entry).
+
+| rv64um test | Status | Notes |
+|-------------|--------|-------|
+| rv64um-p-div | PASS | was FAIL exit=7 (floor vs truncate-toward-zero) |
+| rv64um-p-divu | PASS | (baseline pass) |
+| rv64um-p-divuw | PASS | was ERROR (malformed sext in decoder.isa) |
+| rv64um-p-divw | PASS | was FAIL exit=7 (sext from bit 63, no 32-bit wrap) |
+| rv64um-p-mul | PASS | (baseline pass) |
+| rv64um-p-mulh | PASS | was ERROR (NameError, helper missing) |
+| rv64um-p-mulhsu | PASS | was ERROR (NameError, helper missing) |
+| rv64um-p-mulhu | PASS | was ERROR (NameError, helper missing) |
+| rv64um-p-mulw | PASS | (baseline pass) |
+| rv64um-p-rem | PASS | was FAIL exit=7 (floor vs truncate-toward-zero) |
+| rv64um-p-remu | PASS | (baseline pass) |
+| rv64um-p-remuw | PASS | was ERROR (malformed sext in decoder.isa) |
+| rv64um-p-remw | PASS | was FAIL exit=7 (sext from bit 63, no 32-bit wrap) |
+
+**rv64ua (A): 19 ERROR — UNIMPLEMENTED (out of scope for Problem 8).** ALL
+AMO + lrsc: `Unhandled category in _build_operands: LSU_ATOMIC`
+(fu_pool_cl.py:982) — FUPool has no LSU_ATOMIC operands branch.
+
+**rv64uc (C): 1 TIMEOUT — UNIMPLEMENTED (out of scope for Problem 8).**
+`rvc` TIMEOUT (20000 cyc) — 16-bit compressed decode unimplemented in frontend.
 
 ### Block-level unit tests (validated 2026-08-05, PYMTL3_SEED=0)
 
@@ -309,6 +339,18 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
   `frontend.decode` / `frontend.fetch` / `rename` / `dispatch` / `bac.bpu`,
   matching the sched-dump names. Existing refs in o3_core_cl.py lines 261–325
   show the exact `s.core.frontend.fetch.up_dispatch` style.
+
+- **RESOLVED — Problem 8 (rv64um / M-extension support): COMPLETE 2026-08-07.**
+  All 13 `rv64um-p-*` tests PASS at all `PYMTL3_SCHED_PERM_SEED` 0-9 (130/130)
+  + det=1. Root causes: (A) missing `mulh/mulhu/mulhsu` runtime helpers +
+  missing import-list entries (`isa_parser.py` hardcoded list) + malformed
+  `sext(divu/remu(...,32))` in `decoder.isa`; (B) `div()/rem()` floor vs
+  truncate-toward-zero + `divw/remw` sign-extend-from-63 instead of wrap-32.
+  Fix: pyisa SOURCE edits + one shared `gen_riscv.py` regen (hook-formatted).
+  Details: session_log.md 2026-08-07 entry + plan-set
+  `docs/superpowers/plans/2026-08-07-plan-set-um-m-extension.md`. (rv64ua/A and
+  rv64uc/C remain unimplemented — separate larger feature gaps, see Test
+  Status table.)
 
 - **LOW — Problem 1 CSR-trap follow-up:** `csrwi mnstatus` converges with
   Spike via silent no-op (fall-through PC = mtvec), NOT via an

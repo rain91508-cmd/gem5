@@ -12,66 +12,170 @@ from typing import (
     Tuple,
 )
 
+from .fp import (
+    FFLAG_DZ,
+    FFLAG_NV,
+    FFLAG_NX,
+    FFLAG_OF,
+    FFLAG_UF,
+    FS_MASK,
+    FS_OFFSET,
+    RM_RDN,
+    RM_RMM,
+    RM_RNE,
+    RM_RTZ,
+    RM_RUP,
+    FPUStatus,
+    _apply_rounding,
+    _apply_rounding_mode,
+    _detect_fp_exceptions,
+    _f16_to_float,
+    _f32_to_float,
+    _f64_to_float,
+    _float_to_f16,
+    bits_to_float,
+    bits_to_float16,
+    bits_to_float32,
+    bits_to_float64,
+    defaultNaNF16UI,
+    defaultNaNF32UI,
+    defaultNaNF64UI,
+    f16,
+    f16_add,
+    f16_classify,
+    f16_div,
+    f16_mul,
+    f16_mulAdd,
+    f16_roundToInt,
+    f16_sub,
+    f16_to_f32,
+    f16_to_f64,
+    f16_to_i32,
+    f16_to_i64,
+    f16_to_ui32,
+    f16_to_ui64,
+    f32,
+    f32_add,
+    f32_classify,
+    f32_div,
+    f32_mul,
+    f32_mulAdd,
+    f32_roundToInt,
+    f32_sub,
+    f32_to_f16,
+    f32_to_f64,
+    f32_to_i32,
+    f32_to_i64,
+    f32_to_ui32,
+    f32_to_ui64,
+    f64,
+    f64_add,
+    f64_classify,
+    f64_div,
+    f64_mul,
+    f64_mulAdd,
+    f64_roundToInt,
+    f64_sub,
+    f64_to_f16,
+    f64_to_f32,
+    f64_to_i32,
+    f64_to_i64,
+    f64_to_ui32,
+    f64_to_ui64,
+    float16_to_bits,
+    float32_to_bits,
+    float64_to_bits,
+    float_to_bits,
+    freg,
+    i32_to_f16,
+    i32_to_f32,
+    i32_to_f64,
+    i64_to_f16,
+    i64_to_f32,
+    i64_to_f64,
+    isNaNF16UI,
+    isNaNF32UI,
+    isNaNF64UI,
+    mask,
+    softfloat_flag_inexact,
+    softfloat_flag_infinite,
+    softfloat_flag_invalid,
+    softfloat_flag_overflow,
+    softfloat_flag_underflow,
+    ui32_to_f16,
+    ui32_to_f32,
+    ui32_to_f64,
+    ui64_to_f16,
+    ui64_to_f32,
+    ui64_to_f64,
+)
+
 # Import from extracted modules
 from .riscv_isa import RiscvISA
-from .fp import (
-    FFLAG_NV, FFLAG_DZ, FFLAG_OF, FFLAG_UF, FFLAG_NX,
-    FPUStatus, FS_OFFSET, FS_MASK,
-    freg, f32, f64, f16,
-    _detect_fp_exceptions,
-    f32_add, f32_sub, f32_mul, f32_div, f32_mulAdd,
-    f64_add, f64_sub, f64_mul, f64_div, f64_mulAdd,
-    f16_add, f16_sub, f16_mul, f16_div, f16_mulAdd,
-    f32_to_f64, f64_to_f32, f32_to_f16, f16_to_f32, f64_to_f16, f16_to_f64,
-    i32_to_f32, ui32_to_f32, i64_to_f32, ui64_to_f32,
-    i32_to_f64, ui32_to_f64, i64_to_f64, ui64_to_f64,
-    i32_to_f16, ui32_to_f16, i64_to_f16, ui64_to_f16,
-    RM_RNE, RM_RTZ, RM_RDN, RM_RUP, RM_RMM,
-    _apply_rounding, _apply_rounding_mode,
-    _f32_to_float, _f64_to_float, _f16_to_float,
-    f32_to_i32, f32_to_ui32, f32_to_i64, f32_to_ui64,
-    f64_to_i32, f64_to_ui32, f64_to_i64, f64_to_ui64,
-    f16_to_i32, f16_to_ui32, f16_to_i64, f16_to_ui64,
-    f32_classify, f64_classify, f16_classify,
-    isNaNF32UI, isNaNF64UI, isNaNF16UI,
-    defaultNaNF32UI, defaultNaNF64UI, defaultNaNF16UI,
-    f32_roundToInt, f64_roundToInt, f16_roundToInt, _float_to_f16,
-    softfloat_flag_inexact, softfloat_flag_underflow,
-    softfloat_flag_overflow, softfloat_flag_infinite, softfloat_flag_invalid,
-    mask,
-    float_to_bits, bits_to_float,
-    float32_to_bits, bits_to_float32,
-    float64_to_bits, bits_to_float64,
-    float16_to_bits, bits_to_float16,
-)
 from .rvk import (
-    _rvk_emu_zip_32, _rvk_emu_unzip_32,
-    _rvk_emu_sha256sum0, _rvk_emu_sha256sum1,
-    _rvk_emu_sha256sig0, _rvk_emu_sha256sig1,
-    _rvk_emu_sha512sum0, _rvk_emu_sha512sum1,
-    _rvk_emu_sha512sig0, _rvk_emu_sha512sig1,
-    _rvk_emu_sha512sum0r, _rvk_emu_sha512sum1r,
-    _rvk_emu_sha512sig0l, _rvk_emu_sha512sig1l,
-    _rvk_emu_sha512sig0h, _rvk_emu_sha512sig1h,
-    _rvk_emu_sm3p0, _rvk_emu_sm3p1,
-    _SM4_SBOX, _sm4_tau, _sm4_L, _sm4_L_prime, _sm4_F,
-    _rvk_emu_sm4ed, _rvk_emu_sm4ks,
-    _AES_SBOX, _AES_INV_SBOX,
-    _aes_subbytes, _aes_inv_subbytes, _aes_rotword, _aes_inv_rotword,
+    _AES_INV_SBOX,
     _AES_RCON,
-    _aes_mul2, _aes_mul3, _aes_mul9, _aes_mul11, _aes_mul13, _aes_mul14,
-    _aes_mixcolumn, _aes_invmixcolumn,
-    _aes_shiftrows_64, _aes_invshiftrows_64,
-    _aes_subbytes_64, _aes_inv_subbytes_64,
-    _rvk_emu_aes64im, _rvk_emu_aes64ks1i, _rvk_emu_aes64ks2,
-    _rvk_emu_aes64es, _rvk_emu_aes64esm,
-    _rvk_emu_aes64ds, _rvk_emu_aes64dsm,
-    _rvk_emu_aes32esi, _rvk_emu_aes32esmi,
-    _rvk_emu_aes32dsi, _rvk_emu_aes32dsmi,
-    _rvk_emu_grev_32, _rvk_emu_grev_64,
-    _rvk_emu_brev8_32, _rvk_emu_brev8_64,
-    _rvk_emu_xperm4_32, _rvk_emu_xperm4_64,
-    _rvk_emu_xperm8_32, _rvk_emu_xperm8_64,
+    _AES_SBOX,
+    _SM4_SBOX,
+    _aes_inv_rotword,
+    _aes_inv_subbytes,
+    _aes_inv_subbytes_64,
+    _aes_invmixcolumn,
+    _aes_invshiftrows_64,
+    _aes_mixcolumn,
+    _aes_mul2,
+    _aes_mul3,
+    _aes_mul9,
+    _aes_mul11,
+    _aes_mul13,
+    _aes_mul14,
+    _aes_rotword,
+    _aes_shiftrows_64,
+    _aes_subbytes,
+    _aes_subbytes_64,
+    _rvk_emu_aes32dsi,
+    _rvk_emu_aes32dsmi,
+    _rvk_emu_aes32esi,
+    _rvk_emu_aes32esmi,
+    _rvk_emu_aes64ds,
+    _rvk_emu_aes64dsm,
+    _rvk_emu_aes64es,
+    _rvk_emu_aes64esm,
+    _rvk_emu_aes64im,
+    _rvk_emu_aes64ks1i,
+    _rvk_emu_aes64ks2,
+    _rvk_emu_brev8_32,
+    _rvk_emu_brev8_64,
+    _rvk_emu_grev_32,
+    _rvk_emu_grev_64,
+    _rvk_emu_sha256sig0,
+    _rvk_emu_sha256sig1,
+    _rvk_emu_sha256sum0,
+    _rvk_emu_sha256sum1,
+    _rvk_emu_sha512sig0,
+    _rvk_emu_sha512sig0h,
+    _rvk_emu_sha512sig0l,
+    _rvk_emu_sha512sig1,
+    _rvk_emu_sha512sig1h,
+    _rvk_emu_sha512sig1l,
+    _rvk_emu_sha512sum0,
+    _rvk_emu_sha512sum0r,
+    _rvk_emu_sha512sum1,
+    _rvk_emu_sha512sum1r,
+    _rvk_emu_sm3p0,
+    _rvk_emu_sm3p1,
+    _rvk_emu_sm4ed,
+    _rvk_emu_sm4ks,
+    _rvk_emu_unzip_32,
+    _rvk_emu_xperm4_32,
+    _rvk_emu_xperm4_64,
+    _rvk_emu_xperm8_32,
+    _rvk_emu_xperm8_64,
+    _rvk_emu_zip_32,
+    _sm4_F,
+    _sm4_L,
+    _sm4_L_prime,
+    _sm4_tau,
 )
 
 
@@ -403,16 +507,18 @@ class MachInstWrapper:
 
 from collections import namedtuple
 
-
-BranchFlags = namedtuple('BranchFlags', [
-    'isBranch',
-    'isCall',
-    'isReturn',
-    'isCondControl',
-    'isUncondControl',
-    'isDirectControl',
-    'isIndirectControl',
-])
+BranchFlags = namedtuple(
+    "BranchFlags",
+    [
+        "isBranch",
+        "isCall",
+        "isReturn",
+        "isCondControl",
+        "isUncondControl",
+        "isDirectControl",
+        "isIndirectControl",
+    ],
+)
 BranchFlags.__new__.__defaults__ = (False,) * 7
 
 
@@ -450,7 +556,7 @@ class Instruction:
     IsAtomic: bool = False
 
     # Operation class for FU selection (set by generated subclasses)
-    opClass: str = 'No_OpClass'
+    opClass: str = "No_OpClass"
 
     # Register operand counts (set by generated subclasses)
     numSrcRegs: int = 0
@@ -480,6 +586,7 @@ class Instruction:
         category attribute.
         """
         from .phase_executor import execute_phased as _execute_phased
+
         return _execute_phased(self, xc, trace_data)
 
     def disassemble(self) -> str:
@@ -544,8 +651,8 @@ class Instruction:
             return int(spec)
         # Hardcode special register names that resolve to constants
         _SPECIAL_REGS = {
-            'StackPointerReg': 2,
-            'ReturnAddrReg': 1,
+            "StackPointerReg": 2,
+            "ReturnAddrReg": 1,
         }
         if spec in _SPECIAL_REGS:
             return _SPECIAL_REGS[spec]
@@ -553,19 +660,22 @@ class Instruction:
         # (isa_header.py), which has all bitfield functions imported.
         import re
         import sys
+
         module = sys.modules.get(type(self).__module__, None)
         globs = vars(module) if module else {}
         # Replace identifier names (including mixed-case like StackPointerReg)
         # with function calls: RS1 -> RS1(machInst), StackPointerReg -> StackPointerReg(machInst)
         # But skip identifiers that are in _SPECIAL_REGS (already handled above)
-        ident_pattern = re.compile(r'\b([A-Za-z][A-Za-z0-9_]*)\b')
+        ident_pattern = re.compile(r"\b([A-Za-z][A-Za-z0-9_]*)\b")
+
         def _replace_ident(m):
             name = m.group(1)
             if name in _SPECIAL_REGS:
                 return str(_SPECIAL_REGS[name])
-            return f'{name}(machInst)'
+            return f"{name}(machInst)"
+
         expr = ident_pattern.sub(_replace_ident, spec)
-        return int(eval(expr, globs, {'machInst': self.machInst}))
+        return int(eval(expr, globs, {"machInst": self.machInst}))
 
 
 class InstructionWithExecute(Instruction):
@@ -695,7 +805,6 @@ uint32_t = int
 uint64_t = int
 
 
-
 # FPU status update function
 def updateFPUStatus(xc, machInst, set_dirty):
     """
@@ -758,7 +867,11 @@ def div(a: int, b: int) -> int:
     # Check for overflow: INT64_MIN / -1
     if a == -(1 << 63) and b == -1:
         return a
-    return a // b
+    # RISC-V signed division truncates toward zero (q = trunc(a/b))
+    q = abs(a) // abs(b)
+    if (a < 0) != (b < 0):
+        q = -q
+    return q
 
 
 def divu(a: int, b: int, width: int = 64) -> int:
@@ -781,7 +894,12 @@ def rem(a: int, b: int) -> int:
     # Check for overflow: INT64_MIN % -1
     if a == -(1 << 63) and b == -1:
         return 0
-    return a % b
+    # RISC-V remainder: truncating quotient q, then r = a - q*b
+    # (r carries the sign of the dividend)
+    q = abs(a) // abs(b)
+    if (a < 0) != (b < 0):
+        q = -q
+    return a - q * b
 
 
 def remu(a: int, b: int, width: int = 64) -> int:
@@ -792,6 +910,29 @@ def remu(a: int, b: int, width: int = 64) -> int:
         return a & ((1 << width) - 1)
     mask = (1 << width) - 1
     return (a & mask) % (b & mask)
+
+
+def mulh(a: int, b: int) -> int:
+    """Signed high-half multiply (MULH).
+    Returns bits [127:64] of the 128-bit signed product.
+    """
+    return (signed_dword(a) * signed_dword(b)) >> 64 & 0xFFFFFFFFFFFFFFFF
+
+
+def mulhu(a: int, b: int) -> int:
+    """Unsigned high-half multiply (MULHU).
+    Returns bits [127:64] of the 128-bit unsigned product.
+    """
+    mask = 0xFFFFFFFFFFFFFFFF
+    return ((a & mask) * (b & mask)) >> 64 & mask
+
+
+def mulhsu(a: int, b: int) -> int:
+    """Signed-unsigned high-half multiply (MULHSU).
+    Returns bits [127:64] of the 128-bit signed x unsigned product.
+    """
+    mask = 0xFFFFFFFFFFFFFFFF
+    return (signed_dword(a) * (b & mask)) >> 64 & mask
 
 
 def elem_mask(v0, ei):
@@ -919,7 +1060,9 @@ class ExecContext:
         """Write float register from raw bit pattern (integer)."""
         import struct
 
-        self.isa.float_regs[idx] = struct.unpack(">d", struct.pack(">Q", bits))[0]
+        self.isa.float_regs[idx] = struct.unpack(
+            ">d", struct.pack(">Q", bits)
+        )[0]
 
     def get_vec_reg(self, idx: int) -> bytes:
         """Read vector register."""
@@ -1776,5 +1919,3 @@ def ctz64(x):
 def popCount(x):
     """Count number of set bits (population count)."""
     return bin(x).count("1")
-
-

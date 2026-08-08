@@ -267,9 +267,11 @@ fu_complete_result_data[MaxDestRegs]   ←  Result.result_data          (arrayed
 fu_complete_eff_addr                   ←  Result.eff_addr             (Mem cluster: effective address)
 fu_complete_branch_taken               ←  Result.branch_taken         (Branch cluster: actual direction)
 fu_complete_actual_target              ←  Result.new_npc              (Branch cluster: resolved target PC)
-fu_complete_fault_detect               ←  Result.fault_detect         (operand-dependent fault: misaligned EA, div-by-zero)
+fu_complete_fault_detect               ←  Result.fault_detect         (operand-dependent fault: misaligned EA)
 fu_complete_fault_type                 ←  Result.fault_type           (fault category enum)
 ```
+
+> **Clarification (2026-08-07, Problem 8 rv64um):** **divide-by-zero is NOT an operand-dependent fault on RISC-V.** The M-extension `div/divu/rem/remu` instructions are architecturally **non-trapping**: division by zero returns `-1` (all-ones for unsigned) and remainder-by-zero returns the dividend (0 for unsigned), with no fault raised. The model's pyisa `runtime.py` helpers implement this silent semantics (see `div/divu/rem/remu`, and the truncate-toward-zero `div/rem` fix). The earlier phrasing in this spec (§1.2, §2.4, §3.x completion metadata) that listed "divide-by-zero" alongside misaligned EA as an operand-dependent `fault_detect` source is a misstatement carried from the pre-pyisa-ADR-0002 ADR 0012 fault list and is hereby corrected: `fault_detect` is asserted for genuine operand-dependent faults (misaligned EA, illegal SRET), NOT for divide-by-zero. No code behavior is affected — the model already matches RISC-V.
 
 > **Reference:** See [pyisa_Execute_Adaptation_Requirements.md](../changes/pyisa_Execute_Adaptation/pyisa_Execute_Adaptation_Requirements.md) for the per-category phase function tables (Phase A/B/C signatures per category) and [pyisa ADR 0003](../changes/pyisa_Execute_Adaptation/adr/0003-pyisa-fu-integration-mechanism.md) for the `extract_results` code examples (`_RESULT_EXTRACTOR_DISPATCH` dict, `ExtractedResult` dataclass, per-category `_extract_*` functions).
 

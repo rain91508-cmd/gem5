@@ -41,7 +41,7 @@ from pyisa.riscv.phase_dataclasses import (
     VecAluVVResult,
     VecAluVXResult,
 )
-from pyisa.riscv.runtime import (  # Bit manipulation functions (Zbb); Division/remainder functions (M extension); Crypto functions (Zkn, Zks)
+from pyisa.riscv.runtime import (  # Bit manipulation functions (Zbb); Multiply/division/remainder functions (M extension); Crypto functions (Zkn, Zks)
     VTYPE,
     IllegalInstFault,
     Instruction,
@@ -110,6 +110,9 @@ from pyisa.riscv.runtime import (  # Bit manipulation functions (Zbb); Division/
     get_sew_from_vtype,
     get_vflmul,
     get_vlmax,
+    mulh,
+    mulhsu,
+    mulhu,
     popCount,
     read_vec_element,
     rem,
@@ -20688,7 +20691,7 @@ class Divw(Instruction):
 
         # Execute
 
-        Rd = sext(div(Rs1, Rs2), 64)
+        Rd = sext(div(Rs1, Rs2), 32)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -20702,7 +20705,7 @@ class Divw(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = sext(div(Rs1, Rs2), 64)
+        Rd = sext(div(Rs1, Rs2), 32)
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rd)
@@ -20872,7 +20875,7 @@ class Divuw(Instruction):
 
         # Execute
 
-        Rd = sext(divu(Rs1, Rs2, 32))
+        Rd = sext(divu(Rs1, Rs2, 32), 32)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -20886,7 +20889,7 @@ class Divuw(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = sext(divu(Rs1, Rs2, 32))
+        Rd = sext(divu(Rs1, Rs2, 32), 32)
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rd)
@@ -21020,7 +21023,7 @@ class Remw(Instruction):
 
         # Execute
 
-        Rd = sext(rem(Rs1, Rs2), 64)
+        Rd = sext(rem(Rs1, Rs2), 32)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -21034,7 +21037,7 @@ class Remw(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = sext(rem(Rs1, Rs2), 64)
+        Rd = sext(rem(Rs1, Rs2), 32)
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rd)
@@ -21112,7 +21115,7 @@ class Remuw(Instruction):
 
         # Execute
 
-        Rd = sext(remu(Rs1, Rs2, 32))
+        Rd = sext(remu(Rs1, Rs2, 32), 32)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -21126,7 +21129,7 @@ class Remuw(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = sext(remu(Rs1, Rs2, 32))
+        Rd = sext(remu(Rs1, Rs2, 32), 32)
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rd)

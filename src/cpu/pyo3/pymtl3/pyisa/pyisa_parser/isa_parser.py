@@ -47,7 +47,6 @@ import traceback
 from types import *
 
 from .grammar import Grammar
-
 from .operand_list import *
 from .operand_types import *
 from .util import *
@@ -408,150 +407,152 @@ opClassRE = re.compile(r".*Op|No_OpClass")
 
 def _transform_vector_code(code, category):
     """Transform vector instruction code block for pure compute().
-    
+
     Replaces xc.* calls with VecBits get/set and operand references.
     The transformed code sets _result to the appropriate result dataclass.
     """
     import re
-    
+
     # 1. Replace xc.get_vl() -> operands.vl
-    code = re.sub(r'xc\.get_vl\(\)', 'operands.vl', code)
-    
+    code = re.sub(r"xc\.get_vl\(\)", "operands.vl", code)
+
     # 2. Replace xc.get_vtype() -> operands.vtype
-    code = re.sub(r'xc\.get_vtype\(\)', 'operands.vtype', code)
-    
+    code = re.sub(r"xc\.get_vtype\(\)", "operands.vtype", code)
+
     # 3. Replace xc.get_int_reg(rs1) -> operands.scalar_val
-    code = re.sub(r'xc\.get_int_reg\(rs1\)', 'operands.scalar_val', code)
-    
+    code = re.sub(r"xc\.get_int_reg\(rs1\)", "operands.scalar_val", code)
+
     # 4. Replace xc.read_vec_element(0, i, 1) -> operands.v0.get_element(i, 1)
     code = re.sub(
-        r'xc\.read_vec_element\(0\s*,\s*(\w+)\s*,\s*(\w+)\)',
-        r'operands.v0.get_element(\1, \2)',
-        code
+        r"xc\.read_vec_element\(0\s*,\s*(\w+)\s*,\s*(\w+)\)",
+        r"operands.v0.get_element(\1, \2)",
+        code,
     )
-    
+
     # 5. Replace xc.read_vec_element(vs1, i, sew) -> operands.vec_src_0.get_element(i, sew)
     code = re.sub(
-        r'xc\.read_vec_element\(vs1\s*,\s*(\w+)\s*,\s*(\w+)\)',
-        r'operands.vec_src_0.get_element(\1, \2)',
-        code
+        r"xc\.read_vec_element\(vs1\s*,\s*(\w+)\s*,\s*(\w+)\)",
+        r"operands.vec_src_0.get_element(\1, \2)",
+        code,
     )
-    
+
     # 6. Replace xc.read_vec_element(vs2, i, sew) -> operands.vec_src_1.get_element(i, sew)
     code = re.sub(
-        r'xc\.read_vec_element\(vs2\s*,\s*(\w+)\s*,\s*(\w+)\)',
-        r'operands.vec_src_1.get_element(\1, \2)',
-        code
+        r"xc\.read_vec_element\(vs2\s*,\s*(\w+)\s*,\s*(\w+)\)",
+        r"operands.vec_src_1.get_element(\1, \2)",
+        code,
     )
-    
+
     # 7. Replace xc.read_vec_element(vs3, i, sew) -> operands.vec_src_2.get_element(i, sew)
     code = re.sub(
-        r'xc\.read_vec_element\(vs3\s*,\s*(\w+)\s*,\s*(\w+)\)',
-        r'operands.vec_src_2.get_element(\1, \2)',
-        code
+        r"xc\.read_vec_element\(vs3\s*,\s*(\w+)\s*,\s*(\w+)\)",
+        r"operands.vec_src_2.get_element(\1, \2)",
+        code,
     )
-    
+
     # 8. Replace xc.read_vec_element(vd, i, sew) -> operands.vec_src_0.get_element(i, sew)
     #    (vd as source = read-modify-write, map to first source)
     code = re.sub(
-        r'xc\.read_vec_element\(vd\s*,\s*(\w+)\s*,\s*(\w+)\)',
-        r'operands.vec_src_0.get_element(\1, \2)',
-        code
+        r"xc\.read_vec_element\(vd\s*,\s*(\w+)\s*,\s*(\w+)\)",
+        r"operands.vec_src_0.get_element(\1, \2)",
+        code,
     )
-    
+
     # 9. Replace xc.write_vec_element(vd, i, sew, val) -> result_vec.set_element(i, sew, val)
     code = re.sub(
-        r'xc\.write_vec_element\(vd\s*,\s*(\w+)\s*,\s*(\w+)\s*,\s*(\w+)\)',
-        r'result_vec.set_element(\1, \2, \3)',
-        code
+        r"xc\.write_vec_element\(vd\s*,\s*(\w+)\s*,\s*(\w+)\s*,\s*(\w+)\)",
+        r"result_vec.set_element(\1, \2, \3)",
+        code,
     )
-    
+
     # 10. Replace xc.get_vreg(0) -> operands.v0.value
-    code = re.sub(r'xc\.get_vreg\(0\)', 'operands.v0.value', code)
-    
+    code = re.sub(r"xc\.get_vreg\(0\)", "operands.v0.value", code)
+
     # 11. Replace xc.set_int_reg(vd, val) -> result_0 = val
     # Capture val as a single word OR a signed_word() call (W-extension). A
     # bare (\w+) misses `signed_word(Rd & 0xFFFFFFFF)` and would leave the
     # write out of compute()'s result_0, breaking W-instructions.
     code = re.sub(
-        r'xc\.set_int_reg\(vd\s*,\s*(signed_word\([^)]*\)|\w+)\)',
-        r'result_0 = \1',
-        code
+        r"xc\.set_int_reg\(vd\s*,\s*(signed_word\([^)]*\)|\w+)\)",
+        r"result_0 = \1",
+        code,
     )
-    
+
     # 12. Replace xc.set_float_reg(vd, val) -> result_0 = val
     code = re.sub(
-        r'xc\.set_float_reg\(vd\s*,\s*(\w+)\)',
-        r'result_0 = \1',
-        code
+        r"xc\.set_float_reg\(vd\s*,\s*(\w+)\)", r"result_0 = \1", code
     )
-    
+
     # 13. Handle vector memory operations
-    is_memory = category in ('VEC_LSU_UNIT_STRIDE_LOAD', 'VEC_LSU_UNIT_STRIDE_STORE', 'VEC_LSU_STUB')
-    
+    is_memory = category in (
+        "VEC_LSU_UNIT_STRIDE_LOAD",
+        "VEC_LSU_UNIT_STRIDE_STORE",
+        "VEC_LSU_STUB",
+    )
+
     if is_memory:
         # For loads: replace xc.read_memory(addr, size) -> just compute addr
         # The actual memory access happens in Phase C
         code = re.sub(
-            r'\w+\s*=\s*xc\.read_memory\((\w+)\s*,\s*(\w+)\)',
-            r'eff_addrs.append(\1); elem_sizes.append(\2)',
-            code
+            r"\w+\s*=\s*xc\.read_memory\((\w+)\s*,\s*(\w+)\)",
+            r"eff_addrs.append(\1); elem_sizes.append(\2)",
+            code,
         )
-        
+
         # For stores: replace xc.write_memory(addr, size, val) -> store EA + data
         code = re.sub(
-            r'xc\.write_memory\((\w+)\s*,\s*(\w+)\s*,\s*(\w+)\)',
-            r'eff_addrs.append(\1); elem_sizes.append(\2); store_data.append(\3)',
-            code
+            r"xc\.write_memory\((\w+)\s*,\s*(\w+)\s*,\s*(\w+)\)",
+            r"eff_addrs.append(\1); elem_sizes.append(\2); store_data.append(\3)",
+            code,
         )
-        
+
         # For stores: replace xc.read_vec_element(vs3, i, eew) -> operands.vec_src_0.get_element(i, eew)
         code = re.sub(
-            r'xc\.read_vec_element\(vs3\s*,\s*(\w+)\s*,\s*(\w+)\)',
-            r'operands.vec_src_0.get_element(\1, \2)',
-            code
+            r"xc\.read_vec_element\(vs3\s*,\s*(\w+)\s*,\s*(\w+)\)",
+            r"operands.vec_src_0.get_element(\1, \2)",
+            code,
         )
-        
+
         # Remove xc.write_vec_element for loads (Phase C does the memory access)
         code = re.sub(
-            r'xc\.write_vec_element\(vd\s*,\s*(\w+)\s*,\s*(\w+)\s*,\s*(\w+)\)',
-            r'',  # Remove - Phase C handles this
-            code
+            r"xc\.write_vec_element\(vd\s*,\s*(\w+)\s*,\s*(\w+)\s*,\s*(\w+)\)",
+            r"",  # Remove - Phase C handles this
+            code,
         )
-    
+
     # 14. Inject result_vec initialization before loops that use it
     # Find for loops that use result_vec.set_element
-    if re.search(r'result_vec\.set_element', code):
+    if re.search(r"result_vec\.set_element", code):
         code = re.sub(
-            r'for\s+(\w+)\s+in\s+range\((\w+)\):',
-            r'result_vec = VecBits(0, 128, sew)\nfor \1 in range(\2):',
+            r"for\s+(\w+)\s+in\s+range\((\w+)\):",
+            r"result_vec = VecBits(0, 128, sew)\nfor \1 in range(\2):",
             code,
-            count=1  # Only first loop
+            count=1,  # Only first loop
         )
-    
+
     # 15. Inject _result construction at the end
     # Determine the result class based on category
-    if category == 'VEC_ALU_VV':
-        code += '\n_result = VecAluVVResult(vec_result=result_vec)'
-    elif category == 'VEC_ALU_VX':
-        code += '\n_result = VecAluVXResult(vec_result=result_vec)'
-    elif category == 'VEC_MASK':
-        code += '\n_result = VecMaskResult(vec_result=result_vec, int_result=result_0)'
-    elif category == 'VEC_WHOLE_REG_MOVE':
-        code += '\n_result = VecWholeRegMoveResult(vec_result=result_vec)'
-    elif category == 'VEC_SCALAR_MOVE':
-        code += '\n_result = VecScalarMoveResult(vec_result=result_vec)'
-    elif category == 'VEC_EXTRACT_TO_SCALAR':
-        code += '\n_result = VecExtractToScalarResult(result_0=result_0)'
-    elif category == 'VEC_LSU_UNIT_STRIDE_LOAD':
-        code += '\n_result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)'
-    elif category == 'VEC_LSU_UNIT_STRIDE_STORE':
-        code += '\n_result = VecLsuUnitStrideStoreResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes, store_data=store_data)'
-    elif category == 'VEC_LSU_STUB':
-        code += '\n_result = VecLsuStubResult()'
+    if category == "VEC_ALU_VV":
+        code += "\n_result = VecAluVVResult(vec_result=result_vec)"
+    elif category == "VEC_ALU_VX":
+        code += "\n_result = VecAluVXResult(vec_result=result_vec)"
+    elif category == "VEC_MASK":
+        code += "\n_result = VecMaskResult(vec_result=result_vec, int_result=result_0)"
+    elif category == "VEC_WHOLE_REG_MOVE":
+        code += "\n_result = VecWholeRegMoveResult(vec_result=result_vec)"
+    elif category == "VEC_SCALAR_MOVE":
+        code += "\n_result = VecScalarMoveResult(vec_result=result_vec)"
+    elif category == "VEC_EXTRACT_TO_SCALAR":
+        code += "\n_result = VecExtractToScalarResult(result_0=result_0)"
+    elif category == "VEC_LSU_UNIT_STRIDE_LOAD":
+        code += "\n_result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)"
+    elif category == "VEC_LSU_UNIT_STRIDE_STORE":
+        code += "\n_result = VecLsuUnitStrideStoreResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes, store_data=store_data)"
+    elif category == "VEC_LSU_STUB":
+        code += "\n_result = VecLsuStubResult()"
     else:
-        code += '\n_result = VecAluVVResult(vec_result=result_vec)'
-    
+        code += "\n_result = VecAluVVResult(vec_result=result_vec)"
+
     return code
 
 
@@ -567,7 +568,7 @@ class InstObjParams:
         compositeCode = " ".join(list(map(str, snippets.values())))
         self.snippets = snippets
         # Default post-code for compute() result modification
-        self.phased_post_code = ''
+        self.phased_post_code = ""
 
         self.operands = OperandList(parser, compositeCode)
 
@@ -604,8 +605,10 @@ class InstObjParams:
         # Determine instruction category from flags and base_class
         # Must be after opt_args processing so IsBranch, IsJump etc. are in flags
         self.category = self._determine_category(
-            self.flags, self.base_class,
-            self.operands.numSrcRegs, self.operands.numDestRegs
+            self.flags,
+            self.base_class,
+            self.operands.numSrcRegs,
+            self.operands.numDestRegs,
         )
 
         # Make a basic guess on the operand class if not set.
@@ -660,7 +663,9 @@ class InstObjParams:
         # These are needed by the O3 pipeline for FU selection, rename, etc.
         self.op_class_attr = f"    opClass = '{self.op_class}'"
         self.num_src_regs_attr = f"    numSrcRegs = {self.operands.numSrcRegs}"
-        self.num_dest_regs_attr = f"    numDestRegs = {self.operands.numDestRegs}"
+        self.num_dest_regs_attr = (
+            f"    numDestRegs = {self.operands.numDestRegs}"
+        )
 
         # Collect register spec strings for source and dest register operands
         src_specs = [
@@ -684,46 +689,54 @@ class InstObjParams:
         self.phased_op_wb = self.operands.concatPhasedWriteStrings()
 
         # Result dataclass class name for phased execution
-        self.result_class = self._get_result_class(self.category, self.operands)
+        self.result_class = self._get_result_class(
+            self.category, self.operands
+        )
         self.result_class_attr = f"    result_class = '{self.result_class}'"
 
         # Generate phased_code: a version of the code snippet with xc references
         # replaced so compute() is pure (no xc dependency)
-        if 'code' in self.snippets:
-            phased_code = self.snippets['code']
+        if "code" in self.snippets:
+            phased_code = self.snippets["code"]
             # Replace xc.isa.rv_type with self.machInst.rv_type
             # so rvSelect() works without xc in compute()
             import re
-            phased_code = re.sub(r'xc\.isa\.rv_type', 'self.machInst.rv_type', phased_code)
+
+            phased_code = re.sub(
+                r"xc\.isa\.rv_type", "self.machInst.rv_type", phased_code
+            )
 
             # Vector instruction transformation: replace xc.* calls with
             # VecBits get/set and operand references for pure compute()
-            if self.category and self.category.startswith('VEC_'):
+            if self.category and self.category.startswith("VEC_"):
                 # Dedent first so _transform_vector_code appends match indent
                 import textwrap as _tw
-                phased_code = _tw.dedent(phased_code)
-                phased_code = _transform_vector_code(phased_code, self.category)
-                # Set phased_post_code to return _result (set by transformed code)
-                self.phased_post_code = '\n        return _result\n'
 
-            self.snippets['phased_code'] = phased_code
+                phased_code = _tw.dedent(phased_code)
+                phased_code = _transform_vector_code(
+                    phased_code, self.category
+                )
+                # Set phased_post_code to return _result (set by transformed code)
+                self.phased_post_code = "\n        return _result\n"
+
+            self.snippets["phased_code"] = phased_code
 
         # Store metadata in parser for per-field decoder generation
         parser.inst_meta_map[class_name] = {
-            'opClass': self.op_class,
-            'numSrcRegs': self.operands.numSrcRegs,
-            'numDestRegs': self.operands.numDestRegs,
-            'srcRegSpecs': src_specs,
-            'destRegSpecs': dest_specs,
+            "opClass": self.op_class,
+            "numSrcRegs": self.operands.numSrcRegs,
+            "numDestRegs": self.operands.numDestRegs,
+            "srcRegSpecs": src_specs,
+            "destRegSpecs": dest_specs,
             # Branch flags for per-field flag decoders (Phase 2b)
-            'branchFlags': {
-                'IsBranch': 'IsBranch' in self.flags,
-                'IsCall': 'IsCall' in self.flags,
-                'IsReturn': 'IsReturn' in self.flags,
-                'IsCondControl': 'IsCondControl' in self.flags,
-                'IsUncondControl': 'IsUncondControl' in self.flags,
-                'IsDirectControl': 'IsDirectControl' in self.flags,
-                'IsIndirectControl': 'IsIndirectControl' in self.flags,
+            "branchFlags": {
+                "IsBranch": "IsBranch" in self.flags,
+                "IsCall": "IsCall" in self.flags,
+                "IsReturn": "IsReturn" in self.flags,
+                "IsCondControl": "IsCondControl" in self.flags,
+                "IsUncondControl": "IsUncondControl" in self.flags,
+                "IsDirectControl": "IsDirectControl" in self.flags,
+                "IsIndirectControl": "IsIndirectControl" in self.flags,
             },
         }
 
@@ -737,7 +750,9 @@ class InstObjParams:
             self.fp_enable_check = ""
 
     @staticmethod
-    def _determine_category(flags, base_class, num_src_regs=0, num_dest_regs=0):
+    def _determine_category(
+        flags, base_class, num_src_regs=0, num_dest_regs=0
+    ):
         """Determine instruction category from flags, base class, and operand counts.
 
         This maps instruction format/flag combinations to category strings
@@ -746,158 +761,158 @@ class InstObjParams:
         flags_set = set(flags)
 
         # System instructions (ECALL, EBREAK, MRET, SRET, etc.)
-        if 'IsSyscall' in flags_set:
-            return 'SYSTEM_PRIV'
+        if "IsSyscall" in flags_set:
+            return "SYSTEM_PRIV"
 
         # CSR instructions
-        if base_class == 'CSROp':
-            return 'CSR'
+        if base_class == "CSROp":
+            return "CSR"
 
         # VSETVL instructions (VConfOp format)
-        if base_class == 'VConfOp':
-            return 'SYSTEM_VSETVL'
+        if base_class == "VConfOp":
+            return "SYSTEM_VSETVL"
 
         # Atomic/LR/SC instructions
-        if base_class == 'AtomicMemOp':
-            return 'LSU_ATOMIC'
-        if base_class == 'LoadReserved':
-            return 'LSU_LR_SC'
-        if base_class == 'StoreCond':
-            return 'LSU_LR_SC'
+        if base_class == "AtomicMemOp":
+            return "LSU_ATOMIC"
+        if base_class == "LoadReserved":
+            return "LSU_LR_SC"
+        if base_class == "StoreCond":
+            return "LSU_LR_SC"
 
         # Pseudo-instructions (gem5 m5ops — no-op in Python backend)
-        if base_class == 'PseudoOp':
-            return 'PSEUDO_OP'
+        if base_class == "PseudoOp":
+            return "PSEUDO_OP"
 
         # ZCMP multi-register move (cm.mva01s, cm.mvsa01)
-        if base_class == 'CmMvOp':
-            return 'ZCMP_MV'
+        if base_class == "CmMvOp":
+            return "ZCMP_MV"
 
         # ZCMP push/pop multi-register operations (complex, impure)
-        if base_class == 'Instruction' and 'IsInteger' in flags_set:
-            return 'ZCMP_STACK'
+        if base_class == "Instruction" and "IsInteger" in flags_set:
+            return "ZCMP_STACK"
 
         # Fence instructions — detect by barrier flags or FenceOp format
         # FenceOp uses 'ImmOp<...>' as base_class, so check flags instead
-        if 'IsReadBarrier' in flags_set or 'IsWriteBarrier' in flags_set:
-            return 'SYSTEM_FENCE'
+        if "IsReadBarrier" in flags_set or "IsWriteBarrier" in flags_set:
+            return "SYSTEM_FENCE"
 
         # Fence.I instruction — detected by ImmOp base + IsSquashAfter (no IsReturn/IsSyscall)
-        if 'ImmOp' in base_class and 'IsSquashAfter' in flags_set:
-            return 'SYSTEM_FENCE_I'
+        if "ImmOp" in base_class and "IsSquashAfter" in flags_set:
+            return "SYSTEM_FENCE_I"
 
         # Non-speculative system-like instructions (fence_i, sfence, hfence, etc.)
         # These have IsNonSpeculative + IsSerializeAfter and are NOT regular ALU
-        if 'IsNonSpeculative' in flags_set and 'IsSerializeAfter' in flags_set:
+        if "IsNonSpeculative" in flags_set and "IsSerializeAfter" in flags_set:
             # Even if IsInteger is set (e.g., hfence_gvma), these are system ops
-            return 'SYSTEM_PRIV'
+            return "SYSTEM_PRIV"
 
         # Vector instructions
-        if 'IsVector' in flags_set:
-            if 'IsLoad' in flags_set:
-                return 'VEC_LSU_UNIT_STRIDE_LOAD'
-            if 'IsStore' in flags_set:
-                return 'VEC_LSU_UNIT_STRIDE_STORE'
-            return 'VEC_ALU_VV'
+        if "IsVector" in flags_set:
+            if "IsLoad" in flags_set:
+                return "VEC_LSU_UNIT_STRIDE_LOAD"
+            if "IsStore" in flags_set:
+                return "VEC_LSU_UNIT_STRIDE_STORE"
+            return "VEC_ALU_VV"
 
         # Memory instructions — check IsStore before IsLoad since some
         # float stores have both flags (e.g., FSD has IsLoad + IsStore)
-        if 'IsStore' in flags_set:
-            if 'IsFloating' in flags_set:
-                return 'LSU_FLOAT_STORE'
-            return 'LSU_INT_STORE'
-        if 'IsLoad' in flags_set:
-            if 'IsFloating' in flags_set:
-                return 'LSU_FLOAT_LOAD'
-            return 'LSU_INT_LOAD'
+        if "IsStore" in flags_set:
+            if "IsFloating" in flags_set:
+                return "LSU_FLOAT_STORE"
+            return "LSU_INT_STORE"
+        if "IsLoad" in flags_set:
+            if "IsFloating" in flags_set:
+                return "LSU_FLOAT_LOAD"
+            return "LSU_INT_LOAD"
 
         # Branch instructions (IsBranch or IsCondControl for compressed)
-        if 'IsBranch' in flags_set or 'IsCondControl' in flags_set:
-            return 'BRANCH'
+        if "IsBranch" in flags_set or "IsCondControl" in flags_set:
+            return "BRANCH"
 
         # Jump instructions (IsJump or IsUncondControl for compressed)
-        if 'IsJump' in flags_set or 'IsUncondControl' in flags_set:
+        if "IsJump" in flags_set or "IsUncondControl" in flags_set:
             # Distinguish JAL (direct, has link) from JALR (indirect, has link)
             # from C.J (direct, no link) from C.JR (indirect, no link)
             if num_dest_regs > 0:
-                if 'IsIndirectControl' in flags_set:
-                    return 'JUMP_JALR'
-                return 'JUMP_JAL'
+                if "IsIndirectControl" in flags_set:
+                    return "JUMP_JALR"
+                return "JUMP_JAL"
             if num_src_regs > 0:
-                return 'JUMP_CJR'
-            return 'JUMP_CJ'
+                return "JUMP_CJR"
+            return "JUMP_CJ"
 
         # Floating point instructions — distinguish by src reg count
-        if 'IsFloating' in flags_set:
+        if "IsFloating" in flags_set:
             if num_src_regs >= 3:
-                return 'FPU_FMA'
+                return "FPU_FMA"
             if num_src_regs == 2:
-                return 'FPU_RR'
+                return "FPU_RR"
             if num_src_regs == 1:
-                return 'FPU_RI'
-            return 'FPU_RI'  # no src regs (e.g., FLI)
+                return "FPU_RI"
+            return "FPU_RI"  # no src regs (e.g., FLI)
 
         # Integer ALU — distinguish RR vs RI by src reg count and base_class
         # ImmOp base_class indicates immediate (RI) instructions
-        if 'ImmOp' in base_class:
+        if "ImmOp" in base_class:
             # LUI/AUIPC have no src regs (just imm)
             if num_src_regs == 0:
-                return 'LUI_AUIPC'
-            return 'INT_ALU_RI'
+                return "LUI_AUIPC"
+            return "INT_ALU_RI"
 
         # CompRegOp with < 2 src regs (e.g., C_MV) — not compatible with INT_ALU_RR
-        if 'CompRegOp' in base_class and num_src_regs < 2:
-            return 'INT_ALU_CM_MV'
+        if "CompRegOp" in base_class and num_src_regs < 2:
+            return "INT_ALU_CM_MV"
 
         # Default: INT_ALU_RR for register-register operations
-        return 'INT_ALU_RR'
+        return "INT_ALU_RR"
 
     @staticmethod
     def _get_result_class(category, operands):
         """Map category to result dataclass class name."""
         category_to_result = {
-            'INT_ALU_RR': 'IntAluRRResult',
-            'INT_ALU_RI': 'IntAluRIResult',
-            'INT_ALU_CM_MV': 'IntAluRRResult',
-            'LSU_INT_LOAD': 'LsuEaResult',
-            'LSU_INT_STORE': 'LsuStoreComputeResult',
-            'LSU_FLOAT_LOAD': 'LsuEaResult',
-            'LSU_FLOAT_STORE': 'LsuStoreComputeResult',
-            'LSU_ATOMIC': 'LsuAtomicResult',
-            'LSU_LR_SC': 'LsuLrScResult',
-            'LSU_CBO': 'LsuEaResult',
-            'LSU_PREFETCH': 'LsuEaResult',
-            'LSU_CM_PUSH_POP_RET': 'LsuEaResult',
-            'FPU_RR': 'FpuRRResult',
-            'FPU_RI': 'FpuRIResult',
-            'FPU_FMA': 'FpuFMAResult',
-            'FPU_COMPARE': 'FpuCompareResult',
-            'FPU_FLOAT_TO_INT': 'FpuFloatToIntResult',
-            'FPU_INT_TO_FLOAT': 'FpuIntToFloatResult',
-            'BRANCH': 'BranchResult',
-            'JUMP_JAL': 'JumpJalResult',
-            'JUMP_JALR': 'JumpJalrResult',
-            'JUMP_CJ': 'JumpCJResult',
-            'JUMP_CJR': 'JumpCJRResult',
-            'CSR': 'CsrResult',
-            'SYSTEM_PRIV': 'SystemPrivResult',
-            'SYSTEM_FENCE': 'SystemFenceResult',
-            'SYSTEM_FENCE_I': 'SystemFenceIResult',
-            'SYSTEM_VSETVL': 'SystemVsetvlResult',
-            'ZCMP_STACK': 'LsuCmPushPopRetResult',
-            'ZCMP_MV': 'IntAluCmMVSAResult',
-            'PSEUDO_OP': 'IntAluRRResult',
-            'VEC_MASK': 'VecMaskResult',
-            'VEC_WHOLE_REG_MOVE': 'VecWholeRegMoveResult',
-            'VEC_SCALAR_MOVE': 'VecScalarMoveResult',
-            'VEC_EXTRACT_TO_SCALAR': 'VecExtractToScalarResult',
-            'VEC_LSU_STUB': 'VecLsuStubResult',
-            'VEC_ALU_VV': 'VecAluVVResult',
-            'VEC_ALU_VX': 'VecAluVXResult',
-            'VEC_LSU_UNIT_STRIDE_LOAD': 'LsuEaResult',
-            'VEC_LSU_UNIT_STRIDE_STORE': 'LsuEaResult',
+            "INT_ALU_RR": "IntAluRRResult",
+            "INT_ALU_RI": "IntAluRIResult",
+            "INT_ALU_CM_MV": "IntAluRRResult",
+            "LSU_INT_LOAD": "LsuEaResult",
+            "LSU_INT_STORE": "LsuStoreComputeResult",
+            "LSU_FLOAT_LOAD": "LsuEaResult",
+            "LSU_FLOAT_STORE": "LsuStoreComputeResult",
+            "LSU_ATOMIC": "LsuAtomicResult",
+            "LSU_LR_SC": "LsuLrScResult",
+            "LSU_CBO": "LsuEaResult",
+            "LSU_PREFETCH": "LsuEaResult",
+            "LSU_CM_PUSH_POP_RET": "LsuEaResult",
+            "FPU_RR": "FpuRRResult",
+            "FPU_RI": "FpuRIResult",
+            "FPU_FMA": "FpuFMAResult",
+            "FPU_COMPARE": "FpuCompareResult",
+            "FPU_FLOAT_TO_INT": "FpuFloatToIntResult",
+            "FPU_INT_TO_FLOAT": "FpuIntToFloatResult",
+            "BRANCH": "BranchResult",
+            "JUMP_JAL": "JumpJalResult",
+            "JUMP_JALR": "JumpJalrResult",
+            "JUMP_CJ": "JumpCJResult",
+            "JUMP_CJR": "JumpCJRResult",
+            "CSR": "CsrResult",
+            "SYSTEM_PRIV": "SystemPrivResult",
+            "SYSTEM_FENCE": "SystemFenceResult",
+            "SYSTEM_FENCE_I": "SystemFenceIResult",
+            "SYSTEM_VSETVL": "SystemVsetvlResult",
+            "ZCMP_STACK": "LsuCmPushPopRetResult",
+            "ZCMP_MV": "IntAluCmMVSAResult",
+            "PSEUDO_OP": "IntAluRRResult",
+            "VEC_MASK": "VecMaskResult",
+            "VEC_WHOLE_REG_MOVE": "VecWholeRegMoveResult",
+            "VEC_SCALAR_MOVE": "VecScalarMoveResult",
+            "VEC_EXTRACT_TO_SCALAR": "VecExtractToScalarResult",
+            "VEC_LSU_STUB": "VecLsuStubResult",
+            "VEC_ALU_VV": "VecAluVVResult",
+            "VEC_ALU_VX": "VecAluVXResult",
+            "VEC_LSU_UNIT_STRIDE_LOAD": "LsuEaResult",
+            "VEC_LSU_UNIT_STRIDE_STORE": "LsuEaResult",
         }
-        return category_to_result.get(category, 'IntAluRRResult')
+        return category_to_result.get(category, "IntAluRRResult")
 
     def padSrcRegIdx(self, padding):
         self.srcRegIdxPadding = padding
@@ -1067,8 +1082,9 @@ class ISAParser(Grammar):
                 "    bits_to_float16, float16_to_bits,\n"
                 "    # Bit manipulation functions (Zbb)\n"
                 "    clz32, clz64, ctz32, ctz64, popCount,\n"
-                "    # Division/remainder functions (M extension)\n"
+                "    # Multiply/division/remainder functions (M extension)\n"
                 "    div, divu, rem, remu,\n"
+                "    mulh, mulhu, mulhsu,\n"
                 "    # Crypto functions (Zkn, Zks)\n"
                 "    _rvk_emu_zip_32, _rvk_emu_unzip_32,\n"
                 "    _rvk_emu_sha256sum0, _rvk_emu_sha256sum1,\n"
@@ -1661,6 +1677,7 @@ del wrap
         if " " not in spec and "+" not in spec and "-" not in spec:
             return f"{spec}(machInst)"
         import re
+
         bitfield_pattern = re.compile(r"\b([A-Z][A-Z0-9_]*)\b")
         return bitfield_pattern.sub(lambda m: f"{m.group(1)}(machInst)", spec)
 
@@ -1674,13 +1691,13 @@ del wrap
 
         # Default values for unknown instructions per field
         defaults = {
-            'opClass': "'No_OpClass'",
-            'numSrcRegs': '0',
-            'numDestRegs': '0',
-            'srcRegIdx': '[]',
-            'destRegIdx': '[]',
+            "opClass": "'No_OpClass'",
+            "numSrcRegs": "0",
+            "numDestRegs": "0",
+            "srcRegIdx": "[]",
+            "destRegIdx": "[]",
             # Branch flag default — all False for unknown
-            'branch_flag': 'BranchFlags()',
+            "branch_flag": "BranchFlags()",
         }
 
         # Pattern: return ClassName(machInst) or return ClassName('unknown', machInst)
@@ -1688,7 +1705,7 @@ del wrap
 
         def replace_inst_return(match):
             class_name = match.group(1)
-            if class_name == 'Instruction':
+            if class_name == "Instruction":
                 # return Instruction('unknown', machInst) -> default
                 return f"return {defaults[field_name]}"
             if class_name not in meta:
@@ -1696,27 +1713,27 @@ del wrap
                 return f"return {defaults[field_name]}"
 
             m = meta[class_name]
-            if field_name == 'opClass':
+            if field_name == "opClass":
                 return f"return '{m['opClass']}'"
-            elif field_name == 'numSrcRegs':
+            elif field_name == "numSrcRegs":
                 return f"return {m['numSrcRegs']}"
-            elif field_name == 'numDestRegs':
+            elif field_name == "numDestRegs":
                 return f"return {m['numDestRegs']}"
-            elif field_name == 'srcRegIdx':
-                specs = m['srcRegSpecs']
+            elif field_name == "srcRegIdx":
+                specs = m["srcRegSpecs"]
                 if not specs:
                     return "return []"
                 exprs = [self._reg_spec_to_expr(s) for s in specs]
                 return f"return [{', '.join(exprs)}]"
-            elif field_name == 'destRegIdx':
-                specs = m['destRegSpecs']
+            elif field_name == "destRegIdx":
+                specs = m["destRegSpecs"]
                 if not specs:
                     return "return []"
                 exprs = [self._reg_spec_to_expr(s) for s in specs]
                 return f"return [{', '.join(exprs)}]"
-            elif field_name == 'branch_flag':
-                bf = m.get('branchFlags', {})
-                args = ', '.join(
+            elif field_name == "branch_flag":
+                bf = m.get("branchFlags", {})
+                args = ", ".join(
                     f"{k[0].lower() + k[1:]}={v}" for k, v in bf.items()
                 )
                 return f"return BranchFlags({args})"
@@ -1726,26 +1743,44 @@ del wrap
 
     def _emit_per_field_decoders(self, raw_decode_body):
         """Generate per-field decode functions and append to decoder.py."""
-        fields = ['opClass', 'numSrcRegs', 'numDestRegs', 'srcRegIdx', 'destRegIdx',
-                 'branch_flag']
+        fields = [
+            "opClass",
+            "numSrcRegs",
+            "numDestRegs",
+            "srcRegIdx",
+            "destRegIdx",
+            "branch_flag",
+        ]
 
         f = self.get_file("decode_block")
 
         f.write("\n# Per-field decode functions\n")
-        f.write("# These functions decode only the specified field from machInst,\n")
-        f.write("# avoiding the overhead of creating a full instruction object.\n\n")
+        f.write(
+            "# These functions decode only the specified field from machInst,\n"
+        )
+        f.write(
+            "# avoiding the overhead of creating a full instruction object.\n\n"
+        )
 
         for field_name in fields:
-            transformed = self._transform_decode_body(raw_decode_body, field_name)
+            transformed = self._transform_decode_body(
+                raw_decode_body, field_name
+            )
             # Indent the body for a function definition (1 level)
             body = indent(transformed)
 
             f.write(f"def decode_{field_name}(machInst, rv_type=1):\n")
-            f.write(f"    \"\"\"Decode only the {field_name} field from machInst.\"\"\"\n")
-            if field_name == 'branch_flag':
-                f.write("    from pyisa.riscv.runtime import MachInstWrapper, BranchFlags\n")
+            f.write(
+                f'    """Decode only the {field_name} field from machInst."""\n'
+            )
+            if field_name == "branch_flag":
+                f.write(
+                    "    from pyisa.riscv.runtime import MachInstWrapper, BranchFlags\n"
+                )
             else:
-                f.write("    from pyisa.riscv.runtime import MachInstWrapper\n")
+                f.write(
+                    "    from pyisa.riscv.runtime import MachInstWrapper\n"
+                )
             f.write("    if isinstance(machInst, int):\n")
             f.write("        machInst = MachInstWrapper(machInst, rv_type)\n")
             f.write(body)
