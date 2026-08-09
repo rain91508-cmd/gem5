@@ -629,9 +629,13 @@ class CommitCL(Component):
                 for tid in range(s._cfg_max_threads):
                     if s._next_commit_status[tid] == CommitStatus.ROBSquashing:
                         if not s._state_trap_retire_sent[tid]:
-                            s._pre_rob_req.rob_retire_req = True
-                            s._pre_rob_req.rob_retire_thread = tid
-                            s._pre_rob_req.rob_retire_count = 1
+                            # Fix 5fa46ed7: the original commit tried to
+                            # set rob_retire_req here, but it was clobbered
+                            # by the reset block at ~846-858. The retire is
+                            # actually redundant - rob_squash already removes
+                            # the faulting instruction. We keep only the
+                            # _next_trap_retire_sent flag to provide a
+                            # 1-cycle delay before checking rob_squash_done.
                             s._next_trap_retire_sent[tid] = True
                         elif rob_resp.rob_squash_done[tid]:
                             commit_new_status[tid] = CommitStatus.Running
@@ -1314,6 +1318,25 @@ class CommitCL(Component):
                                 s._next_squash_after_pc[selected_tid] = (
                                     head.robhi_pc + head.robhi_inst_size
                                 )
+
+            # --------------------------------------------------------------
+            # Deferred trap retire (Fix 5fa46ed7 clobber bug)
+            # --------------------------------------------------------------
+            # The original commit 5fa46ed7 tried to send a rob_retire for
+            # the faulting instruction during ROBSquashing, but the reset
+            # block at ~846-858 clobbered it to False, so it was NEVER
+            # actually sent. Investigation shows the rob_retire is
+            # REDUNDANT: rob_squash (sent in the same cycle) already
+            # removes the faulting instruction and all younger ones from
+            # the ROB. Sending both rob_retire AND rob_squash in the same
+            # cycle causes a conflict (both try to advance/remove the
+            # faulting instruction), which breaks rv64ui-p-sw.
+            #
+            # The _next_trap_retire_sent flag (set at line ~635) is still
+            # needed: it provides a 1-cycle delay before the FSM checks
+            # rob_squash_done, giving the ROB time to process the squash.
+            # The flag name is a misnomer (no actual retire is sent) but
+            # is kept for compatibility with existing spec/ADR references.
 
             # --------------------------------------------------------------
             # Build and send rob_req (Spec Section 1.2)

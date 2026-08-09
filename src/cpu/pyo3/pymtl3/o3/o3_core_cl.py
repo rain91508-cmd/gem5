@@ -337,10 +337,23 @@ class O3CoreCL(Component):
         # complete the chain.
         #
         # sw fix: M(icache_resp) < U(bpu.up_bpu_comb) [bisection-verified]
+        #
+        # NOTE (review 2026-08-09): These are scheduler-cycle-break
+        # constraints, NOT same-cycle data dependencies. The data path
+        # from icache_resp to up_dispatch crosses a register boundary
+        # (CalleeIfcCL writes pending_* -> @update_ff commits to state_*
+        # -> up_dispatch reads state_* next cycle). The BPU constraint
+        # has no data dependency at all (BPU works on PC, not icache
+        # data). They are functionally necessary to break PyMTL3
+        # scheduler constraint-graph cycles but should not be interpreted
+        # as combinational data-flow requirements for RTL.
         # ------------------------------------------------------------------
         s.add_constraints(
+            # scheduler-cycle-break: BPU has no data dep on icache data
             M(s.icache_resp) < U(s.frontend.bac.bpu.up_bpu_comb),
+            # scheduler-cycle-break: data crosses register boundary
             M(s.icache_resp) < U(s.frontend.fetch.up_dispatch),
+            # scheduler-cycle-break: data crosses register boundary
             M(s.icache_resp) < U(s.frontend.decode.up_dispatch),
         )
 
