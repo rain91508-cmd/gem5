@@ -1282,8 +1282,14 @@ class ExecContext:
             if value_signed & 0x80000000:
                 value_signed |= ~0xFFFFFFFF
         else:
-            old_val_signed = old_val
-            value_signed = value
+            # Sign-extend 64-bit operands so Python's arbitrary-precision
+            # comparison treats bit-63-set values as negative (two's complement).
+            old_val_signed = old_val & 0xFFFFFFFFFFFFFFFF
+            if old_val_signed & 0x8000000000000000:
+                old_val_signed |= ~0xFFFFFFFFFFFFFFFF
+            value_signed = value & 0xFFFFFFFFFFFFFFFF
+            if value_signed & 0x8000000000000000:
+                value_signed |= ~0xFFFFFFFFFFFFFFFF
 
         # Compute new value based on operation
         if op == "add":

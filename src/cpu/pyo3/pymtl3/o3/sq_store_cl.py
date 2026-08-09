@@ -32,34 +32,9 @@ from .interfaces.fu_complete_ifc import LSQExecuteRespBundle  # rv64ua SC result
 from .params import O3Params as P
 
 
-def _amo_op_from_mnemonic(mnemonic):
-    """Derive the AMO operation from the mnemonic — MUST match pyisa's
-    `_mem_access_atomic` (phase_executor.py) check ORDER, which is
-    substring-conflict safe: swap/add/xor before or (amoxor contains 'or')."""
-    if "swap" in mnemonic:
-        return "swap"
-    if "add" in mnemonic:
-        return "add"
-    if "xor" in mnemonic:
-        return "xor"
-    if "or" in mnemonic:
-        return "or"
-    if "and" in mnemonic:
-        return "and"
-    if "minu" in mnemonic:
-        return "minu"
-    if "min" in mnemonic and "minu" not in mnemonic:
-        return "min"
-    if "maxu" in mnemonic:
-        return "maxu"
-    if "max" in mnemonic and "maxu" not in mnemonic:
-        return "max"
-    return "add"
-
-
 def _amo_compute_new(old, rs2, op, size):
     """Compute the AMO RMW new value — MUST match pyisa runtime.atomic_rmw:
-    sign-extend W operands for signed ops, mask the result to size before the
+    sign-extend W/D operands for signed ops, mask the result to size before the
     memory write.  minu/maxu compare the UNSIGNED (masked) values."""
     if size == 4:
         old_s = old & 0xFFFFFFFF
@@ -69,8 +44,14 @@ def _amo_compute_new(old, rs2, op, size):
         if rs2_s & 0x80000000:
             rs2_s |= ~0xFFFFFFFF
     else:
-        old_s = old
-        rs2_s = rs2
+        # Sign-extend 64-bit operands so Python's arbitrary-precision
+        # comparison treats bit-63-set values as negative (two's complement).
+        old_s = old & 0xFFFFFFFFFFFFFFFF
+        if old_s & 0x8000000000000000:
+            old_s |= ~0xFFFFFFFFFFFFFFFF
+        rs2_s = rs2 & 0xFFFFFFFFFFFFFFFF
+        if rs2_s & 0x8000000000000000:
+            rs2_s |= ~0xFFFFFFFFFFFFFFFF
     mask = (1 << (size * 8)) - 1
     if op == "add":
         new = old_s + rs2_s
@@ -386,6 +367,14 @@ class SQStoreCL(Component):
 
         s.pending_insert_dest_phys_reg = 0  # rv64ua SC
         s.pending_insert_amo_op = ""  # rv64ua
+
+        # rv64ua (L1 fix): set_amo_data pending buffer - per-SQ-entry array.
+        # Multiple AMOs can complete in the same cycle (one via D-Cache resp,
+        # one via forward-hit), so a single-entry buffer would lose one.
+        # Per-entry array allows concurrent set_amo_data calls to different
+        # sq_idx values without conflict. @update_ff scans and applies.
+        s.pending_amo_data_ready = [False] * s.cfg_sq_size
+        s.pending_amo_data_new_val = [0] * s.cfg_sq_size
 
         s.pending_set_phys_addr = False
         s.pending_set_phys_addr_idx = 0
@@ -960,13 +949,19 @@ class SQStoreCL(Component):
                 if 0 <= sq_idx < s.cfg_sq_size:
                     entry = s.state_sq[sq_idx]
                     if entry["valid"]:
-                        entry["store_data"] = _amo_compute_new(
-                            old_val,
-                            entry["store_data"],
-                            entry["amo_op"],
-                            entry["size"],
+                        # CL 5-layer (L1 fix): buffer to per-entry pending
+                        # array; @update_ff (up_clear) applies store_data +
+                        # amo_data_ready. Per-entry (not single-slot) so
+                        # multiple AMOs completing same cycle don't collide.
+                        s.pending_amo_data_ready[sq_idx] = True
+                        s.pending_amo_data_new_val[sq_idx] = (
+                            _amo_compute_new(
+                                old_val,
+                                entry["store_data"],
+                                entry["amo_op"],
+                                entry["size"],
+                            )
                         )
-                        entry["amo_data_ready"] = True
 
             return method
 
@@ -1989,6 +1984,8 @@ class SQStoreCL(Component):
                 s.pending_insert_ssid = 0
                 s.pending_insert_dest_phys_reg = 0  # rv64ua SC
                 s.pending_insert_amo_op = ""  # rv64ua
+                s.pending_amo_data_ready = [False] * s.cfg_sq_size  # rv64ua (L1 fix)
+                s.pending_amo_data_new_val = [0] * s.cfg_sq_size
                 s.pending_insert_processed = False
                 s.pending_set_phys_addr_processed = False
                 s.pending_forward_processed = False
@@ -2087,6 +2084,17 @@ class SQStoreCL(Component):
                         s.pending_set_reservation_pc  # rv64ua
                     )
                     s.pending_set_reservation = False
+                # rv64ua (L1 fix): Process set_amo_data - scan per-entry
+                # pending array and apply RMW new value + amo_data_ready.
+                for _idx in range(s.cfg_sq_size):
+                    if s.pending_amo_data_ready[_idx]:
+                        entry = s.state_sq[_idx]
+                        if entry["valid"]:
+                            entry["store_data"] = (
+                                s.pending_amo_data_new_val[_idx]
+                            )
+                            entry["amo_data_ready"] = True
+                        s.pending_amo_data_ready[_idx] = False
                 # Process commit_stores (Spec §3.5) — set canWB for entries with seqnum <= youngest
                 # Per-thread partition walk (Spec §2.1)
                 if s.pending_commit_stores:

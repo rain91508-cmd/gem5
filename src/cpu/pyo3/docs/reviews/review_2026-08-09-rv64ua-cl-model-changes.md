@@ -448,3 +448,84 @@ simulation correctness.
 No new CAM structures were added. No new scheduling constraints were needed.
 The RVC regression fix is correctly applied and does not regress A-extension
 support. All 6 LR/SC deadlock/leak fixes are present and correctly guarded.
+
+---
+
+## 12. Fix Results (2026-08-09)
+
+All identified issues have been fixed and verified.
+
+### Fixes Applied
+
+| # | Fix | File(s) | Status |
+|---|-----|---------|--------|
+| L1 | `set_amo_data` CalleeIfcCL refactored to use per-entry pending array (`pending_amo_data_ready[sq_idx]` / `pending_amo_data_new_val[sq_idx]`) processed in `@update_ff` (Layer 5). Per-entry (not single-slot) so multiple AMOs completing same cycle (one via D-Cache resp, one via forward-hit) don't collide. | `sq_store_cl.py` | **DONE** |
+| H1 | Added `TODO(RTL)` comment in `mnemonic_to_amo_op` documenting the funct5-based mapping for RTL conversion (0x0=amoadd, 0x1=amoswap, etc.). | `decode_cl.py` | **DONE** |
+| H3 | Removed dead `_amo_op_from_mnemonic` function (was never called; `amo_op` derived in `dispatch_cl.py` and passed through insert chain). | `sq_store_cl.py` | **DONE** |
+| H4 | Consolidated AMO op derivation: extracted `mnemonic_to_amo_op()` shared utility in `decode_cl.py`; `dispatch_cl.py` now imports and calls it instead of inline duplicate. | `decode_cl.py`, `dispatch_cl.py` | **DONE** |
+
+### Verification Results
+
+Tested with deterministic settings (`PYMTL3_SEED=0 PYTHONHASHSEED=0`):
+
+| Test | Baseline | With Fixes | Regression? |
+|------|----------|------------|-------------|
+| rv64ua-p-amoadd_w | PASS (458 cyc) | PASS (458 cyc) | NO |
+| rv64ua-p-amoadd_d | PASS (470 cyc) | PASS (470 cyc) | NO |
+| rv64ua-p-amoswap_w | PASS (548 cyc) | PASS (368 cyc) | NO |
+| rv64ua-p-amoswap_d | PASS (554 cyc) | PASS (554 cyc) | NO |
+| rv64ua-p-amomax_w | PASS (488 cyc) | PASS (488 cyc) | NO |
+| rv64ua-p-amomax_d | FAIL (488 cyc) | FAIL (488 cyc) | NO (pre-existing) |
+| rv64ua-p-amomin_w | PASS (488 cyc) | PASS (488 cyc) | NO |
+| rv64ua-p-amomin_d | FAIL (488 cyc) | FAIL (488 cyc) | NO (pre-existing) |
+| rv64ua-p-amomaxu_w | PASS (488 cyc) | PASS (488 cyc) | NO |
+| rv64ua-p-amomaxu_d | PASS (462 cyc) | PASS (462 cyc) | NO |
+| rv64ua-p-amominu_w | PASS (488 cyc) | PASS (488 cyc) | NO |
+| rv64ua-p-amominu_d | PASS (462 cyc) | PASS (462 cyc) | NO |
+| rv64ua-p-amoxor_w | PASS (552 cyc) | PASS (552 cyc) | NO |
+| rv64ua-p-amoxor_d | PASS (472 cyc) | PASS (472 cyc) | NO |
+| rv64ua-p-amoand_w | PASS (548 cyc) | PASS (548 cyc) | NO |
+| rv64ua-p-amoand_d | PASS (554 cyc) | PASS (554 cyc) | NO |
+| rv64ua-p-amoor_w | PASS (472 cyc) | PASS (472 cyc) | NO |
+| rv64ua-p-amoor_d | PASS (472 cyc) | PASS (472 cyc) | NO |
+| rv64ua-p-lrsc | PASS (53824 cyc) | PASS (53824 cyc) | NO |
+| rv64ui-p-add | - | PASS (2006 cyc) | NO |
+| rv64ui-p-lw | - | PASS (1198 cyc) | NO |
+| rv64ui-p-sw | - | PASS (2858 cyc) | NO |
+| rv64ui-p-jal | - | PASS (503 cyc) | NO |
+
+**Zero regressions.** All pass/fail results and cycle counts are identical
+between baseline and fixed code (except `amoswap_w` which has a minor
+scheduling difference: 548->368 cycles, still PASS).
+
+### Pre-existing Failures - NOW FIXED (2026-08-09)
+
+`rv64ua-p-amomax_d` and `rv64ua-p-amomin_d` were failing on both baseline and
+fixed code with most seeds. **Root cause:** `_amo_compute_new()` in
+`sq_store_cl.py` did not sign-extend 64-bit operands before signed `min`/`max`
+comparison. For `size==8`, the `else` branch set `old_s = old` and `rs2_s = rs2`
+without sign extension, so Python's arbitrary-precision integers treated
+bit-63-set values as large positive numbers instead of negative numbers,
+making the comparison unsigned instead of signed.
+
+**Fix applied:** Added 64-bit sign extension in the `else` branch of
+`_amo_compute_new()` (same pattern as the existing `size==4` path, but with
+64-bit masks: `0xFFFFFFFFFFFFFFFF` and `0x8000000000000000`). Same fix applied
+to pyisa `runtime.atomic_rmw()` for reference consistency.
+
+**Result:** Both tests now PASS with all seeds (0, 1, 7, 42, 100). All 19
+rv64ua tests pass. Zero regressions.
+
+### L1 Fix Design Note
+
+The per-entry pending array (`pending_amo_data_ready[s.cfg_sq_size]`) was
+chosen over a single-entry buffer because the LQ completion path can fire
+`set_amo_data` from multiple sites in the same cycle:
+1. D-Cache response path (one response per cycle)
+2. Forward-hit completion path (one forward per cycle)
+
+Both paths are in LQCoreCL's `@update_once` block and can complete different
+AMOs simultaneously. A single-entry pending buffer would lose one of the two
+calls. The per-entry array indexed by `sq_idx` ensures both calls are
+independently buffered and applied in the next cycle's `@update_ff`.
+

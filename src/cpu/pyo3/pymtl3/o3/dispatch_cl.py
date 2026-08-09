@@ -745,32 +745,15 @@ class DispatchCL(Component):
                     )
                     _is_acquire = bool(getattr(_inst, "IsAcquire", False))
                     _is_release = bool(getattr(_inst, "IsRelease", False))
-                    # rv64ua: derive the AMO op from the mnemonic (matches
-                    # pyisa _mem_access_atomic check order).
+                    # rv64ua: derive the AMO op from the mnemonic (shared
+                    # utility in decode_cl.py; see TODO for RTL funct5 path).
+                    from .decode_cl import mnemonic_to_amo_op
                     _mnemonic = (
                         getattr(_inst, "mnemonic", "")
                         if _inst is not None
                         else ""
                     )
-                    _amo_op = "add"
-                    if "swap" in _mnemonic:
-                        _amo_op = "swap"
-                    elif "add" in _mnemonic:
-                        _amo_op = "add"
-                    elif "xor" in _mnemonic:
-                        _amo_op = "xor"
-                    elif "or" in _mnemonic:
-                        _amo_op = "or"
-                    elif "and" in _mnemonic:
-                        _amo_op = "and"
-                    elif "minu" in _mnemonic:
-                        _amo_op = "minu"
-                    elif "min" in _mnemonic:
-                        _amo_op = "min"
-                    elif "maxu" in _mnemonic:
-                        _amo_op = "maxu"
-                    elif "max" in _mnemonic:
-                        _amo_op = "max"
+                    _amo_op = mnemonic_to_amo_op(_mnemonic)
                     sq_idx = -1  # rv64ua: paired SQ (allocated in the store block)
                     head_seqnum = head_inst.get(
                         "ri_inst_seqnum", head_inst.get("seqnum", 0)

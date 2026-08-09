@@ -326,6 +326,38 @@ def _extract_mem_flags(machInst):
     return (True, True, True, False)  # AMO
 
 
+def mnemonic_to_amo_op(mnemonic):
+    """Derive the AMO operation from the mnemonic string.
+
+    Substring-conflict safe: swap/add/xor checked before or (amoxor contains
+    'or'), minu/maxu checked before min/max.
+
+    TODO(RTL): for RTL conversion, derive amo_op from funct5 bits [31:27]
+    instead of mnemonic strings (which are not synthesizable). The funct5
+    mapping is: 0x0=amoadd, 0x1=amoswap, 0x4=amoxor, 0x8=amoor, 0xC=amoand,
+    0x10=amomin, 0x14=amomax, 0x18=amominu, 0x1C=amomaxu.
+    """
+    if "swap" in mnemonic:
+        return "swap"
+    if "add" in mnemonic:
+        return "add"
+    if "xor" in mnemonic:
+        return "xor"
+    if "or" in mnemonic:
+        return "or"
+    if "and" in mnemonic:
+        return "and"
+    if "minu" in mnemonic:
+        return "minu"
+    if "min" in mnemonic and "minu" not in mnemonic:
+        return "min"
+    if "maxu" in mnemonic:
+        return "maxu"
+    if "max" in mnemonic and "maxu" not in mnemonic:
+        return "max"
+    return "add"
+
+
 def _extract_jal_imm(machInst):
     """Extract JAL immediate from RISC-V 32-bit instruction encoding.
 

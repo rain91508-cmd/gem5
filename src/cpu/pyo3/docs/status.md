@@ -6,13 +6,12 @@
 
 ---
 
-Last updated: 2026-08-08 (session: **rv64uc-p-rvc regression FIXED — dispatch
-no longer ORs the pyisa `IsLoad`/`IsStore` class attrs into the memory
-classification (generated metadata marks compressed-store classes
-`IsLoad=True AND IsStore=True`, allocating bogus paired LQ entries that
-drained the LQ and deadlocked dispatch). Re-run: rvc PASS@1605 det=0 /
-PASS@1617 det=1 (was TIMEOUT@20000); rv64ua-p-* 18/19 PASS (lrsc
-known-slow TIMEOUT unchanged); rv64um-p-* 13/13; block tests green.**)
+Last updated: 2026-08-09 (session: **rv64ua-p-amomax_d / amomin_d SIGNED 64-bit
+AMO comparison FIXED - _amo_compute_new() in sq_store_cl.py was not
+sign-extending 64-bit operands before signed min/max comparison. All 19
+rv64ua tests now PASS with all seeds (0,1,7,42,100). CL 5-layer review fixes
+also applied: set_amo_data pending buffer (L1), dead code removal (H3), AMO op
+derivation consolidation (H4), RTL TODO (H1).**)
 
 ## Current Focus
 
