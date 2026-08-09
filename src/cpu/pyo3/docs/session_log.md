@@ -9,6 +9,36 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-08: **rv64ua-p-lrsc RESOLVED (was "slow" — actually a 4-layer
+  deadlock chain, now fixed + merged; 19/19 PASS).** Status.md previously
+  called lrsc "a multi-iteration non-spec SC loop that is impractically
+  slow (TIMEOUT even at 200K)". Investigation proved it was NOT slow — it
+  DEADLOCKED, through four pre-existing bugs each masking the next:
+  (1) a FAILed SC completed its SQ entry without a D-Cache store →
+  store_complete never fired → SQ head wedged (test_2's legitimate SC
+  FAIL); (2) SC canWB was set at non-spec release BEFORE execution → the
+  writeback-time reservation check ran with phys_addr=0 → spurious FAIL
+  (test_3's first SC); (3) LDA-lifecycle mem-IQ entries are freed only by
+  LSQ-fired fu_real_complete, and squash paths that bypass the completion
+  site omitted it → squashed wrong-path SCs and executed-then-squashed
+  loads/AMOs leaked slots → mem IQ filled → DSP_IQ_FULL (three sub-fixes
+  incl. a ghost-identity bug where LQ/SQ insert did not clear
+  cluster_id/iq_local_id, which regressed rv64ui-p-sd); (4) residual
+  throughput churn. Merged fix set (4 files): sq_store_cl Fix A (FAILed
+  SC → pending_store_complete batch-pop), Fix B (SC check gated on
+  eff_addr_valid && data_valid), Fix 4 (SQ insert resets identity);
+  lq_core_cl Fix 4 (LQ insert resets identity); lsq_parent_cl Fix 1 (SC
+  squashed-store bypass fires fu_real_complete), Fix 2 (squash-walk fires
+  for executed-not-completed LDA), Fix 3 (execute-path complement);
+  mem_iq_cl pending-completion buffer 8→12. **lrsc now PASS@53,820 (det0)
+  / @53,827 (det1)**; the 20K-cap TIMEOUT is genuine throughput (1024
+  serialized non-spec SC iterations, loop-carried LR→SC memory dependency
+  ≈ 50 cyc/iter). New runner `run_all_rv64ua_p.sh` raises lrsc's cap to
+  60000; also fixed a pre-existing `status=PASS` grep bug in
+  run_all_rv64ui_p.sh. Full regression green: rv64ua 19/19, rv64ui 50/50,
+  rv64um 13/13, rv64uc 1/1 (rvc PASS@1617 det1), block tests. Plan:
+  `docs/superpowers/plans/2026-08-08-plan-set-lrsc-deadlock-fix.md`.
+
 - 2026-08-08: **rv64uc-p-rvc REGRESSION FIXED (dispatch memory-classification
   fix).** The A-extension (Problem 10) rewrite of `dispatch_cl.py` derived
   `_is_load`/`_is_store` by OR-ing the rename-carried flags with the pyisa

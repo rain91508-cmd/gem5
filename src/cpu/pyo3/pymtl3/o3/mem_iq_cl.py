@@ -99,7 +99,12 @@ class MemIQCL(Component):
         # ADR 0033 §9/§10/§12: completions/wakeups per cycle ≤ dispatch_width
         # (generous upper bound; in-flight completions are bounded by the
         # cluster's FU count which is ≤ dispatch_width over time).
-        s.cfg_max_pending_completions = cfg_dispatch_width
+        # rv64ua squash-fanout headroom: the LSQ squash walk (Fix 2) plus the
+        # squashed-store bypass (Fix 1) can fire fu_real_complete for up to a
+        # whole IQ's worth of squashed LDA-lifecycle entries in one cycle.
+        # Bump from cfg_dispatch_width to cfg_iq_size so the pending
+        # fu_real_completes buffer cannot overflow on squash fanout.
+        s.cfg_max_pending_completions = max(cfg_dispatch_width, cfg_iq_size)
         # Cross-cluster wakeup/nack broadcasts: sum of all clusters'
         # completion widths. dispatch_width × 2 is a generous upper bound
         # (5 clusters × ~2 completions each ≤ 10 ≤ 16).

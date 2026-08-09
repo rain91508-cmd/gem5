@@ -1131,6 +1131,20 @@ class LSQParentCL(Component):
                     idx = lq_base + local_idx
                     lq_entry = s.lq_core.state_lq[idx]
                     if lq_entry["valid"] and lq_entry["seqnum"] > squashed_num:
+                        # Refined Fix 2 (rv64ua lrsc): fire fu_real_complete at squash
+                        # time for LDA-lifecycle entries that will never complete
+                        # normally. Guard on the executed proxy cluster_id != 0
+                        # (written only by execute processing; fsm stays "idle"
+                        # between issue and translation, so it is NOT a proxy) AND
+                        # not completed (a completed entry already freed its slot at
+                        # the completion site; re-firing could deallocate a
+                        # re-occupied slot).
+                        if lq_entry.get("cluster_id", 0) != 0 and not lq_entry.get(
+                            "completed", False
+                        ):
+                            s.fu_real_complete(
+                                lq_entry["cluster_id"], lq_entry["iq_local_id"]
+                            )
                         s.lq_squash_entry(idx)
                     if local_idx == s.lq_core.state_lq_head[stid]:
                         break
@@ -1147,6 +1161,23 @@ class LSQParentCL(Component):
                         and sq_entry["seqnum"] > squashed_num
                         and not sq_entry["canWB"]
                     ):
+                        # Refined Fix 2 (rv64ua lrsc): a squashed SC/AMO's
+                        # LDA-lifecycle mem-IQ entry is freed only by
+                        # fu_real_complete (ADR 0033 §9), normally fired at SC result
+                        # writeback / AMO completion — never reached here. Fire when
+                        # the executed proxy cluster_id != 0 (STA identity written;
+                        # fsm is NOT a proxy — it stays "idle" until translation)
+                        # AND not completed (completed entries already freed their
+                        # slot at the completion site; re-firing could deallocate a
+                        # re-occupied slot).
+                        if (
+                            (sq_entry.get("is_sc") or sq_entry.get("is_atomic"))
+                            and sq_entry.get("cluster_id", 0) != 0
+                            and not sq_entry.get("completed", False)
+                        ):
+                            s.fu_real_complete(
+                                sq_entry["cluster_id"], sq_entry["iq_local_id"]
+                            )
                         s.sq_squash_entry(idx)
                     if local_idx == s.sq_store.state_store_head[stid]:
                         break
@@ -1521,6 +1552,18 @@ class LSQParentCL(Component):
                     # call).  Persisted here so LQCoreCL completion sites can
                     # fire fu_real_complete(cluster_id, iq_local_id) for LDA.
                     entry = s.lq_core.state_lq[lq_idx]
+                    # Fix 3 (rv64ua lrsc): the squash walk runs before execute
+                    # processing writes cluster_id on the LQ entry (same-cycle
+                    # squash) — its walk-time fire is impossible. Complement: if
+                    # the target LQ entry is already invalid (squashed) when
+                    # execute processing arrives, fire fu_real_complete from the
+                    # slot identity and skip the DTLB request.
+                    if not entry["valid"]:
+                        s.fu_real_complete(
+                            slot["cluster_id"], slot["iq_local_id"]
+                        )
+                        slot["processed"] = True
+                        continue  # skip DTLB translate_req for the squashed load
                     entry["vaddr"] = (
                         vaddr  # C3: persist vaddr for re-translation
                     )
@@ -1617,6 +1660,22 @@ class LSQParentCL(Component):
                         )
                     )
                     s.sq_store.state_sq[sq_idx]["completed"] = True
+                    # Fix 1 (rv64ua lrsc): a squashed SC's LDA-lifecycle mem-IQ entry is
+                    # freed only by fu_real_complete (ADR 0033 §9), which normally fires at
+                    # SC writeback — never reached for a squashed SC (the bypass skips the
+                    # D-Cache store). Fire it here so the mem-IQ slot does not leak. The
+                    # discriminator is sq_entry["is_sc"] (insert-time, survives the bypass;
+                    # the bypass skips the ADDR processing that would write the SQ entry's
+                    # cluster_id/iq_local_id, which stay 0) AND store_uop=="ADDR" (the SC's
+                    # paired STD slot has no cluster/iq identity and already deallocated at
+                    # issue). Slot values are the identity source.
+                    if (
+                        s.sq_store.state_sq[sq_idx]["is_sc"]
+                        and slot.get("store_uop") == "ADDR"
+                    ):
+                        s.fu_real_complete(
+                            slot["cluster_id"], slot["iq_local_id"]
+                        )
                     slot["processed"] = True
                 elif _is_store_barred(store_seqnum):
                     pass  # barred — leave slot for next cycle
@@ -1629,6 +1688,27 @@ class LSQParentCL(Component):
                     )  # ADR 0027: "ADDR" or "DATA"
 
                     sq_entry = s.sq_store.state_sq[sq_idx]
+                    # Fix 3 (rv64ua lrsc): store-side complement of the LQ leg — an
+                    # SC/AMO squashed between issue and STA processing has cl=0 at
+                    # walk time, so its LDA-lifecycle mem-IQ slot is live and leaks
+                    # unless freed here. If the target SQ entry is already invalid
+                    # (squashed) at STA processing time, fire fu_real_complete from
+                    # the slot identity and skip the DTLB request. The fire is gated
+                    # on is_sc/is_atomic + store_uop=="ADDR" (the SC/AMO identity is
+                    # carried on the slot; a plain STA was deallocated at issue and
+                    # must never fire into a possibly re-occupied slot) plus a
+                    # cluster_id != 0 sanity guard on the slot identity.
+                    if not sq_entry["valid"]:
+                        if (
+                            (sq_entry.get("is_sc") or sq_entry.get("is_atomic"))
+                            and slot.get("store_uop") == "ADDR"
+                            and slot.get("cluster_id", 0) != 0
+                        ):
+                            s.fu_real_complete(
+                                slot["cluster_id"], slot["iq_local_id"]
+                            )
+                        slot["processed"] = True
+                        continue  # skip DTLB for the squashed store
                     # ADR 0028: inst_list_idx removed (fu_or_lsq_done_idx eliminated).
                     # ADR 0027: STA sets vaddr + triggers DTLB; STD sets data.
                     # The legacy None (unified) branch is REMOVED.

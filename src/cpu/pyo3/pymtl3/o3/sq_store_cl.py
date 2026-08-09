@@ -1059,6 +1059,14 @@ class SQStoreCL(Component):
                 entry["canWB"] = False
                 entry["completed"] = False
                 entry["fsm"] = "idle"
+                # Fix 4 (rv64ua lrsc): reset the execute-time mem-IQ identity on
+                # insert (entry reuse safety). cluster_id/iq_local_id are written
+                # ONLY by the STA processing path (lsq_parent_cl.py ~1793); a
+                # re-allocated entry otherwise carries the PREVIOUS occupant's
+                # identity and the squash-walk fu_real_complete fire (Fix 2, SQ
+                # leg) could target a ghost identity.
+                entry["cluster_id"] = 0
+                entry["iq_local_id"] = 0
                 # ADR 0027: data_valid is NOT reset here — it is an execute-time
                 # field owned by the STD handler (parent.up_process), same as
                 # store_data/vaddr.  Resetting it here would overwrite the STD
@@ -1501,6 +1509,14 @@ class SQStoreCL(Component):
                 # explicitly so a schedule reordering can never write rs2.
                 if entry["is_atomic"] and not entry["amo_data_ready"]:
                     continue  # retry next cycle
+                # Fix B (rv64ua lrsc): gate the SC reservation check on execution.
+                # canWB is set at non-spec release (lsq_parent_cl.py:1172) BEFORE the
+                # SC's STA/DTLB/set_phys_addr complete; checking with phys_addr=0
+                # spuriously FAILs the cache-line match. Mirror the AMO amo_data_ready
+                # gate above: wait until EA+PA (eff_addr_valid) and store data (data_valid)
+                # are ready, then re-check next cycle.
+                if entry["is_sc"] and not (entry["eff_addr_valid"] and entry["data_valid"]):
+                    continue  # do not advance WBIt — retry next cycle
                 # SC reservation check (Spec §3.9) — per-thread.
                 # rv64ua: the reservation only counts if (1) valid, (2) its
                 # cache line matches the SC's address, and (3) set by an LR that
@@ -1550,6 +1566,15 @@ class SQStoreCL(Component):
                     entry["completed"] = True
                     entry["committed"] = True
                     entry["fsm"] = "committed"
+                    # Fix A (rv64ua lrsc): a FAILed SC issues no D-Cache store, so
+                    # store_complete never fires and the SQ head would wedge. Trigger the
+                    # existing store-complete batch-pop (up_clear) so the completed FAILed
+                    # SC is retired exactly like a popped entry. Do NOT fire
+                    # store_complete_notify (no memory was written) and do NOT clear
+                    # storeInFlight (no store was issued) — those are separate pending flags
+                    # not set here.
+                    s.pending_store_complete = True
+                    s.pending_store_complete_tid = tid
                     s.next_storeWBIt[tid] = (
                         local_wb_it + 1
                     ) % s.cfg_sq_per_thread

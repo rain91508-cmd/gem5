@@ -43,7 +43,7 @@ Both are clean for the suites below.
 | rv64ui-p-* (50) | 50/50 PASS | fixed-seed det=0+det=1; **500/500** across all 50 × PERM_SEED 0-9. `fence_i` needs 6463 cyc — TIMEOUTs at run_all's 5000-cyc cap only (pre-existing; PASSes @20000). |
 | rv64um-p-* (13) | 13/13 PASS | Problem 8 (M-extension). PASS det=1 + all PERM_SEED 0-9. |
 | rv64uc-p-* (1) | 1/1 PASS | Problem 9 (C-extension). **2026-08-08 regression FIXED**: `rvc` PASS@1605 (det=0) / PASS@1617 (det=1), matching the pre-regression baseline. Root cause: A-extension dispatch OR'd pyisa `IsLoad`/`IsStore` class attrs into the memory classification; the generated metadata marks every compressed-store class (`C_sw`/`C_sd`/`C_swsp`/`C_sdsp`) `IsLoad=True AND IsStore=True`, so each C-store allocated a bogus paired LQ entry, drained the 32-entry LQ, blocked dispatch, and deadlocked. Fix: dispatch classifies LQ/SQ allocation strictly from rename-carried flags; the pyisa object is consulted only for AMO/LR/SC-only details. See `docs/superpowers/plans/2026-08-08-plan-set-rvc-regression-fix.md`. |
-| rv64ua-p-* (19) | 18/19 PASS | Problem 10 (A-extension, uncommitted w/tree). AMO 18/18 PASS; `rv64ua-p-lrsc` TIMEOUT@20000 — documented multi-iteration non-spec SC loop is impractically slow (TIMEOUT even at 200K). |
+| rv64ua-p-* (19) | 19/19 PASS | Problem 10 (A-extension, committed `5729807d49`). AMO 18/18; **`rv64ua-p-lrsc` FIXED (2026-08-08): PASS@53,820 cyc (det=0) / @53,827 (det=1)** — was a 4-layer deadlock chain, now functionally correct. Runner `run_all_rv64ua_p.sh` raises lrsc's cap to 60000 (genuine throughput: 1024 serialized non-spec SC iterations). See the open issue + plan `2026-08-08-plan-set-lrsc-deadlock-fix.md`. |
 
 ### Block-level unit tests (canonical, PYMTL3_SEED=0)
 
@@ -127,9 +127,23 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
   pyisa consulted only for 0x2F AMO/LR/SC details). rvc PASS@1605/1617,
   all suites green. See Test Status rv64uc row + the regression-fix plan.
 
-- **HIGH (next task) — rv64ua / A-extension:** implemented (18/19; `lrsc`
-  known-slow TIMEOUT). Resolve `rv64ua-p-lrsc` multi-iteration SC loop
-  performance, or accept + document the TIMEOUT. See Test Status rv64ua row.
+- **RESOLVED — rv64ua-p-lrsc (2026-08-08): merged + 19/19 PASS.** The lrsc
+  TIMEOUT was a **4-layer pre-existing deadlock chain**, NOT slowness: (1)
+  FAILed SC wedged the SQ head; (2) SC reservation check raced execution
+  (phys_addr=0 spurious FAIL); (3) LDA-lifecycle mem-IQ slots leaked on
+  squash (wrong-path SCs + executed-then-squashed loads/AMOs — incl. a
+  ghost-identity bug that regressed rv64ui-p-sd); (4) squashed SC/STD
+  wakeups. Merged fix set (4 files): sq_store_cl Fix A (FAILed SC →
+  store_complete batch-pop), Fix B (SC check gated on eff_addr_valid &&
+  data_valid), Fix 4 (SQ insert resets identity); lq_core_cl Fix 4 (LQ
+  insert resets identity); lsq_parent_cl Fix 1 (SC bypass fires
+  fu_real_complete), Fix 2 (squash-walk fires for executed-not-completed
+  LDA), Fix 3 (execute-path complement); mem_iq_cl buffer 8→12. **lrsc now
+  PASS@53,820 (det0) / @53,827 (det1)** — the 20K-cap TIMEOUT is genuine
+  throughput (1024 serialized non-spec SC iterations). New runner
+  `run_all_rv64ua_p.sh` raises lrsc's cap to 60000. Full regression green:
+  rv64ua 19/19, rv64ui 50/50, rv64um 13/13, rv64uc 1/1, block tests.
+  Plan: `docs/superpowers/plans/2026-08-08-plan-set-lrsc-deadlock-fix.md`.
 
 - **LOW — Problem 1 CSR-trap follow-up:** `csrwi mnstatus` converges with
   Spike via silent no-op (fall-through PC = mtvec), NOT via an

@@ -63,15 +63,15 @@ for name in "${TESTS[@]}"; do
     printf "%-25s TIMEOUT (%ds)\n" "$name" "$el"
     NTIME=$((NTIME+1))
     TIME_LIST+=("$name")
-  elif echo "$out" | grep -q " PASS$"; then
+  elif echo "$out" | grep -q "status=PASS"; then
     printf "%-25s PASS (%ds)\n" "$name" "$el"
     NPASS=$((NPASS+1))
     PASS_LIST+=("$name")
-  elif echo "$out" | grep -q " TIMEOUT"; then
+  elif echo "$out" | grep -q "status=TIMEOUT"; then
     printf "%-25s TIMEOUT (%ds)\n" "$name" "$el"
     NTIME=$((NTIME+1))
     TIME_LIST+=("$name")
-  elif echo "$out" | grep -q " ERROR"; then
+  elif echo "$out" | grep -q "status=ERROR"; then
     printf "%-25s ERROR (%ds): %s\n" "$name" "$el" "$out"
     NERR=$((NERR+1))
     FAIL_LIST+=("$name (error)")

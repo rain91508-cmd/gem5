@@ -918,6 +918,15 @@ class LQCoreCL(Component):
                 entry["sq_idx"] = s.pending_insert_sq_idx  # rv64ua
                 entry["eff_addr_valid"] = False
                 entry["completed"] = False
+                # Fix 4 (rv64ua lrsc): reset the execute-time mem-IQ identity on
+                # insert (entry reuse safety). cluster_id/iq_local_id are written
+                # ONLY by execute processing (lsq_parent_cl.py ~1626), so a
+                # re-allocated entry otherwise carries the PREVIOUS occupant's
+                # identity; the squash-walk fu_real_complete fire (Fix 2) would
+                # then hit a ghost identity and dealloc an unrelated live mem-IQ
+                # slot (rv64ui-p-sd regression).
+                entry["cluster_id"] = 0
+                entry["iq_local_id"] = 0
                 entry["sq_head"] = s.pending_insert_sq_head
                 entry["data"] = 0
                 entry["pc"] = s.pending_insert_pc
