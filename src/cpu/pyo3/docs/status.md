@@ -6,26 +6,42 @@
 
 ---
 
-Last updated: 2026-08-09 (session: **rv64ua-p-amomax_d / amomin_d SIGNED 64-bit
-AMO comparison FIXED - _amo_compute_new() in sq_store_cl.py was not
-sign-extending 64-bit operands before signed min/max comparison. All 19
-rv64ua tests now PASS with all seeds (0,1,7,42,100). CL 5-layer review fixes
-also applied: set_amo_data pending buffer (L1), dead code removal (H3), AMO op
-derivation consolidation (H4), RTL TODO (H1).**)
+Last updated: 2026-08-10 (session: **D9 committed (bdcb75dd93) — fflags
+renamable, fcmp PASS, 11/23.**) Commits: `9debb2ddf9` (5 mechs + D8/D3 +
+uimm), `c7b5e8759f` (D4 load-wakeup race), `bdcb75dd93` (D9 fflags-rename).
+**PASS (11/23):** fcmp×2, ldst×2, move×2, recoding×2, structural, ud-fclass,
+uf-fcvt (full ELF regression + block tests green). **FAIL (10):** fadd×2,
+fmadd×2, fmin×2 (D3-fflags-completeness / fmin-NaN — separate scopes),
+fdiv×2 (fsqrt NX gap), ud-fcvt(21), ud-fcvt_w(5). **ERROR (2):** uf-fclass,
+uf-fcvt_w. D9 eliminated the fflags WAR hazard architecturally (ADR 0007:
+REG_CLASS_FFLAGS=7, physical fflags SRAM in CSRFile 2R+2W, OR at FUPool,
+commit→CSRFile).
+2026-08-09 dispatch never ran — all 5 `sa-fp-*-pymtl3/` copies were
+byte-identical to canonical, no plan-set doc exists. Re-dispatched 5
+analyzers (fp-ifc, fp-div, fp-fcmp, fp-ldst, fp-move) on the SAME shared
+copies. **fp-div returned**: crash is raw `fs1/fs2` Python float division
+in generated `Fdiv_s.compute()` — but the zero divisor is SPURIOUS
+(`flw` base `a0=0` because `mret`/`auipc a0`/`addi a0` never issue —
+`DSP_IQ_FULL cluster=2` upstream operand-delivery stall, shared by
+fcmp/ldst). Proposed: wire `f32_div`/`f64_div` IEEE-754 helpers into
+`decoder.isa`/`isa_header.py`. Flags: spec silent on fflags accumulation;
+task's "fdiv has div-by-zero case" assumption FALSE. Waiting on fp-ifc,
+fp-fcmp, fp-ldst, fp-move.)**)
 
 ## Current Focus
 
-**Problem 10 (rv64ua / A-extension) — Phase: implementation (mechanism landed,
-merged to canonical pymtl3).** The full A-extension chain is implemented:
-pyisa metadata (IsLoad/IsStore/IsAtomic/IsSC/IsLR + per-instance aq/rl via
-`amo.isa` + regen), decode-carried (F)-fields, dispatch LQ+SQ pair allocation
-(store-first so the LQ carries its paired sq_idx), mem-IQ AMO/SC entry types +
-paired-STD wakeup propagation, FUPool LSU_ATOMIC/LSU_LR_SC operand builders +
-AMO dual (load+store) completion, LSQ RMW at AMO LQ completion (set_amo_data),
-SC non-spec + canWB-at-execute + result 0/1 writeback + IQ/scoreboard wakeup,
-program-order + address-aware LR/SC reservation, Tier-2 aq/rl via extended
-ADR 0029 fence-barrier scans, and a FIFO VA-probe harness fix. Plan-set:
-`docs/superpowers/plans/2026-08-08-plan-set-rv64ua-a-extension.md`.
+**FP (rv64uf-p-* / rv64ud-p-*) — Phase: Phase 1 analysis (5 analyzers
+dispatched on per-problem copies).** Goal: pass all 11 rv64uf-p-* + 12
+rv64ud-p-* tests. Baseline (det=0, PYMTL3_SEED=0, PYTHONHASHSEED=0,
+max-cycles 5000): 0/23 PASS. The FP pipeline scaffolding exists
+(float_iq_cl.py, read_operand_float_cl.py, FUPool FPU_* operand builders +
+categories, phys-reg-file float arrays, pyisa Fpu* dataclasses/executor) but
+was never validated. 5 problems dispatched: **fp-ifc** (FpuRIOperands `imm`
+TypeError — blocks 19 tests), **fp-div** (ZeroDivisionError), **fp-fcmp**
+(FAIL exit=5 = test_num 2), **fp-ldst** (FAIL exit=5 = test_num 2), **fp-move**
+(FAIL exit=7 = test_num 3; ud-move's TypeError belongs to fp-ifc). Gold traces
+generated for all 5 targets. Plan-set pending analyzer reports +
+grill-with-docs gate.
 
 ## Test Status
 
@@ -43,6 +59,8 @@ Both are clean for the suites below.
 | rv64um-p-* (13) | 13/13 PASS | Problem 8 (M-extension). PASS det=1 + all PERM_SEED 0-9. |
 | rv64uc-p-* (1) | 1/1 PASS | Problem 9 (C-extension). **2026-08-08 regression FIXED**: `rvc` PASS@1605 (det=0) / PASS@1617 (det=1), matching the pre-regression baseline. Root cause: A-extension dispatch OR'd pyisa `IsLoad`/`IsStore` class attrs into the memory classification; the generated metadata marks every compressed-store class (`C_sw`/`C_sd`/`C_swsp`/`C_sdsp`) `IsLoad=True AND IsStore=True`, so each C-store allocated a bogus paired LQ entry, drained the 32-entry LQ, blocked dispatch, and deadlocked. Fix: dispatch classifies LQ/SQ allocation strictly from rename-carried flags; the pyisa object is consulted only for AMO/LR/SC-only details. See `docs/superpowers/plans/2026-08-08-plan-set-rvc-regression-fix.md`. |
 | rv64ua-p-* (19) | 19/19 PASS | Problem 10 (A-extension, committed `5729807d49`). AMO 18/18; **`rv64ua-p-lrsc` FIXED (2026-08-08): PASS@53,820 cyc (det=0) / @53,827 (det=1)** — was a 4-layer deadlock chain, now functionally correct. Runner `run_all_rv64ua_p.sh` raises lrsc's cap to 60000 (genuine throughput: 1024 serialized non-spec SC iterations). See the open issue + plan `2026-08-08-plan-set-lrsc-deadlock-fix.md`. |
+| rv64uf-p-* (11) | 0/11 PASS | **FP feature, baseline 2026-08-09 (det=0, seed=0):** fcmp/ldst FAIL exit=5, move FAIL exit=7, fdiv ERROR (ZeroDivisionError), rest ERROR (FpuRIOperands `imm` TypeError). Phase 1 analysis in progress. |
+| rv64ud-p-* (12) | 0/12 PASS | **FP feature, baseline 2026-08-09:** same pattern as rv64uf (fdiv ERROR, fcmp/ldst FAIL exit=5, all others ERROR incl. move — move.ud ERROR vs move.uf FAIL). Phase 1 analysis in progress. |
 
 ### Block-level unit tests (canonical, PYMTL3_SEED=0)
 
