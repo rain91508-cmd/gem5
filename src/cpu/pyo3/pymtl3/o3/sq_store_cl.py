@@ -27,8 +27,10 @@ from pymtl3 import (
     update_once,
 )
 
+from .interfaces.fu_complete_ifc import (
+    LSQExecuteRespBundle,  # rv64ua SC result
+)
 from .interfaces.lsq_dcache_ifc import StoreToDCacheReq
-from .interfaces.fu_complete_ifc import LSQExecuteRespBundle  # rv64ua SC result
 from .params import O3Params as P
 
 
@@ -390,7 +392,9 @@ class SQStoreCL(Component):
         s.pending_set_reservation = False
         s.pending_set_reservation_addr = 0
         s.pending_set_reservation_tid = 0
-        s.pending_set_reservation_pc = 0  # rv64ua: LR's PC (program-order check)
+        s.pending_set_reservation_pc = (
+            0  # rv64ua: LR's PC (program-order check)
+        )
         s.pending_commit_stores = False
         s.pending_commit_stores_youngest = 0
         s.pending_commit_stores_tid = 0
@@ -476,7 +480,9 @@ class SQStoreCL(Component):
         # rv64ua: SC/AMO completion outputs — mirror the LQCore pattern so the
         # SQStore can write the SC result (0/1) to WriteBack and fire the IQ
         # dealloc + scoreboard wakeup for the SC's dest (SC write dependency).
-        s.lsq_execute_resp = CallerIfcCL(Type=object)  # @export LSQExecuteRespBundle
+        s.lsq_execute_resp = CallerIfcCL(
+            Type=object
+        )  # @export LSQExecuteRespBundle
         s.fu_real_complete = CallerIfcCL()  # @export (cluster_id, iq_local_id)
         s.sb_setReg = CallerIfcCL()  # @export (dest_phys_reg)
 
@@ -640,6 +646,20 @@ class SQStoreCL(Component):
                         if entry["fsm"] == "waiting_data":
                             found_waiting_data = True
                             waiting_sq_idx = idx
+                            break
+                        # VALIDATION-FIX (fp-ldst): a COMPLETED normal store
+                        # (D-Cache writeback ack'd, data in D-Cache) must NOT
+                        # re-stall a PARTIAL-overlapping load. The one-shot
+                        # store_complete_notify un-stall re-runs the load's
+                        # Stage B in the same cycle the store completes, but
+                        # the SQ entry is not popped until @update_ff — without
+                        # this, forward_query returns partial again, the load
+                        # re-stalls on the same seqnum, and no second notify
+                        # ever fires (livelock).  Break the scan so the load
+                        # proceeds to Stage C (D-Cache holds the store's data).
+                        if entry["completed"] and not (
+                            req_s >= st_s and req_e <= st_e
+                        ):
                             break
                         # Atomic stores: no forward, stall + replay (Spec §3.3)
                         if entry["is_atomic"]:
@@ -954,13 +974,11 @@ class SQStoreCL(Component):
                         # amo_data_ready. Per-entry (not single-slot) so
                         # multiple AMOs completing same cycle don't collide.
                         s.pending_amo_data_ready[sq_idx] = True
-                        s.pending_amo_data_new_val[sq_idx] = (
-                            _amo_compute_new(
-                                old_val,
-                                entry["store_data"],
-                                entry["amo_op"],
-                                entry["size"],
-                            )
+                        s.pending_amo_data_new_val[sq_idx] = _amo_compute_new(
+                            old_val,
+                            entry["store_data"],
+                            entry["amo_op"],
+                            entry["size"],
                         )
 
             return method
@@ -1092,7 +1110,9 @@ class SQStoreCL(Component):
                 # (populate_lfst fires at dispatch from the parent, not at
                 # fsm='executed' from SQStoreCL).
                 entry["ssid"] = s.pending_insert_ssid
-                entry["dest_phys_reg"] = s.pending_insert_dest_phys_reg  # rv64ua SC
+                entry["dest_phys_reg"] = (
+                    s.pending_insert_dest_phys_reg
+                )  # rv64ua SC
                 entry["amo_op"] = s.pending_insert_amo_op  # rv64ua
                 entry["execute_resp_notified"] = False  # reset on reuse
                 s.pending_insert_tail = (
@@ -1510,7 +1530,9 @@ class SQStoreCL(Component):
                 # spuriously FAILs the cache-line match. Mirror the AMO amo_data_ready
                 # gate above: wait until EA+PA (eff_addr_valid) and store data (data_valid)
                 # are ready, then re-check next cycle.
-                if entry["is_sc"] and not (entry["eff_addr_valid"] and entry["data_valid"]):
+                if entry["is_sc"] and not (
+                    entry["eff_addr_valid"] and entry["data_valid"]
+                ):
                     continue  # do not advance WBIt — retry next cycle
                 # SC reservation check (Spec §3.9) — per-thread.
                 # rv64ua: the reservation only counts if (1) valid, (2) its
@@ -1984,7 +2006,9 @@ class SQStoreCL(Component):
                 s.pending_insert_ssid = 0
                 s.pending_insert_dest_phys_reg = 0  # rv64ua SC
                 s.pending_insert_amo_op = ""  # rv64ua
-                s.pending_amo_data_ready = [False] * s.cfg_sq_size  # rv64ua (L1 fix)
+                s.pending_amo_data_ready = [
+                    False
+                ] * s.cfg_sq_size  # rv64ua (L1 fix)
                 s.pending_amo_data_new_val = [0] * s.cfg_sq_size
                 s.pending_insert_processed = False
                 s.pending_set_phys_addr_processed = False
@@ -2090,9 +2114,9 @@ class SQStoreCL(Component):
                     if s.pending_amo_data_ready[_idx]:
                         entry = s.state_sq[_idx]
                         if entry["valid"]:
-                            entry["store_data"] = (
-                                s.pending_amo_data_new_val[_idx]
-                            )
+                            entry["store_data"] = s.pending_amo_data_new_val[
+                                _idx
+                            ]
                             entry["amo_data_ready"] = True
                         s.pending_amo_data_ready[_idx] = False
                 # Process commit_stores (Spec §3.5) — set canWB for entries with seqnum <= youngest
@@ -2189,12 +2213,8 @@ class SQStoreCL(Component):
                 if s.pending_clear_reservation:
                     clr_tid = s.pending_clear_reservation_tid
                     if s.state_reservation_valid[clr_tid]:
-                        clr_line = (
-                            s.pending_clear_reservation_addr & ~0x3F
-                        )
-                        resv_line = (
-                            s.state_reservation_addr[clr_tid] & ~0x3F
-                        )
+                        clr_line = s.pending_clear_reservation_addr & ~0x3F
+                        resv_line = s.state_reservation_addr[clr_tid] & ~0x3F
                         if clr_line == resv_line:
                             s.state_reservation_valid[clr_tid] = False
                     s.pending_clear_reservation = False

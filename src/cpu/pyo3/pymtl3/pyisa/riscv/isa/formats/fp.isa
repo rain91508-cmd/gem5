@@ -128,9 +128,13 @@ class %(class_name)s(Instruction):
         # Read from operand dataclass
 %(phased_op_rd)s
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 %(phased_code)s
         # Construct and return result dataclass
-        return %(result_class)s(%(phased_op_wb)s)
+        return %(result_class)s(%(phased_op_wb)s, flags=flags)
 
 }};
 

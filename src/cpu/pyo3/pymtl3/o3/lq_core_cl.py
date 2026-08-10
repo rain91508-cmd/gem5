@@ -54,6 +54,25 @@ def _sext_load_data(data, size, is_signed):
     return result
 
 
+def _finalize_load_data(data, size, is_signed, dest_flat_index):
+    """Form the architectural value a load writes to its destination.
+
+    Applies integer sign/zero-extension via _sext_load_data, then RISC-V
+    float-load NaN-boxing: flw loads 32 bits into an FLEN=64 float register
+    and NaN-boxes the result (high 32 bits set to all 1s).  The destination
+    physical-register flat index identifies the class: flat indices in
+    [FlatIndexBase_Float, FlatIndexBase_Vec) are float regs.  This restores
+    correct flw/fsd round-trips (fsd stores the full NaN-boxed 64-bit
+    value; Spike gold trace: flw f1 -> 0xffffffff40000000).
+    """
+    val = _sext_load_data(data, size, is_signed)
+    if size == 4 and (
+        P.FlatIndexBase_Float <= dest_flat_index < P.FlatIndexBase_Vec
+    ):
+        val |= 0xFFFFFFFF00000000
+    return val & 0xFFFFFFFFFFFFFFFF
+
+
 class LQCoreCL(Component):
     """LQ Core sub-block: LQ entries + violation detector + forwarding trigger."""
 
@@ -1036,10 +1055,11 @@ class LQCoreCL(Component):
                                 LSQExecuteRespBundle.create_load(
                                     entry["seqnum"],
                                     entry["tid"],
-                                    _sext_load_data(
+                                    _finalize_load_data(
                                         merged_data,
                                         entry["size"],
                                         entry["is_signed"],
+                                        entry["dest_phys_reg"],
                                     ),
                                     merged_fault,
                                     entry["dest_phys_reg"],
@@ -1066,9 +1086,7 @@ class LQCoreCL(Component):
                             # in the paired SQ (set_amo_data).  The LR-reservation
                             # clear is moved to the AMO SQ's COMMITTED writeback.
                             if entry.get("is_atomic"):
-                                s.set_amo_data(
-                                    entry["sq_idx"], entry["data"]
-                                )
+                                s.set_amo_data(entry["sq_idx"], entry["data"])
                     s.pending_dcache_resp_processed = True
                 elif lq_idx < s.cfg_lq_size and s.next_lq_A[lq_idx]["valid"]:
                     entry = s.next_lq_A[lq_idx]
@@ -1103,10 +1121,11 @@ class LQCoreCL(Component):
                                 LSQExecuteRespBundle.create_load(
                                     entry["seqnum"],
                                     entry["tid"],
-                                    _sext_load_data(
+                                    _finalize_load_data(
                                         merged_data,
                                         entry["size"],
                                         entry["is_signed"],
+                                        entry["dest_phys_reg"],
                                     ),
                                     merged_fault,
                                     entry["dest_phys_reg"],
@@ -1131,9 +1150,7 @@ class LQCoreCL(Component):
                             # in the paired SQ (set_amo_data).  The LR-reservation
                             # clear is moved to the AMO SQ's COMMITTED writeback.
                             if entry.get("is_atomic"):
-                                s.set_amo_data(
-                                    entry["sq_idx"], entry["data"]
-                                )
+                                s.set_amo_data(entry["sq_idx"], entry["data"])
                         s.pending_dcache_resp_processed = True
                     else:
                         # Non-split load response.
@@ -1160,10 +1177,11 @@ class LQCoreCL(Component):
                                 LSQExecuteRespBundle.create_load(
                                     entry["seqnum"],
                                     entry["tid"],
-                                    _sext_load_data(
+                                    _finalize_load_data(
                                         s.pending_dcache_resp_data,
                                         entry["size"],
                                         entry["is_signed"],
+                                        entry["dest_phys_reg"],
                                     ),
                                     s.pending_dcache_resp_fault,
                                     entry["dest_phys_reg"],
@@ -1188,9 +1206,7 @@ class LQCoreCL(Component):
                             # in the paired SQ (set_amo_data).  The LR-reservation
                             # clear is moved to the AMO SQ's COMMITTED writeback.
                             if entry.get("is_atomic"):
-                                s.set_amo_data(
-                                    entry["sq_idx"], entry["data"]
-                                )
+                                s.set_amo_data(entry["sq_idx"], entry["data"])
                             # Load-on-load violation scan (ADR 0016) — when a
                             # younger load completes, scan OLDER LQ entries
                             # (same thread, from lq_head to this tag exclusive)
@@ -1846,10 +1862,11 @@ class LQCoreCL(Component):
                         LSQExecuteRespBundle.create_load(
                             seqnum,
                             entry["tid"],
-                            _sext_load_data(
+                            _finalize_load_data(
                                 fwd_data,
                                 entry["size"],
                                 entry["is_signed"],
+                                entry["dest_phys_reg"],
                             ),
                             0,
                             entry["dest_phys_reg"],

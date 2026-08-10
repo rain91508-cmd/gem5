@@ -15,16 +15,12 @@ from .phase_dataclasses import (  # Operand dataclasses; Result dataclasses; Ext
     ExtractedResult,
     FpuCompareOperands,
     FpuCompareResult,
-    FpuFcvtLdOperands,
-    FpuFcvtLdResult,
     FpuFliOperands,
     FpuFliResult,
     FpuFloatToIntOperands,
     FpuFloatToIntResult,
     FpuFMAOperands,
     FpuFMAResult,
-    FpuFmvpDxOperands,
-    FpuFmvpDxResult,
     FpuIntToFloatOperands,
     FpuIntToFloatResult,
     FpuRIOperands,
@@ -290,6 +286,15 @@ def _read_fpu_float_to_int(inst, xc):
 def _read_fpu_int_to_float(inst, xc):
     return FpuIntToFloatOperands(
         src_val_0=xc.get_int_reg(inst.get_src_reg_idx(0)),
+    )
+
+
+def _read_fpu_fli(inst, xc):
+    # FLI has no source registers (0 srcs, 1 float dst). The compute()
+    # body is self-contained (indexes the fli immediate table via
+    # self.machInst), so the operands dataclass is a placeholder only.
+    return FpuFliOperands(
+        imm=getattr(inst, "imm", 0),
     )
 
 
@@ -959,6 +964,7 @@ _PHASE_A_DISPATCH = {
     "FPU_COMPARE": _read_fpu_compare,
     "FPU_FLOAT_TO_INT": _read_fpu_float_to_int,
     "FPU_INT_TO_FLOAT": _read_fpu_int_to_float,
+    "FPU_FLI": _read_fpu_fli,
     "BRANCH": _read_branch,
     "JUMP_JAL": _read_jump_jal,
     "JUMP_JALR": _read_jump_jalr,
@@ -1010,6 +1016,7 @@ _PHASE_C_DISPATCH = {
     "FPU_COMPARE": _write_int_1d,
     "FPU_FLOAT_TO_INT": _write_int_1d,
     "FPU_INT_TO_FLOAT": _write_float_1d,
+    "FPU_FLI": _write_float_1d,
     "BRANCH": _write_branch,
     "JUMP_JAL": _write_jump_jal,
     "JUMP_JALR": _write_jump_jalr,
@@ -1059,6 +1066,7 @@ _PHASED_COMPATIBLE_CATEGORIES = {
     "FPU_COMPARE",
     "FPU_FLOAT_TO_INT",
     "FPU_INT_TO_FLOAT",
+    "FPU_FLI",
     "LSU_INT_LOAD",
     "LSU_INT_STORE",
     "LSU_FLOAT_LOAD",
@@ -1165,8 +1173,12 @@ def _extract_lsu_lr_sc(result):
 
 
 def _extract_fpu_rr(result):
+    # D3: forward IEEE-754 exception flags (NV/DZ/OF/UF/NX) from the Fpu*
+    # Result dataclass to ExtractedResult so FUPool can stamp the completion
+    # bundle and WriteBack can OR-accrue into fcsr.fflags.
     return ExtractedResult(
         dest_vals=[result.result_0],
+        flags=getattr(result, "flags", 0),
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
@@ -1175,6 +1187,7 @@ def _extract_fpu_rr(result):
 def _extract_fpu_ri(result):
     return ExtractedResult(
         dest_vals=[result.result_0],
+        flags=getattr(result, "flags", 0),
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
@@ -1183,6 +1196,7 @@ def _extract_fpu_ri(result):
 def _extract_fpu_fma(result):
     return ExtractedResult(
         dest_vals=[result.result_0],
+        flags=getattr(result, "flags", 0),
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
@@ -1191,6 +1205,7 @@ def _extract_fpu_fma(result):
 def _extract_fpu_compare(result):
     return ExtractedResult(
         dest_vals=[result.result_0],
+        flags=getattr(result, "flags", 0),
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
@@ -1199,6 +1214,7 @@ def _extract_fpu_compare(result):
 def _extract_fpu_float_to_int(result):
     return ExtractedResult(
         dest_vals=[result.result_0],
+        flags=getattr(result, "flags", 0),
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
@@ -1207,6 +1223,16 @@ def _extract_fpu_float_to_int(result):
 def _extract_fpu_int_to_float(result):
     return ExtractedResult(
         dest_vals=[result.result_0],
+        flags=getattr(result, "flags", 0),
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+
+def _extract_fpu_fli(result):
+    return ExtractedResult(
+        dest_vals=[result.result_0],
+        flags=getattr(result, "flags", 0),
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
@@ -1483,6 +1509,7 @@ _RESULT_EXTRACTOR_DISPATCH = {
     "FPU_COMPARE": _extract_fpu_compare,
     "FPU_FLOAT_TO_INT": _extract_fpu_float_to_int,
     "FPU_INT_TO_FLOAT": _extract_fpu_int_to_float,
+    "FPU_FLI": _extract_fpu_fli,
     "BRANCH": _extract_branch,
     "JUMP_JAL": _extract_jump_jal,
     "JUMP_JALR": _extract_jump_jalr,

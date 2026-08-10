@@ -33,9 +33,7 @@ from enum import IntEnum
 # NOTE: Load pyisa BEFORE pymtl3 so the patched pyisa pyisa_dir shadows the
 # bundled one. Putting pymtl3 first (as dispatch/per_thread_fetch used to) caused
 # the wrong ISA to load and silently broke sltiu sign-extension.
-_pyisa_dir = os.path.join(
-    os.path.dirname(__file__), "..", "pyisa", "out"
-)
+_pyisa_dir = os.path.join(os.path.dirname(__file__), "..", "pyisa", "out")
 if _pyisa_dir not in sys.path:
     sys.path.insert(0, _pyisa_dir)
 
@@ -299,7 +297,10 @@ def _extract_is_signed(machInst):
             return cop in (2, 3)  # C.LW / C.LD (+ SP forms), sign-extending
         return False
     opcode = machInst & 0x7F
-    if opcode in (0x03, 0x2F):  # LOAD, AMO/LR (W forms sign-extend; funct3 bit 2 = 0)
+    if opcode in (
+        0x03,
+        0x2F,
+    ):  # LOAD, AMO/LR (W forms sign-extend; funct3 bit 2 = 0)
         funct3 = (machInst >> 12) & 0x7
         return (funct3 & 0x4) == 0
     return False
@@ -1161,29 +1162,21 @@ class DecodeCL(Component):
             inst.fd_inst_num_srcs = decode_numSrcRegs(machInst)
             inst.fd_inst_num_dests = decode_numDestRegs(machInst)
 
-            # Per-field: destination register indices (Spec Section 1.3)
+            # Per-field: destination register indices (Spec Section 1.3).
+            # D1 (plan-set 2026-08-10, fp-ldst + fp-fcmp shared): each
+            # element is (index, reg_class) derived by the pyisa parser from
+            # the per-operand destRegSpecs — NOT from the opClass prefix.
+            # This restores the architectural register namespace per operand
+            # (O3_Execution_Spec §4.1): FloatMemReadOp dest is FLOAT but its
+            # base src is INT; FloatCmpOp/FloatCvtOp(F→I) dests are INT even
+            # though the opClass string starts with "Float".
             dest_idx_list = decode_destRegIdx(machInst)
             # Pre-allocate to MaxDestRegs with sentinel (R24 compliance)
             dest_regs = [RegId()] * P.MaxDestRegs
-            # Derive register class from opClass string (no full decoder needed)
-            is_float = op_class_str.startswith("Float")
-            is_vector = op_class_str.startswith("Vector")
             for i in range(2):  # MaxDestRegs
                 if i >= len(dest_idx_list):
                     break
-                reg_idx = dest_idx_list[i]
-                # DECODE-1: removed try/except (IndexError, Exception) —
-                # the try body (if/elif/else + RegId kwargs call) cannot
-                # raise with valid int inputs, and the broad Exception
-                # catch violated the project hard constraint by swallowing
-                # TypeError (which would indicate a RegId constructor bug).
-                # The reg_idx access is already bounds-checked above.
-                if is_float:
-                    reg_class = 1  # REG_CLASS_FLOAT
-                elif is_vector:
-                    reg_class = 2  # REG_CLASS_VEC
-                else:
-                    reg_class = 0  # REG_CLASS_INT
+                reg_idx, reg_class = dest_idx_list[i]
                 dest_regs[i] = RegId(reg_class=reg_class, index=reg_idx)
             inst.fd_inst_flat_dest_reg = dest_regs[: P.MaxDestRegs]
 
@@ -1197,21 +1190,17 @@ class DecodeCL(Component):
             ):
                 inst.fd_inst_num_dests = 0
 
-            # Per-field: source register indices (Spec Section 1.3)
+            # Per-field: source register indices (Spec Section 1.3).  D1: each
+            # element is (index, reg_class) from the per-operand srcRegSpecs
+            # (see dest comment above) — FloatMemReadOp/WriteOp base src[0] is
+            # INT, FloatCvtOp(I→F) src is INT, FloatMemWriteOp data src FLOAT.
             src_idx_list = decode_srcRegIdx(machInst)
             src_regs = [RegId()] * P.MaxSrcRegs
             # R_FV02: range bound must be a cfg_ variable, not P.* constant.
             for i in range(s._cfg_max_src_regs):
                 if i >= len(src_idx_list):
                     break
-                reg_idx = src_idx_list[i]
-                # Same reg_class derivation as dest regs above
-                if is_float:
-                    reg_class = 1  # REG_CLASS_FLOAT
-                elif is_vector:
-                    reg_class = 2  # REG_CLASS_VEC
-                else:
-                    reg_class = 0  # REG_CLASS_INT
+                reg_idx, reg_class = src_idx_list[i]
                 src_regs[i] = RegId(reg_class=reg_class, index=reg_idx)
             inst.fd_inst_flat_src_reg = src_regs[: P.MaxSrcRegs]
 

@@ -778,7 +778,9 @@ class LSQParentCL(Component):
                 s.pending_insert_store_mem_size = mem_size  # N2: ADR 0024 D6
                 s.pending_insert_store_is_sc = is_sc  # N2: ADR 0024 D6
                 s.pending_insert_store_is_release = is_release  # rv64ua
-                s.pending_insert_store_dest_phys_reg = dest_phys_reg  # rv64ua SC
+                s.pending_insert_store_dest_phys_reg = (
+                    dest_phys_reg  # rv64ua SC
+                )
                 s.pending_insert_store_amo_op = amo_op  # rv64ua
                 s.pending_insert_store_is_fence_store = (
                     is_fence_store  # ADR 0029
@@ -1064,7 +1066,7 @@ class LSQParentCL(Component):
 
         s.dcache_load_resp = CalleeIfcCL(
             method=_dcache_load_resp_method(),
-            rdy=lambda: True,
+            rdy=lambda: s.lq_core.dcache_resp.rdy(),
         )
 
         # --- Layer 1: dcache_store_resp CalleeIfcCL (ADR 0022, ADR 0023 G6) ---
@@ -1139,9 +1141,9 @@ class LSQParentCL(Component):
                         # not completed (a completed entry already freed its slot at
                         # the completion site; re-firing could deallocate a
                         # re-occupied slot).
-                        if lq_entry.get("cluster_id", 0) != 0 and not lq_entry.get(
-                            "completed", False
-                        ):
+                        if lq_entry.get(
+                            "cluster_id", 0
+                        ) != 0 and not lq_entry.get("completed", False):
                             s.fu_real_complete(
                                 lq_entry["cluster_id"], lq_entry["iq_local_id"]
                             )
@@ -1171,7 +1173,10 @@ class LSQParentCL(Component):
                         # slot at the completion site; re-firing could deallocate a
                         # re-occupied slot).
                         if (
-                            (sq_entry.get("is_sc") or sq_entry.get("is_atomic"))
+                            (
+                                sq_entry.get("is_sc")
+                                or sq_entry.get("is_atomic")
+                            )
                             and sq_entry.get("cluster_id", 0) != 0
                             and not sq_entry.get("completed", False)
                         ):
@@ -1700,7 +1705,10 @@ class LSQParentCL(Component):
                     # cluster_id != 0 sanity guard on the slot identity.
                     if not sq_entry["valid"]:
                         if (
-                            (sq_entry.get("is_sc") or sq_entry.get("is_atomic"))
+                            (
+                                sq_entry.get("is_sc")
+                                or sq_entry.get("is_atomic")
+                            )
                             and slot.get("store_uop") == "ADDR"
                             and slot.get("cluster_id", 0) != 0
                         ):

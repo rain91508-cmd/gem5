@@ -39,6 +39,21 @@ from .params import O3Params as P
 #   = 0x141129
 MISA_DEFAULT = 0x8000000000141129
 
+# MISCREG_PRV storage key in the CSRFile dict.
+#
+# The CSRFile read/write interface passes a single integer key that is
+# overloaded between two namespaces:
+#   - standard RISC-V CSR numbers (12-bit, 0x000-0xFFF) — used by CSR
+#     instructions (csrr/csrrw/...) and read via machInst bits[31:20];
+#   - gem5-internal MISCREG indices (1, 2, 3, ...) — used for priv_mode
+#     (MISCREG_PRV), mstatus, mepc, etc. read via csr_read(tid, <index>).
+# The low indices 1/2/3 COLLIDE with the FP CSRs fflags(0x001)/frm(0x002)/
+# fcsr(0x003). Since the interface cannot distinguish the two namespaces,
+# MISCREG_PRV is relocated here to a key that can never be a standard CSR
+# number (CSR space is 12-bit; 0x80000001 is out of range). read_operand_base_cl
+# and the testbench trap handler read/write this key for priv_mode.
+MISCREG_PRV_KEY = 0x80000001
+
 
 # ---------------------------------------------------------------------------
 # CSRFileCL
@@ -92,6 +107,25 @@ class CSRFileCL(Component):
         # Combinational — returns current CSR value immediately.
         # ------------------------------------------------------------------
 
+        # FP CSR field semantics (RISC-V unpriv spec §11.5): fflags(0x001),
+        # frm(0x002), fcsr(0x003) are three views of ONE logical FP status
+        # register (fcsr = frm[7:5] | fflags[4:0]). Canonical storage is the
+        # composite at dict key 0x003; reads/writes of 0x001/0x002 derive/
+        # merge into it. Without this, `fscsr a1,a0` (a0=0x1234) stored the
+        # raw rs1 into fcsr and `frcsr`/`frflags`/`fsrmi` read back unmasked
+        # garbage — rv64uf-p-move test_3 (frcsr expects 0x34) exits 7.
+        #
+        # Keyspace note: the CSRFile interface overloads its key argument
+        # between standard CSR numbers and gem5 MISCREG indices. Key 1 was
+        # MISCREG_PRV, but key 0x001 is ALSO the CSR number for fflags —
+        # ReadOperandBaseCL reads priv_mode via csr_read(tid, 1), which would
+        # collide with frflags. MISCREG_PRV is therefore stored at
+        # MISCREG_PRV_KEY (0x80000001), so the read/write methods own keys
+        # 0x001/0x002/0x003 for FP CSRs without clobbering priv_mode.
+        s._FP_FFLAGS = 0x001
+        s._FP_FRM = 0x002
+        s._FP_FCSR = 0x003
+
         def _read_method(tid=0, csr_num=0):
             # Return committed CSR value only (no write-forwarding).
             # CSR instructions are non-speculative (IsNonSpeculative=True,
@@ -102,6 +136,13 @@ class CSRFileCL(Component):
             # happens at cycle N+2, not cycle N. Write-forwarding from
             # _pending_write is therefore unnecessary and creates a same-cycle
             # M(write)<M(read) dependency that cycles with M(ro_inst_issued)<U(WB).
+            _composite = s._state_csr[tid].get(s._FP_FCSR, 0)
+            if csr_num == s._FP_FFLAGS:
+                return _composite & 0x1F
+            if csr_num == s._FP_FRM:
+                return (_composite >> 5) & 0x7
+            if csr_num == s._FP_FCSR:
+                return _composite & 0xFF
             return s._state_csr[tid].get(csr_num, 0)
 
         s.read = CalleeIfcCL(
@@ -117,6 +158,20 @@ class CSRFileCL(Component):
         # ------------------------------------------------------------------
 
         def _write_method(tid=0, csr_num=0, value=0):
+            # FP CSRs: fold the written field into the composite fcsr before
+            # buffering (preserving the untouched fields), so fscsr/frflags/
+            # frm/fcsr all share one aliased 8-bit status. Non-FP CSRs pass
+            # through unchanged.
+            if csr_num == s._FP_FFLAGS:
+                cur = s._state_csr[tid].get(s._FP_FCSR, 0)
+                value = (cur & ~0x1F) | (value & 0x1F)
+                csr_num = s._FP_FCSR
+            elif csr_num == s._FP_FRM:
+                cur = s._state_csr[tid].get(s._FP_FCSR, 0)
+                value = (cur & ~0xE0) | ((value & 0x7) << 5)
+                csr_num = s._FP_FCSR
+            elif csr_num == s._FP_FCSR:
+                value = value & 0xFF
             s._pending_write = (tid, csr_num, value)
 
         s.write = CalleeIfcCL(
@@ -138,9 +193,14 @@ class CSRFileCL(Component):
                     s._state_csr[tid] = {
                         0x301: MISA_DEFAULT,  # misa
                         # MISCREG indices (used by ReadOperandBaseCL):
-                        1: 3,  # MISCREG_PRV = M-mode
+                        # MISCREG_PRV is stored at MISCREG_PRV_KEY, NOT key 1
+                        # (key 1 = fflags 0x001, owned by the FP CSRs below).
+                        MISCREG_PRV_KEY: 3,  # MISCREG_PRV = M-mode
                         2: 0x1800,  # MISCREG_STATUS: MPP=M
-                        3: 0,  # MISCREG_MEPC
+                        # Note: key 3 (MISCREG_MEPC) is intentionally absent —
+                        # key 0x003 is now owned by the FP CSR composite
+                        # (fcsr/fflags/frm, initialized to 0). mepc is read
+                        # and written via its standard CSR number 0x341.
                         4: 0,  # MISCREG_SEPC
                         5: 0,  # MISCREG_MCAUSE
                         16: 0,  # MISCREG_MTVEC

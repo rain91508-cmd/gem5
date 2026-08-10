@@ -26,6 +26,8 @@ from pyisa.riscv.runtime import (
     _rvk_emu_sha512sum0, _rvk_emu_sha512sum1,
     _rvk_emu_sha512sig0, _rvk_emu_sha512sig1,
     _rvk_emu_sha512sum0r, _rvk_emu_sha512sum1r,
+    f16, f32, f64,
+    f16_div, f32_div, f64_div,
     _rvk_emu_sha512sig0l, _rvk_emu_sha512sig1l,
     _rvk_emu_sha512sig0h, _rvk_emu_sha512sig1h,
     _rvk_emu_sm3p0, _rvk_emu_sm3p1,
@@ -46,8 +48,8 @@ from pyisa.riscv.phase_dataclasses import (
     LsuFloatLoadResult, LsuFloatStoreResult, LsuAtomicResult,
     LsuLrScResult, LsuCboResult, LsuPrefetchResult, LsuCmPushPopRetResult,
     FpuRRResult, FpuRIResult, FpuFMAResult, FpuCompareResult,
-    FpuFloatToIntResult, FpuIntToFloatResult, FpuFmvpDxResult,
-    FpuFcvtLdResult, FpuFliResult,
+    FpuFloatToIntResult, FpuIntToFloatResult,
+    FpuFliResult,
     BranchResult, JumpJalResult, JumpJalrResult,
     JumpCJResult, JumpCJRResult, JumpCmJaltResult,
     CsrResult, SystemPrivResult, SystemFenceResult,
@@ -21005,6 +21007,10 @@ class Fmadd_s(Instruction):
         Fs3_bits = operands.src_val_2
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -21012,7 +21018,7 @@ class Fmadd_s(Instruction):
         Fd_bits = float32_to_bits(fs1 * fs2 + fs3)
 
         # Construct and return result dataclass
-        return FpuFMAResult(result_0=Fd_bits)
+        return FpuFMAResult(result_0=Fd_bits, flags=flags)
 
 
 class Fmadd_d(Instruction):
@@ -21067,6 +21073,10 @@ class Fmadd_d(Instruction):
         Fs3_bits = operands.src_val_2
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -21074,7 +21084,7 @@ class Fmadd_d(Instruction):
         Fd_bits = float64_to_bits(fs1 * fs2 + fs3)
 
         # Construct and return result dataclass
-        return FpuFMAResult(result_0=Fd_bits)
+        return FpuFMAResult(result_0=Fd_bits, flags=flags)
 
 
 class Fmadd_h(Instruction):
@@ -21129,6 +21139,10 @@ class Fmadd_h(Instruction):
         Fs3_bits = operands.src_val_2
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -21136,7 +21150,7 @@ class Fmadd_h(Instruction):
         Fd_bits = float16_to_bits(fs1 * fs2 + fs3)
 
         # Construct and return result dataclass
-        return FpuFMAResult(result_0=Fd_bits)
+        return FpuFMAResult(result_0=Fd_bits, flags=flags)
 
 
 class Fmsub_s(Instruction):
@@ -21191,6 +21205,10 @@ class Fmsub_s(Instruction):
         Fs3_bits = operands.src_val_2
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -21198,7 +21216,7 @@ class Fmsub_s(Instruction):
         Fd_bits = float32_to_bits(fs1 * fs2 - fs3)
 
         # Construct and return result dataclass
-        return FpuFMAResult(result_0=Fd_bits)
+        return FpuFMAResult(result_0=Fd_bits, flags=flags)
 
 
 class Fmsub_d(Instruction):
@@ -21253,6 +21271,10 @@ class Fmsub_d(Instruction):
         Fs3_bits = operands.src_val_2
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -21260,7 +21282,7 @@ class Fmsub_d(Instruction):
         Fd_bits = float64_to_bits(fs1 * fs2 - fs3)
 
         # Construct and return result dataclass
-        return FpuFMAResult(result_0=Fd_bits)
+        return FpuFMAResult(result_0=Fd_bits, flags=flags)
 
 
 class Fmsub_h(Instruction):
@@ -21315,6 +21337,10 @@ class Fmsub_h(Instruction):
         Fs3_bits = operands.src_val_2
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -21322,7 +21348,7 @@ class Fmsub_h(Instruction):
         Fd_bits = float16_to_bits(fs1 * fs2 - fs3)
 
         # Construct and return result dataclass
-        return FpuFMAResult(result_0=Fd_bits)
+        return FpuFMAResult(result_0=Fd_bits, flags=flags)
 
 
 class Fnmsub_s(Instruction):
@@ -21377,6 +21403,10 @@ class Fnmsub_s(Instruction):
         Fs3_bits = operands.src_val_2
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -21384,7 +21414,7 @@ class Fnmsub_s(Instruction):
         Fd_bits = float32_to_bits(-(fs1 * fs2) + fs3)
 
         # Construct and return result dataclass
-        return FpuFMAResult(result_0=Fd_bits)
+        return FpuFMAResult(result_0=Fd_bits, flags=flags)
 
 
 class Fnmsub_d(Instruction):
@@ -21439,6 +21469,10 @@ class Fnmsub_d(Instruction):
         Fs3_bits = operands.src_val_2
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -21446,7 +21480,7 @@ class Fnmsub_d(Instruction):
         Fd_bits = float64_to_bits(-(fs1 * fs2) + fs3)
 
         # Construct and return result dataclass
-        return FpuFMAResult(result_0=Fd_bits)
+        return FpuFMAResult(result_0=Fd_bits, flags=flags)
 
 
 class Fnmsub_h(Instruction):
@@ -21501,6 +21535,10 @@ class Fnmsub_h(Instruction):
         Fs3_bits = operands.src_val_2
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -21508,7 +21546,7 @@ class Fnmsub_h(Instruction):
         Fd_bits = float16_to_bits(-(fs1 * fs2) + fs3)
 
         # Construct and return result dataclass
-        return FpuFMAResult(result_0=Fd_bits)
+        return FpuFMAResult(result_0=Fd_bits, flags=flags)
 
 
 class Fnmadd_s(Instruction):
@@ -21563,6 +21601,10 @@ class Fnmadd_s(Instruction):
         Fs3_bits = operands.src_val_2
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -21570,7 +21612,7 @@ class Fnmadd_s(Instruction):
         Fd_bits = float32_to_bits(-(fs1 * fs2) - fs3)
 
         # Construct and return result dataclass
-        return FpuFMAResult(result_0=Fd_bits)
+        return FpuFMAResult(result_0=Fd_bits, flags=flags)
 
 
 class Fnmadd_d(Instruction):
@@ -21625,6 +21667,10 @@ class Fnmadd_d(Instruction):
         Fs3_bits = operands.src_val_2
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -21632,7 +21678,7 @@ class Fnmadd_d(Instruction):
         Fd_bits = float64_to_bits(-(fs1 * fs2) - fs3)
 
         # Construct and return result dataclass
-        return FpuFMAResult(result_0=Fd_bits)
+        return FpuFMAResult(result_0=Fd_bits, flags=flags)
 
 
 class Fnmadd_h(Instruction):
@@ -21687,6 +21733,10 @@ class Fnmadd_h(Instruction):
         Fs3_bits = operands.src_val_2
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -21694,7 +21744,7 @@ class Fnmadd_h(Instruction):
         Fd_bits = float16_to_bits(-(fs1 * fs2) - fs3)
 
         # Construct and return result dataclass
-        return FpuFMAResult(result_0=Fd_bits)
+        return FpuFMAResult(result_0=Fd_bits, flags=flags)
 
 
 class Fadd_s(Instruction):
@@ -21745,13 +21795,17 @@ class Fadd_s(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
         Fd_bits = float32_to_bits(fs1 + fs2)
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fadd_d(Instruction):
@@ -21802,13 +21856,17 @@ class Fadd_d(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
         Fd_bits = float64_to_bits(fs1 + fs2)
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fadd_h(Instruction):
@@ -21859,13 +21917,17 @@ class Fadd_h(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
         Fd_bits = float16_to_bits(fs1 + fs2)
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fsub_s(Instruction):
@@ -21916,13 +21978,17 @@ class Fsub_s(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
         Fd_bits = float32_to_bits(fs1 - fs2)
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fsub_d(Instruction):
@@ -21973,13 +22039,17 @@ class Fsub_d(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
         Fd_bits = float64_to_bits(fs1 - fs2)
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fsub_h(Instruction):
@@ -22030,13 +22100,17 @@ class Fsub_h(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
         Fd_bits = float16_to_bits(fs1 - fs2)
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fmul_s(Instruction):
@@ -22087,13 +22161,17 @@ class Fmul_s(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
         Fd_bits = float32_to_bits(fs1 * fs2)
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fmul_d(Instruction):
@@ -22144,13 +22222,17 @@ class Fmul_d(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
         Fd_bits = float64_to_bits(fs1 * fs2)
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fmul_h(Instruction):
@@ -22201,13 +22283,17 @@ class Fmul_h(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
         Fd_bits = float16_to_bits(fs1 * fs2)
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fdiv_s(Instruction):
@@ -22243,9 +22329,14 @@ class Fdiv_s(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        Fd_bits = float32_to_bits(fs1 / fs2)
+        import math
+        # IEEE-754 bit-level division: div-by-zero -> +/-Inf,
+        # 0/0 -> canonical NaN, never raises (see fp.py f32_div).
+        # The helper returns _FpResult(bits, flags); carry the
+        # IEEE-754 exception flags (NV/DZ/OF/UF/NX) into fflags (D3).
+        _fdiv = f32_div(f32(Fs1_bits), f32(Fs2_bits))
+        Fd_bits = int(_fdiv)
+        flags = int(_fdiv.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -22258,13 +22349,22 @@ class Fdiv_s(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        Fd_bits = float32_to_bits(fs1 / fs2)
+        import math
+        # IEEE-754 bit-level division: div-by-zero -> +/-Inf,
+        # 0/0 -> canonical NaN, never raises (see fp.py f32_div).
+        # The helper returns _FpResult(bits, flags); carry the
+        # IEEE-754 exception flags (NV/DZ/OF/UF/NX) into fflags (D3).
+        _fdiv = f32_div(f32(Fs1_bits), f32(Fs2_bits))
+        Fd_bits = int(_fdiv)
+        flags = int(_fdiv.flags)
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fdiv_d(Instruction):
@@ -22300,9 +22400,9 @@ class Fdiv_d(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        Fd_bits = float64_to_bits(fs1 / fs2)
+        _fdiv = f64_div(f64(Fs1_bits), f64(Fs2_bits))
+        Fd_bits = int(_fdiv)
+        flags = int(_fdiv.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -22315,13 +22415,17 @@ class Fdiv_d(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        Fd_bits = float64_to_bits(fs1 / fs2)
+        _fdiv = f64_div(f64(Fs1_bits), f64(Fs2_bits))
+        Fd_bits = int(_fdiv)
+        flags = int(_fdiv.flags)
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fdiv_h(Instruction):
@@ -22357,9 +22461,9 @@ class Fdiv_h(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        Fd_bits = float16_to_bits(fs1 / fs2)
+        _fdiv = f16_div(f16(Fs1_bits), f16(Fs2_bits))
+        Fd_bits = int(_fdiv)
+        flags = int(_fdiv.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -22372,28 +22476,32 @@ class Fdiv_h(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        Fd_bits = float16_to_bits(fs1 / fs2)
+        _fdiv = f16_div(f16(Fs1_bits), f16(Fs2_bits))
+        Fd_bits = int(_fdiv)
+        flags = int(_fdiv.flags)
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fsgnj_s(Instruction):
     # Instruction flags
-    pass  # No flags
+    IsFloating = True
     # Operation class
     opClass = 'FloatMiscOp'
     # Register operand counts
-    numSrcRegs = 0
-    numDestRegs = 0
+    numSrcRegs = 2
+    numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = []
-    destRegSpecs = []
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fsgnj_s', machInst)
@@ -22405,46 +22513,58 @@ class Fsgnj_s(Instruction):
             raise fault
 
         # Declare operands
+        Fd_bits = 0
+        Fs1_bits = 0
+        Fs2_bits = 0
 
         # Read source operands
+        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
+        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = xc.get_float_reg(FS1(self.machInst))
-        fs2 = xc.get_float_reg(FS2(self.machInst))
+        fs1 = Fs1_bits & 0xFFFFFFFF
+        fs2 = Fs2_bits & 0xFFFFFFFF
         sign = (fs2 >> 31) & 1
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x7FFFFFFF) | (sign << 31))
+        Fd_bits = (fs1 & 0x7FFFFFFF) | (sign << 31)
 
         # Write destination operands
+        xc.set_float_reg(FD(self.machInst), Fd_bits)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
-        fs1 = xc.get_float_reg(FS1(self.machInst))
-        fs2 = xc.get_float_reg(FS2(self.machInst))
+        fs1 = Fs1_bits & 0xFFFFFFFF
+        fs2 = Fs2_bits & 0xFFFFFFFF
         sign = (fs2 >> 31) & 1
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x7FFFFFFF) | (sign << 31))
+        Fd_bits = (fs1 & 0x7FFFFFFF) | (sign << 31)
 
         # Construct and return result dataclass
-        return IntAluRRResult()
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fsgnjn_s(Instruction):
     # Instruction flags
-    pass  # No flags
+    IsFloating = True
     # Operation class
     opClass = 'FloatMiscOp'
     # Register operand counts
-    numSrcRegs = 0
-    numDestRegs = 0
+    numSrcRegs = 2
+    numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = []
-    destRegSpecs = []
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fsgnjn_s', machInst)
@@ -22456,46 +22576,58 @@ class Fsgnjn_s(Instruction):
             raise fault
 
         # Declare operands
+        Fd_bits = 0
+        Fs1_bits = 0
+        Fs2_bits = 0
 
         # Read source operands
+        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
+        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = xc.get_float_reg(FS1(self.machInst))
-        fs2 = xc.get_float_reg(FS2(self.machInst))
+        fs1 = Fs1_bits & 0xFFFFFFFF
+        fs2 = Fs2_bits & 0xFFFFFFFF
         sign = (~(fs2 >> 31)) & 1
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x7FFFFFFF) | (sign << 31))
+        Fd_bits = (fs1 & 0x7FFFFFFF) | (sign << 31)
 
         # Write destination operands
+        xc.set_float_reg(FD(self.machInst), Fd_bits)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
-        fs1 = xc.get_float_reg(FS1(self.machInst))
-        fs2 = xc.get_float_reg(FS2(self.machInst))
+        fs1 = Fs1_bits & 0xFFFFFFFF
+        fs2 = Fs2_bits & 0xFFFFFFFF
         sign = (~(fs2 >> 31)) & 1
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x7FFFFFFF) | (sign << 31))
+        Fd_bits = (fs1 & 0x7FFFFFFF) | (sign << 31)
 
         # Construct and return result dataclass
-        return IntAluRRResult()
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fsgnjx_s(Instruction):
     # Instruction flags
-    pass  # No flags
+    IsFloating = True
     # Operation class
     opClass = 'FloatMiscOp'
     # Register operand counts
-    numSrcRegs = 0
-    numDestRegs = 0
+    numSrcRegs = 2
+    numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = []
-    destRegSpecs = []
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fsgnjx_s', machInst)
@@ -22507,46 +22639,58 @@ class Fsgnjx_s(Instruction):
             raise fault
 
         # Declare operands
+        Fd_bits = 0
+        Fs1_bits = 0
+        Fs2_bits = 0
 
         # Read source operands
+        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
+        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = xc.get_float_reg(FS1(self.machInst))
-        fs2 = xc.get_float_reg(FS2(self.machInst))
+        fs1 = Fs1_bits & 0xFFFFFFFF
+        fs2 = Fs2_bits & 0xFFFFFFFF
         sign = ((fs1 ^ fs2) >> 31) & 1
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x7FFFFFFF) | (sign << 31))
+        Fd_bits = (fs1 & 0x7FFFFFFF) | (sign << 31)
 
         # Write destination operands
+        xc.set_float_reg(FD(self.machInst), Fd_bits)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
-        fs1 = xc.get_float_reg(FS1(self.machInst))
-        fs2 = xc.get_float_reg(FS2(self.machInst))
+        fs1 = Fs1_bits & 0xFFFFFFFF
+        fs2 = Fs2_bits & 0xFFFFFFFF
         sign = ((fs1 ^ fs2) >> 31) & 1
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x7FFFFFFF) | (sign << 31))
+        Fd_bits = (fs1 & 0x7FFFFFFF) | (sign << 31)
 
         # Construct and return result dataclass
-        return IntAluRRResult()
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fsgnj_d(Instruction):
     # Instruction flags
-    pass  # No flags
+    IsFloating = True
     # Operation class
     opClass = 'FloatMiscOp'
     # Register operand counts
-    numSrcRegs = 0
-    numDestRegs = 0
+    numSrcRegs = 2
+    numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = []
-    destRegSpecs = []
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fsgnj_d', machInst)
@@ -22558,44 +22702,56 @@ class Fsgnj_d(Instruction):
             raise fault
 
         # Declare operands
+        Fd_bits = 0
+        Fs1_bits = 0
+        Fs2_bits = 0
 
         # Read source operands
+        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
+        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = xc.get_float_reg(FS1(self.machInst))
-        fs2 = xc.get_float_reg(FS2(self.machInst))
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x8000000000000000) | (fs2 & 0x7FFFFFFFFFFFFFFF))
+        fs1 = Fs1_bits
+        fs2 = Fs2_bits
+        Fd_bits = (fs2 & 0x8000000000000000) | (fs1 & 0x7FFFFFFFFFFFFFFF)
 
         # Write destination operands
+        xc.set_float_reg(FD(self.machInst), Fd_bits)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
-        fs1 = xc.get_float_reg(FS1(self.machInst))
-        fs2 = xc.get_float_reg(FS2(self.machInst))
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x8000000000000000) | (fs2 & 0x7FFFFFFFFFFFFFFF))
+        fs1 = Fs1_bits
+        fs2 = Fs2_bits
+        Fd_bits = (fs2 & 0x8000000000000000) | (fs1 & 0x7FFFFFFFFFFFFFFF)
 
         # Construct and return result dataclass
-        return IntAluRRResult()
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fsgnjn_d(Instruction):
     # Instruction flags
-    pass  # No flags
+    IsFloating = True
     # Operation class
     opClass = 'FloatMiscOp'
     # Register operand counts
-    numSrcRegs = 0
-    numDestRegs = 0
+    numSrcRegs = 2
+    numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = []
-    destRegSpecs = []
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fsgnjn_d', machInst)
@@ -22607,44 +22763,56 @@ class Fsgnjn_d(Instruction):
             raise fault
 
         # Declare operands
+        Fd_bits = 0
+        Fs1_bits = 0
+        Fs2_bits = 0
 
         # Read source operands
+        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
+        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = xc.get_float_reg(FS1(self.machInst))
-        fs2 = xc.get_float_reg(FS2(self.machInst))
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x8000000000000000) | ((~fs2) & 0x7FFFFFFFFFFFFFFF))
+        fs1 = Fs1_bits
+        fs2 = Fs2_bits
+        Fd_bits = ((~fs2) & 0x8000000000000000) | (fs1 & 0x7FFFFFFFFFFFFFFF)
 
         # Write destination operands
+        xc.set_float_reg(FD(self.machInst), Fd_bits)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
-        fs1 = xc.get_float_reg(FS1(self.machInst))
-        fs2 = xc.get_float_reg(FS2(self.machInst))
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x8000000000000000) | ((~fs2) & 0x7FFFFFFFFFFFFFFF))
+        fs1 = Fs1_bits
+        fs2 = Fs2_bits
+        Fd_bits = ((~fs2) & 0x8000000000000000) | (fs1 & 0x7FFFFFFFFFFFFFFF)
 
         # Construct and return result dataclass
-        return IntAluRRResult()
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fsgnjx_d(Instruction):
     # Instruction flags
-    pass  # No flags
+    IsFloating = True
     # Operation class
     opClass = 'FloatMiscOp'
     # Register operand counts
-    numSrcRegs = 0
-    numDestRegs = 0
+    numSrcRegs = 2
+    numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = []
-    destRegSpecs = []
+    srcRegSpecs = ['FS1', 'FS2']
+    destRegSpecs = ['FD']
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = 'FPU_RR'
 
     def __init__(self, machInst):
         super().__init__('fsgnjx_d', machInst)
@@ -22656,29 +22824,41 @@ class Fsgnjx_d(Instruction):
             raise fault
 
         # Declare operands
+        Fd_bits = 0
+        Fs1_bits = 0
+        Fs2_bits = 0
 
         # Read source operands
+        Fs1_bits = xc.get_float_reg(FS1(self.machInst))
+        Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = xc.get_float_reg(FS1(self.machInst))
-        fs2 = xc.get_float_reg(FS2(self.machInst))
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x8000000000000000) | ((fs1 ^ fs2) & 0x7FFFFFFFFFFFFFFF))
+        fs1 = Fs1_bits
+        fs2 = Fs2_bits
+        Fd_bits = ((fs1 ^ fs2) & 0x8000000000000000) | (fs1 & 0x7FFFFFFFFFFFFFFF)
 
         # Write destination operands
+        xc.set_float_reg(FD(self.machInst), Fd_bits)
 
         return None
 
     def compute(self, operands):
         # Read from operand dataclass
+        Fs1_bits = operands.src_val_0
+        Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
-        fs1 = xc.get_float_reg(FS1(self.machInst))
-        fs2 = xc.get_float_reg(FS2(self.machInst))
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x8000000000000000) | ((fs1 ^ fs2) & 0x7FFFFFFFFFFFFFFF))
+        fs1 = Fs1_bits
+        fs2 = Fs2_bits
+        Fd_bits = ((fs1 ^ fs2) & 0x8000000000000000) | (fs1 & 0x7FFFFFFFFFFFFFFF)
 
         # Construct and return result dataclass
-        return IntAluRRResult()
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fsgnj_h(Instruction):
@@ -22730,6 +22910,10 @@ class Fsgnj_h(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = Fs1_bits & 0xFFFF
         fs2 = Fs2_bits & 0xFFFF
@@ -22737,7 +22921,7 @@ class Fsgnj_h(Instruction):
         Fd_bits = (fs1 & 0x7FFF) | (sign << 15)
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fsgnjn_h(Instruction):
@@ -22789,6 +22973,10 @@ class Fsgnjn_h(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = Fs1_bits & 0xFFFF
         fs2 = Fs2_bits & 0xFFFF
@@ -22796,7 +22984,7 @@ class Fsgnjn_h(Instruction):
         Fd_bits = (fs1 & 0x7FFF) | (sign << 15)
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fsgnjx_h(Instruction):
@@ -22848,6 +23036,10 @@ class Fsgnjx_h(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = Fs1_bits & 0xFFFF
         fs2 = Fs2_bits & 0xFFFF
@@ -22855,7 +23047,7 @@ class Fsgnjx_h(Instruction):
         Fd_bits = (fs1 & 0x7FFF) | (sign << 15)
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fmin_s(Instruction):
@@ -22906,13 +23098,17 @@ class Fmin_s(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
         Fd_bits = float32_to_bits(min(fs1, fs2))
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fmax_s(Instruction):
@@ -22963,13 +23159,17 @@ class Fmax_s(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
         Fd_bits = float32_to_bits(max(fs1, fs2))
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fminm_s(Instruction):
@@ -23023,6 +23223,10 @@ class Fminm_s(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -23032,7 +23236,7 @@ class Fminm_s(Instruction):
             Fd_bits = float32_to_bits(min(fs1, fs2))
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fmaxm_s(Instruction):
@@ -23086,6 +23290,10 @@ class Fmaxm_s(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -23095,7 +23303,7 @@ class Fmaxm_s(Instruction):
             Fd_bits = float32_to_bits(max(fs1, fs2))
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fmin_d(Instruction):
@@ -23146,13 +23354,17 @@ class Fmin_d(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
         Fd_bits = float64_to_bits(min(fs1, fs2))
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fmax_d(Instruction):
@@ -23203,13 +23415,17 @@ class Fmax_d(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
         Fd_bits = float64_to_bits(max(fs1, fs2))
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fminm_d(Instruction):
@@ -23263,6 +23479,10 @@ class Fminm_d(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -23272,7 +23492,7 @@ class Fminm_d(Instruction):
             Fd_bits = float64_to_bits(min(fs1, fs2))
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fmaxm_d(Instruction):
@@ -23326,6 +23546,10 @@ class Fmaxm_d(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -23335,7 +23559,7 @@ class Fmaxm_d(Instruction):
             Fd_bits = float64_to_bits(max(fs1, fs2))
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fmin_h(Instruction):
@@ -23386,13 +23610,17 @@ class Fmin_h(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
         Fd_bits = float16_to_bits(min(fs1, fs2))
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fmax_h(Instruction):
@@ -23443,13 +23671,17 @@ class Fmax_h(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
         Fd_bits = float16_to_bits(max(fs1, fs2))
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fminm_h(Instruction):
@@ -23503,6 +23735,10 @@ class Fminm_h(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -23512,7 +23748,7 @@ class Fminm_h(Instruction):
             Fd_bits = float16_to_bits(min(fs1, fs2))
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fmaxm_h(Instruction):
@@ -23566,6 +23802,10 @@ class Fmaxm_h(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -23575,7 +23815,7 @@ class Fmaxm_h(Instruction):
             Fd_bits = float16_to_bits(max(fs1, fs2))
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fcvt_s_d(Instruction):
@@ -23622,12 +23862,16 @@ class Fcvt_s_d(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         Fd_bits = float32_to_bits(float(fs1))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuRIResult(result_0=Fd_bits, flags=flags)
 
 
 class Fcvt_s_h(Instruction):
@@ -23674,12 +23918,16 @@ class Fcvt_s_h(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         Fd_bits = float32_to_bits(float(fs1))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuRIResult(result_0=Fd_bits, flags=flags)
 
 
 class Fround_s(Instruction):
@@ -23732,6 +23980,10 @@ class Fround_s(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         import math
         fs1 = bits_to_float32(Fs1_bits)
@@ -23743,7 +23995,7 @@ class Fround_s(Instruction):
             Fd_bits = float32_to_bits(math.ceil(fs1 - 0.5))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuRIResult(result_0=Fd_bits, flags=flags)
 
 
 class Froundnx_s(Instruction):
@@ -23796,6 +24048,10 @@ class Froundnx_s(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         import math
         fs1 = bits_to_float32(Fs1_bits)
@@ -23807,7 +24063,7 @@ class Froundnx_s(Instruction):
             Fd_bits = float32_to_bits(math.ceil(fs1 - 0.5))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuRIResult(result_0=Fd_bits, flags=flags)
 
 
 class Fcvt_d_s(Instruction):
@@ -23854,12 +24110,16 @@ class Fcvt_d_s(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         Fd_bits = float64_to_bits(float(fs1))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuRIResult(result_0=Fd_bits, flags=flags)
 
 
 class Fcvt_d_h(Instruction):
@@ -23906,12 +24166,16 @@ class Fcvt_d_h(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         Fd_bits = float64_to_bits(float(fs1))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuRIResult(result_0=Fd_bits, flags=flags)
 
 
 class Fround_d(Instruction):
@@ -23964,6 +24228,10 @@ class Fround_d(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         import math
         fs1 = bits_to_float64(Fs1_bits)
@@ -23975,7 +24243,7 @@ class Fround_d(Instruction):
             Fd_bits = float64_to_bits(math.ceil(fs1 - 0.5))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuRIResult(result_0=Fd_bits, flags=flags)
 
 
 class Froundnx_d(Instruction):
@@ -24028,6 +24296,10 @@ class Froundnx_d(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         import math
         fs1 = bits_to_float64(Fs1_bits)
@@ -24039,7 +24311,7 @@ class Froundnx_d(Instruction):
             Fd_bits = float64_to_bits(math.ceil(fs1 - 0.5))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuRIResult(result_0=Fd_bits, flags=flags)
 
 
 class Fcvt_h_s(Instruction):
@@ -24086,12 +24358,16 @@ class Fcvt_h_s(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         Fd_bits = float16_to_bits(fs1)
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuRIResult(result_0=Fd_bits, flags=flags)
 
 
 class Fcvt_h_d(Instruction):
@@ -24138,12 +24414,16 @@ class Fcvt_h_d(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         Fd_bits = float16_to_bits(fs1)
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuRIResult(result_0=Fd_bits, flags=flags)
 
 
 class Fround_h(Instruction):
@@ -24196,6 +24476,10 @@ class Fround_h(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         import math
         fs1 = bits_to_float16(Fs1_bits)
@@ -24207,7 +24491,7 @@ class Fround_h(Instruction):
             Fd_bits = float16_to_bits(math.ceil(fs1 - 0.5))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuRIResult(result_0=Fd_bits, flags=flags)
 
 
 class Froundnx_h(Instruction):
@@ -24260,6 +24544,10 @@ class Froundnx_h(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         import math
         fs1 = bits_to_float16(Fs1_bits)
@@ -24271,7 +24559,7 @@ class Froundnx_h(Instruction):
             Fd_bits = float16_to_bits(math.ceil(fs1 - 0.5))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuRIResult(result_0=Fd_bits, flags=flags)
 
 
 class Fsqrt_s(Instruction):
@@ -24319,13 +24607,17 @@ class Fsqrt_s(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         import math
         fs1 = bits_to_float32(Fs1_bits)
         Fd_bits = float32_to_bits(math.sqrt(fs1))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuRIResult(result_0=Fd_bits, flags=flags)
 
 
 class Fsqrt_d(Instruction):
@@ -24373,13 +24665,17 @@ class Fsqrt_d(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         import math
         fs1 = bits_to_float64(Fs1_bits)
         Fd_bits = float64_to_bits(math.sqrt(fs1))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuRIResult(result_0=Fd_bits, flags=flags)
 
 
 class Fsqrt_h(Instruction):
@@ -24427,13 +24723,17 @@ class Fsqrt_h(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         import math
         fs1 = bits_to_float16(Fs1_bits)
         Fd_bits = float16_to_bits(math.sqrt(fs1))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuRIResult(result_0=Fd_bits, flags=flags)
 
 
 class Fle_s(Instruction):
@@ -24449,7 +24749,7 @@ class Fle_s(Instruction):
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RR'
+    category = 'FPU_COMPARE'
 
     def __init__(self, machInst):
         super().__init__('fle_s', machInst)
@@ -24472,6 +24772,11 @@ class Fle_s(Instruction):
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
+        # NV on ANY NaN input (quiet or signaling) — RISC-V unpriv spec §8.4.
+        if (Fs1_bits & 0x7f800000) == 0x7f800000 and (Fs1_bits & 0x007fffff) != 0:
+            flags |= 0x10
+        if (Fs2_bits & 0x7f800000) == 0x7f800000 and (Fs2_bits & 0x007fffff) != 0:
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
@@ -24488,16 +24793,25 @@ class Fle_s(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
+        # NV on ANY NaN input (quiet or signaling) — RISC-V unpriv spec §8.4.
+        if (Fs1_bits & 0x7f800000) == 0x7f800000 and (Fs1_bits & 0x007fffff) != 0:
+            flags |= 0x10
+        if (Fs2_bits & 0x7f800000) == 0x7f800000 and (Fs2_bits & 0x007fffff) != 0:
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
             Rd = 1 if fs1 <= fs2 else 0
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Rd)
+        return FpuCompareResult(result_0=Rd, flags=flags)
 
 
 class Flt_s(Instruction):
@@ -24513,7 +24827,7 @@ class Flt_s(Instruction):
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RR'
+    category = 'FPU_COMPARE'
 
     def __init__(self, machInst):
         super().__init__('flt_s', machInst)
@@ -24536,6 +24850,11 @@ class Flt_s(Instruction):
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
+        # NV on ANY NaN input (quiet or signaling) — RISC-V unpriv spec §8.4.
+        if (Fs1_bits & 0x7f800000) == 0x7f800000 and (Fs1_bits & 0x007fffff) != 0:
+            flags |= 0x10
+        if (Fs2_bits & 0x7f800000) == 0x7f800000 and (Fs2_bits & 0x007fffff) != 0:
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
@@ -24552,16 +24871,25 @@ class Flt_s(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
+        # NV on ANY NaN input (quiet or signaling) — RISC-V unpriv spec §8.4.
+        if (Fs1_bits & 0x7f800000) == 0x7f800000 and (Fs1_bits & 0x007fffff) != 0:
+            flags |= 0x10
+        if (Fs2_bits & 0x7f800000) == 0x7f800000 and (Fs2_bits & 0x007fffff) != 0:
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
             Rd = 1 if fs1 < fs2 else 0
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Rd)
+        return FpuCompareResult(result_0=Rd, flags=flags)
 
 
 class Feq_s(Instruction):
@@ -24577,7 +24905,7 @@ class Feq_s(Instruction):
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RR'
+    category = 'FPU_COMPARE'
 
     def __init__(self, machInst):
         super().__init__('feq_s', machInst)
@@ -24600,6 +24928,12 @@ class Feq_s(Instruction):
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
+        # NV only on signaling-NaN inputs — RISC-V unpriv spec §8.4.
+        # A quiet NaN compares false WITHOUT signalling (test 8/9 expect flags 0x00).
+        if (Fs1_bits & 0x7f800000) == 0x7f800000 and (Fs1_bits & 0x007fffff) != 0 and (Fs1_bits & 0x00400000) == 0:
+            flags |= 0x10
+        if (Fs2_bits & 0x7f800000) == 0x7f800000 and (Fs2_bits & 0x007fffff) != 0 and (Fs2_bits & 0x00400000) == 0:
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
@@ -24616,16 +24950,26 @@ class Feq_s(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
+        # NV only on signaling-NaN inputs — RISC-V unpriv spec §8.4.
+        # A quiet NaN compares false WITHOUT signalling (test 8/9 expect flags 0x00).
+        if (Fs1_bits & 0x7f800000) == 0x7f800000 and (Fs1_bits & 0x007fffff) != 0 and (Fs1_bits & 0x00400000) == 0:
+            flags |= 0x10
+        if (Fs2_bits & 0x7f800000) == 0x7f800000 and (Fs2_bits & 0x007fffff) != 0 and (Fs2_bits & 0x00400000) == 0:
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
             Rd = 1 if fs1 == fs2 else 0
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Rd)
+        return FpuCompareResult(result_0=Rd, flags=flags)
 
 
 class Fleq_s(Instruction):
@@ -24641,7 +24985,7 @@ class Fleq_s(Instruction):
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RR'
+    category = 'FPU_COMPARE'
 
     def __init__(self, machInst):
         super().__init__('fleq_s', machInst)
@@ -24680,6 +25024,10 @@ class Fleq_s(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -24689,7 +25037,7 @@ class Fleq_s(Instruction):
             Rd = 1 if fs1 <= fs2 else 0
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Rd)
+        return FpuCompareResult(result_0=Rd, flags=flags)
 
 
 class Fltq_s(Instruction):
@@ -24705,7 +25053,7 @@ class Fltq_s(Instruction):
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RR'
+    category = 'FPU_COMPARE'
 
     def __init__(self, machInst):
         super().__init__('fltq_s', machInst)
@@ -24744,6 +25092,10 @@ class Fltq_s(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -24753,7 +25105,7 @@ class Fltq_s(Instruction):
             Rd = 1 if fs1 < fs2 else 0
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Rd)
+        return FpuCompareResult(result_0=Rd, flags=flags)
 
 
 class Fle_d(Instruction):
@@ -24769,7 +25121,7 @@ class Fle_d(Instruction):
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RR'
+    category = 'FPU_COMPARE'
 
     def __init__(self, machInst):
         super().__init__('fle_d', machInst)
@@ -24792,6 +25144,11 @@ class Fle_d(Instruction):
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
+        # NV on ANY NaN input (quiet or signaling) — RISC-V unpriv spec §8.4.
+        if (Fs1_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs1_bits & 0x000fffffffffffff) != 0:
+            flags |= 0x10
+        if (Fs2_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs2_bits & 0x000fffffffffffff) != 0:
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
@@ -24808,16 +25165,25 @@ class Fle_d(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
+        # NV on ANY NaN input (quiet or signaling) — RISC-V unpriv spec §8.4.
+        if (Fs1_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs1_bits & 0x000fffffffffffff) != 0:
+            flags |= 0x10
+        if (Fs2_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs2_bits & 0x000fffffffffffff) != 0:
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
             Rd = 1 if fs1 <= fs2 else 0
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Rd)
+        return FpuCompareResult(result_0=Rd, flags=flags)
 
 
 class Flt_d(Instruction):
@@ -24833,7 +25199,7 @@ class Flt_d(Instruction):
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RR'
+    category = 'FPU_COMPARE'
 
     def __init__(self, machInst):
         super().__init__('flt_d', machInst)
@@ -24856,6 +25222,11 @@ class Flt_d(Instruction):
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
+        # NV on ANY NaN input (quiet or signaling) — RISC-V unpriv spec §8.4.
+        if (Fs1_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs1_bits & 0x000fffffffffffff) != 0:
+            flags |= 0x10
+        if (Fs2_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs2_bits & 0x000fffffffffffff) != 0:
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
@@ -24872,16 +25243,25 @@ class Flt_d(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
+        # NV on ANY NaN input (quiet or signaling) — RISC-V unpriv spec §8.4.
+        if (Fs1_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs1_bits & 0x000fffffffffffff) != 0:
+            flags |= 0x10
+        if (Fs2_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs2_bits & 0x000fffffffffffff) != 0:
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
             Rd = 1 if fs1 < fs2 else 0
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Rd)
+        return FpuCompareResult(result_0=Rd, flags=flags)
 
 
 class Feq_d(Instruction):
@@ -24897,7 +25277,7 @@ class Feq_d(Instruction):
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RR'
+    category = 'FPU_COMPARE'
 
     def __init__(self, machInst):
         super().__init__('feq_d', machInst)
@@ -24920,6 +25300,12 @@ class Feq_d(Instruction):
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
+        # NV only on signaling-NaN inputs — RISC-V unpriv spec §8.4.
+        # A quiet NaN compares false WITHOUT signalling (test 8/9 expect flags 0x00).
+        if (Fs1_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs1_bits & 0x000fffffffffffff) != 0 and (Fs1_bits & 0x0008000000000000) == 0:
+            flags |= 0x10
+        if (Fs2_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs2_bits & 0x000fffffffffffff) != 0 and (Fs2_bits & 0x0008000000000000) == 0:
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
@@ -24936,16 +25322,26 @@ class Feq_d(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
+        # NV only on signaling-NaN inputs — RISC-V unpriv spec §8.4.
+        # A quiet NaN compares false WITHOUT signalling (test 8/9 expect flags 0x00).
+        if (Fs1_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs1_bits & 0x000fffffffffffff) != 0 and (Fs1_bits & 0x0008000000000000) == 0:
+            flags |= 0x10
+        if (Fs2_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs2_bits & 0x000fffffffffffff) != 0 and (Fs2_bits & 0x0008000000000000) == 0:
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
             Rd = 1 if fs1 == fs2 else 0
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Rd)
+        return FpuCompareResult(result_0=Rd, flags=flags)
 
 
 class Fleq_d(Instruction):
@@ -24961,7 +25357,7 @@ class Fleq_d(Instruction):
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RR'
+    category = 'FPU_COMPARE'
 
     def __init__(self, machInst):
         super().__init__('fleq_d', machInst)
@@ -25000,6 +25396,10 @@ class Fleq_d(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -25009,7 +25409,7 @@ class Fleq_d(Instruction):
             Rd = 1 if fs1 <= fs2 else 0
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Rd)
+        return FpuCompareResult(result_0=Rd, flags=flags)
 
 
 class Fltq_d(Instruction):
@@ -25025,7 +25425,7 @@ class Fltq_d(Instruction):
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RR'
+    category = 'FPU_COMPARE'
 
     def __init__(self, machInst):
         super().__init__('fltq_d', machInst)
@@ -25064,6 +25464,10 @@ class Fltq_d(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -25073,7 +25477,7 @@ class Fltq_d(Instruction):
             Rd = 1 if fs1 < fs2 else 0
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Rd)
+        return FpuCompareResult(result_0=Rd, flags=flags)
 
 
 class Fle_h(Instruction):
@@ -25089,7 +25493,7 @@ class Fle_h(Instruction):
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RR'
+    category = 'FPU_COMPARE'
 
     def __init__(self, machInst):
         super().__init__('fle_h', machInst)
@@ -25112,6 +25516,11 @@ class Fle_h(Instruction):
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
+        # NV on ANY NaN input (quiet or signaling) — RISC-V unpriv spec §8.4.
+        if (Fs1_bits & 0x7c00) == 0x7c00 and (Fs1_bits & 0x03ff) != 0:
+            flags |= 0x10
+        if (Fs2_bits & 0x7c00) == 0x7c00 and (Fs2_bits & 0x03ff) != 0:
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
@@ -25128,16 +25537,25 @@ class Fle_h(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
+        # NV on ANY NaN input (quiet or signaling) — RISC-V unpriv spec §8.4.
+        if (Fs1_bits & 0x7c00) == 0x7c00 and (Fs1_bits & 0x03ff) != 0:
+            flags |= 0x10
+        if (Fs2_bits & 0x7c00) == 0x7c00 and (Fs2_bits & 0x03ff) != 0:
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
             Rd = 1 if fs1 <= fs2 else 0
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Rd)
+        return FpuCompareResult(result_0=Rd, flags=flags)
 
 
 class Flt_h(Instruction):
@@ -25153,7 +25571,7 @@ class Flt_h(Instruction):
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RR'
+    category = 'FPU_COMPARE'
 
     def __init__(self, machInst):
         super().__init__('flt_h', machInst)
@@ -25176,6 +25594,11 @@ class Flt_h(Instruction):
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
+        # NV on ANY NaN input (quiet or signaling) — RISC-V unpriv spec §8.4.
+        if (Fs1_bits & 0x7c00) == 0x7c00 and (Fs1_bits & 0x03ff) != 0:
+            flags |= 0x10
+        if (Fs2_bits & 0x7c00) == 0x7c00 and (Fs2_bits & 0x03ff) != 0:
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
@@ -25192,16 +25615,25 @@ class Flt_h(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
+        # NV on ANY NaN input (quiet or signaling) — RISC-V unpriv spec §8.4.
+        if (Fs1_bits & 0x7c00) == 0x7c00 and (Fs1_bits & 0x03ff) != 0:
+            flags |= 0x10
+        if (Fs2_bits & 0x7c00) == 0x7c00 and (Fs2_bits & 0x03ff) != 0:
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
             Rd = 1 if fs1 < fs2 else 0
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Rd)
+        return FpuCompareResult(result_0=Rd, flags=flags)
 
 
 class Feq_h(Instruction):
@@ -25217,7 +25649,7 @@ class Feq_h(Instruction):
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RR'
+    category = 'FPU_COMPARE'
 
     def __init__(self, machInst):
         super().__init__('feq_h', machInst)
@@ -25240,6 +25672,11 @@ class Feq_h(Instruction):
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
+        # NV only on signaling-NaN inputs — RISC-V unpriv spec §8.4.
+        if (Fs1_bits & 0x7c00) == 0x7c00 and (Fs1_bits & 0x03ff) != 0 and (Fs1_bits & 0x0200) == 0:
+            flags |= 0x10
+        if (Fs2_bits & 0x7c00) == 0x7c00 and (Fs2_bits & 0x03ff) != 0 and (Fs2_bits & 0x0200) == 0:
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
@@ -25256,16 +25693,25 @@ class Feq_h(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
+        # NV only on signaling-NaN inputs — RISC-V unpriv spec §8.4.
+        if (Fs1_bits & 0x7c00) == 0x7c00 and (Fs1_bits & 0x03ff) != 0 and (Fs1_bits & 0x0200) == 0:
+            flags |= 0x10
+        if (Fs2_bits & 0x7c00) == 0x7c00 and (Fs2_bits & 0x03ff) != 0 and (Fs2_bits & 0x0200) == 0:
+            flags |= 0x10
         if fs1 != fs1 or fs2 != fs2:
             Rd = 0
         else:
             Rd = 1 if fs1 == fs2 else 0
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Rd)
+        return FpuCompareResult(result_0=Rd, flags=flags)
 
 
 class Fleq_h(Instruction):
@@ -25281,7 +25727,7 @@ class Fleq_h(Instruction):
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RR'
+    category = 'FPU_COMPARE'
 
     def __init__(self, machInst):
         super().__init__('fleq_h', machInst)
@@ -25320,6 +25766,10 @@ class Fleq_h(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -25329,7 +25779,7 @@ class Fleq_h(Instruction):
             Rd = 1 if fs1 <= fs2 else 0
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Rd)
+        return FpuCompareResult(result_0=Rd, flags=flags)
 
 
 class Fltq_h(Instruction):
@@ -25345,7 +25795,7 @@ class Fltq_h(Instruction):
     srcRegSpecs = ['FS1', 'FS2']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RR'
+    category = 'FPU_COMPARE'
 
     def __init__(self, machInst):
         super().__init__('fltq_h', machInst)
@@ -25384,6 +25834,10 @@ class Fltq_h(Instruction):
         Fs2_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -25393,7 +25847,7 @@ class Fltq_h(Instruction):
             Rd = 1 if fs1 < fs2 else 0
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Rd)
+        return FpuCompareResult(result_0=Rd, flags=flags)
 
 
 class Fmvp_d_x(Instruction):
@@ -25443,11 +25897,15 @@ class Fmvp_d_x(Instruction):
         Rs2 = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = ((Rs2 & 0xFFFFFFFF) << 32) | (Rs1 & 0xFFFFFFFF)
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Fd_bits)
+        return FpuRRResult(result_0=Fd_bits, flags=flags)
 
 
 class Fcvt_w_s(Instruction):
@@ -25463,7 +25921,7 @@ class Fcvt_w_s(Instruction):
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLOAT_TO_INT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_w_s', machInst)
@@ -25506,6 +25964,10 @@ class Fcvt_w_s(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         if fs1 != fs1:
@@ -25522,7 +25984,7 @@ class Fcvt_w_s(Instruction):
                 Rd = int(fs1) & 0xFFFFFFFF
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Rd)
+        return FpuFloatToIntResult(result_0=Rd, flags=flags)
 
 
 class Fcvt_wu_s(Instruction):
@@ -25538,7 +26000,7 @@ class Fcvt_wu_s(Instruction):
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLOAT_TO_INT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_wu_s', machInst)
@@ -25577,6 +26039,10 @@ class Fcvt_wu_s(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         if fs1 != fs1:
@@ -25589,7 +26055,7 @@ class Fcvt_wu_s(Instruction):
             Rd = int(fs1) & 0xFFFFFFFF
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Rd)
+        return FpuFloatToIntResult(result_0=Rd, flags=flags)
 
 
 class Fcvt_l_s(Instruction):
@@ -25605,7 +26071,7 @@ class Fcvt_l_s(Instruction):
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLOAT_TO_INT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_l_s', machInst)
@@ -25644,6 +26110,10 @@ class Fcvt_l_s(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         if fs1 != fs1:
@@ -25656,7 +26126,7 @@ class Fcvt_l_s(Instruction):
             Rd = intrvSext(fs1)
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Rd)
+        return FpuFloatToIntResult(result_0=Rd, flags=flags)
 
 
 class Fcvt_lu_s(Instruction):
@@ -25672,7 +26142,7 @@ class Fcvt_lu_s(Instruction):
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLOAT_TO_INT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_lu_s', machInst)
@@ -25711,6 +26181,10 @@ class Fcvt_lu_s(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         if fs1 != fs1:
@@ -25723,7 +26197,7 @@ class Fcvt_lu_s(Instruction):
             Rd = intrvSext(fs1)
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Rd)
+        return FpuFloatToIntResult(result_0=Rd, flags=flags)
 
 
 class Fcvt_w_d(Instruction):
@@ -25739,7 +26213,7 @@ class Fcvt_w_d(Instruction):
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLOAT_TO_INT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_w_d', machInst)
@@ -25778,6 +26252,10 @@ class Fcvt_w_d(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         if fs1 != fs1:
@@ -25790,7 +26268,7 @@ class Fcvt_w_d(Instruction):
             Rd = int(fs1) & 0xFFFFFFFF
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Rd)
+        return FpuFloatToIntResult(result_0=Rd, flags=flags)
 
 
 class Fcvt_wu_d(Instruction):
@@ -25806,7 +26284,7 @@ class Fcvt_wu_d(Instruction):
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLOAT_TO_INT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_wu_d', machInst)
@@ -25845,6 +26323,10 @@ class Fcvt_wu_d(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         if fs1 != fs1:
@@ -25857,7 +26339,7 @@ class Fcvt_wu_d(Instruction):
             Rd = int(fs1) & 0xFFFFFFFF
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Rd)
+        return FpuFloatToIntResult(result_0=Rd, flags=flags)
 
 
 class Fcvt_l_d(Instruction):
@@ -25873,7 +26355,7 @@ class Fcvt_l_d(Instruction):
     srcRegSpecs = ['RD', 'FS1']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RR'
+    category = 'FPU_COMPARE'
 
     def __init__(self, machInst):
         super().__init__('fcvt_l_d', machInst)
@@ -25915,6 +26397,10 @@ class Fcvt_l_d(Instruction):
         Fs1_bits = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         if fs1 != fs1:
@@ -25928,7 +26414,7 @@ class Fcvt_l_d(Instruction):
         Rd = Rd
 
         # Construct and return result dataclass
-        return FpuRRResult(result_0=Rd)
+        return FpuCompareResult(result_0=Rd, flags=flags)
 
 
 class Fcvt_lu_d(Instruction):
@@ -25944,7 +26430,7 @@ class Fcvt_lu_d(Instruction):
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLOAT_TO_INT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_lu_d', machInst)
@@ -25983,6 +26469,10 @@ class Fcvt_lu_d(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         if fs1 != fs1:
@@ -25995,7 +26485,7 @@ class Fcvt_lu_d(Instruction):
             Rd = intrvSext(fs1)
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Rd)
+        return FpuFloatToIntResult(result_0=Rd, flags=flags)
 
 
 class Fcvtmod_w_d(Instruction):
@@ -26011,7 +26501,7 @@ class Fcvtmod_w_d(Instruction):
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLOAT_TO_INT'
 
     def __init__(self, machInst):
         super().__init__('fcvtmod_w_d', machInst)
@@ -26050,6 +26540,10 @@ class Fcvtmod_w_d(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         if fs1 != fs1:
@@ -26062,7 +26556,7 @@ class Fcvtmod_w_d(Instruction):
             Rd = int(fs1) & 0xFFFFFFFF
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Rd)
+        return FpuFloatToIntResult(result_0=Rd, flags=flags)
 
 
 class Fcvt_w_h(Instruction):
@@ -26078,7 +26572,7 @@ class Fcvt_w_h(Instruction):
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLOAT_TO_INT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_w_h', machInst)
@@ -26117,6 +26611,10 @@ class Fcvt_w_h(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         if fs1 != fs1:
@@ -26129,7 +26627,7 @@ class Fcvt_w_h(Instruction):
             Rd = int(fs1) & 0xFFFFFFFF
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Rd)
+        return FpuFloatToIntResult(result_0=Rd, flags=flags)
 
 
 class Fcvt_wu_h(Instruction):
@@ -26145,7 +26643,7 @@ class Fcvt_wu_h(Instruction):
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLOAT_TO_INT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_wu_h', machInst)
@@ -26184,6 +26682,10 @@ class Fcvt_wu_h(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         if fs1 != fs1:
@@ -26196,7 +26698,7 @@ class Fcvt_wu_h(Instruction):
             Rd = int(fs1) & 0xFFFFFFFF
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Rd)
+        return FpuFloatToIntResult(result_0=Rd, flags=flags)
 
 
 class Fcvt_l_h(Instruction):
@@ -26212,7 +26714,7 @@ class Fcvt_l_h(Instruction):
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLOAT_TO_INT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_l_h', machInst)
@@ -26251,6 +26753,10 @@ class Fcvt_l_h(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         if fs1 != fs1:
@@ -26263,7 +26769,7 @@ class Fcvt_l_h(Instruction):
             Rd = intrvSext(fs1)
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Rd)
+        return FpuFloatToIntResult(result_0=Rd, flags=flags)
 
 
 class Fcvt_lu_h(Instruction):
@@ -26279,7 +26785,7 @@ class Fcvt_lu_h(Instruction):
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLOAT_TO_INT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_lu_h', machInst)
@@ -26318,6 +26824,10 @@ class Fcvt_lu_h(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         if fs1 != fs1:
@@ -26330,7 +26840,7 @@ class Fcvt_lu_h(Instruction):
             Rd = intrvSext(fs1)
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Rd)
+        return FpuFloatToIntResult(result_0=Rd, flags=flags)
 
 
 class Fcvt_s_w(Instruction):
@@ -26346,7 +26856,7 @@ class Fcvt_s_w(Instruction):
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_INT_TO_FLOAT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_s_w', machInst)
@@ -26377,11 +26887,15 @@ class Fcvt_s_w(Instruction):
         Rs1 = signed_word(operands.src_val_0)
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float32_to_bits(float(Rs1))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
 
 
 class Fcvt_s_wu(Instruction):
@@ -26397,7 +26911,7 @@ class Fcvt_s_wu(Instruction):
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_INT_TO_FLOAT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_s_wu', machInst)
@@ -26428,11 +26942,15 @@ class Fcvt_s_wu(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float32_to_bits(float(Rs1 & 0xFFFFFFFF))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
 
 
 class Fcvt_s_l(Instruction):
@@ -26448,7 +26966,7 @@ class Fcvt_s_l(Instruction):
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_INT_TO_FLOAT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_s_l', machInst)
@@ -26479,11 +26997,15 @@ class Fcvt_s_l(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float32_to_bits(float(Rs1))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
 
 
 class Fcvt_s_lu(Instruction):
@@ -26499,7 +27021,7 @@ class Fcvt_s_lu(Instruction):
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_INT_TO_FLOAT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_s_lu', machInst)
@@ -26530,11 +27052,15 @@ class Fcvt_s_lu(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float32_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
 
 
 class Fcvt_d_w(Instruction):
@@ -26550,7 +27076,7 @@ class Fcvt_d_w(Instruction):
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_INT_TO_FLOAT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_d_w', machInst)
@@ -26581,11 +27107,15 @@ class Fcvt_d_w(Instruction):
         Rs1 = signed_word(operands.src_val_0)
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float64_to_bits(float(Rs1))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
 
 
 class Fcvt_d_wu(Instruction):
@@ -26601,7 +27131,7 @@ class Fcvt_d_wu(Instruction):
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_INT_TO_FLOAT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_d_wu', machInst)
@@ -26632,11 +27162,15 @@ class Fcvt_d_wu(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float64_to_bits(float(Rs1 & 0xFFFFFFFF))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
 
 
 class Fcvt_d_l(Instruction):
@@ -26652,7 +27186,7 @@ class Fcvt_d_l(Instruction):
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_INT_TO_FLOAT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_d_l', machInst)
@@ -26683,11 +27217,15 @@ class Fcvt_d_l(Instruction):
         Rs1 = signed_dword(operands.src_val_0)
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float64_to_bits(float(Rs1))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
 
 
 class Fcvt_d_lu(Instruction):
@@ -26703,7 +27241,7 @@ class Fcvt_d_lu(Instruction):
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_INT_TO_FLOAT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_d_lu', machInst)
@@ -26734,11 +27272,15 @@ class Fcvt_d_lu(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float64_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
 
 
 class Fcvt_h_w(Instruction):
@@ -26754,7 +27296,7 @@ class Fcvt_h_w(Instruction):
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_INT_TO_FLOAT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_h_w', machInst)
@@ -26785,11 +27327,15 @@ class Fcvt_h_w(Instruction):
         Rs1 = signed_word(operands.src_val_0)
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float16_to_bits(float(Rs1))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
 
 
 class Fcvt_h_wu(Instruction):
@@ -26805,7 +27351,7 @@ class Fcvt_h_wu(Instruction):
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_INT_TO_FLOAT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_h_wu', machInst)
@@ -26836,11 +27382,15 @@ class Fcvt_h_wu(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float16_to_bits(float(Rs1 & 0xFFFFFFFF))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
 
 
 class Fcvt_h_l(Instruction):
@@ -26856,7 +27406,7 @@ class Fcvt_h_l(Instruction):
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_INT_TO_FLOAT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_h_l', machInst)
@@ -26887,11 +27437,15 @@ class Fcvt_h_l(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float16_to_bits(float(Rs1))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
 
 
 class Fcvt_h_lu(Instruction):
@@ -26907,7 +27461,7 @@ class Fcvt_h_lu(Instruction):
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_INT_TO_FLOAT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_h_lu', machInst)
@@ -26938,11 +27492,15 @@ class Fcvt_h_lu(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float16_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
 
 
 class Fmv_x_w(Instruction):
@@ -26958,7 +27516,7 @@ class Fmv_x_w(Instruction):
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLOAT_TO_INT'
 
     def __init__(self, machInst):
         super().__init__('fmv_x_w', machInst)
@@ -26992,6 +27550,10 @@ class Fmv_x_w(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         result = Fs1_bits & 0xFFFFFFFF
         if (result & 0x80000000) != 0:
@@ -26999,7 +27561,7 @@ class Fmv_x_w(Instruction):
         Rd = result
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Rd)
+        return FpuFloatToIntResult(result_0=Rd, flags=flags)
 
 
 class Fclass_s(Instruction):
@@ -27015,7 +27577,7 @@ class Fclass_s(Instruction):
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLOAT_TO_INT'
 
     def __init__(self, machInst):
         super().__init__('fclass_s', machInst)
@@ -27073,6 +27635,10 @@ class Fclass_s(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         b = Fs1_bits & 0xFFFFFFFF
@@ -27104,7 +27670,7 @@ class Fclass_s(Instruction):
             Rd = 0
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Rd)
+        return FpuFloatToIntResult(result_0=Rd, flags=flags)
 
 
 class Fmv_x_d(Instruction):
@@ -27120,7 +27686,7 @@ class Fmv_x_d(Instruction):
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLOAT_TO_INT'
 
     def __init__(self, machInst):
         super().__init__('fmv_x_d', machInst)
@@ -27151,11 +27717,15 @@ class Fmv_x_d(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         Rd = Fs1_bits
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Rd)
+        return FpuFloatToIntResult(result_0=Rd, flags=flags)
 
 
 class Fmvh_x_d(Instruction):
@@ -27171,7 +27741,7 @@ class Fmvh_x_d(Instruction):
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLOAT_TO_INT'
 
     def __init__(self, machInst):
         super().__init__('fmvh_x_d', machInst)
@@ -27202,11 +27772,15 @@ class Fmvh_x_d(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         Rd = sext(Fs1_bits >> 32, 32)
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Rd)
+        return FpuFloatToIntResult(result_0=Rd, flags=flags)
 
 
 class Fclass_d(Instruction):
@@ -27222,7 +27796,7 @@ class Fclass_d(Instruction):
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLOAT_TO_INT'
 
     def __init__(self, machInst):
         super().__init__('fclass_d', machInst)
@@ -27280,6 +27854,10 @@ class Fclass_d(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         b = Fs1_bits & 0xFFFFFFFFFFFFFFFF
@@ -27311,7 +27889,7 @@ class Fclass_d(Instruction):
             Rd = 0
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Rd)
+        return FpuFloatToIntResult(result_0=Rd, flags=flags)
 
 
 class Fmv_x_h(Instruction):
@@ -27327,7 +27905,7 @@ class Fmv_x_h(Instruction):
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLOAT_TO_INT'
 
     def __init__(self, machInst):
         super().__init__('fmv_x_h', machInst)
@@ -27361,6 +27939,10 @@ class Fmv_x_h(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         result = Fs1_bits & 0xFFFF
         if result & 0x8000:
@@ -27368,7 +27950,7 @@ class Fmv_x_h(Instruction):
         Rd = result
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Rd)
+        return FpuFloatToIntResult(result_0=Rd, flags=flags)
 
 
 class Fclass_h(Instruction):
@@ -27384,7 +27966,7 @@ class Fclass_h(Instruction):
     srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLOAT_TO_INT'
 
     def __init__(self, machInst):
         super().__init__('fclass_h', machInst)
@@ -27442,6 +28024,10 @@ class Fclass_h(Instruction):
         Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         b = Fs1_bits & 0xFFFF
@@ -27473,7 +28059,7 @@ class Fclass_h(Instruction):
             Rd = 0
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Rd)
+        return FpuFloatToIntResult(result_0=Rd, flags=flags)
 
 
 class Fmv_w_x(Instruction):
@@ -27489,7 +28075,7 @@ class Fmv_w_x(Instruction):
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_INT_TO_FLOAT'
 
     def __init__(self, machInst):
         super().__init__('fmv_w_x', machInst)
@@ -27520,11 +28106,15 @@ class Fmv_w_x(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = Rs1 & 0xFFFFFFFF
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
 
 
 class Fli_s(Instruction):
@@ -27539,7 +28129,7 @@ class Fli_s(Instruction):
     srcRegSpecs = []
     destRegSpecs = ['FD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLI'
 
     def __init__(self, machInst):
         super().__init__('fli_s', machInst)
@@ -27601,6 +28191,10 @@ class Fli_s(Instruction):
         # Read from operand dataclass
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         imm = [
             0xbf800000,
@@ -27639,7 +28233,7 @@ class Fli_s(Instruction):
         Fd_bits = imm[RS1(self.machInst)] & 0xFFFFFFFF
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuFliResult(result_0=Fd_bits, flags=flags)
 
 
 class Fmv_d_x(Instruction):
@@ -27655,7 +28249,7 @@ class Fmv_d_x(Instruction):
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_INT_TO_FLOAT'
 
     def __init__(self, machInst):
         super().__init__('fmv_d_x', machInst)
@@ -27686,11 +28280,15 @@ class Fmv_d_x(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = Rs1 & 0xFFFFFFFFFFFFFFFF
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
 
 
 class Fli_d(Instruction):
@@ -27705,7 +28303,7 @@ class Fli_d(Instruction):
     srcRegSpecs = []
     destRegSpecs = ['FD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLI'
 
     def __init__(self, machInst):
         super().__init__('fli_d', machInst)
@@ -27767,6 +28365,10 @@ class Fli_d(Instruction):
         # Read from operand dataclass
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         imm = [
             0xbff0000000000000,
@@ -27805,7 +28407,7 @@ class Fli_d(Instruction):
         Fd_bits = imm[RS1(self.machInst)] & 0xFFFFFFFFFFFFFFFF
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuFliResult(result_0=Fd_bits, flags=flags)
 
 
 class Fmv_h_x(Instruction):
@@ -27821,7 +28423,7 @@ class Fmv_h_x(Instruction):
     srcRegSpecs = ['RS1']
     destRegSpecs = ['FD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_INT_TO_FLOAT'
 
     def __init__(self, machInst):
         super().__init__('fmv_h_x', machInst)
@@ -27852,11 +28454,15 @@ class Fmv_h_x(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = Rs1 & 0xFFFF
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuIntToFloatResult(result_0=Fd_bits, flags=flags)
 
 
 class Fli_h(Instruction):
@@ -27871,7 +28477,7 @@ class Fli_h(Instruction):
     srcRegSpecs = []
     destRegSpecs = ['FD']
     # Instruction category
-    category = 'FPU_RI'
+    category = 'FPU_FLI'
 
     def __init__(self, machInst):
         super().__init__('fli_h', machInst)
@@ -27933,6 +28539,10 @@ class Fli_h(Instruction):
         # Read from operand dataclass
 
         # Execute (using phased_code with xc refs replaced)
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
+        # fcsr.fflags by WriteBack (D3). Compute bodies may OR into `flags`;
+        # the default 0 means "no exceptions raised".
+        flags = 0
 
         imm = [
             0xbc00,
@@ -27971,7 +28581,7 @@ class Fli_h(Instruction):
         Fd_bits = imm[RS1(self.machInst)] & 0xFFFF
 
         # Construct and return result dataclass
-        return FpuRIResult(result_0=Fd_bits)
+        return FpuFliResult(result_0=Fd_bits, flags=flags)
 
 
 class Vadd_vv(Instruction):
@@ -52257,7 +52867,7 @@ class Csrrsi(Instruction):
 
         # Execute
         self.csr_num = bits(self.machInst, 31, 20)
-        self.csr_write_valid = (uimm != 0)
+        self.csr_write_valid = (CSRIMM(self.machInst) != 0)
 
         csr_num = bits(self.machInst, 31, 20)
         data = operands.csr_val
@@ -52276,7 +52886,7 @@ class Csrrsi(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
         self.csr_num = bits(self.machInst, 31, 20)
-        self.csr_write_valid = (uimm != 0)
+        self.csr_write_valid = (CSRIMM(self.machInst) != 0)
 
         csr_num = bits(self.machInst, 31, 20)
         data = operands.csr_val
@@ -52317,7 +52927,7 @@ class Csrrci(Instruction):
 
         # Execute
         self.csr_num = bits(self.machInst, 31, 20)
-        self.csr_write_valid = (uimm != 0)
+        self.csr_write_valid = (CSRIMM(self.machInst) != 0)
 
         csr_num = bits(self.machInst, 31, 20)
         data = operands.csr_val
@@ -52336,7 +52946,7 @@ class Csrrci(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
         self.csr_num = bits(self.machInst, 31, 20)
-        self.csr_write_valid = (uimm != 0)
+        self.csr_write_valid = (CSRIMM(self.machInst) != 0)
 
         csr_num = bits(self.machInst, 31, 20)
         data = operands.csr_val

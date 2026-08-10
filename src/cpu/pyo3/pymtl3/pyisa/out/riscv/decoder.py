@@ -11831,15 +11831,15 @@ def decode_numSrcRegs(machInst, rv_type=1):
             elif FUNCT7(machInst) == 16:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return 0
+                    return 2
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return 0
+                    return 2
                     
                 elif ROUND_MODE(machInst) == 2:
                     
-                    return 0
+                    return 2
                     
                 else:
                     return 0
@@ -11847,15 +11847,15 @@ def decode_numSrcRegs(machInst, rv_type=1):
             elif FUNCT7(machInst) == 17:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return 0
+                    return 2
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return 0
+                    return 2
                     
                 elif ROUND_MODE(machInst) == 2:
                     
-                    return 0
+                    return 2
                     
                 else:
                     return 0
@@ -16516,15 +16516,15 @@ def decode_numDestRegs(machInst, rv_type=1):
             elif FUNCT7(machInst) == 16:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return 0
+                    return 1
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return 0
+                    return 1
                     
                 elif ROUND_MODE(machInst) == 2:
                     
-                    return 0
+                    return 1
                     
                 else:
                     return 0
@@ -16532,15 +16532,15 @@ def decode_numDestRegs(machInst, rv_type=1):
             elif FUNCT7(machInst) == 17:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return 0
+                    return 1
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return 0
+                    return 1
                     
                 elif ROUND_MODE(machInst) == 2:
                     
-                    return 0
+                    return 1
                     
                 else:
                     return 0
@@ -18768,28 +18768,28 @@ def decode_srcRegIdx(machInst, rv_type=1):
     if QUADRANT(machInst) == 0:
         if COPCODE(machInst) == 0:
             
-            return [StackPointerReg(machInst)]
+            return [(StackPointerReg(machInst), 0)]
             
         elif COPCODE(machInst) == 1:
             if ENABLE_ZCD(machInst) == 1:
                 
-                return [RP1(machInst) + 8]
+                return [(RP1(machInst) + 8, 0)]
                 
             else:
                 return []
             
         elif COPCODE(machInst) == 2:
             
-            return [RP1(machInst) + 8]
+            return [(RP1(machInst) + 8, 0)]
             
         elif COPCODE(machInst) == 3:
             if RVTYPE(machInst) == 0:
                 
-                return [RP1(machInst) + 8]
+                return [(RP1(machInst) + 8, 0)]
                 
             elif RVTYPE(machInst) == 1:
                 
-                return [RP1(machInst) + 8]
+                return [(RP1(machInst) + 8, 0)]
                 
             else:
                 return []
@@ -18797,27 +18797,27 @@ def decode_srcRegIdx(machInst, rv_type=1):
         elif COPCODE(machInst) == 4:
             if CFUNCT6LOW3(machInst) == 0:
                 
-                return [RP1(machInst) + 8]
+                return [(RP1(machInst) + 8, 0)]
                 
             elif CFUNCT6LOW3(machInst) == 1:
                 if CFUNCT1BIT6(machInst) == 0:
                     
-                    return [RP1(machInst) + 8]
+                    return [(RP1(machInst) + 8, 0)]
                     
                 elif CFUNCT1BIT6(machInst) == 1:
                     
-                    return [RP1(machInst) + 8]
+                    return [(RP1(machInst) + 8, 0)]
                     
                 else:
                     return []
                 
             elif CFUNCT6LOW3(machInst) == 2:
                 
-                return [RP1(machInst) + 8, RP2(machInst) + 8]
+                return [(RP1(machInst) + 8, 0), (RP2(machInst) + 8, 0)]
                 
             elif CFUNCT6LOW3(machInst) == 3:
                 
-                return [RP1(machInst) + 8, RP2(machInst) + 8]
+                return [(RP1(machInst) + 8, 0), (RP2(machInst) + 8, 0)]
                 
             else:
                 return []
@@ -18825,23 +18825,23 @@ def decode_srcRegIdx(machInst, rv_type=1):
         elif COPCODE(machInst) == 5:
             if ENABLE_ZCD(machInst) == 1:
                 
-                return [RP1(machInst) + 8, FP2(machInst) + 8]
+                return [(RP1(machInst) + 8, 0), (FP2(machInst) + 8, 1)]
                 
             else:
                 return []
             
         elif COPCODE(machInst) == 6:
             
-            return [RP1(machInst) + 8, RP2(machInst) + 8]
+            return [(RP1(machInst) + 8, 0), (RP2(machInst) + 8, 0)]
             
         elif COPCODE(machInst) == 7:
             if RVTYPE(machInst) == 0:
                 
-                return [RP1(machInst) + 8, FP2(machInst) + 8]
+                return [(RP1(machInst) + 8, 0), (FP2(machInst) + 8, 1)]
                 
             elif RVTYPE(machInst) == 1:
                 
-                return [RP1(machInst) + 8, RP2(machInst) + 8]
+                return [(RP1(machInst) + 8, 0), (RP2(machInst) + 8, 0)]
                 
             else:
                 return []
@@ -18852,7 +18852,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
     elif QUADRANT(machInst) == 1:
         if COPCODE(machInst) == 0:
             
-            return [RC1(machInst)]
+            return [(RC1(machInst), 0)]
             
         elif COPCODE(machInst) == 1:
             if RVTYPE(machInst) == 0:
@@ -18861,7 +18861,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 
             elif RVTYPE(machInst) == 1:
                 
-                return [RC1(machInst)]
+                return [(RC1(machInst), 0)]
                 
             else:
                 return []
@@ -18873,7 +18873,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
         elif COPCODE(machInst) == 3:
             if RC1(machInst) == 2:
                 
-                return [StackPointerReg(machInst)]
+                return [(StackPointerReg(machInst), 0)]
                 
             else:
                 
@@ -18882,33 +18882,33 @@ def decode_srcRegIdx(machInst, rv_type=1):
         elif COPCODE(machInst) == 4:
             if CFUNCT2HIGH(machInst) == 0:
                 
-                return [RP1(machInst) + 8]
+                return [(RP1(machInst) + 8, 0)]
                 
             elif CFUNCT2HIGH(machInst) == 1:
                 
-                return [RP1(machInst) + 8]
+                return [(RP1(machInst) + 8, 0)]
                 
             elif CFUNCT2HIGH(machInst) == 2:
                 
-                return [RP1(machInst) + 8]
+                return [(RP1(machInst) + 8, 0)]
                 
             elif CFUNCT2HIGH(machInst) == 3:
                 if CFUNCT1(machInst) == 0:
                     if CFUNCT2LOW(machInst) == 0:
                         
-                        return [RP1(machInst) + 8, RP2(machInst) + 8]
+                        return [(RP1(machInst) + 8, 0), (RP2(machInst) + 8, 0)]
                         
                     elif CFUNCT2LOW(machInst) == 1:
                         
-                        return [RP1(machInst) + 8, RP2(machInst) + 8]
+                        return [(RP1(machInst) + 8, 0), (RP2(machInst) + 8, 0)]
                         
                     elif CFUNCT2LOW(machInst) == 2:
                         
-                        return [RP1(machInst) + 8, RP2(machInst) + 8]
+                        return [(RP1(machInst) + 8, 0), (RP2(machInst) + 8, 0)]
                         
                     elif CFUNCT2LOW(machInst) == 3:
                         
-                        return [RP1(machInst) + 8, RP2(machInst) + 8]
+                        return [(RP1(machInst) + 8, 0), (RP2(machInst) + 8, 0)]
                         
                     else:
                         return []
@@ -18917,7 +18917,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     if CFUNCT2LOW(machInst) == 0:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RP1(machInst) + 8, RP2(machInst) + 8]
+                            return [(RP1(machInst) + 8, 0), (RP2(machInst) + 8, 0)]
                             
                         else:
                             return []
@@ -18925,43 +18925,43 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     elif CFUNCT2LOW(machInst) == 1:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RP1(machInst) + 8, RP2(machInst) + 8]
+                            return [(RP1(machInst) + 8, 0), (RP2(machInst) + 8, 0)]
                             
                         else:
                             return []
                         
                     elif CFUNCT2LOW(machInst) == 2:
                         
-                        return [RP1(machInst) + 8, RP2(machInst) + 8]
+                        return [(RP1(machInst) + 8, 0), (RP2(machInst) + 8, 0)]
                         
                     elif CFUNCT2LOW(machInst) == 3:
                         if RP2(machInst) == 0:
                             
-                            return [RP1(machInst) + 8]
+                            return [(RP1(machInst) + 8, 0)]
                             
                         elif RP2(machInst) == 1:
                             
-                            return [RP1(machInst) + 8]
+                            return [(RP1(machInst) + 8, 0)]
                             
                         elif RP2(machInst) == 2:
                             
-                            return [RP1(machInst) + 8]
+                            return [(RP1(machInst) + 8, 0)]
                             
                         elif RP2(machInst) == 3:
                             
-                            return [RP1(machInst) + 8]
+                            return [(RP1(machInst) + 8, 0)]
                             
                         elif RP2(machInst) == 4:
                             if RVTYPE(machInst) == 1:
                                 
-                                return [RP1(machInst) + 8]
+                                return [(RP1(machInst) + 8, 0)]
                                 
                             else:
                                 return []
                             
                         elif RP2(machInst) == 5:
                             
-                            return [RP1(machInst) + 8]
+                            return [(RP1(machInst) + 8, 0)]
                             
                         else:
                             return []
@@ -18981,11 +18981,11 @@ def decode_srcRegIdx(machInst, rv_type=1):
             
         elif COPCODE(machInst) == 6:
             
-            return [RP1(machInst) + 8]
+            return [(RP1(machInst) + 8, 0)]
             
         elif COPCODE(machInst) == 7:
             
-            return [RP1(machInst) + 8]
+            return [(RP1(machInst) + 8, 0)]
             
         else:
             return []
@@ -18993,28 +18993,28 @@ def decode_srcRegIdx(machInst, rv_type=1):
     elif QUADRANT(machInst) == 2:
         if COPCODE(machInst) == 0:
             
-            return [RC1(machInst)]
+            return [(RC1(machInst), 0)]
             
         elif COPCODE(machInst) == 1:
             if ENABLE_ZCD(machInst) == 1:
                 
-                return [StackPointerReg(machInst)]
+                return [(StackPointerReg(machInst), 0)]
                 
             else:
                 return []
             
         elif COPCODE(machInst) == 2:
             
-            return [StackPointerReg(machInst)]
+            return [(StackPointerReg(machInst), 0)]
             
         elif COPCODE(machInst) == 3:
             if RVTYPE(machInst) == 0:
                 
-                return [StackPointerReg(machInst)]
+                return [(StackPointerReg(machInst), 0)]
                 
             elif RVTYPE(machInst) == 1:
                 
-                return [StackPointerReg(machInst)]
+                return [(StackPointerReg(machInst), 0)]
                 
             else:
                 return []
@@ -19023,11 +19023,11 @@ def decode_srcRegIdx(machInst, rv_type=1):
             if CFUNCT1(machInst) == 0:
                 if RC2(machInst) == 0:
                     
-                    return [RC1(machInst)]
+                    return [(RC1(machInst), 0)]
                     
                 else:
                     
-                    return [RC2(machInst)]
+                    return [(RC2(machInst), 0)]
                 
             elif CFUNCT1(machInst) == 1:
                 if RC2(machInst) == 0:
@@ -19037,11 +19037,11 @@ def decode_srcRegIdx(machInst, rv_type=1):
                         
                     else:
                         
-                        return [RC1(machInst)]
+                        return [(RC1(machInst), 0)]
                     
                 else:
                     
-                    return [RC1(machInst), RC2(machInst)]
+                    return [(RC1(machInst), 0), (RC2(machInst), 0)]
                 
             else:
                 return []
@@ -19072,11 +19072,11 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif CFUNCT6LOW3(machInst) == 6:
                     if CFUNCT2MID(machInst) == 0:
                         
-                        return [StackPointerReg(machInst)]
+                        return [(StackPointerReg(machInst), 0)]
                         
                     elif CFUNCT2MID(machInst) == 2:
                         
-                        return [StackPointerReg(machInst)]
+                        return [(StackPointerReg(machInst), 0)]
                         
                     else:
                         return []
@@ -19084,11 +19084,11 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif CFUNCT6LOW3(machInst) == 7:
                     if CFUNCT2MID(machInst) == 0:
                         
-                        return [StackPointerReg(machInst)]
+                        return [(StackPointerReg(machInst), 0)]
                         
                     elif CFUNCT2MID(machInst) == 2:
                         
-                        return [StackPointerReg(machInst)]
+                        return [(StackPointerReg(machInst), 0)]
                         
                     else:
                         return []
@@ -19098,23 +19098,23 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 
             elif ENABLE_ZCD(machInst) == 1:
                 
-                return [StackPointerReg(machInst), FC2(machInst)]
+                return [(StackPointerReg(machInst), 0), (FC2(machInst), 1)]
                 
             else:
                 return []
             
         elif COPCODE(machInst) == 6:
             
-            return [StackPointerReg(machInst), RC2(machInst)]
+            return [(StackPointerReg(machInst), 0), (RC2(machInst), 0)]
             
         elif COPCODE(machInst) == 7:
             if RVTYPE(machInst) == 0:
                 
-                return [StackPointerReg(machInst), FC2(machInst)]
+                return [(StackPointerReg(machInst), 0), (FC2(machInst), 1)]
                 
             elif RVTYPE(machInst) == 1:
                 
-                return [StackPointerReg(machInst), RC2(machInst)]
+                return [(StackPointerReg(machInst), 0), (RC2(machInst), 0)]
                 
             else:
                 return []
@@ -19126,36 +19126,36 @@ def decode_srcRegIdx(machInst, rv_type=1):
         if OPCODE5(machInst) == 0:
             if FUNCT3(machInst) == 0:
                 
-                return [RS1(machInst)]
+                return [(RS1(machInst), 0)]
                 
             elif FUNCT3(machInst) == 1:
                 
-                return [RS1(machInst)]
+                return [(RS1(machInst), 0)]
                 
             elif FUNCT3(machInst) == 2:
                 
-                return [RS1(machInst)]
+                return [(RS1(machInst), 0)]
                 
             elif FUNCT3(machInst) == 3:
                 if RVTYPE(machInst) == 1:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                     
                 else:
                     return []
                 
             elif FUNCT3(machInst) == 4:
                 
-                return [RS1(machInst)]
+                return [(RS1(machInst), 0)]
                 
             elif FUNCT3(machInst) == 5:
                 
-                return [RS1(machInst)]
+                return [(RS1(machInst), 0)]
                 
             elif FUNCT3(machInst) == 6:
                 if RVTYPE(machInst) == 1:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                     
                 else:
                     return []
@@ -19166,22 +19166,22 @@ def decode_srcRegIdx(machInst, rv_type=1):
         elif OPCODE5(machInst) == 1:
             if FUNCT3(machInst) == 1:
                 
-                return [RS1(machInst)]
+                return [(RS1(machInst), 0)]
                 
             elif FUNCT3(machInst) == 2:
                 
-                return [RS1(machInst)]
+                return [(RS1(machInst), 0)]
                 
             elif FUNCT3(machInst) == 3:
                 
-                return [RS1(machInst)]
+                return [(RS1(machInst), 0)]
                 
             elif FUNCT3(machInst) == 0:
                 if MOP(machInst) == 0:
                     if LUMOP(machInst) == 0:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -19241,7 +19241,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     elif LUMOP(machInst) == 16:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -19329,7 +19329,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     if LUMOP(machInst) == 0:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -19385,7 +19385,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     elif LUMOP(machInst) == 16:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -19473,7 +19473,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     if LUMOP(machInst) == 0:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -19529,7 +19529,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     elif LUMOP(machInst) == 16:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -19617,7 +19617,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     if LUMOP(machInst) == 0:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -19673,7 +19673,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     elif LUMOP(machInst) == 16:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -19772,19 +19772,19 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 if RD(machInst) == 0:
                     if FUNCT12(machInst) == 0:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif FUNCT12(machInst) == 1:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif FUNCT12(machInst) == 2:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif FUNCT12(machInst) == 4:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     else:
                         return []
@@ -19799,12 +19799,12 @@ def decode_srcRegIdx(machInst, rv_type=1):
             if FUNCT3(machInst) == 1:
                 if FS3(machInst) == 0:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                     
                 elif FS3(machInst) == 1:
                     if RVTYPE(machInst) == 0:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     else:
                         return []
@@ -19812,24 +19812,24 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif FS3(machInst) == 2:
                     if FS2(machInst) == 0:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif FS2(machInst) == 1:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif FS2(machInst) == 2:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif FS2(machInst) == 3:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif FS2(machInst) == 4:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         else:
                             return []
@@ -19837,7 +19837,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     elif FS2(machInst) == 5:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         else:
                             return []
@@ -19845,7 +19845,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     elif FS2(machInst) == 6:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         else:
                             return []
@@ -19853,31 +19853,31 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     elif FS2(machInst) == 7:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         else:
                             return []
                         
                     elif FS2(machInst) == 8:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif FS2(machInst) == 9:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     else:
                         return []
                     
                 elif FS3(machInst) == 5:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                     
                 elif FS3(machInst) == 6:
                     if BIT24(machInst) == 0:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         else:
                             return []
@@ -19885,7 +19885,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     elif BIT24(machInst) == 1:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         else:
                             return []
@@ -19895,32 +19895,32 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     
                 elif FS3(machInst) == 9:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                     
                 elif FS3(machInst) == 13:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                     
                 elif FS3(machInst) == 12:
                     if RS2(machInst) == 0:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif RS2(machInst) == 1:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif RS2(machInst) == 2:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif RS2(machInst) == 4:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif RS2(machInst) == 5:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     else:
                         return []
@@ -19930,57 +19930,57 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 
             elif FUNCT3(machInst) == 0:
                 
-                return [RS1(machInst)]
+                return [(RS1(machInst), 0)]
                 
             elif FUNCT3(machInst) == 2:
                 
-                return [RS1(machInst)]
+                return [(RS1(machInst), 0)]
                 
             elif FUNCT3(machInst) == 3:
                 
-                return [RS1(machInst)]
+                return [(RS1(machInst), 0)]
                 
             elif FUNCT3(machInst) == 4:
                 
-                return [RS1(machInst)]
+                return [(RS1(machInst), 0)]
                 
             elif FUNCT3(machInst) == 5:
                 if FS3(machInst) == 0:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                     
                 elif FS3(machInst) == 1:
                     if RVTYPE(machInst) == 0:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     else:
                         return []
                     
                 elif FS3(machInst) == 5:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                     
                 elif FS3(machInst) == 8:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                     
                 elif FS3(machInst) == 9:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                     
                 elif FS3(machInst) == 12:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                     
                 elif FS3(machInst) == 13:
                     if RS2(machInst) == 24:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif RS2(machInst) == 7:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     else:
                         return []
@@ -19992,27 +19992,27 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 if RD(machInst) == 0:
                     if RS2(machInst) == 0:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif RS2(machInst) == 1:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif RS2(machInst) == 3:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     else:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                     
                 else:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                 
             elif FUNCT3(machInst) == 7:
                 
-                return [RS1(machInst)]
+                return [(RS1(machInst), 0)]
                 
             else:
                 return []
@@ -20025,29 +20025,29 @@ def decode_srcRegIdx(machInst, rv_type=1):
             if RVTYPE(machInst) == 1:
                 if FUNCT3(machInst) == 0:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                     
                 elif FUNCT3(machInst) == 1:
                     if FS3(machInst) == 0:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif FS3(machInst) == 1:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif FS3(machInst) == 12:
                         if FS2(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif FS2(machInst) == 1:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif FS2(machInst) == 2:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         else:
                             return []
@@ -20058,15 +20058,15 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif FUNCT3(machInst) == 5:
                     if FS3(machInst) == 0:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif FS3(machInst) == 8:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif FS3(machInst) == 12:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     else:
                         return []
@@ -20080,20 +20080,20 @@ def decode_srcRegIdx(machInst, rv_type=1):
         elif OPCODE5(machInst) == 8:
             if FUNCT3(machInst) == 0:
                 
-                return [RS1(machInst), RS2(machInst)]
+                return [(RS1(machInst), 0), (RS2(machInst), 0)]
                 
             elif FUNCT3(machInst) == 1:
                 
-                return [RS1(machInst), RS2(machInst)]
+                return [(RS1(machInst), 0), (RS2(machInst), 0)]
                 
             elif FUNCT3(machInst) == 2:
                 
-                return [RS1(machInst), RS2(machInst)]
+                return [(RS1(machInst), 0), (RS2(machInst), 0)]
                 
             elif FUNCT3(machInst) == 3:
                 if RVTYPE(machInst) == 1:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 else:
                     return []
@@ -20104,22 +20104,22 @@ def decode_srcRegIdx(machInst, rv_type=1):
         elif OPCODE5(machInst) == 9:
             if FUNCT3(machInst) == 1:
                 
-                return [RS1(machInst), FS2(machInst)]
+                return [(RS1(machInst), 0), (FS2(machInst), 1)]
                 
             elif FUNCT3(machInst) == 2:
                 
-                return [RS1(machInst), FS2(machInst)]
+                return [(RS1(machInst), 0), (FS2(machInst), 1)]
                 
             elif FUNCT3(machInst) == 3:
                 
-                return [RS1(machInst), FS2(machInst)]
+                return [(RS1(machInst), 0), (FS2(machInst), 1)]
                 
             elif FUNCT3(machInst) == 0:
                 if MOP(machInst) == 0:
                     if SUMOP(machInst) == 0:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -20231,7 +20231,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     if SUMOP(machInst) == 0:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -20319,7 +20319,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     if SUMOP(machInst) == 0:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -20407,7 +20407,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     if SUMOP(machInst) == 0:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -20497,47 +20497,47 @@ def decode_srcRegIdx(machInst, rv_type=1):
             if FUNCT3(machInst) == 2:
                 if AMOFUNCT(machInst) == 2:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                     
                 elif AMOFUNCT(machInst) == 3:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif AMOFUNCT(machInst) == 0:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif AMOFUNCT(machInst) == 1:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif AMOFUNCT(machInst) == 4:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif AMOFUNCT(machInst) == 8:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif AMOFUNCT(machInst) == 12:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif AMOFUNCT(machInst) == 16:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif AMOFUNCT(machInst) == 20:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif AMOFUNCT(machInst) == 24:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif AMOFUNCT(machInst) == 28:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 else:
                     return []
@@ -20546,47 +20546,47 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 if RVTYPE(machInst) == 1:
                     if AMOFUNCT(machInst) == 2:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif AMOFUNCT(machInst) == 3:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     elif AMOFUNCT(machInst) == 0:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     elif AMOFUNCT(machInst) == 1:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     elif AMOFUNCT(machInst) == 4:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     elif AMOFUNCT(machInst) == 8:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     elif AMOFUNCT(machInst) == 12:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     elif AMOFUNCT(machInst) == 16:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     elif AMOFUNCT(machInst) == 20:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     elif AMOFUNCT(machInst) == 24:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     elif AMOFUNCT(machInst) == 28:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     else:
                         return []
@@ -20602,11 +20602,11 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 if KFUNCT5(machInst) == 0:
                     if BS(machInst) == 0:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     elif BS(machInst) == 1:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     else:
                         return []
@@ -20614,7 +20614,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif KFUNCT5(machInst) == 1:
                     if BS(machInst) == 0:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     else:
                         return []
@@ -20623,7 +20623,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     if BS(machInst) == 1:
                         if RVTYPE(machInst) == 0:
                             
-                            return [RS1(machInst), RS2(machInst)]
+                            return [(RS1(machInst), 0), (RS2(machInst), 0)]
                             
                         else:
                             return []
@@ -20635,7 +20635,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     if BS(machInst) == 1:
                         if RVTYPE(machInst) == 0:
                             
-                            return [RS1(machInst), RS2(machInst)]
+                            return [(RS1(machInst), 0), (RS2(machInst), 0)]
                             
                         else:
                             return []
@@ -20647,7 +20647,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     if BS(machInst) == 1:
                         if RVTYPE(machInst) == 0:
                             
-                            return [RS1(machInst), RS2(machInst)]
+                            return [(RS1(machInst), 0), (RS2(machInst), 0)]
                             
                         else:
                             return []
@@ -20659,7 +20659,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     if BS(machInst) == 1:
                         if RVTYPE(machInst) == 0:
                             
-                            return [RS1(machInst), RS2(machInst)]
+                            return [(RS1(machInst), 0), (RS2(machInst), 0)]
                             
                         else:
                             return []
@@ -20671,7 +20671,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     if BS(machInst) == 1:
                         if RVTYPE(machInst) == 0:
                             
-                            return [RS1(machInst), RS2(machInst)]
+                            return [(RS1(machInst), 0), (RS2(machInst), 0)]
                             
                         else:
                             return []
@@ -20683,7 +20683,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     if BS(machInst) == 1:
                         if RVTYPE(machInst) == 0:
                             
-                            return [RS1(machInst), RS2(machInst)]
+                            return [(RS1(machInst), 0), (RS2(machInst), 0)]
                             
                         else:
                             return []
@@ -20694,7 +20694,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif KFUNCT5(machInst) == 17:
                     if RVTYPE(machInst) == 0:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     else:
                         return []
@@ -20702,7 +20702,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif KFUNCT5(machInst) == 19:
                     if RVTYPE(machInst) == 0:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     else:
                         return []
@@ -20710,7 +20710,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif KFUNCT5(machInst) == 21:
                     if RVTYPE(machInst) == 0:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     else:
                         return []
@@ -20718,20 +20718,20 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif KFUNCT5(machInst) == 23:
                     if RVTYPE(machInst) == 0:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     else:
                         return []
                     
                 elif KFUNCT5(machInst) == 24:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif KFUNCT5(machInst) == 25:
                     if BS(machInst) == 0:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RS1(machInst), RS2(machInst)]
+                            return [(RS1(machInst), 0), (RS2(machInst), 0)]
                             
                         else:
                             return []
@@ -20741,13 +20741,13 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     
                 elif KFUNCT5(machInst) == 26:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif KFUNCT5(machInst) == 27:
                     if BS(machInst) == 0:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RS1(machInst), RS2(machInst)]
+                            return [(RS1(machInst), 0), (RS2(machInst), 0)]
                             
                         else:
                             return []
@@ -20759,7 +20759,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     if BS(machInst) == 0:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RS1(machInst), RS2(machInst)]
+                            return [(RS1(machInst), 0), (RS2(machInst), 0)]
                             
                         else:
                             return []
@@ -20771,7 +20771,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     if BS(machInst) == 0:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RS1(machInst), RS2(machInst)]
+                            return [(RS1(machInst), 0), (RS2(machInst), 0)]
                             
                         else:
                             return []
@@ -20779,7 +20779,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     elif BS(machInst) == 1:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RS1(machInst), RS2(machInst)]
+                            return [(RS1(machInst), 0), (RS2(machInst), 0)]
                             
                         else:
                             return []
@@ -20793,31 +20793,31 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 1:
                 if FUNCT7(machInst) == 0:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 1:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 5:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 20:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 36:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 48:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 52:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 else:
                     return []
@@ -20825,23 +20825,23 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 2:
                 if FUNCT7(machInst) == 0:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 1:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 5:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 16:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 20:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 else:
                     return []
@@ -20849,15 +20849,15 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 3:
                 if FUNCT7(machInst) == 0:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 1:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 5:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 else:
                     return []
@@ -20865,31 +20865,31 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 4:
                 if FUNCT7(machInst) == 0:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 1:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 4:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 5:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 16:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 20:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 32:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 else:
                     return []
@@ -20897,31 +20897,31 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 5:
                 if FUNCT7(machInst) == 0:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 1:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 7:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 32:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 5:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 36:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 48:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 else:
                     return []
@@ -20929,23 +20929,23 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 6:
                 if FUNCT7(machInst) == 0:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 1:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 5:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 16:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 32:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 else:
                     return []
@@ -20953,27 +20953,27 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 7:
                 if FUNCT7(machInst) == 0:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 1:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 4:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 5:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 7:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 32:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 else:
                     return []
@@ -20990,19 +20990,19 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 if FUNCT3(machInst) == 0:
                     if FUNCT7(machInst) == 0:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     elif FUNCT7(machInst) == 1:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     elif FUNCT7(machInst) == 4:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     elif FUNCT7(machInst) == 32:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     else:
                         return []
@@ -21010,11 +21010,11 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif FUNCT3(machInst) == 1:
                     if FUNCT7(machInst) == 0:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     elif FUNCT7(machInst) == 48:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     else:
                         return []
@@ -21022,7 +21022,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif FUNCT3(machInst) == 2:
                     if FUNCT7(machInst) == 16:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     else:
                         return []
@@ -21030,15 +21030,15 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif FUNCT3(machInst) == 4:
                     if FUNCT7(machInst) == 1:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     elif FUNCT7(machInst) == 4:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     elif FUNCT7(machInst) == 16:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     else:
                         return []
@@ -21046,19 +21046,19 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif FUNCT3(machInst) == 5:
                     if FUNCT7(machInst) == 0:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     elif FUNCT7(machInst) == 1:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     elif FUNCT7(machInst) == 32:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     elif FUNCT7(machInst) == 48:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     else:
                         return []
@@ -21066,18 +21066,18 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif FUNCT3(machInst) == 6:
                     if FUNCT7(machInst) == 1:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     elif FUNCT7(machInst) == 16:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     else:
                         return []
                     
                 elif FUNCT3(machInst) == 7:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 else:
                     return []
@@ -21088,15 +21088,15 @@ def decode_srcRegIdx(machInst, rv_type=1):
         elif OPCODE5(machInst) == 16:
             if FUNCT2(machInst) == 0:
                 
-                return [FS1(machInst), FS2(machInst), FS3(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1), (FS3(machInst), 1)]
                 
             elif FUNCT2(machInst) == 1:
                 
-                return [FS1(machInst), FS2(machInst), FS3(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1), (FS3(machInst), 1)]
                 
             elif FUNCT2(machInst) == 2:
                 
-                return [FS1(machInst), FS2(machInst), FS3(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1), (FS3(machInst), 1)]
                 
             else:
                 return []
@@ -21104,15 +21104,15 @@ def decode_srcRegIdx(machInst, rv_type=1):
         elif OPCODE5(machInst) == 17:
             if FUNCT2(machInst) == 0:
                 
-                return [FS1(machInst), FS2(machInst), FS3(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1), (FS3(machInst), 1)]
                 
             elif FUNCT2(machInst) == 1:
                 
-                return [FS1(machInst), FS2(machInst), FS3(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1), (FS3(machInst), 1)]
                 
             elif FUNCT2(machInst) == 2:
                 
-                return [FS1(machInst), FS2(machInst), FS3(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1), (FS3(machInst), 1)]
                 
             else:
                 return []
@@ -21120,15 +21120,15 @@ def decode_srcRegIdx(machInst, rv_type=1):
         elif OPCODE5(machInst) == 18:
             if FUNCT2(machInst) == 0:
                 
-                return [FS1(machInst), FS2(machInst), FS3(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1), (FS3(machInst), 1)]
                 
             elif FUNCT2(machInst) == 1:
                 
-                return [FS1(machInst), FS2(machInst), FS3(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1), (FS3(machInst), 1)]
                 
             elif FUNCT2(machInst) == 2:
                 
-                return [FS1(machInst), FS2(machInst), FS3(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1), (FS3(machInst), 1)]
                 
             else:
                 return []
@@ -21136,15 +21136,15 @@ def decode_srcRegIdx(machInst, rv_type=1):
         elif OPCODE5(machInst) == 19:
             if FUNCT2(machInst) == 0:
                 
-                return [FS1(machInst), FS2(machInst), FS3(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1), (FS3(machInst), 1)]
                 
             elif FUNCT2(machInst) == 1:
                 
-                return [FS1(machInst), FS2(machInst), FS3(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1), (FS3(machInst), 1)]
                 
             elif FUNCT2(machInst) == 2:
                 
-                return [FS1(machInst), FS2(machInst), FS3(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1), (FS3(machInst), 1)]
                 
             else:
                 return []
@@ -21152,64 +21152,64 @@ def decode_srcRegIdx(machInst, rv_type=1):
         elif OPCODE5(machInst) == 20:
             if FUNCT7(machInst) == 0:
                 
-                return [FS1(machInst), FS2(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1)]
                 
             elif FUNCT7(machInst) == 1:
                 
-                return [FS1(machInst), FS2(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1)]
                 
             elif FUNCT7(machInst) == 2:
                 
-                return [FS1(machInst), FS2(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1)]
                 
             elif FUNCT7(machInst) == 4:
                 
-                return [FS1(machInst), FS2(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1)]
                 
             elif FUNCT7(machInst) == 5:
                 
-                return [FS1(machInst), FS2(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1)]
                 
             elif FUNCT7(machInst) == 6:
                 
-                return [FS1(machInst), FS2(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1)]
                 
             elif FUNCT7(machInst) == 8:
                 
-                return [FS1(machInst), FS2(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1)]
                 
             elif FUNCT7(machInst) == 9:
                 
-                return [FS1(machInst), FS2(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1)]
                 
             elif FUNCT7(machInst) == 10:
                 
-                return [FS1(machInst), FS2(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1)]
                 
             elif FUNCT7(machInst) == 12:
                 
-                return [FS1(machInst), FS2(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1)]
                 
             elif FUNCT7(machInst) == 13:
                 
-                return [FS1(machInst), FS2(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1)]
                 
             elif FUNCT7(machInst) == 14:
                 
-                return [FS1(machInst), FS2(machInst)]
+                return [(FS1(machInst), 1), (FS2(machInst), 1)]
                 
             elif FUNCT7(machInst) == 16:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return []
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return []
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 2:
                     
-                    return []
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 else:
                     return []
@@ -21217,15 +21217,15 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 17:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return []
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return []
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 2:
                     
-                    return []
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 else:
                     return []
@@ -21233,15 +21233,15 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 18:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 2:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 else:
                     return []
@@ -21249,19 +21249,19 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 20:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 2:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 3:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 else:
                     return []
@@ -21269,19 +21269,19 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 21:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 2:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 3:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 else:
                     return []
@@ -21289,19 +21289,19 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 22:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 3:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 4:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 else:
                     return []
@@ -21309,19 +21309,19 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 32:
                 if CONV_SGN(machInst) == 1:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 2:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 4:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 5:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 else:
                     return []
@@ -21329,19 +21329,19 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 33:
                 if CONV_SGN(machInst) == 0:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 2:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 4:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 5:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 else:
                     return []
@@ -21349,55 +21349,55 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 34:
                 if CONV_SGN(machInst) == 0:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 1:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 4:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 5:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 else:
                     return []
                 
             elif FUNCT7(machInst) == 44:
                 
-                return [FS1(machInst)]
+                return [(FS1(machInst), 1)]
                 
             elif FUNCT7(machInst) == 45:
                 
-                return [FS1(machInst)]
+                return [(FS1(machInst), 1)]
                 
             elif FUNCT7(machInst) == 46:
                 
-                return [FS1(machInst)]
+                return [(FS1(machInst), 1)]
                 
             elif FUNCT7(machInst) == 80:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 2:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 4:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 5:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 else:
                     return []
@@ -21405,23 +21405,23 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 81:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 2:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 4:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 5:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 else:
                     return []
@@ -21429,23 +21429,23 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 82:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 2:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 4:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 5:
                     
-                    return [FS1(machInst), FS2(machInst)]
+                    return [(FS1(machInst), 1), (FS2(machInst), 1)]
                     
                 else:
                     return []
@@ -21454,7 +21454,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 if ROUND_MODE(machInst) == 0:
                     if RVTYPE(machInst) == 0:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     else:
                         return []
@@ -21465,16 +21465,16 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 96:
                 if CONV_SGN(machInst) == 0:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 1:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 2:
                     if RVTYPE(machInst) == 1:
                         
-                        return [FS1(machInst)]
+                        return [(FS1(machInst), 1)]
                         
                     else:
                         return []
@@ -21482,7 +21482,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif CONV_SGN(machInst) == 3:
                     if RVTYPE(machInst) == 1:
                         
-                        return [FS1(machInst)]
+                        return [(FS1(machInst), 1)]
                         
                     else:
                         return []
@@ -21493,16 +21493,16 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 97:
                 if CONV_SGN(machInst) == 0:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 1:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 2:
                     if RVTYPE(machInst) == 1:
                         
-                        return [RD(machInst), FS1(machInst)]
+                        return [(RD(machInst), 0), (FS1(machInst), 1)]
                         
                     else:
                         return []
@@ -21510,14 +21510,14 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif CONV_SGN(machInst) == 3:
                     if RVTYPE(machInst) == 1:
                         
-                        return [FS1(machInst)]
+                        return [(FS1(machInst), 1)]
                         
                     else:
                         return []
                     
                 elif CONV_SGN(machInst) == 8:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 else:
                     return []
@@ -21525,16 +21525,16 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 98:
                 if CONV_SGN(machInst) == 0:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 1:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 2:
                     if RVTYPE(machInst) == 1:
                         
-                        return [FS1(machInst)]
+                        return [(FS1(machInst), 1)]
                         
                     else:
                         return []
@@ -21542,7 +21542,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif CONV_SGN(machInst) == 3:
                     if RVTYPE(machInst) == 1:
                         
-                        return [FS1(machInst)]
+                        return [(FS1(machInst), 1)]
                         
                     else:
                         return []
@@ -21553,16 +21553,16 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 104:
                 if CONV_SGN(machInst) == 0:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                     
                 elif CONV_SGN(machInst) == 1:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                     
                 elif CONV_SGN(machInst) == 2:
                     if RVTYPE(machInst) == 1:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     else:
                         return []
@@ -21570,7 +21570,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif CONV_SGN(machInst) == 3:
                     if RVTYPE(machInst) == 1:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     else:
                         return []
@@ -21581,16 +21581,16 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 105:
                 if CONV_SGN(machInst) == 0:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                     
                 elif CONV_SGN(machInst) == 1:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                     
                 elif CONV_SGN(machInst) == 2:
                     if RVTYPE(machInst) == 1:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     else:
                         return []
@@ -21598,7 +21598,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif CONV_SGN(machInst) == 3:
                     if RVTYPE(machInst) == 1:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     else:
                         return []
@@ -21609,16 +21609,16 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 106:
                 if CONV_SGN(machInst) == 0:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                     
                 elif CONV_SGN(machInst) == 1:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                     
                 elif CONV_SGN(machInst) == 2:
                     if RVTYPE(machInst) == 1:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     else:
                         return []
@@ -21626,7 +21626,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif CONV_SGN(machInst) == 3:
                     if RVTYPE(machInst) == 1:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     else:
                         return []
@@ -21637,11 +21637,11 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 112:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 else:
                     return []
@@ -21651,7 +21651,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     if RS2(machInst) == 0:
                         if RVTYPE(machInst) == 1:
                             
-                            return [FS1(machInst)]
+                            return [(FS1(machInst), 1)]
                             
                         else:
                             return []
@@ -21659,7 +21659,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     elif RS2(machInst) == 1:
                         if RVTYPE(machInst) == 0:
                             
-                            return [FS1(machInst)]
+                            return [(FS1(machInst), 1)]
                             
                         else:
                             return []
@@ -21669,7 +21669,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 else:
                     return []
@@ -21677,11 +21677,11 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 114:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return [FS1(machInst)]
+                    return [(FS1(machInst), 1)]
                     
                 else:
                     return []
@@ -21690,7 +21690,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 if ROUND_MODE(machInst) == 0:
                     if CONV_SGN(machInst) == 0:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif CONV_SGN(machInst) == 1:
                         
@@ -21706,7 +21706,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 if CONV_SGN(machInst) == 0:
                     if RVTYPE(machInst) == 1:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     else:
                         return []
@@ -21721,7 +21721,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 122:
                 if CONV_SGN(machInst) == 0:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                     
                 elif CONV_SGN(machInst) == 1:
                     
@@ -22669,31 +22669,31 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     
                 elif VFUNCT6(machInst) == 4:
                     
-                    return [RS1(machInst), VS2(machInst)]
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
                     
                 elif VFUNCT6(machInst) == 5:
                     
-                    return [RS1(machInst), VS2(machInst)]
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
                     
                 elif VFUNCT6(machInst) == 6:
                     
-                    return [RS1(machInst), VS2(machInst)]
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
                     
                 elif VFUNCT6(machInst) == 7:
                     
-                    return [RS1(machInst), VS2(machInst)]
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
                     
                 elif VFUNCT6(machInst) == 9:
                     
-                    return [RS1(machInst), VS2(machInst)]
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
                     
                 elif VFUNCT6(machInst) == 10:
                     
-                    return [RS1(machInst), VS2(machInst)]
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
                     
                 elif VFUNCT6(machInst) == 11:
                     
-                    return [RS1(machInst), VS2(machInst)]
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
                     
                 elif VFUNCT6(machInst) == 14:
                     
@@ -22749,15 +22749,15 @@ def decode_srcRegIdx(machInst, rv_type=1):
                     
                 elif VFUNCT6(machInst) == 32:
                     
-                    return [RS1(machInst), VS2(machInst)]
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
                     
                 elif VFUNCT6(machInst) == 33:
                     
-                    return [RS1(machInst), VS2(machInst)]
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
                     
                 elif VFUNCT6(machInst) == 34:
                     
-                    return [RS1(machInst), VS2(machInst)]
+                    return [(RS1(machInst), 0), (VS2(machInst), 2)]
                     
                 elif VFUNCT6(machInst) == 35:
                     
@@ -23220,27 +23220,27 @@ def decode_srcRegIdx(machInst, rv_type=1):
         elif OPCODE5(machInst) == 24:
             if FUNCT3(machInst) == 0:
                 
-                return [RS1(machInst), RS2(machInst)]
+                return [(RS1(machInst), 0), (RS2(machInst), 0)]
                 
             elif FUNCT3(machInst) == 1:
                 
-                return [RS1(machInst), RS2(machInst)]
+                return [(RS1(machInst), 0), (RS2(machInst), 0)]
                 
             elif FUNCT3(machInst) == 4:
                 
-                return [RS1(machInst), RS2(machInst)]
+                return [(RS1(machInst), 0), (RS2(machInst), 0)]
                 
             elif FUNCT3(machInst) == 5:
                 
-                return [RS1(machInst), RS2(machInst)]
+                return [(RS1(machInst), 0), (RS2(machInst), 0)]
                 
             elif FUNCT3(machInst) == 6:
                 
-                return [RS1(machInst), RS2(machInst)]
+                return [(RS1(machInst), 0), (RS2(machInst), 0)]
                 
             elif FUNCT3(machInst) == 7:
                 
-                return [RS1(machInst), RS2(machInst)]
+                return [(RS1(machInst), 0), (RS2(machInst), 0)]
                 
             else:
                 return []
@@ -23248,7 +23248,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
         elif OPCODE5(machInst) == 25:
             if FUNCT3(machInst) == 0:
                 
-                return [RS1(machInst)]
+                return [(RS1(machInst), 0)]
                 
             else:
                 return []
@@ -23322,7 +23322,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif FUNCT7(machInst) == 49:
                     if FUNCT3(machInst) == 0:
                         
-                        return [RS1(machInst), RS2(machInst)]
+                        return [(RS1(machInst), 0), (RS2(machInst), 0)]
                         
                     else:
                         return []
@@ -23340,15 +23340,15 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 
             elif FUNCT3(machInst) == 1:
                 
-                return [RS1(machInst)]
+                return [(RS1(machInst), 0)]
                 
             elif FUNCT3(machInst) == 2:
                 
-                return [RS1(machInst)]
+                return [(RS1(machInst), 0)]
                 
             elif FUNCT3(machInst) == 3:
                 
-                return [RS1(machInst)]
+                return [(RS1(machInst), 0)]
                 
             elif FUNCT3(machInst) == 5:
                 
@@ -23366,66 +23366,66 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 if FUNCT7(machInst) == 48:
                     if RS2(machInst) == 0:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif RS2(machInst) == 1:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     else:
                         return []
                     
                 elif FUNCT7(machInst) == 49:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 50:
                     if RS2(machInst) == 0:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif RS2(machInst) == 1:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif RS2(machInst) == 3:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     else:
                         return []
                     
                 elif FUNCT7(machInst) == 51:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 52:
                     if RS2(machInst) == 0:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif RS2(machInst) == 1:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     elif RS2(machInst) == 3:
                         
-                        return [RS1(machInst)]
+                        return [(RS1(machInst), 0)]
                         
                     else:
                         return []
                     
                 elif FUNCT7(machInst) == 53:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 54:
                     
-                    return [RS1(machInst)]
+                    return [(RS1(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 55:
                     
-                    return [RS1(machInst), RS2(machInst)]
+                    return [(RS1(machInst), 0), (RS2(machInst), 0)]
                     
                 else:
                     return []
@@ -23453,28 +23453,28 @@ def decode_destRegIdx(machInst, rv_type=1):
     if QUADRANT(machInst) == 0:
         if COPCODE(machInst) == 0:
             
-            return [RP2(machInst) + 8]
+            return [(RP2(machInst) + 8, 0)]
             
         elif COPCODE(machInst) == 1:
             if ENABLE_ZCD(machInst) == 1:
                 
-                return [FP2(machInst) + 8]
+                return [(FP2(machInst) + 8, 1)]
                 
             else:
                 return []
             
         elif COPCODE(machInst) == 2:
             
-            return [RP2(machInst) + 8]
+            return [(RP2(machInst) + 8, 0)]
             
         elif COPCODE(machInst) == 3:
             if RVTYPE(machInst) == 0:
                 
-                return [FP2(machInst) + 8]
+                return [(FP2(machInst) + 8, 1)]
                 
             elif RVTYPE(machInst) == 1:
                 
-                return [RP2(machInst) + 8]
+                return [(RP2(machInst) + 8, 0)]
                 
             else:
                 return []
@@ -23482,16 +23482,16 @@ def decode_destRegIdx(machInst, rv_type=1):
         elif COPCODE(machInst) == 4:
             if CFUNCT6LOW3(machInst) == 0:
                 
-                return [RP2(machInst) + 8]
+                return [(RP2(machInst) + 8, 0)]
                 
             elif CFUNCT6LOW3(machInst) == 1:
                 if CFUNCT1BIT6(machInst) == 0:
                     
-                    return [RP2(machInst) + 8]
+                    return [(RP2(machInst) + 8, 0)]
                     
                 elif CFUNCT1BIT6(machInst) == 1:
                     
-                    return [RP2(machInst) + 8]
+                    return [(RP2(machInst) + 8, 0)]
                     
                 else:
                     return []
@@ -23537,63 +23537,63 @@ def decode_destRegIdx(machInst, rv_type=1):
     elif QUADRANT(machInst) == 1:
         if COPCODE(machInst) == 0:
             
-            return [RC1(machInst)]
+            return [(RC1(machInst), 0)]
             
         elif COPCODE(machInst) == 1:
             if RVTYPE(machInst) == 0:
                 
-                return [ReturnAddrReg(machInst)]
+                return [(ReturnAddrReg(machInst), 0)]
                 
             elif RVTYPE(machInst) == 1:
                 
-                return [RC1(machInst)]
+                return [(RC1(machInst), 0)]
                 
             else:
                 return []
             
         elif COPCODE(machInst) == 2:
             
-            return [RC1(machInst)]
+            return [(RC1(machInst), 0)]
             
         elif COPCODE(machInst) == 3:
             if RC1(machInst) == 2:
                 
-                return [StackPointerReg(machInst)]
+                return [(StackPointerReg(machInst), 0)]
                 
             else:
                 
-                return [RC1(machInst)]
+                return [(RC1(machInst), 0)]
             
         elif COPCODE(machInst) == 4:
             if CFUNCT2HIGH(machInst) == 0:
                 
-                return [RP1(machInst) + 8]
+                return [(RP1(machInst) + 8, 0)]
                 
             elif CFUNCT2HIGH(machInst) == 1:
                 
-                return [RP1(machInst) + 8]
+                return [(RP1(machInst) + 8, 0)]
                 
             elif CFUNCT2HIGH(machInst) == 2:
                 
-                return [RP1(machInst) + 8]
+                return [(RP1(machInst) + 8, 0)]
                 
             elif CFUNCT2HIGH(machInst) == 3:
                 if CFUNCT1(machInst) == 0:
                     if CFUNCT2LOW(machInst) == 0:
                         
-                        return [RP1(machInst) + 8]
+                        return [(RP1(machInst) + 8, 0)]
                         
                     elif CFUNCT2LOW(machInst) == 1:
                         
-                        return [RP1(machInst) + 8]
+                        return [(RP1(machInst) + 8, 0)]
                         
                     elif CFUNCT2LOW(machInst) == 2:
                         
-                        return [RP1(machInst) + 8]
+                        return [(RP1(machInst) + 8, 0)]
                         
                     elif CFUNCT2LOW(machInst) == 3:
                         
-                        return [RP1(machInst) + 8]
+                        return [(RP1(machInst) + 8, 0)]
                         
                     else:
                         return []
@@ -23602,7 +23602,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     if CFUNCT2LOW(machInst) == 0:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RP1(machInst) + 8]
+                            return [(RP1(machInst) + 8, 0)]
                             
                         else:
                             return []
@@ -23610,43 +23610,43 @@ def decode_destRegIdx(machInst, rv_type=1):
                     elif CFUNCT2LOW(machInst) == 1:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RP1(machInst) + 8]
+                            return [(RP1(machInst) + 8, 0)]
                             
                         else:
                             return []
                         
                     elif CFUNCT2LOW(machInst) == 2:
                         
-                        return [RP1(machInst) + 8]
+                        return [(RP1(machInst) + 8, 0)]
                         
                     elif CFUNCT2LOW(machInst) == 3:
                         if RP2(machInst) == 0:
                             
-                            return [RP1(machInst) + 8]
+                            return [(RP1(machInst) + 8, 0)]
                             
                         elif RP2(machInst) == 1:
                             
-                            return [RP1(machInst) + 8]
+                            return [(RP1(machInst) + 8, 0)]
                             
                         elif RP2(machInst) == 2:
                             
-                            return [RP1(machInst) + 8]
+                            return [(RP1(machInst) + 8, 0)]
                             
                         elif RP2(machInst) == 3:
                             
-                            return [RP1(machInst) + 8]
+                            return [(RP1(machInst) + 8, 0)]
                             
                         elif RP2(machInst) == 4:
                             if RVTYPE(machInst) == 1:
                                 
-                                return [RP1(machInst) + 8]
+                                return [(RP1(machInst) + 8, 0)]
                                 
                             else:
                                 return []
                             
                         elif RP2(machInst) == 5:
                             
-                            return [RP1(machInst) + 8]
+                            return [(RP1(machInst) + 8, 0)]
                             
                         else:
                             return []
@@ -23678,28 +23678,28 @@ def decode_destRegIdx(machInst, rv_type=1):
     elif QUADRANT(machInst) == 2:
         if COPCODE(machInst) == 0:
             
-            return [RC1(machInst)]
+            return [(RC1(machInst), 0)]
             
         elif COPCODE(machInst) == 1:
             if ENABLE_ZCD(machInst) == 1:
                 
-                return [FC1(machInst)]
+                return [(FC1(machInst), 1)]
                 
             else:
                 return []
             
         elif COPCODE(machInst) == 2:
             
-            return [RC1(machInst)]
+            return [(RC1(machInst), 0)]
             
         elif COPCODE(machInst) == 3:
             if RVTYPE(machInst) == 0:
                 
-                return [FC1(machInst)]
+                return [(FC1(machInst), 1)]
                 
             elif RVTYPE(machInst) == 1:
                 
-                return [RC1(machInst)]
+                return [(RC1(machInst), 0)]
                 
             else:
                 return []
@@ -23712,7 +23712,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     
                 else:
                     
-                    return [RC1(machInst)]
+                    return [(RC1(machInst), 0)]
                 
             elif CFUNCT1(machInst) == 1:
                 if RC2(machInst) == 0:
@@ -23722,11 +23722,11 @@ def decode_destRegIdx(machInst, rv_type=1):
                         
                     else:
                         
-                        return [ReturnAddrReg(machInst)]
+                        return [(ReturnAddrReg(machInst), 0)]
                     
                 else:
                     
-                    return [RC1(machInst)]
+                    return [(RC1(machInst), 0)]
                 
             else:
                 return []
@@ -23740,7 +23740,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                         
                     else:
                         
-                        return [ReturnAddrReg(machInst)]
+                        return [(ReturnAddrReg(machInst), 0)]
                     
                 elif CFUNCT6LOW3(machInst) == 3:
                     if CFUNCT2LOW(machInst) == 1:
@@ -23757,11 +23757,11 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif CFUNCT6LOW3(machInst) == 6:
                     if CFUNCT2MID(machInst) == 0:
                         
-                        return [StackPointerReg(machInst)]
+                        return [(StackPointerReg(machInst), 0)]
                         
                     elif CFUNCT2MID(machInst) == 2:
                         
-                        return [StackPointerReg(machInst)]
+                        return [(StackPointerReg(machInst), 0)]
                         
                     else:
                         return []
@@ -23769,11 +23769,11 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif CFUNCT6LOW3(machInst) == 7:
                     if CFUNCT2MID(machInst) == 0:
                         
-                        return [StackPointerReg(machInst)]
+                        return [(StackPointerReg(machInst), 0)]
                         
                     elif CFUNCT2MID(machInst) == 2:
                         
-                        return [StackPointerReg(machInst)]
+                        return [(StackPointerReg(machInst), 0)]
                         
                     else:
                         return []
@@ -23811,36 +23811,36 @@ def decode_destRegIdx(machInst, rv_type=1):
         if OPCODE5(machInst) == 0:
             if FUNCT3(machInst) == 0:
                 
-                return [RD(machInst)]
+                return [(RD(machInst), 0)]
                 
             elif FUNCT3(machInst) == 1:
                 
-                return [RD(machInst)]
+                return [(RD(machInst), 0)]
                 
             elif FUNCT3(machInst) == 2:
                 
-                return [RD(machInst)]
+                return [(RD(machInst), 0)]
                 
             elif FUNCT3(machInst) == 3:
                 if RVTYPE(machInst) == 1:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 else:
                     return []
                 
             elif FUNCT3(machInst) == 4:
                 
-                return [RD(machInst)]
+                return [(RD(machInst), 0)]
                 
             elif FUNCT3(machInst) == 5:
                 
-                return [RD(machInst)]
+                return [(RD(machInst), 0)]
                 
             elif FUNCT3(machInst) == 6:
                 if RVTYPE(machInst) == 1:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 else:
                     return []
@@ -23851,22 +23851,22 @@ def decode_destRegIdx(machInst, rv_type=1):
         elif OPCODE5(machInst) == 1:
             if FUNCT3(machInst) == 1:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT3(machInst) == 2:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT3(machInst) == 3:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT3(machInst) == 0:
                 if MOP(machInst) == 0:
                     if LUMOP(machInst) == 0:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -23926,7 +23926,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     elif LUMOP(machInst) == 16:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -23964,47 +23964,47 @@ def decode_destRegIdx(machInst, rv_type=1):
                     
                 elif MOP(machInst) == 1:
                     
-                    return [VD(machInst)]
+                    return [(VD(machInst), 2)]
                     
                 elif MOP(machInst) == 2:
                     if NF(machInst) == 0:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 1:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 2:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 3:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 4:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 5:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 6:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 7:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     else:
                         return []
                     
                 elif MOP(machInst) == 3:
                     
-                    return [VD(machInst)]
+                    return [(VD(machInst), 2)]
                     
                 else:
                     return []
@@ -24014,7 +24014,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     if LUMOP(machInst) == 0:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -24050,19 +24050,19 @@ def decode_destRegIdx(machInst, rv_type=1):
                     elif LUMOP(machInst) == 8:
                         if NF(machInst) == 0:
                             
-                            return [VD(machInst)]
+                            return [(VD(machInst), 2)]
                             
                         elif NF(machInst) == 1:
                             
-                            return [VD(machInst)]
+                            return [(VD(machInst), 2)]
                             
                         elif NF(machInst) == 3:
                             
-                            return [VD(machInst)]
+                            return [(VD(machInst), 2)]
                             
                         elif NF(machInst) == 7:
                             
-                            return [VD(machInst)]
+                            return [(VD(machInst), 2)]
                             
                         else:
                             return []
@@ -24070,7 +24070,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     elif LUMOP(machInst) == 16:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -24108,47 +24108,47 @@ def decode_destRegIdx(machInst, rv_type=1):
                     
                 elif MOP(machInst) == 1:
                     
-                    return [VD(machInst)]
+                    return [(VD(machInst), 2)]
                     
                 elif MOP(machInst) == 2:
                     if NF(machInst) == 0:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 1:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 2:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 3:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 4:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 5:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 6:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 7:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     else:
                         return []
                     
                 elif MOP(machInst) == 3:
                     
-                    return [VD(machInst)]
+                    return [(VD(machInst), 2)]
                     
                 else:
                     return []
@@ -24158,7 +24158,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     if LUMOP(machInst) == 0:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -24194,19 +24194,19 @@ def decode_destRegIdx(machInst, rv_type=1):
                     elif LUMOP(machInst) == 8:
                         if NF(machInst) == 0:
                             
-                            return [VD(machInst)]
+                            return [(VD(machInst), 2)]
                             
                         elif NF(machInst) == 1:
                             
-                            return [VD(machInst)]
+                            return [(VD(machInst), 2)]
                             
                         elif NF(machInst) == 3:
                             
-                            return [VD(machInst)]
+                            return [(VD(machInst), 2)]
                             
                         elif NF(machInst) == 7:
                             
-                            return [VD(machInst)]
+                            return [(VD(machInst), 2)]
                             
                         else:
                             return []
@@ -24214,7 +24214,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     elif LUMOP(machInst) == 16:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -24252,47 +24252,47 @@ def decode_destRegIdx(machInst, rv_type=1):
                     
                 elif MOP(machInst) == 1:
                     
-                    return [VD(machInst)]
+                    return [(VD(machInst), 2)]
                     
                 elif MOP(machInst) == 2:
                     if NF(machInst) == 0:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 1:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 2:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 3:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 4:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 5:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 6:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 7:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     else:
                         return []
                     
                 elif MOP(machInst) == 3:
                     
-                    return [VD(machInst)]
+                    return [(VD(machInst), 2)]
                     
                 else:
                     return []
@@ -24302,7 +24302,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     if LUMOP(machInst) == 0:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -24338,19 +24338,19 @@ def decode_destRegIdx(machInst, rv_type=1):
                     elif LUMOP(machInst) == 8:
                         if NF(machInst) == 0:
                             
-                            return [VD(machInst)]
+                            return [(VD(machInst), 2)]
                             
                         elif NF(machInst) == 1:
                             
-                            return [VD(machInst)]
+                            return [(VD(machInst), 2)]
                             
                         elif NF(machInst) == 3:
                             
-                            return [VD(machInst)]
+                            return [(VD(machInst), 2)]
                             
                         elif NF(machInst) == 7:
                             
-                            return [VD(machInst)]
+                            return [(VD(machInst), 2)]
                             
                         else:
                             return []
@@ -24358,7 +24358,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     elif LUMOP(machInst) == 16:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -24396,47 +24396,47 @@ def decode_destRegIdx(machInst, rv_type=1):
                     
                 elif MOP(machInst) == 1:
                     
-                    return [VD(machInst)]
+                    return [(VD(machInst), 2)]
                     
                 elif MOP(machInst) == 2:
                     if NF(machInst) == 0:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 1:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 2:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 3:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 4:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 5:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 6:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     elif NF(machInst) == 7:
                         
-                        return [VD(machInst)]
+                        return [(VD(machInst), 2)]
                         
                     else:
                         return []
                     
                 elif MOP(machInst) == 3:
                     
-                    return [VD(machInst)]
+                    return [(VD(machInst), 2)]
                     
                 else:
                     return []
@@ -24484,12 +24484,12 @@ def decode_destRegIdx(machInst, rv_type=1):
             if FUNCT3(machInst) == 1:
                 if FS3(machInst) == 0:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FS3(machInst) == 1:
                     if RVTYPE(machInst) == 0:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -24497,24 +24497,24 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif FS3(machInst) == 2:
                     if FS2(machInst) == 0:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif FS2(machInst) == 1:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif FS2(machInst) == 2:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif FS2(machInst) == 3:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif FS2(machInst) == 4:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         else:
                             return []
@@ -24522,7 +24522,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     elif FS2(machInst) == 5:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         else:
                             return []
@@ -24530,7 +24530,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     elif FS2(machInst) == 6:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         else:
                             return []
@@ -24538,31 +24538,31 @@ def decode_destRegIdx(machInst, rv_type=1):
                     elif FS2(machInst) == 7:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         else:
                             return []
                         
                     elif FS2(machInst) == 8:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif FS2(machInst) == 9:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
                     
                 elif FS3(machInst) == 5:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FS3(machInst) == 6:
                     if BIT24(machInst) == 0:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         else:
                             return []
@@ -24570,7 +24570,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     elif BIT24(machInst) == 1:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         else:
                             return []
@@ -24580,32 +24580,32 @@ def decode_destRegIdx(machInst, rv_type=1):
                     
                 elif FS3(machInst) == 9:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FS3(machInst) == 13:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FS3(machInst) == 12:
                     if RS2(machInst) == 0:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif RS2(machInst) == 1:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif RS2(machInst) == 2:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif RS2(machInst) == 4:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif RS2(machInst) == 5:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -24615,57 +24615,57 @@ def decode_destRegIdx(machInst, rv_type=1):
                 
             elif FUNCT3(machInst) == 0:
                 
-                return [RD(machInst)]
+                return [(RD(machInst), 0)]
                 
             elif FUNCT3(machInst) == 2:
                 
-                return [RD(machInst)]
+                return [(RD(machInst), 0)]
                 
             elif FUNCT3(machInst) == 3:
                 
-                return [RD(machInst)]
+                return [(RD(machInst), 0)]
                 
             elif FUNCT3(machInst) == 4:
                 
-                return [RD(machInst)]
+                return [(RD(machInst), 0)]
                 
             elif FUNCT3(machInst) == 5:
                 if FS3(machInst) == 0:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FS3(machInst) == 1:
                     if RVTYPE(machInst) == 0:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
                     
                 elif FS3(machInst) == 5:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FS3(machInst) == 8:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FS3(machInst) == 9:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FS3(machInst) == 12:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FS3(machInst) == 13:
                     if RS2(machInst) == 24:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif RS2(machInst) == 7:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -24689,50 +24689,50 @@ def decode_destRegIdx(machInst, rv_type=1):
                         
                     else:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                     
                 else:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                 
             elif FUNCT3(machInst) == 7:
                 
-                return [RD(machInst)]
+                return [(RD(machInst), 0)]
                 
             else:
                 return []
             
         elif OPCODE5(machInst) == 5:
             
-            return [RD(machInst)]
+            return [(RD(machInst), 0)]
             
         elif OPCODE5(machInst) == 6:
             if RVTYPE(machInst) == 1:
                 if FUNCT3(machInst) == 0:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT3(machInst) == 1:
                     if FS3(machInst) == 0:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif FS3(machInst) == 1:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif FS3(machInst) == 12:
                         if FS2(machInst) == 0:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         elif FS2(machInst) == 1:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         elif FS2(machInst) == 2:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         else:
                             return []
@@ -24743,15 +24743,15 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif FUNCT3(machInst) == 5:
                     if FS3(machInst) == 0:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif FS3(machInst) == 8:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif FS3(machInst) == 12:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -24804,7 +24804,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     if SUMOP(machInst) == 0:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -24916,7 +24916,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     if SUMOP(machInst) == 0:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -25004,7 +25004,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     if SUMOP(machInst) == 0:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -25092,7 +25092,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     if SUMOP(machInst) == 0:
                         if NF(machInst) == 0:
                             
-                            return [RS1(machInst)]
+                            return [(RS1(machInst), 0)]
                             
                         elif NF(machInst) == 1:
                             
@@ -25182,47 +25182,47 @@ def decode_destRegIdx(machInst, rv_type=1):
             if FUNCT3(machInst) == 2:
                 if AMOFUNCT(machInst) == 2:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif AMOFUNCT(machInst) == 3:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif AMOFUNCT(machInst) == 0:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif AMOFUNCT(machInst) == 1:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif AMOFUNCT(machInst) == 4:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif AMOFUNCT(machInst) == 8:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif AMOFUNCT(machInst) == 12:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif AMOFUNCT(machInst) == 16:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif AMOFUNCT(machInst) == 20:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif AMOFUNCT(machInst) == 24:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif AMOFUNCT(machInst) == 28:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 else:
                     return []
@@ -25231,47 +25231,47 @@ def decode_destRegIdx(machInst, rv_type=1):
                 if RVTYPE(machInst) == 1:
                     if AMOFUNCT(machInst) == 2:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif AMOFUNCT(machInst) == 3:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif AMOFUNCT(machInst) == 0:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif AMOFUNCT(machInst) == 1:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif AMOFUNCT(machInst) == 4:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif AMOFUNCT(machInst) == 8:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif AMOFUNCT(machInst) == 12:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif AMOFUNCT(machInst) == 16:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif AMOFUNCT(machInst) == 20:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif AMOFUNCT(machInst) == 24:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif AMOFUNCT(machInst) == 28:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -25287,11 +25287,11 @@ def decode_destRegIdx(machInst, rv_type=1):
                 if KFUNCT5(machInst) == 0:
                     if BS(machInst) == 0:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif BS(machInst) == 1:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -25299,7 +25299,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif KFUNCT5(machInst) == 1:
                     if BS(machInst) == 0:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -25308,7 +25308,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     if BS(machInst) == 1:
                         if RVTYPE(machInst) == 0:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         else:
                             return []
@@ -25320,7 +25320,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     if BS(machInst) == 1:
                         if RVTYPE(machInst) == 0:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         else:
                             return []
@@ -25332,7 +25332,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     if BS(machInst) == 1:
                         if RVTYPE(machInst) == 0:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         else:
                             return []
@@ -25344,7 +25344,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     if BS(machInst) == 1:
                         if RVTYPE(machInst) == 0:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         else:
                             return []
@@ -25356,7 +25356,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     if BS(machInst) == 1:
                         if RVTYPE(machInst) == 0:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         else:
                             return []
@@ -25368,7 +25368,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     if BS(machInst) == 1:
                         if RVTYPE(machInst) == 0:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         else:
                             return []
@@ -25379,7 +25379,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif KFUNCT5(machInst) == 17:
                     if RVTYPE(machInst) == 0:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -25387,7 +25387,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif KFUNCT5(machInst) == 19:
                     if RVTYPE(machInst) == 0:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -25395,7 +25395,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif KFUNCT5(machInst) == 21:
                     if RVTYPE(machInst) == 0:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -25403,20 +25403,20 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif KFUNCT5(machInst) == 23:
                     if RVTYPE(machInst) == 0:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
                     
                 elif KFUNCT5(machInst) == 24:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif KFUNCT5(machInst) == 25:
                     if BS(machInst) == 0:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         else:
                             return []
@@ -25426,13 +25426,13 @@ def decode_destRegIdx(machInst, rv_type=1):
                     
                 elif KFUNCT5(machInst) == 26:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif KFUNCT5(machInst) == 27:
                     if BS(machInst) == 0:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         else:
                             return []
@@ -25444,7 +25444,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     if BS(machInst) == 0:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         else:
                             return []
@@ -25456,7 +25456,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     if BS(machInst) == 0:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         else:
                             return []
@@ -25464,7 +25464,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     elif BS(machInst) == 1:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         else:
                             return []
@@ -25478,31 +25478,31 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 1:
                 if FUNCT7(machInst) == 0:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 1:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 5:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 20:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 36:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 48:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 52:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 else:
                     return []
@@ -25510,23 +25510,23 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 2:
                 if FUNCT7(machInst) == 0:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 1:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 5:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 16:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 20:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 else:
                     return []
@@ -25534,15 +25534,15 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 3:
                 if FUNCT7(machInst) == 0:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 1:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 5:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 else:
                     return []
@@ -25550,31 +25550,31 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 4:
                 if FUNCT7(machInst) == 0:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 1:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 4:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 5:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 16:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 20:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 32:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 else:
                     return []
@@ -25582,31 +25582,31 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 5:
                 if FUNCT7(machInst) == 0:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 1:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 7:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 32:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 5:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 36:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 48:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 else:
                     return []
@@ -25614,23 +25614,23 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 6:
                 if FUNCT7(machInst) == 0:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 1:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 5:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 16:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 32:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 else:
                     return []
@@ -25638,27 +25638,27 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT3(machInst) == 7:
                 if FUNCT7(machInst) == 0:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 1:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 4:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 5:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 7:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 32:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 else:
                     return []
@@ -25668,26 +25668,26 @@ def decode_destRegIdx(machInst, rv_type=1):
             
         elif OPCODE5(machInst) == 13:
             
-            return [RD(machInst)]
+            return [(RD(machInst), 0)]
             
         elif OPCODE5(machInst) == 14:
             if RVTYPE(machInst) == 1:
                 if FUNCT3(machInst) == 0:
                     if FUNCT7(machInst) == 0:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif FUNCT7(machInst) == 1:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif FUNCT7(machInst) == 4:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif FUNCT7(machInst) == 32:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -25695,11 +25695,11 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif FUNCT3(machInst) == 1:
                     if FUNCT7(machInst) == 0:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif FUNCT7(machInst) == 48:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -25707,7 +25707,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif FUNCT3(machInst) == 2:
                     if FUNCT7(machInst) == 16:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -25715,15 +25715,15 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif FUNCT3(machInst) == 4:
                     if FUNCT7(machInst) == 1:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif FUNCT7(machInst) == 4:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif FUNCT7(machInst) == 16:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -25731,19 +25731,19 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif FUNCT3(machInst) == 5:
                     if FUNCT7(machInst) == 0:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif FUNCT7(machInst) == 1:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif FUNCT7(machInst) == 32:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif FUNCT7(machInst) == 48:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -25751,18 +25751,18 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif FUNCT3(machInst) == 6:
                     if FUNCT7(machInst) == 1:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif FUNCT7(machInst) == 16:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
                     
                 elif FUNCT3(machInst) == 7:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 else:
                     return []
@@ -25773,15 +25773,15 @@ def decode_destRegIdx(machInst, rv_type=1):
         elif OPCODE5(machInst) == 16:
             if FUNCT2(machInst) == 0:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT2(machInst) == 1:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT2(machInst) == 2:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             else:
                 return []
@@ -25789,15 +25789,15 @@ def decode_destRegIdx(machInst, rv_type=1):
         elif OPCODE5(machInst) == 17:
             if FUNCT2(machInst) == 0:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT2(machInst) == 1:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT2(machInst) == 2:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             else:
                 return []
@@ -25805,15 +25805,15 @@ def decode_destRegIdx(machInst, rv_type=1):
         elif OPCODE5(machInst) == 18:
             if FUNCT2(machInst) == 0:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT2(machInst) == 1:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT2(machInst) == 2:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             else:
                 return []
@@ -25821,15 +25821,15 @@ def decode_destRegIdx(machInst, rv_type=1):
         elif OPCODE5(machInst) == 19:
             if FUNCT2(machInst) == 0:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT2(machInst) == 1:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT2(machInst) == 2:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             else:
                 return []
@@ -25837,64 +25837,64 @@ def decode_destRegIdx(machInst, rv_type=1):
         elif OPCODE5(machInst) == 20:
             if FUNCT7(machInst) == 0:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT7(machInst) == 1:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT7(machInst) == 2:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT7(machInst) == 4:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT7(machInst) == 5:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT7(machInst) == 6:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT7(machInst) == 8:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT7(machInst) == 9:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT7(machInst) == 10:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT7(machInst) == 12:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT7(machInst) == 13:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT7(machInst) == 14:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT7(machInst) == 16:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return []
+                    return [(FD(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return []
+                    return [(FD(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 2:
                     
-                    return []
+                    return [(FD(machInst), 1)]
                     
                 else:
                     return []
@@ -25902,15 +25902,15 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 17:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return []
+                    return [(FD(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return []
+                    return [(FD(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 2:
                     
-                    return []
+                    return [(FD(machInst), 1)]
                     
                 else:
                     return []
@@ -25918,15 +25918,15 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 18:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 2:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 else:
                     return []
@@ -25934,19 +25934,19 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 20:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 2:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 3:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 else:
                     return []
@@ -25954,19 +25954,19 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 21:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 2:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 3:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 else:
                     return []
@@ -25974,19 +25974,19 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 22:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 3:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif ROUND_MODE(machInst) == 4:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 else:
                     return []
@@ -25994,19 +25994,19 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 32:
                 if CONV_SGN(machInst) == 1:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 2:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 4:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 5:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 else:
                     return []
@@ -26014,19 +26014,19 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 33:
                 if CONV_SGN(machInst) == 0:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 2:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 4:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 5:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 else:
                     return []
@@ -26034,55 +26034,55 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 34:
                 if CONV_SGN(machInst) == 0:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 1:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 4:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 5:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 else:
                     return []
                 
             elif FUNCT7(machInst) == 44:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT7(machInst) == 45:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT7(machInst) == 46:
                 
-                return [FD(machInst)]
+                return [(FD(machInst), 1)]
                 
             elif FUNCT7(machInst) == 80:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif ROUND_MODE(machInst) == 2:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif ROUND_MODE(machInst) == 4:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif ROUND_MODE(machInst) == 5:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 else:
                     return []
@@ -26090,23 +26090,23 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 81:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif ROUND_MODE(machInst) == 2:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif ROUND_MODE(machInst) == 4:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif ROUND_MODE(machInst) == 5:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 else:
                     return []
@@ -26114,23 +26114,23 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 82:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif ROUND_MODE(machInst) == 2:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif ROUND_MODE(machInst) == 4:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif ROUND_MODE(machInst) == 5:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 else:
                     return []
@@ -26139,7 +26139,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                 if ROUND_MODE(machInst) == 0:
                     if RVTYPE(machInst) == 0:
                         
-                        return [FD(machInst)]
+                        return [(FD(machInst), 1)]
                         
                     else:
                         return []
@@ -26150,16 +26150,16 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 96:
                 if CONV_SGN(machInst) == 0:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif CONV_SGN(machInst) == 1:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif CONV_SGN(machInst) == 2:
                     if RVTYPE(machInst) == 1:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -26167,7 +26167,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif CONV_SGN(machInst) == 3:
                     if RVTYPE(machInst) == 1:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -26178,16 +26178,16 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 97:
                 if CONV_SGN(machInst) == 0:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif CONV_SGN(machInst) == 1:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif CONV_SGN(machInst) == 2:
                     if RVTYPE(machInst) == 1:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -26195,14 +26195,14 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif CONV_SGN(machInst) == 3:
                     if RVTYPE(machInst) == 1:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
                     
                 elif CONV_SGN(machInst) == 8:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 else:
                     return []
@@ -26210,16 +26210,16 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 98:
                 if CONV_SGN(machInst) == 0:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif CONV_SGN(machInst) == 1:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif CONV_SGN(machInst) == 2:
                     if RVTYPE(machInst) == 1:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -26227,7 +26227,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif CONV_SGN(machInst) == 3:
                     if RVTYPE(machInst) == 1:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -26238,16 +26238,16 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 104:
                 if CONV_SGN(machInst) == 0:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 1:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 2:
                     if RVTYPE(machInst) == 1:
                         
-                        return [FD(machInst)]
+                        return [(FD(machInst), 1)]
                         
                     else:
                         return []
@@ -26255,7 +26255,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif CONV_SGN(machInst) == 3:
                     if RVTYPE(machInst) == 1:
                         
-                        return [FD(machInst)]
+                        return [(FD(machInst), 1)]
                         
                     else:
                         return []
@@ -26266,16 +26266,16 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 105:
                 if CONV_SGN(machInst) == 0:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 1:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 2:
                     if RVTYPE(machInst) == 1:
                         
-                        return [FD(machInst)]
+                        return [(FD(machInst), 1)]
                         
                     else:
                         return []
@@ -26283,7 +26283,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif CONV_SGN(machInst) == 3:
                     if RVTYPE(machInst) == 1:
                         
-                        return [FD(machInst)]
+                        return [(FD(machInst), 1)]
                         
                     else:
                         return []
@@ -26294,16 +26294,16 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 106:
                 if CONV_SGN(machInst) == 0:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 1:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 2:
                     if RVTYPE(machInst) == 1:
                         
-                        return [FD(machInst)]
+                        return [(FD(machInst), 1)]
                         
                     else:
                         return []
@@ -26311,7 +26311,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif CONV_SGN(machInst) == 3:
                     if RVTYPE(machInst) == 1:
                         
-                        return [FD(machInst)]
+                        return [(FD(machInst), 1)]
                         
                     else:
                         return []
@@ -26322,11 +26322,11 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 112:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 else:
                     return []
@@ -26336,7 +26336,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     if RS2(machInst) == 0:
                         if RVTYPE(machInst) == 1:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         else:
                             return []
@@ -26344,7 +26344,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     elif RS2(machInst) == 1:
                         if RVTYPE(machInst) == 0:
                             
-                            return [RD(machInst)]
+                            return [(RD(machInst), 0)]
                             
                         else:
                             return []
@@ -26354,7 +26354,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 else:
                     return []
@@ -26362,11 +26362,11 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 114:
                 if ROUND_MODE(machInst) == 0:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif ROUND_MODE(machInst) == 1:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 else:
                     return []
@@ -26375,11 +26375,11 @@ def decode_destRegIdx(machInst, rv_type=1):
                 if ROUND_MODE(machInst) == 0:
                     if CONV_SGN(machInst) == 0:
                         
-                        return [FD(machInst)]
+                        return [(FD(machInst), 1)]
                         
                     elif CONV_SGN(machInst) == 1:
                         
-                        return [FD(machInst)]
+                        return [(FD(machInst), 1)]
                         
                     else:
                         return []
@@ -26391,14 +26391,14 @@ def decode_destRegIdx(machInst, rv_type=1):
                 if CONV_SGN(machInst) == 0:
                     if RVTYPE(machInst) == 1:
                         
-                        return [FD(machInst)]
+                        return [(FD(machInst), 1)]
                         
                     else:
                         return []
                     
                 elif CONV_SGN(machInst) == 1:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 else:
                     return []
@@ -26406,11 +26406,11 @@ def decode_destRegIdx(machInst, rv_type=1):
             elif FUNCT7(machInst) == 122:
                 if CONV_SGN(machInst) == 0:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 elif CONV_SGN(machInst) == 1:
                     
-                    return [FD(machInst)]
+                    return [(FD(machInst), 1)]
                     
                 else:
                     return []
@@ -27354,31 +27354,31 @@ def decode_destRegIdx(machInst, rv_type=1):
                     
                 elif VFUNCT6(machInst) == 4:
                     
-                    return [VD(machInst)]
+                    return [(VD(machInst), 2)]
                     
                 elif VFUNCT6(machInst) == 5:
                     
-                    return [VD(machInst)]
+                    return [(VD(machInst), 2)]
                     
                 elif VFUNCT6(machInst) == 6:
                     
-                    return [VD(machInst)]
+                    return [(VD(machInst), 2)]
                     
                 elif VFUNCT6(machInst) == 7:
                     
-                    return [VD(machInst)]
+                    return [(VD(machInst), 2)]
                     
                 elif VFUNCT6(machInst) == 9:
                     
-                    return [VD(machInst)]
+                    return [(VD(machInst), 2)]
                     
                 elif VFUNCT6(machInst) == 10:
                     
-                    return [VD(machInst)]
+                    return [(VD(machInst), 2)]
                     
                 elif VFUNCT6(machInst) == 11:
                     
-                    return [VD(machInst)]
+                    return [(VD(machInst), 2)]
                     
                 elif VFUNCT6(machInst) == 14:
                     
@@ -27434,15 +27434,15 @@ def decode_destRegIdx(machInst, rv_type=1):
                     
                 elif VFUNCT6(machInst) == 32:
                     
-                    return [VD(machInst)]
+                    return [(VD(machInst), 2)]
                     
                 elif VFUNCT6(machInst) == 33:
                     
-                    return [VD(machInst)]
+                    return [(VD(machInst), 2)]
                     
                 elif VFUNCT6(machInst) == 34:
                     
-                    return [VD(machInst)]
+                    return [(VD(machInst), 2)]
                     
                 elif VFUNCT6(machInst) == 35:
                     
@@ -27933,14 +27933,14 @@ def decode_destRegIdx(machInst, rv_type=1):
         elif OPCODE5(machInst) == 25:
             if FUNCT3(machInst) == 0:
                 
-                return [RD(machInst)]
+                return [(RD(machInst), 0)]
                 
             else:
                 return []
             
         elif OPCODE5(machInst) == 27:
             
-            return [RD(machInst)]
+            return [(RD(machInst), 0)]
             
         elif OPCODE5(machInst) == 28:
             if FUNCT3(machInst) == 0:
@@ -28025,37 +28025,37 @@ def decode_destRegIdx(machInst, rv_type=1):
                 
             elif FUNCT3(machInst) == 1:
                 
-                return [RD(machInst)]
+                return [(RD(machInst), 0)]
                 
             elif FUNCT3(machInst) == 2:
                 
-                return [RD(machInst)]
+                return [(RD(machInst), 0)]
                 
             elif FUNCT3(machInst) == 3:
                 
-                return [RD(machInst)]
+                return [(RD(machInst), 0)]
                 
             elif FUNCT3(machInst) == 5:
                 
-                return [RD(machInst)]
+                return [(RD(machInst), 0)]
                 
             elif FUNCT3(machInst) == 6:
                 
-                return [RD(machInst)]
+                return [(RD(machInst), 0)]
                 
             elif FUNCT3(machInst) == 7:
                 
-                return [RD(machInst)]
+                return [(RD(machInst), 0)]
                 
             elif FUNCT3(machInst) == 4:
                 if FUNCT7(machInst) == 48:
                     if RS2(machInst) == 0:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif RS2(machInst) == 1:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -28067,15 +28067,15 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif FUNCT7(machInst) == 50:
                     if RS2(machInst) == 0:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif RS2(machInst) == 1:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif RS2(machInst) == 3:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -28087,15 +28087,15 @@ def decode_destRegIdx(machInst, rv_type=1):
                 elif FUNCT7(machInst) == 52:
                     if RS2(machInst) == 0:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif RS2(machInst) == 1:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     elif RS2(machInst) == 3:
                         
-                        return [RD(machInst)]
+                        return [(RD(machInst), 0)]
                         
                     else:
                         return []
@@ -28106,7 +28106,7 @@ def decode_destRegIdx(machInst, rv_type=1):
                     
                 elif FUNCT7(machInst) == 54:
                     
-                    return [RD(machInst)]
+                    return [(RD(machInst), 0)]
                     
                 elif FUNCT7(machInst) == 55:
                     

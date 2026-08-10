@@ -7,7 +7,7 @@ classification, rounding modes, and FPU status management.
 
 import math
 import struct
-
+from fractions import Fraction
 
 # FP exception flags (fflags CSR bits)
 FFLAG_NV = 0x10  # Invalid operation
@@ -15,6 +15,7 @@ FFLAG_DZ = 0x08  # Divide by zero
 FFLAG_OF = 0x04  # Overflow
 FFLAG_UF = 0x02  # Underflow
 FFLAG_NX = 0x01  # Inexact
+
 
 # FPU status field values (in mstatus.fs)
 class FPUStatus:
@@ -194,6 +195,288 @@ def _detect_fp_exceptions(
     return flags
 
 
+class _FpResult(int):
+    """IEEE-754 operation result: int-compatible bits value + exception flags.
+
+    The int subclass keeps ``Fd_bits = f32_div(...)`` call sites working
+    unchanged (the value IS the result bits), while ``.flags`` carries the 5
+    IEEE-754 exception-flag bits (NV/DZ/OF/UF/NX, see FFLAG_*) for the D3
+    fflags-accumulation consumer.
+    """
+
+    def __new__(cls, bits, flags=0):
+        obj = int.__new__(cls, int(bits))
+        obj.flags = int(flags)
+        return obj
+
+
+def _f32_operand_bits(v):
+    """Normalize an f32 op operand to raw 32-bit IEEE-754 bits.
+
+    Accepts f32/freg wrappers (raw bits in ``.v``), plain ints (raw bits), or
+    floats (value, converted via the struct round-trip).
+    """
+    if isinstance(v, (f32, freg)):
+        return v.v & 0xFFFFFFFF
+    if isinstance(v, int) and not isinstance(v, bool):
+        return v & 0xFFFFFFFF
+    return _f32_float_to_bits(float(v))
+
+
+def _f64_operand_bits(v):
+    """Normalize an f64 op operand to raw 64-bit IEEE-754 bits."""
+    if isinstance(v, (f64, freg)):
+        return v.v & 0xFFFFFFFFFFFFFFFF
+    if isinstance(v, int) and not isinstance(v, bool):
+        return v & 0xFFFFFFFFFFFFFFFF
+    return _f64_float_to_bits(float(v))
+
+
+def _f16_operand_bits(v):
+    """Normalize an f16 op operand to raw 16-bit IEEE-754 bits."""
+    if isinstance(v, (f16, freg)):
+        return v.v & 0xFFFF
+    if isinstance(v, int) and not isinstance(v, bool):
+        return v & 0xFFFF
+    return float16_to_bits(float(v))
+
+
+def _f32_bits_to_fraction(bits):
+    """Exact rational value of an f32 bit pattern (finite inputs only)."""
+    sign = (bits >> 31) & 1
+    exp = (bits >> 23) & 0xFF
+    frac = bits & 0x7FFFFF
+    if exp == 0:
+        val = Fraction(frac, 1 << 149)  # zero or subnormal
+    else:
+        val = Fraction((1 << 23) | frac, 1 << 23) * (
+            Fraction(2) ** (exp - 127)
+        )
+    return -val if sign else val
+
+
+def _f64_bits_to_fraction(bits):
+    """Exact rational value of an f64 bit pattern (finite inputs only)."""
+    sign = (bits >> 63) & 1
+    exp = (bits >> 52) & 0x7FF
+    frac = bits & 0xFFFFFFFFFFFFF
+    if exp == 0:
+        val = Fraction(frac, 1 << 1074)  # zero or subnormal
+    else:
+        val = Fraction((1 << 52) | frac, 1 << 52) * (
+            Fraction(2) ** (exp - 1023)
+        )
+    return -val if sign else val
+
+
+def _f16_bits_to_fraction(bits):
+    """Exact rational value of an f16 bit pattern (finite inputs only)."""
+    sign = (bits >> 15) & 1
+    exp = (bits >> 10) & 0x1F
+    frac = bits & 0x3FF
+    if exp == 0:
+        val = Fraction(frac, 1 << 24)  # zero or subnormal
+    else:
+        val = Fraction((1 << 10) | frac, 1 << 10) * (Fraction(2) ** (exp - 15))
+    return -val if sign else val
+
+
+def _fdiv_diag(op, a_bits, b_bits, result, flags):
+    """Env-gated (BGE_DEBUG) diagnostic for IEEE-division special cases."""
+    import os
+
+    if os.environ.get("BGE_DEBUG") and flags:
+        print(
+            f"[fp-div] {op}(0x{a_bits:x}, 0x{b_bits:x}) -> "
+            f"0x{int(result):x} fflags=0x{flags:x}",
+            flush=True,
+        )
+
+
+def _f32_div_bits(a_bits, b_bits):
+    """IEEE-754 f32 division over raw bit patterns (RNE).
+
+    Returns ``_FpResult(result_bits, flags)``. The sign of a zero/inf result
+    is the XOR of the RAW input sign bits (bit-level, not float equality);
+    0/0 and inf/0 produce the canonical NaN (0x7FC00000). Flags carry the 5
+    IEEE exception bits for D3.
+    """
+    sign_a = (a_bits >> 31) & 1
+    sign_b = (b_bits >> 31) & 1
+    sign = sign_a ^ sign_b
+    exp_a = (a_bits >> 23) & 0xFF
+    exp_b = (b_bits >> 23) & 0xFF
+    frac_a = a_bits & 0x7FFFFF
+    frac_b = b_bits & 0x7FFFFF
+    INF_EXP = 0xFF
+    a_zero = (exp_a == 0) and (frac_a == 0)
+    b_zero = (exp_b == 0) and (frac_b == 0)
+    a_inf = (exp_a == INF_EXP) and (frac_a == 0)
+    b_inf = (exp_b == INF_EXP) and (frac_b == 0)
+    a_nan = (exp_a == INF_EXP) and (frac_a != 0)
+    b_nan = (exp_b == INF_EXP) and (frac_b != 0)
+
+    if a_nan or b_nan:
+        _fdiv_diag("f32_div", a_bits, b_bits, defaultNaNF32UI, FFLAG_NV)
+        return _FpResult(defaultNaNF32UI, FFLAG_NV)
+    if a_zero and b_zero:
+        _fdiv_diag("f32_div", a_bits, b_bits, defaultNaNF32UI, FFLAG_NV)
+        return _FpResult(defaultNaNF32UI, FFLAG_NV)  # 0/0 -> canonical NaN
+    if b_zero:
+        if a_inf:
+            _fdiv_diag("f32_div", a_bits, b_bits, defaultNaNF32UI, FFLAG_NV)
+            return _FpResult(defaultNaNF32UI, FFLAG_NV)  # inf/0 -> NaN
+        _fdiv_diag(
+            "f32_div",
+            a_bits,
+            b_bits,
+            (sign << 31) | (INF_EXP << 23),
+            FFLAG_DZ,
+        )
+        return _FpResult((sign << 31) | (INF_EXP << 23), FFLAG_DZ)  # +-Inf
+    if a_inf:
+        return _FpResult((sign << 31) | (INF_EXP << 23), 0)  # +-Inf
+    if b_inf:
+        return _FpResult(sign << 31, 0)  # +-0
+    if a_zero:
+        return _FpResult(sign << 31, 0)  # +-0
+
+    # Finite / finite: RNE division via the struct round-trip.
+    fa = _f32_bits_to_float(a_bits)
+    fb = _f32_bits_to_float(b_bits)
+    result_bits = _f32_float_to_bits(fa / fb)
+
+    flags = 0
+    exp_r = (result_bits >> 23) & 0xFF
+    frac_r = result_bits & 0x7FFFFF
+    if exp_r == INF_EXP and frac_r == 0:
+        flags |= FFLAG_OF | FFLAG_NX  # overflow to +-Inf
+    else:
+        q_exact = _f32_bits_to_fraction(a_bits) / _f32_bits_to_fraction(b_bits)
+        q_round = _f32_bits_to_fraction(result_bits)
+        if q_exact != q_round:
+            flags |= FFLAG_NX
+            if abs(q_exact) < Fraction(1, 1 << 126):
+                flags |= FFLAG_UF  # tiny + inexact = underflow
+    _fdiv_diag("f32_div", a_bits, b_bits, result_bits, flags)
+    return _FpResult(result_bits, flags)
+
+
+def _f64_div_bits(a_bits, b_bits):
+    """IEEE-754 f64 division over raw bit patterns (RNE)."""
+    sign_a = (a_bits >> 63) & 1
+    sign_b = (b_bits >> 63) & 1
+    sign = sign_a ^ sign_b
+    exp_a = (a_bits >> 52) & 0x7FF
+    exp_b = (b_bits >> 52) & 0x7FF
+    frac_a = a_bits & 0xFFFFFFFFFFFFF
+    frac_b = b_bits & 0xFFFFFFFFFFFFF
+    INF_EXP = 0x7FF
+    a_zero = (exp_a == 0) and (frac_a == 0)
+    b_zero = (exp_b == 0) and (frac_b == 0)
+    a_inf = (exp_a == INF_EXP) and (frac_a == 0)
+    b_inf = (exp_b == INF_EXP) and (frac_b == 0)
+    a_nan = (exp_a == INF_EXP) and (frac_a != 0)
+    b_nan = (exp_b == INF_EXP) and (frac_b != 0)
+
+    if a_nan or b_nan:
+        _fdiv_diag("f64_div", a_bits, b_bits, defaultNaNF64UI, FFLAG_NV)
+        return _FpResult(defaultNaNF64UI, FFLAG_NV)
+    if a_zero and b_zero:
+        _fdiv_diag("f64_div", a_bits, b_bits, defaultNaNF64UI, FFLAG_NV)
+        return _FpResult(defaultNaNF64UI, FFLAG_NV)  # 0/0 -> canonical NaN
+    if b_zero:
+        if a_inf:
+            _fdiv_diag("f64_div", a_bits, b_bits, defaultNaNF64UI, FFLAG_NV)
+            return _FpResult(defaultNaNF64UI, FFLAG_NV)  # inf/0 -> NaN
+        _fdiv_diag(
+            "f64_div",
+            a_bits,
+            b_bits,
+            (sign << 63) | (INF_EXP << 52),
+            FFLAG_DZ,
+        )
+        return _FpResult((sign << 63) | (INF_EXP << 52), FFLAG_DZ)  # +-Inf
+    if a_inf:
+        return _FpResult((sign << 63) | (INF_EXP << 52), 0)  # +-Inf
+    if b_inf:
+        return _FpResult(sign << 63, 0)  # +-0
+    if a_zero:
+        return _FpResult(sign << 63, 0)  # +-0
+
+    # Finite / finite: RNE division via the struct round-trip.
+    fa = _f64_bits_to_float(a_bits)
+    fb = _f64_bits_to_float(b_bits)
+    result_bits = _f64_float_to_bits(fa / fb)
+
+    flags = 0
+    exp_r = (result_bits >> 52) & 0x7FF
+    frac_r = result_bits & 0xFFFFFFFFFFFFF
+    if exp_r == INF_EXP and frac_r == 0:
+        flags |= FFLAG_OF | FFLAG_NX  # overflow to +-Inf
+    else:
+        q_exact = _f64_bits_to_fraction(a_bits) / _f64_bits_to_fraction(b_bits)
+        q_round = _f64_bits_to_fraction(result_bits)
+        if q_exact != q_round:
+            flags |= FFLAG_NX
+            if abs(q_exact) < Fraction(1, 1 << 1022):
+                flags |= FFLAG_UF  # tiny + inexact = underflow
+    _fdiv_diag("f64_div", a_bits, b_bits, result_bits, flags)
+    return _FpResult(result_bits, flags)
+
+
+def _f16_div_bits(a_bits, b_bits):
+    """IEEE-754 f16 division over raw bit patterns (RNE, via f32)."""
+    sign_a = (a_bits >> 15) & 1
+    sign_b = (b_bits >> 15) & 1
+    sign = sign_a ^ sign_b
+    exp_a = (a_bits >> 10) & 0x1F
+    exp_b = (b_bits >> 10) & 0x1F
+    frac_a = a_bits & 0x3FF
+    frac_b = b_bits & 0x3FF
+    INF_EXP = 0x1F
+    a_zero = (exp_a == 0) and (frac_a == 0)
+    b_zero = (exp_b == 0) and (frac_b == 0)
+    a_inf = (exp_a == INF_EXP) and (frac_a == 0)
+    b_inf = (exp_b == INF_EXP) and (frac_b == 0)
+    a_nan = (exp_a == INF_EXP) and (frac_a != 0)
+    b_nan = (exp_b == INF_EXP) and (frac_b != 0)
+
+    if a_nan or b_nan:
+        return _FpResult(defaultNaNF16UI, FFLAG_NV)
+    if a_zero and b_zero:
+        return _FpResult(defaultNaNF16UI, FFLAG_NV)  # 0/0 -> canonical NaN
+    if b_zero:
+        if a_inf:
+            return _FpResult(defaultNaNF16UI, FFLAG_NV)  # inf/0 -> NaN
+        return _FpResult((sign << 15) | (INF_EXP << 10), FFLAG_DZ)  # +-Inf
+    if a_inf:
+        return _FpResult((sign << 15) | (INF_EXP << 10), 0)  # +-Inf
+    if b_inf:
+        return _FpResult(sign << 15, 0)  # +-0
+    if a_zero:
+        return _FpResult(sign << 15, 0)  # +-0
+
+    # Finite / finite: RNE division via the f16 round-trip.
+    fa = bits_to_float16(a_bits)
+    fb = bits_to_float16(b_bits)
+    result_bits = float16_to_bits(fa / fb)
+
+    flags = 0
+    exp_r = (result_bits >> 10) & 0x1F
+    frac_r = result_bits & 0x3FF
+    if exp_r == INF_EXP and frac_r == 0:
+        flags |= FFLAG_OF | FFLAG_NX  # overflow to +-Inf
+    else:
+        q_exact = _f16_bits_to_fraction(a_bits) / _f16_bits_to_fraction(b_bits)
+        q_round = _f16_bits_to_fraction(result_bits)
+        if q_exact != q_round:
+            flags |= FFLAG_NX
+            if abs(q_exact) < Fraction(1, 1 << 14):
+                flags |= FFLAG_UF  # tiny + inexact = underflow
+    return _FpResult(result_bits, flags)
+
+
 # Floating-point operations with IEEE 754 compliance
 def f32_add(a, b):
     """IEEE 754 f32 addition."""
@@ -220,15 +503,14 @@ def f32_mul(a, b):
 
 
 def f32_div(a, b):
-    """IEEE 754 f32 division."""
-    fa = _f32_bits_to_float(a.v)
-    fb = _f32_bits_to_float(b.v)
-    if fb == 0.0:
-        if fa == 0.0:
-            return 0x7FC00000  # NaN
-        return 0x7F800000 if fa > 0 else 0xFF800000  # +/- Inf
-    result = fa / fb
-    return _f32_float_to_bits(result)
+    """IEEE-754 f32 division (RNE).
+
+    Accepts f32/freg wrappers, raw int bits, or Python floats. Never raises:
+    div-by-zero -> +-Inf (sign = XOR of raw sign bits), 0/0 -> canonical NaN.
+    Returns an int-compatible result carrying ``.flags`` (the 5 IEEE exception
+    bits) for the D3 fflags consumer.
+    """
+    return _f32_div_bits(_f32_operand_bits(a), _f32_operand_bits(b))
 
 
 def f32_mulAdd(a, b, c):
@@ -265,15 +547,14 @@ def f64_mul(a, b):
 
 
 def f64_div(a, b):
-    """IEEE 754 f64 division."""
-    fa = _f64_bits_to_float(a.v)
-    fb = _f64_bits_to_float(b.v)
-    if fb == 0.0:
-        if fa == 0.0:
-            return 0x7FF8000000000000  # NaN
-        return 0x7FF0000000000000 if fa > 0 else 0xFFF0000000000000  # +/- Inf
-    result = fa / fb
-    return _f64_float_to_bits(result)
+    """IEEE-754 f64 division (RNE).
+
+    Accepts f64/freg wrappers, raw int bits, or Python floats. Never raises:
+    div-by-zero -> +-Inf (sign = XOR of raw sign bits), 0/0 -> canonical NaN.
+    Returns an int-compatible result carrying ``.flags`` (the 5 IEEE exception
+    bits) for the D3 fflags consumer.
+    """
+    return _f64_div_bits(_f64_operand_bits(a), _f64_operand_bits(b))
 
 
 def f64_mulAdd(a, b, c):
@@ -310,15 +591,14 @@ def f16_mul(a, b):
 
 
 def f16_div(a, b):
-    """IEEE 754 f16 division (via f32)."""
-    fa = bits_to_float16(a.v)
-    fb = bits_to_float16(b.v)
-    if fb == 0.0:
-        if fa == 0.0:
-            return 0x7E00  # NaN
-        return 0x7C00 if fa > 0 else 0xFC00  # +/- Inf
-    result = fa / fb
-    return float16_to_bits(result)
+    """IEEE-754 f16 division (RNE, via f32).
+
+    Accepts f16/freg wrappers, raw int bits, or Python floats. Never raises:
+    div-by-zero -> +-Inf (sign = XOR of raw sign bits), 0/0 -> canonical NaN.
+    Returns an int-compatible result carrying ``.flags`` (the 5 IEEE exception
+    bits) for the D3 fflags consumer.
+    """
+    return _f16_div_bits(_f16_operand_bits(a), _f16_operand_bits(b))
 
 
 def f16_mulAdd(a, b, c):

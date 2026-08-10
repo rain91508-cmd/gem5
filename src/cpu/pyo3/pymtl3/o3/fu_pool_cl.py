@@ -48,11 +48,9 @@ from pyisa.riscv.phase_dataclasses import (
     BranchOperands,
     CsrOperands,
     FpuCompareOperands,
-    FpuFcvtLdOperands,
     FpuFliOperands,
     FpuFloatToIntOperands,
     FpuFMAOperands,
-    FpuFmvpDxOperands,
     FpuIntToFloatOperands,
     FpuRIOperands,
     FpuRROperands,
@@ -64,11 +62,11 @@ from pyisa.riscv.phase_dataclasses import (
     JumpCmJaltOperands,
     JumpJalOperands,
     JumpJalrOperands,
+    LsuAtomicOperands,
     LsuFloatLoadOperands,
     LsuFloatStoreOperands,
     LsuIntLoadOperands,
     LsuIntStoreOperands,
-    LsuAtomicOperands,
     LsuLrScOperands,
     LuiAuipcOperands,
     SystemFenceIOperands,
@@ -119,6 +117,113 @@ class Cluster(Enum):
     BRANCH = "branch"
     VECTOR = "vector"
     MEM = "mem"
+
+
+def _fsgnj_spec_check(inst_name, fs1_bits, fs2_bits, actual_fd):
+    """BGE_DEBUG: verify an fsgnj-family compute against RISC-V spec §8.4.
+
+    Called only for Fsgnj*/Fsgnjn*/Fsgnjx* instruction names. Prints a
+    comparison line; returns True on match, False on mismatch.
+
+    Spec formulas (sign_mask per FLEN; s=0x80000000, d=0x8000000000000000,
+    h=0x8000). Magnitude ALWAYS from rs1; only the sign bit varies:
+      FSGNJ:  Fd = (Fs2 & sign_mask) | (Fs1 & ~sign_mask)   (sign from rs2)
+      FSGNJN: Fd = ((~Fs2) & sign_mask) | (Fs1 & ~sign_mask) (negated sign rs2)
+      FSGNJX: Fd = ((Fs1^Fs2) & sign_mask) | (Fs1 & ~sign_mask) (XOR signs)
+    (Cross-checked against Spike gold: fsgnj.d(0x123456789abcdef0,
+    0xffffffffffffffff) = 0x923456789abcdef0.)
+    """
+    suffix = inst_name.rsplit("_", 1)[-1]  # 's' | 'd' | 'h'
+    widths = {
+        "s": (0xFFFFFFFF, 0x80000000),
+        "d": (0xFFFFFFFFFFFFFFFF, 0x8000000000000000),
+        "h": (0xFFFF, 0x8000),
+    }
+    if suffix not in widths:
+        print(f"[FSGNJ_SPEC] {inst_name}: unknown width suffix", flush=True)
+        return False
+    value_mask, sign_mask = widths[suffix]
+    fs1 = fs1_bits & value_mask
+    fs2 = fs2_bits & value_mask
+    if inst_name.startswith("Fsgnj_"):
+        expected = (fs2 & sign_mask) | (fs1 & ~sign_mask)
+    elif inst_name.startswith("Fsgnjn_"):
+        expected = ((~fs2) & sign_mask) | (fs1 & ~sign_mask)
+    elif inst_name.startswith("Fsgnjx_"):
+        expected = ((fs1 ^ fs2) & sign_mask) | (fs1 & ~sign_mask)
+    else:
+        print(f"[FSGNJ_SPEC] {inst_name}: not an fsgnj-family op", flush=True)
+        return False
+    expected &= value_mask
+    actual = actual_fd & value_mask
+    ok = expected == actual
+    print(
+        f"[FSGNJ_SPEC] {inst_name} fs1=0x{fs1:016x} fs2=0x{fs2:016x} "
+        f"actual=0x{actual:016x} expected=0x{expected:016x} "
+        f"{'OK' if ok else 'MISMATCH'}",
+        flush=True,
+    )
+    return ok
+
+
+# --------------------------------------------------------------------------
+# D8 — RISC-V NaN-boxing (FLEN=64) at the FUPool FU layer.
+#
+# RISC-V unpriv spec §NaN-boxing: a 32-bit single stored in a 64-bit float
+# register is NaN-boxed as 0xffffffff_xxxxxxxx. A 32-bit single READ from a
+# reg whose high 32 bits != 0xffffffff must return the canonical qNaN
+# 0x7fc00000 (not the raw low 32). This is the register-read side of the
+# invariant whose load-result side already lives in lq_core_cl._finalize_load_data.
+#
+# The width source is the instruction class: in the FPU clusters this model
+# assigns (FPU_RR/FPU_RI/FPU_COMPARE/FPU_FMA) the class-name suffix `_s`
+# means every float operand is a 32-bit single; `_d`/`_h` mean 64/16-bit.
+# Fmvp_d_x (the only non-suffixed class in those clusters) is a 64-bit op
+# (suffix `_x`) → correctly treated as NOT 32-bit.
+# --------------------------------------------------------------------------
+def _fp_inst_reads_32bit(inst):
+    """True if this FPU op's float sources are 32-bit singles.
+
+    The four FPU categories this model assigns (FPU_RR/RI/COMPARE/FMA) all
+    name their 32-bit variants with a `_s` class suffix; the register file
+    stores every single NaN-boxed in the 64-bit reg, so reads must unbox.
+    """
+    return type(inst).__name__.endswith("_s")
+
+
+def _fp_inst_result_is_32bit(inst):
+    """True if this FPU op PRODUCES a 32-bit single (float-reg dest).
+
+    Covers the `_s`-suffixed RR/RI/FMA/COMPARE classes plus the int→float
+    converters whose class names do NOT end in `_s` but still write a single:
+    fmv.w.x and the fcvt.s.* family (fcvt_s_w, fcvt_s_l, fcvt_s_wu, ...).
+    The dest register class (float vs int) is checked at the call site.
+    """
+    if type(inst).__name__.endswith("_s"):
+        return True
+    mnem = getattr(inst, "mnemonic", "")
+    return mnem == "fmv_w_x" or mnem.startswith("fcvt_s_")
+
+
+def _nan_box_fp_operand(val, is_32bit):
+    """RISC-V NaN-boxing for a 32-bit single READ from a 64-bit float reg.
+
+    is_32bit=False → pass the 64-bit value through untouched (64-bit double
+    or 16-bit half reads are not NaN-box-unboxed at the FLEN=64 boundary).
+    is_32bit=True → if the high 32 bits are not the 0xffffffff NaN-box,
+    return the canonical qNaN 0x7fc00000; else return the low 32 bits.
+    """
+    if not is_32bit:
+        return val
+    if (val >> 32) != 0xFFFFFFFF:
+        if os.environ.get("BGE_DEBUG"):
+            print(
+                f"[NAN_BOX] high32=0x{val >> 32:08x} != 0xffffffff "
+                f"-> canonical qNaN 0x7fc00000",
+                flush=True,
+            )
+        return 0x7FC00000
+    return val & 0xFFFFFFFF
 
 
 class FUPoolCL(Component):
@@ -589,6 +694,17 @@ class FUPoolCL(Component):
                     operands = _build_operands(req.inst, req.operands_data)
                     result = req.inst.compute(operands)
 
+                    # BGE_DEBUG: fsgnj-family spec check (RISC-V §8.4).
+                    if os.environ.get("BGE_DEBUG"):
+                        _fsgnj_name = type(req.inst).__name__
+                        if _fsgnj_name.startswith("Fsgnj"):
+                            _fsgnj_spec_check(
+                                _fsgnj_name,
+                                getattr(operands, "src_val_0", 0),
+                                getattr(operands, "src_val_1", 0),
+                                getattr(result, "result_0", 0),
+                            )
+
                     # CSR legality check (FUPool §2.4 / Commit §3.6): use
                     # pyisa's existing validate_csr_access mechanism instead
                     # of a parallel whitelist (Trap #5: don't add a parallel
@@ -674,6 +790,19 @@ class FUPoolCL(Component):
                     bundle.sq_idx = req.sq_idx
 
                     if extracted is not None:
+                        # D8 (write side): a 32-bit single RESULT written to a
+                        # float reg must be NaN-boxed (high 32 = 0xffffffff) so
+                        # the register file stays consistent with the read-side
+                        # NaN-box check (_nan_box_fp_operand) and the load-side
+                        # boxing (lq_core_cl._finalize_load_data). feq.s etc.
+                        # write INT dests — the flat-index class check below
+                        # skips them. Gate to FPU categories (some VEC classes
+                        # also end in `_s` but have their own result encoding).
+                        _result_is32 = getattr(
+                            req.inst, "category", ""
+                        ).startswith("FPU") and _fp_inst_result_is_32bit(
+                            req.inst
+                        )
                         # Copy dest_vals
                         for d in range(
                             min(
@@ -682,12 +811,25 @@ class FUPoolCL(Component):
                             )
                         ):
                             bundle.result_data[d].valid = d < req.dest_count
-                            bundle.result_data[d].data = extracted.dest_vals[d]
+                            _rd_val = extracted.dest_vals[d]
+                            if _result_is32:
+                                _flat = bundle.wbinfo.dest_phys_reg[d]
+                                if (
+                                    P.FlatIndexBase_Float
+                                    <= _flat
+                                    < P.FlatIndexBase_Vec
+                                ):
+                                    _rd_val |= 0xFFFFFFFF00000000
+                            bundle.result_data[d].data = _rd_val
                         bundle.eff_addr = extracted.eff_addr
                         bundle.fault_detect = extracted.fault_detect
                         bundle.fault_type = extracted.fault_type
                         bundle.branch_taken = extracted.branch_taken
                         bundle.actual_target = extracted.actual_target
+                        # D3: forward IEEE-754 exception flags (NV/DZ/OF/UF/NX)
+                        # from ExtractedResult to WriteBack's OR-accrual into
+                        # fcsr.fflags (CSR 0x001). 0 for non-FPU ops.
+                        bundle.fp_flags = getattr(extracted, "flags", 0)
                         # Propagate new_csr_val to WBInfo so WriteBack fires
                         # wb_csr_write(csr_num, new_csr_val) with the NEW CSR
                         # value (rs1), NOT the OLD CSR value (result_data[0]).
@@ -899,25 +1041,45 @@ class FUPoolCL(Component):
 
             # --- Float cluster ---
             elif category == "FPU_RR":
+                # D8: 32-bit single sources are NaN-boxed in the 64-bit reg.
+                _is32 = _fp_inst_reads_32bit(inst)
                 return FpuRROperands(
-                    src_val_0=od[0] if len(od) > 0 else 0,
-                    src_val_1=od[1] if len(od) > 1 else 0,
+                    src_val_0=_nan_box_fp_operand(
+                        od[0] if len(od) > 0 else 0, _is32
+                    ),
+                    src_val_1=_nan_box_fp_operand(
+                        od[1] if len(od) > 1 else 0, _is32
+                    ),
                 )
             elif category == "FPU_RI":
+                _is32 = _fp_inst_reads_32bit(inst)
                 return FpuRIOperands(
-                    src_val_0=od[0] if len(od) > 0 else 0,
-                    imm=getattr(inst, "imm", 0),
+                    src_val_0=_nan_box_fp_operand(
+                        od[0] if len(od) > 0 else 0, _is32
+                    ),
                 )
             elif category == "FPU_FMA":
+                _is32 = _fp_inst_reads_32bit(inst)
                 return FpuFMAOperands(
-                    src_val_0=od[0] if len(od) > 0 else 0,
-                    src_val_1=od[1] if len(od) > 1 else 0,
-                    src_val_2=od[2] if len(od) > 2 else 0,
+                    src_val_0=_nan_box_fp_operand(
+                        od[0] if len(od) > 0 else 0, _is32
+                    ),
+                    src_val_1=_nan_box_fp_operand(
+                        od[1] if len(od) > 1 else 0, _is32
+                    ),
+                    src_val_2=_nan_box_fp_operand(
+                        od[2] if len(od) > 2 else 0, _is32
+                    ),
                 )
             elif category == "FPU_COMPARE":
+                _is32 = _fp_inst_reads_32bit(inst)
                 return FpuCompareOperands(
-                    src_val_0=od[0] if len(od) > 0 else 0,
-                    src_val_1=od[1] if len(od) > 1 else 0,
+                    src_val_0=_nan_box_fp_operand(
+                        od[0] if len(od) > 0 else 0, _is32
+                    ),
+                    src_val_1=_nan_box_fp_operand(
+                        od[1] if len(od) > 1 else 0, _is32
+                    ),
                 )
             elif category == "FPU_FLOAT_TO_INT":
                 return FpuFloatToIntOperands(
@@ -925,14 +1087,6 @@ class FUPoolCL(Component):
                 )
             elif category == "FPU_INT_TO_FLOAT":
                 return FpuIntToFloatOperands(
-                    src_val_0=od[0] if len(od) > 0 else 0,
-                )
-            elif category == "FPU_FMVP_DX":
-                return FpuFmvpDxOperands(
-                    src_val_0=od[0] if len(od) > 0 else 0,
-                )
-            elif category == "FPU_FCVT_LD":
-                return FpuFcvtLdOperands(
                     src_val_0=od[0] if len(od) > 0 else 0,
                 )
             elif category == "FPU_FLI":
@@ -1345,7 +1499,13 @@ class FUPoolCL(Component):
             # - Squashed: already fired at issue via Q12 fast path
             # - LDA: LSQ owns fu_real_complete (Layer 4d)
             # - STA/STD: already fired at issue (dealloc-at-issue)
-            _mem_skip = (MemUopType.LDA, MemUopType.STA, MemUopType.STD, MemUopType.AMO, MemUopType.SC)
+            _mem_skip = (
+                MemUopType.LDA,
+                MemUopType.STA,
+                MemUopType.STD,
+                MemUopType.AMO,
+                MemUopType.SC,
+            )
             # Int cluster
             for fu in range(s.cfg_num_fus_int):
                 if s.state_complete_int[fu].valid:

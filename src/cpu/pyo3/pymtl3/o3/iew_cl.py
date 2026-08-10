@@ -361,6 +361,9 @@ class IEWCL(Component):
             cfg_max_threads=cfg_max_threads
         )  # cl_check: allow=R30
         s.write_back.wb_csr_write //= s.csr_file.write
+        # D3: WriteBack also reads fflags for the FPU-exception OR-accrual
+        # (bundle.fp_flags → fcsr.fflags). Same combinational read port.
+        s.write_back.csr_read //= s.csr_file.read
         # ADR 0011: wire all 5 ReadOperand clusters' csr_read to csr_file.read.
         # Combinational read — CSR value returned same cycle as Execute.
         s.ro_int.csr_read //= s.csr_file.read

@@ -172,6 +172,14 @@ class WriteBackCL(Component):
         # CalleeIfcCL below — ReadOperand queries it before reading
         # PhysRegFile.
         s.wb_csr_write = CallerIfcCL()
+        # D3: read port to the CSRFile for the fflags OR-accrual. WriteBack
+        # reads the CURRENT fflags (CSR 0x001), ORs in the FPU exception flags
+        # carried by a completing bundle (bundle.fp_flags), and fires the
+        # aliased wb_csr_write — the fp-move fix already field-merges 0x001
+        # into the composite fcsr at key 0x003, so the OR lands in fflags and
+        # the untouched frm field is preserved. Flags ACCUMULATE (OR), never
+        # overwrite. Wired to csr_file.read in iew_cl.py.
+        s.csr_read = CallerIfcCL()
         # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL REMOVED.
         # IEWCL (merged IEWControl per ADR 0020/0024) consumes mispredict
         # events via the G5 cfg_wb_mispredict_handler callable passed in
@@ -492,6 +500,12 @@ class WriteBackCL(Component):
             _rob_update = WBToROBUpdate()
             _wb_slot = 0
             _non_squashed_count = 0
+            # D3: per-tid OR-accumulator for FPU IEEE-754 exception flags.
+            # Accumulated across the non-squashed completions of THIS cycle,
+            # then ONE wb_csr_write fires per tid after the loop (single
+            # pending-slot discipline — ADR 0011). Squashed completions
+            # contribute nothing (their flags must not leak).
+            _fp_flags_or = {}
 
             # Pre-scan: find the oldest mispredict and mark all YOUNGER
             # completions in state_completion_buf as squashed BEFORE the
@@ -684,6 +698,14 @@ class WriteBackCL(Component):
                             bundle.wbinfo.csr_num,
                             bundle.wbinfo.new_csr_val,
                         )
+                    # D3: accumulate FPU exception flags for the OR-accrual.
+                    # The single wb_csr_write fires after the loop (below) so
+                    # the CSRFile's single pending slot (ADR 0011) sees at most
+                    # one fflags write per cycle per tid.
+                    if bundle.fp_flags:
+                        _fp_flags_or[bundle.tid] = (
+                            _fp_flags_or.get(bundle.tid, 0) | bundle.fp_flags
+                        )
                     if bundle.branch_mispredict:
                         # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL
                         # removed — IEWCL (merged IEWControl) consumes via the
@@ -762,6 +784,23 @@ class WriteBackCL(Component):
             if _non_squashed_count > 0:
                 _rob_update.wb_rob_update_size = processed_count
                 s.wb_rob_update(_rob_update)
+
+            # D3: OR-accrue the cycle's FPU exception flags into fcsr.fflags.
+            # cur = current committed fflags (CSR 0x001); OR in the flags;
+            # fire the aliased write (CSRFile.write field-merges 0x001 into
+            # the composite at key 0x003). Read-then-write is safe here: the
+            # CSRFile read() returns committed state and the prior cycle's
+            # accrual was committed by @update_ff before this @update_once ran.
+            if _fp_flags_or:
+                for _tid, _fl in _fp_flags_or.items():
+                    _cur = s.csr_read(_tid, 0x001)
+                    if os.environ.get("BGE_DEBUG"):
+                        print(
+                            f"[WB_FFLAGS] tid={_tid} cur=0x{_cur:x} "
+                            f"or=0x{_fl:x} -> 0x{(_cur | _fl) & 0x1F:x}",
+                            flush=True,
+                        )
+                    s.wb_csr_write(_tid, 0x001, (_cur | _fl) & 0x1F)
 
         s.up_process = up_process
 

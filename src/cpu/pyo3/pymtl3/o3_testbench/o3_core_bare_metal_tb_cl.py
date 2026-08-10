@@ -242,6 +242,7 @@ class O3CoreBareMetalTbCL(Component):
             s._dcache_store_resp_fifo = remaining
 
             # Process loads AFTER stores — reads see same-cycle store writes.
+            held = []
             for req in s._dcache_load_pending:
                 pa = s._norm_addr(req.phys_addr)
                 data = s.mem_read(pa, size=req.size)
@@ -257,18 +258,31 @@ class O3CoreBareMetalTbCL(Component):
                     data=data,
                     fault=0,
                 )
+                # VALIDATION-FIX (fp-ldst): the LQ's dcache_resp is a SINGLE-slot
+                # CalleeIfcCL (cfg_ResponseBufferDepth=1). Firing two responses in
+                # the same cycle without checking .rdy() runs the method body
+                # twice; the second call OVERWRITES the first's pending push
+                # fields, silently dropping the first load's completion (the LQ
+                # entry stays in fsm='waiting_resp' forever) -> ROB-head hang.
+                # Defer un-accepted responses to the next cycle.
                 if s._cfg_mem_latency == 0:
-                    s.core.lsq_dcache_load_resp(resp)
+                    if s.core.lsq_dcache_load_resp.rdy():
+                        s.core.lsq_dcache_load_resp(resp)
+                    else:
+                        held.append(req)
                 else:
                     s._dcache_load_resp_fifo.append([resp, s._cfg_mem_latency])
-            s._dcache_load_pending.clear()
             remaining = []
             for entry in s._dcache_load_resp_fifo:
                 if entry[1] == 0:
-                    s.core.lsq_dcache_load_resp(entry[0])
+                    if s.core.lsq_dcache_load_resp.rdy():
+                        s.core.lsq_dcache_load_resp(entry[0])
+                    else:
+                        held.append(entry[0])
                 else:
                     remaining.append(entry)
             s._dcache_load_resp_fifo = remaining
+            s._dcache_load_pending = held
 
         s.up_dcache_process = up_dcache_process
 
@@ -282,7 +296,9 @@ class O3CoreBareMetalTbCL(Component):
         # ------------------------------------------------------------------
         s.state_va_probe_phase = 0  # 0=idle, 1=in_flight, 2=ready_resp
         s.state_va_probe_tag = 0
-        s._va_probe_fifo = []  # list of {"tag":int, "paddr":int, "has_pa":bool}
+        s._va_probe_fifo = (
+            []
+        )  # list of {"tag":int, "paddr":int, "has_pa":bool}
 
         def _va_probe_req_method(req):
             s._va_probe_fifo.append(

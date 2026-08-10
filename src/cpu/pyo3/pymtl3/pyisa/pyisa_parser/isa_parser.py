@@ -609,6 +609,7 @@ class InstObjParams:
             self.base_class,
             self.operands.numSrcRegs,
             self.operands.numDestRegs,
+            self.operands,
         )
 
         # Make a basic guess on the operand class if not set.
@@ -751,12 +752,19 @@ class InstObjParams:
 
     @staticmethod
     def _determine_category(
-        flags, base_class, num_src_regs=0, num_dest_regs=0
+        flags, base_class, num_src_regs=0, num_dest_regs=0, operands=None
     ):
         """Determine instruction category from flags, base class, and operand counts.
 
         This maps instruction format/flag combinations to category strings
         that are used by the phased execution dispatcher.
+
+        FP categories are classified by (src-count, src-reg-class,
+        dst-reg-class) per O3_Execution_Spec §4.1: feq/flt/fle →
+        FPU_COMPARE (2 float src, 1 int dst); fclass/fmv.x.*/fcvt.w.*/
+        fcvt.l.* → FPU_FLOAT_TO_INT (1 float src, 1 int dst);
+        fmv.*.x/fcvt.*.w|l → FPU_INT_TO_FLOAT (1 int src, 1 float dst);
+        fli → FPU_FLI (0 srcs, 1 float dst).
         """
         flags_set = set(flags)
 
@@ -842,15 +850,44 @@ class InstObjParams:
                 return "JUMP_CJR"
             return "JUMP_CJ"
 
-        # Floating point instructions — distinguish by src reg count
+        # Floating point instructions — classify by (src-count,
+        # src-reg-class, dst-reg-class) so the fine-grained FPU
+        # categories in O3_Execution_Spec §4.1 become live.
         if "IsFloating" in flags_set:
+            # Gather per-operand register classes from the operand list.
+            # Each Operand carries reg_class as a class attr ("floatRegClass"
+            # for FloatRegOp, "intRegClass" for IntReg).
+            src_classes = []
+            dst_classes = []
+            if operands is not None:
+                for op in operands.items:
+                    if op.isReg():
+                        rc = getattr(op, "reg_class", "")
+                        if op.is_src:
+                            src_classes.append(rc)
+                        if op.is_dest:
+                            dst_classes.append(rc)
+            src_all_float = all(rc == "floatRegClass" for rc in src_classes)
+            dst_all_float = all(rc == "floatRegClass" for rc in dst_classes)
+
+            if num_src_regs == 0:
+                # No src regs (e.g., FLI immediate-load) → FPU_FLI
+                return "FPU_FLI"
             if num_src_regs >= 3:
                 return "FPU_FMA"
             if num_src_regs == 2:
-                return "FPU_RR"
-            if num_src_regs == 1:
-                return "FPU_RI"
-            return "FPU_RI"  # no src regs (e.g., FLI)
+                if dst_all_float:
+                    return "FPU_RR"
+                # 2 float src, 1 int dst (feq/flt/fle)
+                return "FPU_COMPARE"
+            # num_src_regs == 1
+            if src_all_float:
+                if dst_all_float:
+                    return "FPU_RI"
+                # 1 float src, 1 int dst (fclass/fmv.x.*/fcvt.w.*/fcvt.l.*)
+                return "FPU_FLOAT_TO_INT"
+            # 1 int src, 1 float dst (fmv.*.x/fcvt.*.w|l)
+            return "FPU_INT_TO_FLOAT"
 
         # Integer ALU — distinguish RR vs RI by src reg count and base_class
         # ImmOp base_class indicates immediate (RI) instructions
@@ -889,6 +926,7 @@ class InstObjParams:
             "FPU_COMPARE": "FpuCompareResult",
             "FPU_FLOAT_TO_INT": "FpuFloatToIntResult",
             "FPU_INT_TO_FLOAT": "FpuIntToFloatResult",
+            "FPU_FLI": "FpuFliResult",
             "BRANCH": "BranchResult",
             "JUMP_JAL": "JumpJalResult",
             "JUMP_JALR": "JumpJalrResult",
@@ -1092,6 +1130,8 @@ class ISAParser(Grammar):
                 "    _rvk_emu_sha512sum0, _rvk_emu_sha512sum1,\n"
                 "    _rvk_emu_sha512sig0, _rvk_emu_sha512sig1,\n"
                 "    _rvk_emu_sha512sum0r, _rvk_emu_sha512sum1r,\n"
+                "    f16, f32, f64,\n"
+                "    f16_div, f32_div, f64_div,\n"
                 "    _rvk_emu_sha512sig0l, _rvk_emu_sha512sig1l,\n"
                 "    _rvk_emu_sha512sig0h, _rvk_emu_sha512sig1h,\n"
                 "    _rvk_emu_sm3p0, _rvk_emu_sm3p1,\n"
@@ -1112,8 +1152,8 @@ class ISAParser(Grammar):
                 "    LsuFloatLoadResult, LsuFloatStoreResult, LsuAtomicResult,\n"
                 "    LsuLrScResult, LsuCboResult, LsuPrefetchResult, LsuCmPushPopRetResult,\n"
                 "    FpuRRResult, FpuRIResult, FpuFMAResult, FpuCompareResult,\n"
-                "    FpuFloatToIntResult, FpuIntToFloatResult, FpuFmvpDxResult,\n"
-                "    FpuFcvtLdResult, FpuFliResult,\n"
+                "    FpuFloatToIntResult, FpuIntToFloatResult,\n"
+                "    FpuFliResult,\n"
                 "    BranchResult, JumpJalResult, JumpJalrResult,\n"
                 "    JumpCJResult, JumpCJRResult, JumpCmJaltResult,\n"
                 "    CsrResult, SystemPrivResult, SystemFenceResult,\n"
@@ -1681,6 +1721,32 @@ del wrap
         bitfield_pattern = re.compile(r"\b([A-Z][A-Z0-9_]*)\b")
         return bitfield_pattern.sub(lambda m: f"{m.group(1)}(machInst)", spec)
 
+    @staticmethod
+    def _reg_spec_class(spec):
+        """Return the register class (0=INT, 1=FLOAT, 2=VEC) for a reg_spec.
+
+        Each srcRegSpecs/destRegSpecs string names the architectural register
+        namespace of ONE operand, e.g. 'RS1'/'RD'/'RP1 + 8' are INT,
+        'FS1'/'FD'/'FP2 + 8'/'FC1' are FLOAT, 'VS2'/'VD' are VEC, and
+        'StackPointerReg'/'ReturnAddrReg' are INT.  Classify by the first
+        register bitfield name in the spec (F* -> FLOAT, V* -> VEC, else INT).
+
+        This is the per-operand reg-class that decode_cl._populate_d_fields
+        must use instead of the opClass prefix (O3_Execution_Spec §4.1: the
+        INT base/dest of FloatMemReadOp/FloatMemWriteOp/FloatCmpOp/FloatCvtOp
+        operands is NOT derivable from the 'Float...' opClass prefix).
+        """
+        import re
+
+        idents = re.findall(r"[A-Za-z][A-Za-z0-9_]*", spec)
+        if idents:
+            name = idents[0]
+            if name.startswith("F"):
+                return 1  # REG_CLASS_FLOAT
+            if name.startswith("V"):
+                return 2  # REG_CLASS_VEC
+        return 0  # REG_CLASS_INT
+
     def _transform_decode_body(self, raw_body, field_name):
         """Transform the raw decode body to return only the specified field.
 
@@ -1723,13 +1789,19 @@ del wrap
                 specs = m["srcRegSpecs"]
                 if not specs:
                     return "return []"
-                exprs = [self._reg_spec_to_expr(s) for s in specs]
+                exprs = [
+                    f"({self._reg_spec_to_expr(s)}, {self._reg_spec_class(s)})"
+                    for s in specs
+                ]
                 return f"return [{', '.join(exprs)}]"
             elif field_name == "destRegIdx":
                 specs = m["destRegSpecs"]
                 if not specs:
                     return "return []"
-                exprs = [self._reg_spec_to_expr(s) for s in specs]
+                exprs = [
+                    f"({self._reg_spec_to_expr(s)}, {self._reg_spec_class(s)})"
+                    for s in specs
+                ]
                 return f"return [{', '.join(exprs)}]"
             elif field_name == "branch_flag":
                 bf = m.get("branchFlags", {})

@@ -20,10 +20,10 @@ from dataclasses import (
     field,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
     Dict,
     List,
-    TYPE_CHECKING,
 )
 
 if TYPE_CHECKING:
@@ -42,6 +42,7 @@ class FUDestResult:
         valid:  asserted when this dest slot carries a valid result.
         data:   the result value to write to PhysRegFile[dest_phys_reg].
     """
+
     valid: bool = False
     data: int = 0
 
@@ -92,6 +93,7 @@ class WBInfo:
                          within its cluster's IQ. Paired with cluster_id
                          for fu_real_complete routing.
     """
+
     dest_phys_reg: List[int] = field(
         default_factory=lambda: [0, 0]  # MaxDestRegs
     )
@@ -163,12 +165,15 @@ class FUCompleteBundle:
     Don't-care when squashed=True: result_data, eff_addr, fault_*, branch_*,
     actual_target (WriteBack skips these for squashed completions).
     """
+
     valid: bool = False
     seqnum: int = 0
     tid: int = 0
     squashed: bool = False
     result_data: List[FUDestResult] = field(
-        default_factory=lambda: [FUDestResult() for _ in range(2)]  # MaxDestRegs
+        default_factory=lambda: [
+            FUDestResult() for _ in range(2)
+        ]  # MaxDestRegs
     )
     dest_count: int = 0
     eff_addr: int = 0
@@ -186,6 +191,11 @@ class FUCompleteBundle:
     lq_idx: int = -1
     sq_idx: int = -1
     wbinfo: "WBInfo" = field(default_factory=WBInfo)
+    # D3: IEEE-754 FPU exception flags (NV/DZ/OF/UF/NX) raised by the FPU
+    # compute (ExtractedResult.flags, copied by FUPool). WriteBack OR-accrues
+    # them into CSRFile fcsr.fflags (CSR 0x001). Top-level (not on WBInfo)
+    # because it is a COMPUTE result, unlike WBInfo's dispatch-time metadata.
+    fp_flags: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -203,10 +213,13 @@ class FUCompleteBundle:
             "actual_target": int(self.actual_target),
             "inst_list_idx": int(self.inst_list_idx),
             "decr_wb_outstanding": bool(self.decr_wb_outstanding),
-            "uop_type": str(self.uop_type) if self.uop_type is not None else None,
+            "uop_type": (
+                str(self.uop_type) if self.uop_type is not None else None
+            ),
             "lq_idx": int(self.lq_idx),
             "sq_idx": int(self.sq_idx),
             "wbinfo": self.wbinfo.to_dict(),
+            "fp_flags": int(self.fp_flags),
         }
 
     @classmethod
@@ -233,6 +246,7 @@ class FUCompleteBundle:
             lq_idx=d.get("lq_idx", -1),
             sq_idx=d.get("sq_idx", -1),
             wbinfo=WBInfo.from_dict(d.get("wbinfo", {})),
+            fp_flags=d.get("fp_flags", 0),
         )
 
 
@@ -271,6 +285,7 @@ class LSQExecuteRespBundle:
         cluster_id:     ADR 0033 §10 — producing LDA's cluster (=4 Mem)
         iq_local_id:    ADR 0033 §10 — producing LDA's local index in Mem IQ
     """
+
     valid: bool = False
     seqnum: int = 0
     tid: int = 0
@@ -352,9 +367,19 @@ class LSQExecuteRespBundle:
     # ------------------------------------------------------------------
 
     @classmethod
-    def create_load(cls, seqnum, tid, result, fault, dest_phys_reg,
-                    squashed=False, is_async=True, is_sc=False,
-                    cluster_id=0, iq_local_id=0):
+    def create_load(
+        cls,
+        seqnum,
+        tid,
+        result,
+        fault,
+        dest_phys_reg,
+        squashed=False,
+        is_async=True,
+        is_sc=False,
+        cluster_id=0,
+        iq_local_id=0,
+    ):
         """Factory for load/AMO execute responses (dest_count=1).
 
         Loads/AMOs write one physical register (dest_count=1).  Even for
@@ -428,6 +453,7 @@ class ROInstExecutedReq:
         valid:   executed flag set valid (coincides with fu_complete_valid).
         seqnum:  SeqNum of the executed (Phase-B-complete) instruction.
     """
+
     valid: bool = False
     seqnum: int = 0
 

@@ -24,6 +24,7 @@ from pymtl3 import (
     update_once,
 )
 
+from .csr_file_cl import MISCREG_PRV_KEY
 from .interfaces.fu_complete_ifc import (
     FUCompleteBundle,
     WBInfo,
@@ -228,8 +229,9 @@ class ReadOperandBaseCL(Component):
             # can compute the return target and trap cause.
             # Uses standard RISC-V CSR numbers (0x341=mepc, 0x140=sepc)
             # which match what CSR instructions write via wb_csr_write.
-            # MISCREG_PRV=1 is a gem5-internal misc reg with no standard
-            # CSR number — stored at key 1 in CSRFileCL.
+            # MISCREG_PRV is a gem5-internal misc reg with no standard CSR
+            # number — stored at MISCREG_PRV_KEY in CSRFileCL (NOT key 1:
+            # key 1 is the FP CSR fflags 0x001).
             if (
                 inst is not None
                 and getattr(inst, "category", "") == "SYSTEM_PRIV"
@@ -239,8 +241,8 @@ class ReadOperandBaseCL(Component):
                     # Standard CSR numbers for mepc/sepc
                     inst.mepc = s.csr_read(_tid, 0x341)
                     inst.sepc = s.csr_read(_tid, 0x140)
-                    # Read privilege mode (MISCREG_PRV=1)
-                    inst.priv_mode = s.csr_read(_tid, 1)
+                    # Read privilege mode (MISCREG_PRV)
+                    inst.priv_mode = s.csr_read(_tid, MISCREG_PRV_KEY)
 
             # CSR instructions (CSRRW/CSRRS/CSRRC + imm variants): read the
             # OLD CSR value from CSRFile at Execute time so the FU pool's
@@ -262,9 +264,11 @@ class ReadOperandBaseCL(Component):
                     )
                     _csr_num = (raw_mach >> 20) & 0xFFF
                     inst.csr_val = s.csr_read(_tid, _csr_num)
-                    # Read privilege mode (MISCREG_PRV=1) for FUPool CSR
+                    # Read privilege mode (MISCREG_PRV) for FUPool CSR
                     # legality check (RiscvISA.validate_csr_access_for_prv).
-                    inst.priv_mode = s.csr_read(_tid, 1)
+                    # MISCREG_PRV is stored at MISCREG_PRV_KEY, not key 1
+                    # (key 1 = fflags 0x001, FP CSR).
+                    inst.priv_mode = s.csr_read(_tid, MISCREG_PRV_KEY)
 
             # Build WBInfo from Instruction object (D1)
             # R_FV04: no ListComp — use explicit loop with pre-allocated array.

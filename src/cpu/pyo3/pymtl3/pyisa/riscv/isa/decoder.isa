@@ -2419,55 +2419,60 @@ decode QUADRANT default Unknown::unknown() {
                     Fd_bits = float16_to_bits(fs1 * fs2)
                 }}, FloatMultOp);
                 0xc: fdiv_s({{
-                    fs1 = bits_to_float32(Fs1_bits)
-                    fs2 = bits_to_float32(Fs2_bits)
-                    Fd_bits = float32_to_bits(fs1 / fs2)
+                    import math
+                    # IEEE-754 bit-level division: div-by-zero -> +/-Inf,
+                    # 0/0 -> canonical NaN, never raises (see fp.py f32_div).
+                    # The helper returns _FpResult(bits, flags); carry the
+                    # IEEE-754 exception flags (NV/DZ/OF/UF/NX) into fflags (D3).
+                    _fdiv = f32_div(f32(Fs1_bits), f32(Fs2_bits))
+                    Fd_bits = int(_fdiv)
+                    flags = int(_fdiv.flags)
                 }}, FloatDivOp);
                 0xd: fdiv_d({{
-                    fs1 = bits_to_float64(Fs1_bits)
-                    fs2 = bits_to_float64(Fs2_bits)
-                    Fd_bits = float64_to_bits(fs1 / fs2)
+                    _fdiv = f64_div(f64(Fs1_bits), f64(Fs2_bits))
+                    Fd_bits = int(_fdiv)
+                    flags = int(_fdiv.flags)
                 }}, FloatDivOp);
                 0xe: fdiv_h({{
-                    fs1 = bits_to_float16(Fs1_bits)
-                    fs2 = bits_to_float16(Fs2_bits)
-                    Fd_bits = float16_to_bits(fs1 / fs2)
+                    _fdiv = f16_div(f16(Fs1_bits), f16(Fs2_bits))
+                    Fd_bits = int(_fdiv)
+                    flags = int(_fdiv.flags)
                 }}, FloatDivOp);
                 0x10: decode ROUND_MODE {
                     0x0: fsgnj_s({{
-                        fs1 = xc.get_float_reg(FS1(self.machInst))
-                        fs2 = xc.get_float_reg(FS2(self.machInst))
+                        fs1 = Fs1_bits & 0xFFFFFFFF
+                        fs2 = Fs2_bits & 0xFFFFFFFF
                         sign = (fs2 >> 31) & 1
-                        xc.set_float_reg(FD(self.machInst), (fs1 & 0x7FFFFFFF) | (sign << 31))
+                        Fd_bits = (fs1 & 0x7FFFFFFF) | (sign << 31)
                         }}, FloatMiscOp);
                     0x1: fsgnjn_s({{
-                        fs1 = xc.get_float_reg(FS1(self.machInst))
-                        fs2 = xc.get_float_reg(FS2(self.machInst))
+                        fs1 = Fs1_bits & 0xFFFFFFFF
+                        fs2 = Fs2_bits & 0xFFFFFFFF
                         sign = (~(fs2 >> 31)) & 1
-                        xc.set_float_reg(FD(self.machInst), (fs1 & 0x7FFFFFFF) | (sign << 31))
+                        Fd_bits = (fs1 & 0x7FFFFFFF) | (sign << 31)
                         }}, FloatMiscOp);
                     0x2: fsgnjx_s({{
-                        fs1 = xc.get_float_reg(FS1(self.machInst))
-                        fs2 = xc.get_float_reg(FS2(self.machInst))
+                        fs1 = Fs1_bits & 0xFFFFFFFF
+                        fs2 = Fs2_bits & 0xFFFFFFFF
                         sign = ((fs1 ^ fs2) >> 31) & 1
-                        xc.set_float_reg(FD(self.machInst), (fs1 & 0x7FFFFFFF) | (sign << 31))
+                        Fd_bits = (fs1 & 0x7FFFFFFF) | (sign << 31)
                         }}, FloatMiscOp);
                 }
                 0x11: decode ROUND_MODE {
                     0x0: fsgnj_d({{
-                        fs1 = xc.get_float_reg(FS1(self.machInst))
-                        fs2 = xc.get_float_reg(FS2(self.machInst))
-                        xc.set_float_reg(FD(self.machInst), (fs1 & 0x8000000000000000) | (fs2 & 0x7FFFFFFFFFFFFFFF))
+                        fs1 = Fs1_bits
+                        fs2 = Fs2_bits
+                        Fd_bits = (fs2 & 0x8000000000000000) | (fs1 & 0x7FFFFFFFFFFFFFFF)
                     }}, FloatMiscOp);
                     0x1: fsgnjn_d({{
-                        fs1 = xc.get_float_reg(FS1(self.machInst))
-                        fs2 = xc.get_float_reg(FS2(self.machInst))
-                        xc.set_float_reg(FD(self.machInst), (fs1 & 0x8000000000000000) | ((~fs2) & 0x7FFFFFFFFFFFFFFF))
+                        fs1 = Fs1_bits
+                        fs2 = Fs2_bits
+                        Fd_bits = ((~fs2) & 0x8000000000000000) | (fs1 & 0x7FFFFFFFFFFFFFFF)
                     }}, FloatMiscOp);
                     0x2: fsgnjx_d({{
-                        fs1 = xc.get_float_reg(FS1(self.machInst))
-                        fs2 = xc.get_float_reg(FS2(self.machInst))
-                        xc.set_float_reg(FD(self.machInst), (fs1 & 0x8000000000000000) | ((fs1 ^ fs2) & 0x7FFFFFFFFFFFFFFF))
+                        fs1 = Fs1_bits
+                        fs2 = Fs2_bits
+                        Fd_bits = ((fs1 ^ fs2) & 0x8000000000000000) | (fs1 & 0x7FFFFFFFFFFFFFFF)
                     }}, FloatMiscOp);
                 }
                 0x12: decode ROUND_MODE {
@@ -2683,6 +2688,11 @@ decode QUADRANT default Unknown::unknown() {
                     0x0: fle_s({{
                         fs1 = bits_to_float32(Fs1_bits)
                         fs2 = bits_to_float32(Fs2_bits)
+                        # NV on ANY NaN input (quiet or signaling) — RISC-V unpriv spec §8.4.
+                        if (Fs1_bits & 0x7f800000) == 0x7f800000 and (Fs1_bits & 0x007fffff) != 0:
+                            flags |= 0x10
+                        if (Fs2_bits & 0x7f800000) == 0x7f800000 and (Fs2_bits & 0x007fffff) != 0:
+                            flags |= 0x10
                         if fs1 != fs1 or fs2 != fs2:
                             Rd = 0
                         else:
@@ -2691,6 +2701,11 @@ decode QUADRANT default Unknown::unknown() {
                     0x1: flt_s({{
                         fs1 = bits_to_float32(Fs1_bits)
                         fs2 = bits_to_float32(Fs2_bits)
+                        # NV on ANY NaN input (quiet or signaling) — RISC-V unpriv spec §8.4.
+                        if (Fs1_bits & 0x7f800000) == 0x7f800000 and (Fs1_bits & 0x007fffff) != 0:
+                            flags |= 0x10
+                        if (Fs2_bits & 0x7f800000) == 0x7f800000 and (Fs2_bits & 0x007fffff) != 0:
+                            flags |= 0x10
                         if fs1 != fs1 or fs2 != fs2:
                             Rd = 0
                         else:
@@ -2699,6 +2714,12 @@ decode QUADRANT default Unknown::unknown() {
                     0x2: feq_s({{
                         fs1 = bits_to_float32(Fs1_bits)
                         fs2 = bits_to_float32(Fs2_bits)
+                        # NV only on signaling-NaN inputs — RISC-V unpriv spec §8.4.
+                        # A quiet NaN compares false WITHOUT signalling (test 8/9 expect flags 0x00).
+                        if (Fs1_bits & 0x7f800000) == 0x7f800000 and (Fs1_bits & 0x007fffff) != 0 and (Fs1_bits & 0x00400000) == 0:
+                            flags |= 0x10
+                        if (Fs2_bits & 0x7f800000) == 0x7f800000 and (Fs2_bits & 0x007fffff) != 0 and (Fs2_bits & 0x00400000) == 0:
+                            flags |= 0x10
                         if fs1 != fs1 or fs2 != fs2:
                             Rd = 0
                         else:
@@ -2725,6 +2746,11 @@ decode QUADRANT default Unknown::unknown() {
                     0x0: fle_d({{
                         fs1 = bits_to_float64(Fs1_bits)
                         fs2 = bits_to_float64(Fs2_bits)
+                        # NV on ANY NaN input (quiet or signaling) — RISC-V unpriv spec §8.4.
+                        if (Fs1_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs1_bits & 0x000fffffffffffff) != 0:
+                            flags |= 0x10
+                        if (Fs2_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs2_bits & 0x000fffffffffffff) != 0:
+                            flags |= 0x10
                         if fs1 != fs1 or fs2 != fs2:
                             Rd = 0
                         else:
@@ -2733,6 +2759,11 @@ decode QUADRANT default Unknown::unknown() {
                     0x1: flt_d({{
                         fs1 = bits_to_float64(Fs1_bits)
                         fs2 = bits_to_float64(Fs2_bits)
+                        # NV on ANY NaN input (quiet or signaling) — RISC-V unpriv spec §8.4.
+                        if (Fs1_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs1_bits & 0x000fffffffffffff) != 0:
+                            flags |= 0x10
+                        if (Fs2_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs2_bits & 0x000fffffffffffff) != 0:
+                            flags |= 0x10
                         if fs1 != fs1 or fs2 != fs2:
                             Rd = 0
                         else:
@@ -2741,6 +2772,12 @@ decode QUADRANT default Unknown::unknown() {
                     0x2: feq_d({{
                         fs1 = bits_to_float64(Fs1_bits)
                         fs2 = bits_to_float64(Fs2_bits)
+                        # NV only on signaling-NaN inputs — RISC-V unpriv spec §8.4.
+                        # A quiet NaN compares false WITHOUT signalling (test 8/9 expect flags 0x00).
+                        if (Fs1_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs1_bits & 0x000fffffffffffff) != 0 and (Fs1_bits & 0x0008000000000000) == 0:
+                            flags |= 0x10
+                        if (Fs2_bits & 0x7ff0000000000000) == 0x7ff0000000000000 and (Fs2_bits & 0x000fffffffffffff) != 0 and (Fs2_bits & 0x0008000000000000) == 0:
+                            flags |= 0x10
                         if fs1 != fs1 or fs2 != fs2:
                             Rd = 0
                         else:
@@ -2767,6 +2804,11 @@ decode QUADRANT default Unknown::unknown() {
                     0x0: fle_h({{
                         fs1 = bits_to_float16(Fs1_bits)
                         fs2 = bits_to_float16(Fs2_bits)
+                        # NV on ANY NaN input (quiet or signaling) — RISC-V unpriv spec §8.4.
+                        if (Fs1_bits & 0x7c00) == 0x7c00 and (Fs1_bits & 0x03ff) != 0:
+                            flags |= 0x10
+                        if (Fs2_bits & 0x7c00) == 0x7c00 and (Fs2_bits & 0x03ff) != 0:
+                            flags |= 0x10
                         if fs1 != fs1 or fs2 != fs2:
                             Rd = 0
                         else:
@@ -2775,6 +2817,11 @@ decode QUADRANT default Unknown::unknown() {
                     0x1: flt_h({{
                         fs1 = bits_to_float16(Fs1_bits)
                         fs2 = bits_to_float16(Fs2_bits)
+                        # NV on ANY NaN input (quiet or signaling) — RISC-V unpriv spec §8.4.
+                        if (Fs1_bits & 0x7c00) == 0x7c00 and (Fs1_bits & 0x03ff) != 0:
+                            flags |= 0x10
+                        if (Fs2_bits & 0x7c00) == 0x7c00 and (Fs2_bits & 0x03ff) != 0:
+                            flags |= 0x10
                         if fs1 != fs1 or fs2 != fs2:
                             Rd = 0
                         else:
@@ -2783,6 +2830,11 @@ decode QUADRANT default Unknown::unknown() {
                     0x2: feq_h({{
                         fs1 = bits_to_float16(Fs1_bits)
                         fs2 = bits_to_float16(Fs2_bits)
+                        # NV only on signaling-NaN inputs — RISC-V unpriv spec §8.4.
+                        if (Fs1_bits & 0x7c00) == 0x7c00 and (Fs1_bits & 0x03ff) != 0 and (Fs1_bits & 0x0200) == 0:
+                            flags |= 0x10
+                        if (Fs2_bits & 0x7c00) == 0x7c00 and (Fs2_bits & 0x03ff) != 0 and (Fs2_bits & 0x0200) == 0:
+                            flags |= 0x10
                         if fs1 != fs1 or fs2 != fs2:
                             Rd = 0
                         else:
@@ -9121,7 +9173,7 @@ decode QUADRANT default Unknown::unknown() {
                     # Spike (csrrsi.h): old | insn.rs1(), where rs1() is the raw
                     # zimm[4:0] field (bits 19:15, 0-31) with NO sign extension.
                     csr_val = data | CSRIMM(self.machInst)
-                }}, 'true', 'uimm != 0'
+                }}, 'true', 'CSRIMM(self.machInst) != 0'
                   , IsSerializeAfter, IsNonSpeculative, IprAccessOp);
                 0x7: csrrci({{
                     csr_num = bits(self.machInst, 31, 20)
@@ -9130,7 +9182,7 @@ decode QUADRANT default Unknown::unknown() {
                     # Spike (csrrci.h): old & ~(reg_t)insn.rs1(), raw zimm[4:0],
                     # NO sign extension.
                     csr_val = data & ~CSRIMM(self.machInst)
-                }}, 'true', 'uimm != 0'
+                }}, 'true', 'CSRIMM(self.machInst) != 0'
                   , IsSerializeAfter, IsNonSpeculative, IprAccessOp);
             }
             0x4: decode FUNCT7{
