@@ -542,11 +542,30 @@ class IntIQCL(Component):
         # set acked_mask).
         # Called by IQ parent for speculative wakeup (loads issue before
         # their data is confirmed).
+        #
+        # D4-race fix (ADR 0033 §12 Q15): producer_seqnum is the producing
+        # load's seqnum carried through the LSQ speculation shift register.
+        # The shift entry pops ~8 cycles after the load real-completes, by
+        # which time this local index may be recycled to a younger load —
+        # suppress the broadcast on seqnum mismatch (defense-in-depth behind
+        # the load-completion shift-entry cancel).
         # -------------------------------------------------------------------
-        def _fu_early_complete_method(producer_local_idx):
+        def _fu_early_complete_method(producer_local_idx, producer_seqnum=None):
             if 0 <= producer_local_idx < s.cfg_iq_size:
                 entry = s.state_entries[producer_local_idx]
                 if entry["valid"]:
+                    if (
+                        producer_seqnum is not None
+                        and entry["seqnum"] != producer_seqnum
+                    ):
+                        if os.environ.get("BGE_DEBUG"):
+                            print(
+                                f"[INTIQ_EAC_STALE] local={producer_local_idx} "
+                                f"entry_seq={entry['seqnum']} "
+                                f"payload_seq={producer_seqnum}",
+                                flush=True,
+                            )
+                        return
                     # Capture ack mask = current consumer_mask (ADR 0033 §12)
                     wakeup_mask = entry["consumer_mask"]
                     # Same-cycle add_consumer race fix (see fu_real_complete)

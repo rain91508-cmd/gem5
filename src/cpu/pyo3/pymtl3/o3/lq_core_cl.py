@@ -280,8 +280,16 @@ class LQCoreCL(Component):
         s.cfg_l1_shift_depth = max(0, s.cfg_L1_HIT_LAT - s.cfg_ISS_LAT)
 
         # cl_check: const_func
+        # D4-race fix (ADR 0033 §12 Q15): slot payload carries the producing
+        # load's seqnum so the IQ can suppress a stale fu_early_complete on
+        # seqnum mismatch (local index recycled to a younger load).
         def _make_l1_shift_slot():
-            return {"valid": False, "cluster_id": 0, "iq_local_id": 0}
+            return {
+                "valid": False,
+                "cluster_id": 0,
+                "iq_local_id": 0,
+                "seqnum": 0,
+            }
 
         # Pure factory: reads only s.cfg_l1_shift_depth, writes only local
         # `result`, calls _make_l1_shift_slot (also const_func), returns the
@@ -310,8 +318,15 @@ class LQCoreCL(Component):
         s.cfg_l2_shift_depth = max(0, s.cfg_L2_HIT_LAT - s.cfg_ISS_LAT)
 
         # cl_check: const_func
+        # D4-race fix (ADR 0033 §12 Q15): slot payload carries the producing
+        # load's seqnum (see _make_l1_shift_slot).
         def _make_l2_shift_slot():
-            return {"valid": False, "cluster_id": 0, "iq_local_id": 0}
+            return {
+                "valid": False,
+                "cluster_id": 0,
+                "iq_local_id": 0,
+                "seqnum": 0,
+            }
 
         # Pure factory: reads only s.cfg_l2_shift_depth, writes only local
         # `result`, calls _make_l2_shift_slot (also const_func), returns the
@@ -325,6 +340,54 @@ class LQCoreCL(Component):
             return result
 
         s.state_l2_spec_shift_reg = _make_l2_shift_reg()
+
+        # D4-race fix (ADR 0033 §12 Q15): scan both L1/L2 speculation shift
+        # registers and clear any slot matching (cluster_id, iq_local_id).
+        # This GENERALIZES the Q16 force-ack clear to normal load completion:
+        # a load real-completes at T_tlb+1 (DCACHE_HIT_CYCLES=1) but its L2
+        # shift entry pops at T_tlb + L2_HIT_LAT - ISS_LAT (T_tlb+9 with
+        # L2_HIT_LAT=10) — ~8 cycles LATER. Without this cancel the stale pop
+        # fires fu_early_complete for an IQ local index that has since been
+        # recycled to a younger load, waking the younger load's consumers with
+        # stale data. Clearing at completion makes the natural pop silent.
+        # cl_check: allow=R15  Same-tick shift register visibility required so
+        # the natural pop (up_once_l1_shift/up_once_l2_shift) observes the
+        # cleared slot. Mirrors up_once_force_ack_clear (Q16).
+        def _cancel_shift_speculation(cluster_id, iq_local_id):
+            for j in range(s.cfg_l1_shift_depth):
+                slot = s.state_l1_spec_shift_reg[j]
+                if (
+                    slot["valid"]
+                    and slot["cluster_id"] == cluster_id
+                    and slot["iq_local_id"] == iq_local_id
+                ):
+                    if os.environ.get("BGE_DEBUG"):
+                        print(
+                            f"[LQ_CANCEL] l1 slot={j} "
+                            f"cluster={cluster_id} iq={iq_local_id}",
+                            flush=True,
+                        )
+                    slot["valid"] = False  # cl_check: allow=R15
+                    slot["cluster_id"] = 0  # cl_check: allow=R15
+                    slot["iq_local_id"] = 0  # cl_check: allow=R15
+                    slot["seqnum"] = 0  # cl_check: allow=R15
+            for j in range(s.cfg_l2_shift_depth):
+                slot = s.state_l2_spec_shift_reg[j]
+                if (
+                    slot["valid"]
+                    and slot["cluster_id"] == cluster_id
+                    and slot["iq_local_id"] == iq_local_id
+                ):
+                    if os.environ.get("BGE_DEBUG"):
+                        print(
+                            f"[LQ_CANCEL] l2 slot={j} "
+                            f"cluster={cluster_id} iq={iq_local_id}",
+                            flush=True,
+                        )
+                    slot["valid"] = False  # cl_check: allow=R15
+                    slot["cluster_id"] = 0  # cl_check: allow=R15
+                    slot["iq_local_id"] = 0  # cl_check: allow=R15
+                    slot["seqnum"] = 0  # cl_check: allow=R15
 
         # Sticky violation state (Spec §3.7, ADR 0003) — per-thread
         s.state_violation_valid = [False] * s.cfg_max_threads
@@ -827,7 +890,13 @@ class LQCoreCL(Component):
                         target_cluster = e["cluster_id"]
                         target_iq_id = e["iq_local_id"]
                         # Fire force-ack immediately (synchronous CallerIfcCL).
-                        s.fu_early_complete(target_cluster, target_iq_id)
+                        # D4-race fix: carry the producer seqnum so the IQ can
+                        # suppress the broadcast if this local index has been
+                        # recycled to a younger load (defense-in-depth, same
+                        # as the shift-register pop fires).
+                        s.fu_early_complete(
+                            target_cluster, target_iq_id, e["seqnum"]
+                        )
                         # Queue the key for shift reg clear (pending_*
                         # write — R19 compliant). R24: pre-allocated array
                         # + count replaces dynamic .append.
@@ -1050,7 +1119,23 @@ class LQCoreCL(Component):
                             entry["has_stale_translation"] = False
                             entry["frag0_received"] = False
                             entry["frag1_received"] = False
+                            # D4-race fix (ADR 0033 §12 Q15): the completing
+                            # load's L1/L2 speculation shift entry pops ~8
+                            # cycles after real-completion — by then the IQ
+                            # local index may be recycled to a younger load.
+                            # Cancel the pending shift entry so the pop is
+                            # silent (mirrors up_once_force_ack_clear Q16,
+                            # generalized to normal completion).
+                            _cancel_shift_speculation(
+                                entry["cluster_id"], entry["iq_local_id"]
+                            )
                             # Bug 5: fire LSQExecuteRespBundle (not 3 positional args)
+                            if os.environ.get("BGE_DEBUG"):
+                                print(
+                                    f"[LQ_COMP] seq={entry['seqnum']} pr={entry['dest_phys_reg']} "
+                                    f"site=nonsplit",
+                                    flush=True,
+                                )
                             s.lsq_execute_resp(
                                 LSQExecuteRespBundle.create_load(
                                     entry["seqnum"],
@@ -1116,7 +1201,23 @@ class LQCoreCL(Component):
                             entry["has_stale_translation"] = False
                             entry["frag0_received"] = False
                             entry["frag1_received"] = False
+                            # D4-race fix (ADR 0033 §12 Q15): the completing
+                            # load's L1/L2 speculation shift entry pops ~8
+                            # cycles after real-completion — by then the IQ
+                            # local index may be recycled to a younger load.
+                            # Cancel the pending shift entry so the pop is
+                            # silent (mirrors up_once_force_ack_clear Q16,
+                            # generalized to normal completion).
+                            _cancel_shift_speculation(
+                                entry["cluster_id"], entry["iq_local_id"]
+                            )
                             # Bug 5: fire LSQExecuteRespBundle (not 3 positional args)
+                            if os.environ.get("BGE_DEBUG"):
+                                print(
+                                    f"[LQ_COMP] seq={entry['seqnum']} pr={entry['dest_phys_reg']} "
+                                    f"site=nonsplit",
+                                    flush=True,
+                                )
                             s.lsq_execute_resp(
                                 LSQExecuteRespBundle.create_load(
                                     entry["seqnum"],
@@ -1171,8 +1272,20 @@ class LQCoreCL(Component):
                             # Spec §3.11).  This is the ONLY site that clears
                             # has_stale_translation.
                             entry["has_stale_translation"] = False
+                            # D4-race fix (ADR 0033 §12 Q15): cancel the
+                            # completing load's L1/L2 speculation shift entry
+                            # so its late pop is silent (see split-merge sites).
+                            _cancel_shift_speculation(
+                                entry["cluster_id"], entry["iq_local_id"]
+                            )
                             # Bug 5: fire LSQExecuteRespBundle (not 3 positional args).
                             # C9: no try/except — direct factory call.
+                            if os.environ.get("BGE_DEBUG"):
+                                print(
+                                    f"[LQ_COMP] seq={entry['seqnum']} pr={entry['dest_phys_reg']} "
+                                    f"site=nonsplit",
+                                    flush=True,
+                                )
                             s.lsq_execute_resp(
                                 LSQExecuteRespBundle.create_load(
                                     entry["seqnum"],
@@ -1855,6 +1968,15 @@ class LQCoreCL(Component):
                     entry["data"] = fwd_data
                     entry["completed"] = True
                     entry["fsm"] = "complete"
+                    # D4-race fix (ADR 0033 §12 Q15): cancel the completing
+                    # load's L1/L2 speculation shift entry so its late pop is
+                    # silent (see split-merge sites). A forward hit had an L2
+                    # shift entry pushed at T_tlb (L1 missed before the SQ CAM
+                    # hit) — its pop at T_tlb + L2_HIT_LAT - ISS_LAT would
+                    # otherwise fire a stale fu_early_complete.
+                    _cancel_shift_speculation(
+                        entry["cluster_id"], entry["iq_local_id"]
+                    )
                     # Bug 5: fire LSQExecuteRespBundle (not 3 positional args).
                     # C9: no try/except — direct factory call.
                     # is_async=False: forward hit is combinational (no D-Cache).
@@ -1934,13 +2056,19 @@ class LQCoreCL(Component):
                 # T_issue + L1_HIT_LAT - ISS_LAT (speculative, before L1
                 # hit/miss known). IQ's acked_mask is idempotent — re-ack
                 # on natural completion is a no-op (same bit set twice).
+                # D4-race fix: carry the producing load's seqnum so the IQ
+                # can suppress a stale fire on seqnum mismatch (recycled
+                # local index).
                 s.fu_early_complete(
-                    pop_slot["cluster_id"], pop_slot["iq_local_id"]
+                    pop_slot["cluster_id"],
+                    pop_slot["iq_local_id"],
+                    pop_slot["seqnum"],
                 )
                 # Fire-and-release: slot releases immediately on pop.
                 pop_slot["valid"] = False
                 pop_slot["cluster_id"] = 0
                 pop_slot["iq_local_id"] = 0
+                pop_slot["seqnum"] = 0
             # Step 2: Shift entries down (slot[i] = slot[i+1]).
             for i in range(s.cfg_l1_shift_depth - 1):
                 s.state_l1_spec_shift_reg[i] = s.state_l1_spec_shift_reg[i + 1]
@@ -1968,13 +2096,25 @@ class LQCoreCL(Component):
             if pop_slot["valid"]:
                 # ADR 0033 §12 Q15: fire fu_early_complete at
                 # T_tlb + L2_HIT_LAT - ISS_LAT (speculative, after L1 NACK).
+                # D4-race fix: carry the producing load's seqnum so the IQ
+                # can suppress a stale fire on seqnum mismatch (recycled
+                # local index).
+                if os.environ.get("BGE_DEBUG"):
+                    print(
+                        f"[L2_POP] cluster={pop_slot['cluster_id']} "
+                        f"iq={pop_slot['iq_local_id']} seq={pop_slot['seqnum']}",
+                        flush=True,
+                    )
                 s.fu_early_complete(
-                    pop_slot["cluster_id"], pop_slot["iq_local_id"]
+                    pop_slot["cluster_id"],
+                    pop_slot["iq_local_id"],
+                    pop_slot["seqnum"],
                 )
                 # Fire-and-release: slot releases immediately on pop.
                 pop_slot["valid"] = False
                 pop_slot["cluster_id"] = 0
                 pop_slot["iq_local_id"] = 0
+                pop_slot["seqnum"] = 0
             # Step 2: Shift entries down (slot[i] = slot[i+1]).
             for i in range(s.cfg_l2_shift_depth - 1):
                 s.state_l2_spec_shift_reg[i] = s.state_l2_spec_shift_reg[i + 1]
@@ -2006,28 +2146,9 @@ class LQCoreCL(Component):
                     break
                 target_cluster = s.pending_force_ack_keys_cluster[i]
                 target_iq_id = s.pending_force_ack_keys_iq_id[i]
-                # Scan L1 shift register for matching entry; clear if found.
-                for j in range(s.cfg_l1_shift_depth):
-                    slot = s.state_l1_spec_shift_reg[j]
-                    if (
-                        slot["valid"]
-                        and slot["cluster_id"] == target_cluster
-                        and slot["iq_local_id"] == target_iq_id
-                    ):
-                        slot["valid"] = False
-                        slot["cluster_id"] = 0
-                        slot["iq_local_id"] = 0
-                # Scan L2 shift register for matching entry; clear if found.
-                for j in range(s.cfg_l2_shift_depth):
-                    slot = s.state_l2_spec_shift_reg[j]
-                    if (
-                        slot["valid"]
-                        and slot["cluster_id"] == target_cluster
-                        and slot["iq_local_id"] == target_iq_id
-                    ):
-                        slot["valid"] = False
-                        slot["cluster_id"] = 0
-                        slot["iq_local_id"] = 0
+                # D4-race fix: shared helper (same scan used by the normal
+                # load-completion cancel sites below).
+                _cancel_shift_speculation(target_cluster, target_iq_id)
             s.pending_force_ack_keys_count = 0
 
         s.up_once_force_ack_clear = up_once_force_ack_clear

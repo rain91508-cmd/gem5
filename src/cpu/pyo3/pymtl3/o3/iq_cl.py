@@ -275,15 +275,21 @@ class IQCL(Component):
         #   - s.fu_early_complete_from_lsq ← wired to LSQ (LDA uops only)
         # Both route to the same internal _fu_early_complete_method; the
         # split is purely a wiring convenience for the one-to-one //= limit.
+        # D4-race fix: producer_seqnum (None when the caller doesn't carry
+        # it, e.g. FUPool) is forwarded to the cluster IQ, which suppresses
+        # the broadcast on seqnum mismatch (recycled local index).
         # -------------------------------------------------------------------
-        def _fu_early_complete_method(cluster_id, iq_local_id):
+        def _fu_early_complete_method(
+            cluster_id, iq_local_id, producer_seqnum=None
+        ):
             if os.environ.get("BGE_DEBUG"):
                 print(
-                    f"[IQP_EAC] cluster={cluster_id} iq_local_id={iq_local_id}",
+                    f"[IQP_EAC] cluster={cluster_id} iq_local_id={iq_local_id} "
+                    f"seq={producer_seqnum}",
                     flush=True,
                 )
             target_iq = _get_cluster_iq(cluster_id)
-            target_iq.fu_early_complete(iq_local_id)
+            target_iq.fu_early_complete(iq_local_id, producer_seqnum)
 
         def _fu_early_complete_rdy():
             return True

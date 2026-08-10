@@ -686,11 +686,28 @@ class MemIQCL(Component):
         # Fire broadcast_wakeup directly here (see _fu_real_complete_method
         # for explanation of why this is done here instead of in
         # up_fu_early_complete @update_once). Mirrors int_iq_cl.py fix.
+        #
+        # D4-race fix (ADR 0033 §12 Q15): producer_seqnum is the producing
+        # load's seqnum carried through the LSQ speculation shift register.
+        # Suppress the broadcast on seqnum mismatch (recycled local index;
+        # see int_iq_cl.py for details).
         # -------------------------------------------------------------------
-        def _fu_early_complete_method(producer_local_idx):
+        def _fu_early_complete_method(producer_local_idx, producer_seqnum=None):
             if 0 <= producer_local_idx < s.cfg_iq_size:
                 entry = s.state_entries[producer_local_idx]
                 if entry["valid"]:
+                    if (
+                        producer_seqnum is not None
+                        and entry["seqnum"] != producer_seqnum
+                    ):
+                        if os.environ.get("BGE_DEBUG"):
+                            print(
+                                f"[MEMIQ_EAC_STALE] local={producer_local_idx} "
+                                f"entry_seq={entry['seqnum']} "
+                                f"payload_seq={producer_seqnum}",
+                                flush=True,
+                            )
+                        return
                     wakeup_mask = entry["consumer_mask"]
                     # Same-cycle add_consumer race fix (see int_iq_cl.py)
                     for aci in range(s.cfg_max_pending_add_consumers):

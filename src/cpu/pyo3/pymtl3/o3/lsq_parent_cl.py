@@ -1629,6 +1629,11 @@ class LSQParentCL(Component):
                         push_slot["valid"] = True
                         push_slot["cluster_id"] = slot["cluster_id"]
                         push_slot["iq_local_id"] = slot["iq_local_id"]
+                        # D4-race fix (ADR 0033 §12 Q15): carry the producing
+                        # load's seqnum in the shift payload so the IQ can
+                        # suppress a stale fu_early_complete on seqnum
+                        # mismatch (local index recycled to a younger load).
+                        push_slot["seqnum"] = load_seqnum  # cl_check: allow=R15
 
             # Process execute_store: fill execute-time fields + DTLB translation
             # ADR 0024 D1: execute_store takes the dispatch-allocated sq_idx
@@ -2008,6 +2013,11 @@ class LSQParentCL(Component):
                                     push_slot["iq_local_id"] = entry[
                                         "iq_local_id"
                                     ]
+                                    # D4-race fix (ADR 0033 §12 Q15): carry the
+                                    # producing load's seqnum in the shift
+                                    # payload (see L1 push site).
+                                    # cl_check: allow=R15  (same-tick shift write)
+                                    push_slot["seqnum"] = entry["seqnum"]
                                 # ADR 0033 §12 Q15: L1 miss → fire fu_nack.
                                 # Undoes the speculative fu_early_complete
                                 # issued by L1 shift register at

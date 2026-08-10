@@ -205,7 +205,7 @@ def _fp_inst_result_is_32bit(inst):
     return mnem == "fmv_w_x" or mnem.startswith("fcvt_s_")
 
 
-def _nan_box_fp_operand(val, is_32bit):
+def _nan_box_fp_operand(val, is_32bit, seq=None):
     """RISC-V NaN-boxing for a 32-bit single READ from a 64-bit float reg.
 
     is_32bit=False → pass the 64-bit value through untouched (64-bit double
@@ -218,7 +218,7 @@ def _nan_box_fp_operand(val, is_32bit):
     if (val >> 32) != 0xFFFFFFFF:
         if os.environ.get("BGE_DEBUG"):
             print(
-                f"[NAN_BOX] high32=0x{val >> 32:08x} != 0xffffffff "
+                f"[NAN_BOX] seq={seq} high32=0x{val >> 32:08x} != 0xffffffff "
                 f"-> canonical qNaN 0x7fc00000",
                 flush=True,
             )
@@ -1075,10 +1075,12 @@ class FUPoolCL(Component):
                 _is32 = _fp_inst_reads_32bit(inst)
                 return FpuCompareOperands(
                     src_val_0=_nan_box_fp_operand(
-                        od[0] if len(od) > 0 else 0, _is32
+                        od[0] if len(od) > 0 else 0, _is32,
+                        seq=getattr(inst, "seqnum", None),
                     ),
                     src_val_1=_nan_box_fp_operand(
-                        od[1] if len(od) > 1 else 0, _is32
+                        od[1] if len(od) > 1 else 0, _is32,
+                        seq=getattr(inst, "seqnum", None),
                     ),
                 )
             elif category == "FPU_FLOAT_TO_INT":
@@ -1331,8 +1333,14 @@ class FUPoolCL(Component):
                                     f"seq={b.seqnum} -> fu_early_complete",
                                     flush=True,
                                 )
+                            # D4-race fix: carry the producer seqnum so the IQ
+                            # suppresses the broadcast if this local index has
+                            # been recycled to a younger load (defense-in-depth,
+                            # mirrors the LSQ shift-entry payload).
                             s.fu_early_complete(
-                                b.wbinfo.cluster_id, b.wbinfo.iq_local_id
+                                b.wbinfo.cluster_id,
+                                b.wbinfo.iq_local_id,
+                                b.seqnum,
                             )
                         elif b.seqnum > seqnum:
                             # Gate with max_seqnum: only squash pre-squash
@@ -1407,9 +1415,12 @@ class FUPoolCL(Component):
                                         f"seq={b.seqnum} -> fu_early_complete",
                                         flush=True,
                                     )
+                                # D4-race fix: carry the producer seqnum (see
+                                # the state_complete_* fire above).
                                 s.fu_early_complete(
                                     b.wbinfo.cluster_id,
                                     b.wbinfo.iq_local_id,
+                                    b.seqnum,
                                 )
                             elif b.seqnum > seqnum:
                                 # Gate with max_seqnum (same as above)
