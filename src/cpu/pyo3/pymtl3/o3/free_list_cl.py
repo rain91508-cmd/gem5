@@ -118,20 +118,21 @@ class FreeListCL(Component):
                 P.NumPhysIntRegs,  # 0: Int (256)
                 P.NumPhysFloatRegs,  # 1: Float (256)
                 P.NumPhysVecRegs,  # 2: Vec (256)
-                P.NumPhysVecRegs,  # 3: VecElem (256)
+                P.NumPhysVecElemRegs,  # 3: VecElem (32)
                 P.NumPhysVecPredRegs,  # 4: VecPred (32)
                 P.NumPhysMatRegs,  # 5: Mat (2)
                 P.NumPhysCCRegs,  # 6: CC (0)
+                P.NumPhysFFlagsRegs,  # 7: FFlags (64, D9)
             ]
         s._cfg_num_phys_regs_per_class = list(cfg_num_phys_regs_per_class)
         s._cfg_max_threads = cfg_max_threads
         if cfg_alloc_width is None:
             cfg_alloc_width = P.MaxWidth * P.MaxDestRegs
         s._cfg_alloc_width = cfg_alloc_width
-        s._cfg_num_renameable_classes = 7
+        s._cfg_num_renameable_classes = 8
         # Per-class consumed count (for initial arch mappings consumed by RenameMap)
         if cfg_init_consumed_per_class is None:
-            cfg_init_consumed_per_class = [0] * 7
+            cfg_init_consumed_per_class = [0] * 8
         s._cfg_init_consumed_per_class = list(cfg_init_consumed_per_class)
         s._cfg_max_phys_regs = max(s._cfg_num_phys_regs_per_class)
 

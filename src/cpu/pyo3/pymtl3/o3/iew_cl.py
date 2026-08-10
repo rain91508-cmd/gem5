@@ -371,6 +371,42 @@ class IEWCL(Component):
         s.ro_branch.csr_read //= s.csr_file.read
         s.ro_vector.csr_read //= s.csr_file.read
         s.ro_mem.csr_read //= s.csr_file.read
+        # D9: wire the ReadOperand clusters' fflags_read to the CSRFile
+        # physical fflags SRAM read port 0 (2R+2W per D9-1).
+        s.ro_int.fflags_read //= s.csr_file.fflags_read_0
+        s.ro_float.fflags_read //= s.csr_file.fflags_read_0
+        s.ro_branch.fflags_read //= s.csr_file.fflags_read_0
+        s.ro_vector.fflags_read //= s.csr_file.fflags_read_0
+        s.ro_mem.fflags_read //= s.csr_file.fflags_read_0
+
+        # --- D9: fflags SRAM ports (WriteBack → CSRFile fflags_write) ---
+        # The physical fflags SRAM lives in CSRFileCL (D9-1); WriteBack
+        # routes class-7 dest writes to these 2 ports.
+        for _fw in range(P.WritePorts_FFlags):
+            s.write_back.fflags_write[_fw] //= getattr(
+                s.csr_file, f"fflags_write_{_fw}"
+            )
+
+        # --- D9: Commit → CSRFile architectural fflags write ---
+        # Commit fires cmt_csr_write(tid, 0x003, dest_fflags_val) when an
+        # instruction with an fflags dest retires. Forward to CSRFile.write
+        # (the arch store). The single-pending-slot discipline (ADR 0011)
+        # holds: fcsr-family CSR ops skip WB's wb_csr_write, and non-fcsr
+        # CSR ops never retire an fflags dest, so no same-cycle collision.
+        s.call_csr_write = CallerIfcCL(Type=None)
+        s.call_csr_write //= s.csr_file.write
+
+        def _cmt_csr_write_method(tid=0, csr_num=0, value=0):
+            if (
+                s.call_csr_write.rdy.method is None
+                or s.call_csr_write.rdy()
+            ):
+                s.call_csr_write(tid, csr_num, value)
+
+        s.cmt_csr_write = CalleeIfcCL(
+            method=_cmt_csr_write_method,
+            rdy=lambda: s.csr_file.write.rdy(),
+        )
 
         # --- ReadOperandMem → LSQ (lsq_execute_req) ---
         # IEW-1 (FIXED): STD ops now route to LSQ via G5 pattern —
@@ -836,6 +872,13 @@ class IEWCL(Component):
             # ic_include_squash_inst=False (keep branch, squash younger only).
             elif s.pending_mispredict is not None:
                 seqnum, tid, actual_target, branch_taken = s.pending_mispredict
+                import os as _os_mp
+                if _os_mp.environ.get("BGE_DEBUG"):
+                    print(
+                        f"[IEW_MISPRED] sn={seqnum} target=0x{actual_target:x} "
+                        f"taken={branch_taken}",
+                        flush=True,
+                    )
                 req = _make_iew_to_commit_req()
                 req.ic_squash[tid] = True
                 req.ic_squash_seqnum[tid] = seqnum

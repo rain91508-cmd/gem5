@@ -175,15 +175,18 @@ class RenameMapCL(Component):
                 P.NumPhysIntRegs,  # 0: Int (256)
                 P.NumPhysFloatRegs,  # 1: Float (256)
                 P.NumPhysVecRegs,  # 2: Vec (256)
-                P.NumPhysVecRegs,  # 3: VecElem (256)
+                P.NumPhysVecElemRegs,  # 3: VecElem (32)
                 P.NumPhysVecPredRegs,  # 4: VecPred (32)
                 P.NumPhysMatRegs,  # 5: Mat (2)
                 P.NumPhysCCRegs,  # 6: CC (0)
+                P.NumPhysFFlagsRegs,  # 7: FFlags (64, D9)
             ]
         s._cfg_num_phys_regs_per_class = list(cfg_num_phys_regs_per_class)
 
         if cfg_num_arch_regs_per_class is None:
-            cfg_num_arch_regs_per_class = [32, 32, 32, 32, 32, 2, 0]
+            cfg_num_arch_regs_per_class = [
+                32, 32, 32, 32, 32, 2, 0, P.NumArchFFlagsRegs,
+            ]
         s._cfg_num_arch_regs_per_class = list(cfg_num_arch_regs_per_class)
 
         s._cfg_max_threads = cfg_max_threads
@@ -192,7 +195,7 @@ class RenameMapCL(Component):
         s._cfg_max_src_regs = cfg_max_src_regs
         s._cfg_max_dest_regs = cfg_max_dest_regs
         s._cfg_commit_width = cfg_commit_width
-        s._cfg_num_renameable_classes = 7
+        s._cfg_num_renameable_classes = 8
         s._cfg_squash_width = P.SquashWidth
         s._cfg_max_arch_regs = max(s._cfg_num_arch_regs_per_class)
 
@@ -500,9 +503,15 @@ class RenameMapCL(Component):
         # set_req: None = idle, int = tid to apply set entries for
         s._pending_set_apply = None
 
-        # commit_set_req: None = idle, tuple = (class, arch_idx,
-        #   phys_reg, is_commit, tid)
-        s._pending_commit = None
+        # commit_set_req: [] = idle, list of tuples
+        #   (class, arch_idx, phys_reg, is_commit, tid).
+        # D9 (2026-08-10): a small LIST (up to MaxDestRegs entries) instead
+        # of a single tuple — a committing instruction can have TWO dests
+        # (the injected fflags dest + the ISA dest). The single-slot design
+        # blocked the second dest's setEntry (rdy()=False after the first),
+        # so the fflags old phys was never freed → fflags free-list drain →
+        # rename stall → deadlock.
+        s._pending_commits = []
 
         # checkpoint_save: None = idle, tuple = (ckpt_id, tid, seqnum)
         s._pending_ckpt_save = None
@@ -659,7 +668,7 @@ class RenameMapCL(Component):
                         flat = s._cfg_misc_flat_offset + arch_idx
                         lookup_resp.lookup_resp_valid[slot] = True
                         lookup_resp.lookup_phys_reg[slot] = _make_phys_reg_id(
-                            reg_class=7,
+                            reg_class=REG_CLASS_MISC,
                             index=arch_idx,
                             flat_index=flat,
                         )
@@ -708,7 +717,7 @@ class RenameMapCL(Component):
                         # (Spec Section 4.4)
                         flat = s._cfg_misc_flat_offset + arch_idx
                         phys = _make_phys_reg_id(
-                            reg_class=7,
+                            reg_class=REG_CLASS_MISC,
                             index=arch_idx,
                             flat_index=flat,
                         )
@@ -908,23 +917,26 @@ class RenameMapCL(Component):
                     # the update is applied (Spec Section 2.2, 3.2).
                     old_phys_reg = s._state_arch_map[tid][c][a]
                     resp.cmt_map_old_phys_reg[0] = old_phys_reg
-                    # Single composite pending var: (class, arch_idx,
-                    # phys_reg, is_commit, tid).  @update_ff unpacks the
-                    # tuple and applies to spec_map (and arch_map when
-                    # is_commit is True).
-                    s._pending_commit = (
-                        c,
-                        a,
-                        req.cmt_map_phys_reg,
-                        req.cmt_map_is_commit,
-                        tid,
+                    # Pending var: (class, arch_idx, phys_reg, is_commit,
+                    # tid) appended to the small _pending_commits list.
+                    # @update_ff unpacks each tuple and applies to spec_map
+                    # (and arch_map when is_commit is True). D9: supports
+                    # back-to-back setEntry calls for 2-dest instructions.
+                    s._pending_commits.append(
+                        (
+                            c,
+                            a,
+                            req.cmt_map_phys_reg,
+                            req.cmt_map_is_commit,
+                            tid,
+                        )
                     )
                     resp.cmt_map_set_ack = True
             return resp
 
         s.commit_set_req = CalleeIfcCL(
             method=_commit_set_req_method,
-            rdy=lambda: s._pending_commit is None,
+            rdy=lambda: len(s._pending_commits) < s._cfg_max_dest_regs,
             Type=CommitRenameMapResp,
         )
 
@@ -1159,7 +1171,7 @@ class RenameMapCL(Component):
                 s._pending_bypass_apply = None
                 s._pending_clear_bypass = False
                 s._pending_set_apply = None
-                s._pending_commit = None
+                s._pending_commits = []
                 s._pending_ckpt_save = None
                 s._pending_ckpt_restore = None
                 s._pending_arch_restore = None
@@ -1220,7 +1232,7 @@ class RenameMapCL(Component):
                                 f"fl_tail={s.free_list._state_tail[_c]} "
                                 f"pend_bypass={s._pending_bypass_apply is not None} "
                                 f"pend_set={s._pending_set_apply is not None} "
-                                f"pend_commit={s._pending_commit is not None} "
+                                f"pend_commit={len(s._pending_commits) > 0} "
                                 f"pend_ckpt_restore={s._pending_ckpt_restore is not None} "
                                 f"pend_arch_restore={s._pending_arch_restore is not None} "
                                 f"restore_done={s._state_restore_done} "
@@ -1251,27 +1263,39 @@ class RenameMapCL(Component):
                 #    restore would clobber the spec_map write).  The
                 #    is_commit=False path is currently unused (commit_cl.py
                 #    always sets is_commit=True) but is kept for correctness.
-                if s._pending_commit is not None:
-                    c, a, commit_phys_reg, is_commit, commit_tid = (
-                        s._pending_commit
-                    )
-                    if is_commit:
-                        old_phys = s._state_arch_map[commit_tid][c][a]
-                        s._state_arch_map[commit_tid][c][a] = commit_phys_reg
-                        # Fix stale ckpt_map entries: replace references
-                        # to the freed phys reg (old_phys) with the new
-                        # committed value.  Only scan valid slots for the
-                        # same thread (ckpt_valid + ckpt_tid match).
-                        old_flat = old_phys.flat_index
-                        for slot in range(s._cfg_num_checkpoints):
-                            if not s._state_ckpt_valid[slot]:
-                                continue
-                            if s._state_ckpt_tid[slot] != commit_tid:
-                                continue
-                            ckpt_entry = s._state_ckpt_map[slot][c][a]
-                            if ckpt_entry.flat_index == old_flat:
-                                s._state_ckpt_map[slot][c][a] = commit_phys_reg
-                        s._pending_commit = None
+                if len(s._pending_commits) > 0:
+                    # D9: process ALL buffered setEntry tuples (up to
+                    # MaxDestRegs per commit). The is_commit=False entries
+                    # are left for step 5.
+                    _is_commit_pending = False
+                    for _ci in range(len(s._pending_commits)):
+                        c, a, commit_phys_reg, is_commit, commit_tid = (
+                            s._pending_commits[_ci]
+                        )
+                        if is_commit:
+                            old_phys = s._state_arch_map[commit_tid][c][a]
+                            s._state_arch_map[commit_tid][c][a] = (
+                                commit_phys_reg
+                            )
+                            # Fix stale ckpt_map entries: replace
+                            # references to the freed phys reg (old_phys)
+                            # with the new committed value. Only scan valid
+                            # slots for the same thread.
+                            old_flat = old_phys.flat_index
+                            for slot in range(s._cfg_num_checkpoints):
+                                if not s._state_ckpt_valid[slot]:
+                                    continue
+                                if s._state_ckpt_tid[slot] != commit_tid:
+                                    continue
+                                ckpt_entry = s._state_ckpt_map[slot][c][a]
+                                if ckpt_entry.flat_index == old_flat:
+                                    s._state_ckpt_map[slot][c][a] = (
+                                        commit_phys_reg
+                                    )
+                        else:
+                            _is_commit_pending = True
+                    if not _is_commit_pending:
+                        s._pending_commits = []
                     # is_commit=False path is deferred to step 5 below
 
                 # 1a. Apply pending arch_map restore (trap squash recovery,
@@ -1385,14 +1409,22 @@ class RenameMapCL(Component):
                 #    is_commit=False (squash-recovery via commit path):
                 #    updates spec_map only.  Runs AFTER the restores so the
                 #    restore doesn't clobber the spec_map write.
-                if s._pending_commit is not None:
-                    c, a, commit_phys_reg, is_commit, commit_tid = (
-                        s._pending_commit
-                    )
-                    # is_commit=True was already handled in step 0
-                    if not is_commit:
-                        s._state_spec_map[commit_tid][c][a] = commit_phys_reg
-                    s._pending_commit = None
+                if len(s._pending_commits) > 0:
+                    # D9: process the is_commit=False (spec_map) entries
+                    # deferred from step 0.
+                    _remaining = []
+                    for _ci in range(len(s._pending_commits)):
+                        c, a, commit_phys_reg, is_commit, commit_tid = (
+                            s._pending_commits[_ci]
+                        )
+                        if not is_commit:
+                            s._state_spec_map[commit_tid][c][a] = (
+                                commit_phys_reg
+                            )
+                        else:
+                            # is_commit=True was already handled in step 0
+                            _remaining.append(s._pending_commits[_ci])
+                    s._pending_commits = _remaining
 
                 # 6. Apply pending checkpoint save (Spec Section 4.6, 4.8
                 #    per ADR 0005).  Captures the final spec_map state

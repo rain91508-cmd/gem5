@@ -61,6 +61,14 @@ class WBToROBUpdate:
             [0] * P.MaxMiscRegs for _ in range(P.MaxWidth)
         ]
     )
+    # D9: per-slot fflags dest value — the renamed fflags composite
+    # (fcsr = frm[7:5]|fflags[4:0], 8-bit) written by a completing
+    # instruction's fflags dest. Mirrors dest_misc_reg_val; stored in
+    # ROBEntry.dest_fflags_val and written to the architectural CSRFile
+    # by Commit's cmt_csr_write at retirement.
+    wb_rob_update_fflags_val: List[int] = field(
+        default_factory=lambda: [0] * P.MaxWidth
+    )
     wb_rob_update_size: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
@@ -97,6 +105,9 @@ class WBToROBUpdate:
             "wb_rob_update_misc_reg_val": [
                 [_u64(v) for v in row]
                 for row in self.wb_rob_update_misc_reg_val
+            ],
+            "wb_rob_update_fflags_val": [
+                _u64(v) for v in self.wb_rob_update_fflags_val
             ],
             "wb_rob_update_size": self.wb_rob_update_size,
         }
@@ -149,6 +160,9 @@ class WBToROBUpdate:
             wb_rob_update_misc_reg_val=d.get(
                 "wb_rob_update_misc_reg_val",
                 [[0] * P.MaxMiscRegs for _ in range(P.MaxWidth)],
+            ),
+            wb_rob_update_fflags_val=d.get(
+                "wb_rob_update_fflags_val", [0] * P.MaxWidth
             ),
             wb_rob_update_size=d.get("wb_rob_update_size", 0),
         )

@@ -126,8 +126,8 @@ def make_o3_control(**kwargs):
         "cfg_rob_size": 16,
         "cfg_rename_width": 8,
         "cfg_commit_width": 4,
-        "cfg_num_phys_regs_per_class": [16, 16, 8, 8, 4, 2, 0],
-        "cfg_num_arch_regs_per_class": [8, 8, 4, 4, 2, 1, 0],
+        "cfg_num_phys_regs_per_class": [16, 16, 8, 8, 4, 2, 0, 8],
+        "cfg_num_arch_regs_per_class": [8, 8, 4, 4, 2, 1, 0, 1],
     }
     defaults.update(translated)
     dut = O3ControlCL(**defaults)
@@ -237,8 +237,8 @@ def make_o3_control_with_mocks(**kwargs):
         "cfg_rob_size": 16,
         "cfg_rename_width": 8,
         "cfg_commit_width": 4,
-        "cfg_num_phys_regs_per_class": [16, 16, 8, 8, 4, 2, 0],
-        "cfg_num_arch_regs_per_class": [8, 8, 4, 4, 2, 1, 0],
+        "cfg_num_phys_regs_per_class": [16, 16, 8, 8, 4, 2, 0, 8],
+        "cfg_num_arch_regs_per_class": [8, 8, 4, 4, 2, 1, 0, 1],
     }
     defaults.update(translated)
     wrapper = O3ControlWithMocks(**defaults)

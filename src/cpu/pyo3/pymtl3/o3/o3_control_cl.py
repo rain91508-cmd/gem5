@@ -242,6 +242,8 @@ class O3ControlCL(Component):
         s.nonSpecInstReady = s.commit.nonSpecInstReady
         s.fence_complete = s.commit.fence_complete
         s.violation_ack = s.commit.violation_ack
+        # D9: Commit → IEW/CSRFile architectural fflags write at retirement.
+        s.cmt_csr_write = s.commit.cmt_csr_write
 
         # backward_ctrl_out: driven by up_backward_bus (Frontend consumer)
         s.backward_ctrl_out = CallerIfcCL(Type=None)

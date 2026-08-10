@@ -826,13 +826,73 @@ class FUPoolCL(Component):
                         bundle.fault_type = extracted.fault_type
                         bundle.branch_taken = extracted.branch_taken
                         bundle.actual_target = extracted.actual_target
-                        # D3: forward IEEE-754 exception flags (NV/DZ/OF/UF/NX)
-                        # from ExtractedResult to WriteBack's OR-accrual into
-                        # fcsr.fflags (CSR 0x001). 0 for non-FPU ops.
-                        bundle.fp_flags = getattr(extracted, "flags", 0)
+                        # D9 (2026-08-10): the fflags dest is populated HERE
+                        # at the FUPool — the OR-accrual moved from WriteBack
+                        # (the old D3 bundle.fp_flags → WB _fp_flags_or path
+                        # is removed). The fflags dest is located by its
+                        # REG_CLASS_FFLAGS phys-reg class (not by slot — when
+                        # rd==x0 the injection compacts the fflags dest into
+                        # dest[0], and for FPU ops it sits at dest[1]).
+                        # Two cases:
+                        #   - flag-raising FPU op: new_fflags = od[fflags_src]
+                        #     | (extracted.flags & 0x1F), where od[fflags_src]
+                        #     is the renamed fflags phys value read by
+                        #     ReadOperand (the latest spec value).
+                        #   - fcsr-family CSR op: result_data = new_csr_val
+                        #     (the 8-bit masked composite).
+                        # The WriteBack wb_rob_update then forwards the
+                        # fflags dest value to the ROB for Commit's
+                        # cmt_csr_write.
+                        _cat = getattr(req.inst, "category", "")
+                        _fflags_src_idx = max(
+                            0, (req.inst.numSrcRegs - 1)
+                        )
+                        _fflags_cur = (
+                            req.operands_data[_fflags_src_idx]
+                            if (
+                                0 <= _fflags_src_idx
+                                and _fflags_src_idx < len(req.operands_data)
+                            )
+                            else 0
+                        )
+                        for _fd in range(req.dest_count):
+                            _fdf = bundle.wbinfo.dest_phys_reg[_fd]
+                            if (
+                                P.FlatIndexBase_FFlags <= _fdf
+                                < P.FlatIndexBase_Misc
+                            ):
+                                if _cat == "CSR" or (
+                                    _cat and _cat.startswith("CSR_")
+                                ):
+                                    bundle.result_data[_fd].data = (
+                                        extracted.new_csr_val & 0xFF
+                                    )
+                                else:
+                                    bundle.result_data[_fd].data = (
+                                        _fflags_cur
+                                        | (
+                                            getattr(extracted, "flags", 0)
+                                            & 0x1F
+                                        )
+                                    ) & 0xFF
+                                bundle.result_data[_fd].valid = True
+                                import os as _os_ff
+                                if _os_ff.environ.get("BGE_DEBUG"):
+                                    print(
+                                        f"[FU_FFLAGS_DEST] sn={req.seqnum} "
+                                        f"pc=0x{getattr(req.inst,'pc',0):x} "
+                                        f"cat={_cat} cur=0x{_fflags_cur:x} "
+                                        f"flags=0x{getattr(extracted,'flags',0):x} "
+                                        f"dst=0x{bundle.result_data[_fd].data:x} "
+                                        f"slot={_fd} dcount={req.dest_count}",
+                                        flush=True,
+                                    )
+                                break
                         # Propagate new_csr_val to WBInfo so WriteBack fires
                         # wb_csr_write(csr_num, new_csr_val) with the NEW CSR
                         # value (rs1), NOT the OLD CSR value (result_data[0]).
+                        # (Non-fcsr CSRs only — fcsr-family skip wb_csr_write
+                        # and flow through the physical fflags chain.)
                         bundle.wbinfo.new_csr_val = extracted.new_csr_val
 
                         # Compute branch_mispredict (FUPool_Block_Spec §3.4).
@@ -967,6 +1027,15 @@ class FUPoolCL(Component):
             # as SYSTEM_PRIV's inst.mepc/inst.priv_mode above.
             elif category == "CSR" or category.startswith("CSR_"):
                 _csr_src = od[0] if len(od) > 0 else 0
+                import os as _os_csr_op
+                if _os_csr_op.environ.get("BGE_DEBUG"):
+                    print(
+                        f"[CSR_OPERANDS] seq={getattr(inst,'seqnum','?')} "
+                        f"pc=0x{getattr(inst,'pc',0):x} csr_num=0x{getattr(inst,'csr_num',0):x} "
+                        f"od={[hex(x&0xffffffffffffffff) if isinstance(x,int) else x for x in od[:3]]} "
+                        f"csr_val=0x{getattr(inst,'csr_val',0):x} nsrc={getattr(inst,'numSrcRegs','?')}",
+                        flush=True,
+                    )
                 return CsrOperands(
                     src_val_0=_csr_src,
                     csr_val=getattr(inst, "csr_val", 0),

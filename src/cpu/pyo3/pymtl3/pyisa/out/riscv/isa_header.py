@@ -52642,6 +52642,25 @@ class Csrrw(Instruction):
         Rd = rvSext(data)
         # New value to write (overwrite csr_val for result)
         csr_val = Rs1 & 0xFFFFFFFFFFFFFFFF
+        # D9 (2026-08-10): fcsr-family field extract + 8-bit
+        # composite merge (RISC-V unpriv §11.5). fflags=0x001,
+        # frm=0x002, fcsr=0x003 are views of the ONE 8-bit
+        # composite fcsr = frm[7:5]|fflags[4:0]. The old-value
+        # field is extracted for the destination; the new-value
+        # field is merged into the composite. Moved from
+        # CSRFile.write to the compute body so the renamed
+        # physical chain (FUPool result_data[1] -> fflags SRAM
+        # -> Commit cmt_csr_write) carries the merged composite.
+        if csr_num in (0x001, 0x002, 0x003):
+            if csr_num == 0x001:
+                Rd = rvSext(data & 0x1F)
+                csr_val = (data & ~0x1F) | (csr_val & 0x1F)
+            elif csr_num == 0x002:
+                Rd = rvSext((data >> 5) & 0x7)
+                csr_val = (data & ~0xE0) | ((csr_val & 0x7) << 5)
+            else:
+                Rd = rvSext(data & 0xFF)
+                csr_val = csr_val & 0xFF
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -52662,6 +52681,25 @@ class Csrrw(Instruction):
         Rd = rvSext(data)
         # New value to write (overwrite csr_val for result)
         csr_val = Rs1 & 0xFFFFFFFFFFFFFFFF
+        # D9 (2026-08-10): fcsr-family field extract + 8-bit
+        # composite merge (RISC-V unpriv §11.5). fflags=0x001,
+        # frm=0x002, fcsr=0x003 are views of the ONE 8-bit
+        # composite fcsr = frm[7:5]|fflags[4:0]. The old-value
+        # field is extracted for the destination; the new-value
+        # field is merged into the composite. Moved from
+        # CSRFile.write to the compute body so the renamed
+        # physical chain (FUPool result_data[1] -> fflags SRAM
+        # -> Commit cmt_csr_write) carries the merged composite.
+        if csr_num in (0x001, 0x002, 0x003):
+            if csr_num == 0x001:
+                Rd = rvSext(data & 0x1F)
+                csr_val = (data & ~0x1F) | (csr_val & 0x1F)
+            elif csr_num == 0x002:
+                Rd = rvSext((data >> 5) & 0x7)
+                csr_val = (data & ~0xE0) | ((csr_val & 0x7) << 5)
+            else:
+                Rd = rvSext(data & 0xFF)
+                csr_val = csr_val & 0xFF
 
         # Construct and return result dataclass
         _result = CsrResult(result_0=Rd)
@@ -52702,6 +52740,18 @@ class Csrrs(Instruction):
         data = operands.csr_val
         Rd = rvSext(data)
         csr_val = data | Rs1 & 0xFFFFFFFFFFFFFFFF
+        # D9: fcsr-family field extract + 8-bit composite merge
+        # (see the csrrw body — RISC-V unpriv §11.5).
+        if csr_num in (0x001, 0x002, 0x003):
+            if csr_num == 0x001:
+                Rd = rvSext(data & 0x1F)
+                csr_val = (data & ~0x1F) | (csr_val & 0x1F)
+            elif csr_num == 0x002:
+                Rd = rvSext((data >> 5) & 0x7)
+                csr_val = (data & ~0xE0) | ((csr_val & 0x7) << 5)
+            else:
+                Rd = rvSext(data & 0xFF)
+                csr_val = csr_val & 0xFF
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -52720,6 +52770,18 @@ class Csrrs(Instruction):
         data = operands.csr_val
         Rd = rvSext(data)
         csr_val = data | Rs1 & 0xFFFFFFFFFFFFFFFF
+        # D9: fcsr-family field extract + 8-bit composite merge
+        # (see the csrrw body — RISC-V unpriv §11.5).
+        if csr_num in (0x001, 0x002, 0x003):
+            if csr_num == 0x001:
+                Rd = rvSext(data & 0x1F)
+                csr_val = (data & ~0x1F) | (csr_val & 0x1F)
+            elif csr_num == 0x002:
+                Rd = rvSext((data >> 5) & 0x7)
+                csr_val = (data & ~0xE0) | ((csr_val & 0x7) << 5)
+            else:
+                Rd = rvSext(data & 0xFF)
+                csr_val = csr_val & 0xFF
 
         # Construct and return result dataclass
         _result = CsrResult(result_0=Rd)
@@ -52760,6 +52822,18 @@ class Csrrc(Instruction):
         data = operands.csr_val
         Rd = rvSext(data)
         csr_val = data & ~Rs1 & 0xFFFFFFFFFFFFFFFF
+        # D9: fcsr-family field extract + 8-bit composite merge
+        # (see the csrrw body — RISC-V unpriv §11.5).
+        if csr_num in (0x001, 0x002, 0x003):
+            if csr_num == 0x001:
+                Rd = rvSext(data & 0x1F)
+                csr_val = (data & ~0x1F) | (csr_val & 0x1F)
+            elif csr_num == 0x002:
+                Rd = rvSext((data >> 5) & 0x7)
+                csr_val = (data & ~0xE0) | ((csr_val & 0x7) << 5)
+            else:
+                Rd = rvSext(data & 0xFF)
+                csr_val = csr_val & 0xFF
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -52778,6 +52852,18 @@ class Csrrc(Instruction):
         data = operands.csr_val
         Rd = rvSext(data)
         csr_val = data & ~Rs1 & 0xFFFFFFFFFFFFFFFF
+        # D9: fcsr-family field extract + 8-bit composite merge
+        # (see the csrrw body — RISC-V unpriv §11.5).
+        if csr_num in (0x001, 0x002, 0x003):
+            if csr_num == 0x001:
+                Rd = rvSext(data & 0x1F)
+                csr_val = (data & ~0x1F) | (csr_val & 0x1F)
+            elif csr_num == 0x002:
+                Rd = rvSext((data >> 5) & 0x7)
+                csr_val = (data & ~0xE0) | ((csr_val & 0x7) << 5)
+            else:
+                Rd = rvSext(data & 0xFF)
+                csr_val = csr_val & 0xFF
 
         # Construct and return result dataclass
         _result = CsrResult(result_0=Rd)
@@ -52817,6 +52903,18 @@ class Csrrwi(Instruction):
         data = operands.csr_val
         Rd = rvSext(data)
         csr_val = bits(self.machInst, 19, 15)
+        # D9: fcsr-family field extract + 8-bit composite merge
+        # (see the csrrw body — RISC-V unpriv §11.5).
+        if csr_num in (0x001, 0x002, 0x003):
+            if csr_num == 0x001:
+                Rd = rvSext(data & 0x1F)
+                csr_val = (data & ~0x1F) | (csr_val & 0x1F)
+            elif csr_num == 0x002:
+                Rd = rvSext((data >> 5) & 0x7)
+                csr_val = (data & ~0xE0) | ((csr_val & 0x7) << 5)
+            else:
+                Rd = rvSext(data & 0xFF)
+                csr_val = csr_val & 0xFF
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -52834,6 +52932,18 @@ class Csrrwi(Instruction):
         data = operands.csr_val
         Rd = rvSext(data)
         csr_val = bits(self.machInst, 19, 15)
+        # D9: fcsr-family field extract + 8-bit composite merge
+        # (see the csrrw body — RISC-V unpriv §11.5).
+        if csr_num in (0x001, 0x002, 0x003):
+            if csr_num == 0x001:
+                Rd = rvSext(data & 0x1F)
+                csr_val = (data & ~0x1F) | (csr_val & 0x1F)
+            elif csr_num == 0x002:
+                Rd = rvSext((data >> 5) & 0x7)
+                csr_val = (data & ~0xE0) | ((csr_val & 0x7) << 5)
+            else:
+                Rd = rvSext(data & 0xFF)
+                csr_val = csr_val & 0xFF
 
         # Construct and return result dataclass
         _result = CsrResult(result_0=Rd)
@@ -52875,6 +52985,18 @@ class Csrrsi(Instruction):
         # Spike (csrrsi.h): old | insn.rs1(), where rs1() is the raw
         # zimm[4:0] field (bits 19:15, 0-31) with NO sign extension.
         csr_val = data | CSRIMM(self.machInst)
+        # D9: fcsr-family field extract + 8-bit composite merge
+        # (see the csrrw body — RISC-V unpriv §11.5).
+        if csr_num in (0x001, 0x002, 0x003):
+            if csr_num == 0x001:
+                Rd = rvSext(data & 0x1F)
+                csr_val = (data & ~0x1F) | (csr_val & 0x1F)
+            elif csr_num == 0x002:
+                Rd = rvSext((data >> 5) & 0x7)
+                csr_val = (data & ~0xE0) | ((csr_val & 0x7) << 5)
+            else:
+                Rd = rvSext(data & 0xFF)
+                csr_val = csr_val & 0xFF
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -52894,6 +53016,18 @@ class Csrrsi(Instruction):
         # Spike (csrrsi.h): old | insn.rs1(), where rs1() is the raw
         # zimm[4:0] field (bits 19:15, 0-31) with NO sign extension.
         csr_val = data | CSRIMM(self.machInst)
+        # D9: fcsr-family field extract + 8-bit composite merge
+        # (see the csrrw body — RISC-V unpriv §11.5).
+        if csr_num in (0x001, 0x002, 0x003):
+            if csr_num == 0x001:
+                Rd = rvSext(data & 0x1F)
+                csr_val = (data & ~0x1F) | (csr_val & 0x1F)
+            elif csr_num == 0x002:
+                Rd = rvSext((data >> 5) & 0x7)
+                csr_val = (data & ~0xE0) | ((csr_val & 0x7) << 5)
+            else:
+                Rd = rvSext(data & 0xFF)
+                csr_val = csr_val & 0xFF
 
         # Construct and return result dataclass
         _result = CsrResult(result_0=Rd)
@@ -52935,6 +53069,18 @@ class Csrrci(Instruction):
         # Spike (csrrci.h): old & ~(reg_t)insn.rs1(), raw zimm[4:0],
         # NO sign extension.
         csr_val = data & ~CSRIMM(self.machInst)
+        # D9: fcsr-family field extract + 8-bit composite merge
+        # (see the csrrw body — RISC-V unpriv §11.5).
+        if csr_num in (0x001, 0x002, 0x003):
+            if csr_num == 0x001:
+                Rd = rvSext(data & 0x1F)
+                csr_val = (data & ~0x1F) | (csr_val & 0x1F)
+            elif csr_num == 0x002:
+                Rd = rvSext((data >> 5) & 0x7)
+                csr_val = (data & ~0xE0) | ((csr_val & 0x7) << 5)
+            else:
+                Rd = rvSext(data & 0xFF)
+                csr_val = csr_val & 0xFF
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -52954,6 +53100,18 @@ class Csrrci(Instruction):
         # Spike (csrrci.h): old & ~(reg_t)insn.rs1(), raw zimm[4:0],
         # NO sign extension.
         csr_val = data & ~CSRIMM(self.machInst)
+        # D9: fcsr-family field extract + 8-bit composite merge
+        # (see the csrrw body — RISC-V unpriv §11.5).
+        if csr_num in (0x001, 0x002, 0x003):
+            if csr_num == 0x001:
+                Rd = rvSext(data & 0x1F)
+                csr_val = (data & ~0x1F) | (csr_val & 0x1F)
+            elif csr_num == 0x002:
+                Rd = rvSext((data >> 5) & 0x7)
+                csr_val = (data & ~0xE0) | ((csr_val & 0x7) << 5)
+            else:
+                Rd = rvSext(data & 0xFF)
+                csr_val = csr_val & 0xFF
 
         # Construct and return result dataclass
         _result = CsrResult(result_0=Rd)

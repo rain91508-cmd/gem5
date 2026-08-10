@@ -63,17 +63,33 @@ MISCREG_PRV_KEY = 0x80000001
 class CSRFileCL(Component):
     """CSR File -- Cycle-Level component.
 
-    Spec reference: ADR 0011.
+    Spec reference: ADR 0011; D9 (2026-08-10) fflags-renamable-register.
 
     State invariants:
       - _state_csr[tid] is a dict of {csr_num: value}, written only by
         @update_ff (up_csr_write)
       - _pending_write is written by CalleeIfcCL write method, consumed/
         cleared by @update_ff (single slot, per ADR 0011)
+      - D9: _state_fflags[phys_idx] — the physical fflags SRAM (the 8-bit
+        fcsr composite). Lives HERE (not PhysRegFileCL) per D9 GRILL
+        CONSENSUS D9-1. 2 read ports (combinational flat-index reads) + 2
+        write ports (registered, via pending_* → @update_ff). The arch
+        store (committed value) remains at _state_csr[tid][0x003], written
+        by Commit's cmt_csr_write.
     """
 
-    def construct(s, cfg_max_threads=P.MaxThreads):
+    def construct(
+        s,
+        cfg_max_threads=P.MaxThreads,
+        cfg_num_phys_fflags=P.NumPhysFFlagsRegs,
+        cfg_num_fflags_read_ports=P.ReadPorts_FFlags,
+        cfg_num_fflags_write_ports=P.WritePorts_FFlags,
+    ):
         s._cfg_max_threads = cfg_max_threads
+        # D9: physical fflags SRAM depth + port counts (pymtl3 params).
+        s._cfg_num_phys_fflags = cfg_num_phys_fflags
+        s._cfg_num_fflags_read_ports = cfg_num_fflags_read_ports
+        s._cfg_num_fflags_write_ports = cfg_num_fflags_write_ports
 
         # Per-thread CSR storage (sparse dict)
         # R_FV12: use const_func to create list of empty dicts (dict() is a
@@ -89,6 +105,28 @@ class CSRFileCL(Component):
             return result
 
         s._state_csr = _make_csr_storage()
+
+        # D9: physical fflags SRAM — _state_fflags[phys_idx] holds the
+        # speculative 8-bit fcsr composite. Index 0 is the initial mapping
+        # of the single architectural fflags register (NumArchFFlagsRegs=1);
+        # reset value 0 (fcsr = frm[7:5]|fflags[4:0] = 0).
+        # cl_check: const_func
+        def _make_fflags_state():
+            result = [0] * s._cfg_num_phys_fflags
+            return result
+
+        s._make_fflags_state = _make_fflags_state
+        s._state_fflags = _make_fflags_state()
+
+        # D9: pending fflags SRAM write slots (2 write ports, registered).
+        # Each slot is (phys_idx, value) or None. Written by CalleeIfcCL
+        # fflags_write_<w>, consumed/cleared by @update_ff (up_fflags_write).
+        def _make_fflags_pending():
+            result = [None] * s._cfg_num_fflags_write_ports
+            return result
+
+        s._make_fflags_pending = _make_fflags_pending
+        s._pending_fflags_write = _make_fflags_pending()
 
         # Pending write slot -- single-slot design per ADR 0011.
         # ADR 0011 specifies a single _pending_write slot: write() buffers
@@ -180,6 +218,70 @@ class CSRFileCL(Component):
         )
 
         # ------------------------------------------------------------------
+        # D9: physical fflags SRAM read/write ports (2R + 2W).
+        # The renamable fflags register's physical storage lives here (D9-1).
+        # Reads are combinational flat-index reads (phys_idx = flat - base);
+        # writes are registered (pending → @update_ff), matching the
+        # PhysRegFileCL write pattern so the scoreboard's same-cycle
+        # semantics are preserved (a completion at cycle N commits to the
+        # SRAM at cycle N+1's @update_ff, visible to cycle N+1 readers).
+        # ------------------------------------------------------------------
+
+        # --- fflags_read_<r>: combinational, returns the 8-bit composite ---
+        def _make_fflags_read_method():
+            def method(flat_index):
+                phys_idx = flat_index - P.FlatIndexBase_FFlags
+                if 0 <= phys_idx < s._cfg_num_phys_fflags:
+                    return s._state_fflags[phys_idx] & 0xFF
+                return 0
+
+            return method
+
+        def _fflags_read_rdy():
+            return True
+
+        for _r in range(s._cfg_num_fflags_read_ports):
+            setattr(
+                s,
+                f"fflags_read_{_r}",
+                CalleeIfcCL(
+                    method=_make_fflags_read_method(),
+                    rdy=_fflags_read_rdy,
+                ),
+            )
+
+        # --- fflags_write_<w>: registered (pending → @update_ff) ---
+        # Each port maps to a fixed pending slot (w ↔ slot w), mirroring
+        # PhysRegFileCL's writeReg_<cls>_<w> fixed mapping.
+        def _make_fflags_write_method(port_idx):
+            def method(flat_index, value):
+                phys_idx = flat_index - P.FlatIndexBase_FFlags
+                if 0 <= phys_idx < s._cfg_num_phys_fflags:
+                    if s._pending_fflags_write[port_idx] is None:
+                        s._pending_fflags_write[port_idx] = (
+                            phys_idx,
+                            value & 0xFF,
+                        )
+
+            return method
+
+        def _make_fflags_write_rdy(port_idx):
+            def rdy():
+                return s._pending_fflags_write[port_idx] is None
+
+            return rdy
+
+        for _w in range(s._cfg_num_fflags_write_ports):
+            setattr(
+                s,
+                f"fflags_write_{_w}",
+                CalleeIfcCL(
+                    method=_make_fflags_write_method(_w),
+                    rdy=_make_fflags_write_rdy(_w),
+                ),
+            )
+
+        # ------------------------------------------------------------------
         # @update_ff: commit the pending write, handle reset
         # ------------------------------------------------------------------
 
@@ -189,6 +291,10 @@ class CSRFileCL(Component):
                 # R17: whole-array reset matches construct init.
                 s._state_csr = _make_csr_storage()
                 s._pending_write = None
+                # D9: reset the physical fflags SRAM (arch index 0 → 0) and
+                # clear pending fflags writes (R17: match construct init).
+                s._state_fflags = _make_fflags_state()
+                s._pending_fflags_write = _make_fflags_pending()
                 for tid in range(s._cfg_max_threads):
                     s._state_csr[tid] = {
                         0x301: MISA_DEFAULT,  # misa
@@ -212,6 +318,14 @@ class CSRFileCL(Component):
                         0x305: 0,  # mtvec
                     }
             else:
+                # D9: commit the physical fflags SRAM writes (registered —
+                # visible to readers next cycle's @update_once).
+                for _w in range(s._cfg_num_fflags_write_ports):
+                    _pending = s._pending_fflags_write[_w]
+                    if _pending is not None:
+                        _phys_idx, _val = _pending
+                        s._state_fflags[_phys_idx] = _val & 0xFF
+                        s._pending_fflags_write[_w] = None
                 if s._pending_write is not None:
                     tid, csr_num, value = s._pending_write
                     s._state_csr[tid][csr_num] = value

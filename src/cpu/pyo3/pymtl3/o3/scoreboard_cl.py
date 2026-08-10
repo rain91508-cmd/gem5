@@ -83,6 +83,9 @@ class ScoreboardCL(Component):
         cfg_num_vecpred=P.NumPhysVecPredRegs,
         cfg_num_mat=P.NumPhysMatRegs,
         cfg_num_cc=P.NumPhysCCRegs,
+        # D9: the renamable fflags class occupies a flat-index slice between
+        # CC and Misc in the Scoreboard's flat bit-vector (Spec §2.1).
+        cfg_num_fflags=P.NumPhysFFlagsRegs,
         cfg_num_misc=P.MaxMiscRegs,
         cfg_max_rename_width=P.MaxWidth,
         cfg_wb_width=P.WritebackWidth,
@@ -101,6 +104,7 @@ class ScoreboardCL(Component):
         s.cfg_num_vecpred = cfg_num_vecpred
         s.cfg_num_mat = cfg_num_mat
         s.cfg_num_cc = cfg_num_cc
+        s.cfg_num_fflags = cfg_num_fflags
         s.cfg_num_misc = cfg_num_misc
         s.cfg_max_rename_width = cfg_max_rename_width
         s.cfg_wb_width = cfg_wb_width
@@ -117,6 +121,7 @@ class ScoreboardCL(Component):
             + cfg_num_vecpred
             + cfg_num_mat
             + cfg_num_cc
+            + cfg_num_fflags
         )
         s.cfg_num_phys_regs = s.cfg_num_renameable + cfg_num_misc
         # Misc flat-index base (Spec §2.1)
@@ -458,6 +463,15 @@ class ScoreboardCL(Component):
                     if req.sb_unset_valid[slot]:
                         phys = req.sb_unset_phys_reg[slot]
                         idx = phys.flat_index
+                        import os as _os_sb
+                        if _os_sb.environ.get("BGE_DEBUG") and (
+                            idx >= 800 or idx >= s.cfg_num_phys_regs
+                        ):
+                            print(
+                                f"[SB_UNSET] idx={idx} num={s.cfg_num_phys_regs} "
+                                f"rc={phys.reg_class} i={phys.index}",
+                                flush=True,
+                            )
                         if s.cfg_is_always_ready[idx]:
                             continue  # short-circuit serializing register
                         buf = s.pending_unset[slot]

@@ -42,7 +42,13 @@ REG_CLASS_VEC_ELEM = 3
 REG_CLASS_VEC_PRED = 4
 REG_CLASS_MAT = 5
 REG_CLASS_CC = 6
-REG_CLASS_MISC = 7
+# D9 (2026-08-10): REG_CLASS_FFLAGS — the renamable 8-bit fcsr composite
+# (frm[7:5] | fflags[4:0]). Full OOO register treatment (rename-map,
+# free-list, scoreboard, checkpoint); the physical SRAM lives in CSRFileCL
+# (2R+2W ports), not PhysRegFileCL (D9 GRILL CONSENSUS D9-1).
+REG_CLASS_FFLAGS = 7
+# MISC renumbered 7 -> 8 (was last class; D9 inserts FFLAGS before it).
+REG_CLASS_MISC = 8
 
 
 @dataclass

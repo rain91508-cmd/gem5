@@ -62,7 +62,10 @@ from .interfaces.fetch_decode_ifc import (
     DynInstFetchDecode,
     FetchToDecodeReq,
 )
-from .interfaces.types import RegId
+from .interfaces.types import (
+    REG_CLASS_FFLAGS,
+    RegId,
+)
 from .params import O3Params as P
 
 # ---------------------------------------------------------------------------
@@ -1203,6 +1206,68 @@ class DecodeCL(Component):
                 reg_idx, reg_class = src_idx_list[i]
                 src_regs[i] = RegId(reg_class=reg_class, index=reg_idx)
             inst.fd_inst_flat_src_reg = src_regs[: P.MaxSrcRegs]
+
+            # =================================================================
+            # D9 (2026-08-10): implicit fflags source + dest injection.
+            # Flag-raising FPU opClasses (FloatAdd/Cmp/Cvt/Div/Mult/MultAcc/Sqrt
+            # — NOT FloatMisc=fsgnj/fmv/fclass) and fcsr-family CSR ops
+            # (csr_num ∈ {0x001, 0x002, 0x003}) get:
+            #   - implicit source (FFLAGS,0) appended AFTER the ISA sources
+            #   - implicit dest (FFLAGS,0) as dest[1]
+            # No decoder.isa regen is needed for the injection (the mechanism
+            # rides the decode-side operand lists). Rename/free-list/ROB/
+            # checkpoint handle the new class via their per-class config lists.
+            # =================================================================
+            _fflags_reg = RegId(reg_class=REG_CLASS_FFLAGS, index=0)
+            _fflags_needed = False
+            if op_class_str in P.FFlagsRaisingOpClasses:
+                _fflags_needed = True
+            else:
+                _opcode_csr = machInst & 0x7F
+                _funct3_csr = (machInst >> 12) & 0x7
+                # RISC-V SYSTEM opcode 0x73, funct3 = CSRRW/CSRRS/CSRRC/
+                # CSRRWI/CSRRSI/CSRRCI (1,2,3,5,6,7) → CSR-category op.
+                if (
+                    _opcode_csr == 0x73
+                    and _funct3_csr in (1, 2, 3, 5, 6, 7)
+                ):
+                    _csr_num = (machInst >> 20) & 0xFFF
+                    if _csr_num in (0x001, 0x002, 0x003):
+                        _fflags_needed = True
+
+            if _fflags_needed:
+                # Implicit source appended after the ISA sources.
+                if inst.fd_inst_num_srcs < s._cfg_max_src_regs:
+                    src_regs[inst.fd_inst_num_srcs] = _fflags_reg
+                    inst.fd_inst_num_srcs += 1
+                # Implicit dest. When the x0-discard above zeroed num_dests
+                # (rd == x0 — e.g. `csrwi fcsr, 0`, `fsflags` with rd=x0),
+                # the fflags dest must still survive: compact it into dest[0].
+                if inst.fd_inst_num_dests == 0:
+                    dest_regs[0] = _fflags_reg
+                    dest_regs[1] = RegId()
+                    inst.fd_inst_num_dests = 1
+                elif inst.fd_inst_num_dests < s._cfg_max_dest_regs:
+                    dest_regs[inst.fd_inst_num_dests] = _fflags_reg
+                    inst.fd_inst_num_dests += 1
+                # CRITICAL: fd_inst_flat_src_reg/dest_reg were assigned as
+                # SLICE COPIES before this injection. Re-assign them so the
+                # appended fflags source/dest (REG_CLASS_FFLAGS) actually
+                # reaches rename. Without this, the instruction's flat reg
+                # lists still hold the pre-injection entries and the rename
+                # treats the fflags source/dest as default (INT,x0) regs.
+                inst.fd_inst_flat_src_reg = src_regs[: P.MaxSrcRegs]
+                inst.fd_inst_flat_dest_reg = dest_regs[: P.MaxDestRegs]
+                import os as _os_dff
+                if _os_dff.environ.get("BGE_DEBUG"):
+                    print(
+                        f"[DEC_FFLAGS] seq={inst.fd_inst_seqnum} "
+                        f"pc=0x{inst.fd_inst_pc:x} nsrc={inst.fd_inst_num_srcs} "
+                        f"ndst={inst.fd_inst_num_dests} "
+                        f"src1_rc={src_regs[1].reg_class if inst.fd_inst_num_srcs>1 else -1} "
+                        f"dst1_rc={dest_regs[1].reg_class if inst.fd_inst_num_dests>1 else -1}",
+                        flush=True,
+                    )
 
             # Per-field: isNop (Spec Section 1.3)
             # RISC-V: opClass "No_OpClass" is used by fence/sync instructions

@@ -485,6 +485,9 @@ class ROBHeadInst:
     robhi_dest_misc_reg_val: List[int] = field(
         default_factory=lambda: [0] * P.MaxMiscRegs
     )
+    # D9: renamed fflags dest value (8-bit fcsr composite). Commit writes
+    # it to the architectural CSRFile via cmt_csr_write at retirement.
+    robhi_dest_fflags_val: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -512,6 +515,7 @@ class ROBHeadInst:
             "robhi_dest_misc_reg_val": [
                 _u64(v) for v in self.robhi_dest_misc_reg_val
             ],
+            "robhi_dest_fflags_val": _u64(self.robhi_dest_fflags_val),
         }
 
     @classmethod
@@ -558,6 +562,7 @@ class ROBHeadInst:
             robhi_dest_misc_reg_val=d.get(
                 "robhi_dest_misc_reg_val", [0] * P.MaxMiscRegs
             ),
+            robhi_dest_fflags_val=d.get("robhi_dest_fflags_val", 0),
         )
 
 

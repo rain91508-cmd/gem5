@@ -184,6 +184,8 @@ class O3CoreCL(Component):
         s.control.nonSpecInstReady //= s.iew.nonSpecInstReady
         s.control.fence_complete //= s.iew.fence_complete
         s.control.violation_ack //= s.iew.violation_ack
+        # D9: Commit → IEW CSRFile architectural fflags write at retirement.
+        s.control.cmt_csr_write //= s.iew.cmt_csr_write
 
         # ------------------------------------------------------------------
         # External interfaces — I-Cache (ADR 0003: skip I-Cache, alias Fetch)

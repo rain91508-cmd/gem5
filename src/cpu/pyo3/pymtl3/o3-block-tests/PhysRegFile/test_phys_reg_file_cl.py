@@ -41,7 +41,7 @@ class TestPhysRegIdAndClassEnum:
         assert pr2 == pr
 
     def test_reg_class_enum_encoding(self):
-        """RegClassType enum encoding 0=Int..7=Misc (Spec §3.4)."""
+        """RegClassType enum encoding 0=Int..7=FFlags,8=Misc (Spec §3.4, D9)."""
         from o3.interfaces.types import (
             REG_CLASS_INT,
             REG_CLASS_FLOAT,
@@ -50,6 +50,7 @@ class TestPhysRegIdAndClassEnum:
             REG_CLASS_VEC_PRED,
             REG_CLASS_MAT,
             REG_CLASS_CC,
+            REG_CLASS_FFLAGS,
             REG_CLASS_MISC,
         )
 
@@ -60,7 +61,8 @@ class TestPhysRegIdAndClassEnum:
         assert REG_CLASS_VEC_PRED == 4
         assert REG_CLASS_MAT == 5
         assert REG_CLASS_CC == 6
-        assert REG_CLASS_MISC == 7
+        assert REG_CLASS_FFLAGS == 7
+        assert REG_CLASS_MISC == 8
 
 
 # ---------------------------------------------------------------------------

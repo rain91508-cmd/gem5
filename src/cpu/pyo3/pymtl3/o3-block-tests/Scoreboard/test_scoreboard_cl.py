@@ -485,6 +485,7 @@ class TestDesignParams:
             + dut.cfg_num_vecpred
             + dut.cfg_num_mat
             + dut.cfg_num_cc
+            + dut.cfg_num_fflags
             + dut.cfg_num_misc
         )
         assert dut.cfg_num_phys_regs == expected
@@ -500,6 +501,7 @@ class TestDesignParams:
             + dut.cfg_num_vecpred
             + dut.cfg_num_mat
             + dut.cfg_num_cc
+            + dut.cfg_num_fflags
         )
         assert dut.cfg_misc_base == expected
 

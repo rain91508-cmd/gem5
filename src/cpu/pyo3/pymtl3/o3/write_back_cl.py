@@ -31,6 +31,7 @@ from .interfaces.fu_complete_ifc import (
     LSQExecuteRespBundle,
 )
 from .interfaces.types import (
+    REG_CLASS_FFLAGS,
     FaultInfo,
     PhysRegId,
 )
@@ -54,6 +55,7 @@ class WriteBackCL(Component):
         P.WritePorts_VecPred,
         P.WritePorts_Mat,
         P.WritePorts_CC,
+        P.WritePorts_FFlags,
     ]
     _FLAT_INDEX_BASES = [
         P.FlatIndexBase_Int,
@@ -63,8 +65,9 @@ class WriteBackCL(Component):
         P.FlatIndexBase_VecPred,
         P.FlatIndexBase_Mat,
         P.FlatIndexBase_CC,
+        P.FlatIndexBase_FFlags,
     ]
-    _NUM_REG_CLASSES = 7
+    _NUM_REG_CLASSES = 8
 
     def construct(
         s,
@@ -162,6 +165,13 @@ class WriteBackCL(Component):
         s.rf_write = [
             [CallerIfcCL() for _ in range(s.cfg_write_ports_per_class[cls])]
             for cls in range(s.cfg_num_reg_classes)
+        ]
+        # D9: fflags physical-register write ports — wired to the CSRFile's
+        # fflags_write_<w> CalleeIfcCL (the physical fflags SRAM lives in
+        # CSRFileCL per D9-1). The fflags class has no PhysRegFile storage,
+        # so its dest writes route here instead of rf_write.
+        s.fflags_write = [
+            CallerIfcCL() for _ in range(P.WritePorts_FFlags)
         ]
         # ADR 0033 §10 Primary path: sb_setReg CallerIfcCL REMOVED from
         # WriteBack. FU/LSQ now fires sb_setReg directly at cycle N (the
@@ -500,12 +510,6 @@ class WriteBackCL(Component):
             _rob_update = WBToROBUpdate()
             _wb_slot = 0
             _non_squashed_count = 0
-            # D3: per-tid OR-accumulator for FPU IEEE-754 exception flags.
-            # Accumulated across the non-squashed completions of THIS cycle,
-            # then ONE wb_csr_write fires per tid after the loop (single
-            # pending-slot discipline — ADR 0011). Squashed completions
-            # contribute nothing (their flags must not leak).
-            _fp_flags_or = {}
 
             # Pre-scan: find the oldest mispredict and mark all YOUNGER
             # completions in state_completion_buf as squashed BEFORE the
@@ -667,24 +671,44 @@ class WriteBackCL(Component):
                             break
                         phys_reg = bundle.wbinfo.dest_phys_reg[d]
                         cls = s._class_of_phys_reg(phys_reg)
-                        if cls >= 0 and s.cfg_write_ports_per_class[cls] > 0:
-                            if (
-                                port_alloc[cls]
-                                < s.cfg_write_ports_per_class[cls]
-                            ):
-                                w = port_alloc[cls]
+                        # D9: the fflags class's physical SRAM lives in
+                        # CSRFileCL (2R+2W), not PhysRegFileCL. Route class-7
+                        # dest writes to the fflags_write ports instead of
+                        # rf_write (which has no storage for this class).
+                        if (
+                            cls >= 0
+                            and s.cfg_write_ports_per_class[cls] > 0
+                            and port_alloc[cls]
+                            < s.cfg_write_ports_per_class[cls]
+                        ):
+                            w = port_alloc[cls]
+                            if cls == REG_CLASS_FFLAGS:
+                                s.fflags_write[w](
+                                    phys_reg, bundle.result_data[d].data
+                                )
+                            else:
                                 s.rf_write[cls][w](
                                     phys_reg, bundle.result_data[d].data
                                 )
-                                if os.environ.get("BGE_DEBUG"):
-                                    print(
-                                        f"[WB_RF_WRITE] sn={bundle.seqnum} "
-                                        f"pr={phys_reg} cls={cls} "
-                                        f"data=0x{bundle.result_data[d].data:x}",
-                                        flush=True,
-                                    )
-                                port_alloc[cls] += 1
+                            if os.environ.get("BGE_DEBUG"):
+                                print(
+                                    f"[WB_RF_WRITE] sn={bundle.seqnum} "
+                                    f"pr={phys_reg} cls={cls} "
+                                    f"data=0x{bundle.result_data[d].data:x}",
+                                    flush=True,
+                                )
+                            port_alloc[cls] += 1
                     if bundle.wbinfo.csr_write_valid:
+                        # D9: fcsr-family CSR ops (csr_num ∈ {0x001, 0x002,
+                        # 0x003}) SKIP wb_csr_write — their new value flows
+                        # through the physical fflags chain (result_data[1] =
+                        # new_csr_val → fflags_write port → fflags SRAM) and
+                        # reaches the architectural CSRFile via Commit's
+                        # cmt_csr_write at retirement. Non-fcsr CSR ops write
+                        # the CSRFile directly as before (ADR 0011).
+                        _is_fcsr_family = (
+                            bundle.wbinfo.csr_num in (0x001, 0x002, 0x003)
+                        )
                         # Use new_csr_val (NEW CSR value = rs1) from WBInfo,
                         # NOT result_data[0].data (OLD CSR value for rd).
                         # FUPool populates wbinfo.new_csr_val from
@@ -693,19 +717,12 @@ class WriteBackCL(Component):
                         # ADR 0011 (2026-07-15): call signature extended
                         # from 2 args (csr_num, value) to 3 args (tid, csr_num,
                         # value) to support per-thread CSR state in CSRFileCL.
-                        s.wb_csr_write(
-                            bundle.tid,
-                            bundle.wbinfo.csr_num,
-                            bundle.wbinfo.new_csr_val,
-                        )
-                    # D3: accumulate FPU exception flags for the OR-accrual.
-                    # The single wb_csr_write fires after the loop (below) so
-                    # the CSRFile's single pending slot (ADR 0011) sees at most
-                    # one fflags write per cycle per tid.
-                    if bundle.fp_flags:
-                        _fp_flags_or[bundle.tid] = (
-                            _fp_flags_or.get(bundle.tid, 0) | bundle.fp_flags
-                        )
+                        if not _is_fcsr_family:
+                            s.wb_csr_write(
+                                bundle.tid,
+                                bundle.wbinfo.csr_num,
+                                bundle.wbinfo.new_csr_val,
+                            )
                     if bundle.branch_mispredict:
                         # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL
                         # removed — IEWCL (merged IEWControl) consumes via the
@@ -755,6 +772,30 @@ class WriteBackCL(Component):
                     _rob_update.wb_rob_update_branch_taken[_wb_slot] = (
                         bundle.branch_taken
                     )
+                    # D9: forward the fflags dest value (8-bit fcsr composite)
+                    # so the ROB can carry it to Commit for the architectural
+                    # CSRFile write. FUPool set the fflags dest's result_data
+                    # to od[fflags_src] | flags (FPU) or new_csr_val (CSR).
+                    # The fflags dest is located by its phys-reg class — it
+                    # sits at dest[1] for FPU ops and at dest[0] for CSR ops
+                    # whose rd==x0 was compacted by the decode injection.
+                    for _fd in range(bundle.dest_count):
+                        _fdf = bundle.wbinfo.dest_phys_reg[_fd]
+                        if (
+                            P.FlatIndexBase_FFlags <= _fdf
+                            < P.FlatIndexBase_Misc
+                        ):
+                            _rob_update.wb_rob_update_fflags_val[_wb_slot] = (
+                                bundle.result_data[_fd].data & 0xFF
+                            )
+                            break
+                        import os as _os_ffw
+                        if _os_ffw.environ.get("BGE_DEBUG"):
+                            print(
+                                f"[WB_FFLAGS_VAL] sn={bundle.seqnum} "
+                                f"val=0x{bundle.result_data[1].data & 0xFF:x}",
+                                flush=True,
+                            )
                     _rob_update.wb_rob_update_branch_mispredict[_wb_slot] = (
                         bundle.branch_mispredict
                     )
@@ -785,22 +826,12 @@ class WriteBackCL(Component):
                 _rob_update.wb_rob_update_size = processed_count
                 s.wb_rob_update(_rob_update)
 
-            # D3: OR-accrue the cycle's FPU exception flags into fcsr.fflags.
-            # cur = current committed fflags (CSR 0x001); OR in the flags;
-            # fire the aliased write (CSRFile.write field-merges 0x001 into
-            # the composite at key 0x003). Read-then-write is safe here: the
-            # CSRFile read() returns committed state and the prior cycle's
-            # accrual was committed by @update_ff before this @update_once ran.
-            if _fp_flags_or:
-                for _tid, _fl in _fp_flags_or.items():
-                    _cur = s.csr_read(_tid, 0x001)
-                    if os.environ.get("BGE_DEBUG"):
-                        print(
-                            f"[WB_FFLAGS] tid={_tid} cur=0x{_cur:x} "
-                            f"or=0x{_fl:x} -> 0x{(_cur | _fl) & 0x1F:x}",
-                            flush=True,
-                        )
-                    s.wb_csr_write(_tid, 0x001, (_cur | _fl) & 0x1F)
+            # D9 (2026-08-10): the D3 OR-accrual path (bundle.fp_flags →
+            # WB _fp_flags_or → csr_read + wb_csr_write) is REMOVED. The
+            # fflags OR-accrual now happens at the FUPool, writing the
+            # renamed fflags phys dest (result_data[1]); the architectural
+            # CSRFile is written by Commit's cmt_csr_write at retirement.
+            # The _fp_flags_or accumulator is gone.
 
         s.up_process = up_process
 
@@ -986,12 +1017,15 @@ class WriteBackCL(Component):
         )
 
     def _class_of_phys_reg(s, flat_index):
+        # D9: the last renameable class (FFlags) is followed by Misc, so
+        # its slice extends to P.FlatIndexBase_Misc. All other classes are
+        # bounded by the next class's base (which now includes FFlags).
         for cls in range(s.cfg_num_reg_classes):
             base = s.cfg_flat_index_bases[cls]
             if cls + 1 < s.cfg_num_reg_classes:
                 upper = s.cfg_flat_index_bases[cls + 1]
             else:
-                upper = base + P.NumPhysCCRegs
+                upper = P.FlatIndexBase_Misc
             if base <= flat_index < upper:
                 return cls
         return -1

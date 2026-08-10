@@ -733,7 +733,13 @@ class TestE2EWbCsrWritePath:
     """
 
     def test_csrrw_fires_through_pipeline(self):
-        """CSRRW → BranchIQ (non-spec) → scheduleNonSpec → FUPool → wb_csr_write."""
+        """CSRRW → BranchIQ (non-spec) → scheduleNonSpec → FUPool → wb_csr_write.
+
+        D9 (2026-08-10): fcsr-family CSRs (0x001/0x002/0x003) now SKIP
+        wb_csr_write — their new value flows through the renamable fflags
+        physical chain to Commit's cmt_csr_write. Use a NON-fcsr CSR
+        (mepc 0x341) to exercise the unchanged wb_csr_write path.
+        """
         dut = make_iew()
         csr_calls = []
         _orig = dut.write_back.wb_csr_write.method
@@ -747,7 +753,7 @@ class TestE2EWbCsrWritePath:
         # Pre-load CSR value for source register
         dut.phys_reg_file.state_int[10] = 0xDEAD
 
-        inst = _make_csrrw_inst(csr=0x001, rs1=10, rd=11)
+        inst = _make_csrrw_inst(csr=0x341, rs1=10, rd=11)
         req = _make_rename_req(
             [
                 _make_inst_dict(

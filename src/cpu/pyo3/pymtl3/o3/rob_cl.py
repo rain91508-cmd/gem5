@@ -96,6 +96,10 @@ class ROBEntry:
         "num_misc_dests",
         "dest_misc_reg_idx",
         "dest_misc_reg_val",
+        # D9: the renamed fflags dest value (8-bit fcsr composite). Populated
+        # by WB's wb_rob_update (mirrors dest_misc_reg_val); Commit writes it
+        # to the architectural CSRFile via cmt_csr_write at retirement.
+        "dest_fflags_val",
     )
 
     def __init__(self):
@@ -125,6 +129,7 @@ class ROBEntry:
         self.num_misc_dests = 0
         self.dest_misc_reg_idx = [0] * P.MaxMiscRegs
         self.dest_misc_reg_val = [0] * P.MaxMiscRegs
+        self.dest_fflags_val = 0
 
 
 def _make_entry():
@@ -1578,6 +1583,11 @@ class ROBCL(Component):
                                                     i
                                                 ][misc_i]
                                             )
+                                        # D9: capture the renamed fflags dest
+                                        # value for Commit's cmt_csr_write.
+                                        entry.dest_fflags_val = (
+                                            wb.wb_rob_update_fflags_val[i]
+                                        )
                                     found = True
                                     break
                 s._pending_wb_update = None
@@ -1916,6 +1926,8 @@ class ROBCL(Component):
         for m in range(s._cfg_max_misc_regs):
             head_inst.robhi_dest_misc_reg_idx[m] = entry.dest_misc_reg_idx[m]
             head_inst.robhi_dest_misc_reg_val[m] = entry.dest_misc_reg_val[m]
+        # D9: forward the renamed fflags dest value to Commit.
+        head_inst.robhi_dest_fflags_val = entry.dest_fflags_val
 
     def _fill_entry_from_inst(
         s, entry, inst, set_can_commit, set_executed, allocated_new

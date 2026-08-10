@@ -55,6 +55,7 @@ from .interfaces.rename_commit_fip_ifc import (
     RenameCommitFIPWriteResp,
 )
 from .interfaces.types import (
+    REG_CLASS_FFLAGS,
     FaultInfo,
     PhysRegId,
     RegId,
@@ -428,6 +429,12 @@ class CommitCL(Component):
         # violation_ack(tid): fire after processing an IEW squash that was
         # triggered by a memory-ordering violation (ic_mispredict_inst empty).
         s.violation_ack = CallerIfcCL(Type=None)
+        # D9: cmt_csr_write(tid, csr_num, value) — Commit writes the
+        # architectural CSRFile at retirement. Used for the fflags dest:
+        # a committing instruction's renamed fflags value (carried in
+        # robhi_dest_fflags_val) becomes the committed fcsr composite.
+        # Wired to CSRFile.write via O3CoreCL/iew_cl.
+        s.cmt_csr_write = CallerIfcCL(Type=None)
 
         # ==================================================================
         # Layer 4: @update_once — per-cycle pipeline (Spec Section 3.1)
@@ -1194,11 +1201,20 @@ class CommitCL(Component):
                                     and s.cmt_rmap_req.rdy()
                                 ):
                                     rmap_resp = s.cmt_rmap_req(rmap_req)
-                                    # M6 Option B: cmt_map_old_phys_reg[d]
+                                    # M6 Option B: cmt_map_old_phys_reg[0]
                                     # holds the OLD phys reg that was at
-                                    # arch_reg in arch_map.
+                                    # arch_reg in arch_map. The RenameMap
+                                    # commit_set_req is SINGLE-SLOT — it
+                                    # processes one setEntry per call and
+                                    # always returns the old phys at index 0
+                                    # (NOT index d). D9 (2026-08-10): with the
+                                    # injected fflags dest, instructions can
+                                    # have 2 dests, so reading index [d] here
+                                    # would read a stale/default PhysRegId for
+                                    # d=1 and silently LOSE the fflags old
+                                    # phys — draining the fflags free-list.
                                     old_phys = rmap_resp.cmt_map_old_phys_reg[
-                                        d
+                                        0
                                     ]
                                     new_reg = head.robhi_phys_dest_reg[d]
                                     if (
@@ -1231,6 +1247,17 @@ class CommitCL(Component):
                                             old_phys
                                         )
                                         commit_free_count += 1
+                                        if (
+                                            os.environ.get("BGE_DEBUG")
+                                            and old_phys.reg_class == 7
+                                        ):
+                                            print(
+                                                f"[CMT_FREE_FF] sn={head.robhi_seqnum} "
+                                                f"pc=0x{head.robhi_pc:x} d={d} "
+                                                f"old=P{old_phys.flat_index} "
+                                                f"new=P{new_reg.flat_index}",
+                                                flush=True,
+                                            )
 
                             # ROB retire
                             # rob_retire_ack semantics (Spec Section 3.2):
@@ -1303,6 +1330,47 @@ class CommitCL(Component):
                                 s.commit_loads(
                                     selected_tid,
                                     head.robhi_seqnum,
+                                )
+
+                            # D9: write the renamed fflags dest to the
+                            # architectural CSRFile at retirement. The value
+                            # was captured by WB in ROBEntry.dest_fflags_val
+                            # and forwarded via robhi_dest_fflags_val. Only
+                            # instructions that renamed an fflags dest
+                            # (flag-raising FPU ops + fcsr-family CSR ops)
+                            # fire this — guarded by scanning robhi_flat_dest_reg
+                            # for a REG_CLASS_FFLAGS dest, so ordinary
+                            # instructions never write fcsr at commit.
+                            # Use CSR 0x003 (fcsr composite) — the CSRFile
+                            # write field-merges into the aliased
+                            # fcsr/fflags/frm views.
+                            _has_fflags_dest = False
+                            for _d in range(head.robhi_num_dests):
+                                if _d >= P.MaxDestRegs:
+                                    break
+                                if (
+                                    head.robhi_flat_dest_reg[_d].reg_class
+                                    == REG_CLASS_FFLAGS
+                                ):
+                                    _has_fflags_dest = True
+                                    break
+                            if (
+                                _has_fflags_dest
+                                and s.cmt_csr_write.rdy.method is not None
+                                and s.cmt_csr_write.rdy()
+                            ):
+                                import os as _os_csr
+                                if _os_csr.environ.get("BGE_DEBUG"):
+                                    print(
+                                        f"[CMT_CSR_WRITE] sn={head.robhi_seqnum} "
+                                        f"val=0x{head.robhi_dest_fflags_val:x} "
+                                        f"ndests={head.robhi_num_dests}",
+                                        flush=True,
+                                    )
+                                s.cmt_csr_write(
+                                    selected_tid,
+                                    0x003,
+                                    head.robhi_dest_fflags_val,
                                 )
 
                             # SerializeAfter Phase 1 / squashAfter (Spec 3.8)

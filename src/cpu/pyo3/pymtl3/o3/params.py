@@ -24,9 +24,17 @@ class O3Params:
     NumPhysVecPredRegs = 32
     NumPhysCCRegs = 0
     NumPhysMatRegs = 2
+    # D9: physical fflags registers (8-bit fcsr composite). The SRAM lives
+    # in CSRFileCL (2R+2W ports per D9 GRILL CONSENSUS D9-1) — NOT
+    # PhysRegFileCL — to avoid pipeline-wide port fan-out. This is a
+    # pymtl3 parameter (default 64).
+    NumPhysFFlagsRegs = 64
     NumArchIntRegs = 32
     NumArchFloatRegs = 32
-    NumRegClasses = 8
+    # D9: single architectural fflags register (RISC-V fcsr/fflags/frm
+    # aliased 8-bit composite at CSR 0x003).
+    NumArchFFlagsRegs = 1
+    NumRegClasses = 9
     SeqNumWidth = 48
     PCStateWidth = 64
     FTSeqNumWidth = 16
@@ -183,6 +191,10 @@ class O3Params:
     VecPredDataWidth = 64  # Predicate register data width (CL-abstracted)
     MatDataWidth = 128  # Matrix register data width (CL-abstracted)
     CCDataWidth = 64  # Condition-code data width (RegVal)
+    # D9: fflags data width — the 8-bit fcsr composite (frm[7:5]|fflags[4:0]).
+    # Kept at 64 (RegVal width) for uniformity with other classes; the
+    # composite is masked to 8 bits at the FUPool/CSRFile boundary.
+    FFlagsDataWidth = 64
     MaxDataWidth = max(
         IntDataWidth,
         FltDataWidth,
@@ -191,8 +203,9 @@ class O3Params:
         VecPredDataWidth,
         MatDataWidth,
         CCDataWidth,
+        FFlagsDataWidth,
     )  # Widest class; sizes wide return/buffer widths (Spec §7)
-    RegClassWidth = 3  # classValue() field width (8 classes)
+    RegClassWidth = 4  # classValue() field width (9 classes)
 
     # Per-cluster issue widths (ADR 0008 — 5 IQ+FU clusters: Int, Float, Branch, Vector, Mem)
     IssueWidth_Int = 4
@@ -240,8 +253,10 @@ class O3Params:
     ReadPorts_CC = IssueWidth
 
     # --- Scoreboard parameters (Scoreboard_Block_Spec §2.1, §7) ---
-    # Flat-index layout (Spec §2.1): [Int][Float][Vec][VecElem][VecPred][Mat][CC][Misc]
-    # Per-class flat-index bases (contiguous, in class-enum order: Int=0..Misc=7).
+    # Flat-index layout (Spec §2.1):
+    # [Int][Float][Vec][VecElem][VecPred][Mat][CC][FFlags][Misc]
+    # Per-class flat-index bases (contiguous, in class-enum order:
+    # Int=0..CC=6, FFlags=7, Misc=8 — D9 inserts FFLAGS before MISC).
     FlatIndexBase_Int = 0
     FlatIndexBase_Float = FlatIndexBase_Int + NumPhysIntRegs
     FlatIndexBase_Vec = FlatIndexBase_Float + NumPhysFloatRegs
@@ -249,7 +264,8 @@ class O3Params:
     FlatIndexBase_VecPred = FlatIndexBase_VecElem + NumPhysVecElemRegs
     FlatIndexBase_Mat = FlatIndexBase_VecPred + NumPhysVecPredRegs
     FlatIndexBase_CC = FlatIndexBase_Mat + NumPhysMatRegs
-    FlatIndexBase_Misc = FlatIndexBase_CC + NumPhysCCRegs
+    FlatIndexBase_FFlags = FlatIndexBase_CC + NumPhysCCRegs
+    FlatIndexBase_Misc = FlatIndexBase_FFlags + NumPhysFFlagsRegs
 
     # Total renameable physical registers (excludes Misc — Misc has no SRAM
     # but DOES have a Scoreboard bit per spec §2.1/§2.3).
@@ -261,6 +277,7 @@ class O3Params:
         + NumPhysVecPredRegs
         + NumPhysMatRegs
         + NumPhysCCRegs
+        + NumPhysFFlagsRegs
     )
     # Total Scoreboard entries (renameable + misc).
     NumPhysRegs = NumRenameablePhysRegs + MaxMiscRegs
@@ -342,6 +359,18 @@ class O3Params:
     OpClass_FloatMultAcc = "FloatMultAccOp"
     OpClass_FloatSqrt = "FloatSqrtOp"
     OpClass_FloatMisc = "FloatMiscOp"
+    # D9: flag-raising FPU opClasses. These raise IEEE-754 exception flags
+    # (NV/DZ/OF/UF/NX) that must OR-accrue into the renamable fflags register.
+    # FloatMisc (fsgnj/fmv/fclass) is deliberately EXCLUDED.
+    FFlagsRaisingOpClasses = (
+        OpClass_FloatAdd,
+        OpClass_FloatCmp,
+        OpClass_FloatCvt,
+        OpClass_FloatDiv,
+        OpClass_FloatMult,
+        OpClass_FloatMultAcc,
+        OpClass_FloatSqrt,
+    )
     OpClass_MemRead = "MemReadOp"
     OpClass_MemWrite = "MemWriteOp"
     OpClass_FloatMemRead = "FloatMemReadOp"
@@ -534,3 +563,11 @@ class O3Params:
 
     # --- issueToExecuteDelay (Spec §4.1, §7) ---
     issueToExecuteDelay = 1  # IQ writes at N, ReadOperand consumes at N+1
+
+    # --- D9: fflags write/read port counts (D9-1) ---
+    # The renamable fflags class's physical SRAM lives in CSRFileCL with
+    # 2R+2W ports matching the FP completion/issue bandwidth (WritebackWidth
+    # = 2 / FP FU count). Both counts are pymtl3 parameters derived from
+    # the FP FU config.
+    WritePorts_FFlags = min(WritebackWidth, NumFUs_Float)
+    ReadPorts_FFlags = min(WritebackWidth, NumFUs_Float)

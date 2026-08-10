@@ -314,7 +314,7 @@ class TestSameCycleMultiAlloc:
         test_circular_buffer_wraparound.
         """
         fl = make_free_list(
-            num_phys_regs_per_class=[4, 16, 8, 8, 4, 2, 0]
+            num_phys_regs_per_class=[4, 16, 8, 8, 4, 2, 0, 8]
         )
         # depth[0] = 4; tail[0] starts at 4 (wraps to 0 modulo depth)
         # Alloc all 4 Int regs -- head wraps to 0 (4 % 4 = 0)
@@ -359,7 +359,7 @@ class TestSameCycleMultiAlloc:
         push (tail) and pop (head) paths.
         """
         fl = make_free_list(
-            num_phys_regs_per_class=[4, 16, 8, 8, 4, 2, 0],
+            num_phys_regs_per_class=[4, 16, 8, 8, 4, 2, 0, 8],
         )
         # depth[0] = 4; tail[0] starts at 4 (wraps to 0 modulo depth)
         assert fl.get_tail(0) == 4

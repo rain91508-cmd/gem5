@@ -119,7 +119,7 @@ def make_free_list(**kwargs):
         translated[param_map.get(k, k)] = v
 
     defaults = {
-        "cfg_num_phys_regs_per_class": [16, 16, 8, 8, 4, 2, 0],
+        "cfg_num_phys_regs_per_class": [16, 16, 8, 8, 4, 2, 0, 8],
         "cfg_max_threads": 1,
         "cfg_alloc_width": 16,
     }
@@ -145,8 +145,8 @@ def make_rename_map(**kwargs):
         translated[param_map.get(k, k)] = v
 
     defaults = {
-        "cfg_num_phys_regs_per_class": [16, 16, 8, 8, 4, 2, 0],
-        "cfg_num_arch_regs_per_class": [8, 8, 4, 4, 2, 1, 0],
+        "cfg_num_phys_regs_per_class": [16, 16, 8, 8, 4, 2, 0, 8],
+        "cfg_num_arch_regs_per_class": [8, 8, 4, 4, 2, 1, 0, 1],
         "cfg_max_threads": 1,
         "cfg_num_checkpoints": 8,
     }
@@ -174,8 +174,8 @@ def make_rename(**kwargs):
     defaults = {
         "cfg_rename_width": 8,
         "cfg_max_threads": 1,
-        "cfg_num_phys_regs_per_class": [16, 16, 8, 8, 4, 2, 0],
-        "cfg_num_arch_regs_per_class": [8, 8, 4, 4, 2, 1, 0],
+        "cfg_num_phys_regs_per_class": [16, 16, 8, 8, 4, 2, 0, 8],
+        "cfg_num_arch_regs_per_class": [8, 8, 4, 4, 2, 1, 0, 1],
     }
     defaults.update(translated)
     rename = RenameCL(**defaults)

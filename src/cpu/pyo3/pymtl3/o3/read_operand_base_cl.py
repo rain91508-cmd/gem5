@@ -30,6 +30,7 @@ from .interfaces.fu_complete_ifc import (
     WBInfo,
 )
 from .interfaces.fu_operand_ifc import FUOperandReq
+from .interfaces.types import REG_CLASS_FFLAGS
 from .params import O3Params as P
 
 
@@ -94,6 +95,12 @@ class ReadOperandBaseCL(Component):
         # //= wired to CSRFileCL.read inside IEWCL.
         # cl_check: allow=R29
         s.csr_read = CallerIfcCL(Type=int)
+        # D9: fflags_read — combinational read of the physical fflags SRAM
+        # (lives in CSRFileCL, 2R+2W). Used for REG_CLASS_FFLAGS sources
+        # (the appended implicit fflags source of FPU/fcsr-family ops).
+        # //= wired to CSRFileCL.fflags_read_0 inside IEWCL.
+        # cl_check: allow=R29
+        s.fflags_read = CallerIfcCL(Type=int)
 
         # --- Layer 1: fromIQ CalleeIfcCL ---
         # Buffers the IQ issue request. Committed to state_fromiq by
@@ -203,6 +210,18 @@ class ReadOperandBaseCL(Component):
             # R24: pre-allocate to max size (no dynamic append).
             operands = [None] * s.cfg_max_src_regs
             num_src = inst.numSrcRegs if inst else 0
+            if os.environ.get("BGE_DEBUG") and getattr(
+                inst, "category", ""
+            ) == "CSR":
+                _seq_d = getattr(inst, "seqnum", -1)
+                if _seq_d in (577, 663):
+                    print(
+                        f"[RO_CSR] seq={_seq_d} pc=0x{getattr(inst,'pc',0):x} "
+                        f"nsrc={num_src} "
+                        f"phys_src=[{','.join(f'P{p.flat_index}rc{p.reg_class}i{p.index}' for p in inst.phys_src_reg[:num_src])}] "
+                        f"phys_dst=[{','.join(f'P{p.flat_index}rc{p.reg_class}i{p.index}' for p in inst.phys_dest_reg[:getattr(inst,'numDestRegs',0)])}]",
+                        flush=True,
+                    )
             for s_idx in range(s.cfg_max_src_regs):
                 if s_idx >= num_src:
                     break
@@ -211,6 +230,13 @@ class ReadOperandBaseCL(Component):
                 bq_hit, bq_data = s.bypass_query(src_flat)
                 if bq_hit:
                     operands[s_idx] = bq_data
+                elif (
+                    getattr(src_phys_reg, "reg_class", 0) == REG_CLASS_FFLAGS
+                ):
+                    # D9: the fflags class's physical SRAM lives in
+                    # CSRFileCL (2R+2W), not PhysRegFileCL. Read the
+                    # 8-bit composite from the fflags read port.
+                    operands[s_idx] = s.fflags_read(src_flat)
                 else:
                     operands[s_idx] = s.rf_read(src_phys_reg)
                 if os.environ.get("BGE_DEBUG"):
@@ -263,7 +289,24 @@ class ReadOperandBaseCL(Component):
                         else int(inst.machInst)
                     )
                     _csr_num = (raw_mach >> 20) & 0xFFF
-                    inst.csr_val = s.csr_read(_tid, _csr_num)
+                    # D9: fcsr-family CSR ops (0x001/0x002/0x003) read the
+                    # renamed fflags phys value (operands[fflags_src] — the
+                    # appended implicit source) instead of the architectural
+                    # CSRFile read. This makes the older non-spec fsflags see
+                    # the latest spec value, eliminating the WAR-ordering
+                    # hazard that the non-renamed CSRFile location caused.
+                    if _csr_num in (0x001, 0x002, 0x003):
+                        _fflags_src_idx = inst.numSrcRegs - 1
+                        inst.csr_val = (
+                            operands[_fflags_src_idx]
+                            if (
+                                0 <= _fflags_src_idx
+                                and _fflags_src_idx < len(operands)
+                            )
+                            else 0
+                        )
+                    else:
+                        inst.csr_val = s.csr_read(_tid, _csr_num)
                     # Read privilege mode (MISCREG_PRV) for FUPool CSR
                     # legality check (RiscvISA.validate_csr_access_for_prv).
                     # MISCREG_PRV is stored at MISCREG_PRV_KEY, not key 1

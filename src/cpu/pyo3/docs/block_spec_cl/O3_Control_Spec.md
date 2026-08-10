@@ -133,6 +133,7 @@ The RenameMap maintains the arch→phys mapping for all renameable register clas
 | VecPred | `NumArchVecPredRegs` | `PhysRegIdWidth` | |
 | Matrix | `NumArchMatRegs` | `PhysRegIdWidth` | |
 | CC | `NumArchCCRegs` | `PhysRegIdWidth` | May be 0 (e.g., RISC-V) |
+| FFlags | `NumArchFFlagsRegs` (=1) | `PhysRegIdWidth` | 8-bit fcsr composite (frm[7:5]\|fflags[4:0]); ADR 0007 (D9) |
 | Misc | **none** | N/A | Fixed identity mapping; not stored in RenameMap |
 
 Three logical views of the mapping state exist:
@@ -153,6 +154,7 @@ The FreeList manages available physical registers as **per-class FIFO queues**:
 | VecPred | `NumPhysVecPredRegs` | |
 | Matrix | `NumPhysMatRegs` | |
 | CC | `NumPhysCCRegs` | |
+| FFlags | `NumPhysFFlagsRegs` (=64) | 2R+2W SRAM in CSRFileCL (ADR 0007 D9) |
 | Misc | N/A | Not in FreeList — fixed identity mapping |
 
 Each queue is a simple circular buffer with head/tail pointers. Allocation (`getReg`) pops from the head; reclamation (`addReg`) pushes to the tail. The queues are **per-class** — an integer destination can only allocate from the integer free list, never from float.

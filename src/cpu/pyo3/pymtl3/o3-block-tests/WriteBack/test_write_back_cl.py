@@ -1153,7 +1153,7 @@ class TestWritePortOverflowProtection:
         """
         dut = make_write_back(
             cfg_writeback_width=2,
-            cfg_write_ports_per_class=[1, 1, 0, 0, 0, 0, 0],
+            cfg_write_ports_per_class=[1, 1, 0, 0, 0, 0, 0, 0],
         )
         rf_calls = capture_rf_write(dut)
 
@@ -1173,7 +1173,7 @@ class TestWritePortOverflowProtection:
         """
         dut = make_write_back(
             cfg_writeback_width=2,
-            cfg_write_ports_per_class=[1, 1, 0, 0, 0, 0, 0],
+            cfg_write_ports_per_class=[1, 1, 0, 0, 0, 0, 0, 0],
         )
         rf_calls = capture_rf_write(dut)
 
@@ -1203,7 +1203,7 @@ class TestWritePortOverflowProtection:
         """
         dut = make_write_back(
             cfg_writeback_width=2,
-            cfg_write_ports_per_class=[1, 1, 0, 0, 0, 0, 0],
+            cfg_write_ports_per_class=[1, 1, 0, 0, 0, 0, 0, 0],
         )
 
         for i, idx in enumerate([5, 10]):
