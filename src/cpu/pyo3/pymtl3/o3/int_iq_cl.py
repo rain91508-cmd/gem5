@@ -59,10 +59,10 @@ class IntIQCL(Component):
         # per-cluster completion ops; bounded by 5 × IssueWidth for
         # cross-cluster broadcast fan-in to one cluster).
         cfg_max_pending_inserts=P.MaxWidth,  # dispatch width (ADR 0033 §2)
-        cfg_max_pending_add_consumers=P.MaxWidth
-        * P.MaxSrcRegs,  # ADR 0033 §11 OQ3
-        cfg_max_pending_increment_src_counts=P.MaxWidth
-        * P.MaxSrcRegs,  # §11 OQ3
+        cfg_max_pending_add_consumers=P.MaxWidth * P.MaxSrcRegs,
+        # ADR 0033 §11 OQ3: MaxWidth * MaxSrcRegs
+        # ADR 0027: per-source iq_set_dependency calls need MaxWidth * MaxSrcRegs
+        cfg_max_pending_increment_src_counts=P.MaxWidth * P.MaxSrcRegs,
         cfg_max_pending_fu_real_completes=P.IssueWidth,  # per-cycle completion width
         cfg_max_pending_fu_early_completes=P.IssueWidth,  # one early-ack per completion
         cfg_max_pending_fu_nacks=P.IssueWidth,  # one nack per early-acked producer
@@ -1279,12 +1279,14 @@ class IntIQCL(Component):
                     if 0 <= c_idx < s.cfg_iq_size:
                         entry = s.state_entries[c_idx]
                         if entry["valid"]:
-                            entry["pending_src_count"] += 1
-                            entry["producer_mask"] |= 1 << p_gid
-                            entry["producer_seqnums"][p_gid] = p_seq
-                            if entry["pending_src_count"] > 0:
-                                entry["all_srcs_ready"] = False
+                            if not (entry["producer_mask"] & (1 << p_gid)):
+                                entry["pending_src_count"] += 1
+                                entry["producer_mask"] |= 1 << p_gid
+                                entry["producer_seqnums"][p_gid] = p_seq
+                                if entry["pending_src_count"] > 0:
+                                    entry["all_srcs_ready"] = False
                 s.pending_increment_src_counts_count = 0
+
 
                 # --- 3c. Apply fu_real_complete deallocs (ADR 0033 §9, §10) ---
                 # Deallocate the producer's entry. The wakeup broadcast is

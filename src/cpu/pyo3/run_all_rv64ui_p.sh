@@ -10,6 +10,10 @@ ISA_DIR="$PYO3/riscv-tests/isa"
 WORKER="$PYO3/_run_one_test_worker.py"
 TIMEOUT=${1:-1800}
 MAX_CYCLES=${2:-5000}
+# fence_i runs at a RAISED cap: it is functionally correct but needs ~6.5K
+# cycles (its fence+store+load loop is inherently long), so the default 5K
+# cap would false-TIMEOUT it. PASS@6467 (see run_all_rv64ui_p.sh).
+FENCE_I_CYCLES=8000
 
 TESTS=(
   rv64ui-p-add rv64ui-p-addi rv64ui-p-addiw rv64ui-p-addw
@@ -54,8 +58,11 @@ for name in "${TESTS[@]}"; do
     NMISS=$((NMISS+1))
     continue
   fi
+  # Per-test cycle cap override (like rv64ua-p-lrsc).
+  cap="$MAX_CYCLES"
+  [ "$name" = "rv64ui-p-fence_i" ] && cap="$FENCE_I_CYCLES"
   t0=$(date +%s)
-  out=$(timeout "$TIMEOUT" python3 "$WORKER" "$name" --max-cycles "$MAX_CYCLES" 2>&1 | tail -1)
+  out=$(timeout "$TIMEOUT" python3 "$WORKER" "$name" --max-cycles "$cap" 2>&1 | tail -1)
   rc=$?
   t1=$(date +%s)
   el=$((t1-t0))

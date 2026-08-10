@@ -30,7 +30,7 @@ if _pymtl3_dir not in sys.path:
 # DynInstRename to a dict via to_dict(), losing any real object reference;
 # re-decoding here is the cleanest way to recover the executable inst.
 _pyisa_dir = os.path.join(
-    os.path.dirname(__file__), "..", "..", "util", "pyisa", "out"
+    os.path.dirname(__file__), "..", "pyisa", "out"
 )
 if _pyisa_dir not in sys.path:
     sys.path.insert(0, _pyisa_dir)
@@ -141,7 +141,7 @@ class DispatchCL(Component):
         #   to Scoreboard pending buffer (committed by Scoreboard.up_commit).
         # sb_get_producer(flat_index) -> int: reads producer_id for a source
         #   register (with same-cycle pending bypass in Scoreboard).
-        # iq_set_dependency(producer_global_id, consumer_global_id): sets
+        # iq_set_dependency(producer_global_id, consumer_global_id, src_idx): sets
         #   consumer_mask bit on producer's IQ entry AND increments the
         #   consumer's pending_src_count (handled inside IQ parent).
         s.sb_set_producer = CallerIfcCL(Type=object)
@@ -1027,6 +1027,12 @@ class DispatchCL(Component):
                                     distinct_producers_count
                                 ] = producer_gid
                                 distinct_producers_count += 1
+                            # ADR 0027: fire iq_set_dependency per-source with
+                            # src_idx so the IQ parent routes RS1->primary,
+                            # RS2->STD for store-type entries.
+                            s.iq_set_dependency(
+                                producer_gid, my_global_id, s_idx
+                            )
                             if os.environ.get("BGE_DEBUG") and src_flat == 214:
                                 print(
                                     f"[DSP_SHADOW] src=P{src_flat} producer_gid={producer_gid} "
@@ -1060,6 +1066,12 @@ class DispatchCL(Component):
                                     distinct_producers_count
                                 ] = producer_gid
                                 distinct_producers_count += 1
+                            # ADR 0027: fire iq_set_dependency per-source with
+                            # src_idx so the IQ parent routes RS1->primary,
+                            # RS2->STD for store-type entries.
+                            s.iq_set_dependency(
+                                producer_gid, my_global_id, s_idx
+                            )
 
                     # ADR 0033 §5 step 3: pending_src_count = count of distinct
                     # producers. NOTE: the IQ parent's iq_set_dependency also
@@ -1073,34 +1085,7 @@ class DispatchCL(Component):
                     # field equals distinct_producers_count for visibility.
                     iq_req.pending_src_count = distinct_producers_count
 
-                    # ADR 0033 §5 step 4 + §6: fire iq_set_dependency per
-                    # distinct producer (deduped). The IQ parent sets the
-                    # consumer_mask bit on the producer AND increments the
-                    # consumer's pending_src_count.
-                    # Iterate in deterministic first-seen order. iq_set_
-                    # dependency is order-independent (sets a consumer_mask
-                    # bit + increments a counter), so first-seen order is
-                    # functionally equivalent to sorted() but avoids a
-                    # non-HW-friendly sort (CL_MODELING_CHECKLIST R24).
-                    # R23/R_FV02 fix: indexed iteration over the fixed-size
-                    # distinct_producers array with count guard.
-                    for dpi in range(s.cfg_max_src_regs):
-                        if dpi >= distinct_producers_count:
-                            break
-                        producer_gid = distinct_producers[dpi]
-                        s.iq_set_dependency(producer_gid, my_global_id)
-                        if (
-                            os.environ.get("BGE_DEBUG")
-                            and iq_req.inst
-                            and hasattr(iq_req.inst, "seqnum")
-                            and iq_req.inst.seqnum == 1113
-                        ):
-                            print(
-                                f"[DSP_SETDEP] seq=1113 consumer_gid={my_global_id} "
-                                f"producer_gid={producer_gid} distinct={distinct_producers[:distinct_producers_count]} "
-                                f"pending_src_count={iq_req.pending_src_count}",
-                                flush=True,
-                            )
+                    # ADR 0027: iq_set_dependency fired per-source above
 
                     # ADR 0033 §5 step 5: setProducer on Scoreboard for each
                     # dest reg + record in shadow for same-cycle consumers.

@@ -12,7 +12,7 @@ ADR 0033 changes (supersedes ADR 0028):
   - fu_real_complete(cluster_id, iq_local_id)              (FU/LSQ → IQ deallocate)
   - fu_early_complete(cluster_id, iq_local_id)             (speculative ack)
   - fu_nack(cluster_id, iq_local_id)                       (undo speculative ack)
-  - iq_set_dependency(producer_global_id, consumer_global_id)  (Dispatch → IQ)
+  - iq_set_dependency(producer_global_id, consumer_global_id, src_idx)  (Dispatch → IQ)
 - Internal fanout: each cluster's broadcast_wakeup (CallerIfcCL) is wired to
   parent _wb_wakeup_agg (CalleeIfcCL); @update_once fans out to all 5 clusters'
   wb_wakeup. Same pattern for broadcast_nack → wb_nack.
@@ -318,15 +318,19 @@ class IQCL(Component):
 
         # -------------------------------------------------------------------
         # Layer 1: iq_set_dependency CalleeIfcCL (ADR 0033 §3, §4, §11)
-        # Signature: iq_set_dependency(producer_global_id, consumer_global_id) -> None
+        # Signature: iq_set_dependency(producer_global_id, consumer_global_id, src_idx) -> None
+        #
+        # ADR 0027 STA/STD source dependency split: for store-type entries
+        # (STA/AMO/SC) with src_idx == 1 (RS2 = store data), redirect
+        # add_consumer + increment_src_count to the paired STD entry. The
+        # primary only needs RS1 (base address) for AddressCalcFU; RS2 data
+        # is delivered to the LSQ separately by the STD path. This allows
+        # STA and STD to issue independently (STA when RS1 ready, STD when
+        # RS2 ready).
+        #
         # Resolves producer's cluster from global_id range, computes local_idx,
-        # routes to cluster's add_consumer(producer_local_idx, consumer_global_id).
-        # ALSO resolves consumer's cluster from global_id range, computes
-        # consumer_local_idx, routes to cluster's increment_src_count. This
-        # counter increment is required because Dispatch cannot know the
-        # consumer's local index until iq_dispatch returns it (chicken-and-egg
-        # with same-cycle shadow producers). The counter is initialized to 0
-        # on the IQDispatchReq and incremented here for each distinct producer.
+        # routes to cluster's add_consumer(producer_local_idx, target_consumer_gid).
+        # ALSO resolves consumer's cluster, routes to increment_src_count.
         #
         # Seqnum-based stale-wakeup filtering: the producer's seqnum is looked
         # up from the producer cluster's state (state_entries if committed, or
@@ -334,43 +338,97 @@ class IQCL(Component):
         # increment_src_count so the consumer can filter stale wakeups from
         # recycled producer slots (same gid, different instruction).
         # -------------------------------------------------------------------
-        def _iq_set_dependency_method(producer_global_id, consumer_global_id):
-            # Producer: set bit in consumer_mask
+        def _iq_set_dependency_method(
+            producer_global_id, consumer_global_id, src_idx=0
+        ):
+            # Producer: set bit in consumer_mask. The routing (src_idx)
+            # determines which consumer entry receives the dependency:
+            # src_idx=0 (RS1) -> primary (STA/AMO/SC), src_idx=1 (RS2) ->
+            # paired STD. This lets STA/STD issue independently.
             producer_cluster, producer_local_idx = _resolve_producer_cluster(
                 producer_global_id
             )
             producer_seqnum = 0
-            # ADR 0034 lost-wakeup fix: track whether the producer is still
-            # in flight (valid in state_entries or pending_inserts). If the
-            # producer has already deallocated (completed in a previous
-            # cycle), add_consumer is a no-op (section 3b checks valid=False)
-            # and no fu_real_complete wakeup will ever fire for it. In that
-            # case we MUST NOT call increment_src_count on the consumer —
-            # otherwise pending_src_count is set to 1 with no wakeup to
-            # decrement it, causing a permanent lost-wakeup deadlock.
-            # The consumer's src_ready was already set by _init_entry's
-            # scoreboard check (which queries the scoreboard at insert time
-            # and marks the source ready if the producer has completed).
             producer_in_flight = False
+            # Resolve consumer and apply routing (target consumer entry)
+            consumer_cluster, consumer_local_idx = _resolve_producer_cluster(
+                consumer_global_id
+            )
+            target_consumer_local_idx = consumer_local_idx
+            target_consumer_global_id = consumer_global_id
+            dual_register_std = False
+            dual_std_local_idx = -1
+            dual_std_global_id = -1
+            if (
+                src_idx == 1
+                and P.Cluster_Base_Mem <= consumer_global_id < P.Cluster_Base_Branch
+            ):
+                c_entry = s.mem_iq.state_entries[consumer_local_idx]
+                if c_entry["valid"]:
+                    c_uop = c_entry.get("uop_type")
+                    if c_uop == "STA":
+                        std_idx = c_entry["paired_idx"]
+                        if 0 <= std_idx < s.mem_iq.cfg_iq_size:
+                            target_consumer_local_idx = std_idx
+                            target_consumer_global_id = (
+                                s.mem_iq.cfg_cluster_base + std_idx
+                            )
+                    elif c_uop in ("AMO", "SC"):
+                        std_idx = c_entry["paired_idx"]
+                        if 0 <= std_idx < s.mem_iq.cfg_iq_size:
+                            dual_register_std = True
+                            dual_std_local_idx = std_idx
+                            dual_std_global_id = (
+                                s.mem_iq.cfg_cluster_base + std_idx
+                            )
+                else:
+                    # Same-cycle dispatch: look up paired STD from pending_inserts
+                    for pit_i in range(s.mem_iq.cfg_max_pending_inserts):
+                        if pit_i >= s.mem_iq.pending_inserts_count:
+                            break
+                        pit = s.mem_iq.pending_inserts[pit_i]
+                        pidx, sidx, preq = pit[0], pit[1], pit[-1]
+                        if pidx == consumer_local_idx and sidx >= 0:
+                            if getattr(preq, "is_store", False):
+                                is_amo = getattr(preq, "is_load", False)
+                                is_sc = getattr(preq, "is_sc", False)
+                                if is_amo or is_sc:
+                                    dual_register_std = True
+                                    dual_std_local_idx = sidx
+                                    dual_std_global_id = (
+                                        s.mem_iq.cfg_cluster_base + sidx
+                                    )
+                                else:
+                                    target_consumer_local_idx = sidx
+                                    target_consumer_global_id = (
+                                        s.mem_iq.cfg_cluster_base + sidx
+                                    )
+                            break
+            # Register consumer on producer (set consumer_mask bit)
             if (
                 producer_cluster is not None
                 and 0 <= producer_local_idx < producer_cluster.cfg_iq_size
             ):
                 producer_cluster.add_consumer(
-                    producer_local_idx, consumer_global_id
+                    producer_local_idx, target_consumer_global_id
                 )
+                if dual_register_std:
+                    producer_cluster.add_consumer(
+                        producer_local_idx, dual_std_global_id
+                    )
                 # Look up producer's seqnum for stale-wakeup filtering.
-                # The entry is either committed (state_entries) or in
-                # pending_inserts (same-cycle dispatch, not yet committed).
                 p_entry = producer_cluster.state_entries[producer_local_idx]
                 if p_entry["valid"]:
                     producer_seqnum = p_entry["seqnum"]
                     producer_in_flight = True
                 else:
                     # Check pending_inserts (same-cycle dispatch).
-                    # IntIQ format: list of (idx, req)
-                    # MemIQ format: list of (primary_idx, secondary_idx, req)
-                    for pit in producer_cluster.pending_inserts:
+                    for pit_i in range(
+                        producer_cluster.cfg_max_pending_inserts
+                    ):
+                        if pit_i >= producer_cluster.pending_inserts_count:
+                            break
+                        pit = producer_cluster.pending_inserts[pit_i]
                         pidx = pit[0]
                         if pidx == producer_local_idx:
                             preq = pit[-1]  # req is last element
@@ -380,25 +438,25 @@ class IQCL(Component):
                                 producer_seqnum = preq.inst.seqnum
                             producer_in_flight = True
                             break
-            # Consumer: increment pending_src_count AND set producer_mask bit
-            # AND record producer_seqnum for stale-wakeup filtering.
-            # Skip increment_src_count if the producer has already deallocated
-            # (lost-wakeup fix above). The consumer's src_ready/all_srcs_ready
-            # was already set by _init_entry's scoreboard check.
+            # Consumer: increment pending_src_count
             if producer_in_flight:
-                consumer_cluster, consumer_local_idx = (
-                    _resolve_producer_cluster(consumer_global_id)
-                )
                 if (
                     consumer_cluster is not None
-                    and 0 <= consumer_local_idx < consumer_cluster.cfg_iq_size
+                    and 0 <= target_consumer_local_idx
+                    < consumer_cluster.cfg_iq_size
                 ):
                     consumer_cluster.increment_src_count(
-                        consumer_local_idx,
+                        target_consumer_local_idx,
                         producer_global_id,
                         producer_seqnum,
                     )
-
+                    if dual_register_std and 0 <= dual_std_local_idx < consumer_cluster.cfg_iq_size:
+                        consumer_cluster.increment_src_count(
+                            dual_std_local_idx,
+                            producer_global_id,
+                            producer_seqnum,
+                        )
+    
         def _iq_set_dependency_rdy():
             return True
 

@@ -106,10 +106,11 @@ def _make_dispatch_adr0033(**kwargs):
     dut.sb_get_producer.method = _sb_get_producer_method
     dut.sb_get_producer.rdy = lambda: True
 
-    # Mock iq_set_dependency (capture calls)
+    # Mock iq_set_dependency (capture calls). ADR 0027: now takes src_idx
+    # as a 3rd arg (per-source routing for STA/STD source dependency split).
     _iq_set_dependency_calls = []
-    def _iq_set_dependency_method(producer_global_id, consumer_global_id):
-        _iq_set_dependency_calls.append((producer_global_id, consumer_global_id))
+    def _iq_set_dependency_method(producer_global_id, consumer_global_id, src_idx=0):
+        _iq_set_dependency_calls.append((producer_global_id, consumer_global_id, src_idx))
     dut.iq_set_dependency.method = _iq_set_dependency_method
     dut.iq_set_dependency.rdy = lambda: True
 
@@ -267,8 +268,8 @@ class TestIQSetDependency:
         )
         dut.rename_to_iew(_make_rename_req([inst]))
         dut.sim_tick()
-        assert (7, 3) in dut._test_iq_set_dependency_calls, \
-            f"Expected iq_set_dependency(7, 3); got {dut._test_iq_set_dependency_calls}"
+        assert (7, 3, 0) in dut._test_iq_set_dependency_calls, \
+            f"Expected iq_set_dependency(7, 3, 0); got {dut._test_iq_set_dependency_calls}"
 
     def test_no_set_dependency_for_ready_source(self):
         """Ready source → no iq_set_dependency call."""
@@ -302,8 +303,8 @@ class TestIQSetDependency:
         )
         dut.rename_to_iew(_make_rename_req([inst]))
         dut.sim_tick()
-        assert (7, 3) in dut._test_iq_set_dependency_calls
-        assert (9, 3) in dut._test_iq_set_dependency_calls
+        assert (7, 3, 0) in dut._test_iq_set_dependency_calls
+        assert (9, 3, 1) in dut._test_iq_set_dependency_calls
 
 
 # ---------------------------------------------------------------------------
@@ -331,10 +332,13 @@ class TestProducerDedup:
         )
         dut.rename_to_iew(_make_rename_req([inst]))
         dut.sim_tick()
-        # Only ONE iq_set_dependency call (deduped)
+        # ADR 0027: per-source calls → 2 calls (src_idx=0 and src_idx=1).
+        # Dedup is now handled by the IQ's per-entry producer_mask guard.
         producer_7_calls = [c for c in dut._test_iq_set_dependency_calls if c[0] == 7]
-        assert len(producer_7_calls) == 1, \
-            f"Expected 1 call for producer 7 (deduped); got {producer_7_calls}"
+        assert len(producer_7_calls) == 2, \
+            f"Expected 2 per-source calls for producer 7; got {producer_7_calls}"
+        assert (7, 3, 0) in producer_7_calls
+        assert (7, 3, 1) in producer_7_calls
 
 
 # ---------------------------------------------------------------------------
@@ -370,10 +374,10 @@ class TestIntraBatchShadow:
         dut.sim_tick()
         # C's source R20 should be resolved via shadow → producer gid=0 (D)
         # NOT via sb_get_producer (which would return 99)
-        assert (0, 1) in dut._test_iq_set_dependency_calls, \
-            f"Expected iq_set_dependency(0, 1) via shadow; got {dut._test_iq_set_dependency_calls}"
+        assert (0, 1, 0) in dut._test_iq_set_dependency_calls, \
+            f"Expected iq_set_dependency(0, 1, 0) via shadow; got {dut._test_iq_set_dependency_calls}"
         # The stale sb_get_producer value (99) should NOT appear
-        assert (99, 1) not in dut._test_iq_set_dependency_calls, \
+        assert (99, 1, 0) not in dut._test_iq_set_dependency_calls, \
             "Shadow should override stale sb_get_producer value"
 
     def test_shadow_populated_by_each_dest_reg(self):
@@ -395,11 +399,13 @@ class TestIntraBatchShadow:
         )
         dut.rename_to_iew(_make_rename_req([inst_d, inst_c]))
         dut.sim_tick()
-        # Both R21 and R22 should resolve to gid=0 via shadow
-        # Dedup: same producer → only 1 iq_set_dependency call
+        # Both R21 and R22 should resolve to gid=0 via shadow.
+        # ADR 0027: per-source calls → 2 calls (src_idx=0 and src_idx=1).
         producer_0_calls = [c for c in dut._test_iq_set_dependency_calls if c[0] == 0]
-        assert len(producer_0_calls) == 1, \
-            f"Expected 1 call for producer 0 (deduped via shadow); got {producer_0_calls}"
+        assert len(producer_0_calls) == 2, \
+            f"Expected 2 per-source calls for producer 0; got {producer_0_calls}"
+        assert (0, 1, 0) in producer_0_calls
+        assert (0, 1, 1) in producer_0_calls
 
 
 # ---------------------------------------------------------------------------

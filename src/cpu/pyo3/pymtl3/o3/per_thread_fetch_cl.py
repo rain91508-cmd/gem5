@@ -40,7 +40,7 @@ from pymtl3 import *
 # Path setup: pyisa
 # ---------------------------------------------------------------------------
 _pyisa_dir = os.path.join(
-    os.path.dirname(__file__), "..", "..", "util", "pyisa", "out"
+    os.path.dirname(__file__), "..", "pyisa", "out"
 )
 if _pyisa_dir not in sys.path:
     sys.path.insert(0, _pyisa_dir)

@@ -287,6 +287,20 @@ class MemIQCL(Component):
             for s_idx in range(s.cfg_max_src_regs):
                 if s_idx >= req.num_src_regs:
                     break
+                # ADR 0027: source filtering. STA primary only needs RS1
+                # (source 0, base address) for AddressCalcFU. STD only needs
+                # RS2 (source 1, store data) for LSQ delivery. AMO/SC primary
+                # needs ALL sources (FUPool's LsuAtomicOperands). Non-tracked
+                # sources are set ready=True (don't care).
+                if uop_type == "STA":
+                    _track = s_idx == 0
+                elif uop_type == "STD":
+                    _track = s_idx == 1
+                else:
+                    _track = True
+                if not _track:
+                    entry["src_ready"][s_idx] = True
+                    continue
                 src_ready = (
                     bool(req.ready_src_idx[s_idx])
                     if s_idx < len(req.ready_src_idx)
@@ -1247,25 +1261,12 @@ class MemIQCL(Component):
                     if 0 <= c_idx < s.cfg_iq_size:
                         entry = s.state_entries[c_idx]
                         if entry["valid"]:
-                            entry["pending_src_count"] += 1
-                            entry["producer_mask"] |= 1 << p_gid
-                            entry["producer_seqnums"][p_gid] = p_seq
-                            if entry["pending_src_count"] > 0:
-                                entry["all_srcs_ready"] = False
-                            # STA→STD propagation: also increment paired STD.
-                            # rv64ua: AMO/SC primaries propagate the same way.
-                            if entry["uop_type"] in ("STA", "AMO", "SC"):
-                                p_idx = entry["paired_idx"]
-                                if 0 <= p_idx < s.cfg_iq_size:
-                                    p_entry = s.state_entries[p_idx]
-                                    if p_entry["valid"]:
-                                        p_entry["pending_src_count"] += 1
-                                        p_entry["producer_mask"] |= 1 << p_gid
-                                        p_entry["producer_seqnums"][
-                                            p_gid
-                                        ] = p_seq
-                                        if p_entry["pending_src_count"] > 0:
-                                            p_entry["all_srcs_ready"] = False
+                            if not (entry["producer_mask"] & (1 << p_gid)):
+                                entry["pending_src_count"] += 1
+                                entry["producer_mask"] |= 1 << p_gid
+                                entry["producer_seqnums"][p_gid] = p_seq
+                                if entry["pending_src_count"] > 0:
+                                    entry["all_srcs_ready"] = False
                 s.pending_increment_src_counts_count = 0
 
                 # --- 3c. Apply fu_real_complete deallocs (ADR 0033 §9, §10) ---
@@ -1347,22 +1348,7 @@ class MemIQCL(Component):
                                 if entry["pending_src_count"] == 0:
                                     if not entry["issued"]:
                                         entry["all_srcs_ready"] = True
-                            # STA→STD propagation: also decrement paired STD.
-                            # rv64ua: AMO/SC primaries propagate the same way.
-                            if entry["uop_type"] in ("STA", "AMO", "SC"):
-                                p_idx = entry["paired_idx"]
-                                if 0 <= p_idx < s.cfg_iq_size:
-                                    p_entry = s.state_entries[p_idx]
-                                    if (
-                                        p_entry["valid"]
-                                        and p_entry["pending_src_count"] > 0
-                                    ):
-                                        p_entry["pending_src_count"] -= 1
-                                        if p_entry["pending_src_count"] == 0:
-                                            if not p_entry["issued"]:
-                                                p_entry["all_srcs_ready"] = (
-                                                    True
-                                                )
+                            # ADR 0027: STA->STD propagation removed.
                 s.pending_wakeups_count = 0
 
                 # --- 3e. Apply fu_early_complete (ADR 0033 §12) ---
@@ -1434,19 +1420,7 @@ class MemIQCL(Component):
                             entry["pending_src_count"] += 1
                             if entry["all_srcs_ready"] and not entry["issued"]:
                                 entry["all_srcs_ready"] = False
-                            # STA→STD propagation: also increment paired STD.
-                            # rv64ua: AMO/SC primaries propagate the same way.
-                            if entry["uop_type"] in ("STA", "AMO", "SC"):
-                                p_idx = entry["paired_idx"]
-                                if 0 <= p_idx < s.cfg_iq_size:
-                                    p_entry = s.state_entries[p_idx]
-                                    if p_entry["valid"]:
-                                        p_entry["pending_src_count"] += 1
-                                        if (
-                                            p_entry["all_srcs_ready"]
-                                            and not p_entry["issued"]
-                                        ):
-                                            p_entry["all_srcs_ready"] = False
+                            # ADR 0027: STA->STD nack propagation removed.
                 s.pending_nacks_count = 0
 
                 # --- 4. Non-spec release (stub — MemIQ non-spec don't route) ---
