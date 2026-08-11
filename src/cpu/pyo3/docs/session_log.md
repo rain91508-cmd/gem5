@@ -9,6 +9,18 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-10 (cont): **FP ROUND 2 COMPLETE — 23/23 rv64uf/ud-p-* PASS.**
+  R2-C MERGED + COMMITTED (`6ad1a39e75`): fcvt/fclass correctness (RTZ int
+  conversions, NaN canonicalization, D8 read-side unbox, fcvt_d_s result
+  width) + 2 fu_pool D8-defect fixes. Full arc `9debb2ddf9` → `6ad1a39e75`.
+  Re-verified 2026-08-10 det=1 seed=0: 23/23 PASS (uf 11/11, ud 12/12).
+  rv64ui/um/uc regression green. Block-test status re-audited same day:
+  2119/2164 pass, 45 fails = 36 pre-existing (BAC 1, Fetch 1, SQStore 2,
+  LSQParent 32) + 9 FP/D4-introduced (FUPool 1 + LQCore 4 D4
+  `fu_early_complete` 3-tuple; IEW 4 D8 NaN-box ×2 + sret fault_type ×2).
+  New task: fix all 45 block-test failures + ma_data — stale tests updated
+  to reflect D4/FP changes, pre-existing root causes analyzed.
+
 - 2026-08-10 (cont): **R2-A+B MERGED + COMMITTED (332863f352) — fadd/fmadd/
   fdiv/fmin ×2 all PASS.** The exact-Fraction IEEE cores (`_ieee_round`,
   `_arith2_bits`, `_sqrt_bits`, `_fma_bits` single-fused-rounding,
@@ -24,7 +36,7 @@ Original status.md header (at time of split):
   dispatched.** All 3 returned validated: (R2-A) arith FPU compute never sets
   IEEE flags + fsqrt negative crash → extend fp.py exact-Fraction helpers
   (100k-fuzz 0 mismatches); (R2-B) fmin Python-min §8.4 violations → bit-level
-  f32/f64/f16 min/max (22/22 Spike gold); (R2-C) fcvt/fclass 4 bugs → 
+  f32/f64/f16 min/max (22/22 Spike gold); (R2-C) fcvt/fclass 4 bugs →
   f_to_int_rtz + float_to_bits_cvt helpers + decoder.isa rewrite + 2 fu_pool_cl
   D8-defect fixes (all 4 tests PASS in copy). Grill: no IEEE lib usable (none
   installed; extend in-repo pattern); A+B one mechanism; C one mechanism

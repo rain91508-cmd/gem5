@@ -36,17 +36,16 @@ fp-fcmp, fp-ldst, fp-move.)**)
 
 ## Current Focus
 
-**FP (rv64uf-p-* / rv64ud-p-*) — COMPLETE (2026-08-10).** All 23/23
-rv64uf/ud-p-* tests PASS (det=1, seed=0, max-cycles 5000), committed across
-`9debb2ddf9` → `6ad1a39e75`. Full FP feature set: IEEE-754 arithmetic +
-flag completeness, fmin/fmax bit-level, fcvt/fclass (RTZ int conversions),
-fma, sqrt, div, NaN-boxing, fflags as a renamable register, FP load/store,
-move/recoding. rv64ui/um/uc regression green. Remaining known (out of FP
-scope): 9 block-test failures introduced by FP/D4 work (4 IEW stale D8
-NaN-box / sret fault_type expectations + 5 D4 `fu_early_complete` 2-tuple
-vs 3-tuple), 36 pre-existing block-test failures, rv64mi-p-csr, Zfa
-fminm/fmaxm/fcvtmod (untested follow-ups), dynamic frm rounding mode
-(rtz-only).
+**Fix all 45 block-test failures + rv64ui-p-ma_data (2026-08-10).** From the
+re-audit: 9 are FP/D4-introduced stale test expectations (FUPool 1 + LQCore 4
+D4 `fu_early_complete` 3-tuple `(cluster_id, iq_local_id, seqnum)`; IEW 4 D8
+NaN-box ×2 + sret fault_type ×2) — these are test-update fixes reflecting the
+D4/FP changes. 36 are pre-existing (BAC 1, Fetch 1, SQStore 2, LSQParent 32
+— ~11 ADR0033 force-ack + ~21 split-load/store fragment `entry["split"]`),
+each needs root-cause analysis first (spec vs code). `ma_data` is a
+non-canonical extra test that fails at baseline too (exit=185). Two-phase
+analyze→implement with grill gate per pyo3-debug skill. Block-test re-audit
+recorded in `session_log.md` 2026-08-10 entry; full numbers in Test Status.
 
 ## Test Status
 
