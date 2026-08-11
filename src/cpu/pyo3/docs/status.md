@@ -35,16 +35,19 @@ fp-fcmp, fp-ldst, fp-move.)**)
 
 ## Current Focus
 
-**All block-test failures + ma_data FIXED (2026-08-11) — COMPLETE.** Commit
-`658e19ed4d`: 27 stale-test fixes (D4 `fu_early_complete` 3-tuple; IEW
-NaN-box/PRV-key; LSQParent dispatch-tick stimulus + D4 asserts + SC-fail
-expectations; BAC/Fetch/SQStore + 3 block-spec updates) + 2 model fixes
-(sq_store forward byte-select per LSQ spec §3.3; lq_core cancel-at-stall —
-the ma_data load-to-use race, a D4-incomplete-fix extension). Block tests:
-**0 failures across all 29 dirs** (FUPool 51, LQCore 116, LSQParent 265, IEW
-112, BAC 96, Fetch 97, SQStore 117). rv64ui 51/51 (ma_data now canonical),
-um/uc 14/14, ua 19/19, uf/ud 23/23. Plan-set:
-`docs/superpowers/plans/2026-08-10-plan-set-block-test-failures.md`.
+**cl_check --fv-strict cleanup for all CL models (2026-08-11).** Goal: clear
+every `cl_checker --fv-strict` violation across `src/cpu/pyo3/pymtl3/o3/*_cl.py`
+— fix properly (no workaround); a waiver needs explicit user permission.
+Baseline (det=1, canonical): **178 errors + 59 warnings across 19 files**
+(R15 81 in lsq_parent, R_FV02 23, R20 15, R24 14, R26 13, R_FV04 9, R17 9,
+R_FV08 4, R_VAR 4, R_FV12 3, R23 3 + warnings R30 24, R32 25, R33 4, R14 3,
+R29 2, R28 1). Prior precedent: `rob_cl`/`commit_cl` carry documented
+`# cl_check: allow` waivers (0001-rob-commit-cl-implementation §7, §9.4).
+Under the analyze→grill→implement workflow: Phase 1 analyzers per problem
+cluster (lvq-parent-R15, iq-ifc, rob-sre, rename-sre, iq-r20, store-set-r20,
+view-r20, sq-store-r17, csr-fp, fv02-loop-bounds, fv04-comp, fv08-ff-pure,
+fv12-init, lsq-parent-misc, misc-warn). Grill gate = user decides fix-vs-waiver
+per cluster. No implementation before consensus.
 
 ## Test Status
 
