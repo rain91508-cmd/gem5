@@ -198,11 +198,18 @@ def _fp_inst_result_is_32bit(inst):
     converters whose class names do NOT end in `_s` but still write a single:
     fmv.w.x and the fcvt.s.* family (fcvt_s_w, fcvt_s_l, fcvt_s_wu, ...).
     The dest register class (float vs int) is checked at the call site.
+
+    R2-C: fcvt result width is derived from the DEST format (the token right
+    after `fcvt_`), NOT the trailing class suffix — fcvt_d_s has class name
+    ending `_s` but produces a 64-bit double, and the old suffix check
+    NaN-boxed (clobbered) its 64-bit result. Only a `s` DEST is 32-bit.
     """
+    mnem = getattr(inst, "mnemonic", "")
+    if mnem.startswith("fcvt_"):
+        return mnem.split("_", 2)[1] == "s"
     if type(inst).__name__.endswith("_s"):
         return True
-    mnem = getattr(inst, "mnemonic", "")
-    return mnem == "fmv_w_x" or mnem.startswith("fcvt_s_")
+    return mnem == "fmv_w_x"
 
 
 def _nan_box_fp_operand(val, is_32bit, seq=None):
@@ -1153,8 +1160,15 @@ class FUPoolCL(Component):
                     ),
                 )
             elif category == "FPU_FLOAT_TO_INT":
+                # D8 read-side contract (R2-C): fcvt.w.s / fclass.s etc. read
+                # a 32-bit single NaN-boxed in the 64-bit reg -> unbox so the
+                # compute body's bits_to_float32(Fs1_bits) never sees a 64-bit
+                # value (struct 'I' format crash) and honors the canonical-qNaN
+                # rule on a non-0xffffffff box.
                 return FpuFloatToIntOperands(
-                    src_val_0=od[0] if len(od) > 0 else 0,
+                    src_val_0=_nan_box_fp_operand(
+                        od[0] if len(od) > 0 else 0, _fp_inst_reads_32bit(inst)
+                    ),
                 )
             elif category == "FPU_INT_TO_FLOAT":
                 return FpuIntToFloatOperands(

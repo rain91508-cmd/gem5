@@ -12132,7 +12132,7 @@ def decode_numSrcRegs(machInst, rv_type=1):
                 elif CONV_SGN(machInst) == 2:
                     if RVTYPE(machInst) == 1:
                         
-                        return 2
+                        return 1
                         
                     else:
                         return 0
@@ -21502,7 +21502,7 @@ def decode_srcRegIdx(machInst, rv_type=1):
                 elif CONV_SGN(machInst) == 2:
                     if RVTYPE(machInst) == 1:
                         
-                        return [(RD(machInst), 0), (FS1(machInst), 1)]
+                        return [(FS1(machInst), 1)]
                         
                     else:
                         return []

@@ -1672,3 +1672,78 @@ _F16_FMT = {
     "bits_to_fraction": _f16_bits_to_fraction,
     "max_finite_bits": 0x7BFF,
 }
+
+
+# ---------------------------------------------------------------------------
+# R2-C (2026-08-10): fcvt float<->int and float<->float conversion helpers.
+# Authorized mechanism — plan-set R2-C; validated against Spike gold.
+# ---------------------------------------------------------------------------
+
+def f_to_int_rtz(fs, is_signed, nbits, sext_result):
+    """RISC-V fcvt float->int, round-towards-zero (§11.6) -> (int, flags).
+
+    RTZ rounding via ``math.trunc``. NaN/+-Inf -> NV + saturation
+    (+->pos_max, -->neg_min for signed, 0 for unsigned-negative). NV is judged
+    on the ROUNDED integer (the truncated value out of the destination range).
+    NX is raised ONLY when the truncated value is in range AND inexact. For
+    RV64 ``.w/.wu`` (sext_result=True), the nbits-bit two's-complement pattern
+    is sign-extended to XLEN (BOTH signed and unsigned — Spike gold, e.g.
+    fcvt.wu.s 3e9 -> 0xffffffffb2d05e00).
+
+    Args:
+        fs: Python float value to convert.
+        is_signed: True for signed (w/l), False for unsigned (wu/lu).
+        nbits: destination integer width (32 for .w/.wu, 64 for .l/.lu).
+        sext_result: True to sign-extend the nbits pattern to XLEN.
+
+    Returns:
+        (int, flags) — the converted integer (bits) and the IEEE-754
+        exception-flag bits for the fflags chain.
+    """
+    if is_signed:
+        pos_max = (1 << (nbits - 1)) - 1
+        neg_min = -(1 << (nbits - 1))
+    else:
+        pos_max = (1 << nbits) - 1
+        neg_min = 0
+    if math.isnan(fs) or math.isinf(fs):
+        flags = FFLAG_NV
+        if fs < 0:
+            result = neg_min if is_signed else 0
+        else:
+            result = pos_max
+    else:
+        result = math.trunc(fs)  # RTZ
+        if result < neg_min or result > pos_max:
+            flags = FFLAG_NV
+            result = pos_max if result > pos_max else neg_min
+        else:
+            flags = FFLAG_NX if float(result) != fs else 0
+    if sext_result:
+        mask = (1 << nbits) - 1
+        result &= mask
+        if result & (1 << (nbits - 1)):
+            result |= ~mask
+    return (result, flags)
+
+
+def float_to_bits_cvt(fs, dest_sew):
+    """RISC-V fcvt float->float: convert a Python float to dest-format bits.
+
+    A NaN input yields the IEEE DEFAULT NaN of the destination format
+    (0x7FC00000 / 0x7FF8000000000000 / 0x7E00 for s/d/h — Spike gold:
+    fcvt.s.d of a non-canonical NaN -> 0x7fc00000, fcvt.d.s -> 0x7ff8...
+    canonical). Finite values convert normally (RNE via the struct
+    round-trip, matching the reference ``float32_to_bits`` etc.).
+    """
+    if math.isnan(fs):
+        if dest_sew == 16:
+            return defaultNaNF16UI
+        if dest_sew == 32:
+            return defaultNaNF32UI
+        return defaultNaNF64UI
+    if dest_sew == 16:
+        return float16_to_bits(fs)
+    if dest_sew == 32:
+        return float32_to_bits(fs)
+    return float64_to_bits(fs)

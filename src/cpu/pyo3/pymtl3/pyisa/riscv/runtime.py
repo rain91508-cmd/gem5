@@ -104,6 +104,8 @@ from .fp import (
     float32_to_bits,
     float64_to_bits,
     float_to_bits,
+    f_to_int_rtz,
+    float_to_bits_cvt,
     freg,
     i32_to_f16,
     i32_to_f32,

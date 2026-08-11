@@ -2581,11 +2581,11 @@ decode QUADRANT default Unknown::unknown() {
                 0x20: decode CONV_SGN {
                     0x1: fcvt_s_d({{
                         fs1 = bits_to_float64(Fs1_bits)
-                        Fd_bits = float32_to_bits(float(fs1))
+                        Fd_bits = float_to_bits_cvt(fs1, 32)
                     }}, FloatCvtOp);
                     0x2: fcvt_s_h({{
                         fs1 = bits_to_float16(Fs1_bits)
-                        Fd_bits = float32_to_bits(float(fs1))
+                        Fd_bits = float_to_bits_cvt(fs1, 32)
                     }}, FloatCvtOp);
                     0x4: fround_s({{
                         import math
@@ -2611,11 +2611,11 @@ decode QUADRANT default Unknown::unknown() {
                 0x21: decode CONV_SGN {
                     0x0: fcvt_d_s({{
                         fs1 = bits_to_float32(Fs1_bits)
-                        Fd_bits = float64_to_bits(float(fs1))
+                        Fd_bits = float_to_bits_cvt(fs1, 64)
                     }}, FloatCvtOp);
                     0x2: fcvt_d_h({{
                         fs1 = bits_to_float16(Fs1_bits)
-                        Fd_bits = float64_to_bits(float(fs1))
+                        Fd_bits = float_to_bits_cvt(fs1, 64)
                     }}, FloatCvtOp);
                     0x4: fround_d({{
                         import math
@@ -2641,11 +2641,11 @@ decode QUADRANT default Unknown::unknown() {
                 0x22: decode CONV_SGN {
                     0x0: fcvt_h_s({{
                         fs1 = bits_to_float32(Fs1_bits)
-                        Fd_bits = float16_to_bits(fs1)
+                        Fd_bits = float_to_bits_cvt(fs1, 16)
                     }}, FloatCvtOp);
                     0x1: fcvt_h_d({{
                         fs1 = bits_to_float64(Fs1_bits)
-                        Fd_bits = float16_to_bits(fs1)
+                        Fd_bits = float_to_bits_cvt(fs1, 16)
                     }}, FloatCvtOp);
                     0x4: fround_h({{
                         import math
@@ -2868,166 +2868,96 @@ decode QUADRANT default Unknown::unknown() {
                 0x60: decode CONV_SGN {
                     0x0: fcvt_w_s({{
                         fs1 = bits_to_float32(Fs1_bits)
-                        if fs1 != fs1:
-                            Rd = 0x7FFFFFFF
-                        elif fs1 > 0x7FFFFFFF:
-                            Rd = 0x7FFFFFFF
-                        elif fs1 < -0x80000000:
-                            Rd = 0x7FFFFFFF
-                        else:
-                            Rd = int(fs1) & 0xFFFFFFFF
-                            if fs1 >= 0:
-                                Rd = int(fs1)
-                            else:
-                                Rd = int(fs1) & 0xFFFFFFFF
+                        _cvt = f_to_int_rtz(fs1, True, 32, True)
+                        Rd = _cvt[0]
+                        flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x1: fcvt_wu_s({{
                         fs1 = bits_to_float32(Fs1_bits)
-                        if fs1 != fs1:
-                            Rd = 0xFFFFFFFF
-                        elif fs1 > 0xFFFFFFFF:
-                            Rd = 0xFFFFFFFF
-                        elif fs1 < 0:
-                            Rd = 0
-                        else:
-                            Rd = int(fs1) & 0xFFFFFFFF
+                        _cvt = f_to_int_rtz(fs1, False, 32, True)
+                        Rd = _cvt[0]
+                        flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x2: decode RVTYPE {
                         0x1: fcvt_l_s({{
                             fs1 = bits_to_float32(Fs1_bits)
-                            if fs1 != fs1:
-                                Rd = 0x7FFFFFFFFFFFFFFF
-                            elif fs1 > 0x7FFFFFFFFFFFFFFF:
-                                Rd = 0x7FFFFFFFFFFFFFFF
-                            elif fs1 < -0x8000000000000000:
-                                Rd = 0x7FFFFFFFFFFFFFFF
-                            else:
-                                Rd = intrvSext(fs1)
+                            _cvt = f_to_int_rtz(fs1, True, 64, False)
+                            Rd = _cvt[0]
+                            flags = _cvt[1]
                         }}, FloatCvtOp);
                     }
                     0x3: decode RVTYPE {
                         0x1: fcvt_lu_s({{
                             fs1 = bits_to_float32(Fs1_bits)
-                            if fs1 != fs1:
-                                Rd = 0xFFFFFFFFFFFFFFFF
-                            elif fs1 > 0xFFFFFFFFFFFFFFFF:
-                                Rd = 0xFFFFFFFFFFFFFFFF
-                            elif fs1 < 0:
-                                Rd = 0
-                            else:
-                                Rd = intrvSext(fs1)
+                            _cvt = f_to_int_rtz(fs1, False, 64, False)
+                            Rd = _cvt[0]
+                            flags = _cvt[1]
                         }}, FloatCvtOp);
                     }
                 }
                 0x61: decode CONV_SGN {
                     0x0: fcvt_w_d({{
                         fs1 = bits_to_float64(Fs1_bits)
-                        if fs1 != fs1:
-                            Rd = 0x7FFFFFFF
-                        elif fs1 > 0x7FFFFFFF:
-                            Rd = 0x7FFFFFFF
-                        elif fs1 < -0x80000000:
-                            Rd = 0x7FFFFFFF
-                        else:
-                            Rd = int(fs1) & 0xFFFFFFFF
+                        _cvt = f_to_int_rtz(fs1, True, 32, True)
+                        Rd = _cvt[0]
+                        flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x1: fcvt_wu_d({{
                         fs1 = bits_to_float64(Fs1_bits)
-                        if fs1 != fs1:
-                            Rd = 0xFFFFFFFF
-                        elif fs1 > 0xFFFFFFFF:
-                            Rd = 0xFFFFFFFF
-                        elif fs1 < 0:
-                            Rd = 0
-                        else:
-                            Rd = int(fs1) & 0xFFFFFFFF
+                        _cvt = f_to_int_rtz(fs1, False, 32, True)
+                        Rd = _cvt[0]
+                        flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x2: decode RVTYPE {
                         0x1: fcvt_l_d({{
                             fs1 = bits_to_float64(Fs1_bits)
-                            if fs1 != fs1:
-                                Rd = 0x7FFFFFFFFFFFFFFF
-                            elif fs1 > 0x7FFFFFFFFFFFFFFF:
-                                Rd = 0x7FFFFFFFFFFFFFFF
-                            elif fs1 < -0x8000000000000000:
-                                Rd = 0x7FFFFFFFFFFFFFFF
-                            else:
-                                Rd = intrvSext(fs1)
-                            Rd = Rd
+                            _cvt = f_to_int_rtz(fs1, True, 64, False)
+                            Rd = _cvt[0]
+                            flags = _cvt[1]
                         }}, FloatCvtOp);
                     }
                     0x3: decode RVTYPE {
                         0x1: fcvt_lu_d({{
                             fs1 = bits_to_float64(Fs1_bits)
-                            if fs1 != fs1:
-                                Rd = 0xFFFFFFFFFFFFFFFF
-                            elif fs1 > 0xFFFFFFFFFFFFFFFF:
-                                Rd = 0xFFFFFFFFFFFFFFFF
-                            elif fs1 < 0:
-                                Rd = 0
-                            else:
-                                Rd = intrvSext(fs1)
+                            _cvt = f_to_int_rtz(fs1, False, 64, False)
+                            Rd = _cvt[0]
+                            flags = _cvt[1]
                         }}, FloatCvtOp);
                     }
                     0x8: fcvtmod_w_d({{
                         fs1 = bits_to_float64(Fs1_bits)
-                        if fs1 != fs1:
-                            Rd = 0x7FFFFFFF
-                        elif fs1 > 0x7FFFFFFF:
-                            Rd = 0x7FFFFFFF
-                        elif fs1 < -0x80000000:
-                            Rd = 0x7FFFFFFF
-                        else:
-                            Rd = int(fs1) & 0xFFFFFFFF
+                        _cvt = f_to_int_rtz(fs1, True, 32, True)
+                        Rd = _cvt[0]
+                        flags = _cvt[1]
                     }}, FloatCvtOp);
                 }
                 0x62: decode CONV_SGN {
                     0x0: fcvt_w_h({{
                         fs1 = bits_to_float16(Fs1_bits)
-                        if fs1 != fs1:
-                            Rd = 0x7FFFFFFF
-                        elif fs1 > 0x7FFFFFFF:
-                            Rd = 0x7FFFFFFF
-                        elif fs1 < -0x80000000:
-                            Rd = 0x7FFFFFFF
-                        else:
-                            Rd = int(fs1) & 0xFFFFFFFF
+                        _cvt = f_to_int_rtz(fs1, True, 32, True)
+                        Rd = _cvt[0]
+                        flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x1: fcvt_wu_h({{
                         fs1 = bits_to_float16(Fs1_bits)
-                        if fs1 != fs1:
-                            Rd = 0xFFFFFFFF
-                        elif fs1 > 0xFFFFFFFF:
-                            Rd = 0xFFFFFFFF
-                        elif fs1 < 0:
-                            Rd = 0
-                        else:
-                            Rd = int(fs1) & 0xFFFFFFFF
+                        _cvt = f_to_int_rtz(fs1, False, 32, True)
+                        Rd = _cvt[0]
+                        flags = _cvt[1]
                     }}, FloatCvtOp);
                     0x2: decode RVTYPE {
                         0x1: fcvt_l_h({{
                             fs1 = bits_to_float16(Fs1_bits)
-                            if fs1 != fs1:
-                                Rd = 0x7FFFFFFFFFFFFFFF
-                            elif fs1 > 0x7FFFFFFFFFFFFFFF:
-                                Rd = 0x7FFFFFFFFFFFFFFF
-                            elif fs1 < -0x8000000000000000:
-                                Rd = 0x7FFFFFFFFFFFFFFF
-                            else:
-                                Rd = intrvSext(fs1)
+                            _cvt = f_to_int_rtz(fs1, True, 64, False)
+                            Rd = _cvt[0]
+                            flags = _cvt[1]
                         }}, FloatCvtOp);
                     }
                     0x3: decode RVTYPE {
                         0x1: fcvt_lu_h({{
                             fs1 = bits_to_float16(Fs1_bits)
-                            if fs1 != fs1:
-                                Rd = 0xFFFFFFFFFFFFFFFF
-                            elif fs1 > 0xFFFFFFFFFFFFFFFF:
-                                Rd = 0xFFFFFFFFFFFFFFFF
-                            elif fs1 < 0:
-                                Rd = 0
-                            else:
-                                Rd = intrvSext(fs1)
+                            _cvt = f_to_int_rtz(fs1, False, 64, False)
+                            Rd = _cvt[0]
+                            flags = _cvt[1]
                         }}, FloatCvtOp);
                     }
                 }
@@ -3093,7 +3023,6 @@ decode QUADRANT default Unknown::unknown() {
                         Rd = result
                     }}, FloatCvtOp);
                     0x1: fclass_s({{
-                        fs1 = bits_to_float32(Fs1_bits)
                         b = Fs1_bits & 0xFFFFFFFF
                         sign = (b >> 31) & 1
                         exp = (b >> 23) & 0xFF

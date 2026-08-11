@@ -14,6 +14,7 @@ from pyisa.riscv.runtime import (
     bits_to_float, float_to_bits,
     bits_to_float32, float32_to_bits, bits_to_float64, float64_to_bits,
     bits_to_float16, float16_to_bits,
+    f_to_int_rtz, float_to_bits_cvt,
     # Bit manipulation functions (Zbb)
     clz32, clz64, ctz32, ctz64, popCount,
     # Multiply/division/remainder functions (M extension)
@@ -23853,7 +23854,7 @@ class Fcvt_s_d(Instruction):
 
 
         fs1 = bits_to_float64(Fs1_bits)
-        Fd_bits = float32_to_bits(float(fs1))
+        Fd_bits = float_to_bits_cvt(fs1, 32)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -23871,7 +23872,7 @@ class Fcvt_s_d(Instruction):
         flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
-        Fd_bits = float32_to_bits(float(fs1))
+        Fd_bits = float_to_bits_cvt(fs1, 32)
 
         # Construct and return result dataclass
         return FpuRIResult(result_0=Fd_bits, flags=flags)
@@ -23909,7 +23910,7 @@ class Fcvt_s_h(Instruction):
 
 
         fs1 = bits_to_float16(Fs1_bits)
-        Fd_bits = float32_to_bits(float(fs1))
+        Fd_bits = float_to_bits_cvt(fs1, 32)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -23927,7 +23928,7 @@ class Fcvt_s_h(Instruction):
         flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
-        Fd_bits = float32_to_bits(float(fs1))
+        Fd_bits = float_to_bits_cvt(fs1, 32)
 
         # Construct and return result dataclass
         return FpuRIResult(result_0=Fd_bits, flags=flags)
@@ -24101,7 +24102,7 @@ class Fcvt_d_s(Instruction):
 
 
         fs1 = bits_to_float32(Fs1_bits)
-        Fd_bits = float64_to_bits(float(fs1))
+        Fd_bits = float_to_bits_cvt(fs1, 64)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -24119,7 +24120,7 @@ class Fcvt_d_s(Instruction):
         flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
-        Fd_bits = float64_to_bits(float(fs1))
+        Fd_bits = float_to_bits_cvt(fs1, 64)
 
         # Construct and return result dataclass
         return FpuRIResult(result_0=Fd_bits, flags=flags)
@@ -24157,7 +24158,7 @@ class Fcvt_d_h(Instruction):
 
 
         fs1 = bits_to_float16(Fs1_bits)
-        Fd_bits = float64_to_bits(float(fs1))
+        Fd_bits = float_to_bits_cvt(fs1, 64)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -24175,7 +24176,7 @@ class Fcvt_d_h(Instruction):
         flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
-        Fd_bits = float64_to_bits(float(fs1))
+        Fd_bits = float_to_bits_cvt(fs1, 64)
 
         # Construct and return result dataclass
         return FpuRIResult(result_0=Fd_bits, flags=flags)
@@ -24349,7 +24350,7 @@ class Fcvt_h_s(Instruction):
 
 
         fs1 = bits_to_float32(Fs1_bits)
-        Fd_bits = float16_to_bits(fs1)
+        Fd_bits = float_to_bits_cvt(fs1, 16)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -24367,7 +24368,7 @@ class Fcvt_h_s(Instruction):
         flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
-        Fd_bits = float16_to_bits(fs1)
+        Fd_bits = float_to_bits_cvt(fs1, 16)
 
         # Construct and return result dataclass
         return FpuRIResult(result_0=Fd_bits, flags=flags)
@@ -24405,7 +24406,7 @@ class Fcvt_h_d(Instruction):
 
 
         fs1 = bits_to_float64(Fs1_bits)
-        Fd_bits = float16_to_bits(fs1)
+        Fd_bits = float_to_bits_cvt(fs1, 16)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -24423,7 +24424,7 @@ class Fcvt_h_d(Instruction):
         flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
-        Fd_bits = float16_to_bits(fs1)
+        Fd_bits = float_to_bits_cvt(fs1, 16)
 
         # Construct and return result dataclass
         return FpuRIResult(result_0=Fd_bits, flags=flags)
@@ -25948,18 +25949,9 @@ class Fcvt_w_s(Instruction):
 
 
         fs1 = bits_to_float32(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0x7FFFFFFF
-        elif fs1 > 0x7FFFFFFF:
-            Rd = 0x7FFFFFFF
-        elif fs1 < -0x80000000:
-            Rd = 0x7FFFFFFF
-        else:
-            Rd = int(fs1) & 0xFFFFFFFF
-            if fs1 >= 0:
-                Rd = int(fs1)
-            else:
-                Rd = int(fs1) & 0xFFFFFFFF
+        _cvt = f_to_int_rtz(fs1, True, 32, True)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -25977,18 +25969,9 @@ class Fcvt_w_s(Instruction):
         flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0x7FFFFFFF
-        elif fs1 > 0x7FFFFFFF:
-            Rd = 0x7FFFFFFF
-        elif fs1 < -0x80000000:
-            Rd = 0x7FFFFFFF
-        else:
-            Rd = int(fs1) & 0xFFFFFFFF
-            if fs1 >= 0:
-                Rd = int(fs1)
-            else:
-                Rd = int(fs1) & 0xFFFFFFFF
+        _cvt = f_to_int_rtz(fs1, True, 32, True)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuFloatToIntResult(result_0=Rd, flags=flags)
@@ -26027,14 +26010,9 @@ class Fcvt_wu_s(Instruction):
 
 
         fs1 = bits_to_float32(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0xFFFFFFFF
-        elif fs1 > 0xFFFFFFFF:
-            Rd = 0xFFFFFFFF
-        elif fs1 < 0:
-            Rd = 0
-        else:
-            Rd = int(fs1) & 0xFFFFFFFF
+        _cvt = f_to_int_rtz(fs1, False, 32, True)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -26052,14 +26030,9 @@ class Fcvt_wu_s(Instruction):
         flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0xFFFFFFFF
-        elif fs1 > 0xFFFFFFFF:
-            Rd = 0xFFFFFFFF
-        elif fs1 < 0:
-            Rd = 0
-        else:
-            Rd = int(fs1) & 0xFFFFFFFF
+        _cvt = f_to_int_rtz(fs1, False, 32, True)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuFloatToIntResult(result_0=Rd, flags=flags)
@@ -26098,14 +26071,9 @@ class Fcvt_l_s(Instruction):
 
 
         fs1 = bits_to_float32(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        elif fs1 > 0x7FFFFFFFFFFFFFFF:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        elif fs1 < -0x8000000000000000:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        else:
-            Rd = intrvSext(fs1)
+        _cvt = f_to_int_rtz(fs1, True, 64, False)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -26123,14 +26091,9 @@ class Fcvt_l_s(Instruction):
         flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        elif fs1 > 0x7FFFFFFFFFFFFFFF:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        elif fs1 < -0x8000000000000000:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        else:
-            Rd = intrvSext(fs1)
+        _cvt = f_to_int_rtz(fs1, True, 64, False)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuFloatToIntResult(result_0=Rd, flags=flags)
@@ -26169,14 +26132,9 @@ class Fcvt_lu_s(Instruction):
 
 
         fs1 = bits_to_float32(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0xFFFFFFFFFFFFFFFF
-        elif fs1 > 0xFFFFFFFFFFFFFFFF:
-            Rd = 0xFFFFFFFFFFFFFFFF
-        elif fs1 < 0:
-            Rd = 0
-        else:
-            Rd = intrvSext(fs1)
+        _cvt = f_to_int_rtz(fs1, False, 64, False)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -26194,14 +26152,9 @@ class Fcvt_lu_s(Instruction):
         flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0xFFFFFFFFFFFFFFFF
-        elif fs1 > 0xFFFFFFFFFFFFFFFF:
-            Rd = 0xFFFFFFFFFFFFFFFF
-        elif fs1 < 0:
-            Rd = 0
-        else:
-            Rd = intrvSext(fs1)
+        _cvt = f_to_int_rtz(fs1, False, 64, False)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuFloatToIntResult(result_0=Rd, flags=flags)
@@ -26240,14 +26193,9 @@ class Fcvt_w_d(Instruction):
 
 
         fs1 = bits_to_float64(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0x7FFFFFFF
-        elif fs1 > 0x7FFFFFFF:
-            Rd = 0x7FFFFFFF
-        elif fs1 < -0x80000000:
-            Rd = 0x7FFFFFFF
-        else:
-            Rd = int(fs1) & 0xFFFFFFFF
+        _cvt = f_to_int_rtz(fs1, True, 32, True)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -26265,14 +26213,9 @@ class Fcvt_w_d(Instruction):
         flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0x7FFFFFFF
-        elif fs1 > 0x7FFFFFFF:
-            Rd = 0x7FFFFFFF
-        elif fs1 < -0x80000000:
-            Rd = 0x7FFFFFFF
-        else:
-            Rd = int(fs1) & 0xFFFFFFFF
+        _cvt = f_to_int_rtz(fs1, True, 32, True)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuFloatToIntResult(result_0=Rd, flags=flags)
@@ -26311,14 +26254,9 @@ class Fcvt_wu_d(Instruction):
 
 
         fs1 = bits_to_float64(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0xFFFFFFFF
-        elif fs1 > 0xFFFFFFFF:
-            Rd = 0xFFFFFFFF
-        elif fs1 < 0:
-            Rd = 0
-        else:
-            Rd = int(fs1) & 0xFFFFFFFF
+        _cvt = f_to_int_rtz(fs1, False, 32, True)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -26336,14 +26274,9 @@ class Fcvt_wu_d(Instruction):
         flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0xFFFFFFFF
-        elif fs1 > 0xFFFFFFFF:
-            Rd = 0xFFFFFFFF
-        elif fs1 < 0:
-            Rd = 0
-        else:
-            Rd = int(fs1) & 0xFFFFFFFF
+        _cvt = f_to_int_rtz(fs1, False, 32, True)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuFloatToIntResult(result_0=Rd, flags=flags)
@@ -26356,13 +26289,13 @@ class Fcvt_l_d(Instruction):
     # Operation class
     opClass = 'FloatCvtOp'
     # Register operand counts
-    numSrcRegs = 2
+    numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RD', 'FS1']
+    srcRegSpecs = ['FS1']
     destRegSpecs = ['RD']
     # Instruction category
-    category = 'FPU_COMPARE'
+    category = 'FPU_FLOAT_TO_INT'
 
     def __init__(self, machInst):
         super().__init__('fcvt_l_d', machInst)
@@ -26378,20 +26311,13 @@ class Fcvt_l_d(Instruction):
         Fs1_bits = 0
 
         # Read source operands
-        Rd = xc.get_int_reg(RD(self.machInst))
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
 
         fs1 = bits_to_float64(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        elif fs1 > 0x7FFFFFFFFFFFFFFF:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        elif fs1 < -0x8000000000000000:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        else:
-            Rd = intrvSext(fs1)
-        Rd = Rd
+        _cvt = f_to_int_rtz(fs1, True, 64, False)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -26400,8 +26326,7 @@ class Fcvt_l_d(Instruction):
 
     def compute(self, operands):
         # Read from operand dataclass
-        Rd = operands.src_val_0
-        Fs1_bits = operands.src_val_1
+        Fs1_bits = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
         # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX) accumulated into
@@ -26410,18 +26335,12 @@ class Fcvt_l_d(Instruction):
         flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        elif fs1 > 0x7FFFFFFFFFFFFFFF:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        elif fs1 < -0x8000000000000000:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        else:
-            Rd = intrvSext(fs1)
-        Rd = Rd
+        _cvt = f_to_int_rtz(fs1, True, 64, False)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
-        return FpuCompareResult(result_0=Rd, flags=flags)
+        return FpuFloatToIntResult(result_0=Rd, flags=flags)
 
 
 class Fcvt_lu_d(Instruction):
@@ -26457,14 +26376,9 @@ class Fcvt_lu_d(Instruction):
 
 
         fs1 = bits_to_float64(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0xFFFFFFFFFFFFFFFF
-        elif fs1 > 0xFFFFFFFFFFFFFFFF:
-            Rd = 0xFFFFFFFFFFFFFFFF
-        elif fs1 < 0:
-            Rd = 0
-        else:
-            Rd = intrvSext(fs1)
+        _cvt = f_to_int_rtz(fs1, False, 64, False)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -26482,14 +26396,9 @@ class Fcvt_lu_d(Instruction):
         flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0xFFFFFFFFFFFFFFFF
-        elif fs1 > 0xFFFFFFFFFFFFFFFF:
-            Rd = 0xFFFFFFFFFFFFFFFF
-        elif fs1 < 0:
-            Rd = 0
-        else:
-            Rd = intrvSext(fs1)
+        _cvt = f_to_int_rtz(fs1, False, 64, False)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuFloatToIntResult(result_0=Rd, flags=flags)
@@ -26528,14 +26437,9 @@ class Fcvtmod_w_d(Instruction):
 
 
         fs1 = bits_to_float64(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0x7FFFFFFF
-        elif fs1 > 0x7FFFFFFF:
-            Rd = 0x7FFFFFFF
-        elif fs1 < -0x80000000:
-            Rd = 0x7FFFFFFF
-        else:
-            Rd = int(fs1) & 0xFFFFFFFF
+        _cvt = f_to_int_rtz(fs1, True, 32, True)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -26553,14 +26457,9 @@ class Fcvtmod_w_d(Instruction):
         flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0x7FFFFFFF
-        elif fs1 > 0x7FFFFFFF:
-            Rd = 0x7FFFFFFF
-        elif fs1 < -0x80000000:
-            Rd = 0x7FFFFFFF
-        else:
-            Rd = int(fs1) & 0xFFFFFFFF
+        _cvt = f_to_int_rtz(fs1, True, 32, True)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuFloatToIntResult(result_0=Rd, flags=flags)
@@ -26599,14 +26498,9 @@ class Fcvt_w_h(Instruction):
 
 
         fs1 = bits_to_float16(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0x7FFFFFFF
-        elif fs1 > 0x7FFFFFFF:
-            Rd = 0x7FFFFFFF
-        elif fs1 < -0x80000000:
-            Rd = 0x7FFFFFFF
-        else:
-            Rd = int(fs1) & 0xFFFFFFFF
+        _cvt = f_to_int_rtz(fs1, True, 32, True)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -26624,14 +26518,9 @@ class Fcvt_w_h(Instruction):
         flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0x7FFFFFFF
-        elif fs1 > 0x7FFFFFFF:
-            Rd = 0x7FFFFFFF
-        elif fs1 < -0x80000000:
-            Rd = 0x7FFFFFFF
-        else:
-            Rd = int(fs1) & 0xFFFFFFFF
+        _cvt = f_to_int_rtz(fs1, True, 32, True)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuFloatToIntResult(result_0=Rd, flags=flags)
@@ -26670,14 +26559,9 @@ class Fcvt_wu_h(Instruction):
 
 
         fs1 = bits_to_float16(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0xFFFFFFFF
-        elif fs1 > 0xFFFFFFFF:
-            Rd = 0xFFFFFFFF
-        elif fs1 < 0:
-            Rd = 0
-        else:
-            Rd = int(fs1) & 0xFFFFFFFF
+        _cvt = f_to_int_rtz(fs1, False, 32, True)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -26695,14 +26579,9 @@ class Fcvt_wu_h(Instruction):
         flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0xFFFFFFFF
-        elif fs1 > 0xFFFFFFFF:
-            Rd = 0xFFFFFFFF
-        elif fs1 < 0:
-            Rd = 0
-        else:
-            Rd = int(fs1) & 0xFFFFFFFF
+        _cvt = f_to_int_rtz(fs1, False, 32, True)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuFloatToIntResult(result_0=Rd, flags=flags)
@@ -26741,14 +26620,9 @@ class Fcvt_l_h(Instruction):
 
 
         fs1 = bits_to_float16(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        elif fs1 > 0x7FFFFFFFFFFFFFFF:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        elif fs1 < -0x8000000000000000:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        else:
-            Rd = intrvSext(fs1)
+        _cvt = f_to_int_rtz(fs1, True, 64, False)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -26766,14 +26640,9 @@ class Fcvt_l_h(Instruction):
         flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        elif fs1 > 0x7FFFFFFFFFFFFFFF:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        elif fs1 < -0x8000000000000000:
-            Rd = 0x7FFFFFFFFFFFFFFF
-        else:
-            Rd = intrvSext(fs1)
+        _cvt = f_to_int_rtz(fs1, True, 64, False)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuFloatToIntResult(result_0=Rd, flags=flags)
@@ -26812,14 +26681,9 @@ class Fcvt_lu_h(Instruction):
 
 
         fs1 = bits_to_float16(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0xFFFFFFFFFFFFFFFF
-        elif fs1 > 0xFFFFFFFFFFFFFFFF:
-            Rd = 0xFFFFFFFFFFFFFFFF
-        elif fs1 < 0:
-            Rd = 0
-        else:
-            Rd = intrvSext(fs1)
+        _cvt = f_to_int_rtz(fs1, False, 64, False)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -26837,14 +26701,9 @@ class Fcvt_lu_h(Instruction):
         flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
-        if fs1 != fs1:
-            Rd = 0xFFFFFFFFFFFFFFFF
-        elif fs1 > 0xFFFFFFFFFFFFFFFF:
-            Rd = 0xFFFFFFFFFFFFFFFF
-        elif fs1 < 0:
-            Rd = 0
-        else:
-            Rd = intrvSext(fs1)
+        _cvt = f_to_int_rtz(fs1, False, 64, False)
+        Rd = _cvt[0]
+        flags = _cvt[1]
 
         # Construct and return result dataclass
         return FpuFloatToIntResult(result_0=Rd, flags=flags)
@@ -27603,7 +27462,6 @@ class Fclass_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
 
-        fs1 = bits_to_float32(Fs1_bits)
         b = Fs1_bits & 0xFFFFFFFF
         sign = (b >> 31) & 1
         exp = (b >> 23) & 0xFF
@@ -27647,7 +27505,6 @@ class Fclass_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
         b = Fs1_bits & 0xFFFFFFFF
         sign = (b >> 31) & 1
         exp = (b >> 23) & 0xFF
