@@ -9,6 +9,42 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-10 (cont): **R2-A+B MERGED + COMMITTED (332863f352) — fadd/fmadd/
+  fdiv/fmin ×2 all PASS.** The exact-Fraction IEEE cores (`_ieee_round`,
+  `_arith2_bits`, `_sqrt_bits`, `_fma_bits` single-fused-rounding,
+  `_minmax_bits`) wired into fp.py + decoder.isa + regen. Found+fixed 2
+  translation errors (FMA exponent double-count, FNMADD/FNMSUB mapping).
+  8/8 targets + 15 regressions green. **R2-C implementer dispatched** on
+  fresh `sa-cvt-impl-pymtl3` (fcvt/fclass: f_to_int_rtz + float_to_bits_cvt
+  helpers + decoder.isa rewrite incl. Rd=Rd corruption + fclass dead line +
+  2 fu_pool_cl D8-defect fixes). Targets: rv64uf-p-fcvt_w/fclass +
+  rv64ud-p-fcvt/fcvt_w.
+
+- 2026-08-10 (cont): **Round 2 — 3 analyzers complete + A+B implementer
+  dispatched.** All 3 returned validated: (R2-A) arith FPU compute never sets
+  IEEE flags + fsqrt negative crash → extend fp.py exact-Fraction helpers
+  (100k-fuzz 0 mismatches); (R2-B) fmin Python-min §8.4 violations → bit-level
+  f32/f64/f16 min/max (22/22 Spike gold); (R2-C) fcvt/fclass 4 bugs → 
+  f_to_int_rtz + float_to_bits_cvt helpers + decoder.isa rewrite + 2 fu_pool_cl
+  D8-defect fixes (all 4 tests PASS in copy). Grill: no IEEE lib usable (none
+  installed; extend in-repo pattern); A+B one mechanism; C one mechanism
+  (serialize A+B then C on the shared fp.py/decoder.isa). R2-A+B implementer
+  dispatched on sa-arith-flags-pymtl3.
+
+- 2026-08-10 (cont): **Round 2 — 12 remaining FP failures, 3 analyzers
+  dispatched.** Post-D9 state: 11/23 PASS (fcmp/ldst/move/recoding/structural/
+  fclass/fcvt). Remaining 12 decompose into 3 problems:
+  - **fp-arith-flags** (fadd×2 exit=7, fmadd×2 exit=7, fdiv×2 exit=11):
+    arithmetic FPU compute (fadd/fmul/fsqrt/fmadd) never sets IEEE flags
+    (NX/OF/UF/NV) — only fdiv has it via the fp-div helper. D9 fflags-rename
+    delivers the chain; the compute completeness is the gap.
+  - **fp-fmin** (fmin×2 exit=11): Python `min()`/`max()` NaN semantics wrong
+    (RISC-V §8.4 fmin returns the non-NaN operand; signed-zero; NV on sNaN).
+  - **fp-cvt** (ud-fcvt exit=21, ud-fcvt_w exit=5, uf-fcvt_w ERROR, uf-fclass
+    ERROR): fcvt/fclass compute wrong + a `'I' format` struct.pack crash
+    (sign-extension issue).
+  Analyzers on fresh copies (sa-arith-flags, sa-fmin-nan, sa-cvt-fclass).
+
 - 2026-08-10 (cont): **D9 fflags-rename IMPLEMENTED + MERGED — fcmp PASS!**
   The D9 implementer realized the full architecture (18 core + 4 test-infra +
   1 generated-code touch + ADR 0007): REG_CLASS_FFLAGS=7 (MISC→8), physical

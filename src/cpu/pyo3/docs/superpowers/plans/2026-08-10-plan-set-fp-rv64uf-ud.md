@@ -349,6 +349,48 @@ arch backing, operand read, IQ dependency tracking).
 - D9-5: **write ADR + amend specs** (o3_control 'fflags-renamable-register',
   O3_Control_Spec §2.2/§2.3, ReadOperand §1.7, O3_Execution_Spec §4.1).
 
+## Round 2 — remaining 12 failures (3 analyzers complete, validated)
+
+### R2-A — fp-arith-flags (fadd×2 exit=7, fmadd×2 exit=7, fdiv×2 exit=11)
+Arithmetic FPU compute (fadd/fsub/fmul/fsqrt/fmadd) never sets IEEE flags; fsqrt
+crashes on negative input (math.sqrt ValueError). Mechanism: upgrade
+`f32_add/sub/mul/mulAdd` + new `f32_sqrt` in fp.py to `_FpResult(bits,flags)`
+(NX = exact-rational ≠ rounded; UF = inexact ∧ |exact|<min_normal; OF = rounds-
+to-Inf; NV = NaN/invalid); FMA single-fused-rounding via `_round_frac`; wire
+into decoder.isa (fdiv pattern), regen. Validated: all failing cases + 100k-
+random fuzz 0 mismatches. (flag-completeness, RISC-V §8.4.)
+
+### R2-B — fp-fmin (fmin×2 exit=11)
+Python `min`/`max` violates §8.4: NaN-first propagates NaN (must return the
+other operand); no NV on sNaN; signed-zero wrong. Mechanism: bit-level
+`f32_min`/`f64_min`/`f16_min` helpers (NaN → other operand / canonical NaN +
+NV on sNaN; both-zero → fmin −0 / fmax +0; sign-magnitude order), wire into
+decoder.isa, regen. Validated 22/22 Spike gold. (fminm/fmaxm Zfa = follow-up.)
+
+### R2-C — fp-cvt (ud-fcvt exit=21, ud-fcvt_w exit=5, uf-fcvt_w/fclass ERROR)
+4 bugs: (1) `'I' format` struct crash — FPU_FLOAT_TO_INT builder misses the D8
+`_nan_box_fp_operand` read-side; fclass has dead crashing `bits_to_float32`.
+(2) `_fp_inst_result_is_32bit` misreads fcvt dest width from the trailing `_s`
+(src format, not dest) → clobbers fcvt.d.s 64-bit result. (3) fcvt.w.d missing
+RV64 sign-ext, wrong negative-overflow saturation, `intrvSext` undefined,
+`fcvt_l_d` `Rd=Rd` generation corruption (numSrcRegs=2/FPU_COMPARE), no flags.
+(4) non-canonical NaN in float→float fcvt. Mechanism: `f_to_int_rtz` +
+`float_to_bits_cvt` helpers in fp.py, rewrite 13 float→int + 6 float→float
+fcvt bodies + remove `Rd=Rd` + fclass dead line in decoder.isa, fix the 2
+fu_pool_cl D8-implementation defects. **All 4 tests PASS in copy.** (fcvt
+rtz-only; frm support = follow-up.)
+
+**R2 GRILL CONSENSUS (2026-08-10, user-approved):**
+- No IEEE soft-float lib usable (softfloat/numpy/mpmath absent; PyPI softfloat a
+  heavy C dep, wrong fit). Extend the in-repo fp.py exact-Fraction pattern
+  (already in f32_div) — no new dependency.
+- R2-A+B: implement together as one IEEE-helper-family mechanism (arith flags
+  + fmin bit-level).
+- R2-C: implement as one mechanism (helpers + decoder.isa + the 2 fu_pool_cl
+  D8-defect fixes).
+- A+B and C both touch fp.py + decoder.isa + regen → serialize; C
+  force-re-copies canonical after A+B lands.
+
 ## D7 — Merge order
 
 1. fp-ifc (incl. D2 fsgnj, D5 scaffolding) — unblocks 19 tests' crash.
