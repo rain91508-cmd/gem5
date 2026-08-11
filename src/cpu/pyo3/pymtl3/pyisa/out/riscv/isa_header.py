@@ -27,7 +27,12 @@ from pyisa.riscv.runtime import (
     _rvk_emu_sha512sig0, _rvk_emu_sha512sig1,
     _rvk_emu_sha512sum0r, _rvk_emu_sha512sum1r,
     f16, f32, f64,
-    f16_div, f32_div, f64_div,
+    f16_add, f16_div, f16_max, f16_min, f16_mul, f16_mulAdd, f16_mulSub,
+    f16_nmAdd, f16_nmSub, f16_sqrt, f16_sub,
+    f32_add, f32_div, f32_max, f32_min, f32_mul, f32_mulAdd, f32_mulSub,
+    f32_nmAdd, f32_nmSub, f32_sqrt, f32_sub,
+    f64_add, f64_div, f64_max, f64_min, f64_mul, f64_mulAdd, f64_mulSub,
+    f64_nmAdd, f64_nmSub, f64_sqrt, f64_sub,
     _rvk_emu_sha512sig0l, _rvk_emu_sha512sig1l,
     _rvk_emu_sha512sig0h, _rvk_emu_sha512sig1h,
     _rvk_emu_sm3p0, _rvk_emu_sm3p1,
@@ -20990,10 +20995,12 @@ class Fmadd_s(Instruction):
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        fs3 = bits_to_float32(Fs3_bits)
-        Fd_bits = float32_to_bits(fs1 * fs2 + fs3)
+        # IEEE-754 single-fused-rounding FMA (R2-A): exact-Fraction
+        # fused value rounded once, flags NV/OF/UF/NX carried into
+        # fflags (see fp.py f32_mulAdd / _fma_bits).
+        _r = f32_mulAdd(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -21012,10 +21019,12 @@ class Fmadd_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        fs3 = bits_to_float32(Fs3_bits)
-        Fd_bits = float32_to_bits(fs1 * fs2 + fs3)
+        # IEEE-754 single-fused-rounding FMA (R2-A): exact-Fraction
+        # fused value rounded once, flags NV/OF/UF/NX carried into
+        # fflags (see fp.py f32_mulAdd / _fma_bits).
+        _r = f32_mulAdd(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuFMAResult(result_0=Fd_bits, flags=flags)
@@ -21056,10 +21065,9 @@ class Fmadd_d(Instruction):
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        fs3 = bits_to_float64(Fs3_bits)
-        Fd_bits = float64_to_bits(fs1 * fs2 + fs3)
+        _r = f64_mulAdd(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -21078,10 +21086,9 @@ class Fmadd_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        fs3 = bits_to_float64(Fs3_bits)
-        Fd_bits = float64_to_bits(fs1 * fs2 + fs3)
+        _r = f64_mulAdd(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuFMAResult(result_0=Fd_bits, flags=flags)
@@ -21122,10 +21129,9 @@ class Fmadd_h(Instruction):
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        fs3 = bits_to_float16(Fs3_bits)
-        Fd_bits = float16_to_bits(fs1 * fs2 + fs3)
+        _r = f16_mulAdd(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -21144,10 +21150,9 @@ class Fmadd_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        fs3 = bits_to_float16(Fs3_bits)
-        Fd_bits = float16_to_bits(fs1 * fs2 + fs3)
+        _r = f16_mulAdd(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuFMAResult(result_0=Fd_bits, flags=flags)
@@ -21188,10 +21193,9 @@ class Fmsub_s(Instruction):
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        fs3 = bits_to_float32(Fs3_bits)
-        Fd_bits = float32_to_bits(fs1 * fs2 - fs3)
+        _r = f32_mulSub(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -21210,10 +21214,9 @@ class Fmsub_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        fs3 = bits_to_float32(Fs3_bits)
-        Fd_bits = float32_to_bits(fs1 * fs2 - fs3)
+        _r = f32_mulSub(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuFMAResult(result_0=Fd_bits, flags=flags)
@@ -21254,10 +21257,9 @@ class Fmsub_d(Instruction):
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        fs3 = bits_to_float64(Fs3_bits)
-        Fd_bits = float64_to_bits(fs1 * fs2 - fs3)
+        _r = f64_mulSub(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -21276,10 +21278,9 @@ class Fmsub_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        fs3 = bits_to_float64(Fs3_bits)
-        Fd_bits = float64_to_bits(fs1 * fs2 - fs3)
+        _r = f64_mulSub(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuFMAResult(result_0=Fd_bits, flags=flags)
@@ -21320,10 +21321,9 @@ class Fmsub_h(Instruction):
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        fs3 = bits_to_float16(Fs3_bits)
-        Fd_bits = float16_to_bits(fs1 * fs2 - fs3)
+        _r = f16_mulSub(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -21342,10 +21342,9 @@ class Fmsub_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        fs3 = bits_to_float16(Fs3_bits)
-        Fd_bits = float16_to_bits(fs1 * fs2 - fs3)
+        _r = f16_mulSub(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuFMAResult(result_0=Fd_bits, flags=flags)
@@ -21386,10 +21385,10 @@ class Fnmsub_s(Instruction):
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        fs3 = bits_to_float32(Fs3_bits)
-        Fd_bits = float32_to_bits(-(fs1 * fs2) + fs3)
+        # FNMSUB = -(a*b) + c (single fused rounding).
+        _r = f32_nmSub(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -21408,10 +21407,10 @@ class Fnmsub_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        fs3 = bits_to_float32(Fs3_bits)
-        Fd_bits = float32_to_bits(-(fs1 * fs2) + fs3)
+        # FNMSUB = -(a*b) + c (single fused rounding).
+        _r = f32_nmSub(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuFMAResult(result_0=Fd_bits, flags=flags)
@@ -21452,10 +21451,9 @@ class Fnmsub_d(Instruction):
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        fs3 = bits_to_float64(Fs3_bits)
-        Fd_bits = float64_to_bits(-(fs1 * fs2) + fs3)
+        _r = f64_nmSub(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -21474,10 +21472,9 @@ class Fnmsub_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        fs3 = bits_to_float64(Fs3_bits)
-        Fd_bits = float64_to_bits(-(fs1 * fs2) + fs3)
+        _r = f64_nmSub(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuFMAResult(result_0=Fd_bits, flags=flags)
@@ -21518,10 +21515,9 @@ class Fnmsub_h(Instruction):
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        fs3 = bits_to_float16(Fs3_bits)
-        Fd_bits = float16_to_bits(-(fs1 * fs2) + fs3)
+        _r = f16_nmSub(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -21540,10 +21536,9 @@ class Fnmsub_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        fs3 = bits_to_float16(Fs3_bits)
-        Fd_bits = float16_to_bits(-(fs1 * fs2) + fs3)
+        _r = f16_nmSub(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuFMAResult(result_0=Fd_bits, flags=flags)
@@ -21584,10 +21579,10 @@ class Fnmadd_s(Instruction):
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        fs3 = bits_to_float32(Fs3_bits)
-        Fd_bits = float32_to_bits(-(fs1 * fs2) - fs3)
+        # FNMADD = -(a*b) - c (single fused rounding).
+        _r = f32_nmAdd(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -21606,10 +21601,10 @@ class Fnmadd_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        fs3 = bits_to_float32(Fs3_bits)
-        Fd_bits = float32_to_bits(-(fs1 * fs2) - fs3)
+        # FNMADD = -(a*b) - c (single fused rounding).
+        _r = f32_nmAdd(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuFMAResult(result_0=Fd_bits, flags=flags)
@@ -21650,10 +21645,9 @@ class Fnmadd_d(Instruction):
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        fs3 = bits_to_float64(Fs3_bits)
-        Fd_bits = float64_to_bits(-(fs1 * fs2) - fs3)
+        _r = f64_nmAdd(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -21672,10 +21666,9 @@ class Fnmadd_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        fs3 = bits_to_float64(Fs3_bits)
-        Fd_bits = float64_to_bits(-(fs1 * fs2) - fs3)
+        _r = f64_nmAdd(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuFMAResult(result_0=Fd_bits, flags=flags)
@@ -21716,10 +21709,9 @@ class Fnmadd_h(Instruction):
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        fs3 = bits_to_float16(Fs3_bits)
-        Fd_bits = float16_to_bits(-(fs1 * fs2) - fs3)
+        _r = f16_nmAdd(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -21738,10 +21730,9 @@ class Fnmadd_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        fs3 = bits_to_float16(Fs3_bits)
-        Fd_bits = float16_to_bits(-(fs1 * fs2) - fs3)
+        _r = f16_nmAdd(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuFMAResult(result_0=Fd_bits, flags=flags)
@@ -21780,9 +21771,12 @@ class Fadd_s(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        Fd_bits = float32_to_bits(fs1 + fs2)
+        # IEEE-754 bit-level add (R2-A): result via the double
+        # struct round-trip (exact for f32+f32), flags
+        # NV/OF/UF/NX carried into fflags (see fp.py f32_add).
+        _r = f32_add(f32(Fs1_bits), f32(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -21800,9 +21794,12 @@ class Fadd_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        Fd_bits = float32_to_bits(fs1 + fs2)
+        # IEEE-754 bit-level add (R2-A): result via the double
+        # struct round-trip (exact for f32+f32), flags
+        # NV/OF/UF/NX carried into fflags (see fp.py f32_add).
+        _r = f32_add(f32(Fs1_bits), f32(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRRResult(result_0=Fd_bits, flags=flags)
@@ -21841,9 +21838,9 @@ class Fadd_d(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        Fd_bits = float64_to_bits(fs1 + fs2)
+        _r = f64_add(f64(Fs1_bits), f64(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -21861,9 +21858,9 @@ class Fadd_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        Fd_bits = float64_to_bits(fs1 + fs2)
+        _r = f64_add(f64(Fs1_bits), f64(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRRResult(result_0=Fd_bits, flags=flags)
@@ -21902,9 +21899,9 @@ class Fadd_h(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        Fd_bits = float16_to_bits(fs1 + fs2)
+        _r = f16_add(f16(Fs1_bits), f16(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -21922,9 +21919,9 @@ class Fadd_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        Fd_bits = float16_to_bits(fs1 + fs2)
+        _r = f16_add(f16(Fs1_bits), f16(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRRResult(result_0=Fd_bits, flags=flags)
@@ -21963,9 +21960,9 @@ class Fsub_s(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        Fd_bits = float32_to_bits(fs1 - fs2)
+        _r = f32_sub(f32(Fs1_bits), f32(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -21983,9 +21980,9 @@ class Fsub_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        Fd_bits = float32_to_bits(fs1 - fs2)
+        _r = f32_sub(f32(Fs1_bits), f32(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRRResult(result_0=Fd_bits, flags=flags)
@@ -22024,9 +22021,9 @@ class Fsub_d(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        Fd_bits = float64_to_bits(fs1 - fs2)
+        _r = f64_sub(f64(Fs1_bits), f64(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -22044,9 +22041,9 @@ class Fsub_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        Fd_bits = float64_to_bits(fs1 - fs2)
+        _r = f64_sub(f64(Fs1_bits), f64(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRRResult(result_0=Fd_bits, flags=flags)
@@ -22085,9 +22082,9 @@ class Fsub_h(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        Fd_bits = float16_to_bits(fs1 - fs2)
+        _r = f16_sub(f16(Fs1_bits), f16(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -22105,9 +22102,9 @@ class Fsub_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        Fd_bits = float16_to_bits(fs1 - fs2)
+        _r = f16_sub(f16(Fs1_bits), f16(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRRResult(result_0=Fd_bits, flags=flags)
@@ -22146,9 +22143,9 @@ class Fmul_s(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        Fd_bits = float32_to_bits(fs1 * fs2)
+        _r = f32_mul(f32(Fs1_bits), f32(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -22166,9 +22163,9 @@ class Fmul_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        Fd_bits = float32_to_bits(fs1 * fs2)
+        _r = f32_mul(f32(Fs1_bits), f32(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRRResult(result_0=Fd_bits, flags=flags)
@@ -22207,9 +22204,9 @@ class Fmul_d(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        Fd_bits = float64_to_bits(fs1 * fs2)
+        _r = f64_mul(f64(Fs1_bits), f64(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -22227,9 +22224,9 @@ class Fmul_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        Fd_bits = float64_to_bits(fs1 * fs2)
+        _r = f64_mul(f64(Fs1_bits), f64(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRRResult(result_0=Fd_bits, flags=flags)
@@ -22268,9 +22265,9 @@ class Fmul_h(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        Fd_bits = float16_to_bits(fs1 * fs2)
+        _r = f16_mul(f16(Fs1_bits), f16(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -22288,9 +22285,9 @@ class Fmul_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        Fd_bits = float16_to_bits(fs1 * fs2)
+        _r = f16_mul(f16(Fs1_bits), f16(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRRResult(result_0=Fd_bits, flags=flags)
@@ -23083,9 +23080,12 @@ class Fmin_s(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        Fd_bits = float32_to_bits(min(fs1, fs2))
+        # IEEE-754 bit-level fmin (R2-B, RISC-V §8.4): one NaN
+        # -> other operand's raw bits; sNaN -> NV; both zeros
+        # -> -0; sign-magnitude order (see fp.py f32_min).
+        _r = f32_min(f32(Fs1_bits), f32(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -23103,9 +23103,12 @@ class Fmin_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        Fd_bits = float32_to_bits(min(fs1, fs2))
+        # IEEE-754 bit-level fmin (R2-B, RISC-V §8.4): one NaN
+        # -> other operand's raw bits; sNaN -> NV; both zeros
+        # -> -0; sign-magnitude order (see fp.py f32_min).
+        _r = f32_min(f32(Fs1_bits), f32(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRRResult(result_0=Fd_bits, flags=flags)
@@ -23144,9 +23147,9 @@ class Fmax_s(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        Fd_bits = float32_to_bits(max(fs1, fs2))
+        _r = f32_max(f32(Fs1_bits), f32(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -23164,9 +23167,9 @@ class Fmax_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        fs2 = bits_to_float32(Fs2_bits)
-        Fd_bits = float32_to_bits(max(fs1, fs2))
+        _r = f32_max(f32(Fs1_bits), f32(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRRResult(result_0=Fd_bits, flags=flags)
@@ -23339,9 +23342,9 @@ class Fmin_d(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        Fd_bits = float64_to_bits(min(fs1, fs2))
+        _r = f64_min(f64(Fs1_bits), f64(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -23359,9 +23362,9 @@ class Fmin_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        Fd_bits = float64_to_bits(min(fs1, fs2))
+        _r = f64_min(f64(Fs1_bits), f64(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRRResult(result_0=Fd_bits, flags=flags)
@@ -23400,9 +23403,9 @@ class Fmax_d(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        Fd_bits = float64_to_bits(max(fs1, fs2))
+        _r = f64_max(f64(Fs1_bits), f64(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -23420,9 +23423,9 @@ class Fmax_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        fs2 = bits_to_float64(Fs2_bits)
-        Fd_bits = float64_to_bits(max(fs1, fs2))
+        _r = f64_max(f64(Fs1_bits), f64(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRRResult(result_0=Fd_bits, flags=flags)
@@ -23595,9 +23598,9 @@ class Fmin_h(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        Fd_bits = float16_to_bits(min(fs1, fs2))
+        _r = f16_min(f16(Fs1_bits), f16(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -23615,9 +23618,9 @@ class Fmin_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        Fd_bits = float16_to_bits(min(fs1, fs2))
+        _r = f16_min(f16(Fs1_bits), f16(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRRResult(result_0=Fd_bits, flags=flags)
@@ -23656,9 +23659,9 @@ class Fmax_h(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        Fd_bits = float16_to_bits(max(fs1, fs2))
+        _r = f16_max(f16(Fs1_bits), f16(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -23676,9 +23679,9 @@ class Fmax_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        fs2 = bits_to_float16(Fs2_bits)
-        Fd_bits = float16_to_bits(max(fs1, fs2))
+        _r = f16_max(f16(Fs1_bits), f16(Fs2_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRRResult(result_0=Fd_bits, flags=flags)
@@ -24593,9 +24596,11 @@ class Fsqrt_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
 
-        import math
-        fs1 = bits_to_float32(Fs1_bits)
-        Fd_bits = float32_to_bits(math.sqrt(fs1))
+        # IEEE-754 bit-level sqrt (R2-A): negative -> canonical NaN
+        # + NV (no math.sqrt crash); NX iff rval^2 != exact.
+        _r = f32_sqrt(f32(Fs1_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -24612,9 +24617,11 @@ class Fsqrt_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        import math
-        fs1 = bits_to_float32(Fs1_bits)
-        Fd_bits = float32_to_bits(math.sqrt(fs1))
+        # IEEE-754 bit-level sqrt (R2-A): negative -> canonical NaN
+        # + NV (no math.sqrt crash); NX iff rval^2 != exact.
+        _r = f32_sqrt(f32(Fs1_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRIResult(result_0=Fd_bits, flags=flags)
@@ -24651,9 +24658,9 @@ class Fsqrt_d(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
 
-        import math
-        fs1 = bits_to_float64(Fs1_bits)
-        Fd_bits = float64_to_bits(math.sqrt(fs1))
+        _r = f64_sqrt(f64(Fs1_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -24670,9 +24677,9 @@ class Fsqrt_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        import math
-        fs1 = bits_to_float64(Fs1_bits)
-        Fd_bits = float64_to_bits(math.sqrt(fs1))
+        _r = f64_sqrt(f64(Fs1_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRIResult(result_0=Fd_bits, flags=flags)
@@ -24709,9 +24716,9 @@ class Fsqrt_h(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
 
-        import math
-        fs1 = bits_to_float16(Fs1_bits)
-        Fd_bits = float16_to_bits(math.sqrt(fs1))
+        _r = f16_sqrt(f16(Fs1_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -24728,9 +24735,9 @@ class Fsqrt_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        import math
-        fs1 = bits_to_float16(Fs1_bits)
-        Fd_bits = float16_to_bits(math.sqrt(fs1))
+        _r = f16_sqrt(f16(Fs1_bits))
+        Fd_bits = int(_r)
+        flags = int(_r.flags)
 
         # Construct and return result dataclass
         return FpuRIResult(result_0=Fd_bits, flags=flags)

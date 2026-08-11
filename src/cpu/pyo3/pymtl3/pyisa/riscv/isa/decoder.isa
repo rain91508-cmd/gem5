@@ -2294,129 +2294,125 @@ decode QUADRANT default Unknown::unknown() {
         format FPROp {
             0x10: decode FUNCT2 {
                 0x0: fmadd_s({{
-                    fs1 = bits_to_float32(Fs1_bits)
-                    fs2 = bits_to_float32(Fs2_bits)
-                    fs3 = bits_to_float32(Fs3_bits)
-                    Fd_bits = float32_to_bits(fs1 * fs2 + fs3)
+                    # IEEE-754 single-fused-rounding FMA (R2-A): exact-Fraction
+                    # fused value rounded once, flags NV/OF/UF/NX carried into
+                    # fflags (see fp.py f32_mulAdd / _fma_bits).
+                    _r = f32_mulAdd(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatMultAccOp);
                 0x1: fmadd_d({{
-                    fs1 = bits_to_float64(Fs1_bits)
-                    fs2 = bits_to_float64(Fs2_bits)
-                    fs3 = bits_to_float64(Fs3_bits)
-                    Fd_bits = float64_to_bits(fs1 * fs2 + fs3)
+                    _r = f64_mulAdd(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatMultAccOp);
                 0x2: fmadd_h({{
-                    fs1 = bits_to_float16(Fs1_bits)
-                    fs2 = bits_to_float16(Fs2_bits)
-                    fs3 = bits_to_float16(Fs3_bits)
-                    Fd_bits = float16_to_bits(fs1 * fs2 + fs3)
+                    _r = f16_mulAdd(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatMultAccOp);
             }
             0x11: decode FUNCT2 {
                 0x0: fmsub_s({{
-                    fs1 = bits_to_float32(Fs1_bits)
-                    fs2 = bits_to_float32(Fs2_bits)
-                    fs3 = bits_to_float32(Fs3_bits)
-                    Fd_bits = float32_to_bits(fs1 * fs2 - fs3)
+                    _r = f32_mulSub(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatMultAccOp);
                 0x1: fmsub_d({{
-                    fs1 = bits_to_float64(Fs1_bits)
-                    fs2 = bits_to_float64(Fs2_bits)
-                    fs3 = bits_to_float64(Fs3_bits)
-                    Fd_bits = float64_to_bits(fs1 * fs2 - fs3)
+                    _r = f64_mulSub(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatMultAccOp);
                 0x2: fmsub_h({{
-                    fs1 = bits_to_float16(Fs1_bits)
-                    fs2 = bits_to_float16(Fs2_bits)
-                    fs3 = bits_to_float16(Fs3_bits)
-                    Fd_bits = float16_to_bits(fs1 * fs2 - fs3)
+                    _r = f16_mulSub(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatMultAccOp);
             }
             0x12: decode FUNCT2 {
                 0x0: fnmsub_s({{
-                    fs1 = bits_to_float32(Fs1_bits)
-                    fs2 = bits_to_float32(Fs2_bits)
-                    fs3 = bits_to_float32(Fs3_bits)
-                    Fd_bits = float32_to_bits(-(fs1 * fs2) + fs3)
+                    # FNMSUB = -(a*b) + c (single fused rounding).
+                    _r = f32_nmSub(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatMultAccOp);
                 0x1: fnmsub_d({{
-                    fs1 = bits_to_float64(Fs1_bits)
-                    fs2 = bits_to_float64(Fs2_bits)
-                    fs3 = bits_to_float64(Fs3_bits)
-                    Fd_bits = float64_to_bits(-(fs1 * fs2) + fs3)
+                    _r = f64_nmSub(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatMultAccOp);
                 0x2: fnmsub_h({{
-                    fs1 = bits_to_float16(Fs1_bits)
-                    fs2 = bits_to_float16(Fs2_bits)
-                    fs3 = bits_to_float16(Fs3_bits)
-                    Fd_bits = float16_to_bits(-(fs1 * fs2) + fs3)
+                    _r = f16_nmSub(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatMultAccOp);
             }
             0x13: decode FUNCT2 {
                 0x0: fnmadd_s({{
-                    fs1 = bits_to_float32(Fs1_bits)
-                    fs2 = bits_to_float32(Fs2_bits)
-                    fs3 = bits_to_float32(Fs3_bits)
-                    Fd_bits = float32_to_bits(-(fs1 * fs2) - fs3)
+                    # FNMADD = -(a*b) - c (single fused rounding).
+                    _r = f32_nmAdd(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatMultAccOp);
                 0x1: fnmadd_d({{
-                    fs1 = bits_to_float64(Fs1_bits)
-                    fs2 = bits_to_float64(Fs2_bits)
-                    fs3 = bits_to_float64(Fs3_bits)
-                    Fd_bits = float64_to_bits(-(fs1 * fs2) - fs3)
+                    _r = f64_nmAdd(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatMultAccOp);
                 0x2: fnmadd_h({{
-                    fs1 = bits_to_float16(Fs1_bits)
-                    fs2 = bits_to_float16(Fs2_bits)
-                    fs3 = bits_to_float16(Fs3_bits)
-                    Fd_bits = float16_to_bits(-(fs1 * fs2) - fs3)
+                    _r = f16_nmAdd(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatMultAccOp);
             }
             0x14: decode FUNCT7 {
                 0x0: fadd_s({{
-                    fs1 = bits_to_float32(Fs1_bits)
-                    fs2 = bits_to_float32(Fs2_bits)
-                    Fd_bits = float32_to_bits(fs1 + fs2)
+                    # IEEE-754 bit-level add (R2-A): result via the double
+                    # struct round-trip (exact for f32+f32), flags
+                    # NV/OF/UF/NX carried into fflags (see fp.py f32_add).
+                    _r = f32_add(f32(Fs1_bits), f32(Fs2_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatAddOp);
                 0x1: fadd_d({{
-                    fs1 = bits_to_float64(Fs1_bits)
-                    fs2 = bits_to_float64(Fs2_bits)
-                    Fd_bits = float64_to_bits(fs1 + fs2)
+                    _r = f64_add(f64(Fs1_bits), f64(Fs2_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatAddOp);
                 0x2: fadd_h({{
-                    fs1 = bits_to_float16(Fs1_bits)
-                    fs2 = bits_to_float16(Fs2_bits)
-                    Fd_bits = float16_to_bits(fs1 + fs2)
+                    _r = f16_add(f16(Fs1_bits), f16(Fs2_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatAddOp);
                 0x4: fsub_s({{
-                    fs1 = bits_to_float32(Fs1_bits)
-                    fs2 = bits_to_float32(Fs2_bits)
-                    Fd_bits = float32_to_bits(fs1 - fs2)
+                    _r = f32_sub(f32(Fs1_bits), f32(Fs2_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatAddOp);
                 0x5: fsub_d({{
-                    fs1 = bits_to_float64(Fs1_bits)
-                    fs2 = bits_to_float64(Fs2_bits)
-                    Fd_bits = float64_to_bits(fs1 - fs2)
+                    _r = f64_sub(f64(Fs1_bits), f64(Fs2_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatAddOp);
                 0x6: fsub_h({{
-                    fs1 = bits_to_float16(Fs1_bits)
-                    fs2 = bits_to_float16(Fs2_bits)
-                    Fd_bits = float16_to_bits(fs1 - fs2)
+                    _r = f16_sub(f16(Fs1_bits), f16(Fs2_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatAddOp);
                 0x8: fmul_s({{
-                    fs1 = bits_to_float32(Fs1_bits)
-                    fs2 = bits_to_float32(Fs2_bits)
-                    Fd_bits = float32_to_bits(fs1 * fs2)
+                    _r = f32_mul(f32(Fs1_bits), f32(Fs2_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatMultOp);
                 0x9: fmul_d({{
-                    fs1 = bits_to_float64(Fs1_bits)
-                    fs2 = bits_to_float64(Fs2_bits)
-                    Fd_bits = float64_to_bits(fs1 * fs2)
+                    _r = f64_mul(f64(Fs1_bits), f64(Fs2_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatMultOp);
                 0xa: fmul_h({{
-                    fs1 = bits_to_float16(Fs1_bits)
-                    fs2 = bits_to_float16(Fs2_bits)
-                    Fd_bits = float16_to_bits(fs1 * fs2)
+                    _r = f16_mul(f16(Fs1_bits), f16(Fs2_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatMultOp);
                 0xc: fdiv_s({{
                     import math
@@ -2497,14 +2493,17 @@ decode QUADRANT default Unknown::unknown() {
                 }
                 0x14: decode ROUND_MODE {
                     0x0: fmin_s({{
-                        fs1 = bits_to_float32(Fs1_bits)
-                        fs2 = bits_to_float32(Fs2_bits)
-                        Fd_bits = float32_to_bits(min(fs1, fs2))
+                        # IEEE-754 bit-level fmin (R2-B, RISC-V §8.4): one NaN
+                        # -> other operand's raw bits; sNaN -> NV; both zeros
+                        # -> -0; sign-magnitude order (see fp.py f32_min).
+                        _r = f32_min(f32(Fs1_bits), f32(Fs2_bits))
+                        Fd_bits = int(_r)
+                        flags = int(_r.flags)
                     }}, FloatCmpOp);
                     0x1: fmax_s({{
-                        fs1 = bits_to_float32(Fs1_bits)
-                        fs2 = bits_to_float32(Fs2_bits)
-                        Fd_bits = float32_to_bits(max(fs1, fs2))
+                        _r = f32_max(f32(Fs1_bits), f32(Fs2_bits))
+                        Fd_bits = int(_r)
+                        flags = int(_r.flags)
                     }}, FloatCmpOp);
                     0x2: fminm_s({{
                         fs1 = bits_to_float32(Fs1_bits)
@@ -2525,14 +2524,14 @@ decode QUADRANT default Unknown::unknown() {
                 }
                 0x15: decode ROUND_MODE {
                     0x0: fmin_d({{
-                        fs1 = bits_to_float64(Fs1_bits)
-                        fs2 = bits_to_float64(Fs2_bits)
-                        Fd_bits = float64_to_bits(min(fs1, fs2))
+                        _r = f64_min(f64(Fs1_bits), f64(Fs2_bits))
+                        Fd_bits = int(_r)
+                        flags = int(_r.flags)
                     }}, FloatCmpOp);
                     0x1: fmax_d({{
-                        fs1 = bits_to_float64(Fs1_bits)
-                        fs2 = bits_to_float64(Fs2_bits)
-                        Fd_bits = float64_to_bits(max(fs1, fs2))
+                        _r = f64_max(f64(Fs1_bits), f64(Fs2_bits))
+                        Fd_bits = int(_r)
+                        flags = int(_r.flags)
                     }}, FloatCmpOp);
                     0x2: fminm_d({{
                         fs1 = bits_to_float64(Fs1_bits)
@@ -2553,14 +2552,14 @@ decode QUADRANT default Unknown::unknown() {
                 }
                 0x16: decode ROUND_MODE {
                     0x0: fmin_h({{
-                        fs1 = bits_to_float16(Fs1_bits)
-                        fs2 = bits_to_float16(Fs2_bits)
-                        Fd_bits = float16_to_bits(min(fs1, fs2))
+                        _r = f16_min(f16(Fs1_bits), f16(Fs2_bits))
+                        Fd_bits = int(_r)
+                        flags = int(_r.flags)
                     }}, FloatCmpOp);
                     0x1: fmax_h({{
-                        fs1 = bits_to_float16(Fs1_bits)
-                        fs2 = bits_to_float16(Fs2_bits)
-                        Fd_bits = float16_to_bits(max(fs1, fs2))
+                        _r = f16_max(f16(Fs1_bits), f16(Fs2_bits))
+                        Fd_bits = int(_r)
+                        flags = int(_r.flags)
                     }}, FloatCmpOp);
                     0x3: fminm_h({{
                         fs1 = bits_to_float16(Fs1_bits)
@@ -2670,19 +2669,21 @@ decode QUADRANT default Unknown::unknown() {
                     }}, FloatCvtOp);
                 }
                 0x2c: fsqrt_s({{
-                    import math
-                    fs1 = bits_to_float32(Fs1_bits)
-                    Fd_bits = float32_to_bits(math.sqrt(fs1))
+                    # IEEE-754 bit-level sqrt (R2-A): negative -> canonical NaN
+                    # + NV (no math.sqrt crash); NX iff rval^2 != exact.
+                    _r = f32_sqrt(f32(Fs1_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatSqrtOp);
                 0x2d: fsqrt_d({{
-                    import math
-                    fs1 = bits_to_float64(Fs1_bits)
-                    Fd_bits = float64_to_bits(math.sqrt(fs1))
+                    _r = f64_sqrt(f64(Fs1_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatSqrtOp);
                 0x2e: fsqrt_h({{
-                    import math
-                    fs1 = bits_to_float16(Fs1_bits)
-                    Fd_bits = float16_to_bits(math.sqrt(fs1))
+                    _r = f16_sqrt(f16(Fs1_bits))
+                    Fd_bits = int(_r)
+                    flags = int(_r.flags)
                 }}, FloatSqrtOp);
                 0x50: decode ROUND_MODE {
                     0x0: fle_s({{
