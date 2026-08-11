@@ -16,12 +16,15 @@ LSQ parent must:
   3. Store cluster_id/iq_local_id on the LQ entry so completion sites can fire
   4. Fire fu_real_complete at every LDA completion site
 """
-import os, sys
+
+import os
+import sys
+
 sys.path.insert(0, os.path.dirname(__file__))
 import pytest
 from conftest import make_lsq_parent
-from o3.params import O3Params as P
 from o3.interfaces.lsq_dcache_ifc import LoadDCacheResp
+from o3.params import O3Params as P
 
 
 class TestFuRealCompletePort:
@@ -40,10 +43,9 @@ class TestFuRealCompletePort:
         dut = make_lsq_parent()
         # Mock the port to ensure it is callable (will be set by //= wiring
         # in production; tests set .method directly).
-        assert hasattr(dut.fu_real_complete, "method") or \
-               hasattr(dut.fu_real_complete, "__call__"), (
-            "fu_real_complete CallerIfcCL must be callable"
-        )
+        assert hasattr(dut.fu_real_complete, "method") or hasattr(
+            dut.fu_real_complete, "__call__"
+        ), "fu_real_complete CallerIfcCL must be callable"
 
 
 class TestExecuteLoadAcceptsClusterArgs:
@@ -56,12 +58,18 @@ class TestExecuteLoadAcceptsClusterArgs:
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
         # Should not raise — cluster_id and iq_local_id are new kwargs
         dut.execute_load(
-            lq_idx, vaddr=0x1000, tid=0,
-            cluster_id=P.Cluster_Mem, iq_local_id=5,
+            lq_idx,
+            vaddr=0x1000,
+            tid=0,
+            cluster_id=P.Cluster_Mem,
+            iq_local_id=5,
         )
         # Verify the slot captured cluster_id/iq_local_id
-        non_none = [p for p in range(dut.cfg_load_ports)
-                    if dut.pending_exec_load_slots[p] is not None]
+        non_none = [
+            p
+            for p in range(dut.cfg_load_ports)
+            if dut.pending_exec_load_slots[p] is not None
+        ]
         assert len(non_none) == 1
         slot = dut.pending_exec_load_slots[non_none[0]]
         assert slot["cluster_id"] == P.Cluster_Mem
@@ -73,8 +81,11 @@ class TestExecuteLoadAcceptsClusterArgs:
         dut = make_lsq_parent()
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
-        non_none = [p for p in range(dut.cfg_load_ports)
-                    if dut.pending_exec_load_slots[p] is not None]
+        non_none = [
+            p
+            for p in range(dut.cfg_load_ports)
+            if dut.pending_exec_load_slots[p] is not None
+        ]
         slot = dut.pending_exec_load_slots[non_none[0]]
         assert slot["cluster_id"] == 0
         assert slot["iq_local_id"] == 0
@@ -84,19 +95,24 @@ class TestExecuteLoadAcceptsClusterArgs:
         must be written to the LQ entry so completion sites can read them."""
         dut = make_lsq_parent()
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.sim_tick(); dut.sim_tick()  # insert_load populates entry
+        dut.sim_tick()
+        dut.sim_tick()  # insert_load populates entry
         dut.execute_load(
-            lq_idx, vaddr=0x1000, tid=0,
-            cluster_id=P.Cluster_Mem, iq_local_id=7,
+            lq_idx,
+            vaddr=0x1000,
+            tid=0,
+            cluster_id=P.Cluster_Mem,
+            iq_local_id=7,
         )
-        dut.sim_tick(); dut.sim_tick()  # execute_load fills entry
+        dut.sim_tick()
+        dut.sim_tick()  # execute_load fills entry
         entry = dut.lq_core.state_lq[lq_idx]
-        assert entry["cluster_id"] == P.Cluster_Mem, (
-            f"LQ entry must store cluster_id; got {entry.get('cluster_id')}"
-        )
-        assert entry["iq_local_id"] == 7, (
-            f"LQ entry must store iq_local_id; got {entry.get('iq_local_id')}"
-        )
+        assert (
+            entry["cluster_id"] == P.Cluster_Mem
+        ), f"LQ entry must store cluster_id; got {entry.get('cluster_id')}"
+        assert (
+            entry["iq_local_id"] == 7
+        ), f"LQ entry must store iq_local_id; got {entry.get('iq_local_id')}"
 
 
 class TestSquashedLDAFastPathQ13:
@@ -116,8 +132,12 @@ class TestSquashedLDAFastPathQ13:
         # Insert + execute_load squashed LDA
         lq_idx = dut.insert_load(seqnum=42, tid=0, pc=0, mem_size=4)
         dut.execute_load(
-            lq_idx, vaddr=0x1000, tid=0, squashed=True,
-            cluster_id=P.Cluster_Mem, iq_local_id=11,
+            lq_idx,
+            vaddr=0x1000,
+            tid=0,
+            squashed=True,
+            cluster_id=P.Cluster_Mem,
+            iq_local_id=11,
         )
         dut.sim_tick()  # up_process runs squashed-bypass + fires fu_real_complete
         # Q13: must fire in THIS tick, not wait for D-Cache
@@ -125,9 +145,10 @@ class TestSquashedLDAFastPathQ13:
             f"Squashed LDA must fire fu_real_complete immediately; "
             f"got {len(fired)} calls"
         )
-        assert fired[0] == (P.Cluster_Mem, 11), (
-            f"fu_real_complete args mismatch; got {fired[0]}"
-        )
+        assert fired[0] == (
+            P.Cluster_Mem,
+            11,
+        ), f"fu_real_complete args mismatch; got {fired[0]}"
 
     def test_squashed_lda_does_not_wait_for_dcache(self):
         """Squashed LDA fires fu_real_complete WITHOUT requiring a
@@ -138,8 +159,12 @@ class TestSquashedLDAFastPathQ13:
         dut.fu_real_complete.method = lambda *a, **kw: fired.append(a)
         lq_idx = dut.insert_load(seqnum=42, tid=0, pc=0, mem_size=4)
         dut.execute_load(
-            lq_idx, vaddr=0x1000, tid=0, squashed=True,
-            cluster_id=P.Cluster_Mem, iq_local_id=3,
+            lq_idx,
+            vaddr=0x1000,
+            tid=0,
+            squashed=True,
+            cluster_id=P.Cluster_Mem,
+            iq_local_id=3,
         )
         dut.sim_tick()
         # Even with no dcache_resp, fu_real_complete must have fired once
@@ -149,12 +174,12 @@ class TestSquashedLDAFastPathQ13:
         # The translate_req mock (no-op) tracks DTLB; we can verify the
         # LQ entry did not enter waiting_resp fsm.
         entry = dut.lq_core.state_lq[lq_idx]
-        assert entry["completed"] is True, (
-            "Squashed LDA must mark entry completed in bypass path"
-        )
-        assert entry["fsm"] != "waiting_resp", (
-            "Squashed LDA must NOT enter waiting_resp (no D-Cache access)"
-        )
+        assert (
+            entry["completed"] is True
+        ), "Squashed LDA must mark entry completed in bypass path"
+        assert (
+            entry["fsm"] != "waiting_resp"
+        ), "Squashed LDA must NOT enter waiting_resp (no D-Cache access)"
 
     def test_squashed_lda_no_duplicate_fu_real_complete_at_completion(self):
         """Squashed LDA fires fu_real_complete ONLY at issue (Q13 fast path).
@@ -165,12 +190,18 @@ class TestSquashedLDAFastPathQ13:
         dut.fu_real_complete.method = lambda *a, **kw: fired.append(a)
         lq_idx = dut.insert_load(seqnum=42, tid=0, pc=0, mem_size=4)
         dut.execute_load(
-            lq_idx, vaddr=0x1000, tid=0, squashed=True,
-            cluster_id=P.Cluster_Mem, iq_local_id=11,
+            lq_idx,
+            vaddr=0x1000,
+            tid=0,
+            squashed=True,
+            cluster_id=P.Cluster_Mem,
+            iq_local_id=11,
         )
         dut.sim_tick()  # Q13 fast path fires once
         # Multiple additional ticks should NOT fire again
-        dut.sim_tick(); dut.sim_tick(); dut.sim_tick()
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.sim_tick()
         assert len(fired) == 1, (
             f"Squashed LDA must fire fu_real_complete exactly once; "
             f"got {len(fired)}"
@@ -189,9 +220,13 @@ class TestNormalLDACompletionFiresFuRealComplete:
         dut.fu_real_complete.method = lambda *a, **kw: fired.append(a)
         # Insert + execute_load normal LDA
         lq_idx = dut.insert_load(seqnum=7, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()  # D1: dispatch tick — LQ entry valid before execute
         dut.execute_load(
-            lq_idx, vaddr=0x1000, tid=0,
-            cluster_id=P.Cluster_Mem, iq_local_id=9,
+            lq_idx,
+            vaddr=0x1000,
+            tid=0,
+            cluster_id=P.Cluster_Mem,
+            iq_local_id=9,
         )
         dut.sim_tick()  # parent processes execute_load, issues translate_req
         # No fu_real_complete yet — waiting for D-Cache
@@ -214,9 +249,10 @@ class TestNormalLDACompletionFiresFuRealComplete:
             f"Normal LDA must fire fu_real_complete on D-Cache response; "
             f"got {len(fired)} calls"
         )
-        assert fired[0] == (P.Cluster_Mem, 9), (
-            f"fu_real_complete args mismatch; got {fired[0]}"
-        )
+        assert fired[0] == (
+            P.Cluster_Mem,
+            9,
+        ), f"fu_real_complete args mismatch; got {fired[0]}"
 
     def test_normal_lda_no_fu_real_complete_before_dcache_resp(self):
         """Normal LDA must NOT fire fu_real_complete before D-Cache
@@ -225,18 +261,23 @@ class TestNormalLDACompletionFiresFuRealComplete:
         fired = []
         dut.fu_real_complete.method = lambda *a, **kw: fired.append(a)
         lq_idx = dut.insert_load(seqnum=7, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()  # D1: dispatch tick — LQ entry valid before execute
         dut.execute_load(
-            lq_idx, vaddr=0x1000, tid=0,
-            cluster_id=P.Cluster_Mem, iq_local_id=2,
+            lq_idx,
+            vaddr=0x1000,
+            tid=0,
+            cluster_id=P.Cluster_Mem,
+            iq_local_id=2,
         )
         dut.sim_tick()  # execute_load processed
         dut.translate_result(0, 0x1000, 0, False, 0)
         dut.sim_tick()  # phys_addr set
         # Multiple ticks before D-Cache response — no fire
-        dut.sim_tick(); dut.sim_tick()
-        assert len(fired) == 0, (
-            "Normal LDA must not fire fu_real_complete before D-Cache resp"
-        )
+        dut.sim_tick()
+        dut.sim_tick()
+        assert (
+            len(fired) == 0
+        ), "Normal LDA must not fire fu_real_complete before D-Cache resp"
 
 
 class TestTranslationFaultLDAFiresFuRealComplete:
@@ -251,9 +292,13 @@ class TestTranslationFaultLDAFiresFuRealComplete:
         fired = []
         dut.fu_real_complete.method = lambda *a, **kw: fired.append(a)
         lq_idx = dut.insert_load(seqnum=11, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()  # D1: dispatch tick — LQ entry valid before execute
         dut.execute_load(
-            lq_idx, vaddr=0x1000, tid=0,
-            cluster_id=P.Cluster_Mem, iq_local_id=15,
+            lq_idx,
+            vaddr=0x1000,
+            tid=0,
+            cluster_id=P.Cluster_Mem,
+            iq_local_id=15,
         )
         dut.sim_tick()  # parent processes execute_load, issues translate_req
         assert len(fired) == 0
@@ -266,6 +311,7 @@ class TestTranslationFaultLDAFiresFuRealComplete:
             f"Translation fault LDA must fire fu_real_complete; "
             f"got {len(fired)} calls"
         )
-        assert fired[0] == (P.Cluster_Mem, 15), (
-            f"fu_real_complete args mismatch; got {fired[0]}"
-        )
+        assert fired[0] == (
+            P.Cluster_Mem,
+            15,
+        ), f"fu_real_complete args mismatch; got {fired[0]}"

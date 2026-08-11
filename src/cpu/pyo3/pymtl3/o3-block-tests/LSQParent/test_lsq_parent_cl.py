@@ -410,6 +410,7 @@ class TestSplitUnaligned:
         dut = make_lsq_parent()
         # vaddr=0xFFE, size=4: spans bytes 0xFFE-0x1001, crosses 4KB boundary
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()  # D1: dispatch tick — entry valid before execute
         dut.execute_load(lq_idx, vaddr=0xFFE, tid=0)
         dut.sim_tick()
         dut.sim_tick()
@@ -433,6 +434,7 @@ class TestSplitUnaligned:
 
         dut.parent_translate_req.method = capture_translate
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()  # D1: dispatch tick — entry valid before execute
         dut.execute_load(lq_idx, vaddr=0xFFE, tid=0)
         dut.sim_tick()
         # Should issue two translate_reqs: one for frag0 (0xFFE), one for frag1 (0x1000)
@@ -452,6 +454,7 @@ class TestSplitUnaligned:
 
         dut.parent_translate_req.method = capture_translate
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()  # D1: dispatch tick — entry valid before execute
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()
         assert len(translate_calls) == 1
@@ -466,6 +469,7 @@ class TestSplitFragmentCompletion:
         eff_addr_valid still False (load not fully translated)."""
         dut = make_lsq_parent()
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()  # D1: dispatch tick — entry valid before execute
         dut.execute_load(lq_idx, vaddr=0xFFE, tid=0)
         dut.sim_tick()
         dut.sim_tick()
@@ -485,6 +489,7 @@ class TestSplitFragmentCompletion:
         frag0_valid=False, eff_addr_valid still False."""
         dut = make_lsq_parent()
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()  # D1: dispatch tick — entry valid before execute
         dut.execute_load(lq_idx, vaddr=0xFFE, tid=0)
         dut.sim_tick()
         dut.sim_tick()
@@ -503,6 +508,7 @@ class TestSplitFragmentCompletion:
         """When both fragments return, eff_addr_valid=True (load fully translated)."""
         dut = make_lsq_parent()
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()  # D1: dispatch tick — entry valid before execute
         dut.execute_load(lq_idx, vaddr=0xFFE, tid=0)
         dut.sim_tick()
         dut.sim_tick()
@@ -550,6 +556,7 @@ class TestSplitStore:
         """Store crossing page boundary is detected as split."""
         dut = make_lsq_parent()
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()  # D1: dispatch tick — entry valid before execute
         dut.execute_store_addr(sq_idx, vaddr=0xFFE, tid=0)
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
@@ -581,6 +588,7 @@ class TestSplitStore:
 
         dut.parent_translate_req.method = capture_translate
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()  # D1: dispatch tick — entry valid before execute
         dut.execute_store_addr(sq_idx, vaddr=0xFFE, tid=0)
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
@@ -595,6 +603,7 @@ class TestSplitStore:
         """When both store fragments return, eff_addr_valid=True."""
         dut = make_lsq_parent()
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()  # D1: dispatch tick — entry valid before execute
         dut.execute_store_addr(sq_idx, vaddr=0xFFE, tid=0)
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
@@ -712,6 +721,7 @@ class TestWiringIntegration:
         """
         dut = make_lsq_parent()
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()  # D1: dispatch tick — entry valid before execute
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()
         dut.sim_tick()
@@ -725,6 +735,7 @@ class TestWiringIntegration:
         Same wiring path as load but for stores (is_load=False)."""
         dut = make_lsq_parent()
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()  # D1: dispatch tick — entry valid before execute
         dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
@@ -1134,6 +1145,7 @@ class TestVaddrPropagation:
         dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
         dut.lq_core.forward_query.method = lambda *a, **k: (False, False, 0, 0)
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()  # D1: dispatch tick — entry valid before execute
         dut.execute_load(lq_idx, vaddr=0xDEAD, tid=0)
         dut.sim_tick()
         dut.sim_tick()  # insert processed
@@ -1149,6 +1161,7 @@ class TestVaddrPropagation:
         dut = make_lsq_parent()
         dut.dcache_store_pa_req.method = lambda *a, **k: None
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()  # D1: dispatch tick — entry valid before execute
         dut.execute_store_addr(sq_idx, vaddr=0xCAFE, tid=0)
         dut.execute_store_data(sq_idx, data=0, tid=0)
         dut.sim_tick()
@@ -1317,6 +1330,7 @@ class TestParentDcacheResp:
         dut = make_lsq_parent()
         # Set up a split store at SQ index 0 (crosses page boundary)
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()  # D1: dispatch tick — entry valid before execute
         dut.execute_store_addr(sq_idx, vaddr=0xFFE, tid=0)
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
@@ -1534,6 +1548,7 @@ class TestExecuteLoadStoreRefined:
         by execute_load."""
         dut = make_lsq_parent()
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=8)
+        dut.sim_tick()  # D1: dispatch tick — entry valid before execute
         dut.execute_load(lq_idx, vaddr=0xABCD, tid=0)
         dut.sim_tick()
         dut.sim_tick()
@@ -1555,6 +1570,7 @@ class TestExecuteLoadStoreRefined:
         overwritten by insert's entry population."""
         dut = make_lsq_parent()
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()  # D1: dispatch tick — entry valid before execute
         dut.execute_store_addr(sq_idx, vaddr=0xBEEF, tid=0)
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
@@ -2349,6 +2365,7 @@ class TestAmoLqSqPair:
         sq_idx = dut.insert_store(
             seqnum=5, tid=0, pc=0x100, mem_size=4
         )  # NOT is_atomic
+        dut.sim_tick()  # D1: dispatch tick — entries valid before execute
         dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.execute_load(lq_idx, vaddr=0x2000, tid=0)
@@ -3379,14 +3396,24 @@ class TestN2DecodeInfoAtInsert:
         assert (
             dut.sq_store.state_reservation_valid[0] is False
         ), "No LL reservation should be set"
-        # After writeback, SC should be completed (fast-fail path)
-        # Advance ticks to let up_once_writeback_stores run
+        # After writeback, the SC fast-fails and is immediately retired by the
+        # store-complete batch-pop (Fix A), so the freed slot has valid=False.
+        # sc_failed persists through free and records the failure; committed
+        # also persists.  Do NOT assert completed on a freed slot (the pop
+        # resets it to False).
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.sq_store.state_sq[sq_idx]["completed"] is True, (
-            "SC should fast-complete (fail) when no reservation — N2 activates "
+        entry = dut.sq_store.state_sq[sq_idx]
+        assert entry["sc_failed"] is True, (
+            "SC should fast-fail (sc_failed) when no reservation — N2 activates "
             "this dead-code path via is_sc at insert time"
         )
+        assert (
+            entry["valid"] is False
+        ), "failed SC should be retired (valid=False) by the batch-pop"
+        assert (
+            entry["committed"] is True
+        ), "failed SC keeps committed=True through fast-fail"
 
 
 class TestEndToEndIntegration:
@@ -3509,6 +3536,7 @@ class TestEndToEndIntegration:
         # so the store at sq_idx=0 is in the forward CAM scan range.
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x8000, mem_size=4)
         lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x4000, mem_size=4)
+        dut.sim_tick()  # D1: dispatch tick — entries valid before execute
         dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.execute_load(lq_idx, vaddr=PA, tid=0, inst_list_idx=LOAD_ILIDX)
@@ -3763,11 +3791,19 @@ class TestEndToEndIntegration:
             f"dcache_store_pa_req should NOT fire for SC failure "
             f"(store_fired={store_fired})"
         )
+        # The failed SC fast-completes and is immediately retired by the
+        # store-complete batch-pop (Fix A), so the freed slot has valid=False.
+        # sc_failed persists through free; committed persists.  Do NOT assert
+        # completed on a freed slot (the pop resets it to False).
+        entry = dut.sq_store.state_sq[sq_idx]
         assert (
-            dut.sq_store.state_sq[sq_idx]["completed"] is True
-        ), "SC should fast-complete (fail) when no reservation"
+            entry["sc_failed"] is True
+        ), "SC should fast-fail (sc_failed) when no reservation"
         assert (
-            dut.sq_store.state_sq[sq_idx]["committed"] is True
+            entry["valid"] is False
+        ), "failed SC should be retired (valid=False) by the batch-pop"
+        assert (
+            entry["committed"] is True
         ), "SC should be committed after fast-fail"
 
     # ------------------------------------------------------------------

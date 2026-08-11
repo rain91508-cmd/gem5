@@ -346,14 +346,56 @@ def up_once_writeback_stores():
             s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
             continue
         if not entry["canWB"]: continue
-        # SC reservation check (Spec §3.9) — per-thread
-        if entry["is_sc"] and not s.state_reservation_valid[tid]:
+        # Fix B (rv64ua lrsc, ADR 0027): gate the SC reservation check on
+        # execution.  canWB is set at non-spec release BEFORE the SC's
+        # STA/DTLB/set_phys_addr complete; checking with phys_addr=0
+        # spuriously FAILs the cache-line match.  Wait until EA+PA
+        # (eff_addr_valid) AND store data (data_valid, delivered by the
+        # parent's STD path per ADR 0027) are ready, then re-check next
+        # cycle.  Does NOT advance WBIt — retry next cycle.
+        if entry["is_sc"] and not (
+            entry["eff_addr_valid"] and entry["data_valid"]
+        ):
+            continue  # do not advance WBIt — retry next cycle
+        # SC reservation check (Spec §3.9) — per-thread.  rv64ua: the
+        # reservation only counts if (1) valid, (2) its cache line matches
+        # the SC's address, and (3) set by an LR program-order-OLDER than
+        # the SC (reservation_pc < SC pc — WAR hazard).
+        if entry["is_sc"] and not (
+            s.state_reservation_valid[tid]
+            and (s.state_reservation_addr[tid] & ~0x3F
+                 == entry["phys_addr"] & ~0x3F)
+            and s.state_reservation_pc[tid] < entry["pc"]
+        ):
+            # SC failure: fast-complete, no D-Cache write.
+            # ADR 0023 EXCEPTION: `completed=True` is normally set ONLY by
+            # the store_complete handler (D-Cache ack time).  The SC-failure
+            # skip path is the exception — no D-Cache ack ever arrives, so
+            # it sets completed=True at decision time.
+            entry["sc_failed"] = True
+            if (s.state_reservation_valid[tid]
+                    and s.state_reservation_pc[tid] < entry["pc"]):
+                s.clear_reservation(entry["phys_addr"], tid)
+            if entry["dest_phys_reg"]:
+                # write result 1 to dest + wake IQ + scoreboard
+                s.lsq_execute_resp(create_load(entry["seqnum"], tid, 1, 0,
+                    entry["dest_phys_reg"], is_sc=True))
+                s.fu_real_complete(entry["cluster_id"], entry["iq_local_id"])
+                s.sb_setReg(entry["dest_phys_reg"])
             entry["completed"] = True
             entry["committed"] = True
             entry["fsm"]       = "committed"
+            # Fix A (rv64ua lrsc): a FAILed SC issues no D-Cache store, so
+            # store_complete never fires and the SQ head would wedge.  Set
+            # pending_store_complete to trigger the existing store-complete
+            # batch-pop (§3.11) and retire the completed SC exactly like a
+            # popped entry.  Do NOT fire store_complete_notify (no memory
+            # was written) and do NOT set storeInFlight (no store issued).
+            s.pending_store_complete = True
+            s.pending_store_complete_tid = tid
             s.next_storeWBIt[tid]  = (local_wb_it + 1) % s.cfg_sq_per_thread
             s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
-            continue
+            continue  # no storeInFlight — keep scanning threads
         # Release/SC SQ-head ordering (Spec §1.4, §3.5)
         if (entry["is_sc"] or entry["is_release"]) and local_wb_it != s.state_store_head[tid]:
             continue

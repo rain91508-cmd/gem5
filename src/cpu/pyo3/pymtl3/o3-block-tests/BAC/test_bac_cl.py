@@ -1105,11 +1105,13 @@ class TestBacResteerAck:
         assert bac._next_pending_resteer_ack[0] is False
 
     def test_resteer_guard_while_squashing(self):
-        """bac_resteer is ignored when already Squashing (Priority 4 guard).
+        """bac_resteer while Squashing is buffered, not dropped (a66287a5).
 
-        Spec reference: Section 2.2 Priority 4 — bacStatus[tid] != Squashing
-        guard prevents a second Fetch squash while BAC is already in the
-        one-cycle Squashing transient.
+        Spec reference: Section 3.2 Priority 4 — bac_resteer buffers into
+        _pending_bac_resteer unconditionally; up_tick runs the
+        Squashing->Running auto-transition (Priority 11) BEFORE consuming
+        the buffer, so the resteer overrides, re-enters Squashing with the
+        new PC, and sets a pending ack (visible one cycle later).
         """
         bac = make_bac()
         bac.set_status(0, BACStatus.Squashing)
@@ -1122,11 +1124,17 @@ class TestBacResteerAck:
         )
         resp = bac.bac_resteer_from_fetch(req)
 
-        # Resteer should be ignored — PC unchanged, no pending ack
+        # Before up_tick consumes the buffer: PC/status unchanged, no ack
         assert bac.get_pc(0) == 0x1000
         assert bac.get_status(0) == BACStatus.Squashing
         assert resp.bac_resteer_ack is False
-        bac.sim_tick()  # Process buffered bac_resteer in up_tick
+        bac.sim_tick()  # up_tick: Squashing->Running, then buffer overrides
+        # Resteer took effect: new PC, re-entered Squashing, ack pending
+        assert bac._next_pending_resteer_ack[0] is True
+        assert bac._next_bacPC[0] == 0x2000
+        assert bac._next_bacStatus[0] == BACStatus.Squashing
+        bac.sim_tick()  # ack registers one cycle after the resteer
+        assert bac.get_resteer_ack(0) is True
         assert bac._next_pending_resteer_ack[0] is False
 
 

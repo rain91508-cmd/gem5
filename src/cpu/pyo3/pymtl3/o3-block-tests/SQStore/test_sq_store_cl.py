@@ -210,18 +210,41 @@ class TestSCLR:
         assert hasattr(dut, "set_reservation")
 
     def test_sc_failure_completes_without_write(self):
-        """SC failure: fast-complete via two-stage pipeline (no D-Cache write)."""
+        """SC failure: fast-complete via two-stage pipeline (no D-Cache write).
+
+        ADR 0027 STA/STD decomposition: the SQ entry's data_valid flag is
+        set by the parent's STD path (execute_store_data).  The sub-block
+        has no execute_store_data interface, so the test pokes data_valid
+        directly to simulate STD arrival.  The Fix B gate
+        (eff_addr_valid && data_valid) then lets the SC reservation check
+        run: no reservation → fast-complete without a D-Cache write.
+        """
         dut = make_sq_store()
         dut.insert(0, seqnum=1, size=4, sq_head=0, is_atomic=False, is_sc=True)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
-        dut.sim_tick()  # fsm='executed'
+        dut.sim_tick()  # fsm='waiting_data' (data_valid not yet set)
+        # Simulate STD delivery: set data_valid so the entry reaches 'executed'
+        # and the Fix B gate (eff_addr_valid && data_valid) is satisfied.
+        dut.state_sq[0]["data_valid"] = True
+        # Record any D-Cache write attempts (SC failure must issue none).
+        write_calls = []
+
+        def capture_write(req):
+            write_calls.append(req.phys_addr)
+
+        dut.dcache_store_pa_req.method = capture_write
         dut.commit_stores(tid=0, youngest_seqnum=1)
-        dut.sim_tick()  # commit → canWB=True
-        dut.sim_tick()  # up_once_writeback_stores: SC check → no reservation → fast-complete
+        dut.sim_tick()  # commit → canWB=True; writeback engine: SC fast-complete
         assert dut.state_sq[0]["completed"] is True
+        assert dut.state_sq[0]["committed"] is True
+        assert len(write_calls) == 0  # SC failure: no D-Cache write
+        dut.sim_tick()  # Fix A batch-pop retires the completed SC
+        assert dut.state_sq[0]["valid"] is False
+        assert dut.state_store_head[0] == 1
+        assert dut.state_store_count[0] == 0
 
 
 class TestBarrierFence:
@@ -941,6 +964,11 @@ class TestFenceOrdering:
         dut.set_reservation(addr=0x2000, tid=0, pc=0x2000)
         dut.sim_tick()
         dut.sim_tick()
+        # ADR 0027: simulate STD arrival for B — data_valid is set by the
+        # parent's STD path, which the sub-block test never exercises.  The
+        # Fix B gate (eff_addr_valid && data_valid) otherwise keeps B from
+        # ever reaching the SC reservation check.
+        dut.state_sq[1]["data_valid"] = True
         dut.commit_stores(youngest_seqnum=2)
         dut.sim_tick()
         dut.sim_tick()  # A fires

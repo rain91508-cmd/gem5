@@ -36,8 +36,10 @@ class TestLSQParentTranslateResultPushesL2:
         dut = make_lsq_parent(cfg_L2_HIT_LAT=3, cfg_ISS_LAT=1)
 
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0,
-                        cluster_id=4, iq_local_id=7)
+        dut.sim_tick()  # D1: dispatch tick — LQ entry valid before execute
+        dut.execute_load(
+            lq_idx, vaddr=0x1000, tid=0, cluster_id=4, iq_local_id=7
+        )
         # T_issue: push L1 + trigger DTLB
         dut.sim_tick()
         # T_tlb: simulate DTLB translate_result arriving with non-fault paddr
@@ -46,14 +48,19 @@ class TestLSQParentTranslateResultPushesL2:
         # cycle, then up_once_load_translated issues dcache_load_pa_req).
         # LSQParent.up_process in translate_result branch calls
         # parent_lq_set_phys_addr AND pushes to L2 shift register.
-        dut.translate_result(tag=lq_idx, paddr=0xABCD, fault=0,
-                            l1_hit=False, l1_data=0)
+        dut.translate_result(
+            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=False, l1_data=0
+        )
         dut.sim_tick()
 
         # Find the entry in L2 shift register
         found = False
         for i, slot in enumerate(dut.lq_core.state_l2_spec_shift_reg):
-            if slot["valid"] and slot["cluster_id"] == 4 and slot["iq_local_id"] == 7:
+            if (
+                slot["valid"]
+                and slot["cluster_id"] == 4
+                and slot["iq_local_id"] == 7
+            ):
                 found = True
                 break
         assert found, (
@@ -70,12 +77,14 @@ class TestLSQParentTranslateResultPushesL2:
         dut = make_lsq_parent(cfg_L2_HIT_LAT=3, cfg_ISS_LAT=1)
 
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0,
-                        cluster_id=4, iq_local_id=7)
+        dut.execute_load(
+            lq_idx, vaddr=0x1000, tid=0, cluster_id=4, iq_local_id=7
+        )
         dut.sim_tick()
         # Fault path: translate_result with fault=1 (non-zero)
-        dut.translate_result(tag=lq_idx, paddr=0x0, fault=42,
-                            l1_hit=False, l1_data=0)
+        dut.translate_result(
+            tag=lq_idx, paddr=0x0, fault=42, l1_hit=False, l1_data=0
+        )
         dut.sim_tick()
 
         # L2 shift register should be empty (no push for fault path)
@@ -100,12 +109,15 @@ class TestLSQParentL2ShiftRegisterPopFires:
         dut.fu_early_complete.method = lambda *a, **k: fired_acks.append(a)
 
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0,
-                        cluster_id=4, iq_local_id=7)
+        dut.sim_tick()  # D1: dispatch tick — LQ entry valid before execute
+        dut.execute_load(
+            lq_idx, vaddr=0x1000, tid=0, cluster_id=4, iq_local_id=7
+        )
         dut.sim_tick()  # T_issue: push L1, trigger DTLB
         # T_tlb: translate_result arrives
-        dut.translate_result(tag=lq_idx, paddr=0xABCD, fault=0,
-                            l1_hit=False, l1_data=0)
+        dut.translate_result(
+            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=False, l1_data=0
+        )
         fired_acks.clear()
 
         # Tick 1 (T_tlb → T_tlb+1): L2 push + shift; entry at slot[0]
@@ -116,9 +128,10 @@ class TestLSQParentL2ShiftRegisterPopFires:
         fired_before_l2_pop = list(fired_acks)
         fired_acks.clear()
 
-        # Tick 2 (T_tlb+1 → T_tlb+2): L2 pop fires fu_early_complete(4, 7)
+        # Tick 2 (T_tlb+1 → T_tlb+2): L2 pop fires fu_early_complete(4, 7, 1)
+        # (D4 3-tuple carries the producing load's seqnum).
         dut.sim_tick()
-        assert (4, 7) in fired_acks, (
+        assert (4, 7, 1) in fired_acks, (
             f"L2 shift register pop at T_tlb + 2 must fire "
-            f"fu_early_complete(4, 7); got {fired_acks}"
+            f"fu_early_complete(4, 7, 1); got {fired_acks}"
         )

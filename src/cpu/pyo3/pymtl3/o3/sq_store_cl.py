@@ -692,7 +692,20 @@ class SQStoreCL(Component):
                         # Normal store: full coverage -> forward
                         if req_s >= st_s and req_e <= st_e:
                             found_hit = True
-                            found_data = entry["store_data"]
+                            # P6 (byte-select, Spec §3.3 line 528):
+                            # store_data is right-aligned to the STORE's
+                            # phys_addr. A load fully contained in the store
+                            # but starting at a non-zero byte offset must
+                            # receive the byte(s) at ITS start address:
+                            # fwd_data = byte_select(store_data,
+                            #                       req_s - st_s, size).
+                            # Without this, the LQ extracts the store's low
+                            # bytes (e.g. sh 0x9b9a @ data+1 then lb @
+                            # data+2 returned 0x9a instead of 0x9b).
+                            _fwd_offset = req_s - st_s
+                            found_data = (
+                                entry["store_data"] >> (_fwd_offset * 8)
+                            ) & ((1 << (size * 8)) - 1)
                             break
                         else:
                             # C1: capture youngest partial stalling seqnum
@@ -1210,7 +1223,13 @@ class SQStoreCL(Component):
                         # Full coverage?
                         if req_s >= st_s and req_e <= st_e:
                             found_hit = True
-                            found_data = entry["store_data"]
+                            # P6 (byte-select): same invariant as
+                            # _forward_method — forward data right-aligned to
+                            # the load's start address (Spec §3.3 line 622).
+                            _fwd_offset = req_s - st_s
+                            found_data = (
+                                entry["store_data"] >> (_fwd_offset * 8)
+                            ) & ((1 << (s.pending_forward_size * 8)) - 1)
                             break
                         else:
                             # C1: capture youngest partial stalling seqnum

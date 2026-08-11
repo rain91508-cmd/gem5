@@ -1863,6 +1863,13 @@ class LQCoreCL(Component):
                     entry["stalled"] = True
                     entry["eff_addr_valid"] = False
                     entry["fsm"] = "stalled"
+                    # P7 (D5): cancel L1/L2 speculation shift entries when the
+                    # load stalls on a predicted producer. The natural pop
+                    # would otherwise broadcast fu_early_complete and wake the
+                    # consumer to read stale data before the store data lands.
+                    _cancel_shift_speculation(
+                        entry["cluster_id"], entry["iq_local_id"]
+                    )
                     continue
 
                 # GAP-4B/ADR 0020: Strictly-ordered load not at LQ commit head
@@ -1958,6 +1965,14 @@ class LQCoreCL(Component):
                     entry["stalled"] = True
                     entry["eff_addr_valid"] = False
                     entry["fsm"] = "stalled"
+                    # P7 (D5): cancel L1/L2 speculation shift entries when the
+                    # load stalls on a store whose data is not ready (ADR 0027
+                    # dynamic dependency). The natural pop would fire
+                    # fu_early_complete speculatively and wake the consumer to
+                    # read stale data; cancel-at-stall makes the pop silent.
+                    _cancel_shift_speculation(
+                        entry["cluster_id"], entry["iq_local_id"]
+                    )
                     # C10: store the SQ index of the waiting_data store
                     # for matching in up_once_dependents_unstall.
                     # fwd_waiting_data comes from forward_query's return

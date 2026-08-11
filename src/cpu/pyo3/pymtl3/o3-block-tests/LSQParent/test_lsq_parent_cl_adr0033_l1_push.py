@@ -30,19 +30,19 @@ class TestLSQParentL1ShiftRegisterParamForwarding:
     def test_lsq_parent_accepts_l1_hit_lat_kwarg(self):
         """LSQParentCL.construct must accept cfg_L1_HIT_LAT."""
         dut = make_lsq_parent(cfg_L1_HIT_LAT=3, cfg_ISS_LAT=1)
-        assert dut.lq_core.cfg_L1_HIT_LAT == 3, (
-            "LSQParent must forward cfg_L1_HIT_LAT to LQCoreCL"
-        )
-        assert dut.lq_core.cfg_ISS_LAT == 1, (
-            "LSQParent must forward cfg_ISS_LAT to LQCoreCL"
-        )
+        assert (
+            dut.lq_core.cfg_L1_HIT_LAT == 3
+        ), "LSQParent must forward cfg_L1_HIT_LAT to LQCoreCL"
+        assert (
+            dut.lq_core.cfg_ISS_LAT == 1
+        ), "LSQParent must forward cfg_ISS_LAT to LQCoreCL"
 
     def test_lsq_parent_accepts_l2_hit_lat_kwarg(self):
         """LSQParentCL.construct must accept cfg_L2_HIT_LAT."""
         dut = make_lsq_parent(cfg_L2_HIT_LAT=10)
-        assert dut.lq_core.cfg_L2_HIT_LAT == 10, (
-            "LSQParent must forward cfg_L2_HIT_LAT to LQCoreCL"
-        )
+        assert (
+            dut.lq_core.cfg_L2_HIT_LAT == 10
+        ), "LSQParent must forward cfg_L2_HIT_LAT to LQCoreCL"
 
     def test_lsq_parent_default_l1_hit_lat_matches_params(self):
         """Default cfg_L1_HIT_LAT = P.L1_HIT_LAT."""
@@ -68,8 +68,10 @@ class TestLSQParentExecuteLoadPushesToL1ShiftRegister:
         """
         dut = make_lsq_parent(cfg_L1_HIT_LAT=3, cfg_ISS_LAT=1)
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0,
-                        cluster_id=4, iq_local_id=7)
+        dut.sim_tick()  # D1: dispatch tick — LQ entry valid before execute
+        dut.execute_load(
+            lq_idx, vaddr=0x1000, tid=0, cluster_id=4, iq_local_id=7
+        )
         # T_issue: up_process pushes to slot[-1]; up_once_l1_shift shifts
         # entry to slot[0] (for depth=2). After 1 tick, entry is at slot[0]
         # of LQCoreCL's L1 shift register (still valid, not yet popped).
@@ -78,7 +80,11 @@ class TestLSQParentExecuteLoadPushesToL1ShiftRegister:
         # Find the entry in the shift register
         found = False
         for i, slot in enumerate(dut.lq_core.state_l1_spec_shift_reg):
-            if slot["valid"] and slot["cluster_id"] == 4 and slot["iq_local_id"] == 7:
+            if (
+                slot["valid"]
+                and slot["cluster_id"] == 4
+                and slot["iq_local_id"] == 7
+            ):
                 found = True
                 break
         assert found, (
@@ -94,9 +100,14 @@ class TestLSQParentExecuteLoadPushesToL1ShiftRegister:
         """
         dut = make_lsq_parent(cfg_L1_HIT_LAT=3, cfg_ISS_LAT=1)
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0,
-                        squashed=True,
-                        cluster_id=4, iq_local_id=7)
+        dut.execute_load(
+            lq_idx,
+            vaddr=0x1000,
+            tid=0,
+            squashed=True,
+            cluster_id=4,
+            iq_local_id=7,
+        )
         dut.sim_tick()
 
         # Shift register should be empty (no push for squashed path)
@@ -110,9 +121,14 @@ class TestLSQParentExecuteLoadPushesToL1ShiftRegister:
         """Predicated-false execute_load skips L1 shift register push."""
         dut = make_lsq_parent(cfg_L1_HIT_LAT=3, cfg_ISS_LAT=1)
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0,
-                        predicated=True,
-                        cluster_id=4, iq_local_id=7)
+        dut.execute_load(
+            lq_idx,
+            vaddr=0x1000,
+            tid=0,
+            predicated=True,
+            cluster_id=4,
+            iq_local_id=7,
+        )
         dut.sim_tick()
 
         for i, slot in enumerate(dut.lq_core.state_l1_spec_shift_reg):
@@ -138,20 +154,27 @@ class TestLSQParentL1ShiftRegisterPopFires:
         dut.fu_early_complete.method = lambda *a, **k: fired_acks.append(a)
 
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0,
-                        cluster_id=4, iq_local_id=7)
+        dut.sim_tick()  # D1: dispatch tick — LQ entry valid before execute
+        dut.execute_load(
+            lq_idx, vaddr=0x1000, tid=0, cluster_id=4, iq_local_id=7
+        )
         fired_acks.clear()  # ignore any spurious fires during execute_load
 
         # Tick 1 (T_issue → T_issue+1): entry shifts from slot[-1] to slot[0]
         dut.sim_tick()
         # Pop hasn't fired yet (only fires at T_issue+2)
-        assert (4, 7) not in fired_acks, (
+        assert (
+            4,
+            7,
+            1,
+        ) not in fired_acks, (
             f"fu_early_complete must NOT fire at T_issue+1; got {fired_acks}"
         )
 
-        # Tick 2 (T_issue+1 → T_issue+2): pop fires fu_early_complete(4, 7)
+        # Tick 2 (T_issue+1 → T_issue+2): pop fires fu_early_complete(4, 7, 1)
+        # (D4 3-tuple carries the producing load's seqnum).
         dut.sim_tick()
-        assert (4, 7) in fired_acks, (
+        assert (4, 7, 1) in fired_acks, (
             f"L1 shift register pop at T_issue + 2 must fire "
-            f"fu_early_complete(4, 7); got {fired_acks}"
+            f"fu_early_complete(4, 7, 1); got {fired_acks}"
         )

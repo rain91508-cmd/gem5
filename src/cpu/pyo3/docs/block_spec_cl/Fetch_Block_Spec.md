@@ -802,6 +802,7 @@ bacResteer(new_pc, tid):
 | 1 | `bc_decode_block` / `bc_decode_unblock` | Update `stalls[tid].decode` |
 | 2 | `bc_commit_squash` | `squashFromCommit()` → `doSquash()` + `removeInstsNotInROB` |
 | 3 | `bc_trap_pending` | `fetchStatus[tid] = TrapPending` |
+| 3a | `TrapPending` && `trap_pending` cleared && not drain (10aeb168) | `fetchStatus[tid] = Running` (or `FtqWait` if FTQ empty) — requires the thread to be fetch-eligible (§3.11) so it is ticked |
 | 4 | `dec_squash_valid` (if not already squashing) | `squashFromDecode()` → `doSquash()` + `removeInstsUntil` |
 | 5 | `checkStall(tid)` | `fetchStatus[tid] = Blocked` |
 | 6 | `Blocked`/`Squashing` → `Running` | Transition (or `FtqWait` if FTQ empty) |
@@ -882,7 +883,9 @@ pipelineIcacheAccesses(tid):
 
 **Output data:** Selected `tid` for fetch.
 
-**Eligibility:** Thread must be in `Running`, `IcacheAccessComplete`, or `Idle`.
+**Eligibility:** Thread must be in `Running`, `IcacheAccessComplete`, `Idle`, `FtqWait`, `Squashing`, or `TrapPending`.
+
+> **Eligibility notes (10aeb168):** `Squashing` and `FtqWait` are eligible so the thread is ticked and can take the transient-exit transitions (Squashing→Running/FtqWait, FtqWait→Running) — excluding them causes permanent deadlock. `TrapPending` is eligible so the per-thread fetch is ticked and can take the Priority-3a `TrapPending → Running/FtqWait` transition once the trap clears (see §3.8 and §6.3); otherwise `rv64ui-p-sd` deadlocks with the thread stuck in `TrapPending`.
 
 **`fetchWidth` is a total per-cycle budget** shared across all threads. When `numFetchingThreads > 1`, sum of instructions across all selected threads must not exceed `fetchWidth`.
 
@@ -1123,6 +1126,7 @@ I-cache response with fault != 0
 | `Blocked` | Drain stall released | `Running` or `FtqWait` | `FtqWait` if FTQ empty |
 | `FtqWait` | FTQ non-empty | `Running` | `ftq_empty[tid]=0` |
 | `TrapPending` | Commit squash | `Squashing` | New squash overrides |
+| `TrapPending` | `trap_pending` cleared && not drain (Priority 3a, 10aeb168) | `Running` or `FtqWait` | `FtqWait` if FTQ empty; requires the thread to be fetch-eligible (§3.11) so it is ticked |
 | `QuiescePending` | `wakeFromQuiesce(tid)` | `Running` | Per-thread wake |
 | `NoGoodAddr` | Squash arrives | `Squashing` | New PC redirect |
 | `Idle` | Thread activated | `Running` | Via `clearStates(tid)` |
@@ -1132,8 +1136,15 @@ I-cache response with fault != 0
 
 | Status | Condition |
 |--------|-----------|
-| `Active` | Any thread in `Running`, `Squashing`, or `IcacheAccessComplete` |
-| `Inactive` | All threads in `Idle`, `Blocked`, `FtqWait`, `NoGoodAddr`, `QuiescePending`, or `TrapPending` |
+| `Active` | Any thread in `Running`, `Squashing`, `IcacheAccessComplete`, `FtqWait`, or `TrapPending` |
+| `Inactive` | All threads in `Idle`, `Blocked`, `NoGoodAddr`, or `QuiescePending` |
+
+> **10aeb168:** `FtqWait` and `TrapPending` were added to the `Active` list (and
+> removed from `Inactive`) so a thread in either state is ticked and can take
+> its exit transition — mirroring the eligibility change in §3.11. A thread
+> parked in `TrapPending` after the faulting NOP flows to Commit must still be
+> ticked so the Priority-3a transition can fire once `trap_pending` clears;
+> otherwise the thread is never restored and the core deadlocks.
 
 ### 6.5 Reset and Initialization
 

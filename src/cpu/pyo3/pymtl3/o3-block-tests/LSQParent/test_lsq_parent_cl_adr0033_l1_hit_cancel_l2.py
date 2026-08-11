@@ -33,12 +33,14 @@ class TestLSQParentL1HitCancelsL2:
         dut = make_lsq_parent(cfg_L2_HIT_LAT=3, cfg_ISS_LAT=1)
 
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0,
-                        cluster_id=4, iq_local_id=7)
+        dut.execute_load(
+            lq_idx, vaddr=0x1000, tid=0, cluster_id=4, iq_local_id=7
+        )
         dut.sim_tick()  # T_issue
         # L1 hit — no L2 push needed
-        dut.translate_result(tag=lq_idx, paddr=0xABCD, fault=0,
-                            l1_hit=True, l1_data=0xDEAD)
+        dut.translate_result(
+            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=True, l1_data=0xDEAD
+        )
         dut.sim_tick()  # T_tlb + 1
 
         # L2 shift register should be empty (no push on L1 hit)
@@ -57,18 +59,25 @@ class TestLSQParentL1HitCancelsL2:
         dut = make_lsq_parent(cfg_L2_HIT_LAT=3, cfg_ISS_LAT=1)
 
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0,
-                        cluster_id=4, iq_local_id=7)
+        dut.sim_tick()  # D1: dispatch tick — LQ entry valid before execute
+        dut.execute_load(
+            lq_idx, vaddr=0x1000, tid=0, cluster_id=4, iq_local_id=7
+        )
         dut.sim_tick()
         # L1 miss — L2 push needed
-        dut.translate_result(tag=lq_idx, paddr=0xABCD, fault=0,
-                            l1_hit=False, l1_data=0)
+        dut.translate_result(
+            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=False, l1_data=0
+        )
         dut.sim_tick()
 
         # Find the entry in L2 shift register
         found = False
         for i, slot in enumerate(dut.lq_core.state_l2_spec_shift_reg):
-            if slot["valid"] and slot["cluster_id"] == 4 and slot["iq_local_id"] == 7:
+            if (
+                slot["valid"]
+                and slot["cluster_id"] == 4
+                and slot["iq_local_id"] == 7
+            ):
                 found = True
                 break
         assert found, (

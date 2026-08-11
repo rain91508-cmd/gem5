@@ -32,6 +32,7 @@ TESTS=(
   rv64ui-p-lb rv64ui-p-lbu rv64ui-p-lh rv64ui-p-lhu
   rv64ui-p-lw rv64ui-p-lwu rv64ui-p-ld
   rv64ui-p-sb rv64ui-p-sh rv64ui-p-sw rv64ui-p-sd
+  rv64ui-p-ma_data
   rv64ui-p-fence_i
 )
 

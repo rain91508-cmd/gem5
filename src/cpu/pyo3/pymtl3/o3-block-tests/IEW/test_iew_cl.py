@@ -19,6 +19,7 @@ from conftest import (
     make_iew,
     mock_sre_squash,
 )
+from o3.csr_file_cl import MISCREG_PRV_KEY
 from o3.interfaces.fu_complete_ifc import (
     FUCompleteBundle,
     FUDestResult,
@@ -2094,9 +2095,9 @@ class TestE2EFloatCluster:
         caps = _capture_wb_outputs(dut)
 
         # Pre-load float regs: p8 and p9 with float bit patterns.
-        # 1.5 = 0x3FC00000, 2.5 = 0x40200000
-        dut.phys_reg_file.state_float[8] = 0x3FC00000  # 1.5
-        dut.phys_reg_file.state_float[9] = 0x40200000  # 2.5
+        # 1.5 = 0x3FC00000, 2.5 = 0x40200000 (NaN-boxed: high 32 bits = 0xffffffff)
+        dut.phys_reg_file.state_float[8] = 0xFFFFFFFF3FC00000  # 1.5
+        dut.phys_reg_file.state_float[9] = 0xFFFFFFFF40200000  # 2.5
 
         inst = _make_fadd_s_inst(rd=10, rs1=8, rs2=9)
         phys_src = [
@@ -2122,13 +2123,15 @@ class TestE2EFloatCluster:
         ticks = _run_until_rob_update(dut, caps, max_ticks=15)
         assert caps["rob_updates"], "rob_update never fired"
 
-        # 1.5 + 2.5 = 4.0 = 0x40800000
+        # 1.5 + 2.5 = 4.0 = 0x40800000 (write-side NaN-box: high 32 bits = 0xffffffff)
         rf = [(a[0], a[1]) for a in caps["rf_writes"]]
         dest_flat = 20 + 256  # float base
         assert (
             dest_flat,
-            0x40800000,
-        ) in rf, f"Expected rf_write({dest_flat}, 0x40800000), got {rf}"
+            0xFFFFFFFF40800000,
+        ) in rf, (
+            f"Expected rf_write({dest_flat}, 0xFFFFFFFF40800000), got {rf}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2672,8 +2675,8 @@ class TestInterSubBlockInterfaces:
     def test_readoperand_float_to_fupool_wire(self):
         """ro_float.fu_operand //= fu_pool.fu_operand_float"""
         dut = make_iew()
-        dut.phys_reg_file.state_float[8] = 0x3FC00000  # 1.5
-        dut.phys_reg_file.state_float[9] = 0x40200000  # 2.5
+        dut.phys_reg_file.state_float[8] = 0xFFFFFFFF3FC00000  # 1.5
+        dut.phys_reg_file.state_float[9] = 0xFFFFFFFF40200000  # 2.5
         inst = _make_fadd_s_inst(rd=10, rs1=8, rs2=9)
         phys_src = [
             PhysRegId(REG_CLASS_FLOAT, 8, 8 + 256),
@@ -2710,8 +2713,8 @@ class TestInterSubBlockInterfaces:
         """ro_float.rf_read //= phys_reg_file.read_reg_float"""
         dut = make_iew()
         caps = _capture_wb_outputs(dut)
-        dut.phys_reg_file.state_float[8] = 0x3FC00000  # 1.5
-        dut.phys_reg_file.state_float[9] = 0x40200000  # 2.5
+        dut.phys_reg_file.state_float[8] = 0xFFFFFFFF3FC00000  # 1.5
+        dut.phys_reg_file.state_float[9] = 0xFFFFFFFF40200000  # 2.5
         inst = _make_fadd_s_inst(rd=10, rs1=8, rs2=9)
         phys_src = [
             PhysRegId(REG_CLASS_FLOAT, 8, 8 + 256),
@@ -2734,19 +2737,19 @@ class TestInterSubBlockInterfaces:
         # Nominal latency pipeline (FPAdd lat=4, ~7 ticks end-to-end)
         _run_until_rob_update(dut, caps, max_ticks=15)
 
-        # 1.5 + 2.5 = 4.0 = 0x40800000
+        # 1.5 + 2.5 = 4.0 = 0x40800000 (write-side NaN-box: high 32 bits = 0xffffffff)
         rf = [(a[0], a[1]) for a in caps["rf_writes"]]
         dest_flat = 20 + 256
-        assert (dest_flat, 0x40800000) in rf, (
+        assert (dest_flat, 0xFFFFFFFF40800000) in rf, (
             f"ro_float.rf_read → phys_reg_file.read_reg_float wire broken "
-            f"(expected 0x40800000, got {rf})"
+            f"(expected 0xFFFFFFFF40800000, got {rf})"
         )
 
     def test_readoperand_float_to_writeback_issued_wire(self):
         """ro_float.ro_inst_issued //= write_back.ro_inst_issued_float"""
         dut = make_iew()
-        dut.phys_reg_file.state_float[8] = 0x3FC00000
-        dut.phys_reg_file.state_float[9] = 0x40200000
+        dut.phys_reg_file.state_float[8] = 0xFFFFFFFF3FC00000
+        dut.phys_reg_file.state_float[9] = 0xFFFFFFFF40200000
         inst = _make_fadd_s_inst(rd=10, rs1=8, rs2=9)
         phys_src = [
             PhysRegId(REG_CLASS_FLOAT, 8, 8 + 256),
@@ -3524,7 +3527,8 @@ class TestE2EPureSRETFault:
 
         Assert wb_fault fires with fault_type=1 (FAULT_ILLEGAL_SRET).
 
-        ReadOperand reads priv_mode from CSRFileCL (MISCREG_PRV at key 1).
+        ReadOperand reads priv_mode from CSRFileCL (MISCREG_PRV at
+        MISCREG_PRV_KEY = 0x80000001).
         We must set the CSR state to U-mode (priv=0) BEFORE dispatching,
         because ReadOperand overwrites inst.priv_mode with the CSR value.
         """
@@ -3533,8 +3537,9 @@ class TestE2EPureSRETFault:
         dut = make_iew()
 
         # Pre-set CSR priv_mode to U-mode (0) so ReadOperand reads it
-        # as the current privilege level. MISCREG_PRV is stored at key 1.
-        dut.csr_file._state_csr[0][1] = 0  # PRV = U-mode
+        # as the current privilege level. MISCREG_PRV is stored at
+        # MISCREG_PRV_KEY (0x80000001), not CSR key 1 (fflags).
+        dut.csr_file._state_csr[0][MISCREG_PRV_KEY] = 0  # PRV = U-mode
 
         # Spy on wb_fault (already mocked to no-op by conftest)
         fault_calls = []
@@ -4152,7 +4157,7 @@ class TestE2EPureWbFaultFullSignals:
         dut = make_iew()
 
         # Pre-set CSR priv_mode to U-mode (0) for FAULT_ILLEGAL_SRET
-        dut.csr_file._state_csr[0][1] = 0  # PRV = U-mode
+        dut.csr_file._state_csr[0][MISCREG_PRV_KEY] = 0  # PRV = U-mode
 
         fault_calls = []
         _orig_fault = dut.wb_fault.method
@@ -5538,7 +5543,10 @@ class TestE2EPureSCPath:
         # rv64ua D2-SC: after nonSpecInstReady the parent sets canWB, so the
         # SC's writeback fires immediately — fsm may be 'executed' or already
         # 'committed' (the SC writes back at execute).
-        assert dut.lsq.sq_store.state_sq[0]["fsm"] in ("executed", "committed"), (
+        assert dut.lsq.sq_store.state_sq[0]["fsm"] in (
+            "executed",
+            "committed",
+        ), (
             f"SC store fsm should advance after nonSpecInstReady: "
             f"{dut.lsq.sq_store.state_sq[0]['fsm']}"
         )
@@ -5848,8 +5856,9 @@ class TestE2EPureSquashDuringFuCompute:
         caps = _capture_wb_outputs(dut)
 
         # Pre-load float regs: 1.5 = 0x3FC00000, 2.5 = 0x40200000
-        dut.phys_reg_file.state_float[8] = 0x3FC00000
-        dut.phys_reg_file.state_float[9] = 0x40200000
+        # (NaN-boxed: high 32 bits = 0xffffffff)
+        dut.phys_reg_file.state_float[8] = 0xFFFFFFFF3FC00000
+        dut.phys_reg_file.state_float[9] = 0xFFFFFFFF40200000
 
         inst = _make_fadd_s_inst(rd=10, rs1=8, rs2=9)
         inst.pc = 0x1000
@@ -6777,7 +6786,10 @@ class TestE2EPureSCFailurePath:
         # rv64ua D2-SC: after nonSpecInstReady the parent sets canWB, so the
         # SC's writeback fires immediately — fsm may be 'executed' or already
         # 'committed' (the SC writes back at execute).
-        assert dut.lsq.sq_store.state_sq[0]["fsm"] in ("executed", "committed"), (
+        assert dut.lsq.sq_store.state_sq[0]["fsm"] in (
+            "executed",
+            "committed",
+        ), (
             f"SC store fsm should advance after nonSpecInstReady: "
             f"{dut.lsq.sq_store.state_sq[0]['fsm']}"
         )

@@ -17,11 +17,14 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
-from conftest import make_fupool, make_add_instruction
-from o3.params import O3Params as P
+from conftest import (
+    make_add_instruction,
+    make_fupool,
+)
 from o3.interfaces.fu_complete_ifc import WBInfo
 from o3.interfaces.fu_operand_ifc import FUOperandReq
 from o3.interfaces.iq_issue_ifc import MemUopType
+from o3.params import O3Params as P
 
 
 class TestSquashForceEarlyCompleteADR0033:
@@ -103,10 +106,10 @@ class TestSquashForceEarlyCompleteADR0033:
 
         # Verify fu_early_complete fired for the squashed instruction.
         # Force-ack fires (cluster_id=0, iq_local_id=7).
-        assert len(fired_acks) > 0, (
-            "Force-early-complete must fire on squash event for in-flight FU"
-        )
-        assert (0, 7) in fired_acks, (
+        assert (
+            len(fired_acks) > 0
+        ), "Force-early-complete must fire on squash event for in-flight FU"
+        assert (0, 7, 42) in fired_acks, (
             f"Force-early-complete must fire with (cluster_id=0, "
-            f"iq_local_id=7); got {fired_acks}"
+            f"iq_local_id=7, seqnum=42); got {fired_acks}"
         )

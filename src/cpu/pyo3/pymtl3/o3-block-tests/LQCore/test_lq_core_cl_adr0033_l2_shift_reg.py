@@ -77,15 +77,15 @@ class TestL2SpeculationShiftRegisterADR0033:
 
         # Verify push: re-read slot[-1] to confirm persistence
         push_slot_after = dut.state_l2_spec_shift_reg[-1]
-        assert push_slot_after["valid"] is True, (
-            "L2 shift register push-side slot must be valid after push"
-        )
-        assert push_slot_after["cluster_id"] == 4, (
-            f"Pushed cluster_id must be 4; got {push_slot_after['cluster_id']}"
-        )
-        assert push_slot_after["iq_local_id"] == 7, (
-            f"Pushed iq_local_id must be 7; got {push_slot_after['iq_local_id']}"
-        )
+        assert (
+            push_slot_after["valid"] is True
+        ), "L2 shift register push-side slot must be valid after push"
+        assert (
+            push_slot_after["cluster_id"] == 4
+        ), f"Pushed cluster_id must be 4; got {push_slot_after['cluster_id']}"
+        assert (
+            push_slot_after["iq_local_id"] == 7
+        ), f"Pushed iq_local_id must be 7; got {push_slot_after['iq_local_id']}"
 
     def test_l2_shift_register_pop_fires_fu_early_complete(self):
         """After L2_HIT_LAT - ISS_LAT cycles, L2 pop fires fu_early_complete.
@@ -106,15 +106,19 @@ class TestL2SpeculationShiftRegisterADR0033:
 
         # Tick 1: shift, entry at slot[0]; no pop yet
         dut.sim_tick()
-        assert (4, 7) not in fired_acks, (
+        assert (
+            4,
+            7,
+            0,
+        ) not in fired_acks, (
             f"fu_early_complete must NOT fire at T_tlb+1; got {fired_acks}"
         )
 
-        # Tick 2: pop fires fu_early_complete(4, 7)
+        # Tick 2: pop fires fu_early_complete(4, 7, 0)
         dut.sim_tick()
-        assert (4, 7) in fired_acks, (
+        assert (4, 7, 0) in fired_acks, (
             f"L2 shift register pop at T_tlb + 2 must fire "
-            f"fu_early_complete(4, 7); got {fired_acks}"
+            f"fu_early_complete(4, 7, 0); got {fired_acks}"
         )
 
     def test_l2_shift_register_release_after_pop(self):
@@ -133,7 +137,7 @@ class TestL2SpeculationShiftRegisterADR0033:
         # Tick twice to pop
         dut.sim_tick()
         dut.sim_tick()
-        assert (4, 7) in fired_acks, "Pop must fire after 2 ticks"
+        assert (4, 7, 0) in fired_acks, "Pop must fire after 2 ticks"
 
         # Verify all slots released after pop
         for i, slot in enumerate(dut.state_l2_spec_shift_reg):

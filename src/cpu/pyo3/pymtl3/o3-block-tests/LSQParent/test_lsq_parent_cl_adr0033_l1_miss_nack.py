@@ -38,18 +38,22 @@ class TestLSQParentL1MissFiresNack:
         dut.fu_nack.method = lambda *a, **k: fired_nacks.append(a)
 
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0,
-                        cluster_id=4, iq_local_id=7)
+        dut.sim_tick()  # D1: dispatch tick — LQ entry valid before execute
+        dut.execute_load(
+            lq_idx, vaddr=0x1000, tid=0, cluster_id=4, iq_local_id=7
+        )
         dut.sim_tick()  # T_issue: L1 shift + DTLB req
         # T_tlb: DTLB returns PA, L1 miss
-        dut.translate_result(tag=lq_idx, paddr=0xABCD, fault=0,
-                            l1_hit=False, l1_data=0)
+        dut.translate_result(
+            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=False, l1_data=0
+        )
         fired_nacks.clear()
         dut.sim_tick()  # T_tlb+1: up_process handles translate_result
 
-        assert (4, 7) in fired_nacks, (
-            f"L1 miss (l1_hit=False) must fire fu_nack(4, 7); got {fired_nacks}"
-        )
+        assert (
+            4,
+            7,
+        ) in fired_nacks, f"L1 miss (l1_hit=False) must fire fu_nack(4, 7); got {fired_nacks}"
 
     def test_l1_hit_does_not_fire_fu_nack(self):
         """translate_result(l1_hit=True) does NOT fire fu_nack.
@@ -63,21 +67,26 @@ class TestLSQParentL1MissFiresNack:
         dut.fu_nack.method = lambda *a, **k: fired_nacks.append(a)
 
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0,
-                        cluster_id=4, iq_local_id=7)
+        dut.execute_load(
+            lq_idx, vaddr=0x1000, tid=0, cluster_id=4, iq_local_id=7
+        )
         dut.sim_tick()
         # L1 hit — no NACK should fire
-        dut.translate_result(tag=lq_idx, paddr=0xABCD, fault=0,
-                            l1_hit=True, l1_data=0xDEAD)
+        dut.translate_result(
+            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=True, l1_data=0xDEAD
+        )
         fired_nacks.clear()
         dut.sim_tick()
 
-        assert (4, 7) not in fired_nacks, (
+        assert (
+            4,
+            7,
+        ) not in fired_nacks, (
             f"L1 hit (l1_hit=True) must NOT fire fu_nack; got {fired_nacks}"
         )
-        assert len(fired_nacks) == 0, (
-            f"No fu_nack should fire on L1 hit; got {fired_nacks}"
-        )
+        assert (
+            len(fired_nacks) == 0
+        ), f"No fu_nack should fire on L1 hit; got {fired_nacks}"
 
     def test_translation_fault_does_not_fire_fu_nack(self):
         """Translation fault path does NOT fire fu_nack.
@@ -91,15 +100,17 @@ class TestLSQParentL1MissFiresNack:
         dut.fu_nack.method = lambda *a, **k: fired_nacks.append(a)
 
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0,
-                        cluster_id=4, iq_local_id=7)
+        dut.execute_load(
+            lq_idx, vaddr=0x1000, tid=0, cluster_id=4, iq_local_id=7
+        )
         dut.sim_tick()
         # Fault path — no NACK
-        dut.translate_result(tag=lq_idx, paddr=0x0, fault=42,
-                            l1_hit=False, l1_data=0)
+        dut.translate_result(
+            tag=lq_idx, paddr=0x0, fault=42, l1_hit=False, l1_data=0
+        )
         fired_nacks.clear()
         dut.sim_tick()
 
-        assert len(fired_nacks) == 0, (
-            f"Translation fault must NOT fire fu_nack; got {fired_nacks}"
-        )
+        assert (
+            len(fired_nacks) == 0
+        ), f"Translation fault must NOT fire fu_nack; got {fired_nacks}"

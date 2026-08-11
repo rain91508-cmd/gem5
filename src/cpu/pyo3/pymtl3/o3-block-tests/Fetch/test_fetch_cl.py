@@ -282,7 +282,10 @@ class TestGetFetchingThread:
             # REMOVED: FetchStatus.Squashing — now eligible (must be ticked to
             #   transition out of the Squashing transient, avoiding deadlock)
             # REMOVED: FetchStatus.Blocked — drain stall now goes to Idle
-            FetchStatus.TrapPending,
+            # REMOVED: FetchStatus.TrapPending — now eligible (10aeb168: a
+            #   TrapPending thread must be ticked so it can take the
+            #   Priority-3a TrapPending->Running/FtqWait transition when the
+            #   trap clears; otherwise rv64ui-p-sd deadlocks)
             FetchStatus.QuiescePending,
             # REMOVED: FetchStatus.ItlbWait — ITLB handling moved to I-cache
             # REMOVED: FetchStatus.IcacheWaitResponse — I-cache wait now external

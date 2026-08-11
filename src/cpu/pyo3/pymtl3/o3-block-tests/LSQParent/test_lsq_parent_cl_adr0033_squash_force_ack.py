@@ -60,8 +60,10 @@ class TestLSQParentSquashForceAckL1:
         dut.fu_early_complete.method = lambda *a, **k: fired_acks.append(a)
 
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0,
-                        cluster_id=4, iq_local_id=7)
+        dut.sim_tick()  # D1: dispatch tick — LQ entry valid before execute
+        dut.execute_load(
+            lq_idx, vaddr=0x1000, tid=0, cluster_id=4, iq_local_id=7
+        )
         # Tick 1 (T_issue): L1 push + shift; LQ pending_insert set.
         # Tick 2 (T_issue+1): LQCoreCL processes pending_insert →
         # LQ entry valid=True, seqnum=1. L1 shift: entry at slot[0].
@@ -72,9 +74,9 @@ class TestLSQParentSquashForceAckL1:
         # Squash seqnum > 0 — the load (seqnum=1) is squashed.
         dut.ic_squash(squashed_num=0, tid=0)
 
-        assert (4, 7) in fired_acks, (
+        assert (4, 7, 1) in fired_acks, (
             f"ic_squash with pending L1 shift reg entry must fire "
-            f"fu_early_complete(4, 7); got {fired_acks}"
+            f"fu_early_complete(4, 7, 1) (D4 3-tuple); got {fired_acks}"
         )
 
     def test_squash_clears_l1_shift_reg_slot_silent_pop(self):
@@ -91,17 +93,18 @@ class TestLSQParentSquashForceAckL1:
         dut.fu_early_complete.method = lambda *a, **k: fired_acks.append(a)
 
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0,
-                        cluster_id=4, iq_local_id=7)
+        dut.execute_load(
+            lq_idx, vaddr=0x1000, tid=0, cluster_id=4, iq_local_id=7
+        )
         dut.sim_tick()
         dut.sim_tick()  # entry at slot[0]
         fired_acks.clear()
 
         dut.ic_squash(squashed_num=0, tid=0)
         # Force-ack fires once immediately.
-        assert len(fired_acks) == 1, (
-            f"Force-ack must fire exactly once; got {fired_acks}"
-        )
+        assert (
+            len(fired_acks) == 1
+        ), f"Force-ack must fire exactly once; got {fired_acks}"
         fired_acks.clear()
 
         # Advance one more tick — natural pop would have fired here,
@@ -132,8 +135,9 @@ class TestLSQParentSquashForceAckL2:
         for the L2 entry.
         """
         # L1_HIT_LAT=1 (no L1 speculation); L2_HIT_LAT=3 (L2 depth=2).
-        dut = make_lsq_parent(cfg_L1_HIT_LAT=1, cfg_L2_HIT_LAT=3,
-                              cfg_ISS_LAT=1)
+        dut = make_lsq_parent(
+            cfg_L1_HIT_LAT=1, cfg_L2_HIT_LAT=3, cfg_ISS_LAT=1
+        )
 
         fired_acks = []
         fired_nacks = []
@@ -141,12 +145,15 @@ class TestLSQParentSquashForceAckL2:
         dut.fu_nack.method = lambda *a, **k: fired_nacks.append(a)
 
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0,
-                        cluster_id=4, iq_local_id=7)
+        dut.sim_tick()  # D1: dispatch tick — LQ entry valid before execute
+        dut.execute_load(
+            lq_idx, vaddr=0x1000, tid=0, cluster_id=4, iq_local_id=7
+        )
         dut.sim_tick()  # T_issue: DTLB req fires (no L1 push, depth=0)
         # T_tlb: VA probe returns L1 miss.
-        dut.translate_result(tag=lq_idx, paddr=0xABCD, fault=0,
-                            l1_hit=False, l1_data=0)
+        dut.translate_result(
+            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=False, l1_data=0
+        )
         dut.sim_tick()  # T_tlb+1: L2 push + shift; entry at slot[0]
         fired_acks.clear()
         fired_nacks.clear()
@@ -154,33 +161,36 @@ class TestLSQParentSquashForceAckL2:
         # Squash seqnum > 0 — the load is squashed.
         dut.ic_squash(squashed_num=0, tid=0)
 
-        assert (4, 7) in fired_acks, (
+        assert (4, 7, 1) in fired_acks, (
             f"ic_squash with pending L2 shift reg entry must fire "
-            f"fu_early_complete(4, 7); got {fired_acks}"
+            f"fu_early_complete(4, 7, 1) (D4 3-tuple); got {fired_acks}"
         )
 
     def test_squash_clears_l2_shift_reg_slot_silent_pop(self):
         """After force-ack, the L2 slot is cleared — natural pop is silent."""
-        dut = make_lsq_parent(cfg_L1_HIT_LAT=1, cfg_L2_HIT_LAT=3,
-                              cfg_ISS_LAT=1)  # L2 depth=2
+        dut = make_lsq_parent(
+            cfg_L1_HIT_LAT=1, cfg_L2_HIT_LAT=3, cfg_ISS_LAT=1
+        )  # L2 depth=2
 
         fired_acks = []
         dut.fu_early_complete.method = lambda *a, **k: fired_acks.append(a)
 
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0,
-                        cluster_id=4, iq_local_id=7)
+        dut.execute_load(
+            lq_idx, vaddr=0x1000, tid=0, cluster_id=4, iq_local_id=7
+        )
         dut.sim_tick()
-        dut.translate_result(tag=lq_idx, paddr=0xABCD, fault=0,
-                            l1_hit=False, l1_data=0)
+        dut.translate_result(
+            tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=False, l1_data=0
+        )
         dut.sim_tick()  # L2 entry at slot[0]
         fired_acks.clear()
 
         dut.ic_squash(squashed_num=0, tid=0)
         # Force-ack fires once immediately.
-        assert len(fired_acks) == 1, (
-            f"Force-ack must fire exactly once; got {fired_acks}"
-        )
+        assert (
+            len(fired_acks) == 1
+        ), f"Force-ack must fire exactly once; got {fired_acks}"
         fired_acks.clear()
 
         # Advance one more tick — natural pop would have fired here.
@@ -191,9 +201,9 @@ class TestLSQParentSquashForceAckL2:
         )
 
         slot0 = dut.lq_core.state_l2_spec_shift_reg[0]
-        assert not slot0["valid"], (
-            f"L2 slot[0] must be cleared after force-ack; got {slot0}"
-        )
+        assert not slot0[
+            "valid"
+        ], f"L2 slot[0] must be cleared after force-ack; got {slot0}"
 
 
 class TestLSQParentSquashForceAckNegativeCases:
@@ -201,8 +211,9 @@ class TestLSQParentSquashForceAckNegativeCases:
 
     def test_squash_with_empty_shift_regs_does_not_fire(self):
         """No pending entries → ic_squash does not fire fu_early_complete."""
-        dut = make_lsq_parent(cfg_L1_HIT_LAT=4, cfg_L2_HIT_LAT=4,
-                              cfg_ISS_LAT=1)
+        dut = make_lsq_parent(
+            cfg_L1_HIT_LAT=4, cfg_L2_HIT_LAT=4, cfg_ISS_LAT=1
+        )
 
         fired_acks = []
         dut.fu_early_complete.method = lambda *a, **k: fired_acks.append(a)
@@ -232,14 +243,18 @@ class TestLSQParentSquashForceAckNegativeCases:
 
         # Load A: seqnum=1, cluster_id=4, iq_local_id=10
         lq_idx_a = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx_a, vaddr=0x1000, tid=0,
-                        cluster_id=4, iq_local_id=10)
+        dut.sim_tick()  # D1: dispatch tick — Load A LQ entry valid
+        dut.execute_load(
+            lq_idx_a, vaddr=0x1000, tid=0, cluster_id=4, iq_local_id=10
+        )
         dut.sim_tick()  # Tick 1: Load A push + LQ pending_insert set.
 
         # Load B: seqnum=10, cluster_id=4, iq_local_id=20
         lq_idx_b = dut.insert_load(seqnum=10, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx_b, vaddr=0x2000, tid=0,
-                        cluster_id=4, iq_local_id=20)
+        dut.sim_tick()  # D1: dispatch tick — Load B LQ entry valid
+        dut.execute_load(
+            lq_idx_b, vaddr=0x2000, tid=0, cluster_id=4, iq_local_id=20
+        )
         dut.sim_tick()  # Tick 2: Load A LQ entry populated (valid=True, seqnum=1).
         # Load B LQ pending_insert set in this tick (processed in tick 3).
         # L1 shift: Load A at slot[0], Load B at slot[1] (after shift).
@@ -251,11 +266,16 @@ class TestLSQParentSquashForceAckNegativeCases:
         # Squash only Load B (seqnum=10 > squashed_num=5).
         dut.ic_squash(squashed_num=5, tid=0)
 
-        # Only Load B's (cluster_id=4, iq_local_id=20) should fire.
-        assert (4, 20) in fired_acks, (
+        # Only Load B's (cluster_id=4, iq_local_id=20, seqnum=10) should fire
+        # (D4 3-tuple carries each load's seqnum).
+        assert (
+            4,
+            20,
+            10,
+        ) in fired_acks, (
             f"Force-ack must fire for Load B (seqnum=10 > 5); got {fired_acks}"
         )
-        assert (4, 10) not in fired_acks, (
+        assert (4, 10, 1) not in fired_acks, (
             f"Force-ack must NOT fire for Load A (seqnum=1 <= 5); "
             f"got {fired_acks}"
         )

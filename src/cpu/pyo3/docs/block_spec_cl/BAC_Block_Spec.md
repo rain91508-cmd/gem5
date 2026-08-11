@@ -223,7 +223,7 @@ tick():
         // Phase 0: Retry pending placeholder squashes
         if _pending_placeholder_squash[tid] is valid:
             retry_placeholder_squash(tid)
-        
+
         checkSignalsAndUpdate(tid)           // priority-based signal processing
         if bacStatus[tid] == Running:
             generateFetchTargets(tid)         // produce FTQ entries
@@ -283,14 +283,37 @@ checkSignalsAndUpdate(tid):
         // Pipeline continues normally; actual squash at commit
         return  // Stay in Running state
 
-    // Priority 4: Fetch squash (not already Squashing)
-    if bac_resteer_req_valid && bac_resteer_req_tid == tid && bacStatus[tid] != Squashing:
-        squash(bac_resteer_req_pc, tid)
-        bpu_squash(simple, ftq_anchor_idx, bac_resteer_req_pc, tid)
-        bac_resteer_ack = 1
-        _next_resteer_ack[tid] = 1       // set for same-cycle visibility
-        bacStatus[tid] = Squashing
-        return
+    // Priority 4: Fetch squash (bac_resteer) — SEE NOTE BELOW
+    // NOTE (a66287a5): the Fetch resteer is NOT processed inline inside
+    // checkSignalsAndUpdate.  bac_resteer() (Section 3.6) is a Layer-1
+    // CalleeIfcCL that BUFFERS the request unconditionally into
+    // _pending_bac_resteer[tid] — the old "bacStatus[tid] != Squashing"
+    // drop-guard is REMOVED (a stale FTQ resteer must redirect BAC even
+    // when BAC was squashing the previous cycle; dropping causes FTQ drain
+    // deadlock).
+    //
+    // up_tick consumes the buffer BEFORE this priority chain, but AFTER the
+    // Priority 11 (Squashing -> Running) auto-transition.  The resteer then
+    // OVERRIDES that transition: re-enters Squashing with the new PC
+    // (squash(new_pc, tid)) and sets _next_pending_resteer_ack[tid]=1.
+    // The ack is NOT returned inline — it becomes visible one cycle later
+    // through the registered ack path (get_resteer_ack, Section 3.6).
+    // The deferred ack-clear only clears _next_pending_resteer_ack when a
+    // later Squashing -> Running transition actually sticks (i.e., no
+    // higher-priority squash re-entered Squashing the same cycle).
+    if _pending_bac_resteer[tid] is not None:
+        req = _pending_bac_resteer[tid]
+        _pending_bac_resteer[tid] = None
+        squash_bpu_histories(tid)
+        squash(req.bac_resteer_req_pc, tid)     // bacStatus=Squashing, bacPC=new_pc
+        bpu_squash(simple, ftq_anchor_idx, req.bac_resteer_req_pc, tid)
+        _next_pending_resteer_ack[tid] = 1      // registered ack next cycle
+        // NO inline return: checkSignalsAndUpdate still runs (if tick_req
+        // present).  Its priorities read _next_bacStatus, so a higher
+        // Priority 1/3/5 squash can still override this resteer's
+        // Squashing.  The Squashing -> Running auto-transition is Priority
+        // 11 in up_tick — it already ran BEFORE this buffer consumption,
+        // so it does not undo the resteer within the same cycle.
 
     // Priority 5: Drain stall
     if stalls_drain[tid]:
@@ -611,7 +634,7 @@ States: **Idle**, **Running**, **Squashing**, **FTQFull**.
 | T1 | Any | `bc_commit_squash[tid]` | Squashing | `bpu_squash(anchor)` + `squash()` | Commit |
 | T2 | Any | `dec_bpu_squash && dec_bpu_tid == tid && !dec_bpu_btb_miss` | Squashing | `bpu_squash(anchor)` + `squash()` | Decode |
 | T2b | Any | `dec_bpu_squash && dec_bpu_tid == tid && dec_bpu_btb_miss` | Running (no change) | `bpu_squash(type=2, ...)` only; read resp same-cycle; no `squash()`, no FTQ flush, no PC redirect | Decode BTB-miss |
-| T3 | Any ≠ Squashing | `bac_resteer_req_valid` | Squashing | `bpu_squash(anchor)` + `squash()` + `bac_resteer_ack=1`, `_next_resteer_ack[tid]=1` | Fetch |
+| T3 | Any (incl. Squashing) | `_pending_bac_resteer[tid]` buffered by `bac_resteer` | Squashing | `bpu_squash(anchor)` + `squash()`; consumed in `up_tick` AFTER Priority 11 (Squashing→Running) so the resteer overrides the transition; `_next_pending_resteer_ack[tid]=1` (ack visible next cycle via `get_resteer_ack`) | Fetch |
 | T4 | Any | `stalls_drain[tid]` | Idle | `bpu_squash(anchor)` + `ftq_squash` | Control |
 | T5 | Running/Squashing/FTQFull | `!ftq_ready[tid]` | Idle | Halt generation | FTQ |
 | T6 | FTQFull | `!ftq_full[tid]` | Running | Resume generation | FTQ |
@@ -628,12 +651,22 @@ Priority: Commit squash > Decode squash (non-BTB-miss) > Decode BTB-miss placeho
           > FTQ not full > Squashing auto > FTQ full > FTQ ready
 ```
 
+**Fetch resteer ordering note (a66287a5):** the Fetch resteer is buffered by
+the `bac_resteer` CalleeIfcCL (Section 3.6) and consumed by `up_tick` AFTER
+the Priority 11 Squashing→Running auto-transition. The resteer therefore
+OVERRIDES the auto-transition: a resteer arriving while the thread is in the
+Squashing transient re-enters Squashing with the new PC. This is correct
+behavior, not a drop — the ordering is "Priority 11 (auto), then
+Priority-4-then-override (buffer)." The stale `bacStatus != Squashing`
+guard that previously dropped resteers during the transient is removed.
+
 | Concurrent Signals | Winner | Result |
 |---|---|---|
 | Commit squash + Decode squash | Commit squash | → Squashing (commit PC wins) |
 | Commit squash + Drain | Commit squash | → Squashing |
 | Decode squash + Fetch resteer | Decode squash | → Squashing |
 | Decode BTB-miss + Decode squash (other thread) | Decode squash | → Squashing |
+| Squashing auto (P11) + Fetch resteer | Fetch resteer | → Squashing (resteer overrides; new PC) |
 
 ### 6.2 Global Stage Activity FSM
 
