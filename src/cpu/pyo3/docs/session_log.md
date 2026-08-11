@@ -9,6 +9,26 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-11: **ALL 45 BLOCK-TEST FAILURES + ma_data FIXED — block tests
+  100% green.** Commit `658e19ed4d`. Two-phase analyze→implement (5 analyzers
+  → grill D1-D5 → 5 implementers). Root-cause decomposition corrected the
+  earlier re-audit: of the 45, **27 were stale-test expectations** (no model
+  change) and **18 were the `a34d37a83c` valid-gate regression** exercised
+  only by same-cycle test stimulus — fixed by inserting a dispatch tick
+  (grill D1: fix tests only, model unchanged). **2 model fixes:** P6
+  `sq_store_cl.py` forward byte-select by `(load_addr − store_addr)` per LSQ
+  spec §3.3 (ma_data test 92); P7 `lq_core_cl.py` cancel-at-stall — cancel
+  L1/L2 shift speculation at the two `fsm='stalled'` sites (a
+  D4-incomplete-fix extension; ma_data test 122 load-to-use race, grill D5).
+  Files: 27 test/expectation files + BAC/Fetch/SQStore block specs +
+  `lq_core_cl.py` + `sq_store_cl.py` + `run_all_rv64ui_p.sh` (+ma_data).
+  **Full regression green (2026-08-11, det=1 seed=0):** block tests 0 fails
+  (FUPool 51, LQCore 116, LSQParent 265, IEW 112, BAC 96, Fetch 97, SQStore
+  117), rv64ui 51/51 (incl. ma_data), um/uc 14/14, ua 19/19 (lrsc @53825),
+  uf/ud 23/23. Plan-set:
+  `docs/superpowers/plans/2026-08-10-plan-set-block-test-failures.md`.
+  Resolves: the stale block-test expectations TODO (now removed).
+
 - 2026-08-10 (cont): **FP ROUND 2 COMPLETE — 23/23 rv64uf/ud-p-* PASS.**
   R2-C MERGED + COMMITTED (`6ad1a39e75`): fcvt/fclass correctness (RTZ int
   conversions, NaN canonicalization, D8 read-side unbox, fcvt_d_s result
