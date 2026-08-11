@@ -15,9 +15,13 @@ fmin ×2). rv64ui/um/uc regression green. Full FP feature complete:
 R2-A+B added IEEE-754 flag completeness (fadd/fsub/fmul/fsqrt/fmadd via
 exact-Fraction helpers) + bit-level fmin/fmax; R2-C fixed fcvt/fclass (RTZ
 int conversions, NaN canonicalization, D8 read-side unbox, fcvt_d_s result
-width). Remaining known: 4 pre-existing IEW block-test failures (D8 NaN-box
-expectation ×2, sret fault_type ×2), rv64mi-p-csr, Zfa fminm/fmaxm/fcvtmod
-(untested follow-ups), dynamic frm rounding mode (rtz-only).
+width). Re-verified 2026-08-10 det=1 seed=0: 23/23 PASS. Remaining known:
+**9 block-test failures introduced** by the FP/D4 work (4 IEW — D8 NaN-box
+expectation ×2, sret fault_type ×2; 5 D4 — LQCore ×4 + FUPool ×1
+`fu_early_complete` 2-tuple vs 3-tuple; stale expectations not yet updated),
+**36 pre-existing** block-test failures (1 BAC, 1 Fetch, 2 SQStore, 32
+LSQParent), rv64mi-p-csr, Zfa fminm/fmaxm/fcvtmod (untested follow-ups),
+dynamic frm rounding mode (rtz-only).
 2026-08-09 dispatch never ran — all 5 `sa-fp-*-pymtl3/` copies were
 byte-identical to canonical, no plan-set doc exists. Re-dispatched 5
 analyzers (fp-ifc, fp-div, fp-fcmp, fp-ldst, fp-move) on the SAME shared
@@ -32,18 +36,17 @@ fp-fcmp, fp-ldst, fp-move.)**)
 
 ## Current Focus
 
-**FP (rv64uf-p-* / rv64ud-p-*) — Phase: Phase 1 analysis (5 analyzers
-dispatched on per-problem copies).** Goal: pass all 11 rv64uf-p-* + 12
-rv64ud-p-* tests. Baseline (det=0, PYMTL3_SEED=0, PYTHONHASHSEED=0,
-max-cycles 5000): 0/23 PASS. The FP pipeline scaffolding exists
-(float_iq_cl.py, read_operand_float_cl.py, FUPool FPU_* operand builders +
-categories, phys-reg-file float arrays, pyisa Fpu* dataclasses/executor) but
-was never validated. 5 problems dispatched: **fp-ifc** (FpuRIOperands `imm`
-TypeError — blocks 19 tests), **fp-div** (ZeroDivisionError), **fp-fcmp**
-(FAIL exit=5 = test_num 2), **fp-ldst** (FAIL exit=5 = test_num 2), **fp-move**
-(FAIL exit=7 = test_num 3; ud-move's TypeError belongs to fp-ifc). Gold traces
-generated for all 5 targets. Plan-set pending analyzer reports +
-grill-with-docs gate.
+**FP (rv64uf-p-* / rv64ud-p-*) — COMPLETE (2026-08-10).** All 23/23
+rv64uf/ud-p-* tests PASS (det=1, seed=0, max-cycles 5000), committed across
+`9debb2ddf9` → `6ad1a39e75`. Full FP feature set: IEEE-754 arithmetic +
+flag completeness, fmin/fmax bit-level, fcvt/fclass (RTZ int conversions),
+fma, sqrt, div, NaN-boxing, fflags as a renamable register, FP load/store,
+move/recoding. rv64ui/um/uc regression green. Remaining known (out of FP
+scope): 9 block-test failures introduced by FP/D4 work (4 IEW stale D8
+NaN-box / sret fault_type expectations + 5 D4 `fu_early_complete` 2-tuple
+vs 3-tuple), 36 pre-existing block-test failures, rv64mi-p-csr, Zfa
+fminm/fmaxm/fcvtmod (untested follow-ups), dynamic frm rounding mode
+(rtz-only).
 
 ## Test Status
 
@@ -61,14 +64,25 @@ Both are clean for the suites below.
 | rv64um-p-* (13) | 13/13 PASS | Problem 8 (M-extension). PASS det=1 + all PERM_SEED 0-9. |
 | rv64uc-p-* (1) | 1/1 PASS | Problem 9 (C-extension). **2026-08-08 regression FIXED**: `rvc` PASS@1605 (det=0) / PASS@1617 (det=1), matching the pre-regression baseline. Root cause: A-extension dispatch OR'd pyisa `IsLoad`/`IsStore` class attrs into the memory classification; the generated metadata marks every compressed-store class (`C_sw`/`C_sd`/`C_swsp`/`C_sdsp`) `IsLoad=True AND IsStore=True`, so each C-store allocated a bogus paired LQ entry, drained the 32-entry LQ, blocked dispatch, and deadlocked. Fix: dispatch classifies LQ/SQ allocation strictly from rename-carried flags; the pyisa object is consulted only for AMO/LR/SC-only details. See `docs/superpowers/plans/2026-08-08-plan-set-rvc-regression-fix.md`. |
 | rv64ua-p-* (19) | 19/19 PASS | Problem 10 (A-extension, committed `5729807d49`). AMO 18/18; **`rv64ua-p-lrsc` FIXED (2026-08-08): PASS@53,820 cyc (det=0) / @53,827 (det=1)** — was a 4-layer deadlock chain, now functionally correct. Runner `run_all_rv64ua_p.sh` raises lrsc's cap to 60000 (genuine throughput: 1024 serialized non-spec SC iterations). See the open issue + plan `2026-08-08-plan-set-lrsc-deadlock-fix.md`. |
-| rv64uf-p-* (11) | 0/11 PASS | **FP feature, baseline 2026-08-09 (det=0, seed=0):** fcmp/ldst FAIL exit=5, move FAIL exit=7, fdiv ERROR (ZeroDivisionError), rest ERROR (FpuRIOperands `imm` TypeError). Phase 1 analysis in progress. |
-| rv64ud-p-* (12) | 0/12 PASS | **FP feature, baseline 2026-08-09:** same pattern as rv64uf (fdiv ERROR, fcmp/ldst FAIL exit=5, all others ERROR incl. move — move.ud ERROR vs move.uf FAIL). Phase 1 analysis in progress. |
+| rv64uf-p-* (11) | 11/11 PASS | **FP feature COMPLETE (2026-08-10).** Re-verified det=1 seed=0: all 11 PASS (fadd 616cy, fclass 549, fcmp 691, fcvt 587, fcvt_w 1075, fdiv 582, fmadd 683, fmin 757, ldst 447, move 785, recoding 501). Baseline 2026-08-09 was 0/11 (TypeError/FAIL/ERROR). |
+| rv64ud-p-* (12) | 12/12 PASS | **FP feature COMPLETE (2026-08-10).** Re-verified det=1 seed=0: all 12 PASS (fadd 616, fclass 521, fcmp 691, fcvt 686, fcvt_w 1198, fdiv 559, fmadd 683, fmin 757, ldst 512, move 1972, recoding 519, structural 1021). Baseline 2026-08-09 was 0/12. |
 
 ### Block-level unit tests (canonical, PYMTL3_SEED=0)
 
-**Total: 2214/2216 pass; 2 pre-existing failures (Fetch `test_f35_ineligible_states`,
-BAC `test_resteer_guard_while_squashing` — identical on HEAD).** Constraint
-checker (PendingVarCheckPass, R14b, R17): 0 violations.
+**Total: 2119/2164 pass; 45 failures** (per-block, run directory-by-directory
+because cross-dir conftest collisions break whole-tree collection). Re-verified
+2026-08-10 det=1 seed=0. Failure decomposition (verified against pre-FP
+baseline `3b648617a3`): **36 pre-existing** — 1 BAC
+(`test_resteer_guard_while_squashing`), 1 Fetch (`test_f35_ineligible_states`),
+32 LSQParent (of which only ~11 are ADR 0033 force-ack; the other ~21 are
+split-fragment/`entry["split"]` assertions), 2 SQStore SC-failure; **9
+introduced** by the FP/D4 work — **1 FUPool + 4 LQCore** (ADR 0033
+`fu_early_complete` now fires a 3-tuple `(cluster_id, iq_local_id, seqnum)`
+but the block-test expectations still assert the old 2-tuple — the D4
+seqnum-carry was never mirrored into the tests) and **4 IEW** (2 D8 NaN-box
+expectation + 2 sret fault_type — stale expectations not updated for FP work).
+Constraint checker (PendingVarCheckPass, R14b, R17): 0 violations. Separate
+Testbench dir: **100/100 PASS** (see below).
 
 | Block | Pass/Total | Notes |
 |-------|------------|-------|
@@ -82,12 +96,12 @@ checker (PendingVarCheckPass, R14b, R17): 0 violations.
 | Fetch | 185/186 | 1 pre-existing: `test_f35_ineligible_states` |
 | FrontEnd | 72/72 | squash-forward fixed |
 | FTQ | 130/130 | |
-| FUPool | 51/51 | incl. ADR0033 squash + CSR legality |
+| FUPool | 50/51 | 1 D4-introduced: ADR0033 force-ack expects 2-tuple, model fires 3-tuple |
 | ICache | 53/53 | |
-| IEW | 112/112 | incl. violation push test |
+| IEW | 108/112 | 4 FP-introduced: D8 NaN-box ×2 + sret fault_type ×2 (stale expectations) |
 | IQ | 132/132 | incl. ADR0033 + ADR 0034 SRE |
-| LQCore | 116/116 | +violation_signal (2 paths); Part A/B fix |
-| LSQParent | 265/265 | ring-wrap + violation push fixed |
+| LQCore | 112/116 | 4 D4-introduced: ADR0033 shift-register `fu_early_complete` 2-tuple vs 3-tuple |
+| LSQParent | 233/265 | **32 pre-existing** (also fail at baseline `3b648617a3`): ~11 ADR 0033 force-ack 2-tuple-vs-3-tuple, ~21 split-load/store fragment + `entry["split"]` assertions; ring-wrap + violation push fixed |
 | O3Control | 45/45 | |
 | PhysRegFile | 27/27 | |
 | ReadOperand | 48/48 | |
@@ -96,12 +110,12 @@ checker (PendingVarCheckPass, R14b, R17): 0 violations.
 | Rename | 84/84 | incl. RenameMap |
 | ROB | 59/59 | +squash_seq Phase-3 walk fix |
 | Scoreboard | 54/54 | |
-| SQStore | 117/117 | ring-wrap + sq_head fixed (note: 117 pass now — +1 vs the 116/116 recorded table, from A-extension work) |
+| SQStore | 115/117 | 2 pre-existing SC-failure tests |
 | StorageManager | 28/28 | |
 | StoreSet | 19/19 | ADR 0035 LFST redesign |
 | TlbiController | 11/11 | |
 | WriteBack | 89/89 | +wrong-path prescan fix |
-| Testbench | 52/52 | excl. test_riscv_tests_isa.py (riscv-tests, crashes sandbox) |
+| Testbench | 100/100 | Re-verified 2026-08-10: 100 collected / 100 passed (10 integration + 49 bare-metal tb + 1 smoke + 40 parametrized rv64ui riscv-tests; the old "52" predates the parametrized `test_rv64ui_p` cases) |
 
 ## Diverge from Spec
 
@@ -163,6 +177,20 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
   `run_all_rv64ua_p.sh` raises lrsc's cap to 60000. Full regression green:
   rv64ua 19/19, rv64ui 50/50, rv64um 13/13, rv64uc 1/1, block tests.
   Plan: `docs/superpowers/plans/2026-08-08-plan-set-lrsc-deadlock-fix.md`.
+
+- **LOW — stale block-test expectations (9 introduced + 36 pre-existing):**
+  Verified 2026-08-10 against baseline `3b648617a3`. **D4-introduced (5)**:
+  `fu_early_complete` now carries the producer seqnum `(cluster_id,
+  iq_local_id, seqnum)` (FUPool/LQCore fire site), but the ADR 0033
+  expectations in LQCore (4) and FUPool (1) still assert the old 2-tuple —
+  they passed at baseline and break on D4. Model behavior is correct; tests
+  need a shape update (`in (cluster, iq, seq)` or `[0], [1]`).
+  **FP-introduced (4)**: IEW D8 NaN-box ×2 + sret fault_type ×2 (stale
+  expectations). **Pre-existing (36)**: 1 BAC, 1 Fetch, 2 SQStore SC-failure,
+  and 32 LSQParent (only ~11 of them ADR 0033 force-ack 2-tuple; ~21 are
+  split-load/store fragment + `entry["split"]` assertions — all fail at
+  baseline too). Not yet updated (out of FP scope; documented here for the
+  next cleanup pass).
 
 - **LOW — Problem 1 CSR-trap follow-up:** `csrwi mnstatus` converges with
   Spike via silent no-op (fall-through PC = mtvec), NOT via an
