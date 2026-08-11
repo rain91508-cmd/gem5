@@ -6,16 +6,18 @@
 
 ---
 
-Last updated: 2026-08-10 (session: **D9 committed (bdcb75dd93) — fflags
-renamable, fcmp PASS, 11/23.**) Commits: `9debb2ddf9` (5 mechs + D8/D3 +
-uimm), `c7b5e8759f` (D4 load-wakeup race), `bdcb75dd93` (D9 fflags-rename).
-**PASS (11/23):** fcmp×2, ldst×2, move×2, recoding×2, structural, ud-fclass,
-uf-fcvt (full ELF regression + block tests green). **FAIL (10):** fadd×2,
-fmadd×2, fmin×2 (D3-fflags-completeness / fmin-NaN — separate scopes),
-fdiv×2 (fsqrt NX gap), ud-fcvt(21), ud-fcvt_w(5). **ERROR (2):** uf-fclass,
-uf-fcvt_w. D9 eliminated the fflags WAR hazard architecturally (ADR 0007:
-REG_CLASS_FFLAGS=7, physical fflags SRAM in CSRFile 2R+2W, OR at FUPool,
-commit→CSRFile).
+Last updated: 2026-08-10 (session: **Round 2 COMPLETE — 23/23 rv64uf/ud-p-*
+PASS.**) Commits: `9debb2ddf9` (5 mechs + D8/D3 + uimm), `c7b5e8759f` (D4),
+`bdcb75dd93` (D9 fflags-rename), `332863f352` (R2-A+B IEEE flag helpers),
+`6ad1a39e75` (R2-C fcvt/fclass). **ALL 23 rv64uf/ud-p-* PASS** (fcmp, ldst,
+move, recoding, structural, fclass, fcvt, fcvt_w, fadd, fadd_w, fdiv, fmadd,
+fmin ×2). rv64ui/um/uc regression green. Full FP feature complete:
+R2-A+B added IEEE-754 flag completeness (fadd/fsub/fmul/fsqrt/fmadd via
+exact-Fraction helpers) + bit-level fmin/fmax; R2-C fixed fcvt/fclass (RTZ
+int conversions, NaN canonicalization, D8 read-side unbox, fcvt_d_s result
+width). Remaining known: 4 pre-existing IEW block-test failures (D8 NaN-box
+expectation ×2, sret fault_type ×2), rv64mi-p-csr, Zfa fminm/fmaxm/fcvtmod
+(untested follow-ups), dynamic frm rounding mode (rtz-only).
 2026-08-09 dispatch never ran — all 5 `sa-fp-*-pymtl3/` copies were
 byte-identical to canonical, no plan-set doc exists. Re-dispatched 5
 analyzers (fp-ifc, fp-div, fp-fcmp, fp-ldst, fp-move) on the SAME shared
