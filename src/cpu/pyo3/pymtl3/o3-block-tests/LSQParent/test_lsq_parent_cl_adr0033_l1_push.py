@@ -72,10 +72,13 @@ class TestLSQParentExecuteLoadPushesToL1ShiftRegister:
         dut.execute_load(
             lq_idx, vaddr=0x1000, tid=0, cluster_id=4, iq_local_id=7
         )
-        # T_issue: up_process pushes to slot[-1]; up_once_l1_shift shifts
-        # entry to slot[0] (for depth=2). After 1 tick, entry is at slot[0]
-        # of LQCoreCL's L1 shift register (still valid, not yet popped).
-        dut.sim_tick()
+        # P1 class L (2026-08-11 grill decision): the push is buffered by
+        # push_l1_spec and applied in the child's up_clear @update_ff (+1
+        # cycle), then up_once_l1_shift moves it to slot[0].  After 2 ticks
+        # the entry is at slot[0] of LQCoreCL's L1 shift register (still
+        # valid, not yet popped).
+        dut.sim_tick()  # T_issue: push_l1_spec buffered (no push yet)
+        dut.sim_tick()  # T_issue+1: @update_ff applies push; shift to slot[0]
 
         # Find the entry in the shift register
         found = False
@@ -145,8 +148,9 @@ class TestLSQParentL1ShiftRegisterPopFires:
     """
 
     def test_pop_fires_fu_early_complete_with_pushed_payload(self):
-        """execute_load(cluster_id=4, iq_local_id=7) → 2 ticks later,
-        fu_early_complete(4, 7) fires.
+        """execute_load(cluster_id=4, iq_local_id=7) → 3 ticks later,
+        fu_early_complete(4, 7) fires (P1 class L: +1 cycle for the
+        @update_ff push application).
         """
         dut = make_lsq_parent(cfg_L1_HIT_LAT=3, cfg_ISS_LAT=1)
 
@@ -160,9 +164,20 @@ class TestLSQParentL1ShiftRegisterPopFires:
         )
         fired_acks.clear()  # ignore any spurious fires during execute_load
 
-        # Tick 1 (T_issue → T_issue+1): entry shifts from slot[-1] to slot[0]
+        # Tick 1 (T_issue): push_l1_spec buffered (no register write yet)
         dut.sim_tick()
-        # Pop hasn't fired yet (only fires at T_issue+2)
+        # Pop hasn't fired yet
+        assert (
+            4,
+            7,
+            1,
+        ) not in fired_acks, (
+            f"fu_early_complete must NOT fire at T_issue; got {fired_acks}"
+        )
+
+        # Tick 2 (T_issue+1): @update_ff applies the push; shift to slot[0].
+        dut.sim_tick()
+        # Pop hasn't fired yet (only fires at T_issue+2 with the +1 push).
         assert (
             4,
             7,
@@ -171,10 +186,10 @@ class TestLSQParentL1ShiftRegisterPopFires:
             f"fu_early_complete must NOT fire at T_issue+1; got {fired_acks}"
         )
 
-        # Tick 2 (T_issue+1 → T_issue+2): pop fires fu_early_complete(4, 7, 1)
+        # Tick 3 (T_issue+2): pop fires fu_early_complete(4, 7, 1)
         # (D4 3-tuple carries the producing load's seqnum).
         dut.sim_tick()
         assert (4, 7, 1) in fired_acks, (
-            f"L1 shift register pop at T_issue + 2 must fire "
-            f"fu_early_complete(4, 7, 1); got {fired_acks}"
+            f"L1 shift register pop must fire fu_early_complete(4, 7, 1) "
+            f"by T_issue + 2; got {fired_acks}"
         )

@@ -1474,8 +1474,13 @@ class TestSplitUnalignedDCacheAccess:
             "frag1_paddr": 0x1000,
             "frag1_size": 4,
         }
-        dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
-        dut.sim_tick()  # fsm -> translated -> split path fires
+        # P1 class K: translate BOTH split fragments (the child's
+        # set_phys_addr now owns the split-frag path; the entry stays
+        # idle until both fragments are translated).
+        dut.set_phys_addr(idx=0, phys_addr=0x0FFC, is_frag1=False)
+        dut.sim_tick()  # frag0 translated
+        dut.set_phys_addr(idx=0, phys_addr=0x1000, is_frag1=True)
+        dut.sim_tick()  # both frags translated -> split path fires
         assert len(fwd_calls) == 0  # NO forward for split
         assert len(dcache_calls) == 2  # TWO D-Cache requests
         # frag0: tag=0, frag1: tag=(1<<N) (ADR 0022)
@@ -1500,8 +1505,13 @@ class TestSplitUnalignedDCacheAccess:
             "frag1_paddr": 0x1000,
             "frag1_size": 4,
         }
-        dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
-        dut.sim_tick()
+        # P1 class K: translate BOTH split fragments (the child's
+        # set_phys_addr now owns the split-frag path; the entry stays
+        # idle until both fragments are translated).
+        dut.set_phys_addr(idx=0, phys_addr=0x0FFC, is_frag1=False)
+        dut.sim_tick()  # frag0 translated
+        dut.set_phys_addr(idx=0, phys_addr=0x1000, is_frag1=True)
+        dut.sim_tick()  # both frags translated -> split path fires
         assert dut.state_lq[0]["fsm"] == "waiting_split_resp"
 
     def test_non_split_load_issues_single_dcache_request(self):
@@ -1534,8 +1544,13 @@ class TestSplitUnalignedDCacheAccess:
             "frag1_paddr": 0x1000,
             "frag1_size": 4,
         }
-        dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
-        dut.sim_tick()  # -> waiting_split_resp
+        # P1 class K: translate BOTH split fragments (the child's
+        # set_phys_addr now owns the split-frag path; the entry stays
+        # idle until both fragments are translated).
+        dut.set_phys_addr(idx=0, phys_addr=0x0FFC, is_frag1=False)
+        dut.sim_tick()  # frag0 translated
+        dut.set_phys_addr(idx=0, phys_addr=0x1000, is_frag1=True)
+        dut.sim_tick()  # both frags translated -> split path fires
         # Frag0 response arrives (tag=0)
         dut.dcache_resp(
             LoadDCacheResp(idx=0, is_frag1=False, data=0xAABB, fault=0)
@@ -1559,8 +1574,13 @@ class TestSplitUnalignedDCacheAccess:
             "frag1_paddr": 0x1000,
             "frag1_size": 4,
         }
-        dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
-        dut.sim_tick()  # -> waiting_split_resp
+        # P1 class K: translate BOTH split fragments (the child's
+        # set_phys_addr now owns the split-frag path; the entry stays
+        # idle until both fragments are translated).
+        dut.set_phys_addr(idx=0, phys_addr=0x0FFC, is_frag1=False)
+        dut.sim_tick()  # frag0 translated
+        dut.set_phys_addr(idx=0, phys_addr=0x1000, is_frag1=True)
+        dut.sim_tick()  # both frags translated -> split path fires
         dut.dcache_resp(
             LoadDCacheResp(idx=0, is_frag1=True, data=0xCCDD, fault=0)
         )
@@ -1586,8 +1606,13 @@ class TestSplitUnalignedDCacheAccess:
             "frag1_paddr": 0x1000,
             "frag1_size": 4,
         }
-        dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
-        dut.sim_tick()  # -> waiting_split_resp
+        # P1 class K: translate BOTH split fragments (the child's
+        # set_phys_addr now owns the split-frag path; the entry stays
+        # idle until both fragments are translated).
+        dut.set_phys_addr(idx=0, phys_addr=0x0FFC, is_frag1=False)
+        dut.sim_tick()  # frag0 translated
+        dut.set_phys_addr(idx=0, phys_addr=0x1000, is_frag1=True)
+        dut.sim_tick()  # both frags translated -> split path fires
         # Frag0 arrives first
         dut.dcache_resp(
             LoadDCacheResp(idx=0, is_frag1=False, data=0xAABB, fault=0)
@@ -1619,8 +1644,13 @@ class TestSplitUnalignedDCacheAccess:
             "frag1_paddr": 0x1000,
             "frag1_size": 4,
         }
-        dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
-        dut.sim_tick()
+        # P1 class K: translate BOTH split fragments (the child's
+        # set_phys_addr now owns the split-frag path; the entry stays
+        # idle until both fragments are translated).
+        dut.set_phys_addr(idx=0, phys_addr=0x0FFC, is_frag1=False)
+        dut.sim_tick()  # frag0 translated
+        dut.set_phys_addr(idx=0, phys_addr=0x1000, is_frag1=True)
+        dut.sim_tick()  # both frags translated -> split path fires
         # Frag1 arrives FIRST this time
         dut.dcache_resp(
             LoadDCacheResp(idx=0, is_frag1=True, data=0xCCDD, fault=0)
@@ -1652,8 +1682,13 @@ class TestSplitUnalignedDCacheAccess:
             "frag1_paddr": 0x1000,
             "frag1_size": 4,
         }
-        dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
-        dut.sim_tick()
+        # P1 class K: translate BOTH split fragments (the child's
+        # set_phys_addr now owns the split-frag path; the entry stays
+        # idle until both fragments are translated).
+        dut.set_phys_addr(idx=0, phys_addr=0x0FFC, is_frag1=False)
+        dut.sim_tick()  # frag0 translated
+        dut.set_phys_addr(idx=0, phys_addr=0x1000, is_frag1=True)
+        dut.sim_tick()  # both frags translated -> split path fires
         # Frag0 faults, frag1 succeeds
         dut.dcache_resp(
             LoadDCacheResp(idx=0, is_frag1=False, data=0, fault=0x10)
@@ -1683,8 +1718,13 @@ class TestSplitUnalignedDCacheAccess:
             "frag1_paddr": 0x1000,
             "frag1_size": 4,
         }
-        dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
-        dut.sim_tick()
+        # P1 class K: translate BOTH split fragments (the child's
+        # set_phys_addr now owns the split-frag path; the entry stays
+        # idle until both fragments are translated).
+        dut.set_phys_addr(idx=0, phys_addr=0x0FFC, is_frag1=False)
+        dut.sim_tick()  # frag0 translated
+        dut.set_phys_addr(idx=0, phys_addr=0x1000, is_frag1=True)
+        dut.sim_tick()  # both frags translated -> split path fires
         dut.dcache_resp(
             LoadDCacheResp(idx=0, is_frag1=False, data=0xAABB, fault=0)
         )
@@ -1711,8 +1751,13 @@ class TestSplitUnalignedDCacheAccess:
             "frag1_paddr": 0x1000,
             "frag1_size": 4,
         }
-        dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
-        dut.sim_tick()
+        # P1 class K: translate BOTH split fragments (the child's
+        # set_phys_addr now owns the split-frag path; the entry stays
+        # idle until both fragments are translated).
+        dut.set_phys_addr(idx=0, phys_addr=0x0FFC, is_frag1=False)
+        dut.sim_tick()  # frag0 translated
+        dut.set_phys_addr(idx=0, phys_addr=0x1000, is_frag1=True)
+        dut.sim_tick()  # both frags translated -> split path fires
         dut.dcache_resp(
             LoadDCacheResp(idx=0, is_frag1=False, data=0xAABB, fault=0)
         )
@@ -1745,8 +1790,12 @@ class TestSplitSnoopScan:
             "frag1_paddr": frag1_paddr,
             "frag1_size": 4,
         }
-        dut.set_phys_addr(idx=0, phys_addr=frag0_paddr)
-        dut.sim_tick()  # -> waiting_split_resp
+        # P1 class K: translate BOTH fragments (the child's set_phys_addr
+        # now owns the split-frag path; entry stays idle until both done).
+        dut.set_phys_addr(idx=0, phys_addr=frag0_paddr, is_frag1=False)
+        dut.sim_tick()  # frag0 translated
+        dut.set_phys_addr(idx=0, phys_addr=frag1_paddr, is_frag1=True)
+        dut.sim_tick()  # both frags translated -> waiting_split_resp
 
     def test_snoop_hit_frag1_only_triggers_reexec(self):
         """Snoop at frag1's PA (not frag0's) triggers ReExec for a split load."""

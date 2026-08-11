@@ -517,6 +517,37 @@ class DispatchCL(Component):
             )
 
         # -------------------------------------------------------------------
+        # Construct-local helper (Class B — module-level helper moved into
+        # construct per R32). Pure string→string AMO-op derivation. Kept as
+        # a local function so R32 (external calls) sees it as a local helper.
+        # TODO(RTL): derive amo_op from funct5 bits [31:27] instead of
+        # mnemonic strings (not synthesizable). The funct5 mapping is:
+        # 0x0=amoadd, 0x1=amoswap, 0x4=amoxor, 0x8=amoor, 0xC=amoand,
+        # 0x10=amomin, 0x14=amomax, 0x18=amominu, 0x1C=amomaxu.
+        def _mnemonic_to_amo_op(mnemonic):
+            # Substring-conflict safe: swap/add/xor checked before or
+            # (amoxor contains 'or'), minu/maxu checked before min/max.
+            if "swap" in mnemonic:
+                return "swap"
+            if "add" in mnemonic:
+                return "add"
+            if "xor" in mnemonic:
+                return "xor"
+            if "or" in mnemonic:
+                return "or"
+            if "and" in mnemonic:
+                return "and"
+            if "minu" in mnemonic:
+                return "minu"
+            if "min" in mnemonic and "minu" not in mnemonic:
+                return "min"
+            if "maxu" in mnemonic:
+                return "maxu"
+            if "max" in mnemonic and "maxu" not in mnemonic:
+                return "max"
+            return "add"
+
+        # -------------------------------------------------------------------
         # @update_once: rename push, squash filter, dispatch, buffer pops
         # DISPATCH-2: push and pop both deferred to @update_ff (pending-ops
         #   pattern). For same-tick dispatch, push+pop cancel in up_commit
@@ -745,15 +776,14 @@ class DispatchCL(Component):
                     )
                     _is_acquire = bool(getattr(_inst, "IsAcquire", False))
                     _is_release = bool(getattr(_inst, "IsRelease", False))
-                    # rv64ua: derive the AMO op from the mnemonic (shared
-                    # utility in decode_cl.py; see TODO for RTL funct5 path).
-                    from .decode_cl import mnemonic_to_amo_op
+                    # rv64ua: derive the AMO op from the mnemonic (construct-local
+                    # helper _mnemonic_to_amo_op; see TODO for RTL funct5 path).
                     _mnemonic = (
                         getattr(_inst, "mnemonic", "")
                         if _inst is not None
                         else ""
                     )
-                    _amo_op = mnemonic_to_amo_op(_mnemonic)
+                    _amo_op = _mnemonic_to_amo_op(_mnemonic)
                     sq_idx = -1  # rv64ua: paired SQ (allocated in the store block)
                     head_seqnum = head_inst.get(
                         "ri_inst_seqnum", head_inst.get("seqnum", 0)

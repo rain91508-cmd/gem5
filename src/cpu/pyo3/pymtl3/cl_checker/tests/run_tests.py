@@ -344,6 +344,49 @@ TEST_CASES: Dict[str, Tuple[List[str], List[str]]] = {
         ["R14", "R14a", "R14b", "R15", "R16", "R18", "R19", "R21",
          "R22", "R23", "R24", "R26"],
     ),
+
+    # --- Checker fixes (2026-08-11 plan-set, Class 2) ---
+
+    # Item 1: is_suppressed scans the full statement span. The waiver is on
+    # the closing-paren line BELOW the reported call line; R32 must be
+    # suppressed (old checker only scanned line + 1 above).
+    "good_r32_span_suppress.py": (
+        [],
+        ["R14", "R14a", "R14b", "R15", "R16", "R18",
+         "R19", "R20", "R21", "R22", "R23", "R24", "R26",
+         "R17", "R27", "R28", "R30", "R31", "R32", "R33", "R34", "R37",
+         "R_VAR", "R_FV02", "R_FV08", "R_FV12"],
+    ),
+
+    # Item 4: R_FV08 _BUILTINS includes any()/all(). Neither may be flagged
+    # as an unknown function in @update_ff.
+    "good_fv08_any_all_builtins.py": (
+        [],
+        ["R14", "R14a", "R14b", "R15", "R16", "R18",
+         "R19", "R20", "R21", "R22", "R23", "R24", "R26",
+         "R17", "R27", "R28", "R30", "R31", "R32", "R33", "R34", "R37",
+         "R_VAR", "R_FV02", "R_FV08", "R_FV12"],
+    ),
+
+    # Item 6: R33 must not treat dict-key string literals (subscript slices
+    # like entry["paddr"]) as assigned string values.
+    "good_r33_dict_key_subscript.py": (
+        [],
+        ["R14", "R14a", "R14b", "R15", "R16", "R18",
+         "R19", "R20", "R21", "R22", "R23", "R24", "R26",
+         "R17", "R27", "R28", "R30", "R31", "R32", "R33", "R34", "R37",
+         "R_VAR", "R_FV02", "R_FV08", "R_FV12"],
+    ),
+
+    # Item 7: cfg vars assigned inside if/else bodies must register as cfg_
+    # variables so range(s.cfg_*) is a provably-constant bound (R_FV02).
+    "good_cfg_if_else_registration.py": (
+        [],
+        ["R14", "R14a", "R14b", "R15", "R16", "R18",
+         "R19", "R20", "R21", "R22", "R23", "R24", "R26",
+         "R17", "R27", "R28", "R30", "R31", "R32", "R33", "R34", "R37",
+         "R_VAR", "R_FV02", "R_FV08", "R_FV12"],
+    ),
 }
 
 

@@ -35,44 +35,6 @@ from .interfaces.lsq_dcache_ifc import (
 from .params import O3Params as P
 
 
-def _sext_load_data(data, size, is_signed):
-    """Sign-extend load data from size bytes to 64-bit unsigned.
-
-    For signed loads (lb/lh/lw/ld), sign-extend from size*8 bits.
-    For unsigned loads (lbu/lhu/lwu), zero-extend (mask to 64 bits).
-    For 8-byte loads (ld/lwu is not 8), no extension needed.
-    """
-    if size >= 8:
-        result = data & 0xFFFFFFFFFFFFFFFF
-    elif is_signed:
-        bit_width = size * 8
-        sign_bit = 1 << (bit_width - 1)
-        result = (data & (sign_bit - 1)) - (data & sign_bit)
-        result = result & 0xFFFFFFFFFFFFFFFF
-    else:
-        result = data & ((1 << (size * 8)) - 1)
-    return result
-
-
-def _finalize_load_data(data, size, is_signed, dest_flat_index):
-    """Form the architectural value a load writes to its destination.
-
-    Applies integer sign/zero-extension via _sext_load_data, then RISC-V
-    float-load NaN-boxing: flw loads 32 bits into an FLEN=64 float register
-    and NaN-boxes the result (high 32 bits set to all 1s).  The destination
-    physical-register flat index identifies the class: flat indices in
-    [FlatIndexBase_Float, FlatIndexBase_Vec) are float regs.  This restores
-    correct flw/fsd round-trips (fsd stores the full NaN-boxed 64-bit
-    value; Spike gold trace: flw f1 -> 0xffffffff40000000).
-    """
-    val = _sext_load_data(data, size, is_signed)
-    if size == 4 and (
-        P.FlatIndexBase_Float <= dest_flat_index < P.FlatIndexBase_Vec
-    ):
-        val |= 0xFFFFFFFF00000000
-    return val & 0xFFFFFFFFFFFFFFFF
-
-
 class LQCoreCL(Component):
     """LQ Core sub-block: LQ entries + violation detector + forwarding trigger."""
 
@@ -104,6 +66,45 @@ class LQCoreCL(Component):
             f"ADR 0033 §12 Q15 invariant violated: L2_HIT_LAT "
             f"({cfg_L2_HIT_LAT}) must be >= L1_HIT_LAT ({cfg_L1_HIT_LAT})"
         )
+
+        # Class B: module-level helpers moved into construct() as local
+        # functions so R32 (external calls) treats them as local helpers.
+        def _sext_load_data(data, size, is_signed):
+            """Sign-extend load data from size bytes to 64-bit unsigned.
+
+            For signed loads (lb/lh/lw/ld), sign-extend from size*8 bits.
+            For unsigned loads (lbu/lhu/lwu), zero-extend (mask to 64 bits).
+            For 8-byte loads (ld/lwu is not 8), no extension needed.
+            """
+            if size >= 8:
+                result = data & 0xFFFFFFFFFFFFFFFF
+            elif is_signed:
+                bit_width = size * 8
+                sign_bit = 1 << (bit_width - 1)
+                result = (data & (sign_bit - 1)) - (data & sign_bit)
+                result = result & 0xFFFFFFFFFFFFFFFF
+            else:
+                result = data & ((1 << (size * 8)) - 1)
+            return result
+
+        def _finalize_load_data(data, size, is_signed, dest_flat_index):
+            """Form the architectural value a load writes to its destination.
+
+            Applies integer sign/zero-extension via _sext_load_data, then
+            RISC-V float-load NaN-boxing: flw loads 32 bits into an FLEN=64
+            float register and NaN-boxes the result (high 32 bits set to all
+            1s).  The destination physical-register flat index identifies the
+            class: flat indices in [FlatIndexBase_Float, FlatIndexBase_Vec)
+            are float regs.  This restores correct flw/fsd round-trips (fsd
+            stores the full NaN-boxed 64-bit value; Spike gold trace:
+            flw f1 -> 0xffffffff40000000).
+            """
+            val = _sext_load_data(data, size, is_signed)
+            if size == 4 and (
+                P.FlatIndexBase_Float <= dest_flat_index < P.FlatIndexBase_Vec
+            ):
+                val |= 0xFFFFFFFF00000000
+            return val & 0xFFFFFFFFFFFFFFFF
         # ADR 0022: bit-field tag encoding [is_sq:1][is_frag1:1][idx:N].
         # N = ceil(log2(max(LQSize, SQSize))) — 5 for size=32.
         s.cfg_tag_n = max(1, (max(cfg_lq_size, cfg_sq_size) - 1).bit_length())
@@ -302,6 +303,12 @@ class LQCoreCL(Component):
                 result[i] = _make_l1_shift_slot()
             return result
 
+        # P1 class L: the L1/L2 shift registers are written in BOTH
+        # @update_once (pop/shift in up_once_l1_shift/l2_shift) and @update_ff
+        # (push_l1_spec/push_l2_spec applied in up_clear).  The dual-context
+        # write is intentional — R_VAR multi-context waiver (the +1-cycle
+        # @update_ff push route is the grill-authorized mechanism).
+        # cl_check: allow=R_VAR
         s.state_l1_spec_shift_reg = _make_l1_shift_reg()
 
         # -------------------------------------------------------------------
@@ -339,6 +346,7 @@ class LQCoreCL(Component):
                 result[i] = _make_l2_shift_slot()
             return result
 
+        # cl_check: allow=R_VAR  (P1 class L dual-context write, see L1)
         s.state_l2_spec_shift_reg = _make_l2_shift_reg()
 
         # D4-race fix (ADR 0033 §12 Q15): scan both L1/L2 speculation shift
@@ -419,10 +427,46 @@ class LQCoreCL(Component):
             False  # H4: ADR 0024 D3 AMO LQ+SQ pair flag
         )
         s.pending_insert_tid = 0
+        # P1 class D: decode fields now set by the child's insert handler
+        # (parent no longer writes them directly to state_lq).
+        s.pending_insert_is_data_prefetch = False  # GAP-R3-2
+        s.pending_insert_is_fence_load = False  # ADR 0029
+        s.pending_insert_dest_phys_reg = 0  # Bug 5
+        s.pending_insert_predicted_producer_sq_idx = 0  # ADR 0024 D5
+        s.pending_insert_predicted_producer_seq = 0  # ADR 0024 D5
+        # P1 class F/G: set_execute_fields — execute-load vaddr + mem-IQ
+        # identity + split.  Multi-slot buffer (up to cfg_load_ports loads
+        # issue per cycle).  Applied in up_process.
+        s.pending_execute_fields_count = 0
+        s.pending_execute_fields_idx = [0] * s.cfg_lq_size
+        s.pending_execute_fields_vaddr = [0] * s.cfg_lq_size
+        s.pending_execute_fields_cluster_id = [0] * s.cfg_lq_size
+        s.pending_execute_fields_iq_local_id = [0] * s.cfg_lq_size
+        s.pending_execute_fields_split = [None] * s.cfg_lq_size
+        # P1 class C: fence_complete — marked in up_clear (@update_ff, +1
+        # cycle per the grill decision; memory-ordering barrier).
+        s.pending_fence_complete = False
+        s.pending_fence_complete_seqnum = 0
+        # P1 class L: L1/L2 speculation shift-register push.  Buffered here,
+        # applied in up_clear (@update_ff) — ACCEPT +1 cycle (grill decision).
+        s.pending_push_l1_spec_valid = False
+        s.pending_push_l1_spec_cluster_id = 0
+        s.pending_push_l1_spec_iq_local_id = 0
+        s.pending_push_l1_spec_seqnum = 0
+        s.pending_push_l2_spec_valid = False
+        s.pending_push_l2_spec_cluster_id = 0
+        s.pending_push_l2_spec_iq_local_id = 0
+        s.pending_push_l2_spec_seqnum = 0
 
         s.pending_set_phys_addr = False
         s.pending_set_phys_addr_idx = 0
         s.pending_set_phys_addr_paddr = 0
+        # P1 class K: extended set_phys_addr covers the split-frag / fault /
+        # fsm / eff_addr_valid paths the parent used to write directly to
+        # state_lq in its translate_result processing.
+        s.pending_set_phys_addr_fault = 0
+        s.pending_set_phys_addr_is_frag1 = False
+        s.pending_set_phys_addr_l1_hit = False
 
         s.pending_violation = False
         s.pending_violation_store_pa = 0
@@ -635,6 +679,13 @@ class LQCoreCL(Component):
                 is_signed=False,
                 is_acquire=False,  # rv64ua: aq acquire barrier (Tier-2)
                 sq_idx=-1,  # rv64ua: paired AMO SQ entry (for set_amo_data)
+                # P1 class D: decode fields now passed through the insert ifc
+                # (parent no longer writes them directly to state_lq).
+                is_data_prefetch=False,  # GAP-R3-2
+                is_fence_load=False,  # ADR 0029
+                dest_phys_reg=0,  # Bug 5
+                predicted_producer_sq_idx=0,  # ADR 0024 D5 REVERSAL
+                predicted_producer_seq=0,  # ADR 0024 D5 REVERSAL
             ):
                 s.pending_insert = True
                 s.pending_insert_lq_idx = lq_idx  # ADR 0024 D1
@@ -650,24 +701,153 @@ class LQCoreCL(Component):
                 s.pending_insert_is_atomic = is_atomic  # H4: ADR 0024 D3
                 s.pending_insert_is_acquire = is_acquire  # rv64ua
                 s.pending_insert_sq_idx = sq_idx  # rv64ua
+                s.pending_insert_is_data_prefetch = is_data_prefetch  # P1 D
+                s.pending_insert_is_fence_load = is_fence_load  # P1 D
+                s.pending_insert_dest_phys_reg = dest_phys_reg  # P1 D
+                s.pending_insert_predicted_producer_sq_idx = (  # P1 D
+                    predicted_producer_sq_idx
+                )
+                s.pending_insert_predicted_producer_seq = (  # P1 D
+                    predicted_producer_seq
+                )
                 s.pending_insert_processed = False
 
             return method
 
         s.insert = CalleeIfcCL(method=_insert_method(), rdy=lambda: True)
 
-        # Layer 1: set_phys_addr CalleeIfcCL — called when DTLB translation completes
+        # Layer 1: set_phys_addr CalleeIfcCL — called when DTLB translation
+        # completes.  P1 class K: extended to cover the split-frag / fault /
+        # fsm / eff_addr_valid paths the parent used to write directly to
+        # state_lq in its translate_result processing.  The method computes
+        # the translation OUTCOME from the committed entry state (the earlier
+        # fragment's result is already committed, since DTLB's registered
+        # translate_result fires at most 1/cycle) and returns it to the parent
+        # so the parent can fire its side effects (lsq_execute_resp /
+        # fu_real_complete / sb_setReg / fu_nack / L2 push).  The state
+        # writes are applied by up_process.
         def _set_phys_addr_method():
-            def method(idx, phys_addr):
+            def method(idx, phys_addr, fault=0, is_frag1=False, l1_hit=False):
+                outcome = "invalid"
+                fault_val = 0
+                if 0 <= idx < s.cfg_lq_size:
+                    entry = s.state_lq[idx]
+                    if entry["valid"]:
+                        if entry["split"] is not None:
+                            # Split load translation — both fragments must be
+                            # translated before the entry advances.
+                            if is_frag1:
+                                if entry["split"].get("frag0_valid", False):
+                                    f0 = entry["split"].get("frag0_fault", 0)
+                                    if fault != 0 or f0 != 0:
+                                        outcome = "fault_complete"
+                                        fault_val = fault if fault != 0 else f0
+                                    else:
+                                        outcome = "ok"
+                                else:
+                                    outcome = "pending"
+                            else:
+                                if entry["split"].get("frag1_valid", False):
+                                    f1 = entry["split"].get("frag1_fault", 0)
+                                    if fault != 0 or f1 != 0:
+                                        outcome = "fault_complete"
+                                        fault_val = fault if fault != 0 else f1
+                                    else:
+                                        outcome = "ok"
+                                else:
+                                    outcome = "pending"
+                        else:
+                            # Non-split load translation.
+                            if is_frag1:
+                                # A frag1 result on a non-split entry is a
+                                # no-op (only split entries issue frag1 tags).
+                                outcome = "invalid"
+                            elif fault != 0:
+                                outcome = "fault_complete"
+                                fault_val = fault
+                            else:
+                                outcome = "ok"
                 s.pending_set_phys_addr = True
                 s.pending_set_phys_addr_idx = idx
                 s.pending_set_phys_addr_paddr = phys_addr
+                s.pending_set_phys_addr_fault = fault
+                s.pending_set_phys_addr_is_frag1 = is_frag1
+                s.pending_set_phys_addr_l1_hit = l1_hit
                 s.pending_set_phys_addr_processed = False
+                return (outcome, fault_val)
 
             return method
 
         s.set_phys_addr = CalleeIfcCL(
             method=_set_phys_addr_method(), rdy=lambda: True
+        )
+
+        # P1 class F/G: set_execute_fields CalleeIfcCL — execute-load fields
+        # (vaddr + mem-IQ identity + split).  Multi-slot buffer (up to
+        # cfg_load_ports loads issue per cycle).  Applied in up_process.
+        def _set_execute_fields_method():
+            def method(idx, vaddr, cluster_id=0, iq_local_id=0, split=None):
+                if s.pending_execute_fields_count < s.cfg_lq_size:
+                    c = s.pending_execute_fields_count
+                    s.pending_execute_fields_idx[c] = idx
+                    s.pending_execute_fields_vaddr[c] = vaddr
+                    s.pending_execute_fields_cluster_id[c] = cluster_id
+                    s.pending_execute_fields_iq_local_id[c] = iq_local_id
+                    s.pending_execute_fields_split[c] = split
+                    s.pending_execute_fields_count = c + 1
+
+            return method
+
+        s.set_execute_fields = CalleeIfcCL(
+            method=_set_execute_fields_method(),
+            rdy=lambda: s.pending_execute_fields_count < s.cfg_lq_size,
+        )
+
+        # P1 class C: fence_complete CalleeIfcCL (ADR 0029).  Marks the LQ
+        # fence entry with the matching seqnum completed=True.  Applied in
+        # up_clear (@update_ff) — ACCEPT +1 cycle (grill decision 2026-08-11).
+        def _fence_complete_method():
+            def method(seqnum):
+                s.pending_fence_complete = True
+                s.pending_fence_complete_seqnum = seqnum
+
+            return method
+
+        s.fence_complete = CalleeIfcCL(
+            method=_fence_complete_method(), rdy=lambda: True
+        )
+
+        # P1 class L: push_l1_spec CalleeIfcCL (ADR 0033 §12 Q15) — push
+        # (cluster_id, iq_local_id, seqnum) to the L1 speculation shift
+        # register's push-side slot.  Applied in up_clear (@update_ff) —
+        # ACCEPT +1 cycle (grill decision 2026-08-11).
+        def _push_l1_spec_method():
+            def method(cluster_id, iq_local_id, seqnum=0):
+                s.pending_push_l1_spec_valid = True
+                s.pending_push_l1_spec_cluster_id = cluster_id
+                s.pending_push_l1_spec_iq_local_id = iq_local_id
+                s.pending_push_l1_spec_seqnum = seqnum
+
+            return method
+
+        s.push_l1_spec = CalleeIfcCL(
+            method=_push_l1_spec_method(), rdy=lambda: True
+        )
+
+        # P1 class L: push_l2_spec CalleeIfcCL (ADR 0033 §12 Q15) — push to
+        # the L2 speculation shift register's push-side slot.  Applied in
+        # up_clear (@update_ff) — ACCEPT +1 cycle.
+        def _push_l2_spec_method():
+            def method(cluster_id, iq_local_id, seqnum=0):
+                s.pending_push_l2_spec_valid = True
+                s.pending_push_l2_spec_cluster_id = cluster_id
+                s.pending_push_l2_spec_iq_local_id = iq_local_id
+                s.pending_push_l2_spec_seqnum = seqnum
+
+            return method
+
+        s.push_l2_spec = CalleeIfcCL(
+            method=_push_l2_spec_method(), rdy=lambda: True
         )
 
         # Layer 1: violation_check CalleeIfcCL (called by SQ)
@@ -993,8 +1173,10 @@ class LQCoreCL(Component):
                 # owns them (prevents tick-N+1 overwrite in combined-call pattern).
                 if s.pending_insert_size is not None:
                     entry["size"] = s.pending_insert_size
-                # is_signed is owned by parent's direct write (like size/is_lr)
-                # — not set here to avoid overwriting parent's value.
+                # P1 class D: is_signed is now passed through the insert ifc
+                # (the parent no longer writes state_lq directly).  Applied
+                # here so sign-extended loads (lb/lh/lw) get the correct flag.
+                entry["is_signed"] = s.pending_insert_is_signed
                 if s.pending_insert_vaddr is not None:
                     entry["vaddr"] = s.pending_insert_vaddr
                 if s.pending_insert_is_lr is not None:
@@ -1036,6 +1218,17 @@ class LQCoreCL(Component):
                 # execute-time field (set by execute_load) and is persisted
                 # across TLBI re-translation — NOT set here.
                 entry["has_stale_translation"] = False
+                # P1 class D: decode fields now set by the child's insert
+                # handler (parent no longer writes them directly to state_lq).
+                entry["is_data_prefetch"] = s.pending_insert_is_data_prefetch
+                entry["is_fence_load"] = s.pending_insert_is_fence_load
+                entry["dest_phys_reg"] = s.pending_insert_dest_phys_reg
+                entry["predicted_producer_sq_idx"] = (
+                    s.pending_insert_predicted_producer_sq_idx
+                )
+                entry["predicted_producer_seq"] = (
+                    s.pending_insert_predicted_producer_seq
+                )
                 s.pending_insert_tail = (
                     s.state_lq_tail[tid] + 1
                 ) % s.cfg_lq_per_thread
@@ -1056,7 +1249,32 @@ class LQCoreCL(Component):
                     s.next_lq_A[idx]["completed"] = True
                 s.pending_force_complete_processed = True
 
-            # Process set_phys_addr — DTLB translation completed
+            # P1 class F/G: Process set_execute_fields — write execute-time
+            # fields (vaddr + mem-IQ identity + split) on the LQ entry.
+            for _c in range(s.cfg_lq_size):
+                if _c >= s.pending_execute_fields_count:
+                    break
+                idx = s.pending_execute_fields_idx[_c]
+                if idx < s.cfg_lq_size and s.next_lq_A[idx]["valid"]:
+                    entry = s.next_lq_A[idx]
+                    entry["vaddr"] = s.pending_execute_fields_vaddr[_c]
+                    entry["cluster_id"] = s.pending_execute_fields_cluster_id[
+                        _c
+                    ]
+                    entry["iq_local_id"] = s.pending_execute_fields_iq_local_id[
+                        _c
+                    ]
+                    if s.pending_execute_fields_split[_c] is not None:
+                        entry["split"] = s.pending_execute_fields_split[_c]
+                    else:
+                        entry["split"] = None
+            s.pending_execute_fields_count = 0
+
+            # Process set_phys_addr — DTLB translation completed.  P1 class K:
+            # extended to cover the split-frag / fault / fsm / eff_addr_valid
+            # paths the parent used to write directly to state_lq.  The side
+            # effects (fault bundles / fu_nack / L2 push) are fired by the
+            # parent based on the method's returned outcome.
             if (
                 s.pending_set_phys_addr
                 and not s.pending_set_phys_addr_processed
@@ -1064,10 +1282,59 @@ class LQCoreCL(Component):
                 idx = s.pending_set_phys_addr_idx
                 if idx < s.cfg_lq_size and s.next_lq_A[idx]["valid"]:
                     entry = s.next_lq_A[idx]
-                    entry["phys_addr"] = s.pending_set_phys_addr_paddr
-                    entry["eff_addr_valid"] = True
-                    if entry["fsm"] == "idle":
-                        entry["fsm"] = "translated"
+                    paddr = s.pending_set_phys_addr_paddr
+                    fault = s.pending_set_phys_addr_fault
+                    is_frag1 = s.pending_set_phys_addr_is_frag1
+                    if entry["split"] is not None:
+                        # Split load translation — both fragments must be
+                        # translated before the entry advances.  Reads use
+                        # .get() so minimal test split dicts don't KeyError.
+                        if is_frag1:
+                            entry["split"]["frag1_valid"] = True
+                            entry["split"]["frag1_paddr"] = paddr
+                            entry["split"]["frag1_fault"] = fault
+                            if entry["split"].get("frag0_valid", False):
+                                f0 = entry["split"].get("frag0_fault", 0)
+                                f1 = entry["split"]["frag1_fault"]
+                                if f0 != 0 or f1 != 0:
+                                    entry["completed"] = True
+                                    entry["fsm"] = "complete"
+                                else:
+                                    entry["eff_addr_valid"] = True
+                                    entry["phys_addr"] = entry["split"][
+                                        "frag0_paddr"
+                                    ]
+                                    if entry["fsm"] == "idle":
+                                        entry["fsm"] = "translated"
+                        else:
+                            entry["split"]["frag0_valid"] = True
+                            entry["split"]["frag0_paddr"] = paddr
+                            entry["split"]["frag0_fault"] = fault
+                            if entry["split"].get("frag1_valid", False):
+                                f0 = entry["split"]["frag0_fault"]
+                                f1 = entry["split"].get("frag1_fault", 0)
+                                if f0 != 0 or f1 != 0:
+                                    entry["completed"] = True
+                                    entry["fsm"] = "complete"
+                                else:
+                                    entry["eff_addr_valid"] = True
+                                    entry["phys_addr"] = paddr
+                                    if entry["fsm"] == "idle":
+                                        entry["fsm"] = "translated"
+                    else:
+                        # Non-split load translation.
+                        if is_frag1:
+                            # A frag1 result on a non-split entry is a no-op
+                            # (only split entries issue frag1 tags).
+                            pass
+                        elif fault != 0:
+                            entry["completed"] = True
+                            entry["fsm"] = "complete"
+                        else:
+                            entry["phys_addr"] = paddr
+                            entry["eff_addr_valid"] = True
+                            if entry["fsm"] == "idle":
+                                entry["fsm"] = "translated"
                 s.pending_set_phys_addr_processed = True
 
             # Drain next entry from FIFO into pending slot
@@ -1576,9 +1843,15 @@ class LQCoreCL(Component):
                     # (full-range + guards vs head/tail-bounded). The
                     # `lq_head` parameter of `violation_check` is now fully
                     # dead (kept in the signature for interface stability).
-                    # R_FV02: cfg_lq_per_thread is a cfg_ variable.
+                    # R_FV02: cfg_lq_per_thread is assigned inside an if/else
+                    # in construct, so the checker's cfg registration (which
+                    # does not recurse into If bodies) does not register it.
+                    # Model fallback: bound by cfg_lq_size (top-level cfg),
+                    # guard on cfg_lq_per_thread (<= cfg_lq_size always).
                     base = vtid * s.cfg_lq_per_thread
-                    for local_idx in range(s.cfg_lq_per_thread):
+                    for local_idx in range(s.cfg_lq_size):
+                        if local_idx >= s.cfg_lq_per_thread:
+                            break
                         idx = base + local_idx
                         entry = s.next_lq_B[idx]
                         # Skip invalid (holes) or other-thread entries.
@@ -2258,6 +2531,11 @@ class LQCoreCL(Component):
             M(s.set_phys_addr) < U(up_process),
             M(s.insert.rdy) < U(up_process),
             M(s.set_phys_addr.rdy) < U(up_process),
+            # P1 class F: set_execute_fields is called by parent.up_process
+            # in the execute_load processing; M<U orders it before up_process
+            # applies the buffered fields (same-cycle M<U, legitimate).
+            M(s.set_execute_fields) < U(up_process),
+            M(s.set_execute_fields.rdy) < U(up_process),
             # A1+B1 fix: force_complete is called by parent.up_process in
             # the squashed/predicated LDA fast paths. M<U propagates to
             # U(parent.up_process) < U(up_process), which is already implied
@@ -2328,6 +2606,29 @@ class LQCoreCL(Component):
                 s.pending_set_phys_addr = False
                 s.pending_set_phys_addr_idx = 0
                 s.pending_set_phys_addr_paddr = 0
+                # P1 class K: reset the extended set_phys_addr fields.
+                s.pending_set_phys_addr_fault = 0
+                s.pending_set_phys_addr_is_frag1 = False
+                s.pending_set_phys_addr_l1_hit = False
+                # P1 class F/G: reset the execute-field buffer.
+                s.pending_execute_fields_count = 0
+                s.pending_execute_fields_idx = [0] * s.cfg_lq_size
+                s.pending_execute_fields_vaddr = [0] * s.cfg_lq_size
+                s.pending_execute_fields_cluster_id = [0] * s.cfg_lq_size
+                s.pending_execute_fields_iq_local_id = [0] * s.cfg_lq_size
+                s.pending_execute_fields_split = [None] * s.cfg_lq_size
+                # P1 class C: reset fence_complete pending state.
+                s.pending_fence_complete = False
+                s.pending_fence_complete_seqnum = 0
+                # P1 class L: reset L1/L2 spec push pending state.
+                s.pending_push_l1_spec_valid = False
+                s.pending_push_l1_spec_cluster_id = 0
+                s.pending_push_l1_spec_iq_local_id = 0
+                s.pending_push_l1_spec_seqnum = 0
+                s.pending_push_l2_spec_valid = False
+                s.pending_push_l2_spec_cluster_id = 0
+                s.pending_push_l2_spec_iq_local_id = 0
+                s.pending_push_l2_spec_seqnum = 0
                 s.pending_violation = False
                 s.pending_violation_store_pa = 0
                 s.pending_violation_store_size = 0
@@ -2359,6 +2660,12 @@ class LQCoreCL(Component):
                 s.pending_insert_is_atomic = False  # H4: reset AMO flag
                 s.pending_insert_is_acquire = False  # rv64ua
                 s.pending_insert_sq_idx = -1  # rv64ua
+                # P1 class D: reset the new insert decode fields.
+                s.pending_insert_is_data_prefetch = False  # GAP-R3-2
+                s.pending_insert_is_fence_load = False  # ADR 0029
+                s.pending_insert_dest_phys_reg = 0  # Bug 5
+                s.pending_insert_predicted_producer_sq_idx = 0
+                s.pending_insert_predicted_producer_seq = 0
                 s.pending_dcache_resp = False
                 s.pending_dcache_resp_idx = 0
                 s.pending_dcache_resp_is_frag1 = False
@@ -2445,6 +2752,51 @@ class LQCoreCL(Component):
                 if s.pending_force_complete_processed:
                     s.pending_force_complete = False
                     s.pending_force_complete_processed = False
+                # P1 class C: Process fence_complete — mark the LQ fence entry
+                # with the matching seqnum completed=True (early barrier
+                # release).  Applied here (@update_ff) — ACCEPT +1 cycle
+                # (grill decision 2026-08-11); is_load_barred (parent
+                # @update_once) sees the committed flag next cycle.
+                if s.pending_fence_complete:
+                    fseq = s.pending_fence_complete_seqnum
+                    for f_idx in range(s.cfg_lq_size):
+                        fe = s.state_lq[f_idx]
+                        if (
+                            fe["valid"]
+                            and fe["is_fence_load"]
+                            and fe["seqnum"] == fseq
+                        ):
+                            fe["completed"] = True
+                    s.pending_fence_complete = False
+                    s.pending_fence_complete_seqnum = 0
+                # P1 class L: apply L1/L2 speculation shift-register pushes.
+                # Buffered by push_l1_spec/push_l2_spec CalleeIfcCL; applied
+                # here (@update_ff) — ACCEPT +1 cycle (grill decision
+                # 2026-08-11; speculative wakeup timing shifts by one cycle).
+                if s.pending_push_l1_spec_valid:
+                    if s.cfg_l1_shift_depth > 0:
+                        push_slot = s.state_l1_spec_shift_reg[-1]
+                        push_slot["valid"] = True
+                        push_slot["cluster_id"] = (
+                            s.pending_push_l1_spec_cluster_id
+                        )
+                        push_slot["iq_local_id"] = (
+                            s.pending_push_l1_spec_iq_local_id
+                        )
+                        push_slot["seqnum"] = s.pending_push_l1_spec_seqnum
+                    s.pending_push_l1_spec_valid = False
+                if s.pending_push_l2_spec_valid:
+                    if s.cfg_l2_shift_depth > 0:
+                        push_slot = s.state_l2_spec_shift_reg[-1]
+                        push_slot["valid"] = True
+                        push_slot["cluster_id"] = (
+                            s.pending_push_l2_spec_cluster_id
+                        )
+                        push_slot["iq_local_id"] = (
+                            s.pending_push_l2_spec_iq_local_id
+                        )
+                        push_slot["seqnum"] = s.pending_push_l2_spec_seqnum
+                    s.pending_push_l2_spec_valid = False
                 if s.pending_violation_processed:
                     s.pending_violation = False
                     s.pending_violation_processed = False

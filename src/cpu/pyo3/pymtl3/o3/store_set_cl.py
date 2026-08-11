@@ -144,29 +144,32 @@ class StoreSetCL(Component):
         # -------------------------------------------------------------------
 
         # pending_violation: buffered violation training request
+        # Data vars are None-initialized; rdy() checks `is None` so the
+        # consumer must clear them to None after applying (Variant B,
+        # decode_cl.py:700/717 precedent).
         s.pending_violation_valid = False
-        s.pending_violation_store_pc = 0
-        s.pending_violation_load_pc = 0
+        s.pending_violation_store_pc = None
+        s.pending_violation_load_pc = None
 
         # pending_populate: buffered populate_lfst request (ADR 0024 D5
         # REVERSAL: replaces pending_issue_*).  Fired at dispatch by the
         # parent's up_process (via parent_ss_populate_lfst CallerIfcCL).
         s.pending_populate_valid = False
-        s.pending_populate_seqnum = 0
-        s.pending_populate_ssid = 0
-        s.pending_populate_sq_idx = 0
+        s.pending_populate_seqnum = None
+        s.pending_populate_ssid = None
+        s.pending_populate_sq_idx = None
 
         # pending_clear: buffered clear_lfst request (ADR 0024 D5 REVERSAL).
         # Fired at fsm='translated' by SQStoreCL.up_process (via sq_store's
         # clear_lfst CallerIfcCL wired to this CalleeIfcCL).
         s.pending_clear_valid = False
-        s.pending_clear_ssid = 0
-        s.pending_clear_sq_idx = 0
+        s.pending_clear_ssid = None
+        s.pending_clear_sq_idx = None
 
         # pending_squash: buffered squash request
         s.pending_squash_valid = False
-        s.pending_squash_num = 0
-        s.pending_squash_tid = 0
+        s.pending_squash_num = None
+        s.pending_squash_tid = None
 
         # -------------------------------------------------------------------
         # Helper functions for combinational SSIT/LFST reads.
@@ -252,11 +255,15 @@ class StoreSetCL(Component):
                 s.pending_violation_valid = True
 
         def _violation_rdy():
-            return not s.pending_violation_valid
+            return (
+                not s.pending_violation_valid
+                and s.pending_violation_store_pc is None
+                and s.pending_violation_load_pc is None
+            )
 
         s.violation = CalleeIfcCL(
             method=_violation_method, rdy=_violation_rdy
-        )  # cl_check: allow=R20
+        )
 
         # ADR 0024 D5 REVERSAL: populate_lfst replaces issue_store.
         # Fired at dispatch (insert_store) by the parent.  Sets LFST[ssid] =
@@ -275,11 +282,16 @@ class StoreSetCL(Component):
                 s.pending_populate_valid = True
 
         def _populate_lfst_rdy():
-            return not s.pending_populate_valid
+            return (
+                not s.pending_populate_valid
+                and s.pending_populate_seqnum is None
+                and s.pending_populate_ssid is None
+                and s.pending_populate_sq_idx is None
+            )
 
         s.populate_lfst = CalleeIfcCL(
             method=_populate_lfst_method, rdy=_populate_lfst_rdy
-        )  # cl_check: allow=R20
+        )
 
         # ADR 0024 D5 REVERSAL: clear_lfst — fired at store address translation
         # (fsm='translated').  Invalidates LFST[ssid] (guard: LFST[ssid] ==
@@ -297,11 +309,15 @@ class StoreSetCL(Component):
                 s.pending_clear_valid = True
 
         def _clear_lfst_rdy():
-            return not s.pending_clear_valid
+            return (
+                not s.pending_clear_valid
+                and s.pending_clear_ssid is None
+                and s.pending_clear_sq_idx is None
+            )
 
         s.clear_lfst = CalleeIfcCL(
             method=_clear_lfst_method, rdy=_clear_lfst_rdy
-        )  # cl_check: allow=R20
+        )
 
         def _squash_method(squashed_num, tid):
             """Spec §3.4: invalidate younger stores. Buffers to pending_squash_*."""
@@ -311,11 +327,15 @@ class StoreSetCL(Component):
                 s.pending_squash_valid = True
 
         def _squash_rdy():
-            return not s.pending_squash_valid
+            return (
+                not s.pending_squash_valid
+                and s.pending_squash_num is None
+                and s.pending_squash_tid is None
+            )
 
         s.squash = CalleeIfcCL(
             method=_squash_method, rdy=_squash_rdy
-        )  # cl_check: allow=R20
+        )
 
         # -------------------------------------------------------------------
         # Constraints: CalleeIfcCL methods write pending_* before @update_ff.
@@ -342,18 +362,18 @@ class StoreSetCL(Component):
                 s.state_storeList_ssid = _make_storeList_ssid()
                 s.state_clearCounter = 0
                 s.pending_violation_valid = False
-                s.pending_violation_store_pc = 0
-                s.pending_violation_load_pc = 0
+                s.pending_violation_store_pc = None
+                s.pending_violation_load_pc = None
                 s.pending_populate_valid = False
-                s.pending_populate_seqnum = 0
-                s.pending_populate_ssid = 0
-                s.pending_populate_sq_idx = 0
+                s.pending_populate_seqnum = None
+                s.pending_populate_ssid = None
+                s.pending_populate_sq_idx = None
                 s.pending_clear_valid = False
-                s.pending_clear_ssid = 0
-                s.pending_clear_sq_idx = 0
+                s.pending_clear_ssid = None
+                s.pending_clear_sq_idx = None
                 s.pending_squash_valid = False
-                s.pending_squash_num = 0
-                s.pending_squash_tid = 0
+                s.pending_squash_num = None
+                s.pending_squash_tid = None
             else:
                 # -----------------------------------------------------------
                 # 1. Apply violation training (Spec §3.2)
@@ -402,7 +422,12 @@ class StoreSetCL(Component):
                             s.state_SSIT_valid[i] = False
                         s.state_clearCounter = 0
 
+                    # Consumed: clear valid flag AND data vars to None
+                    # (rdy() checks `is None` — stale non-None data after
+                    # the first drain would deadlock rdy forever).
                     s.pending_violation_valid = False
+                    s.pending_violation_store_pc = None
+                    s.pending_violation_load_pc = None
 
                 # -----------------------------------------------------------
                 # 2. Apply populate_lfst (Spec §3.3 revised — dispatch-time)
@@ -424,7 +449,11 @@ class StoreSetCL(Component):
                     if ssid >= 0:
                         s.state_LFST[ssid] = sq_idx
                         s.state_validLFST[ssid] = True
+                    # Consumed: clear valid flag AND data vars to None.
                     s.pending_populate_valid = False
+                    s.pending_populate_seqnum = None
+                    s.pending_populate_ssid = None
+                    s.pending_populate_sq_idx = None
 
                 # -----------------------------------------------------------
                 # 3. Apply clear_lfst (Spec §3.3 revised — translation-time)
@@ -448,7 +477,10 @@ class StoreSetCL(Component):
                         and s.state_LFST[ssid] == sq_idx
                     ):
                         s.state_validLFST[ssid] = False
+                    # Consumed: clear valid flag AND data vars to None.
                     s.pending_clear_valid = False
+                    s.pending_clear_ssid = None
+                    s.pending_clear_sq_idx = None
 
                 # -----------------------------------------------------------
                 # 4. Apply squash (Spec §3.4)
@@ -488,7 +520,10 @@ class StoreSetCL(Component):
                                 s.state_validLFST[ssid] = True
                             else:
                                 s.state_validLFST[ssid] = False
+                    # Consumed: clear valid flag AND data vars to None.
                     s.pending_squash_valid = False
+                    s.pending_squash_num = None
+                    s.pending_squash_tid = None
 
         s.up_commit = up_commit
 

@@ -560,9 +560,10 @@ class CommitCL(Component):
                 # combinationally every cycle using rob_read_head (separate
                 # read-only interface, always ready).
                 head_resp = s.rob_read_head(
+                    # cl_check: allow=R32 -- message-dataclass constructor (ROB request)
                     ROBReadHeadReq(
                         tid=s._state_selected_thread
-                    )  # cl_check: allow=R32 -- message-dataclass constructor (ROB request)
+                    )
                 )
                 # Build a legacy ROBToCommitResp from the split response
                 # for backward compatibility with the rest of up_commit.
@@ -1345,7 +1346,11 @@ class CommitCL(Component):
                             # write field-merges into the aliased
                             # fcsr/fflags/frm views.
                             _has_fflags_dest = False
-                            for _d in range(head.robhi_num_dests):
+                            # R_FV02: bound by cfg max dest regs, guard on
+                            # robhi_num_dests (same idiom as lines 1185-1187).
+                            for _d in range(s._cfg_max_dest_regs):
+                                if _d >= head.robhi_num_dests:
+                                    break
                                 if _d >= P.MaxDestRegs:
                                     break
                                 if (

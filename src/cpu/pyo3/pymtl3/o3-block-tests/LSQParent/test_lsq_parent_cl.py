@@ -527,9 +527,18 @@ class TestSplitFragmentCompletion:
         assert entry["eff_addr_valid"] is True
 
     def test_frag1_then_frag0_also_completes(self):
-        """Order independence: frag1 then frag0 also completes the load."""
+        """Order independence: frag1 then frag0 also completes the load.
+
+        P1 class D (2026-08-11 grill decision): the same-tick dispatch+issue
+        guarantee is abandoned — the insert's decode fields (size) are applied
+        by the child's insert handler in the child's up_process, which runs
+        AFTER the parent's up_process.  A same-tick execute_load would read
+        size=0 and miss the split.  Split into two ticks so the split path is
+        actually exercised.
+        """
         dut = make_lsq_parent()
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()  # D1: dispatch tick — entry valid, size committed
         dut.execute_load(lq_idx, vaddr=0xFFE, tid=0)
         dut.sim_tick()
         dut.sim_tick()
@@ -1280,20 +1289,26 @@ class TestParentDcacheResp:
         )
 
     def test_dcache_resp_lq_tag_forwards_to_lq_core(self):
-        """dcache_load_resp forwards LoadDCacheResp to lq_core.dcache_resp."""
+        """dcache_load_resp forwards LoadDCacheResp to lq_core.dcache_resp.
+
+        P1 R30: dcache_load_resp is now a CallerIfcCL pass-through wired //=
+        to lq_core.dcache_resp (the checker-recognized exposure form).  The
+        child's dcache_resp buffers the response to pending_dcache_resp_push
+        (verified here instead of overriding the child's method, which the //=
+        connection binds at elaboration time).
+        """
         dut = make_lsq_parent()
-        received = []
-        dut.lq_core.dcache_resp.method = lambda resp: received.append(resp)
         # LQ idx=0, is_frag1=False
         dut.dcache_load_resp(
             LoadDCacheResp(idx=0, is_frag1=False, data=0xCAFE, fault=0)
         )
         assert (
-            len(received) == 1
-        ), "LQ-tagged dcache_load_resp must forward to lq_core.dcache_resp"
-        assert received[0].idx == 0
-        assert received[0].data == 0xCAFE
-        assert received[0].fault == 0
+            dut.lq_core.pending_dcache_resp_push is True
+        ), "dcache_load_resp must forward to lq_core.dcache_resp (pending push)"
+        assert dut.lq_core.pending_dcache_resp_push_idx == 0
+        assert dut.lq_core.pending_dcache_resp_push_is_frag1 is False
+        assert dut.lq_core.pending_dcache_resp_push_data == 0xCAFE
+        assert dut.lq_core.pending_dcache_resp_push_fault == 0
 
     def test_dcache_resp_sq_frag0_tag_calls_store_complete(self):
         """dcache_resp with SQ frag0 tag (is_sq=1, is_frag1=0) calls
@@ -2023,8 +2038,11 @@ class TestNonSpeculativeHandling:
             slot is not None and not slot["processed"]
             for slot in dut.pending_exec_load_slots
         )  # barred
-        # Complete the fence
+        # Complete the fence.  P1 class C (+1 cycle): the mark is applied in
+        # the child's @update_ff, so the load unblocks one cycle after the
+        # request.
         dut.fence_complete(seqnum=5)
+        dut.sim_tick()  # request buffered; fence not yet marked
         dut.sim_tick()  # barrier removed, load processed
         dut.sim_tick()  # pending cleared
         assert all(slot is None for slot in dut.pending_exec_load_slots)
@@ -2066,6 +2084,7 @@ class TestNonSpeculativeHandling:
             for slot in dut.pending_exec_store_slots
         )  # barred
         dut.fence_complete(seqnum=5)
+        dut.sim_tick()  # request buffered; fence not yet marked (+1 cycle)
         dut.sim_tick()  # barrier removed, store processed
         dut.sim_tick()  # pending cleared
         assert all(slot is None for slot in dut.pending_exec_store_slots)
@@ -2725,8 +2744,11 @@ class TestPerPortExecuteArrays:
         assert (
             len(translate_calls) == 0
         ), "barred load should NOT issue DTLB translation"
-        # Complete the fence — next cycle the load proceeds.
+        # Complete the fence.  P1 class C (2026-08-11 grill decision): the
+        # fence_complete mark is applied in the child's @update_ff (+1 cycle),
+        # so the load unblocks one cycle after the mark request.
         dut.fence_complete(seqnum=5)
+        dut.sim_tick()  # request buffered; fence not yet marked
         dut.sim_tick()  # barrier removed, load processed
         processed_slot = None
         for p in range(dut.cfg_load_ports):
@@ -5898,7 +5920,9 @@ class TestADR0029FenceViaLsqEntries:
         dut.sim_tick()  # 2 ticks: parent buffers + sub-block sets valid
         assert dut.lq_core.state_lq[lq_idx]["completed"] is False
         dut.fence_complete(seqnum=5)
-        dut.sim_tick()
+        # P1 class C (+1 cycle): the mark is applied in the child's @update_ff.
+        dut.sim_tick()  # request buffered
+        dut.sim_tick()  # @update_ff applies completed=True
         assert dut.lq_core.state_lq[lq_idx]["completed"] is True
 
     def test_fence_complete_marks_sq_fence_entry_completed(self):
@@ -5912,7 +5936,9 @@ class TestADR0029FenceViaLsqEntries:
         dut.sim_tick()  # 2 ticks: parent buffers + sub-block sets valid
         assert dut.sq_store.state_sq[sq_idx]["completed"] is False
         dut.fence_complete(seqnum=5)
-        dut.sim_tick()
+        # P1 class C (+1 cycle): the mark is applied in the child's @update_ff.
+        dut.sim_tick()  # request buffered
+        dut.sim_tick()  # @update_ff applies completed=True
         assert dut.sq_store.state_sq[sq_idx]["completed"] is True
 
     def test_fence_complete_unblocks_barred_load(self):
@@ -5926,7 +5952,9 @@ class TestADR0029FenceViaLsqEntries:
         dut.sim_tick()  # 2 ticks: parent buffers + sub-block sets valid
         assert dut.is_load_barred(10) is True  # barred
         dut.fence_complete(seqnum=5)
-        dut.sim_tick()
+        # P1 class C (+1 cycle): the mark is applied in the child's @update_ff.
+        dut.sim_tick()  # request buffered; still barred
+        dut.sim_tick()  # @update_ff marks completed -> unblocked
         assert dut.is_load_barred(10) is False  # unblocked
 
     def test_no_separate_barrier_sets_or_insert_fence(self):

@@ -170,18 +170,23 @@ def is_suppressed(source_lines: List[str], line_no: int, rule: str,
 
     If no_suppress=True, always returns False (waivers are ignored).
 
-    Checks both the violation line itself AND the previous line, so waivers
-    can be placed either inline (same line) or on the line above the
-    declaration (a common convention for multi-statement blocks).
+    Checks the violation line itself, the previous line, AND up to 5 lines
+    below it, so waivers can be placed inline (same line), on the line
+    above the declaration (a common convention for multi-statement
+    blocks), or on the closing-paren line of a multi-line statement
+    (e.g. multi-line constructor calls whose waiver sits on the final
+    line).
     """
     if no_suppress:
         return False
     if line_no < 1 or line_no > len(source_lines):
         return False
-    line_text = source_lines[line_no - 1]
-    # Check the previous line as well (waiver-on-line-above convention)
-    prev_text = source_lines[line_no - 2] if line_no >= 2 else ""
-    for candidate in (line_text, prev_text):
+    # Scan from the line above the violation (line_no - 2 as 0-based index)
+    # through up to 5 lines below it. Preserves the existing
+    # violation-line + line-above scan while covering multi-line statements.
+    start = max(0, line_no - 2)
+    end = min(len(source_lines), line_no + 5)
+    for candidate in source_lines[start:end]:
         if "# cl_check: allow" in candidate:
             # Check for rule-specific suppression
             match = re.search(r"# cl_check: allow=([A-Za-z0-9_,]+)", candidate)
@@ -1163,6 +1168,23 @@ def _extract_non_blocking(comp: ComponentInfo, func_node: ast.FunctionDef, filep
 
 def _extract_statement(comp: ComponentInfo, stmt: ast.stmt, func_defs: dict, filepath: str):
     """Extract information from a single statement in construct()."""
+    # Recurse into if/else and try/except bodies so conditionally-assigned
+    # variables register (e.g. s.cfg_* assigned in an if/else block like
+    # lq_core_cl.py's cfg_lq_per_thread / sq_store_cl.py's cfg_sq_per_thread).
+    if isinstance(stmt, ast.If):
+        for child in stmt.body + stmt.orelse:
+            _extract_statement(comp, child, func_defs, filepath)
+        return
+    if isinstance(stmt, ast.Try):
+        bodies = list(stmt.body)
+        for handler in stmt.handlers:
+            bodies.extend(handler.body)
+        bodies.extend(stmt.orelse)
+        bodies.extend(stmt.finalbody)
+        for child in bodies:
+            _extract_statement(comp, child, func_defs, filepath)
+        return
+
     # Handle s.XXX = CalleeIfcCL(...) / CallerIfcCL(...)
     if isinstance(stmt, ast.Assign):
         for target in stmt.targets:

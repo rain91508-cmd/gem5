@@ -188,8 +188,9 @@ class WriteBackCL(Component):
         # aliased wb_csr_write — the fp-move fix already field-merges 0x001
         # into the composite fcsr at key 0x003, so the OR lands in fflags and
         # the untouched frm field is preserved. Flags ACCUMULATE (OR), never
-        # overwrite. Wired to csr_file.read in iew_cl.py.
-        s.csr_read = CallerIfcCL()
+        # overwrite. Wired to csr_file.read in iew_cl.py (//= at the IEW
+        # level); @export documents that the parent wires this port.
+        s.csr_read = CallerIfcCL()  # @export
         # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL REMOVED.
         # IEWCL (merged IEWControl per ADR 0020/0024) consumes mispredict
         # events via the G5 cfg_wb_mispredict_handler callable passed in
@@ -764,6 +765,7 @@ class WriteBackCL(Component):
                         # use it as redirect PC for return-from-trap
                         # instructions (mret/sret/mnret). For ecall/ebreak,
                         # actual_target is 0 (redirect uses mtvec instead).
+                        # cl_check: allow=R32 -- message-dataclass constructor
                         _rob_update.wb_rob_update_fault[_wb_slot] = FaultInfo(
                             fault_valid=True,
                             fault_code=bundle.fault_type,
@@ -779,7 +781,11 @@ class WriteBackCL(Component):
                     # The fflags dest is located by its phys-reg class — it
                     # sits at dest[1] for FPU ops and at dest[0] for CSR ops
                     # whose rd==x0 was compacted by the decode injection.
-                    for _fd in range(bundle.dest_count):
+                    # R_FV02: bound by cfg max dest regs, guard on
+                    # bundle.dest_count (same idiom as lines 806-807).
+                    for _fd in range(s.cfg_max_dest_regs):
+                        if _fd >= bundle.dest_count:
+                            break
                         _fdf = bundle.wbinfo.dest_phys_reg[_fd]
                         if (
                             P.FlatIndexBase_FFlags <= _fdf

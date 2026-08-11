@@ -64,11 +64,14 @@ class TestLSQParentL1HitCancelsL2:
             lq_idx, vaddr=0x1000, tid=0, cluster_id=4, iq_local_id=7
         )
         dut.sim_tick()
-        # L1 miss — L2 push needed
+        # L1 miss — L2 push needed.  P1 class L (+1 cycle): the push is
+        # applied in the child's @update_ff, so the entry reaches the
+        # register one cycle after the request.
         dut.translate_result(
             tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=False, l1_data=0
         )
-        dut.sim_tick()
+        dut.sim_tick()  # T_tlb: push_l2_spec buffered
+        dut.sim_tick()  # T_tlb+1: @update_ff applies push; shift to slot[0]
 
         # Find the entry in L2 shift register
         found = False

@@ -615,7 +615,11 @@ class FreeListCL(Component):
                     if num_pushes[c] > 0 and s._state_count[c] > 1:
                         depth = max(1, s._cfg_num_phys_regs_per_class[c])
                         _seen_flat = set()
-                        for _k in range(s._state_count[c]):
+                        # R_FV02: bound by cfg max phys regs, guard on
+                        # _state_count[c] (count never exceeds the pool).
+                        for _k in range(s._cfg_max_phys_regs):
+                            if _k >= s._state_count[c]:
+                                break
                             _idx = (s._state_head[c] + _k) % depth
                             _fi = s._state_free_list[c][_idx].flat_index
                             assert _fi not in _seen_flat, (

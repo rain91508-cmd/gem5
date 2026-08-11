@@ -138,6 +138,63 @@ _status_name = {
 
 
 # ---------------------------------------------------------------------------
+# Debug-only helpers (BGE_DEBUG).
+#
+# Pure functions of their arguments only — no component (`s`) access.  The
+# guarded call sites in @update_once / CalleeIfcCL methods are waived with
+# `# cl_check: allow=R32`.  Keeping the debug bodies at module scope keeps
+# the update blocks and methods FV-pure (R_FV02/R_FV04).
+# ---------------------------------------------------------------------------
+
+
+def _dbg_rename_recv(req):
+    """Debug-only: print received DecodeToRenameReq (BGE_DEBUG)."""
+    for _r_i in range(req.dr_size if hasattr(req, "dr_size") else 0):
+        _r_inst = req.dr_insts[_r_i]
+        if _r_inst is not None and getattr(_r_inst, "dr_inst_seqnum", 0) in (663, 567):
+            print(
+                f"[REN_RECV] sn={_r_inst.dr_inst_seqnum} "
+                f"pc=0x{_r_inst.dr_inst_pc:x} "
+                f"srcs={[(x.reg_class,x.index) for x in _r_inst.dr_inst_flat_src_reg[:_r_inst.dr_inst_num_srcs]]} "
+                f"dests={[(x.reg_class,x.index) for x in _r_inst.dr_inst_flat_dest_reg[:_r_inst.dr_inst_num_dests]]}",
+                flush=True,
+            )
+
+
+def _dbg_ckpt_cam_miss(squash_sq, tid, meta_valid, meta_seq, meta_tid, num_cp, next_free_local):
+    """Debug-only: print checkpoint CAM-miss diagnostics (BGE_DEBUG)."""
+    print(
+        f"[CKPT_CAM_MISS] squash_sq={squash_sq} tid={tid} "
+        f"meta_valid={[meta_valid[m] for m in range(num_cp)]} "
+        f"meta_seq={[meta_seq[m] if meta_valid[m] else -1 for m in range(num_cp)]} "
+        f"meta_tid={[meta_tid[m] if meta_valid[m] else -1 for m in range(num_cp)]} "
+        f"next_free_local={next_free_local}",
+        flush=True,
+    )
+
+
+def _dbg_dump_arch(num_renamed, collected):
+    """Debug-only: print renamed arch dump (BGE_DEBUG)."""
+    for _ri in range(num_renamed):
+        _, _ri_inst = collected[_ri]
+        if _ri_inst.ri_inst_seqnum in (577, 663, 567):
+            _sregs = [
+                f"({r.reg_class},{r.index})"
+                for r in _ri_inst.ri_inst_flat_src_reg[: _ri_inst.ri_inst_num_srcs]
+            ]
+            _dregs = [
+                f"({r.reg_class},{r.index})"
+                for r in _ri_inst.ri_inst_flat_dest_reg[: _ri_inst.ri_inst_num_dests]
+            ]
+            print(
+                f"[REN_ARCH] sn={_ri_inst.ri_inst_seqnum} "
+                f"pc=0x{_ri_inst.ri_inst_pc:x} opc={_ri_inst.ri_inst_op_class} "
+                f"srcs={_sregs} dests={_dregs}",
+                flush=True,
+            )
+
+
+# ---------------------------------------------------------------------------
 # RenameCL
 # ---------------------------------------------------------------------------
 
@@ -488,18 +545,9 @@ class RenameCL(Component):
             """
             if req is None:
                 return
-            import os as _os_rcv
-            if _os_rcv.environ.get("BGE_DEBUG"):
-                for _r_i in range(req.dr_size if hasattr(req, "dr_size") else 0):
-                    _r_inst = req.dr_insts[_r_i]
-                    if _r_inst is not None and getattr(_r_inst, "dr_inst_seqnum", 0) in (663, 567):
-                        print(
-                            f"[REN_RECV] sn={_r_inst.dr_inst_seqnum} "
-                            f"pc=0x{_r_inst.dr_inst_pc:x} "
-                            f"srcs={[(x.reg_class,x.index) for x in _r_inst.dr_inst_flat_src_reg[:_r_inst.dr_inst_num_srcs]]} "
-                            f"dests={[(x.reg_class,x.index) for x in _r_inst.dr_inst_flat_dest_reg[:_r_inst.dr_inst_num_dests]]}",
-                            flush=True,
-                        )
+            if os.environ.get("BGE_DEBUG"):
+                # cl_check: allow=R32
+                _dbg_rename_recv(req)
             s._pending_decode_req = req
             s._pending_decode_valid = True
 
@@ -1202,6 +1250,7 @@ class RenameCL(Component):
                                 and s.rob_ckpt_restore.rdy()
                             ):
                                 s.rob_ckpt_restore(
+                                    # cl_check: allow=R32
                                     ROBCkptRestoreReq(
                                         tid=tid,
                                         seqnum=squash_sq,
@@ -1260,6 +1309,7 @@ class RenameCL(Component):
                                     and s.rob_ckpt_restore.rdy()
                                 ):
                                     s.rob_ckpt_restore(
+                                        # cl_check: allow=R32
                                         ROBCkptRestoreReq(
                                             tid=tid,
                                             seqnum=best_seqnum,
@@ -1273,13 +1323,15 @@ class RenameCL(Component):
                                 s._next_ckpt_seqnum[tid] = 0
                                 s._next_restore_pending[tid] = False
                                 if os.environ.get("BGE_DEBUG"):
-                                    print(
-                                        f"[CKPT_CAM_MISS] squash_sq={squash_sq} tid={tid} "
-                                        f"meta_valid={[s._state_ckpt_meta_valid[m] for m in range(s._cfg_num_checkpoints)]} "
-                                        f"meta_seq={[s._state_ckpt_meta_seqnum[m] if s._state_ckpt_meta_valid[m] else -1 for m in range(s._cfg_num_checkpoints)]} "
-                                        f"meta_tid={[s._state_ckpt_meta_tid[m] if s._state_ckpt_meta_valid[m] else -1 for m in range(s._cfg_num_checkpoints)]} "
-                                        f"next_free_local={s._state_ckpt_next_free_local}",
-                                        flush=True,
+                                    # cl_check: allow=R32
+                                    _dbg_ckpt_cam_miss(
+                                        squash_sq,
+                                        tid,
+                                        s._state_ckpt_meta_valid,
+                                        s._state_ckpt_meta_seqnum,
+                                        s._state_ckpt_meta_tid,
+                                        s._cfg_num_checkpoints,
+                                        s._state_ckpt_next_free_local,
                                     )
 
                         # Reset walk-done flags for new squash (ADR 0005).
@@ -1775,25 +1827,9 @@ class RenameCL(Component):
                             )
 
                 # Call rename_map.rename_bundle (Spec Section 3.3, 3.4)
-                import os as _os_rn
-                if _os_rn.environ.get("BGE_DEBUG"):
-                    for _ri in range(num_renamed):
-                        _, _ri_inst = collected[_ri]
-                        if _ri_inst.ri_inst_seqnum in (577, 663, 567):
-                            _sregs = [
-                                f"({r.reg_class},{r.index})"
-                                for r in _ri_inst.ri_inst_flat_src_reg[: _ri_inst.ri_inst_num_srcs]
-                            ]
-                            _dregs = [
-                                f"({r.reg_class},{r.index})"
-                                for r in _ri_inst.ri_inst_flat_dest_reg[: _ri_inst.ri_inst_num_dests]
-                            ]
-                            print(
-                                f"[REN_ARCH] sn={_ri_inst.ri_inst_seqnum} "
-                                f"pc=0x{_ri_inst.ri_inst_pc:x} opc={_ri_inst.ri_inst_op_class} "
-                                f"srcs={_sregs} dests={_dregs}",
-                                flush=True,
-                            )
+                if os.environ.get("BGE_DEBUG"):
+                    # cl_check: allow=R32
+                    _dbg_dump_arch(num_renamed, collected)
                 lookup_resp, rename_resp = s.call_rename_map_bundle(
                     lookup_req, rename_req, tid
                 )
@@ -2115,6 +2151,7 @@ class RenameCL(Component):
                             and s.rob_ckpt_save.rdy()
                         ):
                             s.rob_ckpt_save(
+                                # cl_check: allow=R32
                                 ROBCkptSaveReq(
                                     tid=tid,
                                     seqnum=ckpt_trigger_seqnum,
@@ -2382,9 +2419,7 @@ class RenameCL(Component):
                     # 2. Push_front (m11: SerializeStall re-queue when
                     #    skid is non-empty, Spec §3.6 step 5, §6.3).
                     if s._pending_skid_push_front[tid] is not None:
-                        s._state_skid_buffer[
-                            tid
-                        ].insert(  # cl_check: allow=R24
+                        s._state_skid_buffer[tid].insert(  # cl_check: allow=R24
                             0, s._pending_skid_push_front[tid]
                         )
                         s._pending_skid_push_front[tid] = None
@@ -2392,9 +2427,7 @@ class RenameCL(Component):
                     # 3. Pushes (append before pops for same-cycle
                     #    push-then-pop visibility)
                     if s._pending_skid_push[tid]:
-                        s._state_skid_buffer[
-                            tid
-                        ].extend(  # cl_check: allow=R24
+                        s._state_skid_buffer[tid].extend(  # cl_check: allow=R24
                             s._pending_skid_push[tid]
                         )
                         s._pending_skid_push[tid] = []

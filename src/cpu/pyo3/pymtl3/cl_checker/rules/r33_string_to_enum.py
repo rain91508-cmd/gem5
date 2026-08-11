@@ -86,9 +86,24 @@ class R33StringToEnum(BaseRule):
             return False
 
         def contains_string(node):
-            """Check if node or its children contain a string literal."""
-            for child in ast.walk(node):
-                if is_string_literal(child):
+            """Check if node or its children contain a string literal.
+
+            String constants used as subscript slices (dict keys, e.g.
+            entry["paddr"]) are NOT counted — they are key lookups, not
+            assigned string values.
+            """
+            if is_string_literal(node):
+                return True
+            if isinstance(node, ast.Subscript):
+                # Walk the subscripted base, but skip the slice when it is
+                # a string literal (a dict key, not an assigned value).
+                if contains_string(node.value):
+                    return True
+                if is_string_literal(node.slice):
+                    return False
+                return contains_string(node.slice)
+            for child in ast.iter_child_nodes(node):
+                if contains_string(child):
                     return True
             return False
 
@@ -145,9 +160,24 @@ class R33StringToEnum(BaseRule):
             return False
 
         def contains_string(node):
-            """Check if node or its children contain a String literal."""
-            for child in ast.walk(node):
-                if is_string_literal(child):
+            """Check if node or its children contain a String literal.
+
+            String constants used as subscript slices (dict keys, e.g.
+            entry["paddr"]) are NOT counted — they are key lookups, not
+            assigned string values.
+            """
+            if is_string_literal(node):
+                return True
+            if isinstance(node, ast.Subscript):
+                # Walk the subscripted base, but skip the slice when it is
+                # a string literal (a dict key, not an assigned value).
+                if contains_string(node.value):
+                    return True
+                if is_string_literal(node.slice):
+                    return False
+                return contains_string(node.slice)
+            for child in ast.iter_child_nodes(node):
+                if contains_string(child):
                     return True
             return False
 

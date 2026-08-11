@@ -61,6 +61,13 @@ class IQCL(Component):
         cfg_iq_size_mem=P.IQSize_Mem,
         cfg_max_threads=P.MaxThreads,
         cfg_num_sres=4,
+        # R_FV02/R24: parent-level bounds for pre-allocated buffers.
+        # cfg_max_broadcasts_per_cycle = IssueWidth × 5 (all 5 clusters),
+        # matching each cluster's cfg_max_pending_wakeups (load-bearing:
+        # over-run → dropped broadcast → deadlock).
+        cfg_max_broadcasts_per_cycle=P.IssueWidth * 5,
+        cfg_num_clusters=5,
+        cfg_max_pending_inserts=P.MaxWidth,
     ):
         s.cfg_max_threads = cfg_max_threads
         s.cfg_iq_size_int = cfg_iq_size_int
@@ -69,6 +76,9 @@ class IQCL(Component):
         s.cfg_iq_size_vector = cfg_iq_size_vector
         s.cfg_iq_size_mem = cfg_iq_size_mem
         s.cfg_num_sres = cfg_num_sres
+        s.cfg_max_broadcasts_per_cycle = cfg_max_broadcasts_per_cycle
+        s.cfg_num_clusters = cfg_num_clusters
+        s.cfg_max_pending_inserts = cfg_max_pending_inserts
 
         # -------------------------------------------------------------------
         # ADR 0034 §2: SRE state lives in the ROB. The IQ parent queries
@@ -131,7 +141,7 @@ class IQCL(Component):
 
         # cl_check: const_func
         def _resolve_producer_cluster(global_id):
-            """ADR 0033 §1: resolve producer_global_id to (cluster_iq, local_idx).
+            """ADR 0033 §1: resolve producer_global_id to (cluster_id, local_idx).
 
             Global ID ranges:
               Int    0..23   (base 0)
@@ -139,19 +149,65 @@ class IQCL(Component):
               Branch 36..43  (base 36)
               Float  44..55  (base 44)
               Vector 56..63  (base 56)
+
+            Returns (cluster_id, local_idx). cluster_id is the Cluster_*
+            enum (0..4), which also indexes the parent's CallerIfcCL fanout
+            arrays; use _get_cluster_iq(cluster_id) for the cluster object.
             """
             if P.Cluster_Base_Int <= global_id < P.Cluster_Base_Mem:
-                return s.int_iq, global_id - P.Cluster_Base_Int
+                return P.Cluster_Int, global_id - P.Cluster_Base_Int
             elif P.Cluster_Base_Mem <= global_id < P.Cluster_Base_Branch:
-                return s.mem_iq, global_id - P.Cluster_Base_Mem
+                return P.Cluster_Mem, global_id - P.Cluster_Base_Mem
             elif P.Cluster_Base_Branch <= global_id < P.Cluster_Base_Float:
-                return s.branch_iq, global_id - P.Cluster_Base_Branch
+                return P.Cluster_Branch, global_id - P.Cluster_Base_Branch
             elif P.Cluster_Base_Float <= global_id < P.Cluster_Base_Vector:
-                return s.float_iq, global_id - P.Cluster_Base_Float
+                return P.Cluster_Float, global_id - P.Cluster_Base_Float
             elif P.Cluster_Base_Vector <= global_id < 64:
-                return s.vector_iq, global_id - P.Cluster_Base_Vector
+                return P.Cluster_Vector, global_id - P.Cluster_Base_Vector
             else:
-                return None, -1  # out of range
+                return -1, -1  # out of range
+
+        # -------------------------------------------------------------------
+        # R26: CallerIfcCL pass-through fanout arrays (the "outbound"
+        # complement of the inbound CalleeIfcCL ports below). Each element is
+        # //=-wired to the corresponding cluster's CalleeIfcCL so ALL
+        # child-callee calls go through parent-level CallerIfcCL ports
+        # (1-level alias rule, ADR 0033 §2 Q16 house pattern). Indexed by
+        # cluster_id enum: P.Cluster_Int=0, P.Cluster_Float=1,
+        # P.Cluster_Branch=2, P.Cluster_Vector=3, P.Cluster_Mem=4.
+        # -------------------------------------------------------------------
+        s.wb_wakeup_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
+        s.wb_nack_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
+        s.iq_dispatch_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
+        s.fu_real_complete_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
+        s.fu_early_complete_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
+        s.fu_nack_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
+        s.add_consumer_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
+        s.increment_src_count_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
+        s.ic_squash_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
+        s.set_sre_shadow_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
+
+        # Wire each fanout element to its cluster's CalleeIfcCL. The local
+        # tuple is indexed 0..4 in cluster_id enum order (Int, Float, Branch,
+        # Vector, Mem).
+        _fanout_clusters = (
+            s.int_iq,
+            s.float_iq,
+            s.branch_iq,
+            s.vector_iq,
+            s.mem_iq,
+        )
+        for ci in range(s.cfg_num_clusters):
+            s.wb_wakeup_fanout[ci] //= _fanout_clusters[ci].wb_wakeup
+            s.wb_nack_fanout[ci] //= _fanout_clusters[ci].wb_nack
+            s.iq_dispatch_fanout[ci] //= _fanout_clusters[ci].iq_dispatch
+            s.fu_real_complete_fanout[ci] //= _fanout_clusters[ci].fu_real_complete
+            s.fu_early_complete_fanout[ci] //= _fanout_clusters[ci].fu_early_complete
+            s.fu_nack_fanout[ci] //= _fanout_clusters[ci].fu_nack
+            s.add_consumer_fanout[ci] //= _fanout_clusters[ci].add_consumer
+            s.increment_src_count_fanout[ci] //= _fanout_clusters[ci].increment_src_count
+            s.ic_squash_fanout[ci] //= _fanout_clusters[ci].ic_squash
+            s.set_sre_shadow_fanout[ci] //= _fanout_clusters[ci].set_sre_shadow
 
         # -------------------------------------------------------------------
         # Layer 1: iq_dispatch CalleeIfcCL (ADR 0033 §2 — batched)
@@ -165,30 +221,46 @@ class IQCL(Component):
         def _dispatch_method(reqs):
             # Group req indices by target cluster_id.
             # HW-friendly bucketing (CL_MODELING_CHECKLIST R24 + "Iteration
-            # order is intentional"): replaces a Python dict with two
-            # parallel ordered lists + a small-CAM membership scan. The
+            # order is intentional"): replaces a Python dict with parallel
+            # pre-allocated arrays + a small-CAM membership scan. The
             # distinct-cluster list is in deterministic first-seen order,
             # which matches Python 3.7+ dict insertion order, so behavior
             # is identical to the prior dict-based version. (The results
             # array is indexed by orig_idx, so cluster iteration order
             # does not affect the output regardless.)
-            distinct_clusters = []  # first-seen cluster_ids (CAM keys)
-            buckets = []  # parallel: list of (orig_idx, req) per cluster
-            for orig_idx in range(len(reqs)):
+            # R24/R_FV02/R_FV04: fixed pre-allocated arrays + counts (no
+            # .append, no comprehensions). Rows are built with list-multiply
+            # + fill loop (dispatch_cl.py:933-935 pattern).
+            distinct_clusters = [-1] * s.cfg_num_clusters
+            bucket_reqs = [None] * s.cfg_num_clusters
+            bucket_orig_idx = [None] * s.cfg_num_clusters
+            for _c in range(s.cfg_num_clusters):
+                bucket_reqs[_c] = [None] * s.cfg_max_pending_inserts
+                bucket_orig_idx[_c] = [None] * s.cfg_max_pending_inserts
+            bucket_counts = [0] * s.cfg_num_clusters
+            num_distinct = 0
+
+            for orig_idx in range(s.cfg_max_pending_inserts):
+                if orig_idx >= len(reqs):
+                    break
                 req = reqs[orig_idx]
                 op_class = req.inst.op_class if req.inst else ""
                 cluster_id = P.get_cluster_for_opclass(op_class)
                 # Small-CAM lookup (NumClusters is tiny, ≤5).
                 b_idx = -1
-                for k in range(len(distinct_clusters)):
+                for k in range(s.cfg_num_clusters):
+                    if k >= num_distinct:
+                        break
                     if distinct_clusters[k] == cluster_id:
                         b_idx = k
                         break
-                if b_idx >= 0:
-                    buckets[b_idx].append((orig_idx, req))
-                else:
-                    distinct_clusters.append(cluster_id)
-                    buckets.append([(orig_idx, req)])
+                if b_idx < 0:
+                    b_idx = num_distinct
+                    distinct_clusters[b_idx] = cluster_id
+                    num_distinct += 1
+                bucket_reqs[b_idx][bucket_counts[b_idx]] = req
+                bucket_orig_idx[b_idx][bucket_counts[b_idx]] = orig_idx
+                bucket_counts[b_idx] += 1
 
             # Result array, one local index per req (default -1 = not allocated)
             results = [-1] * len(reqs)
@@ -198,17 +270,24 @@ class IQCL(Component):
             # state machine in the IQ parent — the ROB owns it.
 
             # One batched iq_dispatch call per non-empty cluster, in
-            # deterministic first-seen order.
-            for b_idx in range(len(distinct_clusters)):
+            # deterministic first-seen order. R26: call through the
+            # parent-level CallerIfcCL pass-through (iq_dispatch_fanout);
+            # the compact slice (R24-safe) preserves the cluster's expected
+            # list-of-len(reqs) contract (no cluster signature change).
+            for b_idx in range(s.cfg_num_clusters):
+                if b_idx >= num_distinct:
+                    break
                 cluster_id = distinct_clusters[b_idx]
-                items = buckets[b_idx]
-                cluster_reqs = [req for _orig, req in items]
-                target_iq = _get_cluster_iq(cluster_id)
-                cluster_indices = target_iq.iq_dispatch(cluster_reqs)
+                cluster_indices = s.iq_dispatch_fanout[cluster_id](
+                    bucket_reqs[b_idx][:bucket_counts[b_idx]]
+                )
                 # Place returned indices back in original-order results array
-                for i in range(len(cluster_indices)):
-                    orig_idx = items[i][0]
-                    results[orig_idx] = cluster_indices[i]
+                for i in range(s.cfg_max_pending_inserts):
+                    if i >= bucket_counts[b_idx]:
+                        break
+                    if i >= len(cluster_indices):
+                        break
+                    results[bucket_orig_idx[b_idx][i]] = cluster_indices[i]
             return results
 
         def _dispatch_rdy():
@@ -245,8 +324,7 @@ class IQCL(Component):
                     f"[IQP_RTC] cluster={cluster_id} iq_local_id={iq_local_id}",
                     flush=True,
                 )
-            target_iq = _get_cluster_iq(cluster_id)
-            target_iq.fu_real_complete(iq_local_id)
+            s.fu_real_complete_fanout[cluster_id](iq_local_id)
 
         def _fu_real_complete_rdy():
             return True
@@ -288,8 +366,7 @@ class IQCL(Component):
                     f"seq={producer_seqnum}",
                     flush=True,
                 )
-            target_iq = _get_cluster_iq(cluster_id)
-            target_iq.fu_early_complete(iq_local_id, producer_seqnum)
+            s.fu_early_complete_fanout[cluster_id](iq_local_id, producer_seqnum)
 
         def _fu_early_complete_rdy():
             return True
@@ -311,8 +388,7 @@ class IQCL(Component):
         # Routes to producing cluster's fu_nack(iq_local_id).
         # -------------------------------------------------------------------
         def _fu_nack_method(cluster_id, iq_local_id):
-            target_iq = _get_cluster_iq(cluster_id)
-            target_iq.fu_nack(iq_local_id)
+            s.fu_nack_fanout[cluster_id](iq_local_id)
 
         def _fu_nack_rdy():
             return True
@@ -351,13 +427,13 @@ class IQCL(Component):
             # determines which consumer entry receives the dependency:
             # src_idx=0 (RS1) -> primary (STA/AMO/SC), src_idx=1 (RS2) ->
             # paired STD. This lets STA/STD issue independently.
-            producer_cluster, producer_local_idx = _resolve_producer_cluster(
+            producer_cluster_id, producer_local_idx = _resolve_producer_cluster(
                 producer_global_id
             )
             producer_seqnum = 0
             producer_in_flight = False
             # Resolve consumer and apply routing (target consumer entry)
-            consumer_cluster, consumer_local_idx = _resolve_producer_cluster(
+            consumer_cluster_id, consumer_local_idx = _resolve_producer_cluster(
                 consumer_global_id
             )
             target_consumer_local_idx = consumer_local_idx
@@ -389,7 +465,9 @@ class IQCL(Component):
                             )
                 else:
                     # Same-cycle dispatch: look up paired STD from pending_inserts
-                    for pit_i in range(s.mem_iq.cfg_max_pending_inserts):
+                    # R_FV02: range bound is parent-level cfg_ MAX; the count
+                    # guard bounds the body.
+                    for pit_i in range(s.cfg_max_pending_inserts):
                         if pit_i >= s.mem_iq.pending_inserts_count:
                             break
                         pit = s.mem_iq.pending_inserts[pit_i]
@@ -410,16 +488,20 @@ class IQCL(Component):
                                         s.mem_iq.cfg_cluster_base + sidx
                                     )
                             break
-            # Register consumer on producer (set consumer_mask bit)
+            # Register consumer on producer (set consumer_mask bit). R26:
+            # child-callee calls go through the parent-level CallerIfcCL
+            # pass-throughs (add_consumer_fanout / increment_src_count_fanout).
+            producer_cluster = _get_cluster_iq(producer_cluster_id)
+            consumer_cluster = _get_cluster_iq(consumer_cluster_id)
             if (
-                producer_cluster is not None
+                producer_cluster_id >= 0
                 and 0 <= producer_local_idx < producer_cluster.cfg_iq_size
             ):
-                producer_cluster.add_consumer(
+                s.add_consumer_fanout[producer_cluster_id](
                     producer_local_idx, target_consumer_global_id
                 )
                 if dual_register_std:
-                    producer_cluster.add_consumer(
+                    s.add_consumer_fanout[producer_cluster_id](
                         producer_local_idx, dual_std_global_id
                     )
                 # Look up producer's seqnum for stale-wakeup filtering.
@@ -428,10 +510,10 @@ class IQCL(Component):
                     producer_seqnum = p_entry["seqnum"]
                     producer_in_flight = True
                 else:
-                    # Check pending_inserts (same-cycle dispatch).
-                    for pit_i in range(
-                        producer_cluster.cfg_max_pending_inserts
-                    ):
+                    # Check pending_inserts (same-cycle dispatch). R_FV02:
+                    # range bound is parent-level cfg_ MAX; the count guard
+                    # bounds the body.
+                    for pit_i in range(s.cfg_max_pending_inserts):
                         if pit_i >= producer_cluster.pending_inserts_count:
                             break
                         pit = producer_cluster.pending_inserts[pit_i]
@@ -447,17 +529,17 @@ class IQCL(Component):
             # Consumer: increment pending_src_count
             if producer_in_flight:
                 if (
-                    consumer_cluster is not None
+                    consumer_cluster_id >= 0
                     and 0 <= target_consumer_local_idx
                     < consumer_cluster.cfg_iq_size
                 ):
-                    consumer_cluster.increment_src_count(
+                    s.increment_src_count_fanout[consumer_cluster_id](
                         target_consumer_local_idx,
                         producer_global_id,
                         producer_seqnum,
                     )
                     if dual_register_std and 0 <= dual_std_local_idx < consumer_cluster.cfg_iq_size:
-                        consumer_cluster.increment_src_count(
+                        s.increment_src_count_fanout[consumer_cluster_id](
                             dual_std_local_idx,
                             producer_global_id,
                             producer_seqnum,
@@ -486,8 +568,13 @@ class IQCL(Component):
         # the CalleeIfcCL, causing //= to fail with
         # "AttributeError: 'DSLMetadata' object has no attribute 'elaborate_top'".
         # -------------------------------------------------------------------
-        s.pending_broadcasts = []  # list of wakeup masks to fan out
-        s.pending_nack_broadcasts = []  # list of nack masks to fan out
+        # R20/R24/R_FV02: fixed pre-allocated broadcast buffers + count (no
+        # .append). Sized to cfg_max_broadcasts_per_cycle = IssueWidth × 5
+        # (all 5 clusters), matching each cluster's cfg_max_pending_wakeups.
+        s.pending_broadcasts = [None] * s.cfg_max_broadcasts_per_cycle
+        s.pending_broadcasts_count = 0
+        s.pending_nack_broadcasts = [None] * s.cfg_max_broadcasts_per_cycle
+        s.pending_nack_broadcasts_count = 0
 
         def _wakeup_agg_method(producer_gid, producer_seqnum, mask):
             if os.environ.get("BGE_DEBUG") and (mask & (1 << 37)):
@@ -495,18 +582,32 @@ class IQCL(Component):
                     f"[IQP_WAGG] pgid={producer_gid} pseq={producer_seqnum} mask=0x{mask:x} bit37(br gid=37) SET",
                     flush=True,
                 )
-            s.pending_broadcasts.append((producer_gid, producer_seqnum, mask))
+            s.pending_broadcasts[s.pending_broadcasts_count] = (
+                producer_gid,
+                producer_seqnum,
+                mask,
+            )
+            s.pending_broadcasts_count += 1
 
         def _wakeup_agg_rdy():
-            return True
+            # R20: reference pending_broadcasts (the array) so the rdy guard
+            # ties to the pending buffer availability.
+            return s.pending_broadcasts_count < len(s.pending_broadcasts)
 
         def _nack_agg_method(producer_gid, producer_seqnum, mask):
-            s.pending_nack_broadcasts.append(
-                (producer_gid, producer_seqnum, mask)
+            s.pending_nack_broadcasts[s.pending_nack_broadcasts_count] = (
+                producer_gid,
+                producer_seqnum,
+                mask,
             )
+            s.pending_nack_broadcasts_count += 1
 
         def _nack_agg_rdy():
-            return True
+            # R20: reference pending_nack_broadcasts (the array) so the rdy
+            # guard ties to the pending buffer availability.
+            return s.pending_nack_broadcasts_count < len(
+                s.pending_nack_broadcasts
+            )
 
         # Parent-level CalleeIfcCLs (no leading underscore — see NOTE above).
         s.wb_wakeup_agg = CalleeIfcCL(
@@ -537,14 +638,15 @@ class IQCL(Component):
         # -------------------------------------------------------------------
         @update_once
         def up_fanout_wakeup():
-            for bi in range(len(s.pending_broadcasts)):
+            # R_FV02: loop bound is cfg_ MAX; count guard bounds the body.
+            for bi in range(s.cfg_max_broadcasts_per_cycle):
+                if bi >= s.pending_broadcasts_count:
+                    break
                 p_gid, p_seq, mask = s.pending_broadcasts[bi]
-                s.int_iq.wb_wakeup(p_gid, p_seq, mask)
-                s.float_iq.wb_wakeup(p_gid, p_seq, mask)
-                s.branch_iq.wb_wakeup(p_gid, p_seq, mask)
-                s.vector_iq.wb_wakeup(p_gid, p_seq, mask)
-                s.mem_iq.wb_wakeup(p_gid, p_seq, mask)
-            s.pending_broadcasts.clear()
+                # R26: broadcast to all 5 clusters via CallerIfcCL fanout.
+                for ci in range(s.cfg_num_clusters):
+                    s.wb_wakeup_fanout[ci](p_gid, p_seq, mask)
+            s.pending_broadcasts_count = 0  # last consumer clears
 
         s.up_fanout_wakeup = up_fanout_wakeup
 
@@ -553,14 +655,15 @@ class IQCL(Component):
         # -------------------------------------------------------------------
         @update_once
         def up_fanout_nack():
-            for ni in range(len(s.pending_nack_broadcasts)):
+            # R_FV02: loop bound is cfg_ MAX; count guard bounds the body.
+            for ni in range(s.cfg_max_broadcasts_per_cycle):
+                if ni >= s.pending_nack_broadcasts_count:
+                    break
                 p_gid, p_seq, mask = s.pending_nack_broadcasts[ni]
-                s.int_iq.wb_nack(p_gid, p_seq, mask)
-                s.float_iq.wb_nack(p_gid, p_seq, mask)
-                s.branch_iq.wb_nack(p_gid, p_seq, mask)
-                s.vector_iq.wb_nack(p_gid, p_seq, mask)
-                s.mem_iq.wb_nack(p_gid, p_seq, mask)
-            s.pending_nack_broadcasts.clear()
+                # R26: broadcast to all 5 clusters via CallerIfcCL fanout.
+                for ci in range(s.cfg_num_clusters):
+                    s.wb_nack_fanout[ci](p_gid, p_seq, mask)
+            s.pending_nack_broadcasts_count = 0  # last consumer clears
 
         s.up_fanout_nack = up_fanout_nack
 
@@ -575,15 +678,9 @@ class IQCL(Component):
         # shadow).
         # -------------------------------------------------------------------
         def _squash_method(seqnum, tid):
-            _clusters = (
-                s.int_iq,
-                s.float_iq,
-                s.branch_iq,
-                s.vector_iq,
-                s.mem_iq,
-            )
-            for ci in range(5):
-                _clusters[ci].ic_squash(seqnum, tid)
+            # R26: broadcast to all 5 clusters via CallerIfcCL fanout.
+            for ci in range(s.cfg_num_clusters):
+                s.ic_squash_fanout[ci](seqnum, tid)
 
         def _squash_rdy():
             return True
@@ -618,21 +715,23 @@ class IQCL(Component):
                 if tid >= len(shadow_all):
                     continue
                 row = shadow_all[tid]
-                shadow = [
-                    {
-                        "state": sr.get("state", 0),
-                        "boundary": sr.get("boundary", 0),
+                # R_FV04: pre-allocated shadow + count fill (no ListComp).
+                shadow = [None] * s.cfg_num_sres
+                n = 0
+                for si in range(s.cfg_num_sres):
+                    if si >= len(row):
+                        break
+                    shadow[n] = {
+                        "state": row[si].get("state", 0),
+                        "boundary": row[si].get("boundary", 0),
                     }
-                    for sr in row
-                ]
-                for cluster_iq in (
-                    s.int_iq,
-                    s.float_iq,
-                    s.branch_iq,
-                    s.vector_iq,
-                    s.mem_iq,
-                ):
-                    cluster_iq.set_sre_shadow(shadow, tid)
+                    n += 1
+                # Compact slice REQUIRED — clusters index _sre_shadow[sre_id]
+                # guarded by sre_id < len(_sre_shadow).
+                shadow = shadow[:n]
+                # R26: distribute via CallerIfcCL fanout.
+                for ci in range(s.cfg_num_clusters):
+                    s.set_sre_shadow_fanout[ci](shadow, tid)
 
         s.up_distribute_sre_shadow = up_distribute_sre_shadow
 
@@ -682,9 +781,11 @@ class IQCL(Component):
                 s.pending_ic_drain_flag = [False] * s.cfg_max_threads
                 s.state_ic_drain = [False] * s.cfg_max_threads
                 # R17: reset wakeup-aggregator pending buffers to match
-                # construct init ([]).
-                s.pending_broadcasts = []
-                s.pending_nack_broadcasts = []
+                # construct init (pre-allocated arrays + count).
+                s.pending_broadcasts = [None] * s.cfg_max_broadcasts_per_cycle
+                s.pending_broadcasts_count = 0
+                s.pending_nack_broadcasts = [None] * s.cfg_max_broadcasts_per_cycle
+                s.pending_nack_broadcasts_count = 0
             else:
                 for tid in range(s.cfg_max_threads):
                     if s.pending_ic_drain_valid[tid]:

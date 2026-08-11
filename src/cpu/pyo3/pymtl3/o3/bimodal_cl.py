@@ -185,9 +185,10 @@ class BimodalCL(Component):
             # Allocate checkpoint saving GHR=0 (bimodal has no GHR)
             bb_idx = s.chkpt_alloc(
                 tid,
+                # cl_check: allow=R32 -- message-dataclass constructor (item 5 waiver)
                 BimodalChkptEntry(
                     valid=True, tid=tid, ghr=0
-                ),  # cl_check: allow=R32
+                ),
             )
 
             return CPredLookupResp(  # cl_check: allow=R32

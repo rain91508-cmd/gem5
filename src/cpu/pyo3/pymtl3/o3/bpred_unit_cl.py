@@ -181,6 +181,11 @@ class BPredUnitCL(Component):
     ):
         s.cfg_cpred_type = cfg_cpred_type
         s.cfg_ipred_type = cfg_ipred_type
+        # Bool flag derived from the string config (R33: avoid comparing
+        # s.cfg_* attributes against string literals at use sites). ipred is
+        # always instantiated (see below) but only USED when this is True.
+        _ipred_enabled = cfg_ipred_type == "simple"
+        s.cfg_ipred_enabled = _ipred_enabled
         s.cfg_bpu_latency = cfg_bpu_latency
         s.cfg_requires_btb_hit = cfg_requiresBTBHit
         s.cfg_update_btb_at_squash = cfg_updateBTBAtSquash
@@ -234,16 +239,18 @@ class BPredUnitCL(Component):
         else:
             raise ValueError(f"Unknown cpred_type: {cfg_cpred_type}")
 
-        if cfg_ipred_type == "simple":
-            s.ipred = SimpleIndirectPredictorCL(
-                cfg_num_entries=cfg_ipred_num_entries,
-                cfg_assoc=cfg_ipred_assoc,
-                cfg_inst_shift=s.cfg_inst_shift,
-                cfg_num_threads=cfg_num_threads,
-                cfg_hist_depth=cfg_max_hist_depth,
-            )
-        else:
-            s.ipred = None
+        # NOTE: ipred is ALWAYS instantiated so its CallerIfcCL pass-through
+        # ports can be wired unconditionally at the parent level (R30 exposure
+        # requires top-level //= connections). Whether ipred is actually USED
+        # is gated by cfg_ipred_type == "simple" (see spec: "When iPred is
+        # absent, indirect branches ARE installed in BTB as fallback").
+        s.ipred = SimpleIndirectPredictorCL(
+            cfg_num_entries=cfg_ipred_num_entries,
+            cfg_assoc=cfg_ipred_assoc,
+            cfg_inst_shift=s.cfg_inst_shift,
+            cfg_num_threads=cfg_num_threads,
+            cfg_hist_depth=cfg_max_hist_depth,
+        )
 
         # --- PredictorHistory StorageManager (linked-list SRAM, per-thread head/tail) ---
         # Spec reference: Frontend Block Spec v2.0 Section 2.2
@@ -306,9 +313,13 @@ class BPredUnitCL(Component):
                 if not s.hist_is_empty(tid):
                     return _make_drain_resp(False)
 
-            # Check cpred checkpoint SRAM (per-thread)
+            # Check cpred checkpoint SRAM (per-thread).
+            # checkpoint_count(tid) > 0 is equivalent to not
+            # checkpoint_empty_req(tid) — both test whether the thread's
+            # checkpoint head pointer is valid. Use the CallerIfcCL pass-through
+            # (R26: no direct sub-component method calls).
             for tid in range(s.cfg_num_threads):
-                if s.cpred.checkpoint_count(tid) > 0:
+                if not s.cpred_checkpoint_empty_req(tid):
                     return _make_drain_resp(False)
 
             # Check RAS checkpoint SRAM (per-thread)
@@ -316,10 +327,10 @@ class BPredUnitCL(Component):
                 if not s.ras_checkpoint_empty_req(tid):
                     return _make_drain_resp(False)
 
-            # Check ipred checkpoint SRAM (if exists, per-thread)
-            if s.ipred is not None:
+            # Check ipred checkpoint SRAM (if ipred is enabled, per-thread)
+            if s.cfg_ipred_enabled:
                 for tid in range(s.cfg_num_threads):
-                    if not s.ipred.checkpoint_empty_req(tid):
+                    if not s.ipred_checkpoint_empty_req(tid):
                         return _make_drain_resp(False)
 
             return _make_drain_resp(True)
@@ -395,6 +406,24 @@ class BPredUnitCL(Component):
 
         s.cpred_checkpoint_empty_req = CallerIfcCL(Type=None)
         s.cpred_checkpoint_empty_req //= s.cpred.checkpoint_empty_req
+
+        s.ipred_lookup_req = CallerIfcCL(Type=IPredLookupReq)
+        s.ipred_lookup_req //= s.ipred.lookup_req
+
+        s.ipred_spec_update_req = CallerIfcCL(Type=IPredSpecUpdateReq)
+        s.ipred_spec_update_req //= s.ipred.spec_update_req
+
+        s.ipred_commit_req = CallerIfcCL(Type=IPredCommitReq)
+        s.ipred_commit_req //= s.ipred.commit_req
+
+        s.ipred_squash_to_req = CallerIfcCL(Type=IPredSquashToReq)
+        s.ipred_squash_to_req //= s.ipred.squash_to_req
+
+        s.ipred_correct_req = CallerIfcCL(Type=IPredCorrectReq)
+        s.ipred_correct_req //= s.ipred.correct_req
+
+        s.ipred_checkpoint_empty_req = CallerIfcCL(Type=None)
+        s.ipred_checkpoint_empty_req //= s.ipred.checkpoint_empty_req
 
         s.hist_is_full = CallerIfcCL(Type=None)
         s.hist_is_full //= s.hist_buf.is_full
@@ -612,12 +641,12 @@ class BPredUnitCL(Component):
             M(s.update_req) < U(up_bpu_comb),
             M(s.update_req.rdy) < U(up_bpu_comb),
         )
-        if s.ipred is not None:
+        if s.cfg_ipred_enabled:
             s.add_constraints(
-                U(up_bpu_comb) < M(s.ipred.commit_req),
-                U(up_bpu_comb) < M(s.ipred.squash_to_req),
-                U(up_bpu_comb) < M(s.ipred.correct_req),
-                U(up_bpu_comb) < M(s.ipred.spec_update_req),
+                U(up_bpu_comb) < M(s.ipred_commit_req),
+                U(up_bpu_comb) < M(s.ipred_squash_to_req),
+                U(up_bpu_comb) < M(s.ipred_correct_req),
+                U(up_bpu_comb) < M(s.ipred_spec_update_req),
                 U(up_bpu_comb) < U(s.ipred.up_ipred),
             )
 
@@ -803,9 +832,9 @@ class BPredUnitCL(Component):
                 pred_taken
                 and is_indirect
                 and not is_return
-                and s.ipred is not None
+                and s.cfg_ipred_enabled
             ):
-                ipred_resp = s.ipred.lookup_req(
+                ipred_resp = s.ipred_lookup_req(
                     IPredLookupReq(
                         iPred_lookup_req_valid=True,
                         iPred_lookup_pc=pc,
@@ -835,8 +864,8 @@ class BPredUnitCL(Component):
                     cPred_update_hist_bb_idx=cond_bb_idx,
                 )
             )
-            if s.ipred is not None and ind_hist_idx >= 0:
-                s.ipred.spec_update_req(
+            if s.cfg_ipred_enabled and ind_hist_idx >= 0:
+                s.ipred_spec_update_req(
                     IPredSpecUpdateReq(
                         iPred_spec_update_valid=True,
                         iPred_spec_update_pc=pc,
@@ -946,7 +975,7 @@ class BPredUnitCL(Component):
         # should preserve the squash-corrected GHR rather than replaying from
         # the stale predict-time checkpoint.
         if entry["condBbIdx"] >= 0:
-            s.cpred.train_req(
+            s.cpred_train_req(
                 CPredTrainReq(
                     cPred_train_valid=True,
                     cPred_train_pc=entry["pc"],
@@ -960,8 +989,8 @@ class BPredUnitCL(Component):
             )
 
         # Commit indirect predictor
-        if s.ipred is not None and entry["indBbIdx"] >= 0:
-            s.ipred.commit_req(
+        if s.cfg_ipred_enabled and entry["indBbIdx"] >= 0:
+            s.ipred_commit_req(
                 IPredCommitReq(
                     iPred_commit_valid=True,
                     iPred_commit_tid=tid,
@@ -993,7 +1022,7 @@ class BPredUnitCL(Component):
                 skip_btb_update = True
             if (
                 not s.cfg_requires_btb_hit
-                and s.ipred is not None
+                and s.cfg_ipred_enabled
                 and entry["type"]
                 in (
                     BranchType.IndirectCond,
@@ -1076,8 +1105,8 @@ class BPredUnitCL(Component):
             )
 
         # iPred squash_to
-        if s.ipred is not None and entry["indBbIdx"] >= 0:
-            s.ipred.squash_to_req(
+        if s.cfg_ipred_enabled and entry["indBbIdx"] >= 0:
+            s.ipred_squash_to_req(
                 IPredSquashToReq(
                     iPred_squash_to_valid=True,
                     iPred_squash_to_tid=tid,
@@ -1150,8 +1179,8 @@ class BPredUnitCL(Component):
                 )
 
             # iPred correct
-            if s.ipred is not None and entry["indBbIdx"] >= 0:
-                s.ipred.correct_req(
+            if s.cfg_ipred_enabled and entry["indBbIdx"] >= 0:
+                s.ipred_correct_req(
                     IPredCorrectReq(
                         iPred_correct_valid=True,
                         iPred_correct_pc=entry["pc"],

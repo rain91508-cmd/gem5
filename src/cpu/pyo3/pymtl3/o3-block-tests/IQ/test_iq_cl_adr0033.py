@@ -473,18 +473,19 @@ class TestBroadcastWakeupFanout:
         by tracking wb_wakeup calls via instrumentation.
         """
         dut = make_iq()
-        # Track wb_wakeup calls on each cluster
+        # Track wb_wakeup calls on each cluster. R26 (2026-08-11): the parent
+        # now fans out through parent-level CallerIfcCL pass-throughs
+        # (wb_wakeup_fanout[ci] //= cluster.wb_wakeup), so instrument the
+        # CALLER side. NonBlockingIfc.__call__ resolves .method at call time,
+        # so replacing the CallerIfcCL's .method intercepts the fanout.
+        # Index maps cluster_id enum: 0=Int, 1=Float, 2=Branch, 3=Vector,
+        # 4=Mem (P.Cluster_Int=0 ... P.Cluster_Mem=4).
         calls = { 'int': [], 'float': [], 'branch': [], 'vector': [], 'mem': [] }
-        # Replace each cluster's wb_wakeup method (NOT method.method — these
-        # are direct CalleeIfcCL on the cluster, not CallerIfcCL chains)
-        # But the parent calls cluster.wb_wakeup(mask), so the CalleeIfcCL.method
-        # is the target. Since the cluster's wb_wakeup is a CalleeIfcCL on a
-        # sub-component (not wired via //=), we can replace .method directly.
-        dut.int_iq.wb_wakeup.method = lambda *args: calls['int'].append(args[-1])
-        dut.float_iq.wb_wakeup.method = lambda *args: calls['float'].append(args[-1])
-        dut.branch_iq.wb_wakeup.method = lambda *args: calls['branch'].append(args[-1])
-        dut.vector_iq.wb_wakeup.method = lambda *args: calls['vector'].append(args[-1])
-        dut.mem_iq.wb_wakeup.method = lambda *args: calls['mem'].append(args[-1])
+        dut.wb_wakeup_fanout[0].method = lambda *args: calls['int'].append(args[-1])
+        dut.wb_wakeup_fanout[1].method = lambda *args: calls['float'].append(args[-1])
+        dut.wb_wakeup_fanout[2].method = lambda *args: calls['branch'].append(args[-1])
+        dut.wb_wakeup_fanout[3].method = lambda *args: calls['vector'].append(args[-1])
+        dut.wb_wakeup_fanout[4].method = lambda *args: calls['mem'].append(args[-1])
         # Allocate a producer in int_iq at local 0 with unready src
         p_req = _make_req(seqnum=1, op_class='IntAluOp',
                           num_src=1, ready_src=[False])
@@ -517,12 +518,17 @@ class TestBroadcastNackFanout:
     def test_broadcast_nack_fanout_calls_all_5_clusters(self):
         """Verify broadcast_nack fans out to all 5 clusters' wb_nack."""
         dut = make_iq()
+        # R26 (2026-08-11): instrument the parent-side CallerIfcCL fanout
+        # (wb_nack_fanout[ci] //= cluster.wb_nack) instead of the cluster's
+        # CalleeIfcCL.method (the //= net bypasses a post-elaboration
+        # replacement of the callee port). Index: 0=Int,1=Float,2=Branch,
+        # 3=Vector,4=Mem.
         calls = { 'int': [], 'float': [], 'branch': [], 'vector': [], 'mem': [] }
-        dut.int_iq.wb_nack.method = lambda *args: calls['int'].append(args[-1])
-        dut.float_iq.wb_nack.method = lambda *args: calls['float'].append(args[-1])
-        dut.branch_iq.wb_nack.method = lambda *args: calls['branch'].append(args[-1])
-        dut.vector_iq.wb_nack.method = lambda *args: calls['vector'].append(args[-1])
-        dut.mem_iq.wb_nack.method = lambda *args: calls['mem'].append(args[-1])
+        dut.wb_nack_fanout[0].method = lambda *args: calls['int'].append(args[-1])
+        dut.wb_nack_fanout[1].method = lambda *args: calls['float'].append(args[-1])
+        dut.wb_nack_fanout[2].method = lambda *args: calls['branch'].append(args[-1])
+        dut.wb_nack_fanout[3].method = lambda *args: calls['vector'].append(args[-1])
+        dut.wb_nack_fanout[4].method = lambda *args: calls['mem'].append(args[-1])
         # Allocate producer in int_iq at local 0
         p_req = _make_req(seqnum=1, op_class='IntAluOp',
                           num_src=1, ready_src=[False])
@@ -564,13 +570,16 @@ class TestIcSquashBroadcast:
     def test_ic_squash_broadcasts_to_all_clusters(self):
         """Parent ic_squash(seqnum, tid) calls all 5 clusters' ic_squash."""
         dut = make_iq()
-        # Track ic_squash calls on each cluster
+        # R26 (2026-08-11): instrument the parent-side CallerIfcCL fanout
+        # (ic_squash_fanout[ci] //= cluster.ic_squash) instead of the
+        # cluster's CalleeIfcCL.method. Index: 0=Int,1=Float,2=Branch,
+        # 3=Vector,4=Mem.
         calls = { 'int': [], 'float': [], 'branch': [], 'vector': [], 'mem': [] }
-        dut.int_iq.ic_squash.method = lambda sn, tid: calls['int'].append((sn, tid))
-        dut.float_iq.ic_squash.method = lambda sn, tid: calls['float'].append((sn, tid))
-        dut.branch_iq.ic_squash.method = lambda sn, tid: calls['branch'].append((sn, tid))
-        dut.vector_iq.ic_squash.method = lambda sn, tid: calls['vector'].append((sn, tid))
-        dut.mem_iq.ic_squash.method = lambda sn, tid: calls['mem'].append((sn, tid))
+        dut.ic_squash_fanout[0].method = lambda sn, tid: calls['int'].append((sn, tid))
+        dut.ic_squash_fanout[1].method = lambda sn, tid: calls['float'].append((sn, tid))
+        dut.ic_squash_fanout[2].method = lambda sn, tid: calls['branch'].append((sn, tid))
+        dut.ic_squash_fanout[3].method = lambda sn, tid: calls['vector'].append((sn, tid))
+        dut.ic_squash_fanout[4].method = lambda sn, tid: calls['mem'].append((sn, tid))
         dut.ic_squash(seqnum=99, tid=0)
         assert calls['int'] == [(99, 0)]
         assert calls['float'] == [(99, 0)]

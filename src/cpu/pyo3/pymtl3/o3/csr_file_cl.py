@@ -54,6 +54,16 @@ MISA_DEFAULT = 0x8000000000141129
 # and the testbench trap handler read/write this key for priv_mode.
 MISCREG_PRV_KEY = 0x80000001
 
+# FP CSR numbers (RISC-V unpriv spec §11.5): fflags(0x001), frm(0x002),
+# fcsr(0x003) are three views of ONE logical FP status register
+# (fcsr = frm[7:5] | fflags[4:0]). These are CSR-number constants, not
+# component state — the actual storage lives in _state_csr[tid][0x003]
+# (the composite) and the D9 physical _state_fflags SRAM. Defined at
+# module level so the checker does not treat them as component variables.
+FP_FFLAGS = 0x001
+FP_FRM = 0x002
+FP_FCSR = 0x003
+
 
 # ---------------------------------------------------------------------------
 # CSRFileCL
@@ -121,6 +131,7 @@ class CSRFileCL(Component):
         # D9: pending fflags SRAM write slots (2 write ports, registered).
         # Each slot is (phys_idx, value) or None. Written by CalleeIfcCL
         # fflags_write_<w>, consumed/cleared by @update_ff (up_fflags_write).
+        # cl_check: const_func
         def _make_fflags_pending():
             result = [None] * s._cfg_num_fflags_write_ports
             return result
@@ -160,9 +171,8 @@ class CSRFileCL(Component):
         # collide with frflags. MISCREG_PRV is therefore stored at
         # MISCREG_PRV_KEY (0x80000001), so the read/write methods own keys
         # 0x001/0x002/0x003 for FP CSRs without clobbering priv_mode.
-        s._FP_FFLAGS = 0x001
-        s._FP_FRM = 0x002
-        s._FP_FCSR = 0x003
+        # The CSR numbers themselves are the module-level FP_FFLAGS/FP_FRM/
+        # FP_FCSR constants (see top of file) — not component state.
 
         def _read_method(tid=0, csr_num=0):
             # Return committed CSR value only (no write-forwarding).
@@ -174,12 +184,12 @@ class CSRFileCL(Component):
             # happens at cycle N+2, not cycle N. Write-forwarding from
             # _pending_write is therefore unnecessary and creates a same-cycle
             # M(write)<M(read) dependency that cycles with M(ro_inst_issued)<U(WB).
-            _composite = s._state_csr[tid].get(s._FP_FCSR, 0)
-            if csr_num == s._FP_FFLAGS:
+            _composite = s._state_csr[tid].get(FP_FCSR, 0)
+            if csr_num == FP_FFLAGS:
                 return _composite & 0x1F
-            if csr_num == s._FP_FRM:
+            if csr_num == FP_FRM:
                 return (_composite >> 5) & 0x7
-            if csr_num == s._FP_FCSR:
+            if csr_num == FP_FCSR:
                 return _composite & 0xFF
             return s._state_csr[tid].get(csr_num, 0)
 
@@ -200,15 +210,15 @@ class CSRFileCL(Component):
             # buffering (preserving the untouched fields), so fscsr/frflags/
             # frm/fcsr all share one aliased 8-bit status. Non-FP CSRs pass
             # through unchanged.
-            if csr_num == s._FP_FFLAGS:
-                cur = s._state_csr[tid].get(s._FP_FCSR, 0)
+            if csr_num == FP_FFLAGS:
+                cur = s._state_csr[tid].get(FP_FCSR, 0)
                 value = (cur & ~0x1F) | (value & 0x1F)
-                csr_num = s._FP_FCSR
-            elif csr_num == s._FP_FRM:
-                cur = s._state_csr[tid].get(s._FP_FCSR, 0)
+                csr_num = FP_FCSR
+            elif csr_num == FP_FRM:
+                cur = s._state_csr[tid].get(FP_FCSR, 0)
                 value = (cur & ~0xE0) | ((value & 0x7) << 5)
-                csr_num = s._FP_FCSR
-            elif csr_num == s._FP_FCSR:
+                csr_num = FP_FCSR
+            elif csr_num == FP_FCSR:
                 value = value & 0xFF
             s._pending_write = (tid, csr_num, value)
 

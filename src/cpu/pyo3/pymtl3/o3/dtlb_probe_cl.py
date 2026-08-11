@@ -239,8 +239,8 @@ class DTLBProbeCL(Component):
                     s.pending_translate_is_load,
                 )
                 # Send speculative L1 probe
-                # cl_check: allow=R32
                 s.dcache_va_probe_req(
+                    # cl_check: allow=R32 -- message-dataclass constructor
                     VAProbeReq(tag=tag, vaddr=s.pending_translate_vaddr)
                 )
                 entry["l1_probed"] = True
@@ -299,8 +299,8 @@ class DTLBProbeCL(Component):
                             entry["result_sent"] = True
                         else:
                             # Normal DTLB hit: send PA for L1 tag comparison
-                            # cl_check: allow=R32
                             s.dcache_va_probe_pa(
+                                # cl_check: allow=R32 -- message-dataclass constructor
                                 VAProbePA(tag=tag, paddr=s.pending_dtlb_paddr)
                             )
                     else:

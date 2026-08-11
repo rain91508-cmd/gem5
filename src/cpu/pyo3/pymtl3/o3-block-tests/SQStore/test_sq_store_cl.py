@@ -788,18 +788,24 @@ class TestFenceOrdering:
     store_complete (ADR 0021 C7), advancing state_store_head automatically.
     """
 
-    def test_has_stores_to_wb_method_exists(self):
-        """SQStoreCL exposes has_stores_to_wb CalleeIfcCL (Spec §1.4)."""
+    def test_state_stores_to_wb_exists(self):
+        """SQStoreCL exposes state_storesToWB (Spec §1.4 drain gate).
+
+        P1 R30 (2026-08-11): sq_store.has_stores_to_wb CalleeIfcCL was
+        DELETED — the parent duplicates the logic in up_clear via
+        state_has_stores_to_wb, so the port is genuinely dead.  The FENCE
+        drain gate reads state_storesToWB directly.
+        """
         dut = make_sq_store()
-        assert hasattr(dut, "has_stores_to_wb")
+        assert hasattr(dut, "state_storesToWB")
 
     def test_has_stores_to_wb_false_when_empty(self):
-        """No stores to write back → has_stores_to_wb returns False."""
+        """No stores to write back → state_storesToWB == 0."""
         dut = make_sq_store()
-        assert dut.has_stores_to_wb(tid=0) is False
+        assert dut.state_storesToWB[0] == 0
 
     def test_has_stores_to_wb_true_when_stores_pending(self):
-        """After commit_stores, storesToWB > 0 → has_stores_to_wb returns True.
+        """After commit_stores, storesToWB > 0 (drain gate holds).
 
         Two stores committed: first fires (storeInFlight=True), second
         blocked by TSO.  storesToWB = 2 - 1 = 1 > 0.
@@ -820,12 +826,10 @@ class TestFenceOrdering:
         dut.commit_stores(youngest_seqnum=2)
         dut.sim_tick()
         dut.sim_tick()  # first fires (storeInFlight), second blocked by TSO
-        assert (
-            dut.has_stores_to_wb(tid=0) is True
-        )  # storesToWB=1 (second pending)
+        assert dut.state_storesToWB[0] > 0  # second pending
 
     def test_has_stores_to_wb_false_after_drain(self):
-        """After all stores written back AND D-Cache ack'd → has_stores_to_wb False.
+        """After all stores written back AND D-Cache ack'd → storesToWB == 0.
 
         rv64ua: the writeback engine's storesToWB decrement settles at the
         D-Cache ack (store_complete) — a store in flight still counts so the
@@ -840,11 +844,11 @@ class TestFenceOrdering:
         dut.commit_stores(youngest_seqnum=1)
         dut.sim_tick()
         dut.sim_tick()  # store fires, storeInFlight=True
-        assert dut.has_stores_to_wb(tid=0) is True  # in flight still counts
+        assert dut.state_storesToWB[0] > 0  # in flight still counts
         dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
         dut.sim_tick()
         dut.sim_tick()  # batch-pop + drain
-        assert dut.has_stores_to_wb(tid=0) is False
+        assert dut.state_storesToWB[0] == 0
 
     def test_release_store_blocked_while_a_in_flight(self):
         """Release store B is blocked while A is in flight (TSO §3.5).
@@ -1384,8 +1388,14 @@ class TestPerFragmentViolationCheck:
             "frag1_size": 4,
         }
         vio_calls.clear()
-        dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
-        dut.sim_tick()  # up_process: fsm->translated; up_once_store_translated fires
+        # P1 class J: the child's set_phys_addr now owns the split-frag
+        # translation path — BOTH fragments must be translated before the
+        # entry reaches fsm='translated' (matching the parent's former
+        # translate_result logic).  Translate frag0 then frag1.
+        dut.set_phys_addr(idx=0, phys_addr=0x0FFC, is_frag1=False)
+        dut.sim_tick()  # frag0 translated; entry still 'idle' (frag1 pending)
+        dut.set_phys_addr(idx=0, phys_addr=0x2000, is_frag1=True)
+        dut.sim_tick()  # both frags translated → fsm->translated; violation_check fires
         dut.sim_tick()  # extra tick for safety (continuation propagation)
         assert (
             len(vio_calls) == 2

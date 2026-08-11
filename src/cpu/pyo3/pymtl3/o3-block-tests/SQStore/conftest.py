@@ -61,6 +61,11 @@ def make_sq_store(**kwargs):
     # outputs still run; tests that DO care override `.method` themselves.
     dut.violation_check.method = lambda *a, **k: None
     dut.dcache_store_pa_req.method = lambda *a, **k: None
+    # P1 class M: store execute_resp scan moved into SQStoreCL
+    # (up_once_waiting_data_to_executed fires lsq_execute_resp for every
+    # executed store).  Mock the output so standalone tests run; tests that
+    # assert on the fires override .method themselves.
+    dut.lsq_execute_resp.method = lambda *a, **k: None
     # M5 (ADR 0024 Decision 4): up_once_writeback_stores now calls
     # dcache_store_pa_req.rdy() before sending.  Default rdy=True so
     # existing tests that don't test backpressure still fire normally.

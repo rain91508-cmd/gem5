@@ -48,6 +48,7 @@ class RFV08PureUpdateFF(Rule):
         "getattr", "hasattr", "setattr", "delattr",
         "concat", "sext", "zext", "trunc",
         "reduce_and", "reduce_or", "reduce_xor",
+        "any", "all",
     }
 
     def check(self, comp: ComponentInfo, source_lines: List[str]) -> List[Violation]:
