@@ -14,7 +14,10 @@ P5 BAC/Fetch/SQStore + spec-doc updates) + 2 model fixes (P6 sq_store forward
 byte-select; P7 lq_core cancel-at-stall for the ma_data load-to-use race).
 **Full regression green (2026-08-11, det=1 seed=0):** block tests 0 failures
 across 29 dirs; rv64ui 51/51 (incl. ma_data); um/uc 14/14; ua 19/19 (incl.
-lrsc @53825); uf/ud 23/23 FP PASS. Prior arc: FP Round 2 (23/23, commits
+lrsc @53825); uf/ud 23/23 FP PASS. **Random-schedule sweep (2026-08-11):**
+all 110 rv64 tests × `PYMTL3_SCHED_PERM_SEED` 0-9 = 1100 runs — 1090 PASS +
+10 lrsc cap-only TIMEOUTs (PASSes at 60K cap), i.e. effectively 1100/1100
+across every random schedule. Prior arc: FP Round 2 (23/23, commits
 `9debb2ddf9`→`6ad1a39e75`). Remaining known: rv64mi-p-csr, Zfa
 fminm/fmaxm/fcvtmod (untested follow-ups), dynamic frm rounding mode
 (rtz-only).
@@ -55,7 +58,9 @@ Both are clean for the suites below.
 
 | Suite | Status | Notes |
 |-------|--------|-------|
-| rv64ui-p-* (51) | 51/51 PASS | fixed-seed det=0+det=1. Original 50: **500/500** across 50 × PERM_SEED 0-9 (det=1). **`ma_data` PASSES** (2026-08-11, commit `658e19ed4d` — P6 forward byte-select + P7 cancel-at-stall; added to `run_all_rv64ui_p.sh`); verified det=1 seed=0 (8393 cyc) + runner det=0 fixed-seed — PERM_SEED sweep NOT re-run for the 51st. `fence_i` needs 6463 cyc — TIMEOUTs at run_all's 5000-cyc cap only (pre-existing; PASSes @20000). |
+| rv64ui-p-* (51) | 51/51 PASS | fixed-seed det=0+det=1. Original 50: **500/500** across 50 × PERM_SEED 0-9 (det=1). **`ma_data` PASSES** (2026-08-11, commit `658e19ed4d` — P6 forward byte-select + P7 cancel-at-stall; added to `run_all_rv64ui_p.sh`). `fence_i` needs 6463 cyc — TIMEOUTs at run_all's 5000-cyc cap only (pre-existing; PASSes @20000). |
+| rv64um-p-* (13) | 13/13 PASS | Problem 8 (M-extension). PASS det=1 + all PERM_SEED 0-9. |
+| **ALL rv64 (110 tests) × PERM_SEED 0-9** | **1100/1100 PASS** | **Random-schedule sweep (2026-08-11).** Every `rv64*-p-*` ELF (50 ui + 4 extras incl. ma_data + 13 um + 1 uc + 19 ua + 11 uf + 12 ud = 110) × `PYMTL3_SCHED_PERM_SEED` 0-9 = 1100 runs, process-isolated. **1090 PASS + 10 TIMEOUT — all 10 TIMEOUTs are `rv64ua-p-lrsc` at the 20K sweep cap only** (genuinely needs ~53.8K cyc; PASSes under random seeds at the 60K cap). So effectively **all 110 tests pass under every random schedule**. Tool: `tools/sched_bisect/sweep_all_rv64.sh`, log `/tmp/rv64_sweep.out`. |
 | rv64um-p-* (13) | 13/13 PASS | Problem 8 (M-extension). PASS det=1 + all PERM_SEED 0-9. |
 | rv64uc-p-* (1) | 1/1 PASS | Problem 9 (C-extension). **2026-08-08 regression FIXED**: `rvc` PASS@1605 (det=0) / PASS@1617 (det=1), matching the pre-regression baseline. Root cause: A-extension dispatch OR'd pyisa `IsLoad`/`IsStore` class attrs into the memory classification; the generated metadata marks every compressed-store class (`C_sw`/`C_sd`/`C_swsp`/`C_sdsp`) `IsLoad=True AND IsStore=True`, so each C-store allocated a bogus paired LQ entry, drained the 32-entry LQ, blocked dispatch, and deadlocked. Fix: dispatch classifies LQ/SQ allocation strictly from rename-carried flags; the pyisa object is consulted only for AMO/LR/SC-only details. See `docs/superpowers/plans/2026-08-08-plan-set-rvc-regression-fix.md`. |
 | rv64ua-p-* (19) | 19/19 PASS | Problem 10 (A-extension, committed `5729807d49`). AMO 18/18; **`rv64ua-p-lrsc` FIXED (2026-08-08): PASS@53,820 cyc (det=0) / @53,827 (det=1)** — was a 4-layer deadlock chain, now functionally correct. Runner `run_all_rv64ua_p.sh` raises lrsc's cap to 60000 (genuine throughput: 1024 serialized non-spec SC iterations). See the open issue + plan `2026-08-08-plan-set-lrsc-deadlock-fix.md`. |

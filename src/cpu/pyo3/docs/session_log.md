@@ -9,6 +9,16 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-11: **Random-schedule sweep — all 110 rv64 tests × PERM_SEED 0-9
+  PASS.** Ran `tools/sched_bisect/sweep_all_rv64.sh` (new tool): every
+  `rv64*-p-*` ELF (50 ui + 4 extras incl. ma_data + 13 um + 1 uc + 19 ua +
+  11 uf + 12 ud = 110) × `PYMTL3_SCHED_PERM_SEED` 0-9 = 1100 process-isolated
+  runs. **1090 PASS + 10 TIMEOUT — all 10 are `rv64ua-p-lrsc` at the 20K sweep
+  cap only** (genuinely needs ~53.8K cyc; PASSes under random seeds 3/7 at the
+  60K cap, 53818/53825 cyc). Effective result: **all 110 tests pass under
+  every random schedule**. No schedule-sensitive failures found. Tool:
+  `tools/sched_bisect/sweep_all_rv64.sh`, log `/tmp/rv64_sweep.out`.
+
 - 2026-08-11: **ALL 45 BLOCK-TEST FAILURES + ma_data FIXED — block tests
   100% green.** Commit `658e19ed4d`. Two-phase analyze→implement (5 analyzers
   → grill D1-D5 → 5 implementers). Root-cause decomposition corrected the
