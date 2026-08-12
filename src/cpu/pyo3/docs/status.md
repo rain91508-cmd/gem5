@@ -76,6 +76,24 @@ auipc PASS under pytest-default + det=1 + PERM_SEED 0-9; 8 neighbors PASS;
 Commit 65 / ROB 59 / IEW 111+1 (the 1 = known pre-existing fence test);
 broad regression green. Plan:
 `docs/superpowers/plans/2026-08-12-plan-set-auipc-squashed-retire.md`.
+
+**✅ RESOLVED — rv64ui-p-ma_data exit=245 — FIXED + VERIFIED (2026-08-12, commit
+`975bf0dd03`).** Surfaced by the full rv64 sweep (FAIL under every schedule,
+tohost=245 = case #122 of ma_data.S). Bisection exonerated the iq-stall Part C
+(true-NOP elimination — reverting it alone doesn't fix ma_data); the regression
+is a latent load-to-use race exposed when `a7706c1d1c` (Part A) un-deadlocked
+the P2 rewrite. Root cause: the P1 "+1 cycle" change moved `push_l2_spec` into
+a pending buffer applied by `@update_ff`; when a load stalls on a store dep in
+the SAME cycle its push is buffered, the P7 cancel-at-stall scans only the
+committed shift-register and misses the pending push → entry pops later →
+stale `fu_early_complete` wakes a dependent bne to stale data (t3=0x48 vs
+0x4b). Fix (grill G1): `_cancel_shift_speculation` now also invalidates a
+matching `pending_push_l1/l2_spec` (idempotent across committed + pending), +
+`M(push_l1/l2_spec) < U(up_once_load_translated)`. Verified: ma_data PASS@8203
+(was FAIL@7309) det=1 seeds 0/3/7/9/42 + PERM_SEED; 10 neighbors PASS; LQCore
+116 / LSQParent 265 / SQStore 117 / Decode 105 / IQ 132; cl_check clean; full
+rv64ui 54/54. Part C kept (orthogonal). Plan:
+`docs/superpowers/plans/2026-08-12-plan-set-ma-data-l2-spec-race.md`.
 / BPredUnit 93 PASS. Plan:
 `docs/superpowers/plans/2026-08-11-plan-set-iq-stall-regression.md`.
 **Two PRE-EXISTING failures surfaced (verified identical without the fix,
