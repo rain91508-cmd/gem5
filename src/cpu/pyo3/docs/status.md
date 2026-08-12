@@ -92,7 +92,9 @@ matching `pending_push_l1/l2_spec` (idempotent across committed + pending), +
 `M(push_l1/l2_spec) < U(up_once_load_translated)`. Verified: ma_data PASS@8203
 (was FAIL@7309) det=1 seeds 0/3/7/9/42 + PERM_SEED; 10 neighbors PASS; LQCore
 116 / LSQParent 265 / SQStore 117 / Decode 105 / IQ 132; cl_check clean; full
-rv64ui 54/54. Part C kept (orthogonal). Plan:
+rv64ui 54/54. Part C kept (orthogonal). **Full re-sweep (1100 runs, 110 ×
+PERM_SEED 0-9): 1100 PASS with ONLY the known lrsc+rvc 20K-cap TIMEOUTs —
+ma_data 10/10 PASS, 0 FAIL/ERROR.** Plan:
 `docs/superpowers/plans/2026-08-12-plan-set-ma-data-l2-spec-race.md`.
 / BPredUnit 93 PASS. Plan:
 `docs/superpowers/plans/2026-08-11-plan-set-iq-stall-regression.md`.
