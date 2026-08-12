@@ -261,9 +261,7 @@ class StoreSetCL(Component):
                 and s.pending_violation_load_pc is None
             )
 
-        s.violation = CalleeIfcCL(
-            method=_violation_method, rdy=_violation_rdy
-        )
+        s.violation = CalleeIfcCL(method=_violation_method, rdy=_violation_rdy)
 
         # ADR 0024 D5 REVERSAL: populate_lfst replaces issue_store.
         # Fired at dispatch (insert_store) by the parent.  Sets LFST[ssid] =
@@ -333,9 +331,7 @@ class StoreSetCL(Component):
                 and s.pending_squash_tid is None
             )
 
-        s.squash = CalleeIfcCL(
-            method=_squash_method, rdy=_squash_rdy
-        )
+        s.squash = CalleeIfcCL(method=_squash_method, rdy=_squash_rdy)
 
         # -------------------------------------------------------------------
         # Constraints: CalleeIfcCL methods write pending_* before @update_ff.

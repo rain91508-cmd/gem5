@@ -35,19 +35,54 @@ fp-fcmp, fp-ldst, fp-move.)**)
 
 ## Current Focus
 
-**cl_check --fv-strict cleanup for all CL models (2026-08-11).** Goal: clear
-every `cl_checker --fv-strict` violation across `src/cpu/pyo3/pymtl3/o3/*_cl.py`
-— fix properly (no workaround); a waiver needs explicit user permission.
-Baseline (det=1, canonical): **178 errors + 59 warnings across 19 files**
-(R15 81 in lsq_parent, R_FV02 23, R20 15, R24 14, R26 13, R_FV04 9, R17 9,
-R_FV08 4, R_VAR 4, R_FV12 3, R23 3 + warnings R30 24, R32 25, R33 4, R14 3,
-R29 2, R28 1). Prior precedent: `rob_cl`/`commit_cl` carry documented
-`# cl_check: allow` waivers (0001-rob-commit-cl-implementation §7, §9.4).
-Under the analyze→grill→implement workflow: Phase 1 analyzers per problem
-cluster (lvq-parent-R15, iq-ifc, rob-sre, rename-sre, iq-r20, store-set-r20,
-view-r20, sq-store-r17, csr-fp, fv02-loop-bounds, fv04-comp, fv08-ff-pure,
-fv12-init, lsq-parent-misc, misc-warn). Grill gate = user decides fix-vs-waiver
-per cluster. No implementation before consensus.
+**cl_check --fv-strict cleanup COMPLETE (2026-08-11) — committed `704298a34f`.**
+Full-suite went **178 errors + 59 warnings → 0 errors + 2 warnings** (the 2
+are R33 amo_op string-token in lsq_parent/sq_store — user-declined). 4
+authorized checker fixes (is_suppressed span, cfg if/try recursion, R_FV08
+any/all, R33 dict-key) + 48/48 checker suite. 11 model problems + bpred-unit
+plan-gap (8 R26+2 R30 surfaced by cfg-recursion fix) all Class-1 proper or
+authorized-waiver. Plan-set:
+`docs/superpowers/plans/2026-08-11-plan-set-fv-strict-clean.md`.
+
+**✅ RESOLVED — rv64ui ISA Testbench integration TIMEOUT — FIXED + VERIFIED (2026-08-11).**
+Root cause (bisected, `iq_cl.py` alone): P2 `_dispatch_method` dropped the
+`-1 → Int` cluster normalization — NoOp/No_OpClass gets `cluster_id=-1`,
+`iq_dispatch_fanout[-1]` aliases the MEM IQ → mem-IQ entry leaks → deadlock.
+Fix (grill G1/G2/G3, committed): **Part A** NoOp/No_OpClass → Cluster_Int in
+`_dispatch_method`; **Part B** unsupported-op sentinel → illegal-instruction
+fault at FUPool (disambiguating legal fences from illegal encodings sharing
+No_OpClass); **Part C** true-NOP elimination at decode (no rename/ROB/IQ,
+user-directed Option B). Verified on canonical: `rv64ui-p-add` **PASS@1857**
+(was TIMEOUT@20000), all 5 neighbors PASS, rv64ui-p-* suite 47/48 (one
+pre-existing auipc failure below), block tests for changed files all PASS
+(IQ 132 / Decode 105 / Rename 84 / FUPool 51 / Dispatch 47 / WriteBack 89 /
+ROB 59 / Commit 65), broad regression LQCore 116 / LSQParent 265 / SQStore 117
+/ BPredUnit 93 PASS. Plan:
+`docs/superpowers/plans/2026-08-11-plan-set-iq-stall-regression.md`.
+
+**✅ RESOLVED — rv64ui-p-auipc tohost=3 — FIXED + VERIFIED (2026-08-12, commit
+`ec99747948`).** Pre-existing bug surfaced by the iq-stall fix (which
+un-deadlocked the auipc ELF's fence/nop). Schedule-manifested but
+logic-rooted (intra-`@update_ff` race): commit Step 6 "silently retire
+squashed heads" sent `rob_retire_count=8`; the ROB retire loop popped ALL
+contiguous `can_commit` entries incl. non-squashed (redirected fence + `li
+gp,1`) that became `can_commit` same-cycle via WB — discarded with no commit
+accounting, so the later ecall trap's register restore copied stale `x3=3` and
+the tohost store read gp=3. Fix (grill Option B `squashed_only`): the
+squashed-head drain is qualified `squashed_only`; ROB retire loops `break` at
+the first non-`is_squashed` entry. Non-squashed entries retire only via
+commit's per-instruction path (count=1) with full accounting. Verified:
+auipc PASS under pytest-default + det=1 + PERM_SEED 0-9; 8 neighbors PASS;
+Commit 65 / ROB 59 / IEW 111+1 (the 1 = known pre-existing fence test);
+broad regression green. Plan:
+`docs/superpowers/plans/2026-08-12-plan-set-auipc-squashed-retire.md`.
+/ BPredUnit 93 PASS. Plan:
+`docs/superpowers/plans/2026-08-11-plan-set-iq-stall-regression.md`.
+**Two PRE-EXISTING failures surfaced (verified identical without the fix,
+separate issues):** `rv64ui-p-auipc` (tohost=3 under pytest default schedule;
+passes det=1; pre-fix it HUNG) and IEW
+`test_fence_complete_clears_lq_sq_fence_entries`. Pre-commit style-checker
+auto-fixes still unstaged (formatting-only) + stray `IEW/test_probe.py`.
 
 ## Test Status
 
@@ -153,6 +188,26 @@ recommend adding one sentence to §1.3/§2 stating `commit_loads` skips
 invalid (squashed) head entries to hold "head = oldest VALID load."
 
 ## Open Issues / TODOs
+
+- **RESOLVED — rv64ui ISA Testbench integration TIMEOUT (2026-08-11):** caused
+  by the P2 `iq_cl.py` rewrite dropping the `-1 → Int` cluster normalization
+  (`iq_dispatch_fanout[-1]` aliased the MEM IQ → mem-IQ entry leaked →
+  deadlock). Fixed + verified + committed: Part A (NoOp/No_OpClass→Int), Part
+  B (illegal-op sentinel→fault at FUPool), Part C (true-NOP elimination at
+  decode, no ROB slot). `rv64ui-p-add` PASS@1857, neighbors PASS, block tests
+  for changed files all PASS, no regressions. Plan:
+  `docs/superpowers/plans/2026-08-11-plan-set-iq-stall-regression.md`.
+  Pre-commit style-checker auto-fixes unstaged (formatting-only) +
+  `IEW/test_probe.py` stray to remove.
+
+- **RESOLVED — rv64ui-p-auipc pre-existing failure (2026-08-12):** was
+  `tohost=3` under the pytest default schedule (PASSED det=1/PERM_SEED).
+  Fixed + verified + committed `ec99747948` (squashed-head drain `squashed_only`
+  qualifier — never consumes non-squashed `can_commit` entries). auipc now
+  PASSES under pytest-default + det=1 + PERM_SEED 0-9.
+- **NEW — IEW test_fence_complete_clears_lq_sq_fence_entries pre-existing
+  failure (2026-08-11):** fails identically with and without the iq-stall fix.
+  Independent of the regression arc; needs its own diagnosis.
 
 - **RESOLVED — rv64uc-p-rvc REGRESSION (2026-08-08):** fixed in
   `dispatch_cl.py` (memory classification from rename-carried flags only;

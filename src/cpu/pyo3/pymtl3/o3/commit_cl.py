@@ -561,9 +561,7 @@ class CommitCL(Component):
                 # read-only interface, always ready).
                 head_resp = s.rob_read_head(
                     # cl_check: allow=R32 -- message-dataclass constructor (ROB request)
-                    ROBReadHeadReq(
-                        tid=s._state_selected_thread
-                    )
+                    ROBReadHeadReq(tid=s._state_selected_thread)
                 )
                 # Build a legacy ROBToCommitResp from the split response
                 # for backward compatibility with the rest of up_commit.
@@ -1373,6 +1371,7 @@ class CommitCL(Component):
                                 and s.cmt_csr_write.rdy()
                             ):
                                 import os as _os_csr
+
                                 if _os_csr.environ.get("BGE_DEBUG"):
                                     print(
                                         f"[CMT_CSR_WRITE] sn={head.robhi_seqnum} "

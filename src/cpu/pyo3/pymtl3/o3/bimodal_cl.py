@@ -186,9 +186,7 @@ class BimodalCL(Component):
             bb_idx = s.chkpt_alloc(
                 tid,
                 # cl_check: allow=R32 -- message-dataclass constructor (item 5 waiver)
-                BimodalChkptEntry(
-                    valid=True, tid=tid, ghr=0
-                ),
+                BimodalChkptEntry(valid=True, tid=tid, ghr=0),
             )
 
             return CPredLookupResp(  # cl_check: allow=R32

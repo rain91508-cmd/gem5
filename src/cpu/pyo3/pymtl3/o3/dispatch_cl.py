@@ -29,9 +29,7 @@ if _pymtl3_dir not in sys.path:
 # from the carried machInst word (ri_inst_static_opcode). Rename serializes
 # DynInstRename to a dict via to_dict(), losing any real object reference;
 # re-decoding here is the cleanest way to recover the executable inst.
-_pyisa_dir = os.path.join(
-    os.path.dirname(__file__), "..", "pyisa", "out"
-)
+_pyisa_dir = os.path.join(os.path.dirname(__file__), "..", "pyisa", "out")
 if _pyisa_dir not in sys.path:
     sys.path.insert(0, _pyisa_dir)
 
@@ -501,16 +499,14 @@ class DispatchCL(Component):
                 is_load=is_load,
                 is_store=is_store,
                 # rv64ua: memory classification for the MemIQ entry-type split.
-                is_atomic=bool(
-                    getattr(inst, "IsAtomic", False)
-                ) or inst_dict.get(
+                is_atomic=bool(getattr(inst, "IsAtomic", False))
+                or inst_dict.get(
                     "ri_inst_is_atomic", inst_dict.get("IsAtomic", False)
                 ),
-                is_sc=bool(
-                    getattr(inst, "IsSC", False)
-                ) or inst_dict.get(
+                is_sc=bool(getattr(inst, "IsSC", False))
+                or inst_dict.get(
                     "ri_inst_is_store_conditional",
-                    inst_dict.get("IsSC", False)
+                    inst_dict.get("IsSC", False),
                 ),
                 is_non_speculative=is_non_spec,
                 sre_id=sre_id,
@@ -767,13 +763,15 @@ class DispatchCL(Component):
                         "ri_inst_is_atomic",
                         head_inst.get("IsAtomic", False),
                     )
-                    _is_sc = bool(getattr(_inst, "IsSC", False)) or head_inst.get(
+                    _is_sc = bool(
+                        getattr(_inst, "IsSC", False)
+                    ) or head_inst.get(
                         "ri_inst_is_store_conditional",
                         head_inst.get("IsSC", False),
                     )
-                    _is_lr = bool(getattr(_inst, "IsLR", False)) or head_inst.get(
-                        "IsLR", False
-                    )
+                    _is_lr = bool(
+                        getattr(_inst, "IsLR", False)
+                    ) or head_inst.get("IsLR", False)
                     _is_acquire = bool(getattr(_inst, "IsAcquire", False))
                     _is_release = bool(getattr(_inst, "IsRelease", False))
                     # rv64ua: derive the AMO op from the mnemonic (construct-local
@@ -784,7 +782,9 @@ class DispatchCL(Component):
                         else ""
                     )
                     _amo_op = _mnemonic_to_amo_op(_mnemonic)
-                    sq_idx = -1  # rv64ua: paired SQ (allocated in the store block)
+                    sq_idx = (
+                        -1
+                    )  # rv64ua: paired SQ (allocated in the store block)
                     head_seqnum = head_inst.get(
                         "ri_inst_seqnum", head_inst.get("seqnum", 0)
                     )

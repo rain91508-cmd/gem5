@@ -151,7 +151,10 @@ def _dbg_rename_recv(req):
     """Debug-only: print received DecodeToRenameReq (BGE_DEBUG)."""
     for _r_i in range(req.dr_size if hasattr(req, "dr_size") else 0):
         _r_inst = req.dr_insts[_r_i]
-        if _r_inst is not None and getattr(_r_inst, "dr_inst_seqnum", 0) in (663, 567):
+        if _r_inst is not None and getattr(_r_inst, "dr_inst_seqnum", 0) in (
+            663,
+            567,
+        ):
             print(
                 f"[REN_RECV] sn={_r_inst.dr_inst_seqnum} "
                 f"pc=0x{_r_inst.dr_inst_pc:x} "
@@ -161,7 +164,9 @@ def _dbg_rename_recv(req):
             )
 
 
-def _dbg_ckpt_cam_miss(squash_sq, tid, meta_valid, meta_seq, meta_tid, num_cp, next_free_local):
+def _dbg_ckpt_cam_miss(
+    squash_sq, tid, meta_valid, meta_seq, meta_tid, num_cp, next_free_local
+):
     """Debug-only: print checkpoint CAM-miss diagnostics (BGE_DEBUG)."""
     print(
         f"[CKPT_CAM_MISS] squash_sq={squash_sq} tid={tid} "
@@ -180,11 +185,15 @@ def _dbg_dump_arch(num_renamed, collected):
         if _ri_inst.ri_inst_seqnum in (577, 663, 567):
             _sregs = [
                 f"({r.reg_class},{r.index})"
-                for r in _ri_inst.ri_inst_flat_src_reg[: _ri_inst.ri_inst_num_srcs]
+                for r in _ri_inst.ri_inst_flat_src_reg[
+                    : _ri_inst.ri_inst_num_srcs
+                ]
             ]
             _dregs = [
                 f"({r.reg_class},{r.index})"
-                for r in _ri_inst.ri_inst_flat_dest_reg[: _ri_inst.ri_inst_num_dests]
+                for r in _ri_inst.ri_inst_flat_dest_reg[
+                    : _ri_inst.ri_inst_num_dests
+                ]
             ]
             print(
                 f"[REN_ARCH] sn={_ri_inst.ri_inst_seqnum} "
@@ -285,7 +294,14 @@ class RenameCL(Component):
 
         if cfg_num_arch_regs_per_class is None:
             cfg_num_arch_regs_per_class = [
-                32, 32, 32, 32, 32, 2, 0, P.NumArchFFlagsRegs,
+                32,
+                32,
+                32,
+                32,
+                32,
+                2,
+                0,
+                P.NumArchFFlagsRegs,
             ]
         s._cfg_num_arch_regs_per_class = list(cfg_num_arch_regs_per_class)
 
@@ -2419,7 +2435,9 @@ class RenameCL(Component):
                     # 2. Push_front (m11: SerializeStall re-queue when
                     #    skid is non-empty, Spec §3.6 step 5, §6.3).
                     if s._pending_skid_push_front[tid] is not None:
-                        s._state_skid_buffer[tid].insert(  # cl_check: allow=R24
+                        s._state_skid_buffer[
+                            tid
+                        ].insert(  # cl_check: allow=R24
                             0, s._pending_skid_push_front[tid]
                         )
                         s._pending_skid_push_front[tid] = None
@@ -2427,7 +2445,9 @@ class RenameCL(Component):
                     # 3. Pushes (append before pops for same-cycle
                     #    push-then-pop visibility)
                     if s._pending_skid_push[tid]:
-                        s._state_skid_buffer[tid].extend(  # cl_check: allow=R24
+                        s._state_skid_buffer[
+                            tid
+                        ].extend(  # cl_check: allow=R24
                             s._pending_skid_push[tid]
                         )
                         s._pending_skid_push[tid] = []

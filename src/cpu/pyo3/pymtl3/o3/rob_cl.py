@@ -444,7 +444,10 @@ class ROBCL(Component):
                     virtual_counts[tid] += 1
                     resp.sre_id[i] = sre_id
                     s._pending_sre_updates[s._pending_sre_count] = (
-                        (tid, sre_id, seqnum, False)
+                        tid,
+                        sre_id,
+                        seqnum,
+                        False,
                     )
                     s._pending_sre_count += 1
 

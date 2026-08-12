@@ -5,11 +5,18 @@ should be replaced with proper Enum types for better type safety and IDE support
 """
 
 import ast
-from typing import List, Set, Tuple
+from typing import (
+    List,
+    Set,
+    Tuple,
+)
 
-from . import Rule as BaseRule
+from ..ast_utils import (
+    ComponentInfo,
+    is_suppressed,
+)
 from ..violations import Violation
-from ..ast_utils import ComponentInfo, is_suppressed
+from . import Rule as BaseRule
 
 
 class R33StringToEnum(BaseRule):
@@ -27,7 +34,9 @@ class R33StringToEnum(BaseRule):
         if s._state == State.READY:
     """
 
-    def check(self, comp: ComponentInfo, source_lines: List[str]) -> List[Violation]:
+    def check(
+        self, comp: ComponentInfo, source_lines: List[str]
+    ) -> List[Violation]:
         violations: List[Violation] = []
 
         # Find all string assignments and string comparisons
@@ -57,23 +66,27 @@ class R33StringToEnum(BaseRule):
             location = "assignment" if uses["assigns"] else "comparison"
             violation_type = "assigned" if uses["assigns"] else "compared"
 
-            violations.append(Violation(
-                rule="R33",
-                severity="warning",
-                file=comp.file,
-                line=first_line,
-                col=0,
-                message=(
-                    f"Variable 's.{var_name}' is {violation_type} string literal(s) "
-                    f"(line {', '.join(map(str, all_lines[:3]))}{'...' if len(all_lines) > 3 else ''}). "
-                    f"Consider using Enum for better type safety and IDE support. "
-                    f"Example: from enum import Enum; class X(Enum): VALUE = 'value'"
-                ),
-            ))
+            violations.append(
+                Violation(
+                    rule="R33",
+                    severity="warning",
+                    file=comp.file,
+                    line=first_line,
+                    col=0,
+                    message=(
+                        f"Variable 's.{var_name}' is {violation_type} string literal(s) "
+                        f"(line {', '.join(map(str, all_lines[:3]))}{'...' if len(all_lines) > 3 else ''}). "
+                        f"Consider using Enum for better type safety and IDE support. "
+                        f"Example: from enum import Enum; class X(Enum): VALUE = 'value'"
+                    ),
+                )
+            )
 
         return violations
 
-    def _find_string_assignments(self, comp: ComponentInfo) -> List[Tuple[str, int]]:
+    def _find_string_assignments(
+        self, comp: ComponentInfo
+    ) -> List[Tuple[str, int]]:
         """Find all 's.var = string_literal' assignments."""
         results = []
 
@@ -121,34 +134,44 @@ class R33StringToEnum(BaseRule):
         for func_node in comp.update_ff_funcs + comp.update_once_funcs:
             results.extend(self._find_strings_in_func(func_node))
 
-        for method_name, (func_node, callee_port) in comp.local_methods.items():
+        for method_name, (
+            func_node,
+            callee_port,
+        ) in comp.local_methods.items():
             if callee_port != "":  # Only CalleeIfcCL methods
                 results.extend(self._find_strings_in_func(func_node))
 
         return results
 
-    def _find_string_comparisons(self, comp: ComponentInfo) -> List[Tuple[str, int]]:
+    def _find_string_comparisons(
+        self, comp: ComponentInfo
+    ) -> List[Tuple[str, int]]:
         """Find all 's.var == string' or 'string == s.var' comparisons."""
         results = []
 
         for func_node in comp.update_ff_funcs + comp.update_once_funcs:
             results.extend(self._find_comparisons_in_func(func_node))
 
-        for method_name, (func_node, callee_port) in comp.local_methods.items():
+        for method_name, (
+            func_node,
+            callee_port,
+        ) in comp.local_methods.items():
             if callee_port != "":
                 results.extend(self._find_comparisons_in_func(func_node))
 
         return results
 
-    def _find_strings_in_func(self, func_node: ast.FunctionDef) -> List[Tuple[str, int]]:
+    def _find_strings_in_func(
+        self, func_node: ast.FunctionDef
+    ) -> List[Tuple[str, int]]:
         """Find s.var = string assignments in a function."""
         results = []
 
         def is_s_attr(node):
             return (
-                isinstance(node, ast.Attribute) and
-                isinstance(node.value, ast.Name) and
-                node.value.id == "s"
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "s"
             )
 
         def is_string_literal(node):
@@ -192,15 +215,17 @@ class R33StringToEnum(BaseRule):
         StringAssignVisitor().visit(func_node)
         return results
 
-    def _find_comparisons_in_func(self, func_node: ast.FunctionDef) -> List[Tuple[str, int]]:
+    def _find_comparisons_in_func(
+        self, func_node: ast.FunctionDef
+    ) -> List[Tuple[str, int]]:
         """Find s.var == string or string == s.var comparisons in a function."""
         results = []
 
         def is_s_attr(node):
             return (
-                isinstance(node, ast.Attribute) and
-                isinstance(node.value, ast.Name) and
-                node.value.id == "s"
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "s"
             )
 
         def is_string_literal(node):
@@ -229,7 +254,7 @@ class R33StringToEnum(BaseRule):
     def _is_s_attr(self, node: ast.AST) -> bool:
         """Check if node is 's.attr'."""
         return (
-            isinstance(node, ast.Attribute) and
-            isinstance(node.value, ast.Name) and
-            node.value.id == "s"
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "s"
         )

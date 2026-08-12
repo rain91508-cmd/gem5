@@ -435,9 +435,7 @@ class FTQCL(Component):
             # Use FTQ's own head registers (updated immediately by up_ftq_sm)
             if not s._state_head_valid[tid] or s._state_head_reg[tid] is None:
                 # cl_check: allow=R32 -- message-dataclass constructor
-                return PopHeadResp(
-                    valid=True, success=False, fail_reason=0
-                )
+                return PopHeadResp(valid=True, success=False, fail_reason=0)
             # Failure Case 1: bpu_history_valid=1 -> set INVALID, entry NOT removed
             # Check _pending_clear_head_history: if clear_head_history was called
             # before pop_head in the same cycle, treat bpu_history_valid as cleared.
@@ -446,14 +444,10 @@ class FTQCL(Component):
             ch = s._pending_clear_head_history[tid]
             if hv and not ch:
                 # cl_check: allow=R32 -- message-dataclass constructor
-                return PopHeadResp(
-                    valid=True, success=False, fail_reason=0
-                )
+                return PopHeadResp(valid=True, success=False, fail_reason=0)
             # Success
             # cl_check: allow=R32 -- message-dataclass constructor
-            return PopHeadResp(
-                valid=True, success=True, fail_reason=0
-            )
+            return PopHeadResp(valid=True, success=True, fail_reason=0)
 
         def pop_head_rdy():
             return s._pending_pop_tid is None

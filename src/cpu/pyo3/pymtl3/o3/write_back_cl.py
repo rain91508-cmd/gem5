@@ -170,9 +170,7 @@ class WriteBackCL(Component):
         # fflags_write_<w> CalleeIfcCL (the physical fflags SRAM lives in
         # CSRFileCL per D9-1). The fflags class has no PhysRegFile storage,
         # so its dest writes route here instead of rf_write.
-        s.fflags_write = [
-            CallerIfcCL() for _ in range(P.WritePorts_FFlags)
-        ]
+        s.fflags_write = [CallerIfcCL() for _ in range(P.WritePorts_FFlags)]
         # ADR 0033 §10 Primary path: sb_setReg CallerIfcCL REMOVED from
         # WriteBack. FU/LSQ now fires sb_setReg directly at cycle N (the
         # completion cycle). WriteBack's role is narrowed to: rf_write,
@@ -707,8 +705,10 @@ class WriteBackCL(Component):
                         # reaches the architectural CSRFile via Commit's
                         # cmt_csr_write at retirement. Non-fcsr CSR ops write
                         # the CSRFile directly as before (ADR 0011).
-                        _is_fcsr_family = (
-                            bundle.wbinfo.csr_num in (0x001, 0x002, 0x003)
+                        _is_fcsr_family = bundle.wbinfo.csr_num in (
+                            0x001,
+                            0x002,
+                            0x003,
                         )
                         # Use new_csr_val (NEW CSR value = rs1) from WBInfo,
                         # NOT result_data[0].data (OLD CSR value for rd).
@@ -788,7 +788,8 @@ class WriteBackCL(Component):
                             break
                         _fdf = bundle.wbinfo.dest_phys_reg[_fd]
                         if (
-                            P.FlatIndexBase_FFlags <= _fdf
+                            P.FlatIndexBase_FFlags
+                            <= _fdf
                             < P.FlatIndexBase_Misc
                         ):
                             _rob_update.wb_rob_update_fflags_val[_wb_slot] = (
@@ -796,6 +797,7 @@ class WriteBackCL(Component):
                             )
                             break
                         import os as _os_ffw
+
                         if _os_ffw.environ.get("BGE_DEBUG"):
                             print(
                                 f"[WB_FFLAGS_VAL] sn={bundle.seqnum} "

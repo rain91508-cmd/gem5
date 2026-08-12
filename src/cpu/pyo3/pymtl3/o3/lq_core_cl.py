@@ -105,6 +105,7 @@ class LQCoreCL(Component):
             ):
                 val |= 0xFFFFFFFF00000000
             return val & 0xFFFFFFFFFFFFFFFF
+
         # ADR 0022: bit-field tag encoding [is_sq:1][is_frag1:1][idx:N].
         # N = ceil(log2(max(LQSize, SQSize))) — 5 for size=32.
         s.cfg_tag_n = max(1, (max(cfg_lq_size, cfg_sq_size) - 1).bit_length())
@@ -1261,9 +1262,9 @@ class LQCoreCL(Component):
                     entry["cluster_id"] = s.pending_execute_fields_cluster_id[
                         _c
                     ]
-                    entry["iq_local_id"] = s.pending_execute_fields_iq_local_id[
-                        _c
-                    ]
+                    entry["iq_local_id"] = (
+                        s.pending_execute_fields_iq_local_id[_c]
+                    )
                     if s.pending_execute_fields_split[_c] is not None:
                         entry["split"] = s.pending_execute_fields_split[_c]
                     else:

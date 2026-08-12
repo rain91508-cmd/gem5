@@ -206,7 +206,14 @@ class RenameMapCL(Component):
 
         if cfg_num_arch_regs_per_class is None:
             cfg_num_arch_regs_per_class = [
-                32, 32, 32, 32, 32, 2, 0, P.NumArchFFlagsRegs,
+                32,
+                32,
+                32,
+                32,
+                32,
+                2,
+                0,
+                P.NumArchFFlagsRegs,
             ]
         s._cfg_num_arch_regs_per_class = list(cfg_num_arch_regs_per_class)
 
@@ -993,13 +1000,9 @@ class RenameMapCL(Component):
                     s._pre_commit_data.valid[_idx] = True
                     s._pre_commit_data.reg_class[_idx] = c
                     s._pre_commit_data.arch_idx[_idx] = a
-                    s._pre_commit_data.is_commit[_idx] = (
-                        req.cmt_map_is_commit
-                    )
+                    s._pre_commit_data.is_commit[_idx] = req.cmt_map_is_commit
                     s._pre_commit_data.tid[_idx] = tid
-                    s._pre_commit_data.phys_reg[_idx] = (
-                        req.cmt_map_phys_reg
-                    )
+                    s._pre_commit_data.phys_reg[_idx] = req.cmt_map_phys_reg
                     s._pending_commit_count = _idx + 1
                     resp.cmt_map_set_ack = True
             return resp
@@ -1276,7 +1279,9 @@ class RenameMapCL(Component):
                         _free = set()
                         for _k in range(s._cfg_max_phys_regs):
                             if _k < _fl_count:
-                                _idx = (s.free_list._state_head[_c] + _k) % _depth
+                                _idx = (
+                                    s.free_list._state_head[_c] + _k
+                                ) % _depth
                                 _free.add(
                                     s.free_list._state_free_list[_c][
                                         _idx
@@ -1346,14 +1351,14 @@ class RenameMapCL(Component):
                             if s._pre_commit_data.is_commit[_ci]:
                                 c = s._pre_commit_data.reg_class[_ci]
                                 a = s._pre_commit_data.arch_idx[_ci]
-                                commit_phys_reg = (
-                                    s._pre_commit_data.phys_reg[_ci]
-                                )
+                                commit_phys_reg = s._pre_commit_data.phys_reg[
+                                    _ci
+                                ]
                                 commit_tid = s._pre_commit_data.tid[_ci]
                                 old_phys = s._state_arch_map[commit_tid][c][a]
-                                s._state_arch_map[commit_tid][c][a] = (
-                                    commit_phys_reg
-                                )
+                                s._state_arch_map[commit_tid][c][
+                                    a
+                                ] = commit_phys_reg
                                 # Fix stale ckpt_map entries: replace
                                 # references to the freed phys reg (old_phys)
                                 # with the new committed value. Only scan valid
@@ -1366,9 +1371,9 @@ class RenameMapCL(Component):
                                         continue
                                     ckpt_entry = s._state_ckpt_map[slot][c][a]
                                     if ckpt_entry.flat_index == old_flat:
-                                        s._state_ckpt_map[slot][c][a] = (
-                                            commit_phys_reg
-                                        )
+                                        s._state_ckpt_map[slot][c][
+                                            a
+                                        ] = commit_phys_reg
                     # is_commit=False path is deferred to step 5 below
 
                 # 1a. Apply pending arch_map restore (trap squash recovery,
@@ -1492,13 +1497,11 @@ class RenameMapCL(Component):
                         ):
                             c = s._pre_commit_data.reg_class[_ci]
                             a = s._pre_commit_data.arch_idx[_ci]
-                            commit_phys_reg = (
-                                s._pre_commit_data.phys_reg[_ci]
-                            )
+                            commit_phys_reg = s._pre_commit_data.phys_reg[_ci]
                             commit_tid = s._pre_commit_data.tid[_ci]
-                            s._state_spec_map[commit_tid][c][a] = (
-                                commit_phys_reg
-                            )
+                            s._state_spec_map[commit_tid][c][
+                                a
+                            ] = commit_phys_reg
                 # FULL-CLEAR: the pending commit buffer is drained every
                 # cycle (count = 0 is a recognized clear write → R_VAR-
                 # exempt).  This drops the old is_commit=True retention on

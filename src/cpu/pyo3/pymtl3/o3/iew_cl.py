@@ -435,10 +435,7 @@ class IEWCL(Component):
         s.call_csr_write //= s.csr_file.write
 
         def _cmt_csr_write_method(tid=0, csr_num=0, value=0):
-            if (
-                s.call_csr_write.rdy.method is None
-                or s.call_csr_write.rdy()
-            ):
+            if s.call_csr_write.rdy.method is None or s.call_csr_write.rdy():
                 s.call_csr_write(tid, csr_num, value)
 
         s.cmt_csr_write = CalleeIfcCL(
@@ -516,9 +513,7 @@ class IEWCL(Component):
             s.lsq.sq_store_fu_real_complete_bridge
         )
         s.sq_store_sb_setReg_bridge_caller = CallerIfcCL()
-        s.sq_store_sb_setReg_bridge_caller //= (
-            s.lsq.sq_store_sb_setReg_bridge
-        )
+        s.sq_store_sb_setReg_bridge_caller //= s.lsq.sq_store_sb_setReg_bridge
         s.translate_result_caller = CallerIfcCL()
         s.translate_result_caller //= s.lsq.translate_result
 
@@ -1010,6 +1005,7 @@ class IEWCL(Component):
             elif s.pending_mispredict is not None:
                 seqnum, tid, actual_target, branch_taken = s.pending_mispredict
                 import os as _os_mp
+
                 if _os_mp.environ.get("BGE_DEBUG"):
                     print(
                         f"[IEW_MISPRED] sn={seqnum} target=0x{actual_target:x} "

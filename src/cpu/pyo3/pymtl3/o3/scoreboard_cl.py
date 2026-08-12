@@ -464,6 +464,7 @@ class ScoreboardCL(Component):
                         phys = req.sb_unset_phys_reg[slot]
                         idx = phys.flat_index
                         import os as _os_sb
+
                         if _os_sb.environ.get("BGE_DEBUG") and (
                             idx >= 800 or idx >= s.cfg_num_phys_regs
                         ):

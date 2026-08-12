@@ -99,9 +99,7 @@ class LSQParentCL(Component):
         # exposed at parent level via checker-recognized forms (//= or
         # s.X = s.child.port 1-level aliases) — the per-instantiation
         # allow=R30 suppressions are removed.
-        s.dtlb_probe = DTLBProbeCL(
-            cfg_lq_size, cfg_sq_size, cfg_max_threads
-        )
+        s.dtlb_probe = DTLBProbeCL(cfg_lq_size, cfg_sq_size, cfg_max_threads)
         # ADR 0028: cfg_done_notify_gate removed (C5 fu_or_lsq_done scan eliminated).
         # C1: pass cfg_load_ports to bound up_once_dependents_broadcast scan.
         s.sq_store = SQStoreCL(
@@ -911,7 +909,9 @@ class LSQParentCL(Component):
         # LQCoreCL.force_ack_squashed_speculation at parent level (called from
         # _ic_squash_method above).
         s.force_ack_squashed_speculation = CallerIfcCL()
-        s.force_ack_squashed_speculation //= s.lq_core.force_ack_squashed_speculation
+        s.force_ack_squashed_speculation //= (
+            s.lq_core.force_ack_squashed_speculation
+        )
 
         # --- Layer 1: ic_drain CalleeIfcCL (Spec §1.3) ---
         def _ic_drain_method():
@@ -1080,9 +1080,7 @@ class LSQParentCL(Component):
                 if resp.idx < s.cfg_sq_size:
                     entry = s.sq_store.state_sq[resp.idx]
                     if entry["valid"]:
-                        s.store_complete(
-                            entry["tid"], resp.idx, resp.is_frag1
-                        )
+                        s.store_complete(entry["tid"], resp.idx, resp.is_frag1)
 
             return method
 

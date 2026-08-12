@@ -112,7 +112,9 @@ class SQStoreCL(Component):
         # s.cfg_sq_per_thread as a cfg_ var — an if/else keeps it out of the
         # checker's cfg_names and range(s.cfg_sq_per_thread) is then flagged.
         s.cfg_sq_per_thread = (
-            cfg_sq_size // cfg_max_threads if cfg_max_threads > 0 else cfg_sq_size
+            cfg_sq_size // cfg_max_threads
+            if cfg_max_threads > 0
+            else cfg_sq_size
         )
         # WritebackWidth — max SQ head entries batch-popped per cycle by
         # up_ff_store_complete (Spec §3.11, ADR 0021 C7).
@@ -1382,10 +1384,7 @@ class SQStoreCL(Component):
                 target_seq = s.pending_non_spec_release_seqnum
                 for sq_idx in range(s.cfg_sq_size):
                     sq_entry = s.next_sq_A[sq_idx]
-                    if (
-                        sq_entry["valid"]
-                        and sq_entry["seqnum"] == target_seq
-                    ):
+                    if sq_entry["valid"] and sq_entry["seqnum"] == target_seq:
                         sq_entry["non_spec"] = False
                         # rv64ua (D2/D5): SC canWB=1 at execute (spec §3.3).
                         # The storesToWB increment is buffered per-tid and
@@ -1422,9 +1421,9 @@ class SQStoreCL(Component):
                     entry["cluster_id"] = s.pending_execute_fields_cluster_id[
                         _c
                     ]
-                    entry["iq_local_id"] = s.pending_execute_fields_iq_local_id[
-                        _c
-                    ]
+                    entry["iq_local_id"] = (
+                        s.pending_execute_fields_iq_local_id[_c]
+                    )
                     if s.pending_execute_fields_split[_c] is not None:
                         entry["split"] = s.pending_execute_fields_split[_c]
                     else:

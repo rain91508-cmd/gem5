@@ -17,14 +17,18 @@ needs.
 """
 
 import ast
-from typing import List, Set, Dict
+from typing import (
+    Dict,
+    List,
+    Set,
+)
 
-from ..violations import Violation
 from ..ast_utils import (
     ComponentInfo,
     extract_all_writes_recursive,
     extract_calls_on_s,
 )
+from ..violations import Violation
 from . import Rule
 
 
@@ -41,17 +45,51 @@ class RFV08PureUpdateFF(Rule):
     """
 
     _BUILTINS: Set[str] = {
-        "range", "len", "int", "bool", "mk_bits", "str", "float",
-        "min", "max", "abs", "sum", "sorted", "enumerate", "zip",
-        "list", "dict", "set", "tuple", "hex", "ord", "chr", "pow",
-        "round", "repr", "hash", "isinstance", "issubclass",
-        "getattr", "hasattr", "setattr", "delattr",
-        "concat", "sext", "zext", "trunc",
-        "reduce_and", "reduce_or", "reduce_xor",
-        "any", "all",
+        "range",
+        "len",
+        "int",
+        "bool",
+        "mk_bits",
+        "str",
+        "float",
+        "min",
+        "max",
+        "abs",
+        "sum",
+        "sorted",
+        "enumerate",
+        "zip",
+        "list",
+        "dict",
+        "set",
+        "tuple",
+        "hex",
+        "ord",
+        "chr",
+        "pow",
+        "round",
+        "repr",
+        "hash",
+        "isinstance",
+        "issubclass",
+        "getattr",
+        "hasattr",
+        "setattr",
+        "delattr",
+        "concat",
+        "sext",
+        "zext",
+        "trunc",
+        "reduce_and",
+        "reduce_or",
+        "reduce_xor",
+        "any",
+        "all",
     }
 
-    def check(self, comp: ComponentInfo, source_lines: List[str]) -> List[Violation]:
+    def check(
+        self, comp: ComponentInfo, source_lines: List[str]
+    ) -> List[Violation]:
         violations = []
 
         # Step 1: Analyze each helper function for purity
@@ -67,34 +105,43 @@ class RFV08PureUpdateFF(Rule):
                 # These are interface port accesses — always exempt.
                 if isinstance(node.func, ast.Attribute):
                     # Check if this is a DIRECT s.method() call (not s.port.attr())
-                    if isinstance(node.func.value, ast.Name) and \
-                       node.func.value.id == "s":
+                    if (
+                        isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == "s"
+                    ):
                         method_name = node.func.attr
                         # If it's a known construct-internal helper, check it
                         if method_name in comp.all_construct_funcs:
                             if method_name not in purity_cache:
-                                helper_ast = comp.all_construct_funcs[method_name]
-                                purity_cache[method_name] = self._check_update_ff_helper_purity(
-                                    comp, helper_ast)
+                                helper_ast = comp.all_construct_funcs[
+                                    method_name
+                                ]
+                                purity_cache[method_name] = (
+                                    self._check_update_ff_helper_purity(
+                                        comp, helper_ast
+                                    )
+                                )
                             is_pure, reason = purity_cache[method_name]
                             if not is_pure:
                                 line = getattr(node, "lineno", 0)
-                                violations.append(Violation(
-                                    rule="R_FV08",
-                                    severity="error",
-                                    message=(
-                                        f"@update_ff '{func_node.name}' calls impure helper "
-                                        f"'s.{method_name}()' at line {line}. "
-                                        f"Reason: {reason}. "
-                                        "fv-strict: helpers called from @update_ff must be pure "
-                                        "(no interface calls, no dynamic alloc, "
-                                        "no while/recursion). State writes (s.*=) are allowed. "
-                                        "This cannot be waived."
-                                    ),
-                                    file=comp.file,
-                                    line=line,
-                                    col=0,
-                                ))
+                                violations.append(
+                                    Violation(
+                                        rule="R_FV08",
+                                        severity="error",
+                                        message=(
+                                            f"@update_ff '{func_node.name}' calls impure helper "
+                                            f"'s.{method_name}()' at line {line}. "
+                                            f"Reason: {reason}. "
+                                            "fv-strict: helpers called from @update_ff must be pure "
+                                            "(no interface calls, no dynamic alloc, "
+                                            "no while/recursion). State writes (s.*=) are allowed. "
+                                            "This cannot be waived."
+                                        ),
+                                        file=comp.file,
+                                        line=line,
+                                        col=0,
+                                    )
+                                )
                         # else: unknown s.method() — might be interface, skip
                     continue
 
@@ -106,48 +153,56 @@ class RFV08PureUpdateFF(Rule):
                     if name not in comp.all_construct_funcs:
                         # Unknown external function — flag it
                         line = getattr(node, "lineno", 0)
-                        violations.append(Violation(
-                            rule="R_FV08",
-                            severity="error",
-                            message=(
-                                f"@update_ff '{func_node.name}' calls unknown function "
-                                f"'{name}()' at line {line}. "
-                                "fv-strict: @update_ff may only call builtins or pure "
-                                "helpers defined in construct(). This cannot be waived."
-                            ),
-                            file=comp.file,
-                            line=line,
-                            col=0,
-                        ))
+                        violations.append(
+                            Violation(
+                                rule="R_FV08",
+                                severity="error",
+                                message=(
+                                    f"@update_ff '{func_node.name}' calls unknown function "
+                                    f"'{name}()' at line {line}. "
+                                    "fv-strict: @update_ff may only call builtins or pure "
+                                    "helpers defined in construct(). This cannot be waived."
+                                ),
+                                file=comp.file,
+                                line=line,
+                                col=0,
+                            )
+                        )
                         continue
 
                     # Check purity of the helper (with cache)
                     if name not in purity_cache:
                         helper_ast = comp.all_construct_funcs[name]
-                        purity_cache[name] = self._check_purity(comp, helper_ast)
+                        purity_cache[name] = self._check_purity(
+                            comp, helper_ast
+                        )
 
                     is_pure, reason = purity_cache[name]
                     if not is_pure:
                         line = getattr(node, "lineno", 0)
-                        violations.append(Violation(
-                            rule="R_FV08",
-                            severity="error",
-                            message=(
-                                f"@update_ff '{func_node.name}' calls impure helper "
-                                f"'{name}()' at line {line}. "
-                                f"Reason: {reason}. "
-                                "fv-strict: helpers called from @update_ff must be pure "
-                                "(no writes to s.*, no interface calls, no dynamic alloc, "
-                                "no while/recursion). This cannot be waived."
-                            ),
-                            file=comp.file,
-                            line=line,
-                            col=0,
-                        ))
+                        violations.append(
+                            Violation(
+                                rule="R_FV08",
+                                severity="error",
+                                message=(
+                                    f"@update_ff '{func_node.name}' calls impure helper "
+                                    f"'{name}()' at line {line}. "
+                                    f"Reason: {reason}. "
+                                    "fv-strict: helpers called from @update_ff must be pure "
+                                    "(no writes to s.*, no interface calls, no dynamic alloc, "
+                                    "no while/recursion). This cannot be waived."
+                                ),
+                                file=comp.file,
+                                line=line,
+                                col=0,
+                            )
+                        )
 
         return violations
 
-    def _check_purity(self, comp: ComponentInfo, func_node: ast.FunctionDef) -> tuple:
+    def _check_purity(
+        self, comp: ComponentInfo, func_node: ast.FunctionDef
+    ) -> tuple:
         """Check if a helper function is pure (strict — no writes to s.*).
 
         Returns (is_pure: bool, reason: str).
@@ -156,7 +211,9 @@ class RFV08PureUpdateFF(Rule):
         Tracks through helper function calls recursively.
         """
         # 1. No writes to s.* attributes (recursive through helpers)
-        writes = extract_all_writes_recursive(func_node, comp.all_construct_funcs)
+        writes = extract_all_writes_recursive(
+            func_node, comp.all_construct_funcs
+        )
         if writes:
             targets = ", ".join(name for name, _, _ in writes[:3])
             return (False, f"writes to s.{targets}")
@@ -181,25 +238,38 @@ class RFV08PureUpdateFF(Rule):
         """Check for forbidden patterns: interface calls, dynamic alloc,
         while loops, recursion. State writes are NOT checked here."""
         # 2. No interface calls (CalleeIfcCL/CallerIfcCL invocations)
-        caller_names = set(comp.caller_ifcs.keys()) if comp.caller_ifcs else set()
-        callee_names = set(comp.callee_ifcs.keys()) if comp.callee_ifcs else set()
+        caller_names = (
+            set(comp.caller_ifcs.keys()) if comp.caller_ifcs else set()
+        )
+        callee_names = (
+            set(comp.callee_ifcs.keys()) if comp.callee_ifcs else set()
+        )
         ifc_names = caller_names | callee_names
 
         for node in ast.walk(func_node):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if isinstance(node, ast.Call) and isinstance(
+                node.func, ast.Attribute
+            ):
                 # Check s.XXX(...) where XXX is an interface port
-                if (isinstance(node.func.value, ast.Name) and
-                    node.func.value.id == "s" and
-                    node.func.attr in ifc_names):
+                if (
+                    isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "s"
+                    and node.func.attr in ifc_names
+                ):
                     return (False, f"calls interface s.{node.func.attr}()")
 
         # 3. No dynamic allocation (.append, .pop, comprehensions)
         for node in ast.walk(func_node):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if isinstance(node, ast.Call) and isinstance(
+                node.func, ast.Attribute
+            ):
                 if node.func.attr in ("append", "extend", "insert", "pop"):
                     return (False, f"dynamic allocation .{node.func.attr}()")
             if isinstance(node, (ast.ListComp, ast.DictComp, ast.SetComp)):
-                return (False, "comprehension creates variable-length structure")
+                return (
+                    False,
+                    "comprehension creates variable-length structure",
+                )
 
         # 4. No while loops
         for node in ast.walk(func_node):
@@ -223,17 +293,21 @@ class RFV08PureUpdateFF(Rule):
             called_ast = comp.all_construct_funcs.get(called)
             if called_ast:
                 for inner_node in ast.walk(called_ast):
-                    if (isinstance(inner_node, ast.Call) and
-                        isinstance(inner_node.func, ast.Name) and
-                        inner_node.func.id == func_node.name):
+                    if (
+                        isinstance(inner_node, ast.Call)
+                        and isinstance(inner_node.func, ast.Name)
+                        and inner_node.func.id == func_node.name
+                    ):
                         return (False, f"indirect recursion via {called}()")
 
         # 6. All loops are for i in range(N)
         for node in ast.walk(func_node):
             if isinstance(node, ast.For):
-                if not (isinstance(node.iter, ast.Call) and
-                        isinstance(node.iter.func, ast.Name) and
-                        node.iter.func.id == "range"):
+                if not (
+                    isinstance(node.iter, ast.Call)
+                    and isinstance(node.iter.func, ast.Name)
+                    and node.iter.func.id == "range"
+                ):
                     return (False, "non-range for loop")
 
         return (True, "")
