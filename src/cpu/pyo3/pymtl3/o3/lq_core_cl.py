@@ -397,6 +397,35 @@ class LQCoreCL(Component):
                     slot["cluster_id"] = 0  # cl_check: allow=R15
                     slot["iq_local_id"] = 0  # cl_check: allow=R15
                     slot["seqnum"] = 0  # cl_check: allow=R15
+            # P7 (D5) pending-clear (2026-08-12 grill G1): the P1-class-L
+            # push_l1_spec/push_l2_spec CalleeIfcCL methods buffer their push
+            # into pending_push_l1/l2_spec, applied by up_clear (@update_ff,
+            # +1 cycle — grill decision 2026-08-11). A load that stalls on a
+            # store dependency in the SAME cycle its speculation push is
+            # buffered would otherwise survive this cancel (which scans only
+            # the committed shift register) and pop later, firing a stale
+            # fu_early_complete to wake the dependent consumer to stale data.
+            # Clear a matching pending push so up_clear skips the eventual
+            # apply — the cancel is idempotent across BOTH the committed
+            # state_l1/l2_spec_shift_reg AND the pending push buffer.
+            if (
+                s.pending_push_l1_spec_valid
+                and s.pending_push_l1_spec_cluster_id == cluster_id
+                and s.pending_push_l1_spec_iq_local_id == iq_local_id
+            ):
+                s.pending_push_l1_spec_valid = False
+                s.pending_push_l1_spec_cluster_id = 0
+                s.pending_push_l1_spec_iq_local_id = 0
+                s.pending_push_l1_spec_seqnum = 0
+            if (
+                s.pending_push_l2_spec_valid
+                and s.pending_push_l2_spec_cluster_id == cluster_id
+                and s.pending_push_l2_spec_iq_local_id == iq_local_id
+            ):
+                s.pending_push_l2_spec_valid = False
+                s.pending_push_l2_spec_cluster_id = 0
+                s.pending_push_l2_spec_iq_local_id = 0
+                s.pending_push_l2_spec_seqnum = 0
 
         # Sticky violation state (Spec §3.7, ADR 0003) — per-thread
         s.state_violation_valid = [False] * s.cfg_max_threads
@@ -2543,6 +2572,15 @@ class LQCoreCL(Component):
             # by M(insert) above. Adding explicitly for data-flow clarity.
             M(s.force_complete) < U(up_process),
             M(s.force_complete.rdy) < U(up_process),
+            # P7 (D5) pending-clear (2026-08-12 grill G1): push_l1_spec /
+            # push_l2_spec buffer into pending_push_l1/l2_spec, which the
+            # same-cycle cancel (_cancel_shift_speculation, called from
+            # up_once_load_translated) reads. The M<U guarantees the push
+            # lands BEFORE the cancel scans the pending buffer in the same
+            # tick (same-cycle M<U, legitimate; propagates to
+            # U(parent.up_process) < U(up_once_load_translated)).
+            M(s.push_l1_spec) < U(up_once_load_translated),
+            M(s.push_l2_spec) < U(up_once_load_translated),
             # A1+B1: violation_check now feeds up_once_violation_process
             # (extracted from up_process). M<U propagates to
             # U(SQStoreCL.up_once_store_translated)
