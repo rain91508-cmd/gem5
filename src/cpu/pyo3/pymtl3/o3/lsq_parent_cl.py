@@ -1270,6 +1270,17 @@ class LSQParentCL(Component):
                     s.pending_insert_store
                     and s.pending_insert_store_tid == tid
                     and not s.pending_insert_store_processed
+                    # Age-guard (rvc freeze fix): include the pending store in
+                    # the load's forward scan ONLY when the store is OLDER than
+                    # the load (dispatched earlier in the same batch). A
+                    # YOUNGER same-cycle store must be excluded — the load
+                    # reads memory / older stores; the younger store is
+                    # handled by violation detection when its PA is known.
+                    # Including a younger store stalls the load on a store
+                    # that depends on it (ld->addi->sd->ld cycle) → full-ROB
+                    # deadlock.
+                    and s.pending_insert_store_seqnum
+                    < s.pending_insert_load_seqnum
                 ):
                     sq_head += 1
                 # C2 + ADR 0024 D5 REVERSAL: snapshot the StoreSet predicted
