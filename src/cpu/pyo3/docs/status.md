@@ -93,9 +93,25 @@ matching `pending_push_l1/l2_spec` (idempotent across committed + pending), +
 (was FAIL@7309) det=1 seeds 0/3/7/9/42 + PERM_SEED; 10 neighbors PASS; LQCore
 116 / LSQParent 265 / SQStore 117 / Decode 105 / IQ 132; cl_check clean; full
 rv64ui 54/54. Part C kept (orthogonal). **Full re-sweep (1100 runs, 110 ×
-PERM_SEED 0-9): 1100 PASS with ONLY the known lrsc+rvc 20K-cap TIMEOUTs —
+PERM_SEED 0-9): 1100 PASS with ONLY the lrsc 20K-cap TIMEOUT (genuine
+throughput; rvc deadlock FIXED 2026-08-12, commit `a4300c1878`) —
 ma_data 10/10 PASS, 0 FAIL/ERROR.** Plan:
 `docs/superpowers/plans/2026-08-12-plan-set-ma-data-l2-spec-race.md`.
+
+**✅ RESOLVED — rv64uc-p-rvc deadlock — FIXED + VERIFIED (2026-08-12, commit
+`a4300c1878`).** Timeout characterization (plan
+`docs/superpowers/plans/2026-08-12-plan-set-timeout-characterization.md`):
+rvc was a genuine FREEZE (TIMEOUT at 20K AND 100K; a ~1600-cycle test), a
+latent bug exposed by the iq-stall Part C. LSQParentCL `insert_load` applied a
+same-cycle-store `sq_head += 1` without checking store age; Part C aligned
+dispatch so a load and a YOUNGER store dispatch same-cycle → the load's forward
+scan included the younger store → stalled on it → ld→addi→sd→ld circular →
+full-ROB deadlock. Fix: `sq_head += 1` only when
+`pending_insert_store_seqnum < pending_insert_load_seqnum` (store OLDER than
+load). Verified: rvc PASS@877 (was TIMEOUT) det=0 + 10/10 PERM_SEED; 11 rv64ui
+neighbors; LSQParent 265 / LQCore 116 / SQStore 117; cl_check clean. **lrsc
+confirmed genuine throughput** (PASS@~53.8K at 60K cap; no fix — runner's
+`LRSC_CYCLES=60000` already handles it).
 / BPredUnit 93 PASS. Plan:
 `docs/superpowers/plans/2026-08-11-plan-set-iq-stall-regression.md`.
 **Two PRE-EXISTING failures surfaced (verified identical without the fix,
@@ -120,7 +136,7 @@ Both are clean for the suites below.
 | rv64um-p-* (13) | 13/13 PASS | Problem 8 (M-extension). PASS det=1 + all PERM_SEED 0-9. |
 | **ALL rv64 (110 tests) × PERM_SEED 0-9** | **1100/1100 PASS** | **Random-schedule sweep (2026-08-11).** Every `rv64*-p-*` ELF (50 ui + 4 extras incl. ma_data + 13 um + 1 uc + 19 ua + 11 uf + 12 ud = 110) × `PYMTL3_SCHED_PERM_SEED` 0-9 = 1100 runs, process-isolated. **1090 PASS + 10 TIMEOUT — all 10 TIMEOUTs are `rv64ua-p-lrsc` at the 20K sweep cap only** (genuinely needs ~53.8K cyc; PASSes under random seeds at the 60K cap). So effectively **all 110 tests pass under every random schedule**. Tool: `tools/sched_bisect/sweep_all_rv64.sh`, log `/tmp/rv64_sweep.out`. |
 | rv64um-p-* (13) | 13/13 PASS | Problem 8 (M-extension). PASS det=1 + all PERM_SEED 0-9. |
-| rv64uc-p-* (1) | 1/1 PASS | Problem 9 (C-extension). **2026-08-08 regression FIXED**: `rvc` PASS@1605 (det=0) / PASS@1617 (det=1), matching the pre-regression baseline. Root cause: A-extension dispatch OR'd pyisa `IsLoad`/`IsStore` class attrs into the memory classification; the generated metadata marks every compressed-store class (`C_sw`/`C_sd`/`C_swsp`/`C_sdsp`) `IsLoad=True AND IsStore=True`, so each C-store allocated a bogus paired LQ entry, drained the 32-entry LQ, blocked dispatch, and deadlocked. Fix: dispatch classifies LQ/SQ allocation strictly from rename-carried flags; the pyisa object is consulted only for AMO/LR/SC-only details. See `docs/superpowers/plans/2026-08-08-plan-set-rvc-regression-fix.md`. |
+| rv64uc-p-* (1) | 1/1 PASS | Problem 9 (C-extension). **2026-08-08 regression FIXED** + **2026-08-12 deadlock FIXED** (`a4300c1878`, age-guard): rvc now PASS@877 (det=1) / @870 (det=0), 10/10 PERM_SEED. Root causes: (1) 2026-08-08 — A-extension dispatch OR'd pyisa `IsLoad`/`IsStore` class attrs into memory classification (each C-store allocated a bogus LQ entry, drained the 32-entry LQ, deadlocked); (2) 2026-08-12 — same-cycle-store `sq_head += 1` applied without store age (younger store in the forward scan → ld→addi→sd→ld circular → full-ROB deadlock), exposed by iq-stall Part C. Fixes: dispatch classifies from rename-carried flags; `sq_head += 1` only for an older store. See `docs/superpowers/plans/2026-08-08-plan-set-rvc-regression-fix.md` + `2026-08-12-plan-set-timeout-characterization.md`. |
 | rv64ua-p-* (19) | 19/19 PASS | Problem 10 (A-extension, committed `5729807d49`). AMO 18/18; **`rv64ua-p-lrsc` FIXED (2026-08-08): PASS@53,820 cyc (det=0) / @53,827 (det=1)** — was a 4-layer deadlock chain, now functionally correct. Runner `run_all_rv64ua_p.sh` raises lrsc's cap to 60000 (genuine throughput: 1024 serialized non-spec SC iterations). See the open issue + plan `2026-08-08-plan-set-lrsc-deadlock-fix.md`. |
 | rv64uf-p-* (11) | 11/11 PASS | **FP feature COMPLETE (2026-08-10).** Re-verified det=1 seed=0: all 11 PASS (fadd 616cy, fclass 549, fcmp 691, fcvt 587, fcvt_w 1075, fdiv 582, fmadd 683, fmin 757, ldst 447, move 785, recoding 501). Baseline 2026-08-09 was 0/11 (TypeError/FAIL/ERROR). |
 | rv64ud-p-* (12) | 12/12 PASS | **FP feature COMPLETE (2026-08-10).** Re-verified det=1 seed=0: all 12 PASS (fadd 616, fclass 521, fcmp 691, fcvt 686, fcvt_w 1198, fdiv 559, fmadd 683, fmin 757, ldst 512, move 1972, recoding 519, structural 1021). Baseline 2026-08-09 was 0/12. |
