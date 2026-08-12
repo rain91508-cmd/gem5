@@ -1197,6 +1197,12 @@ def _arith2_bits(a_bits, b_bits, fmt, op):
     Returns ``_FpResult(bits, flags)``. op in {'add','sub','mul'}. Any NaN
     input → canonical NaN + NV; real overflow → +-Inf with OF|NX; inexact
     tiny result → UF|NX. Inf-from-Inf-input is legit (no flags).
+
+    LOAD-BEARING INVARIANT (F4.2): this is a two-path design — the result
+    bits come from a host-double round-trip (``struct`` pack/unpack), the
+    flags from an exact ``Fraction`` comparison. Correctness relies on the
+    host double being exact for f32/f16 and a no-op repack for f64. Do not
+    change the format widths without re-examining this assumption.
     """
     nbits = fmt["nbits"]
     frac_bits = fmt["frac_bits"]
@@ -1287,6 +1293,11 @@ def _sqrt_bits(a_bits, fmt):
 
     NaN/±Inf/±0 propagate; a signaling NaN input → NV; negative input →
     canonical NaN + NV (no math.sqrt crash); NX iff rval² != exact.
+
+    NOTE (F4.1): the result bits go through host-double ``math.sqrt`` (a
+    correctly-rounded reference for f64, exact for f32/f16), NOT a bit-level
+    algorithm. This is a host-float golden reference, not an RTL spec — a
+    hardware sqrt needs digit-recurrence / Newton-Raphson (ADR 0037).
     """
     nbits = fmt["nbits"]
     frac_bits = fmt["frac_bits"]
