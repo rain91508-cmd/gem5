@@ -5049,7 +5049,9 @@ class TestE2EPureFenceExecution:
     fence_complete actually CLEARS fence entries (sets completed=True) in
     LQ/SQ. This test sets up fence entries (one-time initial state) and
     verifies the full clearing datapath:
-      fence_complete(seqnum) → up_process scans LQ/SQ → completed=True
+      fence_complete(seqnum) → child fence_complete CalleeIfcCL buffers
+      pending_fence_complete → child @update_ff (up_clear) applies
+      completed=True (ADR 0029 entry-clearing contract).
 
     Also verifies nonSpecInstReady clears non_spec on the SQ fence entry,
     testing the combined FENCE release flow.
@@ -5099,8 +5101,12 @@ class TestE2EPureFenceExecution:
         ], "SQ[0] non_spec should be False after nonSpecInstReady(42)"
 
         # Step 2: Call fence_complete to clear fence entries (completed=True)
+        # The child fence_complete CalleeIfcCL buffers pending_fence_complete;
+        # the child @update_ff (up_clear) applies completed=True one cycle
+        # later (matches LSQParent TestADR0029FenceViaLsqEntries pattern).
         dut.fence_complete(42)
-        dut.sim_tick()
+        dut.sim_tick()  # request buffered (pending_fence_complete)
+        dut.sim_tick()  # @update_ff applies completed=True
 
         assert dut.lsq.lq_core.state_lq[0]["completed"], (
             "LQ[0] completed should be True after fence_complete(42) — "
