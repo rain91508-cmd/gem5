@@ -179,11 +179,17 @@ class IQCL(Component):
         s.wb_wakeup_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
         s.wb_nack_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
         s.iq_dispatch_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
-        s.fu_real_complete_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
-        s.fu_early_complete_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
+        s.fu_real_complete_fanout = [
+            CallerIfcCL(Type=object) for _ in range(5)
+        ]
+        s.fu_early_complete_fanout = [
+            CallerIfcCL(Type=object) for _ in range(5)
+        ]
         s.fu_nack_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
         s.add_consumer_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
-        s.increment_src_count_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
+        s.increment_src_count_fanout = [
+            CallerIfcCL(Type=object) for _ in range(5)
+        ]
         s.ic_squash_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
         s.set_sre_shadow_fanout = [CallerIfcCL(Type=object) for _ in range(5)]
 
@@ -201,11 +207,17 @@ class IQCL(Component):
             s.wb_wakeup_fanout[ci] //= _fanout_clusters[ci].wb_wakeup
             s.wb_nack_fanout[ci] //= _fanout_clusters[ci].wb_nack
             s.iq_dispatch_fanout[ci] //= _fanout_clusters[ci].iq_dispatch
-            s.fu_real_complete_fanout[ci] //= _fanout_clusters[ci].fu_real_complete
-            s.fu_early_complete_fanout[ci] //= _fanout_clusters[ci].fu_early_complete
+            s.fu_real_complete_fanout[ci] //= _fanout_clusters[
+                ci
+            ].fu_real_complete
+            s.fu_early_complete_fanout[ci] //= _fanout_clusters[
+                ci
+            ].fu_early_complete
             s.fu_nack_fanout[ci] //= _fanout_clusters[ci].fu_nack
             s.add_consumer_fanout[ci] //= _fanout_clusters[ci].add_consumer
-            s.increment_src_count_fanout[ci] //= _fanout_clusters[ci].increment_src_count
+            s.increment_src_count_fanout[ci] //= _fanout_clusters[
+                ci
+            ].increment_src_count
             s.ic_squash_fanout[ci] //= _fanout_clusters[ci].ic_squash
             s.set_sre_shadow_fanout[ci] //= _fanout_clusters[ci].set_sre_shadow
 
@@ -246,6 +258,18 @@ class IQCL(Component):
                 req = reqs[orig_idx]
                 op_class = req.inst.op_class if req.inst else ""
                 cluster_id = P.get_cluster_for_opclass(op_class)
+                # Plan-set Part A (IQ-STALL-1): NoOp / No_OpClass →
+                # Cluster_Int. get_cluster_for_opclass returns -1 for
+                # No_OpClass (fence / fence.i / sfence.vma / nops). Python
+                # negative indexing would alias iq_dispatch_fanout[-1] →
+                # fanout[4] = MEM IQ (Cluster_Mem=4), leaking the entry into
+                # the mem IQ and deadlocking the pipeline. Normalize -1 →
+                # Cluster_Int BEFORE the small-CAM bucketing / fanout
+                # indexing, restoring IQ_Block_Spec §5.1 ("Unmapped opClass →
+                # default route to IntIQ") + dispatch_cl.py:818/997 precedent
+                # + baseline _get_cluster_iq(-1) → int_iq.
+                if cluster_id < 0:
+                    cluster_id = P.Cluster_Int
                 # Small-CAM lookup (NumClusters is tiny, ≤5).
                 b_idx = -1
                 for k in range(s.cfg_num_clusters):
@@ -279,7 +303,7 @@ class IQCL(Component):
                     break
                 cluster_id = distinct_clusters[b_idx]
                 cluster_indices = s.iq_dispatch_fanout[cluster_id](
-                    bucket_reqs[b_idx][:bucket_counts[b_idx]]
+                    bucket_reqs[b_idx][: bucket_counts[b_idx]]
                 )
                 # Place returned indices back in original-order results array
                 for i in range(s.cfg_max_pending_inserts):
@@ -366,7 +390,9 @@ class IQCL(Component):
                     f"seq={producer_seqnum}",
                     flush=True,
                 )
-            s.fu_early_complete_fanout[cluster_id](iq_local_id, producer_seqnum)
+            s.fu_early_complete_fanout[cluster_id](
+                iq_local_id, producer_seqnum
+            )
 
         def _fu_early_complete_rdy():
             return True
@@ -427,14 +453,14 @@ class IQCL(Component):
             # determines which consumer entry receives the dependency:
             # src_idx=0 (RS1) -> primary (STA/AMO/SC), src_idx=1 (RS2) ->
             # paired STD. This lets STA/STD issue independently.
-            producer_cluster_id, producer_local_idx = _resolve_producer_cluster(
-                producer_global_id
+            producer_cluster_id, producer_local_idx = (
+                _resolve_producer_cluster(producer_global_id)
             )
             producer_seqnum = 0
             producer_in_flight = False
             # Resolve consumer and apply routing (target consumer entry)
-            consumer_cluster_id, consumer_local_idx = _resolve_producer_cluster(
-                consumer_global_id
+            consumer_cluster_id, consumer_local_idx = (
+                _resolve_producer_cluster(consumer_global_id)
             )
             target_consumer_local_idx = consumer_local_idx
             target_consumer_global_id = consumer_global_id
@@ -443,7 +469,9 @@ class IQCL(Component):
             dual_std_global_id = -1
             if (
                 src_idx == 1
-                and P.Cluster_Base_Mem <= consumer_global_id < P.Cluster_Base_Branch
+                and P.Cluster_Base_Mem
+                <= consumer_global_id
+                < P.Cluster_Base_Branch
             ):
                 c_entry = s.mem_iq.state_entries[consumer_local_idx]
                 if c_entry["valid"]:
@@ -530,7 +558,8 @@ class IQCL(Component):
             if producer_in_flight:
                 if (
                     consumer_cluster_id >= 0
-                    and 0 <= target_consumer_local_idx
+                    and 0
+                    <= target_consumer_local_idx
                     < consumer_cluster.cfg_iq_size
                 ):
                     s.increment_src_count_fanout[consumer_cluster_id](
@@ -538,13 +567,18 @@ class IQCL(Component):
                         producer_global_id,
                         producer_seqnum,
                     )
-                    if dual_register_std and 0 <= dual_std_local_idx < consumer_cluster.cfg_iq_size:
+                    if (
+                        dual_register_std
+                        and 0
+                        <= dual_std_local_idx
+                        < consumer_cluster.cfg_iq_size
+                    ):
                         s.increment_src_count_fanout[consumer_cluster_id](
                             dual_std_local_idx,
                             producer_global_id,
                             producer_seqnum,
                         )
-    
+
         def _iq_set_dependency_rdy():
             return True
 
@@ -784,7 +818,9 @@ class IQCL(Component):
                 # construct init (pre-allocated arrays + count).
                 s.pending_broadcasts = [None] * s.cfg_max_broadcasts_per_cycle
                 s.pending_broadcasts_count = 0
-                s.pending_nack_broadcasts = [None] * s.cfg_max_broadcasts_per_cycle
+                s.pending_nack_broadcasts = [
+                    None
+                ] * s.cfg_max_broadcasts_per_cycle
                 s.pending_nack_broadcasts_count = 0
             else:
                 for tid in range(s.cfg_max_threads):

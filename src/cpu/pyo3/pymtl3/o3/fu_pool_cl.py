@@ -954,15 +954,38 @@ class FUPoolCL(Component):
                         for d in range(req.dest_count):
                             bundle.result_data[d].valid = True
                 else:
-                    # No compute method (e.g. SimpleNamespace fallback from
-                    # Dispatch when machInst=0). Mark bundle valid so the
-                    # instruction completes and doesn't deadlock the pipeline.
+                    # No compute method. Two distinct cases (plan-set Part B):
+                    #   (1) decoder's ILLEGAL sentinel — Instruction('unknown')
+                    #       (mnemonic == 'unknown', opClass No_OpClass, NO
+                    #       compute) — an encoding the decoder does not
+                    #       recognize. Raise it as an illegal-instruction
+                    #       exception via the existing WriteBack→ROB→Commit
+                    #       trap path (wb_fault → FaultInfo → mcause=2, mtvec
+                    #       redirect). actual_target was cleared to 0 above, so
+                    #       fault_addr=0 → Commit redirects to mtvec.
+                    #   (2) test-harness SimpleNamespace mocks / any other
+                    #       inst without compute (mnemonic != 'unknown') —
+                    #       complete benignly so the pipeline doesn't deadlock.
+                    # Legal No_OpClass ops WITH compute (fence / fence.i /
+                    # sfence.vma) never reach here (guarded by the has-compute
+                    # branch above); the discriminator faults ONLY the
+                    # decoder's 'unknown' sentinel — never a legal fence,
+                    # never a mock.
+                    _is_illegal = (
+                        req.inst is not None
+                        and getattr(req.inst, "mnemonic", None) == "unknown"
+                    )
                     bundle.valid = True
                     bundle.seqnum = req.seqnum
                     bundle.tid = getattr(req.inst, "tid", 0) if req.inst else 0
                     bundle.squashed = False
                     bundle.dest_count = req.dest_count
                     bundle.wbinfo = req.wbinfo
+                    if _is_illegal:
+                        bundle.fault_detect = True
+                        bundle.fault_type = (
+                            RiscvISA.FAULT_TYPE_ILLEGAL_INSTRUCTION
+                        )
                     # ADR 0030: copy mem uop routing info for LSQ firing
                     bundle.uop_type = req.uop_type
                     bundle.lq_idx = req.lq_idx

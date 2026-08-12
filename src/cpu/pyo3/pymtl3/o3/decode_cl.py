@@ -1872,12 +1872,41 @@ class DecodeCL(Component):
                             # the first is detected)
                             break
 
+                    # True-NOP elimination (plan-set Part C, Option B — no
+                    # ROB slot): an instruction that writes no arch reg (x0
+                    # dest already dropped above), cannot fault, has no
+                    # serialize-after, and is not a branch is architecturally
+                    # invisible. Drop the record (dr_valid=False) so Rename
+                    # skips the slot — never renamed / ROB-inserted /
+                    # dispatched. Predicate is sound: illegal encodings are
+                    # No_OpClass (outside the whitelist); jal x0 / csrrw x0 /
+                    # beq x0,x0 / loads-into-x0 are excluded (DirectBranch /
+                    # IprAccess / CondBranch / MemRead opClasses); D9
+                    # fflags-dest FP ops keep num_dests >= 1. The seqnum gap
+                    # is safe: ROB lookups are linear seqnum scans, commit PC
+                    # advances from the next head entry's own pc+inst_size,
+                    # bc_done_seqnum uses "≤ N" semantics, and the squash
+                    # walk is gap-tolerant. (fd_inst_fault is int-typed: 0 =
+                    # no fault.)
+                    _nop_opc = P.get_opclass_str_for_int(inst.fd_inst_op_class)
+                    is_true_nop = (
+                        _nop_opc
+                        in (
+                            P.OpClass_IntAlu,
+                            P.OpClass_IntMult,
+                            P.OpClass_IntDiv,
+                        )
+                        and inst.fd_inst_num_dests == 0
+                        and inst.fd_inst_fault == 0
+                        and not inst.fd_inst_serialize_after
+                        and not inst.fd_inst_is_branch
+                    )
                     # Convert to DynInstDecodeRename and push to
                     # decode-to-rename buffer (Spec Section 3.2)
                     dr_inst = _convert_to_decode_rename(inst)
                     if _dr_push_tail(selected_tid, dr_inst):
                         decoded_insts[count] = dr_inst
-                        decoded_valid[count] = True
+                        decoded_valid[count] = not is_true_nop
                         count += 1
                         s._next_wrote_to_time_buffer = True
                     else:
