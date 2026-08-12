@@ -36,6 +36,11 @@ class CommitToROBReq:
     rob_retire_req: bool = False
     rob_retire_thread: int = 0
     rob_retire_count: int = 0
+    # Squashed-head bulk drain (commit Step 6): when True, the ROB retire
+    # loop must stop at the first non-squashed entry (never consume a
+    # non-squashed can_commit entry that commit's normal per-instruction
+    # path accounts individually).
+    rob_retire_squashed_only: bool = False
     rob_squash_req: bool = False
     rob_squash_seqnum: int = 0
     rob_squash_thread: int = 0
@@ -59,6 +64,7 @@ class CommitToROBReq:
             "rob_retire_thread": self.rob_retire_thread,
             "rob_retire_count": self.rob_retire_count
             & ((1 << P.MaxWidth.bit_length()) - 1),
+            "rob_retire_squashed_only": bool(self.rob_retire_squashed_only),
             "rob_squash_req": bool(self.rob_squash_req),
             "rob_squash_seqnum": _u48(self.rob_squash_seqnum),
             "rob_squash_thread": self.rob_squash_thread,
@@ -81,6 +87,7 @@ class CommitToROBReq:
             rob_retire_req=d.get("rob_retire_req", False),
             rob_retire_thread=d.get("rob_retire_thread", 0),
             rob_retire_count=d.get("rob_retire_count", 0),
+            rob_retire_squashed_only=d.get("rob_retire_squashed_only", False),
             rob_squash_req=d.get("rob_squash_req", False),
             rob_squash_seqnum=d.get("rob_squash_seqnum", 0),
             rob_squash_thread=d.get("rob_squash_thread", 0),
@@ -223,13 +230,26 @@ class ROBRetireReq:
 
     tid: int = 0
     count: int = 0  # number of entries to retire
+    # Squashed-head bulk drain qualifier (commit Step 6): when True, retire
+    # ONLY contiguous squashed entries — stop at the first entry with
+    # is_squashed=False. Non-squashed can_commit entries are never consumed
+    # by the drain.
+    squashed_only: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"tid": self.tid, "count": self.count}
+        return {
+            "tid": self.tid,
+            "count": self.count,
+            "squashed_only": bool(self.squashed_only),
+        }
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "ROBRetireReq":
-        return cls(tid=d.get("tid", 0), count=d.get("count", 0))
+        return cls(
+            tid=d.get("tid", 0),
+            count=d.get("count", 0),
+            squashed_only=d.get("squashed_only", False),
+        )
 
 
 @dataclass

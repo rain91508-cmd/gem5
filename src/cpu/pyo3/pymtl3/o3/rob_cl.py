@@ -592,6 +592,12 @@ class ROBCL(Component):
                 entry = s._state_rob_entries[phys_idx]
                 if not entry.can_commit:
                     break
+                # squashed_only drain: never consume a non-squashed entry.
+                # Non-squashed can_commit entries are retired only by commit's
+                # normal per-instruction path (count=1), which performs full
+                # accounting (last_cmt + commit_set_req -> arch_map).
+                if req.squashed_only and not entry.is_squashed:
+                    break
                 if max_e > 0:
                     vhead = (vhead + 1) % max_e
                 vcount -= 1
@@ -1696,6 +1702,17 @@ class ROBCL(Component):
                         phys_idx = s._phys_index(rtid, lp)
                         entry = s._state_rob_entries[phys_idx]
                         if not entry.can_commit:
+                            break
+                        # squashed_only drain (commit Step 6): never consume a
+                        # non-squashed entry. Without this guard, a bulk
+                        # squashed-head drain would also pop non-squashed
+                        # can_commit entries that became can_commit in the same
+                        # cycle via the WB update (intra-@update_ff race),
+                        # silently discarding them with no commit accounting.
+                        if (
+                            retire_req.squashed_only
+                            and not entry.is_squashed
+                        ):
                             break
                         if max_e > 0:
                             rhead = (rhead + 1) % max_e

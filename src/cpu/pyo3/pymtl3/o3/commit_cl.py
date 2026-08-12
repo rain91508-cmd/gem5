@@ -862,6 +862,7 @@ class CommitCL(Component):
             rob_req.rob_clear_can_commit_req = False
             rob_req.rob_retire_count = 0
             rob_req.rob_retire_thread = 0
+            rob_req.rob_retire_squashed_only = False
             rob_req.rob_squash_thread = 0
             rob_req.rob_squash_seqnum = 0
             rob_req.rob_find_thread = 0
@@ -961,17 +962,24 @@ class CommitCL(Component):
                         commit_new_pc[selected_tid] = head.robhi_pc
 
                         # Step 6: If head is squashed, silently retire.
-                        # Retire up to commitWidth squashed heads per cycle
-                        # (ROB stops at the first non-can_commit entry, so
-                        # only contiguous squashed heads at the ROB head
-                        # are retired in bulk). Without this, a long run
-                        # of squashed entries (e.g., after a branch
-                        # mispredict) is retired one per cycle, causing
-                        # long stalls that manifest as test timeouts.
+                        # Retire up to commitWidth squashed heads per cycle.
+                        # The request is qualified squashed_only so the ROB
+                        # retire loop stops at the first non-squashed entry:
+                        # only contiguous squashed heads at the ROB head are
+                        # retired in bulk. Non-squashed can_commit entries
+                        # behind the squashed region are NEVER consumed by
+                        # this drain — they remain for commit's normal
+                        # per-instruction path (count=1), which performs full
+                        # accounting (last_cmt + commit_set_req -> arch_map).
+                        # Without the guard, a bulk drain could silently pop
+                        # a non-squashed instruction that became can_commit in
+                        # the same cycle via the WB update (intra-@update_ff
+                        # race), discarding it with no commit accounting.
                         if head.robhi_status == 2:
                             rob_req.rob_retire_req = True
                             rob_req.rob_retire_thread = selected_tid
                             rob_req.rob_retire_count = s._cfg_commit_width
+                            rob_req.rob_retire_squashed_only = True
                         # Step 7: noCapableFU MCE path (Spec Section 3.2
                         # step 7, Bug Fix M3).  CL-model convention:
                         # robhi_status == 3 indicates the head requires an
@@ -1428,6 +1436,7 @@ class CommitCL(Component):
                         ROBRetireReq(  # cl_check: allow=R32 -- message-dataclass constructor (ROB request)
                             tid=rob_req.rob_retire_thread,
                             count=rob_req.rob_retire_count,
+                            squashed_only=rob_req.rob_retire_squashed_only,
                         )
                     )
 
