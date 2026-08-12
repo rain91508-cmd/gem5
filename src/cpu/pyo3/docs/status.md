@@ -94,8 +94,8 @@ matching `pending_push_l1/l2_spec` (idempotent across committed + pending), +
 116 / LSQParent 265 / SQStore 117 / Decode 105 / IQ 132; cl_check clean; full
 rv64ui 54/54. Part C kept (orthogonal). **Full re-sweep (1100 runs, 110 ×
 PERM_SEED 0-9): 1100 PASS with ONLY the lrsc 20K-cap TIMEOUT (genuine
-throughput; rvc deadlock FIXED 2026-08-12, commit `a4300c1878`) —
-ma_data 10/10 PASS, 0 FAIL/ERROR.** Plan:
+throughput, PASSes at 60K; rvc deadlock FIXED 2026-08-12 commit `a4300c1878`)
+— **ma_data 10/10 + rvc 10/10 PASS, 0 FAIL/ERROR.** Plan:
 `docs/superpowers/plans/2026-08-12-plan-set-ma-data-l2-spec-race.md`.
 
 **✅ RESOLVED — rv64uc-p-rvc deadlock — FIXED + VERIFIED (2026-08-12, commit
