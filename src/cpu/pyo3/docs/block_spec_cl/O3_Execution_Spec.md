@@ -420,6 +420,8 @@ These categories use the full three-phase execution path:
 | `LSU_FLOAT_LOAD` | Float load | 1 int src (base) | 1 float dst | MemReadOp |
 | `LSU_FLOAT_STORE` | Float store | 1 int + 1 float src | (none) | MemWriteOp |
 
+> **D9 amendment — flag-raising FPU opClasses and the implicit fflags dest (ADR 0007):** The flag-raising FPU opClasses — FloatAdd, FloatCmp, FloatCvt, FloatDiv, FloatMult, FloatMultAcc, FloatSqrt (NOT FloatMisc = fsgnj/fmv/fclass) — plus the fcsr-family CSR ops (csr_num ∈ {0x001, 0x002, 0x003}) carry an **implicit second dest `(FFLAGS,0)`** (REG_CLASS_FFLAGS=7, injected at decode per ADR 0007 step 1). These opClasses write the **implicit fflags dest**; the fflags **OR-accrual happens at FUPool completion** (`result_data[fflags_dest] = od[fflags_src] | (flags & 0x1F)`, ADR 0007 D9-3) — the old D3 `bundle.fp_flags → WriteBack` OR path is removed. The `flags` field on the FPU result dataclasses (`FpuRRResult.flags`, `FpuFMAResult.flags`, etc.) carries the IEEE-754 NV/DZ/OF/UF/NX bits from `compute()`; FUPool applies the OR-accrual. When `rd==x0` zeroes the ISA dest count, the implicit fflags dest compacts into `dest[0]` (ADR 0007 step 1).
+
 ### 4.2 Incompatible Categories (Fallback to Monolithic)
 
 > **Update (ADR o3_execute 0012, 2026-07-23):** This entire subsection is **eliminated**. Per [ADR 0012](../changes/o3_execute/adr/0012-pure-compute-trap-at-commit.md) (Accepted), all FU ops use pure `compute()` with no DynInst/ExecContext on `fu_operand`. Trap detection moves to Commit. The "monolithic execution" fallback is eliminated — there is no second execution model. The "incompatible categories" table below is retained as the pre-0012 model.

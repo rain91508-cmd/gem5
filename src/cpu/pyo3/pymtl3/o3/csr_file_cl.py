@@ -80,6 +80,11 @@ class CSRFileCL(Component):
         @update_ff (up_csr_write)
       - _pending_write is written by CalleeIfcCL write method, consumed/
         cleared by @update_ff (single slot, per ADR 0011)
+      - _pending_cmt_write is written by CalleeIfcCL cmt_write method,
+        consumed/cleared by the SAME @update_ff (ADR 0011 extension
+        2026-08-12: two-writer slot discipline for ADR 0007/D9's
+        commit-time fflags write — Commit's cmt_csr_write gets its own
+        slot instead of racing WriteBack's wb_csr_write for _pending_write)
       - D9: _state_fflags[phys_idx] — the physical fflags SRAM (the 8-bit
         fcsr composite). Lives HERE (not PhysRegFileCL) per D9 GRILL
         CONSENSUS D9-1. 2 read ports (combinational flat-index reads) + 2
@@ -150,6 +155,19 @@ class CSRFileCL(Component):
         # without waivers and without changing in-practice semantics.
         # R_FV07/R_FV12: scalar None init -- not a state array, constant init.
         s._pending_write = None
+
+        # ADR 0011 EXTENSION (2026-08-12, grill-approved F2.1): a SECOND
+        # pending slot for Commit's retire-time fflags write. ADR 0007/D9
+        # added the Commit writer (cmt_csr_write → CSRFile.write) but the
+        # ADR 0011 single-slot rationale ("CSR ops serialize, one in flight")
+        # covers only the WriteBack writer. With ONE shared _pending_write,
+        # a cross-tid MT cycle (tid0 non-fcsr CSR completion × tid1
+        # fflags-dest retire) would silently lose one write. _pending_cmt_write
+        # is written by the cmt_write CalleeIfcCL and consumed by the SAME
+        # @update_ff (up_csr_write) as _pending_write — no new @update_ff,
+        # no new constraint; the implicit WR<RD orders each callee method.
+        # R_FV07/R_FV12: scalar None init -- not a state array, constant init.
+        s._pending_cmt_write = None
 
         # ------------------------------------------------------------------
         # CalleeIfcCL: read(tid, csr_num) -> int
@@ -228,6 +246,40 @@ class CSRFileCL(Component):
         )
 
         # ------------------------------------------------------------------
+        # CalleeIfcCL: cmt_write(tid, csr_num, value)
+        # Registered — buffers Commit's retire-time fflags write into the
+        # dedicated _pending_cmt_write slot, committed by the SAME @update_ff
+        # (up_csr_write) that consumes _pending_write. ADR 0011 extension
+        # (2026-08-12, F2.1): two-writer slot discipline for ADR 0007/D9's
+        # commit-time fflags write — Commit's cmt_csr_write no longer routes
+        # to WriteBack's _pending_write slot, so a same-cycle WB CSR
+        # completion + fflags-dest retire (cross-tid in MT) can no longer
+        # silently lose one write.
+        # ------------------------------------------------------------------
+
+        def _cmt_write_method(tid=0, csr_num=0, value=0):
+            # Same FP-CSR field-merge as _write_method: fold the written
+            # field into the composite fcsr (preserving the untouched
+            # fields). Commit passes csr_num=0x003 with the full 8-bit
+            # dest_fflags_val; mask to 8 bits like the composite.
+            if csr_num == FP_FFLAGS:
+                cur = s._state_csr[tid].get(FP_FCSR, 0)
+                value = (cur & ~0x1F) | (value & 0x1F)
+                csr_num = FP_FCSR
+            elif csr_num == FP_FRM:
+                cur = s._state_csr[tid].get(FP_FCSR, 0)
+                value = (cur & ~0xE0) | ((value & 0x7) << 5)
+                csr_num = FP_FCSR
+            elif csr_num == FP_FCSR:
+                value = value & 0xFF
+            s._pending_cmt_write = (tid, csr_num, value)
+
+        s.cmt_write = CalleeIfcCL(
+            method=_cmt_write_method,
+            rdy=lambda: s._pending_cmt_write is None,
+        )
+
+        # ------------------------------------------------------------------
         # D9: physical fflags SRAM read/write ports (2R + 2W).
         # The renamable fflags register's physical storage lives here (D9-1).
         # Reads are combinational flat-index reads (phys_idx = flat - base);
@@ -301,6 +353,7 @@ class CSRFileCL(Component):
                 # R17: whole-array reset matches construct init.
                 s._state_csr = _make_csr_storage()
                 s._pending_write = None
+                s._pending_cmt_write = None
                 # D9: reset the physical fflags SRAM (arch index 0 → 0) and
                 # clear pending fflags writes (R17: match construct init).
                 s._state_fflags = _make_fflags_state()
@@ -336,6 +389,17 @@ class CSRFileCL(Component):
                         _phys_idx, _val = _pending
                         s._state_fflags[_phys_idx] = _val & 0xFF
                         s._pending_fflags_write[_w] = None
+                # ADR 0011 extension (F2.1): consume BOTH pending slots.
+                # WB's write (non-fcsr CSR completion) and Commit's write
+                # (retired fflags dest → 0x003 composite) can be buffered in
+                # the same cycle (cross-tid in MT); both land here at the
+                # same clock edge. Order is irrelevant — WB never writes the
+                # fcsr family (call site skips it) and Commit only writes
+                # 0x003, so the keys never collide.
+                if s._pending_cmt_write is not None:
+                    tid, csr_num, value = s._pending_cmt_write
+                    s._state_csr[tid][csr_num] = value
+                    s._pending_cmt_write = None
                 if s._pending_write is not None:
                     tid, csr_num, value = s._pending_write
                     s._state_csr[tid][csr_num] = value

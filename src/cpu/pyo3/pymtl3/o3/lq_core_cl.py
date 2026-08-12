@@ -2527,6 +2527,18 @@ class LQCoreCL(Component):
             # state). See pyo3-debug skill Trap #15 limitation #3.
             U(up_once_force_ack_clear) < U(up_once_l1_shift),
             U(up_once_force_ack_clear) < U(up_once_l2_shift),
+            # F3.3 (2026-08-12, grill-approved): cancel sites in up_process and
+            # up_once_load_translated (_cancel_shift_speculation) WRITE
+            # state_l1/l2_spec_shift_reg (clear valid). The shift pops
+            # READ slot[0]. Same-cycle inversion (pop before cancel) fires
+            # a stale fu_early_complete. Order the cancel sites before the
+            # pops. up_process < up_once_load_translated already, so
+            # constraining up_once_load_translated transitively covers
+            # up_process; P<L1/P<L2 explicit for documentation.
+            U(up_process) < U(up_once_l1_shift),
+            U(up_process) < U(up_once_l2_shift),
+            U(up_once_load_translated) < U(up_once_l1_shift),
+            U(up_once_load_translated) < U(up_once_l2_shift),
             # PendingVarCheckPass: missing constraint
             # rdy variants for the M<U constraints above (rdy lambda reads
             # the same pending_* fields as the method body).

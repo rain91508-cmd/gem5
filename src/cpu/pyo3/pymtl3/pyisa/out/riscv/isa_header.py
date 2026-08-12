@@ -20995,6 +20995,9 @@ class Fmadd_s(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         # IEEE-754 single-fused-rounding FMA (R2-A): exact-Fraction
         # fused value rounded once, flags NV/OF/UF/NX carried into
@@ -21065,6 +21068,9 @@ class Fmadd_d(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f64_mulAdd(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
         Fd_bits = int(_r)
@@ -21129,6 +21135,9 @@ class Fmadd_h(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f16_mulAdd(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
         Fd_bits = int(_r)
@@ -21193,6 +21202,9 @@ class Fmsub_s(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f32_mulSub(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
         Fd_bits = int(_r)
@@ -21257,6 +21269,9 @@ class Fmsub_d(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f64_mulSub(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
         Fd_bits = int(_r)
@@ -21321,6 +21336,9 @@ class Fmsub_h(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f16_mulSub(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
         Fd_bits = int(_r)
@@ -21385,6 +21403,9 @@ class Fnmsub_s(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         # FNMSUB = -(a*b) + c (single fused rounding).
         _r = f32_nmSub(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
@@ -21451,6 +21472,9 @@ class Fnmsub_d(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f64_nmSub(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
         Fd_bits = int(_r)
@@ -21515,6 +21539,9 @@ class Fnmsub_h(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f16_nmSub(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
         Fd_bits = int(_r)
@@ -21579,6 +21606,9 @@ class Fnmadd_s(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         # FNMADD = -(a*b) - c (single fused rounding).
         _r = f32_nmAdd(f32(Fs1_bits), f32(Fs2_bits), f32(Fs3_bits))
@@ -21645,6 +21675,9 @@ class Fnmadd_d(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f64_nmAdd(f64(Fs1_bits), f64(Fs2_bits), f64(Fs3_bits))
         Fd_bits = int(_r)
@@ -21709,6 +21742,9 @@ class Fnmadd_h(Instruction):
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f16_nmAdd(f16(Fs1_bits), f16(Fs2_bits), f16(Fs3_bits))
         Fd_bits = int(_r)
@@ -21771,6 +21807,9 @@ class Fadd_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         # IEEE-754 bit-level add (R2-A): result via the double
         # struct round-trip (exact for f32+f32), flags
@@ -21838,6 +21877,9 @@ class Fadd_d(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f64_add(f64(Fs1_bits), f64(Fs2_bits))
         Fd_bits = int(_r)
@@ -21899,6 +21941,9 @@ class Fadd_h(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f16_add(f16(Fs1_bits), f16(Fs2_bits))
         Fd_bits = int(_r)
@@ -21960,6 +22005,9 @@ class Fsub_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f32_sub(f32(Fs1_bits), f32(Fs2_bits))
         Fd_bits = int(_r)
@@ -22021,6 +22069,9 @@ class Fsub_d(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f64_sub(f64(Fs1_bits), f64(Fs2_bits))
         Fd_bits = int(_r)
@@ -22082,6 +22133,9 @@ class Fsub_h(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f16_sub(f16(Fs1_bits), f16(Fs2_bits))
         Fd_bits = int(_r)
@@ -22143,6 +22197,9 @@ class Fmul_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f32_mul(f32(Fs1_bits), f32(Fs2_bits))
         Fd_bits = int(_r)
@@ -22204,6 +22261,9 @@ class Fmul_d(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f64_mul(f64(Fs1_bits), f64(Fs2_bits))
         Fd_bits = int(_r)
@@ -22265,6 +22325,9 @@ class Fmul_h(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f16_mul(f16(Fs1_bits), f16(Fs2_bits))
         Fd_bits = int(_r)
@@ -22326,6 +22389,9 @@ class Fdiv_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         import math
         # IEEE-754 bit-level division: div-by-zero -> +/-Inf,
@@ -22397,6 +22463,9 @@ class Fdiv_d(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _fdiv = f64_div(f64(Fs1_bits), f64(Fs2_bits))
         Fd_bits = int(_fdiv)
@@ -22458,6 +22527,9 @@ class Fdiv_h(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _fdiv = f16_div(f16(Fs1_bits), f16(Fs2_bits))
         Fd_bits = int(_fdiv)
@@ -22519,6 +22591,9 @@ class Fsgnj_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = Fs1_bits & 0xFFFFFFFF
         fs2 = Fs2_bits & 0xFFFFFFFF
@@ -22582,6 +22657,9 @@ class Fsgnjn_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = Fs1_bits & 0xFFFFFFFF
         fs2 = Fs2_bits & 0xFFFFFFFF
@@ -22645,6 +22723,9 @@ class Fsgnjx_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = Fs1_bits & 0xFFFFFFFF
         fs2 = Fs2_bits & 0xFFFFFFFF
@@ -22708,6 +22789,9 @@ class Fsgnj_d(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = Fs1_bits
         fs2 = Fs2_bits
@@ -22769,6 +22853,9 @@ class Fsgnjn_d(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = Fs1_bits
         fs2 = Fs2_bits
@@ -22830,6 +22917,9 @@ class Fsgnjx_d(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = Fs1_bits
         fs2 = Fs2_bits
@@ -22891,6 +22981,9 @@ class Fsgnj_h(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = Fs1_bits & 0xFFFF
         fs2 = Fs2_bits & 0xFFFF
@@ -22954,6 +23047,9 @@ class Fsgnjn_h(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = Fs1_bits & 0xFFFF
         fs2 = Fs2_bits & 0xFFFF
@@ -23017,6 +23113,9 @@ class Fsgnjx_h(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = Fs1_bits & 0xFFFF
         fs2 = Fs2_bits & 0xFFFF
@@ -23080,6 +23179,9 @@ class Fmin_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         # IEEE-754 bit-level fmin (R2-B, RISC-V §8.4): one NaN
         # -> other operand's raw bits; sNaN -> NV; both zeros
@@ -23147,6 +23249,9 @@ class Fmax_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f32_max(f32(Fs1_bits), f32(Fs2_bits))
         Fd_bits = int(_r)
@@ -23208,6 +23313,9 @@ class Fminm_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -23275,6 +23383,9 @@ class Fmaxm_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -23342,6 +23453,9 @@ class Fmin_d(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f64_min(f64(Fs1_bits), f64(Fs2_bits))
         Fd_bits = int(_r)
@@ -23403,6 +23517,9 @@ class Fmax_d(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f64_max(f64(Fs1_bits), f64(Fs2_bits))
         Fd_bits = int(_r)
@@ -23464,6 +23581,9 @@ class Fminm_d(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -23531,6 +23651,9 @@ class Fmaxm_d(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -23598,6 +23721,9 @@ class Fmin_h(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f16_min(f16(Fs1_bits), f16(Fs2_bits))
         Fd_bits = int(_r)
@@ -23659,6 +23785,9 @@ class Fmax_h(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f16_max(f16(Fs1_bits), f16(Fs2_bits))
         Fd_bits = int(_r)
@@ -23720,6 +23849,9 @@ class Fminm_h(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -23787,6 +23919,9 @@ class Fmaxm_h(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -23852,6 +23987,9 @@ class Fcvt_s_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         Fd_bits = float_to_bits_cvt(fs1, 32)
@@ -23908,6 +24046,9 @@ class Fcvt_s_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         Fd_bits = float_to_bits_cvt(fs1, 32)
@@ -23964,6 +24105,9 @@ class Fround_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         import math
         fs1 = bits_to_float32(Fs1_bits)
@@ -24032,6 +24176,9 @@ class Froundnx_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         import math
         fs1 = bits_to_float32(Fs1_bits)
@@ -24100,6 +24247,9 @@ class Fcvt_d_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         Fd_bits = float_to_bits_cvt(fs1, 64)
@@ -24156,6 +24306,9 @@ class Fcvt_d_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         Fd_bits = float_to_bits_cvt(fs1, 64)
@@ -24212,6 +24365,9 @@ class Fround_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         import math
         fs1 = bits_to_float64(Fs1_bits)
@@ -24280,6 +24436,9 @@ class Froundnx_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         import math
         fs1 = bits_to_float64(Fs1_bits)
@@ -24348,6 +24507,9 @@ class Fcvt_h_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         Fd_bits = float_to_bits_cvt(fs1, 16)
@@ -24404,6 +24566,9 @@ class Fcvt_h_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         Fd_bits = float_to_bits_cvt(fs1, 16)
@@ -24460,6 +24625,9 @@ class Fround_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         import math
         fs1 = bits_to_float16(Fs1_bits)
@@ -24528,6 +24696,9 @@ class Froundnx_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         import math
         fs1 = bits_to_float16(Fs1_bits)
@@ -24596,6 +24767,9 @@ class Fsqrt_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         # IEEE-754 bit-level sqrt (R2-A): negative -> canonical NaN
         # + NV (no math.sqrt crash); NX iff rval^2 != exact.
@@ -24658,6 +24832,9 @@ class Fsqrt_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f64_sqrt(f64(Fs1_bits))
         Fd_bits = int(_r)
@@ -24716,6 +24893,9 @@ class Fsqrt_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         _r = f16_sqrt(f16(Fs1_bits))
         Fd_bits = int(_r)
@@ -24777,6 +24957,9 @@ class Fle_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -24855,6 +25038,9 @@ class Flt_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -24933,6 +25119,9 @@ class Feq_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -25013,6 +25202,9 @@ class Fleq_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -25081,6 +25273,9 @@ class Fltq_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -25149,6 +25344,9 @@ class Fle_d(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -25227,6 +25425,9 @@ class Flt_d(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -25305,6 +25506,9 @@ class Feq_d(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -25385,6 +25589,9 @@ class Fleq_d(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -25453,6 +25660,9 @@ class Fltq_d(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -25521,6 +25731,9 @@ class Fle_h(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -25599,6 +25812,9 @@ class Flt_h(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -25677,6 +25893,9 @@ class Feq_h(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -25755,6 +25974,9 @@ class Fleq_h(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -25823,6 +26045,9 @@ class Fltq_h(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -25891,6 +26116,9 @@ class Fmvp_d_x(Instruction):
         Rs1 = xc.get_int_reg(RS1(self.machInst))
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = ((Rs2 & 0xFFFFFFFF) << 32) | (Rs1 & 0xFFFFFFFF)
 
@@ -25947,6 +26175,9 @@ class Fcvt_w_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         _cvt = f_to_int_rtz(fs1, True, 32, True)
@@ -26008,6 +26239,9 @@ class Fcvt_wu_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         _cvt = f_to_int_rtz(fs1, False, 32, True)
@@ -26069,6 +26303,9 @@ class Fcvt_l_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         _cvt = f_to_int_rtz(fs1, True, 64, False)
@@ -26130,6 +26367,9 @@ class Fcvt_lu_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float32(Fs1_bits)
         _cvt = f_to_int_rtz(fs1, False, 64, False)
@@ -26191,6 +26431,9 @@ class Fcvt_w_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         _cvt = f_to_int_rtz(fs1, True, 32, True)
@@ -26252,6 +26495,9 @@ class Fcvt_wu_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         _cvt = f_to_int_rtz(fs1, False, 32, True)
@@ -26313,6 +26559,9 @@ class Fcvt_l_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         _cvt = f_to_int_rtz(fs1, True, 64, False)
@@ -26374,6 +26623,9 @@ class Fcvt_lu_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         _cvt = f_to_int_rtz(fs1, False, 64, False)
@@ -26435,6 +26687,9 @@ class Fcvtmod_w_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         _cvt = f_to_int_rtz(fs1, True, 32, True)
@@ -26496,6 +26751,9 @@ class Fcvt_w_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         _cvt = f_to_int_rtz(fs1, True, 32, True)
@@ -26557,6 +26815,9 @@ class Fcvt_wu_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         _cvt = f_to_int_rtz(fs1, False, 32, True)
@@ -26618,6 +26879,9 @@ class Fcvt_l_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         _cvt = f_to_int_rtz(fs1, True, 64, False)
@@ -26679,6 +26943,9 @@ class Fcvt_lu_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         _cvt = f_to_int_rtz(fs1, False, 64, False)
@@ -26740,6 +27007,9 @@ class Fcvt_s_w(Instruction):
         # Read source operands
         Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float32_to_bits(float(Rs1))
 
@@ -26795,6 +27065,9 @@ class Fcvt_s_wu(Instruction):
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float32_to_bits(float(Rs1 & 0xFFFFFFFF))
 
@@ -26850,6 +27123,9 @@ class Fcvt_s_l(Instruction):
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float32_to_bits(float(Rs1))
 
@@ -26905,6 +27181,9 @@ class Fcvt_s_lu(Instruction):
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float32_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
 
@@ -26960,6 +27239,9 @@ class Fcvt_d_w(Instruction):
         # Read source operands
         Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float64_to_bits(float(Rs1))
 
@@ -27015,6 +27297,9 @@ class Fcvt_d_wu(Instruction):
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float64_to_bits(float(Rs1 & 0xFFFFFFFF))
 
@@ -27070,6 +27355,9 @@ class Fcvt_d_l(Instruction):
         # Read source operands
         Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float64_to_bits(float(Rs1))
 
@@ -27125,6 +27413,9 @@ class Fcvt_d_lu(Instruction):
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float64_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
 
@@ -27180,6 +27471,9 @@ class Fcvt_h_w(Instruction):
         # Read source operands
         Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float16_to_bits(float(Rs1))
 
@@ -27235,6 +27529,9 @@ class Fcvt_h_wu(Instruction):
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float16_to_bits(float(Rs1 & 0xFFFFFFFF))
 
@@ -27290,6 +27587,9 @@ class Fcvt_h_l(Instruction):
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float16_to_bits(float(Rs1))
 
@@ -27345,6 +27645,9 @@ class Fcvt_h_lu(Instruction):
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = float16_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
 
@@ -27400,6 +27703,9 @@ class Fmv_x_w(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         result = Fs1_bits & 0xFFFFFFFF
         if (result & 0x80000000) != 0:
@@ -27461,6 +27767,9 @@ class Fclass_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         b = Fs1_bits & 0xFFFFFFFF
         sign = (b >> 31) & 1
@@ -27568,6 +27877,9 @@ class Fmv_x_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         Rd = Fs1_bits
 
@@ -27623,6 +27935,9 @@ class Fmvh_x_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         Rd = sext(Fs1_bits >> 32, 32)
 
@@ -27678,6 +27993,9 @@ class Fclass_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float64(Fs1_bits)
         b = Fs1_bits & 0xFFFFFFFFFFFFFFFF
@@ -27787,6 +28105,9 @@ class Fmv_x_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         result = Fs1_bits & 0xFFFF
         if result & 0x8000:
@@ -27848,6 +28169,9 @@ class Fclass_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         fs1 = bits_to_float16(Fs1_bits)
         b = Fs1_bits & 0xFFFF
@@ -27957,6 +28281,9 @@ class Fmv_w_x(Instruction):
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = Rs1 & 0xFFFFFFFF
 
@@ -28009,6 +28336,9 @@ class Fli_s(Instruction):
 
         # Read source operands
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         imm = [
             0xbf800000,
@@ -28131,6 +28461,9 @@ class Fmv_d_x(Instruction):
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = Rs1 & 0xFFFFFFFFFFFFFFFF
 
@@ -28183,6 +28516,9 @@ class Fli_d(Instruction):
 
         # Read source operands
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         imm = [
             0xbff0000000000000,
@@ -28305,6 +28641,9 @@ class Fmv_h_x(Instruction):
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         Fd_bits = Rs1 & 0xFFFF
 
@@ -28357,6 +28696,9 @@ class Fli_h(Instruction):
 
         # Read source operands
 
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 
         imm = [
             0xbc00,

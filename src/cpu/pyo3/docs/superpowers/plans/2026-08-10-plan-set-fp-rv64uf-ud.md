@@ -231,12 +231,20 @@ Cross-block interface change; needs an ADR.
 
 **Recommended**: IMPLEMENT. Deferring leaves fcmp/fdiv at FAIL regardless of D1+D2.
 
-## D4 — det=0 nondeterminism (load→branch race) [DEFER]
+## D4 — det=0 nondeterminism (load→branch race) [DEFER → IMPLEMENTED]
 
 Pre-existing latent race (fp-ldst FLAG). Deterministic scheduling is the
 project's official test path and is 100% green. `M(dcache_resp) < U(up_process)`
-creates a constraint cycle (TB responder). **Recommended**: file as known issue,
-do NOT fix in this task.
+creates a constraint cycle (TB responder). **Original recommendation**: file as
+known issue, do NOT fix in this task.
+
+**REVISED 2026-08-10 (user-approved): IMPLEMENTED.** The D4 fix was
+implemented and committed as `c7b5e8759f` (cancel L1/L2 shift speculation on
+load completion). Approval recorded here per the F3.2 review finding
+(`docs/reviews/review_2026-08-11-fp-isa-support.md`); the original deferral
+("do NOT fix in this task") was lifted by the user when fcmp was blocked by the
+race. Mechanism: 4 cancel sites + seqnum-payload shift-slot suppression (see
+ADR 0033 §12 Q15 amendment).
 
 ## D5 — FPU_FMVP_DX / FPU_FCVT_LD / FPU_FLI scaffolding [fold]
 

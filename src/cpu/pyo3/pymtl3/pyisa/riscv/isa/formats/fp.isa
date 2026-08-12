@@ -84,6 +84,9 @@ class %(class_name)s(Instruction):
 %(op_decl)s
         # Read source operands
 %(op_rd)s
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 %(code)s
         # Write destination operands
 %(op_wb)s
@@ -119,6 +122,9 @@ class %(class_name)s(Instruction):
 %(op_decl)s
         # Read source operands
 %(op_rd)s
+        # flags: IEEE-754 exception flags (NV/DZ/OF/UF/NX). Execute bodies may
+        # OR into `flags`; the default 0 means "no exceptions raised".
+        flags = 0
 %(code)s
         # Write destination operands
 %(op_wb)s

@@ -35,14 +35,38 @@ fp-fcmp, fp-ldst, fp-move.)**)
 
 ## Current Focus
 
-**cl_check --fv-strict cleanup COMPLETE (2026-08-11) — committed `704298a34f`.**
-Full-suite went **178 errors + 59 warnings → 0 errors + 2 warnings** (the 2
-are R33 amo_op string-token in lsq_parent/sq_store — user-declined). 4
-authorized checker fixes (is_suppressed span, cfg if/try recursion, R_FV08
-any/all, R33 dict-key) + 48/48 checker suite. 11 model problems + bpred-unit
-plan-gap (8 R26+2 R30 surfaced by cfg-recursion fix) all Class-1 proper or
-authorized-waiver. Plan-set:
-`docs/superpowers/plans/2026-08-11-plan-set-fv-strict-clean.md`.
+**FP-ISA-review follow-up fixes COMPLETE (2026-08-12).** Validated
+`docs/reviews/review_2026-08-11-fp-isa-support.md` (21/21 findings verified;
+response in `docs/reviews/response_2026-08-11-fp-isa-support.md`). User
+approved D4 implementation (F3.2 record). All 3 behavioral fixes merged into
+canonical `pymtl3/` (staged, uncommitted):
+- **F2.1** CSRFile two-writer slot race — `_pending_cmt_write` second slot +
+  `cmt_write` CalleeIfcCL (csr_file_cl.py); Commit routes `cmt_csr_write` →
+  `csr_file.cmt_write` (iew_cl.py); WB defensive rdy guard (write_back_cl.py).
+  ADR 0011 extension, grill-approved Option (b).
+- **F3.3** LQCore shift-cancel ordering — 4 `U<U` constraints
+  (up_process/up_once_load_translated < up_once_l1/l2_shift). New coverage-gap
+  test `test_lq_core_cl_f33_shift_cancel_ordering.py` activates the shift
+  machinery (cfg_L1_HIT_LAT=3) — passes on fixed, fails ~5/10 on canonical
+  (regression test). Latent race found INACTIVE in default config (L1 depth=0).
+- **F1.3** generated compare-family execute() unbound flags — `flags = 0` in
+  both fp.isa execute() templates + regen isa_header.py (+342 = 114 classes ×
+  3-line flags init). Live on simple-pipeline path, latent for CL.
+**Verification (canonical):** CSRFile 14, WriteBack 89, Commit 65, IEW 112,
+LQCore 118, LSQParent 265 — all PASS; worker ISA rv64uf/ud-p-fcmp + move PASS
+seeds 0-1, rv64ui 16-test sweep 32/32 PASS, fclass/fcvt_w 8/8 PASS.
+**Documentation (committed scope):** F2.2 (ReadOperand §1.7 + O3_Execution
+§4.1 amended), F3.1 (ADR 0033 §12 Q15 + cancel-at-completion + LQCore spec
+§3.13), F1.2 (ADRs 0036/0037/0038), F3.2 (D4 approval recorded), F4.1/F4.2
+docstrings, F2.4 port doc, F5.3 sNaN-NV open issue. Plan-set:
+`docs/superpowers/plans/2026-08-12-plan-set-fp-review-followups.md`.
+**Remaining known:** rv64mi-p-csr (pre-existing), Zfa follow-ups, F5.3 sNaN-NV,
+BGE_DEBUG kept as-is (workflow diagnostic).
+§4.1 amended), F3.1 (ADR 0033 §12 Q15 seqnum payload + cancel-at-completion +
+LQCore spec §3.13), F1.2 (ADRs 0036/0037/0038: flw NaN-box, IEEE-754 helper
+policy, FP-CSR aliasing+PRV key), F3.2 (D4 approval recorded), F4.1/F4.2
+docstrings, F2.4 port doc, F5.3 sNaN-NV open issue. Baseline green (det=1
+seed=0): uf/ud 23/23, ui 51/51, um/uc 14/14, ua 19/19, block tests 0/29-dirs.
 
 **✅ RESOLVED — rv64ui ISA Testbench integration TIMEOUT — FIXED + VERIFIED (2026-08-11).**
 Root cause (bisected, `iq_cl.py` alone): P2 `_dispatch_method` dropped the
@@ -138,7 +162,7 @@ Both are clean for the suites below.
 | rv64um-p-* (13) | 13/13 PASS | Problem 8 (M-extension). PASS det=1 + all PERM_SEED 0-9. |
 | rv64uc-p-* (1) | 1/1 PASS | Problem 9 (C-extension). **2026-08-08 regression FIXED** + **2026-08-12 deadlock FIXED** (`a4300c1878`, age-guard): rvc now PASS@877 (det=1) / @870 (det=0), 10/10 PERM_SEED. Root causes: (1) 2026-08-08 — A-extension dispatch OR'd pyisa `IsLoad`/`IsStore` class attrs into memory classification (each C-store allocated a bogus LQ entry, drained the 32-entry LQ, deadlocked); (2) 2026-08-12 — same-cycle-store `sq_head += 1` applied without store age (younger store in the forward scan → ld→addi→sd→ld circular → full-ROB deadlock), exposed by iq-stall Part C. Fixes: dispatch classifies from rename-carried flags; `sq_head += 1` only for an older store. See `docs/superpowers/plans/2026-08-08-plan-set-rvc-regression-fix.md` + `2026-08-12-plan-set-timeout-characterization.md`. |
 | rv64ua-p-* (19) | 19/19 PASS | Problem 10 (A-extension, committed `5729807d49`). AMO 18/18; **`rv64ua-p-lrsc` FIXED (2026-08-08): PASS@53,820 cyc (det=0) / @53,827 (det=1)** — was a 4-layer deadlock chain, now functionally correct. Runner `run_all_rv64ua_p.sh` raises lrsc's cap to 60000 (genuine throughput: 1024 serialized non-spec SC iterations). See the open issue + plan `2026-08-08-plan-set-lrsc-deadlock-fix.md`. |
-| rv64uf-p-* (11) | 11/11 PASS | **FP feature COMPLETE (2026-08-10).** Re-verified det=1 seed=0: all 11 PASS (fadd 616cy, fclass 549, fcmp 691, fcvt 587, fcvt_w 1075, fdiv 582, fmadd 683, fmin 757, ldst 447, move 785, recoding 501). Baseline 2026-08-09 was 0/11 (TypeError/FAIL/ERROR). |
+| rv64uf-p-* (11) | 11/11 PASS | **FP feature COMPLETE (2026-08-10).** Re-verified det=1 seed=0: all 11 PASS (fadd 616cy, fclass 549, fcmp 691, fcvt 587, fcvt_w 1075, fdiv 582, fmadd 683, fmin 757, ldst 447, move 785, recoding 501). Baseline 2026-08-09 was 0/11 (TypeError/FAIL/ERROR). D4 implementation (`c7b5e8759f`) user-approved 2026-08-12 (F3.2 record). |
 | rv64ud-p-* (12) | 12/12 PASS | **FP feature COMPLETE (2026-08-10).** Re-verified det=1 seed=0: all 12 PASS (fadd 616, fclass 521, fcmp 691, fcvt 686, fcvt_w 1198, fdiv 559, fmadd 683, fmin 757, ldst 512, move 1972, recoding 519, structural 1021). Baseline 2026-08-09 was 0/12. |
 
 ### Block-level unit tests (canonical, PYMTL3_SEED=0)
@@ -244,6 +268,13 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
 - **NEW — IEW test_fence_complete_clears_lq_sq_fence_entries pre-existing
   failure (2026-08-11):** fails identically with and without the iq-stall fix.
   Independent of the regression arc; needs its own diagnosis.
+
+- **NEW — sNaN-NV completeness for float→float fcvt (F5.3, 2026-08-12):**
+  `float_to_bits_cvt` returns the canonical qNaN for any NaN (incl. sNaN)
+  without setting NV — matches IEEE 754-2008 default NaN propagation but
+  violates RISC-V §8.4 (NV required on sNaN). 6 tests pass (they don't
+  exercise sNaN-to-float-fcvt). Tracked under the D3/R2-A sNaN-NV scope;
+  see `docs/reviews/review_2026-08-11-fp-isa-support.md` F5.3.
 
 - **RESOLVED — rv64uc-p-rvc REGRESSION (2026-08-08):** fixed in
   `dispatch_cl.py` (memory classification from rename-carried flags only;

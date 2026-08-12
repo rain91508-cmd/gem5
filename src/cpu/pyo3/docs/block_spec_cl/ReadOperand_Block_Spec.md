@@ -131,6 +131,8 @@ For CSR-dependent categories (CSR_*, SYSTEM_VSETVL, SYSTEM_PRIV), ReadOperand re
 
 > **CSR read for SYSTEM_PRIV fault detection:** the illegal-SRET fault (executing SRET in U-mode) is operand-dependent in the pyisa model — `compute()` needs `priv_mode` as an input to detect it. So ReadOperand reads `priv_mode` (and `mepc`/`sepc` for trap-target computation) via the CSR read port and packages them into `SystemPrivOperands`. The unconditional trap TYPE (ECALL/MRET/SRET/WFI) is NOT detected by `compute()` — it comes from `op_class` read by Commit from the object (pyisa ADR 0002 refines ADR 0012). Only the operand-dependent fault detection (illegal SRET) is in `compute()`'s scope.
 
+> **D9 amendment — fcsr-family CSR ops and fflags-class sources (ADR 0007):** With fflags as a renamable register class (ADR 0007, REG_CLASS_FFLAGS=7), the fcsr-family CSR ops (csr_num ∈ {0x001, 0x002, 0x003}) and flag-raising FPU opClasses get an **implicit `(FFLAGS,0)` source** injected at decode (see [decode_cl](Decode_Block_Spec.md) D9 mechanism, ADR 0007 step 1). ReadOperand therefore reads the **renamed fflags physical value** for these ops — via the CSRFile's `fflags_read` SRAM read port (2R+2W, D9-1) — and packages it as the fcsr-family CSR value (`inst.csr_val = operands[fflags_src]`, ADR 0007 step 4), NOT via `csr_read(tid, csr_num)` on the architectural CSR. All other CSRs (mepc, mstatus, etc.) are read via `csr_read` as before. The `fflags_read` port is combinational (same Execute cycle), consistent with the `csr_read` timing above.
+
 ---
 
 ## 2. Internal Data Structures

@@ -411,6 +411,12 @@ class IEWCL(Component):
         s.ro_mem.csr_read //= s.csr_file.read
         # D9: wire the ReadOperand clusters' fflags_read to the CSRFile
         # physical fflags SRAM read port 0 (2R+2W per D9-1).
+        # NOTE (F2.4): port 1 (fflags_read_1) is instantiated but currently
+        # UNUSED — all 5 clusters share port 0, which is fine in CL (a
+        # combinational read method can be called multiple times per cycle)
+        # but does not model HW read-port contention. It is a CL-only
+        # provisioning placeholder for the 2R+2W port count; RTL conversion
+        # should arbitrate the clusters across both ports.
         s.ro_int.fflags_read //= s.csr_file.fflags_read_0
         s.ro_float.fflags_read //= s.csr_file.fflags_read_0
         s.ro_branch.fflags_read //= s.csr_file.fflags_read_0
@@ -427,12 +433,16 @@ class IEWCL(Component):
 
         # --- D9: Commit → CSRFile architectural fflags write ---
         # Commit fires cmt_csr_write(tid, 0x003, dest_fflags_val) when an
-        # instruction with an fflags dest retires. Forward to CSRFile.write
-        # (the arch store). The single-pending-slot discipline (ADR 0011)
-        # holds: fcsr-family CSR ops skip WB's wb_csr_write, and non-fcsr
-        # CSR ops never retire an fflags dest, so no same-cycle collision.
+        # instruction with an fflags dest retires. Forward to CSRFile.cmt_write
+        # (the arch store) — Commit's OWN pending slot (_pending_cmt_write),
+        # NOT WriteBack's _pending_write. ADR 0011 extension (2026-08-12,
+        # F2.1): two-writer slot discipline for ADR 0007/D9's commit-time
+        # fflags write. Under the old single-slot routing a cross-tid MT cycle
+        # (tid0 non-fcsr CSR completion via wb_csr_write × tid1 fflags-dest
+        # retire via cmt_csr_write) would race ONE slot and silently lose a
+        # write. Both slots are consumed by the same CSRFile @update_ff.
         s.call_csr_write = CallerIfcCL(Type=None)
-        s.call_csr_write //= s.csr_file.write
+        s.call_csr_write //= s.csr_file.cmt_write
 
         def _cmt_csr_write_method(tid=0, csr_num=0, value=0):
             if s.call_csr_write.rdy.method is None or s.call_csr_write.rdy():
@@ -440,7 +450,7 @@ class IEWCL(Component):
 
         s.cmt_csr_write = CalleeIfcCL(
             method=_cmt_csr_write_method,
-            rdy=lambda: s.csr_file.write.rdy(),
+            rdy=lambda: s.csr_file.cmt_write.rdy(),
         )
 
         # --- ReadOperandMem → LSQ (lsq_execute_req) ---

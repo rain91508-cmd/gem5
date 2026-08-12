@@ -601,6 +601,25 @@ def up_once_dcache_resp_merge():
 
 > **Note:** the LQ entry allocated at dispatch is NOT walked back on squash — the lazy-squash model leaves it in place; the squashed-bypass path simply completes it without side effects. `fu_or_lsq_done_idx` MUST be called (gap C5) so the IQ releases the instList entry — squashed completions are not exempt. See "fu_or_lsq_done_idx at every completion" in CONTEXT.md (LSQ Round 10).
 
+### 3.13 L1/L2 Speculation Shift Registers (ADR 0033 §12 Q15/Q16, D4 amendment)
+
+> **ADR 0033 §12 (Q15/Q16), extended by the D4 fix (commit `c7b5e8759f`):** loads use two sequential **speculation stages** whose early-complete-ack timing is enforced by **shift registers** (latency-info pipelines), not a global cycle counter. The mechanism lives in ADR 0033 §12; this subsection documents its LQCore-facing surface. `cfg_L1_HIT_LAT` / `cfg_L2_HIT_LAT` are compile-time parameters (`lq_core_cl.py`).
+
+**Purpose:** a load fires `fu_early_complete` **before** its result is known (speculative wakeup), hiding the wakeup→ReadOperand latency. The shift register delays the fire by exactly `LAT - ISS_LAT` so the early-ack arrives at the consumer just as its ReadOperand phase begins.
+
+**Two stages (ADR 0033 §12):**
+- **L1 speculation** — pushed at `T_issue` with `(cluster_id, iq_local_id, seqnum)`; fires early-ack at `T_issue + L1_LAT - ISS_LAT`. If the VA probe returns L1 miss, a NACK undoes the ack.
+- **L2 speculation** — entered only after L1 NACK. Pushed at `T_tlb` (when TLB returns PA and the L2 PA read is issued); fires early-ack at `T_tlb + L2_LAT - ISS_LAT`. Sound because `L2_LAT >= L1_LAT`.
+
+**Entry payload:** `(cluster_id, iq_local_id, seqnum)` — the seqnum field (D4 amendment) enables **seqnum-mismatch suppression** at pop: the IQ compares the popped `producer_seqnum` against the entry's `seqnum` and drops the early-complete on mismatch, so a stale slot (entry already completed/squashed) cannot wake dependents.
+
+**Lifecycle:**
+- **Fire-and-release:** a slot releases when its entry pops (it has fired its early-ack). Entry lifecycle (speculative/NACKed/real-completed) is owned by LQ entry state, not the shift register.
+- **Cancel at completion (D4 amendment):** all 4 load-completion paths (split-fragment merge ×2, non-split D-Cache response, forward-hit) call `_cancel_shift_speculation(cluster_id, iq_local_id)` immediately before `lsq_execute_resp(...)`, invalidating the pending slot so a completed load cannot fire a stale early-ack. This generalizes Q16's force-ack-clear (squash path) to normal completion.
+- **Cancel at squash (Q16):** squashed loads force-ack immediately (bypassing the shift register) and mark the slot `force_success` (silent pop) — see §"Force-early-complete on squash" in ADR 0033 §12.
+
+**Constraint note:** `U(up_once_force_ack_clear) < U(up_once_l1_shift)` and `< U(up_once_l2_shift)` order the Q16 cancel before the natural pop in the same cycle (`lq_core_cl.py` add_constraints). The 4 completion-path cancels (from `up_process` / `up_once_load_translated`) rely on the seqnum suppression as defense-in-depth for any same-cycle cancel/pop race.
+
 ---
 
 ## 4. Timing

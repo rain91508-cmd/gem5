@@ -719,11 +719,24 @@ class WriteBackCL(Component):
                         # from 2 args (csr_num, value) to 3 args (tid, csr_num,
                         # value) to support per-thread CSR state in CSRFileCL.
                         if not _is_fcsr_family:
-                            s.wb_csr_write(
-                                bundle.tid,
-                                bundle.wbinfo.csr_num,
-                                bundle.wbinfo.new_csr_val,
-                            )
+                            # Defensive rdy guard (ADR 0011 extension,
+                            # F2.1): never overwrite an occupied
+                            # _pending_write slot. The single-slot ADR 0011
+                            # rationale (CSR ops serialize, one in flight)
+                            # makes this unreachable in the current
+                            # MaxThreads=1 config; the guard hardens the
+                            # call site so a slot race (e.g. cross-tid MT)
+                            # degrades to a skipped write, not a silent
+                            # overwrite of an already-buffered write.
+                            if (
+                                s.wb_csr_write.rdy.method is None
+                                or s.wb_csr_write.rdy()
+                            ):
+                                s.wb_csr_write(
+                                    bundle.tid,
+                                    bundle.wbinfo.csr_num,
+                                    bundle.wbinfo.new_csr_val,
+                                )
                     if bundle.branch_mispredict:
                         # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL
                         # removed — IEWCL (merged IEWControl) consumes via the
