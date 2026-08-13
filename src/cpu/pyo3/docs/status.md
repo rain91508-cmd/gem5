@@ -6,12 +6,13 @@
 
 ---
 
-Last updated: 2026-08-13 (session: **rv64uz 62/63 PASS — pyisa fixes + f16
-RNE + SMC coherence, committed `9b9ca838c3`.** Two-phase arc: 6 analyzers →
-plan-set + ADR 0011 → 3 implementers + 2 plan-gap revisions → 47/47 canonical
-verified. All rv64uz* physical suites green; next is privileged rv64mi/
-rv64si/system + -v- variants. Full board green as of the 2026-08-11/12 arcs
-below.)
+Last updated: 2026-08-13 (session: **rv64mi 16/17 + rv64si 5/7 PASS —
+trap/privilege arc, committed `8ce8f595ad`.** 6 analyzers + MRET double-squash
+→ plan-set + 4 grill decisions → 7 implementers → merge → verified 67 PASS /
+2 expected-FAIL (Sv39 VM) / 1 expected-TIMEOUT (SSIP interrupt). Known
+remaining: rv64mi-p-illegal SSIP delivery; rv64si dirty/icache-alias. Prior
+arcs: rv64uz `9b9ca838c3`, rv64mi-csr `16a4d2ec8a`. Full board green as of
+the 2026-08-11/12 arcs below.)
 2026-08-11 (session: **ALL 45 BLOCK-TEST FAILURES + ma_data
 FIXED — block tests 100% green; rv64ui 51/51.**) Commit `658e19ed4d`
 (cpu: fix block-test failures + ma_data). 27 stale-test fixes (P1 D4 3-tuple,
@@ -40,6 +41,20 @@ task's "fdiv has div-by-zero case" assumption FALSE. Waiting on fp-ifc,
 fp-fcmp, fp-ldst, fp-move.)**)
 
 ## Current Focus
+
+**rv64mi 16/17 + rv64si 5/7 PASS — privileged arc COMPLETE + committed
+`8ce8f595ad` (2026-08-13).** Two-phase arc (plan-set
+`docs/superpowers/plans/2026-08-13-plan-set-rv64mi-si-trap-privilege.md`) for
+the rv64mi/rv64si trap/privilege failures: 6 analyzers + MRET double-squash
+analyzer, 3 grill decisions (full MCONTROL, defer Sv39 VM, fetch-misalign
+trap) + MRET trap-only. **Verified 67 PASS / 2 expected-FAIL (dirty/
+icache-alias, Sv39 VM deferred) / 1 expected-TIMEOUT (illegal SSIP interrupt
+gap) / 0 ERROR on canonical.** Fixes: MCONTROL breakpoints, misa.C WARL +
+fetch-misalign trap, IllegalInstFault fault-flags + dispatch re-decode guard +
+MRET trap-only (double-squash double-free), sstatus↔mstatus alias, sepc
+0x141 + medeleg + WFI no-op, sfence_vma no-op. Remaining known gaps:
+`rv64mi-p-illegal` needs SSIP interrupt delivery (vectored-interrupts test);
+`rv64si-p-dirty`/`-icache-alias` need Sv39 VM. Prior: rv64uz `9b9ca838c3`.
 
 **rv64uz suite 62/63 PASS — arc COMPLETE + committed `9b9ca838c3` (2026-08-13).**
 Two-phase analyze→grill→implement for the 27 remaining rv64u*-p-* failures +
@@ -171,6 +186,8 @@ Both are clean for the suites below.
 | rv64uf-p-* (11) | 11/11 PASS | **FP feature COMPLETE (2026-08-10).** Re-verified det=1 seed=0: all 11 PASS (fadd 616cy, fclass 549, fcmp 691, fcvt 587, fcvt_w 1075, fdiv 582, fmadd 683, fmin 757, ldst 447, move 785, recoding 501). Baseline 2026-08-09 was 0/11 (TypeError/FAIL/ERROR). D4 implementation (`c7b5e8759f`) user-approved 2026-08-12 (F3.2 record). |
 | rv64ud-p-* (12) | 12/12 PASS | **FP feature COMPLETE (2026-08-10).** Re-verified det=1 seed=0: all 12 PASS (fadd 616, fclass 521, fcmp 691, fcvt 686, fcvt_w 1198, fdiv 559, fmadd 683, fmin 757, ldst 512, move 1972, recoding 519, structural 1021). Baseline 2026-08-09 was 0/12. |
 | rv64uz-p-* (62) | 62/62 PASS | **Z-suite COMPLETE (2026-08-13, commit `9b9ca838c3`).** All rv64uz* physical suites green (zba 8, zbb 24, zbc 3, zbkb 4, zbkx 2, zbs 8, zfh 11, zicond 2) + ziccid. Baseline 2026-08-13 was 36/63. Root causes all pyisa (gen/body fixes, f16 RNE) + SMC coherence. Excluded: ziccid -v- variant. |
+| rv64mi-p-* (17) | 16/17 PASS | **Trap/privilege COMPLETE (2026-08-13, commit `8ce8f595ad`).** breakpoint (MCONTROL), ma_fetch (misa WARL + fetch-misalign trap), csr, all misaligned, pmpaddr, zicntr, instret_overflow etc PASS. `illegal` = TIMEOUT-at-vectored-interrupt (SSIP delivery gap, separate). |
+| rv64si-p-* (7) | 5/7 PASS | **Trap/privilege COMPLETE (2026-08-13, commit `8ce8f595ad`).** csr (sstatus alias + sepc), sbreak/scall/wfi (medeleg + trap-return), ma_fetch PASS. `dirty`/`icache-alias` = known-unsupported (need Sv39 VM, deferred). |
 
 ### Block-level unit tests (canonical, PYMTL3_SEED=0)
 
@@ -293,6 +310,12 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
 
 ## Open Issues / TODOs
 
+- **[OPEN] — rv64mi-p-illegal TIMEOUT-at-vectored-interrupt (2026-08-13):** the
+  test's `test_vectored_interrupts` sets `mip.SSIP`+`mie.SSIP`, enables MIE,
+  and spins on `j 0` waiting for the vectored SSIP interrupt. The model has no
+  **interrupt source wired** (Commit `_state_interrupt` never populated; no
+  mip→interrupt delivery). Fixing it (SSIP/global-interrupt delivery to the
+  trap path) is a separate mechanism; until then `rv64mi-p-illegal` TIMEOUTs.
 - **RESOLVED — rv64ui ISA Testbench integration TIMEOUT (2026-08-11):** caused
   by the P2 `iq_cl.py` rewrite dropping the `-1 → Int` cluster normalization
   (`iq_dispatch_fanout[-1]` aliased the MEM IQ → mem-IQ entry leaked →

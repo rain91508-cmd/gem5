@@ -260,6 +260,28 @@ Pre-decoder for instruction size and type extraction. For RISC-V, supports both 
 
 > **Note:** Register index fields (`num_src_regs`, `num_dest_regs`, `src_reg_idx[]`, `dest_reg_idx[]`), `op_class`, and `is_nop` are NOT produced by Fetch. These are decoded in the Decode stage.
 
+> **GRILL DECISION 3 (2026-08-13, plan-set mi-mafetch) — IALIGN-dependent instruction size:**
+> The base spec assumed RVC-always-on: a fetch at any even PC decodes a 2-byte
+> instruction when bits[1:0] != 0b11. With the instruction-fetch-misalignment
+> trap, the effective `minInstSize` and the legal fetch alignment depend on
+> `misa.C` (bit 2 of misa, read from the CSRFile each cycle as `pt_misa_c`):
+>
+> - `misa.C == 1` (IALIGN=16, RVC enabled): a 2-mod-4 PC decodes a legal 2-byte
+>   (compressed) instruction, and 4-byte instructions may start at any even PC.
+>   `minInstSize = 2`.
+> - `misa.C == 0` (IALIGN=32, RVC disabled): only 4-aligned PCs are fetchable.
+>   A fetch to a 2-mod-4 PC is the **instruction-address-misaligned fault**
+>   (mcause=0, `FAULT_TYPE_MISALIGNED_FETCH`), raised as a fault DynInst at the
+>   misaligned PC instead of decoding 2 bytes. `minInstSize = 4`.
+>
+> The branch-target variant is raised at the FUPool when a control-flow
+> instruction resolves to a 2-mod-4 target while `misa.C == 0` (mepc = the
+> branch PC, mtval = the misaligned target — Spike gold trace epc=0x80000270,
+> tval=0x80000276); the fetch-side IALIGN check catches sequential/redirected
+> fetches that reach the misaligned PC before the branch's fault squashes.
+> `minInstSize`/`maxInstSize` (`_has_enough_data`, §9 parameters) therefore
+> become `misa.C`-dependent: `minInstSize = 2 if misa.C else 4`.
+
 ### 2.6 I-Cache Outstanding Request Mechanism
 
 Fetch supports multiple outstanding I-cache requests per thread with out-of-order responses, managed by a shared modified linked-buffer StorageManager. All threads share a common SRAM pool with per-thread linked lists (same soft quota pattern as FTQ). The linked buffer uses `txn_id` as the link index (globally unique across all threads) and supports two-phase allocation (request → response), bypass to shadow fetchBuf, and O(1) squash with background cleanup.
@@ -1187,7 +1209,7 @@ Thread activation: `clearStates(tid)` resets per-thread state, sets `fetchStatus
 | `fetchPolicy` | RoundRobin | SMT arbitration policy |
 | `maxFTPerCycle` | 4 | Max FTQ entries consumed per cycle |
 | `maxTakenPredPerCycle` | 1 | Max taken predictions consumed per cycle |
-| `minInstSize` | 2 | Minimum instruction byte size (2 for RVC, 4 for base RISC-V) |
+| `minInstSize` | 2 | Minimum instruction byte size (2 for RVC, 4 for base RISC-V). **GRILL DECISION 3 (2026-08-13):** becomes misa.C-dependent — `2 if misa.C else 4` (IALIGN=16 vs 32); the IALIGN=32 case also raises the instruction-address-misaligned fault on a 2-mod-4 fetch |
 | `maxInstSize` | 4 | Maximum instruction byte size |
 | `cacheBlkSize` | 64 | I-cache block size in bytes |
 | `maxOutstandingIcacheReqs` | 4 | Max outstanding I-cache requests per thread (soft quota in shared linked buffer) |

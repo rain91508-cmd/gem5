@@ -9,6 +9,25 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-13: **rv64mi 16/17 + rv64si 5/7 PASS — trap/privilege arc
+  (commit `8ce8f595ad`).** Plan-set `2026-08-13-plan-set-rv64mi-si-trap-
+  privilege.md`: 6 analyzers (mi-breakpoint/mi-mafetch/mi-illegal/si-csr/
+  si-trapreturn/si-privilege) + MRET double-squash analyzer. Grill decisions:
+  (1) full MCONTROL breakpoints, (2) defer Sv39 VM (dirty/icache-alias
+  known-unsupported), (3) include fetch-misalign trap, (5) MRET trap-only.
+  Fixes: trigger CSRs + trigger matching (mcause=3); misa.C WARL + mepc[1]
+  mask + FAULT_TYPE_MISALIGNED_FETCH (IALIGN=32) + MISA_DEFAULT C-bit;
+  FUPool IllegalInstFault try/except + dispatch re-decode guard + MRET
+  double-squash (drop branch_taken, gate mispredict on fault_detect);
+  sstatus↔mstatus alias; sepc 0x141 + medeleg + WFI no-op; sfence_vma/
+  hfence_vvma/gvma no-op. Files: fu_pool_cl, csr_file_cl, dispatch_cl,
+  fetch_cl, per_thread_fetch_cl, read_operand_base_cl, iew_cl, riscv_isa,
+  phase_executor, standard.isa, decoder.isa, o3_core_bare_metal_tb_cl.
+  Verified 67 PASS / 2 expected-FAIL / 1 expected-TIMEOUT / 0 ERROR. Prior
+  regression sweep after `9b9ca838c3`: 1090 PASS + 10 benign lrsc TIMEOUTs,
+  identical to baseline. Known remaining: rv64mi-p-illegal SSIP interrupt
+  delivery; rv64si dirty/icache-alias Sv39 VM.
+
 - 2026-08-13: **rv64uz suite 62/63 PASS — pyisa fixes + f16 RNE + SMC
   coherence (commit `9b9ca838c3`).** Two-phase analyze→grill→implement arc for
   the 27 remaining rv64u*-p-* failures + 1 TIMEOUT. 6 analyzers → plan-set
