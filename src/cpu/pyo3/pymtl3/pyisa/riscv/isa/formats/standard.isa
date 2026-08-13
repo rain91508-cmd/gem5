@@ -641,11 +641,15 @@ def format SystemOp(code, *opt_flags) {{
     is_trap = name in trap_names
     # Return-from-trap instructions (MRET/SRET/MNRET) are NOT faults —
     # they redirect to mepc/sepc as unconditional branches. Only real traps
-    # (ECALL/EBREAK/WFI) set fault_detect=True so Commit can redirect to mtvec.
+    # (ECALL/EBREAK) set fault_detect=True so Commit can redirect to mtvec.
+    # WFI is excluded from the fault-marking branch: it is a no-op that
+    # retires at PC+4 (RISC-V priv §3.2.1 — WFI does not trap unless an
+    # interrupt is actually taken; the rv64si-p-wfi test verifies it does
+    # not halt the hart). Plan-set Problem 5 facet C.
     return_names = {'mret', 'sret', 'mnret'}
     is_return = name in return_names
-    if is_trap and not is_return:
-        # Real traps (ECALL/EBREAK/WFI): set fault_detect so Commit
+    if is_trap and not is_return and name != 'wfi':
+        # Real traps (ECALL/EBREAK): set fault_detect so Commit
         # redirects to mtvec. trap_detect/trap_type kept for legacy compat.
         post = (
             '        _result.trap_detect = trap_detect\n'

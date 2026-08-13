@@ -9039,7 +9039,7 @@ decode QUADRANT default Unknown::unknown() {
                     }
                     0x9: sfence_vma({{
                         # SFENCE.VMA - memory fence for VM (simplified)
-                        xc.do_fence(0xF, 0xF, 0)
+                        pass
                     }}, IsNonSpeculative, IsSerializeAfter, No_OpClass);
 
                     0xb: sinval_vvma({{
@@ -9061,7 +9061,7 @@ decode QUADRANT default Unknown::unknown() {
 
                      0x11: hfence_vvma({{
                         # HFENCE.VVMA - hypervisor fence (simplified)
-                        xc.do_fence(0xF, 0xF, 0)
+                        pass
                     }}, IsNonSpeculative, IsSerializeAfter, No_OpClass);
 
                     0x13: hinval_vvma({{
@@ -9090,23 +9090,6 @@ decode QUADRANT default Unknown::unknown() {
                         0x0: hfence_gvma({{
                             # HFENCE.GVMA - Hypervisor Fence Guest Virtual Memory Attribute
                             # Simplified for Python backend (no MMU demapPage)
-                            pm = xc.readMiscReg(MISCREG_PRV)
-                            status = xc.readMiscReg(MISCREG_STATUS)
-                            misa = xc.readMiscReg(MISCREG_ISA)
-
-                            # Check RVH bit (bit 7) in MISA
-                            if not (misa & (1 << 7)):
-                                raise IllegalInstFault(
-                                                "hfence needs RVH",
-                                                self.machInst)
-                            # Check TVM bit (bit 20) in STATUS
-                            tvm = (status >> 20) & 0x1
-                            if pm < PRV_S or (pm == PRV_S and tvm == 1):
-                                raise IllegalInstFault(
-                                            "hfence in U or TVM on",
-                                            self.machInst)
-                            # MMU demapPage not available in Python backend
-                            # xc.tcBase().getMMUPtr().demapPage(Rs1, Rs2)
                             pass  # Fence operation is implicit
 
                         }}, IsNonSpeculative, IsSerializeAfter, No_OpClass);

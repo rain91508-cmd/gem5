@@ -409,6 +409,15 @@ class IEWCL(Component):
         s.ro_branch.csr_read //= s.csr_file.read
         s.ro_vector.csr_read //= s.csr_file.read
         s.ro_mem.csr_read //= s.csr_file.read
+        # plan-set Problem 1 (GRILL DECISION 1): wire the ReadOperand
+        # clusters' read_triggers to CSRFile.read_triggers. Combinational
+        # read of the full MCONTROL trigger snapshot (tdata1/2/3 per slot),
+        # stamped on each instruction for FUPool execute-time matching.
+        s.ro_int.read_triggers //= s.csr_file.read_triggers
+        s.ro_float.read_triggers //= s.csr_file.read_triggers
+        s.ro_branch.read_triggers //= s.csr_file.read_triggers
+        s.ro_vector.read_triggers //= s.csr_file.read_triggers
+        s.ro_mem.read_triggers //= s.csr_file.read_triggers
         # D9: wire the ReadOperand clusters' fflags_read to the CSRFile
         # physical fflags SRAM read port 0 (2R+2W per D9-1).
         # NOTE (F2.4): port 1 (fflags_read_1) is instantiated but currently

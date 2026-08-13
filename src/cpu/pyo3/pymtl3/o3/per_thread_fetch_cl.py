@@ -43,6 +43,7 @@ _pyisa_dir = os.path.join(os.path.dirname(__file__), "..", "pyisa", "out")
 if _pyisa_dir not in sys.path:
     sys.path.insert(0, _pyisa_dir)
 
+from pyisa.riscv.riscv_isa import RiscvISA
 from pyisa.riscv.runtime import BranchFlags
 from riscv.decoder import Decoder as RiscvDecoder
 from riscv.decoder import (
@@ -1001,6 +1002,34 @@ class PerThreadFetchCL(Component):
             # Keep the state offset in sync so _prepare_merge() (which reads
             # s._pending_fetch_offset) sees the current byte position.
             s._pending_fetch_offset = byte_off
+
+            # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: IALIGN=32
+            # fetch check. When misa.C == 0 (RVC disabled, IALIGN=32), a
+            # fetch to a 2-mod-4 PC is the instruction-address-misaligned
+            # fault (mcause=0) — the model must NOT decode a 2-byte
+            # instruction there (Fetch_Block_Spec §2.5 minInstSize now
+            # depends on misa.C). Inject a fault DynInst at the misaligned
+            # PC. The branch-target variant is raised at the FUPool (mepc =
+            # branch PC); this check catches sequential/redirected fetches
+            # that REACH the misaligned PC before the branch's fault squashes.
+            # The fault DynInst flows through the existing fd_inst_fault path
+            # (fd_inst_fault != 0 prevents True-NOP elimination). tick_req.
+            # pt_misa_c is fed by FetchCL from the CSRFile (default 1 = C set).
+            if (current_pc & 0x3) == 0x2 and getattr(
+                tick_req, "pt_misa_c", 1
+            ) == 0:
+                s.build_inst(
+                    pc=current_pc,
+                    next_pc=current_pc + 4,
+                    fault=RiscvISA.FAULT_TYPE_MISALIGNED_FETCH,
+                    ftq_is_branch=s._pending_ftq_is_branch,
+                    ftq_predicted_taken=s._pending_ftq_predicted_taken,
+                    ftq_pred_target=s._pending_ftq_pred_target,
+                )
+                insts_fetched += 1
+                s._pending_resp.pt_activity = True
+                current_pc = current_pc + 4
+                break
             hw = (s._pending_fetch_buf[active] >> (byte_off * 8)) & 0xFFFF
             inst_size = 2 if (hw & 0x3) != 0x3 else 4
             remaining = s._cfg_cache_blk_size - byte_off

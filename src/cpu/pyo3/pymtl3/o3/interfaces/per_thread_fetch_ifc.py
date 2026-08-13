@@ -40,6 +40,12 @@ class PerThreadFetchTickReq:
     pt_ftq_bb_idx: int = 0
     pt_ftq_pred_target: int = 0
     pt_issue_pipelined_ifetch: bool = False
+    # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: misa.C (bit 2 of
+    # misa 0x301), read from the CSRFile by FetchCL each cycle. 1 = RVC
+    # enabled (IALIGN=16, 2-byte fetch legal at any even PC); 0 = IALIGN=32
+    # (a fetch to a 2-mod-4 PC is the instruction-address-misaligned fault).
+    # Default 1 (C set) so unwired/block-test contexts keep RVC-always-on.
+    pt_misa_c: int = 1
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -55,6 +61,7 @@ class PerThreadFetchTickReq:
             "pt_ftq_bb_idx": _u8(self.pt_ftq_bb_idx),
             "pt_ftq_pred_target": _u64(self.pt_ftq_pred_target),
             "pt_issue_pipelined_ifetch": bool(self.pt_issue_pipelined_ifetch),
+            "pt_misa_c": bool(self.pt_misa_c),
         }
 
     @classmethod
@@ -74,6 +81,7 @@ class PerThreadFetchTickReq:
             pt_issue_pipelined_ifetch=d.get(
                 "pt_issue_pipelined_ifetch", False
             ),
+            pt_misa_c=d.get("pt_misa_c", 1),
         )
 
 
@@ -95,7 +103,9 @@ class PerThreadFetchCtrlReq:
     Tagged command for control operations (interrupt, trap, quiesce, etc.).
     """
 
-    cmd: str = ""  # "set_interrupt", "set_trap", "wake_quiesce", "clear_states", "reset_stage"
+    cmd: str = (
+        ""  # "set_interrupt", "set_trap", "wake_quiesce", "clear_states", "reset_stage"
+    )
     val: bool = False  # for set_interrupt/set_trap
 
 
@@ -205,7 +215,9 @@ class PerThreadFetchTickResp:
             pt_bac_resteer_req_valid=d.get("pt_bac_resteer_req_valid", False),
             pt_bac_resteer_req_pc=d.get("pt_bac_resteer_req_pc", 0),
             pt_ftq_pop_req=d.get("pt_ftq_pop_req", False),
-            pt_ftq_clear_head_history=d.get("pt_ftq_clear_head_history", False),
+            pt_ftq_clear_head_history=d.get(
+                "pt_ftq_clear_head_history", False
+            ),
             pt_dyninsts=[
                 DynInstFetchDecode.from_dict(inst)
                 for inst in d.get("pt_dyninsts", [])

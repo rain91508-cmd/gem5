@@ -21,6 +21,7 @@ if _pymtl3_dir not in sys.path:
 from o3.csr_file_cl import MISCREG_PRV_KEY
 from o3.o3_core_cl import O3CoreCL
 from o3.params import O3Params as P
+from pyisa.riscv.riscv_isa import RiscvISA
 from pymtl3 import (
     CalleeIfcCL,
     CallerIfcCL,
@@ -522,14 +523,59 @@ class O3CoreBareMetalTbCL(Component):
             mstatus_csr = 0x300  # standard RISC-V mstatus
             mepc_csr = 0x341  # standard RISC-V mepc
             mcause_csr = 0x342  # standard RISC-V mcause
+            mtval_csr = 0x343  # standard RISC-V mtval
             mtvec_csr = 0x305  # standard RISC-V mtvec
+            stvec_csr = 0x105  # standard RISC-V stvec
+            sepc_csr = 0x141  # standard RISC-V sepc
+            scause_csr = 0x142  # standard RISC-V scause
+            medeleg_csr = 0x302  # standard RISC-V medeleg
             # ADR 0038 relocated MISCREG_PRV from key 1 (fflags collision) to
             # MISCREG_PRV_KEY = 0x80000001 — stale key 1 read fflags (0x001).
             prv_key = MISCREG_PRV_KEY
             if fc > 0:
                 # Exception (ecall, ebreak, illegal instruction, etc.)
                 current_prv = csr._state_csr[tid].get(prv_key, 3)
-                csr._state_csr[tid][mcause_csr] = fc
+                # medeleg delegation (plan-set Problem 5 facet B): if the
+                # exception is delegable (medeleg bit for fc set) and the trap
+                # was taken from S/U mode (never from M), take the trap in
+                # S-mode: scause=fc, sepc=fault_pc, sstatus.SPP=current_prv,
+                # PRV stays S, redirect to stvec. Otherwise fall through to
+                # the M-mode trap path below.
+                if (
+                    current_prv != 3
+                    and (csr._state_csr[tid].get(medeleg_csr, 0) >> fc) & 1
+                ):
+                    csr._state_csr[tid][scause_csr] = fc
+                    csr._state_csr[tid][sepc_csr] = fault_pc
+                    mstatus = csr._state_csr[tid].get(mstatus_csr, 0)
+                    mstatus = (mstatus & ~(0x3 << 8)) | (
+                        (current_prv & 0x3) << 8
+                    )  # SPP = current_prv
+                    # Direct dict write bypasses CSRFileCL._write_method, so
+                    # apply the same UXL/SXL WARL preservation here
+                    # (RISC-V §3.1.6.1).
+                    mstatus = (mstatus & ~0xA00000000) | (
+                        csr._state_csr[tid].get(mstatus_csr, 0) & 0xA00000000
+                    )
+                    csr._state_csr[tid][mstatus_csr] = mstatus
+                    csr._state_csr[tid][prv_key] = 1  # keep PRV at S
+                    # Return stvec so Commit redirects to the S-mode trap
+                    # vector (falls back to 0x80000004 if stvec was never
+                    # written).
+                    return csr._state_csr[tid].get(stvec_csr, 0x80000004)
+                # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: the
+                # instruction-address-misaligned fault uses the non-zero
+                # sentinel FAULT_TYPE_MISALIGNED_FETCH (0x100) as fault_code
+                # to route as an exception (fault_code==0 ⇔ return-from-trap),
+                # but mcause must be CAUSE_MISALIGNED_FETCH == 0. Map the
+                # sentinel back to mcause=0 here. mtval = the misaligned fetch
+                # target (fault_addr), matching Spike tval.
+                if fc == RiscvISA.FAULT_TYPE_MISALIGNED_FETCH:
+                    csr._state_csr[tid][mcause_csr] = 0
+                    if fault_info.fault_addr != 0:
+                        csr._state_csr[tid][mtval_csr] = fault_info.fault_addr
+                else:
+                    csr._state_csr[tid][mcause_csr] = fc
                 csr._state_csr[tid][mepc_csr] = fault_pc
                 csr._state_csr[tid][prv_key] = 3  # Enter M-mode
                 mstatus = csr._state_csr[tid].get(mstatus_csr, 0)

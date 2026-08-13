@@ -29,6 +29,7 @@ cl_checker --fv-strict compliance:
 import os
 import sys
 from enum import Enum
+from types import SimpleNamespace
 
 # DEBUG: verify env var is loaded
 if os.environ.get("BGE_DEBUG"):
@@ -42,6 +43,8 @@ if _pymtl3_dir not in sys.path:
 _pyisa_dir = os.path.join(_pymtl3_dir, "pyisa")
 if _pyisa_dir not in sys.path:
     sys.path.insert(0, _pyisa_dir)
+
+from pyisa.riscv.fp import FPUStatus
 
 # D4: Module-level imports for per-category Operands dataclasses
 from pyisa.riscv.phase_dataclasses import (
@@ -84,8 +87,8 @@ from pyisa.riscv.phase_dataclasses import (
     VecScalarMoveOperands,
     VecWholeRegMoveOperands,
 )
-from pyisa.riscv.fp import FPUStatus
 from pyisa.riscv.riscv_isa import RiscvISA
+from pyisa.riscv.runtime import IllegalInstFault
 from pymtl3 import (
     CalleeIfcCL,
     CallerIfcCL,
@@ -96,6 +99,10 @@ from pymtl3 import (
     update_once,
 )
 
+from .csr_file_cl import (
+    TRIGGER_TYPE_MCONTROL,
+    TRIGGER_TYPE_MCONTROL6,
+)
 from .interfaces.fu_alloc_ifc import (
     FUAllocReq,
     FUAllocResp,
@@ -118,6 +125,66 @@ class Cluster(Enum):
     BRANCH = "branch"
     VECTOR = "vector"
     MEM = "mem"
+
+
+def _trigger_match_fault(inst, eff_addr, uop_type):
+    """Return mcause for a matched MCONTROL trigger, else 0.
+
+    plan-set Problem 1 (GRILL DECISION 1): full MCONTROL hardware
+    breakpoints. Called at FUPool execute time with the trigger snapshot
+    that ReadOperandCL stamped on the instruction (inst.trigger_snapshot,
+    from CSRFileCL.read_triggers — committed trigger state, so a trigger
+    armed by a prior CSR write is always visible to younger instructions
+    re-executed after the write's serialize-after squash).
+
+    Semantics (Spike triggers.cc / debug_defines.h):
+      - tdata1.type ∈ {2 (MCONTROL), 6 (MCONTROL6)}: active trigger.
+      - action == 0 (breakpoint): the only action that raises a trap in
+        M-mode (action=1 debug-mode needs dmode).
+      - Mode enable: trigger's m/s/u bit must match the current priv.
+      - execute trigger matches the instruction FETCH address (inst.pc);
+        load/store triggers match the LSU effective address (eff_addr),
+        gated by the mem uop type (LDA/AMO → load; STA/SC → store).
+
+    Returns RiscvISA.FAULT_TYPE_BREAKPOINT (3) on match, else 0.
+    """
+    snapshot = getattr(inst, "trigger_snapshot", None)
+    if not snapshot:
+        return 0
+    priv = getattr(inst, "priv_mode", RiscvISA.PRV_M)
+    pc = getattr(inst, "pc", 0)
+    op = None
+    if uop_type is not None:
+        if uop_type in (MemUopType.LDA, MemUopType.AMO):
+            op = "load"
+        elif uop_type in (MemUopType.STA, MemUopType.SC):
+            op = "store"
+    for slot in snapshot:
+        tdata1 = slot.get("tdata1", 0)
+        t = (tdata1 >> 60) & 0xF
+        if t not in (TRIGGER_TYPE_MCONTROL, TRIGGER_TYPE_MCONTROL6):
+            continue
+        # Mode enable check (m/s/u bits at 6/4/3).
+        if priv == RiscvISA.PRV_U and not ((tdata1 >> 3) & 1):
+            continue
+        if priv == RiscvISA.PRV_S and not ((tdata1 >> 4) & 1):
+            continue
+        if priv == RiscvISA.PRV_M and not ((tdata1 >> 6) & 1):
+            continue
+        # Only action=breakpoint raises an M-mode trap.
+        if ((tdata1 >> 12) & 0xF) != 0:
+            continue
+        execute = (tdata1 >> 2) & 1
+        store = (tdata1 >> 1) & 1
+        load = tdata1 & 1
+        tdata2 = slot.get("tdata2", 0)
+        if execute and pc == tdata2:
+            return RiscvISA.FAULT_TYPE_BREAKPOINT
+        if op == "load" and load and eff_addr == tdata2:
+            return RiscvISA.FAULT_TYPE_BREAKPOINT
+        if op == "store" and store and eff_addr == tdata2:
+            return RiscvISA.FAULT_TYPE_BREAKPOINT
+    return 0
 
 
 def _fsgnj_spec_check(inst_name, fs1_bits, fs2_bits, actual_fd):
@@ -697,10 +764,44 @@ class FUPoolCL(Component):
 
                 # Normal path: call inst.compute(operands) + extract_results
                 # D4: _build_operands handles all ~18 non-Mem categories
-                # D3: no try/except — unhandled paths fail hard
+                # D3: compute() may raise IllegalInstFault (reserved encodings)
+                # — caught below and converted to a fault-flags result
                 if req.inst is not None and hasattr(req.inst, "compute"):
                     operands = _build_operands(req.inst, req.operands_data)
-                    result = req.inst.compute(operands)
+                    # Plan-set Problem 3 (mi-illegal): some reserved encodings
+                    # (e.g. the all-zeros c.unimp pattern at bad2/bad5/bad8,
+                    # which decodes to C_addi4spn) raise IllegalInstFault from
+                    # compute() as a Python exception. The model's illegal-trap
+                    # convention is fault-flags-on-result (FUPool §2.4 / ADR
+                    # 0012 + pyisa ADR 0002), so convert the exception into a
+                    # duck-typed fault result and fall through to the existing
+                    # FS=off / CSR-legality blocks and extract_results unchanged.
+                    # The fault then propagates FUPool → WriteBack wb_fault →
+                    # ROB FaultInfo(2) → Commit trap (mcause=2, mepc = illegal
+                    # inst's PC, redirect to mtvec); the trap squash retires
+                    # younger insts (incl. the phantom 2-byte 0x0000 the
+                    # frontend also fetched).
+                    try:
+                        result = req.inst.compute(operands)
+                    except IllegalInstFault as _iif:
+                        # Duck-typed fault result: every attr the per-category
+                        # extractors read directly (no getattr fallback):
+                        # result_0/result_1 (ALU/CSR/ZCMP), new_npc/branch_taken
+                        # (BRANCH/JUMP/SYSTEM_PRIV), new_csr_val (CSR),
+                        # trap_detect/trap_cause (SYSTEM_PRIV), eff_addr/flags.
+                        result = SimpleNamespace(
+                            fault_detect=True,
+                            fault_type=RiscvISA.FAULT_TYPE_ILLEGAL_INSTRUCTION,
+                            result_0=0,
+                            result_1=0,
+                            eff_addr=0,
+                            new_npc=0,
+                            branch_taken=False,
+                            new_csr_val=0,
+                            trap_detect=False,
+                            trap_cause=0,
+                            flags=0,
+                        )
 
                     # BGE_DEBUG: fsgnj-family spec check (RISC-V §8.4).
                     if os.environ.get("BGE_DEBUG"):
@@ -731,8 +832,7 @@ class FUPoolCL(Component):
                         getattr(req.inst, "IsFloating", False)
                         and hasattr(result, "fault_detect")
                         and hasattr(result, "fault_type")
-                        and getattr(req.inst, "mstatus_fs", 0)
-                        == FPUStatus.OFF
+                        and getattr(req.inst, "mstatus_fs", 0) == FPUStatus.OFF
                     ):
                         result.fault_detect = True
                         result.fault_type = (
@@ -783,6 +883,49 @@ class FUPoolCL(Component):
                         extracted = _extract_results(category, result)
                     else:
                         extracted = None
+
+                    # Plan-set 2026-08-13 mi-mafetch SECONDARY: IALIGN=32
+                    # MRET mepc[1] mask. When misa.C == 0 (RVC disabled,
+                    # IALIGN=32), an MRET to a 2-mod-4 mepc must mask mepc[1]
+                    # (RISC-V priv §3.1.6.4). ReadOperandBaseCL captured
+                    # inst.misa_c at Execute time (getattr default 1 = C set,
+                    # no mask). SRET (trap_type != 3) does NOT mask sepc.
+                    if (
+                        extracted is not None
+                        and getattr(result, "trap_type", 0) == 3  # MRET
+                        and getattr(req.inst, "misa_c", 1) == 0
+                    ):
+                        extracted.actual_target = (
+                            extracted.actual_target & ~0x2
+                        )
+
+                    # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3:
+                    # instruction-address-misaligned fault on a branch/jump
+                    # target. When a control-flow instruction resolves to a
+                    # 2-mod-4 target while misa.C == 0 (IALIGN=32), the fetch
+                    # of that target is misaligned → trap (mcause=0
+                    # CAUSE_MISALIGNED_FETCH, mepc = branch PC, mtval = the
+                    # misaligned target). ReadOperandBaseCL captured
+                    # inst.misa_c for IsControl ops (getattr default 1).
+                    # Spike gold trace (rv64mi-p-ma_fetch): epc=0x80000270,
+                    # tval=0x80000276. fault_type is the non-zero sentinel
+                    # FAULT_TYPE_MISALIGNED_FETCH so it routes as an exception
+                    # (fault_code==0 ⇔ return-from-trap collision resolved);
+                    # the cpu_trap handler maps it back to mcause=0.
+                    if (
+                        extracted is not None
+                        and (extracted.branch_taken or extracted.actual_target)
+                        and getattr(req.inst, "misa_c", 1) == 0
+                        and (extracted.actual_target & 0x3) == 0x2
+                    ):
+                        extracted.fault_detect = True
+                        extracted.fault_type = (
+                            RiscvISA.FAULT_TYPE_MISALIGNED_FETCH
+                        )
+                        # actual_target stays = the misaligned target so WB
+                        # puts it in FaultInfo.fault_addr → Commit mtval.
+                        # (bundle.actual_target is consumed by WriteBack for
+                        # both the mispredict redirect and the fault_addr.)
 
                     # DEBUG: trace ALL instructions in the addi loop body range
                     import os as _os
@@ -885,9 +1028,7 @@ class FUPoolCL(Component):
                         # fflags dest value to the ROB for Commit's
                         # cmt_csr_write.
                         _cat = getattr(req.inst, "category", "")
-                        _fflags_src_idx = max(
-                            0, (req.inst.numSrcRegs - 1)
-                        )
+                        _fflags_src_idx = max(0, (req.inst.numSrcRegs - 1))
                         _fflags_cur = (
                             req.operands_data[_fflags_src_idx]
                             if (
@@ -899,7 +1040,8 @@ class FUPoolCL(Component):
                         for _fd in range(req.dest_count):
                             _fdf = bundle.wbinfo.dest_phys_reg[_fd]
                             if (
-                                P.FlatIndexBase_FFlags <= _fdf
+                                P.FlatIndexBase_FFlags
+                                <= _fdf
                                 < P.FlatIndexBase_Misc
                             ):
                                 if _cat == "CSR" or (
@@ -918,6 +1060,7 @@ class FUPoolCL(Component):
                                     ) & 0xFF
                                 bundle.result_data[_fd].valid = True
                                 import os as _os_ff
+
                                 if _os_ff.environ.get("BGE_DEBUG"):
                                     print(
                                         f"[FU_FFLAGS_DEST] sn={req.seqnum} "
@@ -934,7 +1077,34 @@ class FUPoolCL(Component):
                         # value (rs1), NOT the OLD CSR value (result_data[0]).
                         # (Non-fcsr CSRs only — fcsr-family skip wb_csr_write
                         # and flow through the physical fflags chain.)
-                        bundle.wbinfo.new_csr_val = extracted.new_csr_val
+                        #
+                        # Plan-set 2026-08-13 mi-mafetch PRIMARY: misa.C WARL
+                        # write-ignore. RISC-V WARL (priv §3.1.6.5): a write
+                        # that clears misa.C (bit 2, mask 0x4) must be
+                        # silently ignored when the NEXT instruction fetch
+                        # would be 2-mod-4 — clearing C raises IALIGN to 32,
+                        # making that fetch a misaligned-fetch trap. Mirror
+                        # the mstatus UXL/SXL WARL preservation idiom
+                        # (csr_file_cl._write_method 0x300 case): OR the old
+                        # C bit back into the new value. inst.npc
+                        # (= pc + inst_size) is carried by dispatch.
+                        _csr_new_val = extracted.new_csr_val
+                        _csr_num_local = getattr(
+                            req.inst, "csr_num", 0
+                        ) or getattr(result, "csr_num", 0)
+                        if (
+                            _csr_num_local == 0x301
+                            and (_csr_new_val & 0x4) == 0
+                        ):
+                            _old_c = getattr(req.inst, "csr_val", None)
+                            _npc = getattr(req.inst, "npc", 0)
+                            if (
+                                _old_c is not None
+                                and (_old_c & 0x4) != 0
+                                and (_npc % 4) != 0
+                            ):
+                                _csr_new_val |= 0x4
+                        bundle.wbinfo.new_csr_val = _csr_new_val
 
                         # Compute branch_mispredict (FUPool_Block_Spec §3.4).
                         # Compare actual_target (Result.new_npc) against the
@@ -950,7 +1120,25 @@ class FUPoolCL(Component):
                         # Non-branch instructions have branch_taken=False
                         # and actual_target=0 (no new_npc in result), so
                         # 0 != PC+4 would spuriously flag them as mispredict.
-                        if extracted.branch_taken or extracted.actual_target:
+                        #
+                        # Trap-only suppression (plan-set NEW PROBLEM 7,
+                        # PLAN-GAP EXTENSION 1): a faulting instruction
+                        # (bundle.fault_detect=True) that ALSO carries a
+                        # nonzero actual_target (return-from-trap: MRET/SRET/
+                        # MNRET propagate mepc/sepc via actual_target with
+                        # fault_detect=True, fault_type=0) must NOT also set
+                        # branch_mispredict. The trap path owns the redirect
+                        # for return-from-trap (commit-time trap squash → mepc/
+                        # sepc); setting branch_mispredict here would fire an
+                        # IEW mispredict squash on the SAME instruction →
+                        # two same-SQ squash walks → FreeList double-free.
+                        # FUPool_Block_Spec §3.4: branch metadata is valid
+                        # only for Branch-cluster ops; Commit §3.7: trapSquash
+                        # has priority over IEW squash — the faulted inst
+                        # must be redirected by the trap, not by a mispredict.
+                        if (
+                            extracted.branch_taken or extracted.actual_target
+                        ) and not bundle.fault_detect:
                             pred_target = getattr(req.inst, "pred_target", 0)
                             bundle.branch_mispredict = (
                                 extracted.actual_target
@@ -1025,6 +1213,25 @@ class FUPoolCL(Component):
                     bundle.lq_idx = req.lq_idx
                     bundle.sq_idx = req.sq_idx
 
+                # plan-set Problem 1 (GRILL DECISION 1): MCONTROL trigger
+                # match at execute time. Fires for ANY instruction (both
+                # the normal compute path and the no-compute path above) —
+                # an execute trigger matches inst.pc, a load/store trigger
+                # matches the LSU effective address. The trigger fires
+                # BEFORE the instruction retires (Spike timing=before), so
+                # a faulting branch must NOT also resolve/mispredict: clear
+                # the branch metadata so WriteBack cannot redirect fetch to
+                # the (wrong) branch target — the trap is taken instead.
+                _trig_fault = _trigger_match_fault(
+                    req.inst, bundle.eff_addr, bundle.uop_type
+                )
+                if _trig_fault:
+                    bundle.fault_detect = True
+                    bundle.fault_type = _trig_fault
+                    bundle.branch_mispredict = False
+                    bundle.branch_taken = False
+                    bundle.actual_target = 0
+
                 # ADR 0033 §9 STA/STD dealloc-at-issue: STA and STD have no
                 # phys-reg dest, so no consumer can depend on them (consumer_mask
                 # statically zero). They are deallocated at issue (@update_ff
@@ -1092,6 +1299,7 @@ class FUPoolCL(Component):
             elif category == "CSR" or category.startswith("CSR_"):
                 _csr_src = od[0] if len(od) > 0 else 0
                 import os as _os_csr_op
+
                 if _os_csr_op.environ.get("BGE_DEBUG"):
                     print(
                         f"[CSR_OPERANDS] seq={getattr(inst,'seqnum','?')} "
@@ -1208,11 +1416,13 @@ class FUPoolCL(Component):
                 _is32 = _fp_inst_reads_32bit(inst)
                 return FpuCompareOperands(
                     src_val_0=_nan_box_fp_operand(
-                        od[0] if len(od) > 0 else 0, _is32,
+                        od[0] if len(od) > 0 else 0,
+                        _is32,
                         seq=getattr(inst, "seqnum", None),
                     ),
                     src_val_1=_nan_box_fp_operand(
-                        od[1] if len(od) > 1 else 0, _is32,
+                        od[1] if len(od) > 1 else 0,
+                        _is32,
                         seq=getattr(inst, "seqnum", None),
                     ),
                 )
@@ -1762,23 +1972,47 @@ class FUPoolCL(Component):
                     # needed (store address). Only fire fu_complete for
                     # non-LDA/STA uops (e.g. Zcmp push/pop that update sp).
                     if bundle.uop_type == MemUopType.LDA:
-                        # ADR 0033 §10: forward cluster_id/iq_local_id so
-                        # LSQ can fire fu_real_complete at LDA completion.
-                        # These come from the bundle's wbinfo (set by
-                        # fu_operand_method when the LDA was issued).
-                        s.fu_complete_lsq_load(
-                            bundle.lq_idx,
-                            bundle.eff_addr,
-                            bundle.tid,
-                            bundle.inst_list_idx,
-                            bundle.squashed,
-                            False,
-                            bundle.wbinfo.cluster_id,
-                            bundle.wbinfo.iq_local_id,
-                        )
-                        # ADR 0033 §9: LSQ owns fu_real_complete for LDA
-                        # ADR 0033 §10: LSQ also owns sb_setReg for LDA
-                        # (fired at LDA completion, not here)
+                        if bundle.fault_detect:
+                            # plan-set Problem 1 (GRILL DECISION 1): route
+                            # a FAULTED load to WB instead of the LSQ — the
+                            # MCONTROL load trigger fires BEFORE the memory
+                            # access (Spike timing=before), so the load must
+                            # NOT read memory. Mirror the STA fault precedent
+                            # (plan-set 2026-08-12 EXTENSION 3): fu_complete
+                            # carries fault_detect/fault_type → WB wb_fault →
+                            # ROB FaultInfo(3) → Commit mtvec mcause=3. The
+                            # LDA is NOT deallocated at issue (LSQ owns that
+                            # for normal loads), so replicate the ADR 0033
+                            # §10 completion side effects here (fu_real_complete
+                            # + sb_setReg) since the load never reaches the LSQ.
+                            s.fu_complete(bundle)
+                            if not bundle.squashed:
+                                s.fu_real_complete(
+                                    bundle.wbinfo.cluster_id,
+                                    bundle.wbinfo.iq_local_id,
+                                )
+                                for d in range(s.cfg_max_dest_regs):
+                                    if d >= bundle.dest_count:
+                                        break
+                                    s.sb_setReg(bundle.wbinfo.dest_phys_reg[d])
+                        else:
+                            # ADR 0033 §10: forward cluster_id/iq_local_id so
+                            # LSQ can fire fu_real_complete at LDA completion.
+                            # These come from the bundle's wbinfo (set by
+                            # fu_operand_method when the LDA was issued).
+                            s.fu_complete_lsq_load(
+                                bundle.lq_idx,
+                                bundle.eff_addr,
+                                bundle.tid,
+                                bundle.inst_list_idx,
+                                bundle.squashed,
+                                False,
+                                bundle.wbinfo.cluster_id,
+                                bundle.wbinfo.iq_local_id,
+                            )
+                            # ADR 0033 §9: LSQ owns fu_real_complete for LDA
+                            # ADR 0033 §10: LSQ also owns sb_setReg for LDA
+                            # (fired at LDA completion, not here)
                     elif bundle.uop_type == MemUopType.STA:
                         if bundle.fault_detect:
                             # plan-set 2026-08-12 EXTENSION 3 (grill-approved):

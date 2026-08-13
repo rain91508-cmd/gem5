@@ -95,6 +95,14 @@ class ReadOperandBaseCL(Component):
         # //= wired to CSRFileCL.read inside IEWCL.
         # cl_check: allow=R29
         s.csr_read = CallerIfcCL(Type=int)
+        # plan-set Problem 1 (GRILL DECISION 1): read_triggers — full
+        # MCONTROL trigger snapshot (list of {tdata1,tdata2,tdata3} per
+        # slot). //= wired to CSRFileCL.read_triggers inside IEWCL. The
+        # FUPool matches the trigger against the instruction PC / LSU
+        # effective address at execute time. Type=object: the snapshot is
+        # a Python list-of-dicts (like FUOperandReq, no BitStruct).
+        # cl_check: allow=R29
+        s.read_triggers = CallerIfcCL(Type=object)
         # D9: fflags_read — combinational read of the physical fflags SRAM
         # (lives in CSRFileCL, 2R+2W). Used for REG_CLASS_FFLAGS sources
         # (the appended implicit fflags source of FPU/fcsr-family ops).
@@ -185,6 +193,33 @@ class ReadOperandBaseCL(Component):
 
         s._route_handoff = _route_handoff
 
+        # R32: construct-local helper — stamp priv_mode + MCONTROL trigger
+        # snapshot on a dispatched instruction (plan-set Problem 1, GRILL
+        # DECISION 1). Guards against unwired CallerIfcCL ports (block
+        # tests): a CallerPort's inner .method is None when unwired, while
+        # a block-test mock REPLACES .method with a plain lambda. Calling
+        # through the interface (s.csr_read / s.read_triggers) for mocks
+        # and through the CallerPort's inner method for real wiring keeps
+        # R32 happy (interface calls and non-s.attribute calls are exempt).
+        def _stamp_trigger_metadata(inst):
+            if inst is None:
+                return
+            _tid = getattr(inst, "tid", 0)
+            _csr_m = getattr(s.csr_read, "method", None)
+            if _csr_m is not None:
+                if hasattr(_csr_m, "method"):
+                    if _csr_m.method is not None:
+                        inst.priv_mode = _csr_m.method(_tid, MISCREG_PRV_KEY)
+                else:
+                    inst.priv_mode = s.csr_read(_tid, MISCREG_PRV_KEY)
+            _trig_m = getattr(s.read_triggers, "method", None)
+            if _trig_m is not None:
+                if hasattr(_trig_m, "method"):
+                    if _trig_m.method is not None:
+                        inst.trigger_snapshot = _trig_m.method(_tid)
+                else:
+                    inst.trigger_snapshot = s.read_triggers(_tid)
+
         # --- Layer 2-4: @update_once ---
         # Reads committed state_fromiq (set by @update_ff from previous
         # tick's fromIQ() calls). This is a 1-tick buffered path.
@@ -210,9 +245,10 @@ class ReadOperandBaseCL(Component):
             # R24: pre-allocate to max size (no dynamic append).
             operands = [None] * s.cfg_max_src_regs
             num_src = inst.numSrcRegs if inst else 0
-            if os.environ.get("BGE_DEBUG") and getattr(
-                inst, "category", ""
-            ) == "CSR":
+            if (
+                os.environ.get("BGE_DEBUG")
+                and getattr(inst, "category", "") == "CSR"
+            ):
                 _seq_d = getattr(inst, "seqnum", -1)
                 if _seq_d in (577, 663):
                     print(
@@ -230,9 +266,7 @@ class ReadOperandBaseCL(Component):
                 bq_hit, bq_data = s.bypass_query(src_flat)
                 if bq_hit:
                     operands[s_idx] = bq_data
-                elif (
-                    getattr(src_phys_reg, "reg_class", 0) == REG_CLASS_FFLAGS
-                ):
+                elif getattr(src_phys_reg, "reg_class", 0) == REG_CLASS_FFLAGS:
                     # D9: the fflags class's physical SRAM lives in
                     # CSRFileCL (2R+2W), not PhysRegFileCL. Read the
                     # 8-bit composite from the fflags read port.
@@ -250,11 +284,22 @@ class ReadOperandBaseCL(Component):
                             flush=True,
                         )
 
+            # plan-set Problem 1 (GRILL DECISION 1): stamp the current
+            # privilege and the full MCONTROL trigger snapshot on EVERY
+            # instruction at Execute time. The FUPool needs priv_mode for
+            # the trigger's m/s/u mode-enable check and the snapshot for
+            # address matching — for all op classes, not just CSR/system
+            # (the gated priv_mode reads below are a subset of this).
+            _stamp_trigger_metadata(inst)
+
             # MRET/SRET/MNRET return-from-trap handling: read mepc/sepc
             # and priv_mode from CSRFile at Execute time so the FU pool
             # can compute the return target and trap cause.
-            # Uses standard RISC-V CSR numbers (0x341=mepc, 0x140=sepc)
+            # Uses standard RISC-V CSR numbers (0x341=mepc, 0x141=sepc)
             # which match what CSR instructions write via wb_csr_write.
+            # NOTE: 0x141 is sepc; 0x140 is sscratch. The pre-read previously
+            # used 0x140 (sscratch) here, so SRET returned sscratch instead of
+            # the architectural sepc (plan-set Problem 5 facet A).
             # MISCREG_PRV is a gem5-internal misc reg with no standard CSR
             # number — stored at MISCREG_PRV_KEY in CSRFileCL (NOT key 1:
             # key 1 is the FP CSR fflags 0x001).
@@ -266,9 +311,16 @@ class ReadOperandBaseCL(Component):
                     _tid = getattr(inst, "tid", 0)
                     # Standard CSR numbers for mepc/sepc
                     inst.mepc = s.csr_read(_tid, 0x341)
-                    inst.sepc = s.csr_read(_tid, 0x140)
+                    inst.sepc = s.csr_read(_tid, 0x141)
                     # Read privilege mode (MISCREG_PRV)
                     inst.priv_mode = s.csr_read(_tid, MISCREG_PRV_KEY)
+                    # Plan-set 2026-08-13 mi-mafetch SECONDARY: read misa.C
+                    # at Execute time so FUPool can apply the IALIGN=32
+                    # mepc[1] mask on MRET (priv §3.1.6.4). Mirror the
+                    # mstatus_fs pattern — MRET only; SRET does NOT mask
+                    # sepc. FUPool reads inst.misa_c via getattr default 1.
+                    if getattr(inst, "mnemonic", "") == "mret":
+                        inst.misa_c = (s.csr_read(_tid, 0x301) >> 2) & 0x1
 
             # CSR instructions (CSRRW/CSRRS/CSRRC + imm variants): read the
             # OLD CSR value from CSRFile at Execute time so the FU pool's
@@ -323,9 +375,19 @@ class ReadOperandBaseCL(Component):
             if inst is not None and getattr(inst, "IsFloating", False):
                 if s.csr_read.method is not None:
                     _tid = getattr(inst, "tid", 0)
-                    inst.mstatus_fs = (
-                        s.csr_read(_tid, 0x300) >> 13
-                    ) & 0x3
+                    inst.mstatus_fs = (s.csr_read(_tid, 0x300) >> 13) & 0x3
+
+            # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: pre-read
+            # misa.C for control-flow instructions (branches/jumps/calls/
+            # returns) so FUPool can raise the instruction-address-misaligned
+            # fault when a branch/jump resolves to a 2-mod-4 target while
+            # IALIGN=32 (misa.C == 0). Mirror the mstatus_fs / priv_mode
+            # patterns. FUPool reads inst.misa_c via getattr default 1.
+            # (MRET's own pre-read lives in the SYSTEM_PRIV block above.)
+            if inst is not None and getattr(inst, "IsControl", False):
+                if s.csr_read.method is not None:
+                    _tid = getattr(inst, "tid", 0)
+                    inst.misa_c = (s.csr_read(_tid, 0x301) >> 2) & 0x1
 
             # Build WBInfo from Instruction object (D1)
             # R_FV04: no ListComp — use explicit loop with pre-allocated array.

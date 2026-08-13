@@ -528,6 +528,10 @@ class FetchCL(Component):
         s.ftq_pop_head = CallerIfcCL(Type=PopHeadReq)
         # Fetch -> FTQ: clear_head_history (Fetch Block Spec Section 3.2)
         s.ftq_clear_head_history = CallerIfcCL(Type=None)
+        # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: CSR read port for
+        # misa.C (IALIGN). Wired at O3Core to IEW's CSRFile.read; left
+        # unwired in Fetch/FrontEnd block tests (guarded — defaults to C set).
+        s.csr_read = CallerIfcCL()
 
         # ===================================================================
         # Local dispatch helpers (R32: local wrappers for interface calls)
@@ -1078,6 +1082,26 @@ class FetchCL(Component):
             pending_bc = s._pending_bc if s._pending_bc_valid else None
             bc = pending_bc
             ci = bc.commit_info[tid] if bc is not None else None
+
+            # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: read misa.C
+            # (bit 2 of misa 0x301) for the per-thread fetch IALIGN check.
+            # Combines the CSRFile read (wired at O3Core) with a guarded default
+            # of 1 (C set) so unwired Fetch/FrontEnd block tests keep the
+            # RVC-always-on behavior. The CSRFile.read CalleeIfcCL is pure
+            # combinational (reads committed _state_csr), so the call from the
+            # @update_once dispatch adds only the trivial M(read) < U(dispatch)
+            # ordering — no same-cycle dependency.
+            def _read_misa_c(tid=0):
+                if s.csr_read.rdy.method is not None and s.csr_read.rdy():
+                    try:
+                        _misa = s.csr_read(tid, 0x301)
+                        return (_misa >> 2) & 0x1
+                    except Exception:
+                        return 1
+                return 1
+
+            s._read_misa_c = _read_misa_c
+
             return PerThreadFetchTickReq(
                 pt_stalls_decode=s._next_stalls_decode[tid],
                 pt_stalls_drain=s._next_stalls_drain[tid],
@@ -1117,6 +1141,11 @@ class FetchCL(Component):
                     else 0
                 ),
                 pt_issue_pipelined_ifetch=s._next_issue_pipelined_ifetch[tid],
+                # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: misa.C for
+                # the per-thread fetch IALIGN check. Read the committed misa
+                # (0x301) from the CSRFile each cycle; default 1 (C set) when
+                # the read port is unwired (Fetch/FrontEnd block tests).
+                pt_misa_c=_read_misa_c(tid),
             )
 
         s._build_tick_req = _build_tick_req

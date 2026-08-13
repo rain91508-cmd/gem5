@@ -1314,19 +1314,24 @@ def _extract_system_priv(result):
        (pre-read by ReadOperandBaseCL) and trap_detect=True (deprecated but
        signals return-from-trap). Propagate fault_detect=True with
        fault_type=0 so Commit's trap path calls cpu_trap for privilege
-       switching (PRV = MPP, mstatus update). Also set branch_taken=True
-       + actual_target=new_npc so FUPool's mispredict logic redirects the
-       frontend to mepc/sepc immediately.
+       switching (PRV = MPP, mstatus update). actual_target=new_npc so
+       Commit's trap handler redirects the frontend to mepc/sepc.
+    A return-from-trap is a TRAP ONLY (plan-set NEW PROBLEM 7, GRILL
+    DECISION 5 Option A): no branch_taken — the frontend redirect happens at
+    commit-time trap squash, like ECALL. Setting branch_taken=True here caused
+    an IEW mispredict redirect AND a Commit trap on the same instruction →
+    two same-SQ squash walks → ROB squash_seq double-free (FreeList
+    DOUBLE-FREE DETECTED). Matches gem5 + pyisa ADR 0002 (MRET = unconditional
+    trap via fault_detect only).
     Operand-dependent faults (illegal SRET from U-mode) are also forwarded.
     """
     # Return-from-trap: new_npc set by compute(), no operand-dependent fault.
     # fault_detect=True so Commit calls cpu_trap (privilege switch).
     # fault_type=0 signals "return-from-trap" to Commit (redirect to mepc,
-    # not mtvec). branch_taken=True + actual_target for frontend redirect.
+    # not mtvec). NO branch_taken — trap-only (frontend redirect at commit).
     if (not result.fault_detect) and result.new_npc != 0:
         return ExtractedResult(
             actual_target=result.new_npc,
-            branch_taken=True,
             fault_detect=True,
             fault_type=0,
         )

@@ -439,7 +439,7 @@ class DispatchCL(Component):
             pred_target = inst_dict.get("ri_inst_pred_pc", npc)
 
             real_inst = inst_dict.get("inst")
-            if real_inst is None and mach_inst != 0:
+            if real_inst is None:
                 # Re-decode the machInst word to recover a real pyisa
                 # Instruction object with `category` (class attribute, needed
                 # by FUPool._build_operands to pick the right Operands
@@ -448,6 +448,17 @@ class DispatchCL(Component):
                 # which drops any real object reference, so the only way to
                 # recover a runnable Instruction downstream is to re-decode
                 # from the carried machInst word.
+                #
+                # Plan-set Problem 3 (mi-illegal, 2026-08-13 revision): the
+                # `mach_inst != 0` conjunct is DROPPED. There is no bubble
+                # representation at dispatch — up_process step 1 already
+                # filters on ri_valid[i], so every inst_dict reaching here is
+                # a valid instruction. A genuine all-zeros fetch (bad2's first
+                # 16-bit half of `.word 0`, machInst==0) is a REAL reserved
+                # encoding, not a benign mock: re-decoding it to C_addi4spn
+                # (reserved) lets compute() raise IllegalInstFault at the
+                # correct mepc (0x800001a4), which FUPool's try/except
+                # converts to a fault-flags result.
                 #
                 # D3: no try/except — if the decoder raises, it indicates
                 # a real bug (corrupted machInst or decoder gap) and must

@@ -30,6 +30,24 @@ class RiscvISA:
     # mcause via the cpu_trap handler).
     FAULT_TYPE_ILLEGAL_INSTRUCTION = 2
 
+    # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: instruction-fetch
+    # misalignment (mcause=0, CAUSE_MISALIGNED_FETCH). This is a SENTINEL
+    # fault_code — NOT the mcause value. mcause must be 0 (CAUSE_
+    # MISALIGNED_FETCH), but fault_code==0 already encodes "return-from-trap"
+    # in the ROB FaultInfo → Commit routing (commit_cl.py: fault_code==0 &&
+    # fault_addr!=0 → redirect to mepc/sepc). A non-zero sentinel lets the
+    # fault route as an exception (fault_code > 0 → cpu_trap handler → mtvec),
+    # and the handler maps the sentinel back to mcause=0. Chosen outside the
+    # mcause range (0..0x1F for RV64) to never collide with a real mcause.
+    FAULT_TYPE_MISALIGNED_FETCH = 0x100
+
+    # mcause code for breakpoint (RISC-V privileged §3.1.15, mcause
+    # exception code 3). Raised by a matched MCONTROL trigger
+    # (plan-set Problem 1, GRILL DECISION 1: full MCONTROL hardware
+    # breakpoints). The cpu_trap handler writes fault_type into mcause,
+    # so this constant IS the mcause value.
+    FAULT_TYPE_BREAKPOINT = 3
+
     # Misc register indices
     MISCREG_ISA = 0
     MISCREG_PRV = 1
@@ -94,6 +112,16 @@ class RiscvISA:
     CSR_MCYCLE = 0xC00
     CSR_MTIME = 0xC01
     CSR_MINSTRET = 0xC02
+    # Trigger module CSRs (RISC-V debug spec §5.2 MCONTROL; Spike
+    # trigger_count=4). tselect 0x7a0 selects the active trigger slot;
+    # tdata1/2/3 access the selected slot's data. tinfo (0x7a4) is
+    # read-only (supported-type bitmask). tcontrol (0x7a5) is
+    # intentionally ABSENT — Spike traps on it under --isa=rv64gc.
+    CSR_TSELECT = 0x7A0
+    CSR_TDATA1 = 0x7A1
+    CSR_TDATA2 = 0x7A2
+    CSR_TDATA3 = 0x7A3
+    CSR_TINFO = 0x7A4
 
     def __init__(self, rv_type=1):  # Default to RV64 (1)
         self.rv_type = rv_type
@@ -206,7 +234,13 @@ class RiscvISA:
         CSR_FCSR: (0, False, False, False, False),  # PRV_U
         # Machine-level CSRs
         CSR_MSTATUS: (3, False, False, False, False),  # PRV_M
-        CSR_MISA: (3, False, False, False, False),  # PRV_M, WARL-writable (Spike)
+        CSR_MISA: (
+            3,
+            False,
+            False,
+            False,
+            False,
+        ),  # PRV_M, WARL-writable (Spike)
         CSR_MEDELEG: (3, False, False, False, False),  # PRV_M
         CSR_MIDELEG: (3, False, False, False, False),  # PRV_M
         CSR_MIE: (3, False, False, False, False),  # PRV_M
@@ -251,6 +285,16 @@ class RiscvISA:
         CSR_MCONFIGPTR: (3, True, False, False, False),  # 0xf15
         # Machine counter inhibit
         CSR_MCOUNTINHIBIT: (3, False, False, False, False),  # 0x320
+        # Trigger module CSRs (plan-set Problem 1, GRILL DECISION 1: full
+        # MCONTROL impl). tselect/tdata1/tdata2/tdata3 are M-mode writable;
+        # tinfo is read-only (Spike const_csr — a write traps illegal).
+        # tcontrol (0x7a5) intentionally absent (Spike traps on it under
+        # --isa=rv64gc; the riscv-tests breakpoint.S exercises that trap).
+        CSR_TSELECT: (3, False, False, False, False),  # 0x7a0
+        CSR_TDATA1: (3, False, False, False, False),  # 0x7a1
+        CSR_TDATA2: (3, False, False, False, False),  # 0x7a2
+        CSR_TDATA3: (3, False, False, False, False),  # 0x7a3
+        CSR_TINFO: (3, True, False, False, False),  # 0x7a4 read-only
         # PMP config registers (0x3a0-0x3a3)
         **{
             addr: (3, False, False, False, False)

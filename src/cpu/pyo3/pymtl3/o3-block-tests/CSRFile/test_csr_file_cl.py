@@ -4,6 +4,9 @@ Spec reference: ADR 0011 (CSRFileCL inside IEW)
 
 Tests the CSR file component in isolation before wiring into IEWCL.
 Covers: construction, read, write, defaults, rdy guards, reset.
+Also covers the trigger module (plan-set Problem 1, GRILL DECISION 1:
+full MCONTROL hardware breakpoints): tselect/tdata1/tdata2/tdata3 WARL
+semantics, tinfo read-only, read_triggers snapshot.
 """
 
 import os
@@ -57,7 +60,7 @@ class TestRead:
         """Reading misa (0x301) after reset returns the RV64G default."""
         dut = make_csr_file()
         val = dut.read(tid=0, csr_num=0x301)
-        assert val == 0x8000000000141129
+        assert val == 0x800000000014112D
 
 
 class TestWrite:
@@ -116,7 +119,7 @@ class TestOverwriteAndReset:
         dut.sim_tick()
         assert dut.read(tid=0, csr_num=0x301) == 0x1234
         dut.sim_reset()
-        assert dut.read(tid=0, csr_num=0x301) == 0x8000000000141129
+        assert dut.read(tid=0, csr_num=0x301) == 0x800000000014112D
 
 
 class TestTwoWriterSlots:
@@ -173,3 +176,194 @@ class TestTwoWriterSlots:
         dut.sim_tick()
         assert dut.read(tid=0, csr_num=0x003) == 0xFA
         assert dut.read(tid=0, csr_num=0x001) == 0x1A
+
+
+class TestSStatusAlias:
+    """Problem 4 (si-csr): sstatus (0x100) aliases mstatus (0x300).
+
+    RISC-V privileged spec §4.1.1: sstatus is the S-mode view of mstatus.
+    Reads derive the RV64 sstatus fields (SD|UXL|MXR|SUM|XS|FS|SPP|SPIE|SIE)
+    from mstatus; writes fold into mstatus with the RW mask 0x3000DE122
+    (the RO SD bit 63 excluded) then the mstatus UXL/SXL WARL preservation.
+    No 0x100 key is ever created. Without this, `csrr a0, sstatus` reads
+    absent key -> 0 instead of UXL=2 (rv64si-p-csr test_18).
+
+    mstatus reset value is 0xA00001800 (UXL=2, SXL=2, MPP=M); its sstatus
+    view keeps only UXL bit 33 = 0x200000000 (MPP/SXL are not sstatus
+    fields, SD is 0).
+    """
+
+    def test_read_sstatus_returns_mstatus_view_after_reset(self):
+        """read(0x100) after reset = mstatus & RV64 sstatus mask = UXL=2."""
+        dut = make_csr_file()
+        val = dut.read(tid=0, csr_num=0x100)
+        assert val == 0x200000000
+
+    def test_write_sstatus_sie_folds_into_mstatus(self):
+        """write(0x100, SIE) sets mstatus.SIE and shows in the sstatus view."""
+        dut = make_csr_file()
+        dut.write(tid=0, csr_num=0x100, value=0x2)  # SIE (bit 1)
+        dut.sim_tick()
+        # mstatus now has SIE set, UXL/SXL preserved.
+        assert (dut.read(tid=0, csr_num=0x300) & 0x2) == 0x2
+        assert (dut.read(tid=0, csr_num=0x300) & 0xA00000000) == 0xA00000000
+        # sstatus view reflects both the fold and the UXL view.
+        sst = dut.read(tid=0, csr_num=0x100)
+        assert (sst & 0x2) == 0x2
+        assert (sst & 0x200000000) == 0x200000000
+
+    def test_write_sstatus_zero_preserves_uxl_sxl(self):
+        """write(0x100, 0) cannot wipe the mstatus UXL/SXL WARL fields."""
+        dut = make_csr_file()
+        dut.write(tid=0, csr_num=0x100, value=0)
+        dut.sim_tick()
+        mst = dut.read(tid=0, csr_num=0x300)
+        # UXL[33:32]=2, SXL[35:34]=2 preserved (same as reset high bits).
+        assert (mst & 0xA00000000) == 0xA00000000
+        # Non-sstatus fields (MPP 0x1800) untouched by the 0x100 write.
+        assert (mst & 0x1800) == 0x1800
+
+
+class TestTriggerCSRs:
+    """plan-set Problem 1 (GRILL DECISION 1): trigger module CSRs.
+
+    tselect (0x7a0) selects the active trigger slot; tdata1/2/3
+    (0x7a1-0x7a3) access the selected slot; tinfo (0x7a4) is read-only.
+    tdata1 is WARL-legalized (type 2/6 = MCONTROL, 15 = disabled).
+    """
+
+    def test_tselect_defaults_to_zero(self):
+        """tselect reads 0 after reset."""
+        dut = make_csr_file()
+        assert dut.read(tid=0, csr_num=0x7A0) == 0
+
+    def test_tselect_write_and_read(self):
+        """Writing tselect=1 then reading returns 1 (after tick)."""
+        dut = make_csr_file()
+        dut.write(tid=0, csr_num=0x7A0, value=1)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x7A0) == 1
+
+    def test_tselect_out_of_range_ignored(self):
+        """tselect WARL: an index >= TRIGGER_COUNT is silently ignored."""
+        dut = make_csr_file()
+        dut.write(tid=0, csr_num=0x7A0, value=2)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x7A0) == 2
+        dut.write(tid=0, csr_num=0x7A0, value=99)
+        dut.sim_tick()
+        # Stays at the previous valid index (Spike tselect_csr_t).
+        assert dut.read(tid=0, csr_num=0x7A0) == 2
+
+    def test_tdata1_type2_round_trip(self):
+        """tdata1 type=2 MCONTROL value reads back exactly (riscv-tests)."""
+        dut = make_csr_file()
+        # Execute trigger: type=2<<60 | m(1<<6) | execute(1<<2).
+        val = 0x2000000000000000 | (1 << 6) | (1 << 2)
+        dut.write(tid=0, csr_num=0x7A1, value=val)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x7A1) == val
+
+    def test_tdata1_load_and_store_triggers_round_trip(self):
+        """tdata1 load(0x...41) / store(0x...42) values read back exactly."""
+        dut = make_csr_file()
+        load_val = 0x2000000000000000 | (1 << 6) | (1 << 0)
+        store_val = 0x2000000000000000 | (1 << 6) | (1 << 1)
+        dut.write(tid=0, csr_num=0x7A1, value=load_val)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x7A1) == load_val
+        dut.write(tid=0, csr_num=0x7A1, value=store_val)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x7A1) == store_val
+
+    def test_tdata1_unsupported_type_disabled(self):
+        """tdata1 unsupported type legalizes to DISABLED (type 15)."""
+        dut = make_csr_file()
+        dut.write(tid=0, csr_num=0x7A1, value=0x8000000000000044)  # type 8
+        dut.sim_tick()
+        # Read-back: type=15 (disabled), m/execute fields dropped.
+        assert dut.read(tid=0, csr_num=0x7A1) == (0xF << 60)
+
+    def test_tdata2_write_and_read(self):
+        """tdata2 holds the compare address for the selected slot."""
+        dut = make_csr_file()
+        dut.write(tid=0, csr_num=0x7A2, value=0x80002000)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x7A2) == 0x80002000
+
+    def test_tdata_indirection_across_slots(self):
+        """tdata1/2 access the slot selected by tselect (per-slot state)."""
+        dut = make_csr_file()
+        # Slot 0: load trigger at 0x80002000.
+        dut.write(tid=0, csr_num=0x7A0, value=0)
+        dut.sim_tick()
+        dut.write(tid=0, csr_num=0x7A2, value=0x80002000)
+        dut.sim_tick()
+        dut.write(
+            tid=0,
+            csr_num=0x7A1,
+            value=0x2000000000000000 | (1 << 6) | (1 << 0),
+        )
+        dut.sim_tick()
+        # Switch to slot 1: fresh disabled trigger, independent tdata2.
+        dut.write(tid=0, csr_num=0x7A0, value=1)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x7A1) == (0xF << 60)  # disabled
+        assert dut.read(tid=0, csr_num=0x7A2) == 0
+        dut.write(tid=0, csr_num=0x7A2, value=0x80002004)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x7A2) == 0x80002004
+        # Back to slot 0: armed trigger still there.
+        dut.write(tid=0, csr_num=0x7A0, value=0)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x7A2) == 0x80002000
+        assert dut.read(tid=0, csr_num=0x7A1) == (
+            0x2000000000000000 | (1 << 6) | (1 << 0)
+        )
+
+    def test_tdata3_write_and_read(self):
+        """tdata3 (textra) stores the written value for the selected slot."""
+        dut = make_csr_file()
+        dut.write(tid=0, csr_num=0x7A3, value=0x1234)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x7A3) == 0x1234
+
+    def test_tinfo_readonly_value(self):
+        """tinfo (0x7a4) reads the supported-types mask."""
+        dut = make_csr_file()
+        val = dut.read(tid=0, csr_num=0x7A4)
+        # type 2 (MCONTROL) must be advertised.
+        assert (val >> 2) & 1 == 1
+
+    def test_read_triggers_snapshot(self):
+        """read_triggers returns the per-slot tdata1/tdata2/tdata3 snapshot."""
+        dut = make_csr_file()
+        # Arm slot 0 as a store trigger.
+        dut.write(tid=0, csr_num=0x7A0, value=0)
+        dut.sim_tick()
+        dut.write(tid=0, csr_num=0x7A2, value=0x80002000)
+        dut.sim_tick()
+        store_val = 0x2000000000000000 | (1 << 6) | (1 << 1)
+        dut.write(tid=0, csr_num=0x7A1, value=store_val)
+        dut.sim_tick()
+        snap = dut.read_triggers(tid=0)
+        assert len(snap) == 4
+        assert snap[0]["tdata1"] == store_val
+        assert snap[0]["tdata2"] == 0x80002000
+        # Slot 1 remains disabled.
+        assert snap[1]["tdata1"] == (0xF << 60)
+
+    def test_reset_disables_all_triggers(self):
+        """sim_reset() clears tselect and disables every slot."""
+        dut = make_csr_file()
+        dut.write(tid=0, csr_num=0x7A0, value=1)
+        dut.write(tid=0, csr_num=0x7A1, value=0x2000000000000044)
+        dut.write(tid=0, csr_num=0x7A2, value=0x80002000)
+        dut.sim_tick()
+        dut.sim_reset()
+        assert dut.read(tid=0, csr_num=0x7A0) == 0
+        assert dut.read(tid=0, csr_num=0x7A1) == (0xF << 60)
+        assert dut.read(tid=0, csr_num=0x7A2) == 0
+        snap = dut.read_triggers(tid=0)
+        for slot in snap:
+            assert slot["tdata1"] == (0xF << 60)

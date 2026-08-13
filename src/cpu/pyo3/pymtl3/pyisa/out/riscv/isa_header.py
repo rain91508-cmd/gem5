@@ -52907,11 +52907,6 @@ class Wfi(Instruction):
 
         # Construct and return result dataclass
         _result = SystemPrivResult()
-        _result.trap_detect = trap_detect
-        _result.trap_type = trap_type
-        _result.trap_cause = trap_cause
-        _result.fault_detect = True
-        _result.fault_type = trap_cause
 
         return _result
 
@@ -52940,7 +52935,7 @@ class Sfence_vma(Instruction):
         # Execute
 
         # SFENCE.VMA - memory fence for VM(self.machInst) (simplified)
-        xc.do_fence(0xF, 0xF, 0)
+        pass
 
         # Write destination operands
 
@@ -52952,7 +52947,7 @@ class Sfence_vma(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         # SFENCE.VMA - memory fence for VM(self.machInst) (simplified)
-        xc.do_fence(0xF, 0xF, 0)
+        pass
 
         # Construct and return result dataclass
         _result = SystemPrivResult()
@@ -53116,7 +53111,7 @@ class Hfence_vvma(Instruction):
         # Execute
 
         # HFENCE.VVMA - hypervisor fence (simplified)
-        xc.do_fence(0xF, 0xF, 0)
+        pass
 
         # Write destination operands
 
@@ -53128,7 +53123,7 @@ class Hfence_vvma(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         # HFENCE.VVMA - hypervisor fence (simplified)
-        xc.do_fence(0xF, 0xF, 0)
+        pass
 
         # Construct and return result dataclass
         _result = SystemPrivResult()
@@ -53294,16 +53289,15 @@ class Mnret(Instruction):
 
 class Hfence_gvma(Instruction):
     # Instruction flags
-    IsInteger = True
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
     opClass = "No_OpClass"
     # Register operand counts
-    numSrcRegs = 2
+    numSrcRegs = 0
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ["RS1", "RS2"]
+    srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
     category = "SYSTEM_PRIV"
@@ -53313,26 +53307,11 @@ class Hfence_gvma(Instruction):
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
-        Rs1 = unsigned_dword(xc.get_int_reg(RS1(self.machInst)))
-        Rs2 = unsigned_dword(xc.get_int_reg(RS2(self.machInst)))
 
         # Execute
 
         # HFENCE.GVMA - Hypervisor Fence Guest Virtual Memory Attribute
         # Simplified for Python backend (no MMU demapPage)
-        pm = xc.readMiscReg(MISCREG_PRV)
-        status = xc.readMiscReg(MISCREG_STATUS)
-        misa = xc.readMiscReg(MISCREG_ISA)
-
-        # Check RVH bit (bit 7) in MISA
-        if not (misa & (1 << 7)):
-            raise IllegalInstFault("hfence needs RVH", self.machInst)
-        # Check TVM bit (bit 20) in STATUS
-        tvm = (status >> 20) & 0x1
-        if pm < PRV_S or (pm == PRV_S and tvm == 1):
-            raise IllegalInstFault("hfence in U or TVM on", self.machInst)
-        # MMU demapPage not available in Python backend
-        # xc.tcBase().getMMUPtr().demapPage(Rs1, Rs2)
         pass  # Fence operation is implicit
 
         # Write destination operands
@@ -53341,26 +53320,11 @@ class Hfence_gvma(Instruction):
 
     def compute(self, operands):
         # Read from operand dataclass
-        Rs1 = operands.src_val_0
-        Rs2 = operands.src_val_1
 
         # Execute (using phased_code with xc refs replaced)
 
         # HFENCE.GVMA - Hypervisor Fence Guest Virtual Memory Attribute
         # Simplified for Python backend (no MMU demapPage)
-        pm = xc.readMiscReg(MISCREG_PRV)
-        status = xc.readMiscReg(MISCREG_STATUS)
-        misa = xc.readMiscReg(MISCREG_ISA)
-
-        # Check RVH bit (bit 7) in MISA
-        if not (misa & (1 << 7)):
-            raise IllegalInstFault("hfence needs RVH", self.machInst)
-        # Check TVM bit (bit 20) in STATUS
-        tvm = (status >> 20) & 0x1
-        if pm < PRV_S or (pm == PRV_S and tvm == 1):
-            raise IllegalInstFault("hfence in U or TVM on", self.machInst)
-        # MMU demapPage not available in Python backend
-        # xc.tcBase().getMMUPtr().demapPage(Rs1, Rs2)
         pass  # Fence operation is implicit
 
         # Construct and return result dataclass

@@ -36,8 +36,16 @@ from .params import O3Params as P
 # misa: Machine ISA Register (read-only)
 # Bit layout: MXL[63:62] | 0 | extensions[25:0]
 # RV64G: MXL=2 (XLEN=64), extensions = I(8) | M(4) | A(1) | F(2) | D(1) | C(1) | U(0) | S(0)
-#   = 0x141129
-MISA_DEFAULT = 0x8000000000141129
+#   = 0x14112D
+# Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: C (bit 2) is SET — the
+# model's fetch/decoder implement RVC (2-byte instructions at any even PC,
+# IALIGN=16), and Spike's misa reads 0x800000000014112d. The old default
+# 0x...1129 (C=0, IALIGN=32) contradicted the RVC-always-on fetch: the
+# IALIGN=32 fetch-misalign trap (mcause=0) would fire on legal RVC control-
+# flow targets in rv64uc-p-rvc. With C=1, misa.C truthfully reflects the
+# model's IALIGN, and the ma_fetch test's csrsi/csrci sequence still toggles
+# it exactly as Spike does.
+MISA_DEFAULT = 0x800000000014112D
 
 # MISCREG_PRV storage key in the CSRFile dict.
 #
@@ -63,6 +71,46 @@ MISCREG_PRV_KEY = 0x80000001
 FP_FFLAGS = 0x001
 FP_FRM = 0x002
 FP_FCSR = 0x003
+
+
+# ---------------------------------------------------------------------------
+# Trigger module (RISC-V debug spec §5; Spike trigger_count=4).
+# plan-set Problem 1 (GRILL DECISION 1): FULL MCONTROL hardware-breakpoint
+# implementation — not a stub. tselect (0x7a0) selects the active slot;
+# tdata1/2/3 (0x7a1-0x7a3) access the selected slot; tinfo (0x7a4) is
+# read-only (supported-types mask). tcontrol (0x7a5) is intentionally NOT
+# added — Spike traps on it under --isa=rv64gc (S extension enabled),
+# and riscv-tests breakpoint.S exercises exactly that trap.
+# Constants live at module level (checker: not component variables).
+TRIGGER_TSELECT = 0x7A0
+TRIGGER_TDATA1 = 0x7A1
+TRIGGER_TDATA2 = 0x7A2
+TRIGGER_TDATA3 = 0x7A3
+TRIGGER_TINFO = 0x7A4
+# Number of trigger slots (matches Spike default trigger_count=4).
+TRIGGER_COUNT = 4
+
+# tdata1 type field (bits 63:60): 2 = legacy MCONTROL (what riscv-tests
+# breakpoint.S writes via `2 << (xlen-4)`), 6 = MCONTROL6 (debug spec v0.14+),
+# 15 = disabled. Spike accepts both 2 and 6 as functional MCONTROL triggers.
+TRIGGER_TYPE_MCONTROL = 2
+TRIGGER_TYPE_MCONTROL6 = 6
+TRIGGER_TYPE_DISABLED = 15
+
+# tinfo (0x7a4) read-only value: Spike tinfo_read returns the supported
+# types bitmask | VERSION_1<<24. We advertise the MCONTROL types only
+# (2/6/15) — the plan-set scope is MCONTROL, not icount/etrigger.
+TINFO_DEFAULT = (
+    (1 << TRIGGER_TYPE_MCONTROL)
+    | (1 << TRIGGER_TYPE_MCONTROL6)
+    | (1 << TRIGGER_TYPE_DISABLED)
+    | (1 << 24)  # CSR_TINFO_VERSION_1
+)
+
+
+# (The tdata1 WARL legalizer is defined as a nested function inside
+# construct() — R32 requires helper functions used by CalleeIfcCL methods
+# to be construct-local, matching _make_csr_storage/_make_triggers_state.)
 
 
 # ---------------------------------------------------------------------------
@@ -132,6 +180,89 @@ class CSRFileCL(Component):
 
         s._make_fflags_state = _make_fflags_state
         s._state_fflags = _make_fflags_state()
+
+        # Trigger module state (plan-set Problem 1, GRILL DECISION 1).
+        # Per-thread: _state_tselect[tid] = selected slot index (0..3);
+        # _state_triggers[tid][slot] = {"tdata1", "tdata2", "tdata3"}.
+        # tdata1 is the WARL-legalized value (type=15 disabled on reset).
+        # Only @update_ff (up_csr_write) mutates this — CSR writes are
+        # buffered in _pending_write and applied here, so reads
+        # (combinational) always see committed trigger state.
+
+        # R32: construct-local WARL legalizer (called by _write_method).
+        # Type 2 (MCONTROL) and type 6 (MCONTROL6) share the same bit
+        # layout for every field riscv-tests uses (m/s/u at 6/4/3,
+        # execute/store/load at 2/1/0, action at 15:12, chain at 11,
+        # match at 10:7, dmode at 59); only select differs (bit 19 vs 21)
+        # and is 0 in all test writes. Unsupported types legalize to
+        # DISABLED (type 15) like Spike. Field semantics per
+        # debug_defines.h / Spike triggers.cc:
+        #   - timing: execute triggers force before (0); load-data
+        #     (select=1 && load=1) force after (1); else preserve bit 18.
+        #   - action: >3 or (debug-mode action with dmode=0) → breakpoint.
+        #   - match: NAPOT(1) with maskmax=0 → equal(0); unknown → equal.
+        def _legalize_tdata1(value):
+            v = value & 0xFFFFFFFFFFFFFFFF
+            t = (v >> 60) & 0xF
+            if t not in (TRIGGER_TYPE_MCONTROL, TRIGGER_TYPE_MCONTROL6):
+                # Disabled or unsupported type: read-back = type + dmode.
+                return (TRIGGER_TYPE_DISABLED << 60) | (((v >> 59) & 1) << 59)
+            dmode = (v >> 59) & 1
+            hit = (v >> 20) & 1
+            select = (v >> 19) & 1
+            execute = (v >> 2) & 1
+            load = v & 1
+            if execute:
+                timing = 0  # execute triggers fire before retirement
+            elif select and load:
+                timing = 1  # load data triggers forced after (no re-load)
+            else:
+                timing = (v >> 18) & 1
+            action_in = (v >> 12) & 0xF
+            if action_in > 3 or (action_in == 1 and dmode == 0):
+                action = 0
+            else:
+                action = action_in
+            chain = (v >> 11) & 1
+            match_in = (v >> 7) & 0xF
+            if match_in in (0, 2, 3, 4, 5):
+                match = match_in  # EQUAL / GE / LT / MASK_LOW / MASK_HIGH
+            else:
+                match = 0  # NAPOT(1) unsupported (maskmax=0) / unknown
+            m = (v >> 6) & 1
+            s_bit = (v >> 4) & 1
+            u = (v >> 3) & 1
+            store = (v >> 1) & 1
+            out = t << 60
+            out |= (dmode << 59) | (hit << 20) | (select << 19)
+            out |= (timing << 18) | (action << 12) | (chain << 11)
+            out |= (match << 7) | (m << 6) | (s_bit << 4) | (u << 3)
+            out |= (execute << 2) | (store << 1) | load
+            return out
+
+        s._legalize_tdata1 = _legalize_tdata1
+
+        # cl_check: const_func
+        def _make_tselect_state():
+            return [0] * s._cfg_max_threads
+
+        # cl_check: const_func
+        def _make_triggers_state():
+            result = [None] * s._cfg_max_threads
+            for tid in range(s._cfg_max_threads):
+                slots = [None] * 4  # TRIGGER_COUNT
+                for slot in range(4):
+                    slots[slot] = {
+                        "tdata1": (0xF << 60),  # type=15 disabled
+                        "tdata2": 0,
+                        "tdata3": 0,
+                    }
+                result[tid] = slots
+            return result
+
+        s._make_triggers_state = _make_triggers_state
+        s._state_tselect = _make_tselect_state()
+        s._state_triggers = _make_triggers_state()
 
         # D9: pending fflags SRAM write slots (2 write ports, registered).
         # Each slot is (phys_idx, value) or None. Written by CalleeIfcCL
@@ -209,7 +340,26 @@ class CSRFileCL(Component):
                 return (_composite >> 5) & 0x7
             if csr_num == FP_FCSR:
                 return _composite & 0xFF
-            return s._state_csr[tid].get(csr_num, 0)
+            if csr_num == TRIGGER_TSELECT:
+                return s._state_tselect[tid]
+            if csr_num == TRIGGER_TDATA1:
+                return s._state_triggers[tid][s._state_tselect[tid]]["tdata1"]
+            if csr_num == TRIGGER_TDATA2:
+                return s._state_triggers[tid][s._state_tselect[tid]]["tdata2"]
+            if csr_num == TRIGGER_TDATA3:
+                return s._state_triggers[tid][s._state_tselect[tid]]["tdata3"]
+            if csr_num == TRIGGER_TINFO:
+                return TINFO_DEFAULT
+            _val = s._state_csr[tid].get(csr_num, 0)
+            # sstatus (0x100) is the S-mode view of mstatus (0x300) —
+            # RISC-V privileged spec §4.1.1. No 0x100 key exists (writes
+            # fold into mstatus; never create a 0x100 key), so derive the
+            # RV64 sstatus fields (SD|UXL|MXR|SUM|XS|FS|SPP|SPIE|SIE)
+            # from mstatus on the fly. Without this, `csrr a0, sstatus`
+            # reads absent key -> 0 instead of UXL=2 (rv64si-p-csr test_18).
+            if csr_num == 0x100:
+                return s._state_csr[tid].get(0x300, 0) & 0x80000003000DE122
+            return _val
 
         s.read = CalleeIfcCL(
             method=_read_method,
@@ -238,6 +388,17 @@ class CSRFileCL(Component):
                 csr_num = FP_FCSR
             elif csr_num == FP_FCSR:
                 value = value & 0xFF
+            elif csr_num == 0x100:
+                # sstatus (0x100) is the S-mode view of mstatus (0x300) —
+                # RISC-V privileged spec §4.1.1. Writes fold into mstatus;
+                # no 0x100 key is ever created. RV64 sstatus RW mask
+                # 0x3000DE122 (the RO SD bit 63 is excluded); then apply
+                # the same UXL/SXL WARL preservation as the mstatus write
+                # below so a `csrw sstatus, x0` cannot wipe UXL/SXL.
+                cur = s._state_csr[tid].get(0x300, 0)
+                value = (cur & ~0x3000DE122) | (value & 0x3000DE122)
+                value = (value & ~0xA00000000) | (cur & 0xA00000000)
+                csr_num = 0x300
             elif csr_num == 0x300:
                 # mstatus: preserve the WARL UXL[33:32] and SXL[35:34]
                 # fields (RV64 -> both read 0b10). RISC-V unpriv §3.1.6.1
@@ -249,6 +410,22 @@ class CSRFileCL(Component):
                 # csrwi/csrs/csrrc/csrrw can destroy them.
                 cur = s._state_csr[tid].get(0x300, 0)
                 value = (value & ~0xA00000000) | (cur & 0xA00000000)
+            elif csr_num == TRIGGER_TSELECT:
+                # tselect: WARL — only indices below TRIGGER_COUNT stick
+                # (Spike tselect_csr_t: `(val < TM.count()) ? val : read()`).
+                if value >= TRIGGER_COUNT:
+                    value = s._state_tselect[tid]
+            elif csr_num == TRIGGER_TDATA1:
+                # WARL-legalize at the write method; the @update_ff commit
+                # applies the legalized value to the selected slot.
+                value = _legalize_tdata1(value)
+            elif csr_num == TRIGGER_TDATA2:
+                value = value & 0xFFFFFFFFFFFFFFFF
+            elif csr_num == TRIGGER_TDATA3:
+                value = value & 0xFFFFFFFFFFFFFFFF
+            # TRIGGER_TINFO (0x7a4) is read-only — the FUPool CSR legality
+            # check (validate_csr_access_for_prv) traps a write before it
+            # ever reaches here.
             s._pending_write = (tid, csr_num, value)
 
         s.write = CalleeIfcCL(
@@ -288,6 +465,34 @@ class CSRFileCL(Component):
         s.cmt_write = CalleeIfcCL(
             method=_cmt_write_method,
             rdy=lambda: s._pending_cmt_write is None,
+        )
+
+        # ------------------------------------------------------------------
+        # CalleeIfcCL: read_triggers(tid) -> list of slot dicts
+        # Combinational — returns the FULL committed trigger snapshot
+        # (tdata1/tdata2/tdata3 per slot) so the FUPool can match MCONTROL
+        # triggers at execute time (plan-set Problem 1). ReadOperandCL
+        # stamps this snapshot on every issued instruction; the FUPool
+        # decodes tdata1 (type/mode/action/execute/store/load) and compares
+        # against the instruction PC / LSU effective address.
+        # ------------------------------------------------------------------
+
+        def _read_triggers_method(tid=0):
+            if tid < 0 or tid >= s._cfg_max_threads:
+                return []
+            snapshot = [None] * 4  # TRIGGER_COUNT
+            for slot in range(4):
+                trig = s._state_triggers[tid][slot]
+                snapshot[slot] = {
+                    "tdata1": trig["tdata1"],
+                    "tdata2": trig["tdata2"],
+                    "tdata3": trig["tdata3"],
+                }
+            return snapshot
+
+        s.read_triggers = CalleeIfcCL(
+            method=_read_triggers_method,
+            rdy=lambda: True,
         )
 
         # ------------------------------------------------------------------
@@ -369,6 +574,10 @@ class CSRFileCL(Component):
                 # clear pending fflags writes (R17: match construct init).
                 s._state_fflags = _make_fflags_state()
                 s._pending_fflags_write = _make_fflags_pending()
+                # plan-set Problem 1: reset the trigger module (tselect=0,
+                # all slots disabled type=15). Match construct init (R17).
+                s._state_tselect = _make_tselect_state()
+                s._state_triggers = _make_triggers_state()
                 for tid in range(s._cfg_max_threads):
                     s._state_csr[tid] = {
                         0x301: MISA_DEFAULT,  # misa
@@ -413,7 +622,25 @@ class CSRFileCL(Component):
                     s._pending_cmt_write = None
                 if s._pending_write is not None:
                     tid, csr_num, value = s._pending_write
-                    s._state_csr[tid][csr_num] = value
+                    if csr_num == TRIGGER_TSELECT:
+                        # Legalized at the write method (index < COUNT).
+                        s._state_tselect[tid] = value
+                    elif csr_num in (
+                        TRIGGER_TDATA1,
+                        TRIGGER_TDATA2,
+                        TRIGGER_TDATA3,
+                    ):
+                        # tdata1 is WARL-legalized at the write method;
+                        # tdata2/tdata3 are masked at the write method.
+                        _slot = s._state_tselect[tid]
+                        if csr_num == TRIGGER_TDATA1:
+                            s._state_triggers[tid][_slot]["tdata1"] = value
+                        elif csr_num == TRIGGER_TDATA2:
+                            s._state_triggers[tid][_slot]["tdata2"] = value
+                        else:
+                            s._state_triggers[tid][_slot]["tdata3"] = value
+                    else:
+                        s._state_csr[tid][csr_num] = value
                     s._pending_write = None
 
         # read() returns only committed _state_csr (no write-forwarding from

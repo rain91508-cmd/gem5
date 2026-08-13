@@ -126,6 +126,13 @@ class O3CoreCL(Component):
         # Frontend.decode_to_rename → Rename.decode_from
         s.frontend.decode_to_rename //= s.control.decode_from
 
+        # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: feed misa.C
+        # (IALIGN) from the CSRFile to the Fetch frontend. FetchCL.csr_read
+        # is a CallerIfcCL; IEW's CSRFile.read is a pure combinational
+        # CalleeIfcCL (reads committed _state_csr). Fan-in: the same read
+        # port already serves WriteBack + the 5 ReadOperand clusters.
+        s.frontend.fetch.csr_read //= s.iew.csr_file.read
+
         # Rename.rename_to_iew → IEW.rename_to_iew
         # O3ControlCL exposes call_rename_to_iew (CallerIfcCL) that fires
         # when its rename_to_iew CalleeIfcCL is invoked by Rename.
