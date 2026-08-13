@@ -35,18 +35,24 @@ fp-fcmp, fp-ldst, fp-move.)**)
 
 ## Current Focus
 
-**rv64mi-p-csr — 6 fixes verified, final tb prv_key fix implementing (2026-08-13).**
-UXL/SXL WARL + FUPool FS-check + CSR serialize-after + store-fault routing +
-MRET true-NOP exclusion + test-14 CSR read-only write trap all VERIFIED on
-`sa-csr-mi-pymtl3`: rv64mi-p-csr exit 37→31 (tests 18/12/13/14 pass; zicntr
-no-false-trap, siblings, rv64ui 14/14, FP 12/12, block tests green). **Test 15**
-root cause PROVEN: tb trap handler uses stale `prv_key = 1`
-(`o3_core_bare_metal_tb_cl.py:525`, `conftest.py:140`) vs `MISCREG_PRV_KEY =
-0x80000001` → priv_mode stuck at M → U-mode sstatus read never traps.
-**Grill-approved: fix both tb sites to 0x80000001** (diagnostic-proven exit=1).
-Final implementer running on `sa-csr-mi-pymtl3`. Plan-set:
-`docs/superpowers/plans/2026-08-12-plan-set-rv64mi-p-csr-uxl.md` (EXTENSION 6).
-Prior arc committed: FP-ISA review follow-ups (`e57d28ef38`, `7e013385ab`).
+**rv64mi-p-csr PASS — 7-fix cascade COMPLETE + committed `16a4d2ec8a` (2026-08-13).**
+The last known riscv-test failure (exit=37 = TESTNUM 18) is FIXED. Fixing it
+exposed a layered cascade of pre-existing CSR/trap-path bugs; all 7 fixes
+grilled + implemented via the two-phase flow on `sa-csr-mi-pymtl3`, merged to
+canonical, verified, and committed:
+1. mstatus UXL/SXL WARL write-side masking (test 18) — csr_file_cl.py.
+2. FP FS=off illegal-instruction trap (test 13) — FUPool mstatus_fs check.
+3. CSR serialize-after (test 12) — decode_cl fd_inst_serialize_after.
+4. Store-fault routing to WB (test 13) — faulted STA bundles → fu_complete.
+5. MRET true-NOP exclusion (test 13 trap return) — decode_cl fd_inst_is_return.
+6. CSR read-only write trap (test 14) — is_write from csr_write_valid +
+   _CSR_INFO read_only fixes (counters, misa WARL).
+7. tb priv key (test 15) — prv_key = MISCREG_PRV_KEY (0x80000001).
+**Verified on canonical:** rv64mi-p-csr exit=1 PASS; rv64mi siblings 6/6
+(mcsr/ma_addr/scall/sbreak/ld-misaligned/zicntr); FP 23/23; rv64ui 47/47;
+CSRFile 14 / LQCore 118 / LSQParent 265 / Testbench 52. Plan-set:
+`docs/superpowers/plans/2026-08-12-plan-set-rv64mi-p-csr-uxl.md`. Prior arc
+committed: FP-ISA review follow-ups (`e57d28ef38`, `7e013385ab`).
 Plan-set: `docs/superpowers/plans/2026-08-12-plan-set-fp-review-followups.md`.
 
 **✅ RESOLVED — rv64ui ISA Testbench integration TIMEOUT — FIXED + VERIFIED (2026-08-11).**
