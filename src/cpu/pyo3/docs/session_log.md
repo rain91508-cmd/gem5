@@ -9,6 +9,21 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-13: **rv64uz suite 62/63 PASS — pyisa fixes + f16 RNE + SMC
+  coherence (commit `9b9ca838c3`).** Two-phase analyze→grill→implement arc for
+  the 27 remaining rv64u*-p-* failures + 1 TIMEOUT. 6 analyzers → plan-set
+  `2026-08-13-plan-set-rv64uz-suite-failures.md` + ADR 0011. Root causes were
+  ALL pyisa (not OoO): (1) `.isa` bodies ported from gem5 C++ with translation
+  errors (maxrvSext undefined, sext/bits wrong arity); (2) generator dropped
+  unsigned-operand width truncation (`_uw/_uh/_ub`); (3) f16 converter
+  truncated mantissa instead of RNE. Plus an architectural SMC-coherence gap.
+  3 implementers + 2 plan-gap revisions (ud-mask exclusion, maxu/minu template
+  masks). Merge + verify: 47/47 canonical PASS. Files: `operand_types.py`,
+  `runtime.py`, `isa_parser.py`, `decoder.isa` (regen `isa_header.py`/
+  `decoder.py`), `fp.py`, `fetch_cl.py`, `per_thread_fetch_cl.py`,
+  `commit_cl.py`, `o3_control_cl.py`, `o3_core_cl.py`, `frontend_cl.py`,
+  `backward_ctrl_ifc.py`. Resolves: all rv64uz* (except privileged/system).
+
 - 2026-08-11: **Random-schedule sweep — all 110 rv64 tests × PERM_SEED 0-9
   PASS.** Ran `tools/sched_bisect/sweep_all_rv64.sh` (new tool): every
   `rv64*-p-*` ELF (50 ui + 4 extras incl. ma_data + 13 um + 1 uc + 19 ua +

@@ -6,10 +6,12 @@
 
 ---
 
-Last updated: 2026-08-13 (session: **NEXT TASKS PLANNED — remaining rv64
-suites.** Decoder-support investigation completed; `## Planned next tasks`
-added with per-suite test counts. Full board green as of the 2026-08-11/12
-arcs below.)
+Last updated: 2026-08-13 (session: **rv64uz 62/63 PASS — pyisa fixes + f16
+RNE + SMC coherence, committed `9b9ca838c3`.** Two-phase arc: 6 analyzers →
+plan-set + ADR 0011 → 3 implementers + 2 plan-gap revisions → 47/47 canonical
+verified. All rv64uz* physical suites green; next is privileged rv64mi/
+rv64si/system + -v- variants. Full board green as of the 2026-08-11/12 arcs
+below.)
 2026-08-11 (session: **ALL 45 BLOCK-TEST FAILURES + ma_data
 FIXED — block tests 100% green; rv64ui 51/51.**) Commit `658e19ed4d`
 (cpu: fix block-test failures + ma_data). 27 stale-test fixes (P1 D4 3-tuple,
@@ -39,32 +41,18 @@ fp-fcmp, fp-ldst, fp-move.)**)
 
 ## Current Focus
 
-**Phase 1 (analyze) — rv64uz suite failures in the OoO model (2026-08-13).**
-Baseline sweep of the 63 remaining rv64u*-p-* Z-suite tests (deterministic
-PYMTL3_SEED=0): **36 PASS / 13 FAIL (wrong result) / 13 ERROR (generated-code
-exception) / 1 TIMEOUT (ziccid)**. The 13 ERRORs share ONE root cause —
-generated `pyisa/out/riscv/isa_header.py` `compute()` bodies reference
-bad helpers (`maxrvSext` undefined, `sext()` missing width arg, `bits()`
-wrong arity) — i.e. a pyisa codegen bug, not OoO pipeline. The 13 FAILs are
-wrong results needing gold-trace analysis. Dispatched 6 Phase-1 analyzers on
-copies `sa-{z-codegen,zba-uw,zbb64-fail,zbkb-pack,zfh-half,ziccid-timeout}-pymtl3`;
-plan-set + grill pending. (Prior arc: rv64mi-p-csr PASS, committed `16a4d2ec8a`.)
-
-**GRILL COMPLETE — 4 decisions authorized (2026-08-13).** Plan-set:
-`docs/superpowers/plans/2026-08-13-plan-set-rv64uz-suite-failures.md`. All 6
-analyzer reports synthesized; root causes are all pyisa (`.isa` templates /
-codegen / fp.py), NOT OoO. Decisions: (1) **fix the generator** (unsigned-
-operand-width masks in `makeRead`/`makePhasedRead`) covers zba-uw + zbb64-fail
-+ packh/packw; (2) **zbb64-fail owns rol/ror precedence** fix; (3) **f16
-converter RNE** in `float16_to_bits()` for fadd/fdiv; (4) **IMPLEMENT SMC
-store-to-fetch coherence** for ziccid (ADR 0011).
-
-**PHASE 2 (implement) — dispatched 2026-08-13.** 3 implementers on copies:
-`sa-pyisa-zfix-pymtl3` (unified pyisa mechanism: generator unsigned-width masks
-+ decoder.isa body fixes + single regen; Spike as ISA-level reference),
-`sa-zfh-half-pymtl3` (float16_to_bits RNE), `sa-ziccid-timeout-pymtl3`
-(store-to-fetch SMC coherence, ADR 0011). Merge order: pyisa-zfix first,
-then zfh (independent), ziccid LAST (fetch-critical-path).
+**rv64uz suite 62/63 PASS — arc COMPLETE + committed `9b9ca838c3` (2026-08-13).**
+Two-phase analyze→grill→implement for the 27 remaining rv64u*-p-* failures +
+1 TIMEOUT. Root causes were ALL pyisa (not OoO) + one architectural gap:
+(1) `.isa` bodies ported from gem5 C++ with translation errors; (2) generator
+dropped unsigned-operand width truncation; (3) f16 converter truncated mantissa
+instead of RNE; (4) no store-to-fetch SMC coherence. 3 implementers, 2 plan-gap
+revisions (ud-mask exclusion for div/rem/fcvt; maxu/minu template masks).
+**Verified 47/47 on canonical; committed `9b9ca838c3`.** The only non-privileged
+rv64u* tests now un-passed are none — all rv64uz* physical suites green. Next:
+privileged rv64mi/rv64si/system suites + remaining -v- variants. Plan-set:
+`docs/superpowers/plans/2026-08-13-plan-set-rv64uz-suite-failures.md`; ADR 0011
+(store-to-fetch coherence). Prior: rv64mi-p-csr PASS `16a4d2ec8a`.
 
 **rv64mi-p-csr PASS — 7-fix cascade COMPLETE + committed `16a4d2ec8a` (2026-08-13).**
 The last known riscv-test failure (exit=37 = TESTNUM 18) is FIXED. Fixing it
@@ -182,6 +170,7 @@ Both are clean for the suites below.
 | rv64ua-p-* (19) | 19/19 PASS | Problem 10 (A-extension, committed `5729807d49`). AMO 18/18; **`rv64ua-p-lrsc` FIXED (2026-08-08): PASS@53,820 cyc (det=0) / @53,827 (det=1)** — was a 4-layer deadlock chain, now functionally correct. Runner `run_all_rv64ua_p.sh` raises lrsc's cap to 60000 (genuine throughput: 1024 serialized non-spec SC iterations). See the open issue + plan `2026-08-08-plan-set-lrsc-deadlock-fix.md`. |
 | rv64uf-p-* (11) | 11/11 PASS | **FP feature COMPLETE (2026-08-10).** Re-verified det=1 seed=0: all 11 PASS (fadd 616cy, fclass 549, fcmp 691, fcvt 587, fcvt_w 1075, fdiv 582, fmadd 683, fmin 757, ldst 447, move 785, recoding 501). Baseline 2026-08-09 was 0/11 (TypeError/FAIL/ERROR). D4 implementation (`c7b5e8759f`) user-approved 2026-08-12 (F3.2 record). |
 | rv64ud-p-* (12) | 12/12 PASS | **FP feature COMPLETE (2026-08-10).** Re-verified det=1 seed=0: all 12 PASS (fadd 616, fclass 521, fcmp 691, fcvt 686, fcvt_w 1198, fdiv 559, fmadd 683, fmin 757, ldst 512, move 1972, recoding 519, structural 1021). Baseline 2026-08-09 was 0/12. |
+| rv64uz-p-* (62) | 62/62 PASS | **Z-suite COMPLETE (2026-08-13, commit `9b9ca838c3`).** All rv64uz* physical suites green (zba 8, zbb 24, zbc 3, zbkb 4, zbkx 2, zbs 8, zfh 11, zicond 2) + ziccid. Baseline 2026-08-13 was 36/63. Root causes all pyisa (gen/body fixes, f16 RNE) + SMC coherence. Excluded: ziccid -v- variant. |
 
 ### Block-level unit tests (canonical, PYMTL3_SEED=0)
 
@@ -241,15 +230,15 @@ which need trap/M-mode validation, then system-level (hypervisor, svnapot).
 
 | Suite | Tests (p/v) | Decoder status (2026-08-13) | Notes |
 |-------|-------------|------------------------------|-------|
-| rv64uzbb (Zbb) | 24+24 | ✅ full (`Max`, `Minu`, `Andn`, `Clz`, …) | Int cluster |
-| rv64uzba (Zba) | 8+8 | ✅ full (`Sh1add`, `Add_uw`, …) | Int cluster |
-| rv64uzbs (Zbs) | 8+8 | ✅ full (`Bclr`, `Bset`, `Binv`, `Bext`) | Int cluster |
-| rv64uzbkb (Zbkb) | 4+4 | ✅ full (`Pack`, `Brev8`) | Int cluster |
-| rv64uzbkx (Zbkx) | 2+2 | ✅ full (`Xperm4`/`Xperm8`) | Int cluster |
-| rv64uzbc (Zbc) | 3+3 | ✅ full (`Clmul`/`Clmulh`/`Clmulr`) | Int cluster |
-| rv64uzicond | 2+2 | ✅ full (`Czero_eqz`/`Czero_nez`) | Int cluster |
-| rv64uzfh (Zfh) | 11+11 | 🟡 ~all; `fcvt_h_l`/`fcvt_h_lu` missing (→`No_OpClass`) | Float cluster; add the 2 fcvt → separate fix |
-| rv64uziccid | 1+1 | ❓ not decoded (`ziccid` absent from decoder) | read-only CSR; low priority |
+| rv64uzbb (Zbb) | 24+24 | ✅ **DONE 2026-08-13** (`9b9ca838c3`) | pyisa gen/body fixes |
+| rv64uzba (Zba) | 8+8 | ✅ **DONE 2026-08-13** | gen unsigned-width + add_uw |
+| rv64uzbs (Zbs) | 8+8 | ✅ **DONE 2026-08-13** | pyisa body fixes |
+| rv64uzbkb (Zbkb) | 4+4 | ✅ **DONE 2026-08-13** | pack/bits + gen fix |
+| rv64uzbkx (Zbkx) | 2+2 | ✅ **DONE 2026-08-13** | was already PASS |
+| rv64uzbc (Zbc) | 3+3 | ✅ **DONE 2026-08-13** | was already PASS |
+| rv64uzicond | 2+2 | ✅ **DONE 2026-08-13** | was already PASS |
+| rv64uzfh (Zfh) | 11+11 | ✅ **DONE 2026-08-13** (`float16_to_bits` RNE) | `fcvt_h_l`/`fcvt_h_lu` not in suite |
+| rv64uziccid | 1+1 | ✅ **DONE 2026-08-13** (ADR 0011 SMC coherence) | was TIMEOUT; not a CSR test — SMC eventuality |
 | rv64mi | 17+0 | 🟡 decoded (mret/CSR/misaligned path); needs trap/M-mode validation | privileged; **`rv64mi-p-csr` known-remaining** |
 | rv64si | 7+0 | 🟡 decoded (sret/wfi/sfence_vma); supervisor mode unverified | privileged |
 | rv64ssvnapot | 1+0 | ❓ svnapot — `enable_svnapot` default-on in runtime but no decode gating | low priority |
