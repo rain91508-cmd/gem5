@@ -1284,9 +1284,32 @@ class DecodeCL(Component):
             # funct3=1. This avoids full instruction decode while correctly
             # identifying the instruction that needs serialize-after behavior.
             # Fence (funct3=0) does NOT have IsSerializeAfter.
+            #
+            # EXTENSION 2 (grill-approved): also mark the six CSR-variant
+            # instructions (csrrw/csrrs/csrrc/csrrwi/csrrsi/csrrci — SYSTEM
+            # opcode 0x73, funct3 ∈ {1,2,3,5,6,7}) as commit-time
+            # serialization points. Same encoding idiom as the D9 fflags
+            # check (lines 1226-1236). Their CSRFile write (wb_csr_write,
+            # fired at writeback) must be visible to younger instructions
+            # that read the archival CSR path (csr_read(0x300) =
+            # mstatus/mepc/mtvec); the squash-after chain refetches from
+            # pc+4 so younger insts re-execute after the CSR retires.
+            # funct3=0 (mret/ecall/sret/wfi/sfence.vma) is EXCLUDED —
+            # those have separate trap/syscall paths and double-marking
+            # would conflict.
             _opcode = machInst & 0x7F
             _funct3 = (machInst >> 12) & 0x7
-            inst.fd_inst_serialize_after = _opcode == 0x0F and _funct3 == 0x1
+            _serialize_after_csr = _opcode == 0x73 and _funct3 in (
+                1,
+                2,
+                3,
+                5,
+                6,
+                7,
+            )
+            inst.fd_inst_serialize_after = _serialize_after_csr or (
+                _opcode == 0x0F and _funct3 == 0x1
+            )
 
             # Per-field: canIssue (Spec Section 1.3)
             inst.fd_inst_can_issue = inst.fd_inst_num_srcs == 0
@@ -1887,7 +1910,9 @@ class DecodeCL(Component):
                     # advances from the next head entry's own pc+inst_size,
                     # bc_done_seqnum uses "≤ N" semantics, and the squash
                     # walk is gap-tolerant. (fd_inst_fault is int-typed: 0 =
-                    # no fault.)
+                    # no fault.) MRET/SRET (fd_inst_is_return) are excluded:
+                    # they are control-flow (redirect PC to mepc/sepc) —
+                    # dropping them means a trap handler can never return.
                     _nop_opc = P.get_opclass_str_for_int(inst.fd_inst_op_class)
                     is_true_nop = (
                         _nop_opc
@@ -1900,6 +1925,7 @@ class DecodeCL(Component):
                         and inst.fd_inst_fault == 0
                         and not inst.fd_inst_serialize_after
                         and not inst.fd_inst_is_branch
+                        and not inst.fd_inst_is_return
                     )
                     # Convert to DynInstDecodeRename and push to
                     # decode-to-rename buffer (Spec Section 3.2)

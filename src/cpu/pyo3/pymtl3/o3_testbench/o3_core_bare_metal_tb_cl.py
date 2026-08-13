@@ -18,6 +18,7 @@ _pymtl3_dir = os.path.dirname(__file__)
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
+from o3.csr_file_cl import MISCREG_PRV_KEY
 from o3.o3_core_cl import O3CoreCL
 from o3.params import O3Params as P
 from pymtl3 import (
@@ -522,8 +523,9 @@ class O3CoreBareMetalTbCL(Component):
             mepc_csr = 0x341  # standard RISC-V mepc
             mcause_csr = 0x342  # standard RISC-V mcause
             mtvec_csr = 0x305  # standard RISC-V mtvec
-            prv_key = 1  # MISCREG_PRV
-
+            # ADR 0038 relocated MISCREG_PRV from key 1 (fflags collision) to
+            # MISCREG_PRV_KEY = 0x80000001 — stale key 1 read fflags (0x001).
+            prv_key = MISCREG_PRV_KEY
             if fc > 0:
                 # Exception (ecall, ebreak, illegal instruction, etc.)
                 current_prv = csr._state_csr[tid].get(prv_key, 3)
@@ -535,6 +537,13 @@ class O3CoreBareMetalTbCL(Component):
                 mpie = (mstatus >> 3) & 0x1
                 mstatus = (mstatus & ~(1 << 7)) | (mpie << 7)
                 mstatus &= ~(1 << 3)  # MIE = 0
+                # Direct dict write bypasses CSRFileCL._write_method, so apply
+                # the same UXL/SXL WARL preservation here (RISC-V §3.1.6.1).
+                # The RMW already carries them, but guard explicitly so no
+                # future non-RMW write can destroy UXL=2/SXL=2 (rv64mi-p-csr).
+                mstatus = (mstatus & ~0xA00000000) | (
+                    csr._state_csr[tid].get(mstatus_csr, 0) & 0xA00000000
+                )
                 csr._state_csr[tid][mstatus_csr] = mstatus
                 # Return mtvec so Commit redirects to the actual trap vector
                 # (falls back to 0x80000004 if mtvec was never written).
@@ -548,6 +557,11 @@ class O3CoreBareMetalTbCL(Component):
                 mstatus = (mstatus & ~(1 << 3)) | (mpie << 3)  # MIE = MPIE
                 mstatus |= 1 << 7  # MPIE = 1
                 mstatus &= ~(0x3 << 11)  # MPP = 0
+                # Same UXL/SXL WARL preservation as the exception path above
+                # (direct dict write bypasses CSRFileCL._write_method).
+                mstatus = (mstatus & ~0xA00000000) | (
+                    csr._state_csr[tid].get(mstatus_csr, 0) & 0xA00000000
+                )
                 csr._state_csr[tid][mstatus_csr] = mstatus
                 return None
 

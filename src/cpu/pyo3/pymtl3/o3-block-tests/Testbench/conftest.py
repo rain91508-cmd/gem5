@@ -50,6 +50,11 @@ sys.modules["o3.interfaces"] = _o3_interfaces
 import pytest
 from pymtl3 import DefaultPassGroup
 
+# ADR 0038 relocated MISCREG_PRV from key 1 (fflags collision) to
+# MISCREG_PRV_KEY = 0x80000001. The trap handler below reads/writes priv_mode
+# via this key; stale key 1 read fflags (0x001) instead.
+from o3.csr_file_cl import MISCREG_PRV_KEY
+
 # ---------------------------------------------------------------------------
 # Inter-test state cleanup
 # ---------------------------------------------------------------------------
@@ -137,7 +142,7 @@ def make_testbench(**kwargs):
         mepc_csr = 0x341  # standard RISC-V mepc
         mcause_csr = 0x342  # standard RISC-V mcause
         mtvec_csr = 0x305  # standard RISC-V mtvec
-        prv_key = 1  # MISCREG_PRV
+        prv_key = MISCREG_PRV_KEY  # ADR 0038
 
         if fc > 0:
             # Exception (ecall, ebreak, illegal instruction, etc.)
@@ -150,6 +155,12 @@ def make_testbench(**kwargs):
             mpie = (mstatus >> 3) & 0x1
             mstatus = (mstatus & ~(1 << 7)) | (mpie << 7)
             mstatus &= ~(1 << 3)  # MIE = 0
+            # Direct dict write bypasses CSRFileCL._write_method, so apply
+            # the same UXL/SXL WARL preservation here (RISC-V §3.1.6.1),
+            # matching o3_core_bare_metal_tb_cl.py's _cpu_trap_handler.
+            mstatus = (mstatus & ~0xA00000000) | (
+                csr._state_csr[tid].get(mstatus_csr, 0) & 0xA00000000
+            )
             csr._state_csr[tid][mstatus_csr] = mstatus
             # Return mtvec so Commit redirects to the actual trap vector.
             return csr._state_csr[tid].get(mtvec_csr, 0x80000004)
@@ -162,6 +173,11 @@ def make_testbench(**kwargs):
             mstatus = (mstatus & ~(1 << 3)) | (mpie << 3)  # MIE = MPIE
             mstatus |= 1 << 7  # MPIE = 1
             mstatus &= ~(0x3 << 11)  # MPP = 0
+            # Same UXL/SXL WARL preservation as the exception path above
+            # (direct dict write bypasses CSRFileCL._write_method).
+            mstatus = (mstatus & ~0xA00000000) | (
+                csr._state_csr[tid].get(mstatus_csr, 0) & 0xA00000000
+            )
             csr._state_csr[tid][mstatus_csr] = mstatus
             return None
 

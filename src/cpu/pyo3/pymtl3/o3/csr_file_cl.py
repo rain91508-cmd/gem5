@@ -238,6 +238,17 @@ class CSRFileCL(Component):
                 csr_num = FP_FCSR
             elif csr_num == FP_FCSR:
                 value = value & 0xFF
+            elif csr_num == 0x300:
+                # mstatus: preserve the WARL UXL[33:32] and SXL[35:34]
+                # fields (RV64 -> both read 0b10). RISC-V unpriv §3.1.6.1
+                # makes them WARL; a `csrwi mstatus, 0` (boot preamble in
+                # env/p/riscv_test.h) would otherwise wipe them raw to 0,
+                # destroying UXL/SXL (rv64mi-p-csr test_18 reads UXL back).
+                # Grill-approved (2026-08-12): write-side masking — OR the
+                # current WARL bits back into the incoming value so no
+                # csrwi/csrs/csrrc/csrrw can destroy them.
+                cur = s._state_csr[tid].get(0x300, 0)
+                value = (value & ~0xA00000000) | (cur & 0xA00000000)
             s._pending_write = (tid, csr_num, value)
 
         s.write = CalleeIfcCL(
@@ -375,7 +386,7 @@ class CSRFileCL(Component):
                         16: 0,  # MISCREG_MTVEC
                         # Standard RISC-V CSR numbers (used by CSR
                         # instructions via wb_csr_write):
-                        0x300: 0x1800,  # mstatus: MPP=M
+                        0x300: 0xA00001800,  # mstatus: UXL=2,SXL=2,MPP=M
                         0x341: 0,  # mepc
                         0x342: 0,  # mcause
                         0x305: 0,  # mtvec

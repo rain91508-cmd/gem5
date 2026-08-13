@@ -206,7 +206,7 @@ class RiscvISA:
         CSR_FCSR: (0, False, False, False, False),  # PRV_U
         # Machine-level CSRs
         CSR_MSTATUS: (3, False, False, False, False),  # PRV_M
-        CSR_MISA: (3, True, False, False, False),  # PRV_M, Read-only
+        CSR_MISA: (3, False, False, False, False),  # PRV_M, WARL-writable (Spike)
         CSR_MEDELEG: (3, False, False, False, False),  # PRV_M
         CSR_MIDELEG: (3, False, False, False, False),  # PRV_M
         CSR_MIE: (3, False, False, False, False),  # PRV_M
@@ -262,13 +262,15 @@ class RiscvISA:
             for addr in range(0x3B0, 0x3C0)
         },
         # Performance counters: mcycle/mtime/minstret/mhpmcounter3-31 (0xc00-0xc1f)
+        # Read-only in M-mode (RISC-V unpriv §9/§10, Spike csr_read_only(addr):
+        # the whole 0xC00-0xFFF range is read-only to CSR instructions).
         **{
-            addr: (3, False, False, False, False)
+            addr: (3, True, False, False, False)
             for addr in range(0xC00, 0xC20)
         },
         # Perf counter high halves (0xc20-0xc3f; RV32-only in spec, allow in RV64 for compat)
         **{
-            addr: (3, False, False, False, False)
+            addr: (3, True, False, False, False)
             for addr in range(0xC20, 0xC40)
         },
         # mhpmevent3-31 (0x323-0x33f)

@@ -84,6 +84,7 @@ from pyisa.riscv.phase_dataclasses import (
     VecScalarMoveOperands,
     VecWholeRegMoveOperands,
 )
+from pyisa.riscv.fp import FPUStatus
 from pyisa.riscv.riscv_isa import RiscvISA
 from pymtl3 import (
     CalleeIfcCL,
@@ -712,16 +713,47 @@ class FUPoolCL(Component):
                                 getattr(result, "result_0", 0),
                             )
 
+                    # mstatus.FS=off illegal-instruction trap (plan-set
+                    # 2026-08-12 FS-trap gap, FUPool §2.4 extension): RISC-V
+                    # unpriv §8.1 requires ANY floating-point instruction
+                    # (load/store/FPU_*) to raise an illegal-instruction trap
+                    # when mstatus.FS == OFF. ReadOperandBaseCL captured
+                    # inst.mstatus_fs = (mstatus >> 13) & 0x3 at Execute time
+                    # (ONLY for IsFloating ops — non-FP instructions never
+                    # carry the attribute, so the getattr default never fires
+                    # for them). Mirror the CSR-legality block below. Stores
+                    # are commit-time (LSQ commit_stores), so memory is
+                    # untouched; the existing fault propagation (bundle.
+                    # fault_detect -> WB wb_fault -> ROB FaultInfo(2) ->
+                    # Commit mtvec mcause=2) handles the trap. Apply only when
+                    # compute returned a result carrying fault fields.
+                    if (
+                        getattr(req.inst, "IsFloating", False)
+                        and hasattr(result, "fault_detect")
+                        and hasattr(result, "fault_type")
+                        and getattr(req.inst, "mstatus_fs", 0)
+                        == FPUStatus.OFF
+                    ):
+                        result.fault_detect = True
+                        result.fault_type = (
+                            RiscvISA.FAULT_TYPE_ILLEGAL_INSTRUCTION
+                        )
+
                     # CSR legality check (FUPool §2.4 / Commit §3.6): use
                     # pyisa's existing validate_csr_access mechanism instead
                     # of a parallel whitelist (Trap #5: don't add a parallel
                     # mechanism when an existing one already works).
-                    # is_write=False because the model sets csr_write_valid=True
-                    # for ALL CSR instructions (even CSRR reads); passing
-                    # is_write=True would false-trap on reads of read-only
-                    # CSRs (mhartid, misa). inst.csr_num is set by compute()
-                    # (isa_header.py: self.csr_num = bits(machInst, 31, 20)).
-                    # inst.priv_mode is set by ReadOperandBaseCL for CSR category.
+                    # is_write = inst.csr_write_valid, set by compute() with
+                    # the exact funct3/rs1 semantics: Csrrw/Csrrwi always
+                    # write (True); Csrrs/Csrrc write only when RS1 != 0;
+                    # Csrrsi/Csrrci write only when CSRIMM != 0. This makes
+                    # validate_csr_access_for_prv apply its read-only check
+                    # (0xC00-0xC1F counters, ID regs) exactly for true write
+                    # accesses — csrrw a0, cycle, x0 traps, while a pure read
+                    # (e.g. csrrs x0, cycle, x0) does not. inst.csr_num is set
+                    # by compute() (isa_header.py: self.csr_num =
+                    # bits(machInst, 31, 20)). inst.priv_mode is set by
+                    # ReadOperandBaseCL for CSR category.
                     category = getattr(req.inst, "category", None)
                     if category == "CSR" or (
                         category and category.startswith("CSR_")
@@ -733,7 +765,9 @@ class FUPoolCL(Component):
                         _ok, _err, _min_priv = (
                             RiscvISA.validate_csr_access_for_prv(
                                 _csr_num,
-                                is_write=False,
+                                is_write=getattr(
+                                    req.inst, "csr_write_valid", False
+                                ),
                                 current_prv=_priv,
                                 rv_type=RiscvISA.RV64,
                             )
@@ -1746,17 +1780,37 @@ class FUPoolCL(Component):
                         # ADR 0033 §10: LSQ also owns sb_setReg for LDA
                         # (fired at LDA completion, not here)
                     elif bundle.uop_type == MemUopType.STA:
-                        s.fu_complete_lsq_store(
-                            bundle.sq_idx,
-                            bundle.eff_addr,
-                            bundle.tid,
-                            bundle.inst_list_idx,
-                            bundle.squashed,
-                            bundle.wbinfo.cluster_id,
-                            bundle.wbinfo.iq_local_id,
-                        )
-                        # ADR 0033 §9: STA fired fu_real_complete at issue
-                        # ADR 0033 §10: STA has no dest reg → no sb_setReg
+                        if bundle.fault_detect:
+                            # plan-set 2026-08-12 EXTENSION 3 (grill-approved):
+                            # route faulted store bundles to WB instead of the
+                            # LSQ. The LSQ's execute_store_addr has NO
+                            # illegal-instruction fault path — a faulted store
+                            # routed there would commit and write memory
+                            # (rv64mi-p-csr test 13: fsw with mstatus.FS=off
+                            # must trap). fu_complete carries fault_detect/
+                            # fault_type → WB wb_fault → ROB FaultInfo(2) →
+                            # Commit mtvec mcause=2, so the store never
+                            # commits/writes memory. Applies to ALL faulted
+                            # mem-store bundles (FS-trap + any future store
+                            # fault). FUPool_Block_Spec §2.4 operand-dependent
+                            # fault precedent. STA has no dest reg (no
+                            # sb_setReg) and fu_real_complete fired at issue
+                            # (ADR 0033 §9), so fu_complete is the ONLY firing
+                            # here — the store goes EITHER to WB (faulted) OR
+                            # to the LSQ (normal), never both.
+                            s.fu_complete(bundle)
+                        else:
+                            s.fu_complete_lsq_store(
+                                bundle.sq_idx,
+                                bundle.eff_addr,
+                                bundle.tid,
+                                bundle.inst_list_idx,
+                                bundle.squashed,
+                                bundle.wbinfo.cluster_id,
+                                bundle.wbinfo.iq_local_id,
+                            )
+                            # ADR 0033 §9: STA fired fu_real_complete at issue
+                            # ADR 0033 §10: STA has no dest reg → no sb_setReg
                     elif bundle.uop_type == MemUopType.AMO:
                         # rv64ua (D1): AMO combined uop — ONE eff_addr fires
                         # BOTH the LQ (old-value read) and the SQ (write) via

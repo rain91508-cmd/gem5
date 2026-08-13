@@ -35,38 +35,19 @@ fp-fcmp, fp-ldst, fp-move.)**)
 
 ## Current Focus
 
-**FP-ISA-review follow-up fixes COMPLETE (2026-08-12).** Validated
-`docs/reviews/review_2026-08-11-fp-isa-support.md` (21/21 findings verified;
-response in `docs/reviews/response_2026-08-11-fp-isa-support.md`). User
-approved D4 implementation (F3.2 record). All 3 behavioral fixes merged into
-canonical `pymtl3/` (staged, uncommitted):
-- **F2.1** CSRFile two-writer slot race — `_pending_cmt_write` second slot +
-  `cmt_write` CalleeIfcCL (csr_file_cl.py); Commit routes `cmt_csr_write` →
-  `csr_file.cmt_write` (iew_cl.py); WB defensive rdy guard (write_back_cl.py).
-  ADR 0011 extension, grill-approved Option (b).
-- **F3.3** LQCore shift-cancel ordering — 4 `U<U` constraints
-  (up_process/up_once_load_translated < up_once_l1/l2_shift). New coverage-gap
-  test `test_lq_core_cl_f33_shift_cancel_ordering.py` activates the shift
-  machinery (cfg_L1_HIT_LAT=3) — passes on fixed, fails ~5/10 on canonical
-  (regression test). Latent race found INACTIVE in default config (L1 depth=0).
-- **F1.3** generated compare-family execute() unbound flags — `flags = 0` in
-  both fp.isa execute() templates + regen isa_header.py (+342 = 114 classes ×
-  3-line flags init). Live on simple-pipeline path, latent for CL.
-**Verification (canonical):** CSRFile 14, WriteBack 89, Commit 65, IEW 112,
-LQCore 118, LSQParent 265 — all PASS; worker ISA rv64uf/ud-p-fcmp + move PASS
-seeds 0-1, rv64ui 16-test sweep 32/32 PASS, fclass/fcvt_w 8/8 PASS.
-**Documentation (committed scope):** F2.2 (ReadOperand §1.7 + O3_Execution
-§4.1 amended), F3.1 (ADR 0033 §12 Q15 + cancel-at-completion + LQCore spec
-§3.13), F1.2 (ADRs 0036/0037/0038), F3.2 (D4 approval recorded), F4.1/F4.2
-docstrings, F2.4 port doc, F5.3 sNaN-NV open issue. Plan-set:
-`docs/superpowers/plans/2026-08-12-plan-set-fp-review-followups.md`.
-**Remaining known:** rv64mi-p-csr (pre-existing), Zfa follow-ups, F5.3 sNaN-NV,
-BGE_DEBUG kept as-is (workflow diagnostic).
-§4.1 amended), F3.1 (ADR 0033 §12 Q15 seqnum payload + cancel-at-completion +
-LQCore spec §3.13), F1.2 (ADRs 0036/0037/0038: flw NaN-box, IEEE-754 helper
-policy, FP-CSR aliasing+PRV key), F3.2 (D4 approval recorded), F4.1/F4.2
-docstrings, F2.4 port doc, F5.3 sNaN-NV open issue. Baseline green (det=1
-seed=0): uf/ud 23/23, ui 51/51, um/uc 14/14, ua 19/19, block tests 0/29-dirs.
+**rv64mi-p-csr — 6 fixes verified, final tb prv_key fix implementing (2026-08-13).**
+UXL/SXL WARL + FUPool FS-check + CSR serialize-after + store-fault routing +
+MRET true-NOP exclusion + test-14 CSR read-only write trap all VERIFIED on
+`sa-csr-mi-pymtl3`: rv64mi-p-csr exit 37→31 (tests 18/12/13/14 pass; zicntr
+no-false-trap, siblings, rv64ui 14/14, FP 12/12, block tests green). **Test 15**
+root cause PROVEN: tb trap handler uses stale `prv_key = 1`
+(`o3_core_bare_metal_tb_cl.py:525`, `conftest.py:140`) vs `MISCREG_PRV_KEY =
+0x80000001` → priv_mode stuck at M → U-mode sstatus read never traps.
+**Grill-approved: fix both tb sites to 0x80000001** (diagnostic-proven exit=1).
+Final implementer running on `sa-csr-mi-pymtl3`. Plan-set:
+`docs/superpowers/plans/2026-08-12-plan-set-rv64mi-p-csr-uxl.md` (EXTENSION 6).
+Prior arc committed: FP-ISA review follow-ups (`e57d28ef38`, `7e013385ab`).
+Plan-set: `docs/superpowers/plans/2026-08-12-plan-set-fp-review-followups.md`.
 
 **✅ RESOLVED — rv64ui ISA Testbench integration TIMEOUT — FIXED + VERIFIED (2026-08-11).**
 Root cause (bisected, `iq_cl.py` alone): P2 `_dispatch_method` dropped the

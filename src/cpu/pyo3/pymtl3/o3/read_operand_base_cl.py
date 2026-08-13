@@ -313,6 +313,20 @@ class ReadOperandBaseCL(Component):
                     # (key 1 = fflags 0x001, FP CSR).
                     inst.priv_mode = s.csr_read(_tid, MISCREG_PRV_KEY)
 
+            # mstatus.FS for floating-point ops (plan-set 2026-08-12 FS-trap
+            # gap): read mstatus.FS bits [14:13] at Execute time so FUPool's
+            # up_execute can raise an illegal-instruction trap when FS=OFF
+            # (RISC-V unpriv §8.1). Mirror the inst.priv_mode pattern above.
+            # Gate to IsFloating (covers LSU_FLOAT_STORE/LSU_FLOAT_LOAD and
+            # all FPU_* categories) so non-FP instructions never get the
+            # attribute — FUPool's check relies on the getattr default.
+            if inst is not None and getattr(inst, "IsFloating", False):
+                if s.csr_read.method is not None:
+                    _tid = getattr(inst, "tid", 0)
+                    inst.mstatus_fs = (
+                        s.csr_read(_tid, 0x300) >> 13
+                    ) & 0x3
+
             # Build WBInfo from Instruction object (D1)
             # R_FV04: no ListComp — use explicit loop with pre-allocated array.
             num_dest = inst.numDestRegs if inst else 0
