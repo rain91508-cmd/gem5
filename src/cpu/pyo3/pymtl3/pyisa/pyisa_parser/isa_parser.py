@@ -1110,6 +1110,7 @@ class ISAParser(Grammar):
                 "    RiscvISA,\n"
                 "    Instruction, bits, sext, rvSext, rvSelect,\n"
                 "    signed_byte, signed_half, signed_word, signed_dword,\n"
+                "    unsigned_byte, unsigned_half, unsigned_word, unsigned_dword,\n"
                 "    StackPointerReg, ReturnAddrReg,\n"
                 "    IllegalInstFault, NoFault,\n"
                 "    updateFPUStatus,\n"

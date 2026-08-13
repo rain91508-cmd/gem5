@@ -32,6 +32,13 @@ class CommitInfo:
     interruptPending: bool = False
     clearInterrupt: bool = False
     trapPending: bool = False
+    # ADR 0011: store-to-fetch coherence.  Set by Commit when the retiring
+    # instruction was a store; Fetch invalidates its per-thread fetch/merge
+    # buffers and issues an I-Cache flush so the next fetch re-reads memory
+    # (self-modifying-code eventuality).  fence.i is not gated here — its
+    # serialize-after already triggers a squash-after that invalidates the
+    # fetch buffers via do_squash().
+    icacheFlush: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -47,6 +54,7 @@ class CommitInfo:
             "interruptPending": bool(self.interruptPending),
             "clearInterrupt": bool(self.clearInterrupt),
             "trapPending": bool(self.trapPending),
+            "icacheFlush": bool(self.icacheFlush),
         }
 
     @classmethod
@@ -63,6 +71,7 @@ class CommitInfo:
             interruptPending=d.get("interruptPending", False),
             clearInterrupt=d.get("clearInterrupt", False),
             trapPending=d.get("trapPending", False),
+            icacheFlush=d.get("icacheFlush", False),
         )
 
 
@@ -159,9 +168,7 @@ class BackwardCtrlBus:
     # (default 0). Frontend derives its internal BACBackwardCtrlBus from this
     # field + Decode BPU correction. Supersedes the separate
     # BACBackwardCtrlBus.bc_bb_idx external input pattern.
-    bc_bb_idx: List[int] = field(
-        default_factory=lambda: [0] * P.MaxThreads
-    )
+    bc_bb_idx: List[int] = field(default_factory=lambda: [0] * P.MaxThreads)
     bc_commit_bb_idx: List[int] = field(
         default_factory=lambda: [None] * P.MaxThreads
     )
@@ -267,7 +274,8 @@ class BackwardCtrlBus:
             "stalls_drain": list(self.stalls_drain),
             "bc_bb_idx": [_u8(v) for v in self.bc_bb_idx],
             "bc_commit_bb_idx": [
-                _u8(v) if v is not None else None for v in self.bc_commit_bb_idx
+                _u8(v) if v is not None else None
+                for v in self.bc_commit_bb_idx
             ],
             "bc_rename_block": list(self.bc_rename_block),
             "bc_rename_unblock": list(self.bc_rename_unblock),

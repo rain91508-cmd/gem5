@@ -1218,7 +1218,7 @@ decode QUADRANT default Unknown::unknown() {
                             raise IllegalInstFault(
                                     "shmat[5] != 0", self.machInst)
                         index = imm & rvSelect(31, 63, xc.isa.rv_type)
-                        Rd = sext(Rs1 | (1 << index))
+                        Rd = rvSext(Rs1 | (1 << index))
                     }}, imm_type = uint64_t, imm_code = {{ imm = SHAMT6; }});
                     0x06: decode BIT24 {
                         0x0: decode RVTYPE {
@@ -1237,26 +1237,43 @@ decode QUADRANT default Unknown::unknown() {
                             raise IllegalInstFault(
                                     "shmat[5] != 0", self.machInst)
                         index = imm & rvSelect(31, 63, xc.isa.rv_type)
-                        Rd = sext(Rs1 & (~(1 << index)))
+                        Rd = rvSext(Rs1 & (~(1 << index)))
                     }}, imm_type = uint64_t, imm_code = {{ imm = SHAMT6; }});
                     0x0d: binvi({{
                         if rvSelect(SHAMT6BIT5, False, xc.isa.rv_type):
                             raise IllegalInstFault(
                                     "shmat[5] != 0", self.machInst)
                         index = imm & rvSelect(31, 63, xc.isa.rv_type)
-                        Rd = sext(Rs1 ^ (1 << index))
+                        Rd = rvSext(Rs1 ^ (1 << index))
                     }}, imm_type = uint64_t, imm_code = {{ imm = SHAMT6; }});
                 }
                 format ROp {
                     0x0c: decode RS2 {
                         0x00: clz({{
-                            Rd = clz32(Rs1) if self.machInst.rv_type == RiscvISA.RV32 else clz64(Rs1)
+                            # PLAN-GAP REVISION 1: makePhasedRead no longer
+                            # masks ud; mask here (mirrors the srl pattern) so
+                            # a raw negative int normalizes to the unsigned
+                            # 64-bit bit pattern before counting.
+                            Rd = (
+                                clz32(Rs1)
+                                if self.machInst.rv_type == RiscvISA.RV32
+                                else clz64(Rs1 & 0xFFFFFFFFFFFFFFFF)
+                            )
                         }});
                         0x01: ctz({{
-                            Rd = ctz32(Rs1) if self.machInst.rv_type == RiscvISA.RV32 else ctz64(Rs1)
+                            Rd = (
+                                ctz32(Rs1)
+                                if self.machInst.rv_type == RiscvISA.RV32
+                                else ctz64(Rs1)
+                            )
                         }});
                         0x02: cpop({{
-                            Rd = popCount(bits(Rs1, 31, 0)) if self.machInst.rv_type == RiscvISA.RV32 else popCount(Rs1)
+                            # PLAN-GAP REVISION 1: mask ud (see clz above).
+                            Rd = (
+                                popCount(bits(Rs1, 31, 0))
+                                if self.machInst.rv_type == RiscvISA.RV32
+                                else popCount(Rs1 & 0xFFFFFFFFFFFFFFFF)
+                            )
                         }});
                         0x04: sext_b({{
                             Rd = sext(Rs1_ub, 8)
@@ -1327,7 +1344,9 @@ decode QUADRANT default Unknown::unknown() {
                                     "shmat[5] != 0", self.machInst)
 
                         xlen = rvSelect(32, 64, xc.isa.rv_type)
-                        Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF >> imm)
+                        # rvSext (not bare sext, which lacks the width arg)
+                        # and parenthesized mask-then-shift.
+                        Rd = rvSext(((Rs1 & 0xFFFFFFFFFFFFFFFF) >> imm)
                             | (Rs1 << ((xlen - imm) & (xlen - 1))))
                     }}, imm_type = uint64_t, imm_code = {{ imm = SHAMT6; }});
                     0xd: decode RS2 {
@@ -2032,21 +2051,30 @@ decode QUADRANT default Unknown::unknown() {
                     }});
                     0x14: bset({{
                         Rs2 &= rvSelect(32 - 1, 64 - 1, xc.isa.rv_type)
-                        Rd = sext(Rs1 | (1 << Rs2))
+                        Rd = rvSext(Rs1 | (1 << Rs2))
                     }});
                     0x24: bclr({{
                         Rs2 &= rvSelect(32 - 1, 64 - 1, xc.isa.rv_type)
-                        Rd = sext(Rs1 & (~(1 << Rs2)))
+                        Rd = rvSext(Rs1 & (~(1 << Rs2)))
                     }});
                     0x30: rol({{
                         xlen = rvSelect(32, 64, xc.isa.rv_type)
                         shamt = Rs2 & (xlen - 1)
-                        Rd = sext((Rs1 << shamt)
-                            | (Rs1 & 0xFFFFFFFFFFFFFFFF >> ((xlen - shamt) & (xlen - 1))), 64)
+                        # Precedence: `>>` binds lower than `&`, so the
+                        # mask-then-shift must be parenthesized:
+                        # (Rs1 & 0xFFFFFFFFFFFFFFFF) >> X
+                        Rd = sext(
+                            (Rs1 << shamt)
+                            | (
+                                (Rs1 & 0xFFFFFFFFFFFFFFFF)
+                                >> ((xlen - shamt) & (xlen - 1))
+                            ),
+                            64,
+                        )
                     }});
                     0x34: binv({{
                         Rs2 &= rvSelect(32 - 1, 64 - 1, xc.isa.rv_type)
-                        Rd = sext(Rs1 ^ (1 << Rs2))
+                        Rd = rvSext(Rs1 ^ (1 << Rs2))
                     }});
                 }
                 0x2: decode FUNCT7 {
@@ -2111,13 +2139,15 @@ decode QUADRANT default Unknown::unknown() {
                     }}, IntDivOp);
                     0x4: pack({{
                         xlen = rvSelect(32, 64, xc.isa.rv_type)
-                        Rd = sext(
-                            (bits(Rs2, xlen/2-1, 0, 64) << (xlen / 2)) | \
-                            bits(Rs1, xlen/2-1, 0)
+                        # rvSext (not bare sext) + 3-arg bits() (no ,64) +
+                        # integer floor division xlen//2 (C++ int division).
+                        Rd = rvSext(
+                            (bits(Rs2, xlen // 2 - 1, 0) << (xlen // 2)) | \
+                            bits(Rs1, xlen // 2 - 1, 0)
                         )
                     }});
                     0x5: min({{
-                        Rd = minrvSext(sext(Rs1_sd), (Rs2_sd))
+                        Rd = rvSext(min(Rs1_sd, Rs2_sd))
                     }});
                     0x10: sh2add({{
                         Rd = rvSext((Rs1 << 2) + Rs2)
@@ -2150,7 +2180,19 @@ decode QUADRANT default Unknown::unknown() {
                         Rd = rvSext(Rs1_sd) >> rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), xc.isa.rv_type)
                     }});
                     0x5: minu({{
-                        Rd = sext(min(Rs1, Rs2))
+                        # PLAN-GAP REVISION 2: mask ud here (mirrors the
+                        # clz/cpop pattern). makePhasedRead deliberately does
+                        # NOT mask ud (div/rem/fcvt signed contract), so maxu/
+                        # minu — unsigned 64-bit comparisons — must normalize
+                        # a raw negative int to the unsigned bit pattern
+                        # before min() (else max(0,-1) -> 0 instead of
+                        # 0xfff...f).
+                        Rd = rvSext(
+                            min(
+                                Rs1 & 0xFFFFFFFFFFFFFFFF,
+                                Rs2 & 0xFFFFFFFFFFFFFFFF,
+                            )
+                        )
                     }});
                     0x24: bext({{
                         Rs2 &= (rvSelect(32, 64, xc.isa.rv_type) - 1)
@@ -2160,8 +2202,11 @@ decode QUADRANT default Unknown::unknown() {
                     0x30: ror({{
                         xlen = rvSelect(32, 64, xc.isa.rv_type)
                         shamt = Rs2 & (xlen - 1)
-                        Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF >> shamt)
-                            | (Rs1 << ((xlen - shamt) & (xlen - 1))))
+                        # Precedence: `>>` binds lower than `&`, so the
+                        # mask-then-shift must be parenthesized:
+                        # (Rs1 & 0xFFFFFFFFFFFFFFFF) >> shamt
+                        Rd = sext(((Rs1 & 0xFFFFFFFFFFFFFFFF) >> shamt)
+                            | (Rs1 << ((xlen - shamt) & (xlen - 1))), 64)
                     }});
                 }
                 0x6: decode FUNCT7 {
@@ -2175,7 +2220,7 @@ decode QUADRANT default Unknown::unknown() {
                             Rd = rem(Rs1, Rs2)
                     }}, IntDivOp);
                     0x5: max({{
-                        Rd = maxrvSext(sext(Rs1_sd), (Rs2_sd))
+                        Rd = rvSext(max(Rs1_sd, Rs2_sd))
                     }});
                     0x10: sh3add({{
                         Rd = rvSext((Rs1 << 3) + Rs2)
@@ -2199,7 +2244,14 @@ decode QUADRANT default Unknown::unknown() {
                         Rd = (Rs2_ub << 8) | Rs1_ub
                     }});
                     0x5: maxu({{
-                        Rd = sext(max(Rs1, Rs2))
+                        # PLAN-GAP REVISION 2: mask ud here (mirrors the
+                        # clz/cpop pattern and the minu fix above) — see minu.
+                        Rd = rvSext(
+                            max(
+                                Rs1 & 0xFFFFFFFFFFFFFFFF,
+                                Rs2 & 0xFFFFFFFFFFFFFFFF,
+                            )
+                        )
                     }});
                     0x7: czero_nez({{
                         Rd = 0 if rvSext(Rs2) != 0 else rvSext(Rs1)
@@ -2226,7 +2278,9 @@ decode QUADRANT default Unknown::unknown() {
                             Rd = sext(Rs1_sw*Rs2_sw, 32)
                         }}, IntMultOp);
                         0x4: add_uw({{
-                            Rd = sext(Rs1_uw + Rs2, 32)
+                            # RISC-V ADD.UW is full-width (zero-extends only
+                            # rs1 source, never truncates the sum to 32 bits).
+                            Rd = Rs1_uw + Rs2
                         }});
                         0x20: subw({{
                             Rd = sext(Rs1_sw - Rs2_sw, 32)

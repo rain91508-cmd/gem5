@@ -45,6 +45,10 @@ from .interfaces.ftq_fetch_ifc import (
 from .interfaces.ftq_pop_head_ifc import (
     PopHeadReq,
 )
+from .interfaces.icache_flush_ifc import (
+    FLUSH_INVALIDATE_ALL,
+    ICacheFlushReq,
+)
 from .interfaces.per_thread_fetch_ifc import (
     PerThreadFetchCtrlReq,
     PerThreadFetchSquashReq,
@@ -295,6 +299,10 @@ class FetchCL(Component):
 
         s._next_caller_icache_req = None
         s._next_caller_icache_req_valid = False
+        # ADR 0011: store-to-fetch coherence I-Cache flush request (buffered
+        # in Step 2, dispatched in Step 7 with rdy() check).
+        s._next_caller_icache_flush = None
+        s._next_caller_icache_flush_valid = False
         s._next_caller_bac_resteer_req = None
         s._next_caller_bac_resteer_req_valid = False
         s._next_caller_fetch_to_decode_req = None
@@ -510,6 +518,10 @@ class FetchCL(Component):
         s.fetch_to_decode = CallerIfcCL(Type=FetchToDecodeReq)
         # Fetch -> I-Cache (Fetch Block Spec Section 3.3.17)
         s.icache_req = CallerIfcCL(Type=FetchToICacheReq)
+        # Fetch -> I-Cache flush (ICache_Block_Spec Section 3.8, ADR 0011).
+        # Issued on any committed store / fence.i so the I-Cache invalidates
+        # its cached lines (self-modifying-code coherence).
+        s.icache_flush = CallerIfcCL(Type=ICacheFlushReq)
         # Fetch -> BAC resteer (Fetch Block Spec Section 3.6)
         s.bac_resteer_to_bac = CallerIfcCL(Type=FetchToBACResteerReq)
         # Fetch -> FTQ: pop_head (Fetch Block Spec Section 3.2)
@@ -523,6 +535,9 @@ class FetchCL(Component):
 
         def _do_icache_req_send(req):
             s.icache_req(req)
+
+        def _do_icache_flush_send(req):
+            s.icache_flush(req)
 
         def _do_bac_resteer_send(req):
             s.bac_resteer_to_bac(req)
@@ -549,6 +564,7 @@ class FetchCL(Component):
             return StallFlags(decode=decode_val, drain=drain_val)
 
         s._do_icache_req_send = _do_icache_req_send
+        s._do_icache_flush_send = _do_icache_flush_send
         s._do_bac_resteer_send = _do_bac_resteer_send
         s._do_fetch_to_decode_send = _do_fetch_to_decode_send
         s._do_ftq_clear_head_history = _do_ftq_clear_head_history
@@ -599,9 +615,11 @@ class FetchCL(Component):
 
             # Reset CallerIfcCL buffers for this cycle
             s._next_caller_icache_req_valid = False
+            s._next_caller_icache_flush_valid = False
             s._next_caller_bac_resteer_req_valid = False
             s._next_caller_fetch_to_decode_valid = False
             s._next_caller_icache_req = None
+            s._next_caller_icache_flush = None
             s._next_caller_bac_resteer_req = None
             s._next_caller_fetch_to_decode_req = None
 
@@ -630,6 +648,41 @@ class FetchCL(Component):
                     # clearing locally ensures the cache is clean even if
                     # the FTQ push has a timing bubble.
                     s._pending_clear_ftq_head[tid] = True
+
+                # ADR 0011: store-to-fetch coherence.  A committed store
+                # invalidates the per-thread fetch/merge buffers so the next
+                # fetch re-reads memory (self-modifying-code eventuality).
+                # fence.i flushes via its serialize-after squash (do_squash),
+                # not through this flag.  The per-thread flush runs before
+                # Step 4's tick in this same @update_once, so a re-fetch
+                # (icache_req) sees the freshly invalidated buffer.  The
+                # I-Cache flush req is buffered and dispatched in Step 7.
+                if ci.icacheFlush:
+                    s._cfg_pt_control[tid](
+                        s._make_ctrl_req("flush_fetch", True)
+                    )
+                    # ADR 0011: drop any in-flight I-Cache response for this
+                    # thread.  The response may be STALE (served before the
+                    # committed store) and, because the testbench always uses
+                    # txn_id=0, it would collide with the post-flush
+                    # re-allocation (same txn_id) and refill the fetch buffer
+                    # with the pre-store line (stale-icache-buf race).  The
+                    # re-request issued by Step 4 fetches the fresh line.
+                    # The consumed flag clears the committed state buffer in
+                    # @update_ff (R15: no direct state write in @update_once);
+                    # the Step 3b processing of a buffered stale response is
+                    # dropped because the flush squashed the I-Cache linked
+                    # buffer (find_by_txn_id returns 0).
+                    s._pending_icache_resp[tid] = None
+                    s._pending_icache_resp_valid[tid] = False
+                    s._pending_icache_resp_consumed[tid] = True
+                    if not s._next_caller_icache_flush_valid:
+                        s._next_caller_icache_flush = ICacheFlushReq(  # cl_check: allow=R32  ICacheFlushReq is an external @dataclass msg constructor (ICache_Block_Spec §3.8)
+                            flush_req_valid=True,
+                            flush_req_type=FLUSH_INVALIDATE_ALL,
+                            flush_req_tid=tid,
+                        )
+                        s._next_caller_icache_flush_valid = True
 
                 # GAP-03: Drain stall from backward bus (Spec Change 6)
                 if bc.stalls_drain[tid]:
@@ -751,6 +804,18 @@ class FetchCL(Component):
                 if s.icache_req.rdy():
                     s._do_icache_req_send(s._next_caller_icache_req)
                     s._next_caller_icache_req_valid = False
+
+            # ADR 0011: dispatch the buffered I-Cache flush request
+            # (ICache_Block_Spec Section 3.8).  Guarded so an unwired
+            # flush port (e.g. the bare-metal testbench's direct-memory
+            # I-Cache responder) is a no-op.
+            if s._next_caller_icache_flush_valid:
+                if (
+                    s.icache_flush.rdy.method is not None
+                    and s.icache_flush.rdy()
+                ):
+                    s._do_icache_flush_send(s._next_caller_icache_flush)
+                    s._next_caller_icache_flush_valid = False
 
             if (
                 s._next_caller_bac_resteer_req_valid
@@ -1418,9 +1483,11 @@ class FetchCL(Component):
 
                 # Reset CallerIfcCL buffers
                 s._next_caller_icache_req_valid = False
+                s._next_caller_icache_flush_valid = False
                 s._next_caller_bac_resteer_req_valid = False
                 s._next_caller_fetch_to_decode_valid = False
                 s._next_caller_icache_req = None
+                s._next_caller_icache_flush = None
                 s._next_caller_bac_resteer_req = None
                 s._next_caller_fetch_to_decode_req = None
 

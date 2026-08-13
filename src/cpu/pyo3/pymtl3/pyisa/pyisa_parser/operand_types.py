@@ -272,8 +272,25 @@ class RegValOperand(RegOperand):
         elif self.ctype in ("sb", "int8_t"):
             signed_cast = "signed_byte"
 
+        # For unsigned ctypes, mask the register value to the operand width
+        # (matches C++ uintN_t truncation on read, e.g. uint32_t Rs1_uw).
+        # Python's int(x) & mask also normalizes a negative two's-complement
+        # value to its unsigned bit pattern, preserving the unsigned-64
+        # contract for ud operands.
+        unsigned_cast = ""
+        if self.ctype in ("ud", "uint64_t"):
+            unsigned_cast = "unsigned_dword"
+        elif self.ctype in ("uw", "uint32_t"):
+            unsigned_cast = "unsigned_word"
+        elif self.ctype in ("uh", "uint16_t"):
+            unsigned_cast = "unsigned_half"
+        elif self.ctype in ("ub", "uint8_t"):
+            unsigned_cast = "unsigned_byte"
+
         if signed_cast:
             return f"        {self.base_name} = {signed_cast}(xc.{method}({idx}))\n"
+        if unsigned_cast:
+            return f"        {self.base_name} = {unsigned_cast}(xc.{method}({idx}))\n"
         return f"        {self.base_name} = xc.{method}({idx})\n"
 
     def makeWrite(self):
@@ -341,8 +358,31 @@ class RegValOperand(RegOperand):
         elif self.ctype in ("sb", "int8_t"):
             signed_cast = "signed_byte"
 
+        # For unsigned ctypes, mask the phased-operand value to the operand
+        # width (same semantics as makeRead). This is the fix for the CL
+        # phase-A read gap: the CL may hand us a raw negative Python int when
+        # bit 63 is set; masking restores the unsigned bit pattern (e.g.
+        # clz/cpop/zext_h/packh/packw and the _uw family).
+        #
+        # PLAN-GAP REVISION 1 (Option A): ud/uint64_t is deliberately NOT
+        # masked here. The OoO phys regfile stores SIGNED ints; the signed-int
+        # contract is load-bearing for div/rem (M-overflow guard needs signed
+        # INT64_MIN) and fcvt.s.l/fcvt.d.l (need signed Rs1_ud). 64-bit
+        # unsigned-consumer templates (clz/cpop) mask in the .isa body instead
+        # (mirroring the srl masking pattern). makeRead() keeps the ud mask
+        # (FL/execute semantics tolerate it).
+        unsigned_cast = ""
+        if self.ctype in ("uw", "uint32_t"):
+            unsigned_cast = "unsigned_word"
+        elif self.ctype in ("uh", "uint16_t"):
+            unsigned_cast = "unsigned_half"
+        elif self.ctype in ("ub", "uint8_t"):
+            unsigned_cast = "unsigned_byte"
+
         if signed_cast:
             return f"        {self.base_name} = {signed_cast}(operands.{field_name})\n"
+        if unsigned_cast:
+            return f"        {self.base_name} = {unsigned_cast}(operands.{field_name})\n"
         return f"        {self.base_name} = operands.{field_name}\n"
 
     def makePhasedWrite(self, dest_index):

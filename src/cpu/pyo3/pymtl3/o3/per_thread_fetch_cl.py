@@ -39,9 +39,7 @@ from pymtl3 import *
 # ---------------------------------------------------------------------------
 # Path setup: pyisa
 # ---------------------------------------------------------------------------
-_pyisa_dir = os.path.join(
-    os.path.dirname(__file__), "..", "pyisa", "out"
-)
+_pyisa_dir = os.path.join(os.path.dirname(__file__), "..", "pyisa", "out")
 if _pyisa_dir not in sys.path:
     sys.path.insert(0, _pyisa_dir)
 
@@ -553,6 +551,11 @@ class PerThreadFetchCL(Component):
             s.clear_states()
         elif ctrl_req.cmd == "reset_stage":
             s.reset_stage()
+        elif ctrl_req.cmd == "flush_fetch":
+            # ADR 0011: store-to-fetch coherence — invalidate fetch/merge
+            # buffers without redirecting PC, so the next fetch re-reads
+            # memory (self-modifying-code eventuality).
+            s.flush_fetch_buffers()
 
     def _drain_dispatch(s, n):
         """CalleeIfcCL dispatch for drain_fetch_queue()."""
@@ -823,6 +826,33 @@ class PerThreadFetchCL(Component):
         s._pending_fault_pending_valid = False
         s._pending_fault_pending_data = 0
         # Squash I-cache linked buffer entries
+        s._icache_buf_squash()
+
+    # ==================================================================
+    # flush_fetch_buffers() --- ADR 0011 store-to-fetch coherence
+    # ==================================================================
+
+    def flush_fetch_buffers(s):
+        """Invalidate the fetch/merge buffers without redirecting PC.
+
+        ADR 0011 (store-to-fetch coherence): any committed store invalidates
+        the per-thread fetch and merge buffers so the next fetch re-reads
+        memory instead of serving a stale cached line.  Self-modifying code
+        must be observed eventuality (rv64uziccid-p-ziccid).  fence.i reaches
+        the same end via its serialize-after squash (do_squash) — this method
+        is not called for fence.i directly.
+
+        Unlike do_squash(), this does NOT change _pending_pc, fetch status, or
+        the fetch queue — fetch simply re-fetches the current PC from memory.
+        Also squashes the I-Cache linked buffer so an in-flight stale response
+        cannot re-fill the shadow buffer after the flush.
+
+        Writes only to _next_*; @update_ff commits to _* at cycle end.
+        """
+        s._pending_fetch_buf_valid = [False, False]
+        s._pending_fetch_buf_merge_valid = False
+        # Cancel in-flight I-Cache linked-buffer entries (same rationale as
+        # do_squash: a stale response must not repopulate the buffers).
         s._icache_buf_squash()
 
     # ==================================================================

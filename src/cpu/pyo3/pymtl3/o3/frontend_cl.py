@@ -362,6 +362,10 @@ class FrontendCL(Component):
         # I-Cache request: alias from Fetch (Type=FetchToICacheReq propagated)
         s.icache_req = s.fetch.icache_req
 
+        # ADR 0011: I-Cache flush request alias from Fetch
+        # (ICache_Block_Spec Section 3.8 flush interface).
+        s.icache_flush = s.fetch.icache_flush
+
         # Decode-to-Rename: alias from Decode (Type=DecodeToRenameReq propagated)
         s.decode_to_rename = s.decode.decode_to_rename
 

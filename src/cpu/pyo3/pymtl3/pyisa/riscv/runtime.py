@@ -100,11 +100,11 @@ from .fp import (
     f64_to_i64,
     f64_to_ui32,
     f64_to_ui64,
+    f_to_int_rtz,
     float16_to_bits,
     float32_to_bits,
     float64_to_bits,
     float_to_bits,
-    f_to_int_rtz,
     float_to_bits_cvt,
     freg,
     i32_to_f16,
@@ -275,6 +275,35 @@ def signed_dword(x: int) -> int:
     if x & 0x8000000000000000:
         return x - 0x10000000000000000
     return x
+
+
+def unsigned_byte(x: int) -> int:
+    """Convert to unsigned 8-bit value (uint8_t).
+
+    Masks the low 8 bits; also normalizes a negative two's-complement
+    Python int to its unsigned bit pattern.
+    """
+    return int(x) & 0xFF
+
+
+def unsigned_half(x: int) -> int:
+    """Convert to unsigned 16-bit value (uint16_t)."""
+    return int(x) & 0xFFFF
+
+
+def unsigned_word(x: int) -> int:
+    """Convert to unsigned 32-bit value (uint32_t)."""
+    return int(x) & 0xFFFFFFFF
+
+
+def unsigned_dword(x: int) -> int:
+    """Convert to unsigned 64-bit value (uint64_t).
+
+    Also normalizes a negative two's-complement Python int to its unsigned
+    64-bit bit pattern (e.g. -0x8000 -> 0xffffffffffff8000), preserving the
+    register-file unsigned-64 contract across the FL/CL boundary.
+    """
+    return int(x) & 0xFFFFFFFFFFFFFFFF
 
 
 def zext(x: int, width: int) -> int:

@@ -6,7 +6,11 @@
 
 ---
 
-Last updated: 2026-08-11 (session: **ALL 45 BLOCK-TEST FAILURES + ma_data
+Last updated: 2026-08-13 (session: **NEXT TASKS PLANNED — remaining rv64
+suites.** Decoder-support investigation completed; `## Planned next tasks`
+added with per-suite test counts. Full board green as of the 2026-08-11/12
+arcs below.)
+2026-08-11 (session: **ALL 45 BLOCK-TEST FAILURES + ma_data
 FIXED — block tests 100% green; rv64ui 51/51.**) Commit `658e19ed4d`
 (cpu: fix block-test failures + ma_data). 27 stale-test fixes (P1 D4 3-tuple,
 P2 IEW NaN-box/PRV, P3+P4 LSQParent dispatch-tick + D4 asserts + SC-fail,
@@ -34,6 +38,33 @@ task's "fdiv has div-by-zero case" assumption FALSE. Waiting on fp-ifc,
 fp-fcmp, fp-ldst, fp-move.)**)
 
 ## Current Focus
+
+**Phase 1 (analyze) — rv64uz suite failures in the OoO model (2026-08-13).**
+Baseline sweep of the 63 remaining rv64u*-p-* Z-suite tests (deterministic
+PYMTL3_SEED=0): **36 PASS / 13 FAIL (wrong result) / 13 ERROR (generated-code
+exception) / 1 TIMEOUT (ziccid)**. The 13 ERRORs share ONE root cause —
+generated `pyisa/out/riscv/isa_header.py` `compute()` bodies reference
+bad helpers (`maxrvSext` undefined, `sext()` missing width arg, `bits()`
+wrong arity) — i.e. a pyisa codegen bug, not OoO pipeline. The 13 FAILs are
+wrong results needing gold-trace analysis. Dispatched 6 Phase-1 analyzers on
+copies `sa-{z-codegen,zba-uw,zbb64-fail,zbkb-pack,zfh-half,ziccid-timeout}-pymtl3`;
+plan-set + grill pending. (Prior arc: rv64mi-p-csr PASS, committed `16a4d2ec8a`.)
+
+**GRILL COMPLETE — 4 decisions authorized (2026-08-13).** Plan-set:
+`docs/superpowers/plans/2026-08-13-plan-set-rv64uz-suite-failures.md`. All 6
+analyzer reports synthesized; root causes are all pyisa (`.isa` templates /
+codegen / fp.py), NOT OoO. Decisions: (1) **fix the generator** (unsigned-
+operand-width masks in `makeRead`/`makePhasedRead`) covers zba-uw + zbb64-fail
++ packh/packw; (2) **zbb64-fail owns rol/ror precedence** fix; (3) **f16
+converter RNE** in `float16_to_bits()` for fadd/fdiv; (4) **IMPLEMENT SMC
+store-to-fetch coherence** for ziccid (ADR 0011).
+
+**PHASE 2 (implement) — dispatched 2026-08-13.** 3 implementers on copies:
+`sa-pyisa-zfix-pymtl3` (unified pyisa mechanism: generator unsigned-width masks
++ decoder.isa body fixes + single regen; Spike as ISA-level reference),
+`sa-zfh-half-pymtl3` (float16_to_bits RNE), `sa-ziccid-timeout-pymtl3`
+(store-to-fetch SMC coherence, ADR 0011). Merge order: pyisa-zfix first,
+then zfh (independent), ziccid LAST (fetch-critical-path).
 
 **rv64mi-p-csr PASS — 7-fix cascade COMPLETE + committed `16a4d2ec8a` (2026-08-13).**
 The last known riscv-test failure (exit=37 = TESTNUM 18) is FIXED. Fixing it
@@ -197,6 +228,43 @@ byte-select; P7 lq_core cancel-at-stall). Constraint checker
 | TlbiController | 11/11 | |
 | WriteBack | 89/89 | +wrong-path prescan fix |
 | Testbench | 100/100 | Re-verified 2026-08-10: 100 collected / 100 passed (10 integration + 49 bare-metal tb + 1 smoke + 40 parametrized rv64ui riscv-tests) |
+
+## Planned next tasks — remaining rv64 suites (2026-08-13)
+
+Decoder-support investigation (2026-08-13, against `riscv.decoder` decoding real
+words from the riscv-tests `.dump` files) showed the pyisa **decoder** already
+handles most of these — the work is verifying OoO **execution** (pipeline +
+registers) and fixing whatever falls out, suite by suite, under the
+analyze→grill→implement flow. Planned order: user-mode suites first (they
+exercise the existing Int/Float clusters), then privileged (rv64mi/rv64si)
+which need trap/M-mode validation, then system-level (hypervisor, svnapot).
+
+| Suite | Tests (p/v) | Decoder status (2026-08-13) | Notes |
+|-------|-------------|------------------------------|-------|
+| rv64uzbb (Zbb) | 24+24 | ✅ full (`Max`, `Minu`, `Andn`, `Clz`, …) | Int cluster |
+| rv64uzba (Zba) | 8+8 | ✅ full (`Sh1add`, `Add_uw`, …) | Int cluster |
+| rv64uzbs (Zbs) | 8+8 | ✅ full (`Bclr`, `Bset`, `Binv`, `Bext`) | Int cluster |
+| rv64uzbkb (Zbkb) | 4+4 | ✅ full (`Pack`, `Brev8`) | Int cluster |
+| rv64uzbkx (Zbkx) | 2+2 | ✅ full (`Xperm4`/`Xperm8`) | Int cluster |
+| rv64uzbc (Zbc) | 3+3 | ✅ full (`Clmul`/`Clmulh`/`Clmulr`) | Int cluster |
+| rv64uzicond | 2+2 | ✅ full (`Czero_eqz`/`Czero_nez`) | Int cluster |
+| rv64uzfh (Zfh) | 11+11 | 🟡 ~all; `fcvt_h_l`/`fcvt_h_lu` missing (→`No_OpClass`) | Float cluster; add the 2 fcvt → separate fix |
+| rv64uziccid | 1+1 | ❓ not decoded (`ziccid` absent from decoder) | read-only CSR; low priority |
+| rv64mi | 17+0 | 🟡 decoded (mret/CSR/misaligned path); needs trap/M-mode validation | privileged; **`rv64mi-p-csr` known-remaining** |
+| rv64si | 7+0 | 🟡 decoded (sret/wfi/sfence_vma); supervisor mode unverified | privileged |
+| rv64ssvnapot | 1+0 | ❓ svnapot — `enable_svnapot` default-on in runtime but no decode gating | low priority |
+| rv64mzicbo | 1+0 | 🟡 `enable_zicbom/zicboz` default-on; cbo ops present? | low priority |
+| rv64up | 0 | — | empty dir in this tree |
+| hypervisor | 3+0 | 🟡 `hfence_vvma`/`hinval_vvma` decoded (warn "unimplemented") | requires H-extension; last |
+| hypervisor-svadu | 2+0 | ❓ svadu not gated/implemented | last |
+
+Explicitly **excluded**: RVK crypto (Zk\*, `rv64uzbkb`-adjacent AES/SHA) — no
+riscv-tests suite exists, out of scope per user. **Vector (OP-V `0x57`) is
+structurally unsupported** (decodable, but generated classes carry
+`numSrcRegs=0/numDestRegs=0/srcRegSpecs=[]` → OoO rename/scoreboard get no
+registers → not executable); no `rv64uv` suites exist in this tree, so it stays
+off the board. (Zfa `fminm/fmaxm/fcvtmod` remain under the existing
+"remaining known" note — decoder has them, untested.)
 
 ## Diverge from Spec
 
