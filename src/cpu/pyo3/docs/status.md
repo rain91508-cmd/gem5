@@ -6,13 +6,13 @@
 
 ---
 
-Last updated: 2026-08-13 (session: **rv64mi 16/17 + rv64si 5/7 PASS —
-trap/privilege arc, committed `8ce8f595ad`.** 6 analyzers + MRET double-squash
-→ plan-set + 4 grill decisions → 7 implementers → merge → verified 67 PASS /
-2 expected-FAIL (Sv39 VM) / 1 expected-TIMEOUT (SSIP interrupt). Known
-remaining: rv64mi-p-illegal SSIP delivery; rv64si dirty/icache-alias. Prior
-arcs: rv64uz `9b9ca838c3`, rv64mi-csr `16a4d2ec8a`. Full board green as of
-the 2026-08-11/12 arcs below.)
+Last updated: 2026-08-13 (session: **system-level/extensions arc — ANALYSIS
+PHASE.** Goal: rv64ui-p leftovers + svnapot + zicbo + hypervisor. Leftovers
+DONE via runner add: `rv64ui-p-simple`/`-ld_st`/`-st_ld` all PASS (696/3862/
+1693 cy) + ma_data/fence_i raised-cap fix; runner now 54/54 PASS. Analyzers
+dispatched on `sa-{svnapot,zicbo,hypervisor}-pymtl3`: svnapot + zicbo returned
+(virtual-memory / CBO-size gaps), hypervisor re-dispatched after API error.
+Prior arcs: rv64mi/rv64si `8ce8f595ad`.)
 2026-08-11 (session: **ALL 45 BLOCK-TEST FAILURES + ma_data
 FIXED — block tests 100% green; rv64ui 51/51.**) Commit `658e19ed4d`
 (cpu: fix block-test failures + ma_data). 27 stale-test fixes (P1 D4 3-tuple,

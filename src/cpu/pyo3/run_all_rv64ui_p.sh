@@ -14,6 +14,8 @@ MAX_CYCLES=${2:-5000}
 # cycles (its fence+store+load loop is inherently long), so the default 5K
 # cap would false-TIMEOUT it. PASS@6467 (see run_all_rv64ui_p.sh).
 FENCE_I_CYCLES=8000
+# ma_data likewise needs ~8.2K cycles (load-to-use race stress loop); PASS@8203.
+MA_DATA_CYCLES=10000
 
 TESTS=(
   rv64ui-p-add rv64ui-p-addi rv64ui-p-addiw rv64ui-p-addw
@@ -32,6 +34,8 @@ TESTS=(
   rv64ui-p-lb rv64ui-p-lbu rv64ui-p-lh rv64ui-p-lhu
   rv64ui-p-lw rv64ui-p-lwu rv64ui-p-ld
   rv64ui-p-sb rv64ui-p-sh rv64ui-p-sw rv64ui-p-sd
+  rv64ui-p-ld_st rv64ui-p-st_ld
+  rv64ui-p-simple
   rv64ui-p-ma_data
   rv64ui-p-fence_i
 )
@@ -62,6 +66,7 @@ for name in "${TESTS[@]}"; do
   # Per-test cycle cap override (like rv64ua-p-lrsc).
   cap="$MAX_CYCLES"
   [ "$name" = "rv64ui-p-fence_i" ] && cap="$FENCE_I_CYCLES"
+  [ "$name" = "rv64ui-p-ma_data" ] && cap="$MA_DATA_CYCLES"
   t0=$(date +%s)
   out=$(timeout "$TIMEOUT" python3 "$WORKER" "$name" --max-cycles "$cap" 2>&1 | tail -1)
   rc=$?
