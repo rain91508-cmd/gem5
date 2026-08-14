@@ -249,6 +249,10 @@ class O3CoreCL(Component):
         # cpu_trap aliased from O3Control → Commit
         s.cpu_trap = s.control.cpu_trap
 
+        # interrupt_in aliased from O3Control → Commit (plan-set 2026-08-14,
+        # Decision 1): external interrupt controller (testbench) → Commit.
+        s.interrupt_in = s.control.interrupt_in
+
         # wb_fault aliased from IEW → WriteBack
         # ADR 0011 (2026-07-15): wb_csr_write no longer aliased at O3Core level.
         # WriteBack.wb_csr_write is //= wired internally to csr_file.write

@@ -200,6 +200,11 @@ class O3ControlCL(Component):
         # cpu_trap: aliased from Commit
         s.cpu_trap = s.commit.cpu_trap
 
+        # interrupt_in: aliased from Commit (plan-set 2026-08-14, Decision 1).
+        # The external interrupt controller (testbench) calls this to drive
+        # the Commit interrupt latch. Exposed so O3CoreCL → TB can reach it.
+        s.interrupt_in = s.commit.interrupt_in
+
         # ADR 0034 §6: rob_sre_query aliased from ROB. The IQ parent (inside
         # IEW) calls this CallerIfcCL→CalleeIfcCL query each cycle to refresh
         # its SRE shadow. Always-ready, read-only (no cross-component writes),

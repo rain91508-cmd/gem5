@@ -6,8 +6,19 @@
 
 ---
 
-Last updated: 2026-08-14 (session: **system-level/extensions arc COMPLETE —
-zicbo + Sv39 VM + hypervisor all PASS, committed.** 5 commits: `c3acdbf405`
+Last updated: 2026-08-14 (session: **interrupt delivery MERGED — the
+`rv64mi-p-illegal` SSIP/interrupt TIMEOUT is fixed.** Plan-set
+`2026-08-14-plan-set-ssip-interrupt-delivery.md` (grilled D1-D4: TB
+interrupt controller, take at ROB head, bit-63 sentinel, exact mepc).
+Merged + verified: interrupt taken after the MIE-enabling `csrsi`, mepc
+0x800001f8, mcause `0x8000000000000001`, vectored target 0x80000404 —
+matches the Spike gold trace; rv64mi 16/16 + rv64si 7/7 + rv64ui-p-add +
+Commit 65/65 + CSRFile 29/29 + Testbench 52/52+48/48 green. `illegal` now
+completes ~1718cy but FAILs exit=5 at `bad6` — next blocker is the
+**mstatus.TVM/TSR privilege checks** (commented out in pyisa
+`standard.isa:504`), a separate plan-set. Prior: system-level/extensions
+arc COMPLETE — zicbo + Sv39 VM + hypervisor all PASS, committed.**
+5 commits: `c3acdbf405`
 zicbo CBO interface, `9610128bb0` Sv39 core↔MMU + TB walker, `c5b6d01801` SQ
 squash-walk fix (icache-alias), `dc816456cf` hypervisor two-stage + H CSRs,
 `2e89f6fd70` runner adds. **Full sweep ALL GREEN:** 9 arc passes
@@ -190,7 +201,7 @@ Both are clean for the suites below.
 | rv64uf-p-* (11) | 11/11 PASS | **FP feature COMPLETE (2026-08-10).** Re-verified det=1 seed=0: all 11 PASS (fadd 616cy, fclass 549, fcmp 691, fcvt 587, fcvt_w 1075, fdiv 582, fmadd 683, fmin 757, ldst 447, move 785, recoding 501). Baseline 2026-08-09 was 0/11 (TypeError/FAIL/ERROR). D4 implementation (`c7b5e8759f`) user-approved 2026-08-12 (F3.2 record). |
 | rv64ud-p-* (12) | 12/12 PASS | **FP feature COMPLETE (2026-08-10).** Re-verified det=1 seed=0: all 12 PASS (fadd 616, fclass 521, fcmp 691, fcvt 686, fcvt_w 1198, fdiv 559, fmadd 683, fmin 757, ldst 512, move 1972, recoding 519, structural 1021). Baseline 2026-08-09 was 0/12. |
 | rv64uz-p-* (62) | 62/62 PASS | **Z-suite COMPLETE (2026-08-13, commit `9b9ca838c3`).** All rv64uz* physical suites green (zba 8, zbb 24, zbc 3, zbkb 4, zbkx 2, zbs 8, zfh 11, zicond 2) + ziccid. Baseline 2026-08-13 was 36/63. Root causes all pyisa (gen/body fixes, f16 RNE) + SMC coherence. Excluded: ziccid -v- variant. |
-| rv64mi-p-* (17) | 16/17 PASS | **Trap/privilege COMPLETE (2026-08-13, commit `8ce8f595ad`).** breakpoint (MCONTROL), ma_fetch (misa WARL + fetch-misalign trap), csr, all misaligned, pmpaddr, zicntr, instret_overflow etc PASS. `illegal` = TIMEOUT-at-vectored-interrupt (SSIP delivery gap, separate). |
+| rv64mi-p-* (17) | **16/17 PASS + illegal near-PASS** | **Trap/privilege (2026-08-13, commit `8ce8f595ad`).** breakpoint (MCONTROL), ma_fetch (misa WARL + fetch-misalign trap), csr, all misaligned, pmpaddr, zicntr, instret_overflow etc PASS. `illegal`: **interrupt delivery MERGED (2026-08-14, plan-set `2026-08-14-plan-set-ssip-interrupt-delivery.md`) — SSIP TIMEOUT FIXED** (vectored take at ROB head, bit-63 sentinel, exact mepc, TB interrupt controller; verified vs gold trace, mepc=0x1f8/mcause=#1/target=0x404). Test now completes ~1718cy but **FAILs exit=5** at `bad6` — next blocker is the **mstatus.TVM/TSR privilege checks** (commented out in pyisa `standard.isa:504`, separate follow-up). |
 | rv64si-p-* (7) | **7/7 PASS** | **COMPLETE (2026-08-14).** csr (sstatus alias + sepc), sbreak/scall/wfi (medeleg + trap-return), ma_fetch PASS. `dirty` + `icache-alias` unblocked by Sv39 VM (`9610128bb0`) + SQ squash-walk fix (`c5b6d01801`). |
 | rv64ssvnapot-p-* (1) | **1/1 PASS** | **COMPLETE (2026-08-14, commit `9610128bb0`).** Sv39 core↔MMU interface + TB walker (NAPOT-as-reserved, MPRV/MPP/S SUM). MMU outside core, TB emulates. |
 | rv64mzicbo-p-* (1) | **1/1 PASS** | **COMPLETE (2026-08-14, commit `c3acdbf405`).** All 4 CBO ops (inval/clean/flush/zero) via core→cache interface + TB emulation (ZERO zeros 64B). ADR 0018 renumbered. |
@@ -264,6 +275,7 @@ which need trap/M-mode validation, then system-level (hypervisor, svnapot).
 | rv64uzfh (Zfh) | 11+11 | ✅ **DONE 2026-08-13** (`float16_to_bits` RNE) | `fcvt_h_l`/`fcvt_h_lu` not in suite |
 | rv64uziccid | 1+1 | ✅ **DONE 2026-08-13** (ADR 0011 SMC coherence) | was TIMEOUT; not a CSR test — SMC eventuality |
 | rv64mi | 17+0 | ✅ **16/17** (illegal = SSIP TIMEOUT) | privileged; `illegal` needs SSIP interrupt delivery |
+| rv64mi | 17+0 | ✅ **interrupt MERGED 2026-08-14** | `illegal` no longer TIMEOUTs; **next: TVM/TSR privilege checks in pyisa `standard.isa`** (commented out) |
 | rv64si | 7+0 | ✅ **7/7 DONE 2026-08-14** | privileged; Sv39 VM + SQ squash-walk fix |
 | rv64ssvnapot | 1+0 | ✅ **DONE 2026-08-14** (`9610128bb0`) | Sv39 MMU interface + TB walker |
 | rv64mzicbo | 1+0 | ✅ **DONE 2026-08-14** (`c3acdbf405`) | CBO core→cache interface + TB emulation |
@@ -317,12 +329,7 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
 
 ## Open Issues / TODOs
 
-- **[OPEN] — rv64mi-p-illegal TIMEOUT-at-vectored-interrupt (2026-08-13):** the
-  test's `test_vectored_interrupts` sets `mip.SSIP`+`mie.SSIP`, enables MIE,
-  and spins on `j 0` waiting for the vectored SSIP interrupt. The model has no
-  **interrupt source wired** (Commit `_state_interrupt` never populated; no
-  mip→interrupt delivery). Fixing it (SSIP/global-interrupt delivery to the
-  trap path) is a separate mechanism; until then `rv64mi-p-illegal` TIMEOUTs.
+- **[OPEN] — rv64mi-p-illegal: interrupt delivery MERGED, TVM/TSR gap remains (2026-08-14):** the SSIP/interrupt delivery gap is **FIXED** — plan-set `2026-08-14-plan-set-ssip-interrupt-delivery.md`, grilled D1-D4 (TB interrupt controller, take at ROB head, bit-63 sentinel `FAULT_TYPE_INTERRUPT=1<<63`, exact mepc from ROB-head next-to-execute PC). Merged + verified: `rv64mi-p-illegal` no longer TIMEOUTs (completes ~1718cy), interrupt delivery matches the Spike gold trace (taken after the MIE-enabling `csrsi mstatus,8`, mepc=0x800001f8, mcause=`0x8000000000000001`, vectored target 0x80000404, mret + mideleg=2 prevents re-fire). **BUT the test now FAILs exit=5 at `bad6`**: `sfence.vma` with `mstatus.TVM=1` fails to trap — the **mstatus.TVM/TSR privilege checks are commented out** in pyisa `pyisa/riscv/isa/formats/standard.isa:504` (`tvmChecks`) with no replacement. This is the next blocker; a new plan-set for TVM/TSR in the pyisa compute path will let `rv64mi-p-illegal` PASS. The interrupt mechanism (commit_cl.py capture+take, o3_control/o3_core `interrupt_in` aliases, TB `up_interrupt_controller` + vectored handler, riscv_isa sentinel) is committed independently.
 - **RESOLVED — Sv39 VM deferral (2026-08-14):** GRILL DECISION 2 (2026-08-13)
   deferred full Sv39 VM. RESOLVED by the system-level arc: `9610128bb0`
   (Sv39 core↔MMU interface + TB walker) unblocked rv64ssvnapot-p-napot +

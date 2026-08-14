@@ -48,6 +48,14 @@ class RiscvISA:
     # so this constant IS the mcause value.
     FAULT_TYPE_BREAKPOINT = 3
 
+    # Plan-set 2026-08-14 (SSIP delivery, Decision 3): bit-63 interrupt
+    # sentinel. fault_code = (1<<63) | cause_code distinguishes interrupts
+    # from exceptions in the ROB FaultInfo → Commit → TB cpu_trap routing
+    # (fc==0 ⇔ return-from-trap, fc>0 ⇔ exception). Matches the real mcause
+    # encoding (bit 63 = interrupt); no collision with positive exception
+    # codes.
+    FAULT_TYPE_INTERRUPT = 1 << 63
+
     # Two-stage (hypervisor) guest-page-fault mcause codes (RISC-V H
     # extension; riscv-tests env/encoding.h):
     #   0x14 (20) = fetch guest-page fault

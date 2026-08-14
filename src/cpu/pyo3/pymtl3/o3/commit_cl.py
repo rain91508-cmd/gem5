@@ -308,6 +308,12 @@ class CommitCL(Component):
         s._pending_rob_resp = None
         s._pending_fip = None
         s._pending_bc_in = None
+        # Plan-set 2026-08-14 (SSIP delivery, Decision 1): the interrupt
+        # controller lives in the TESTBENCH; the TB drives this single-slot
+        # pending buffer via the interrupt_in CalleeIfcCL. up_commit latches
+        # it into _next_interrupt[tid] when the latch is empty. Per-thread
+        # slots (SMT); the bare-metal TB drives slot 0.
+        s._pending_interrupt = [None] * s._cfg_max_threads
 
         # ------------------------------------------------------------------
         # Pre-allocated request/response objects (reused across calls)
@@ -391,6 +397,25 @@ class CommitCL(Component):
         s.backward_ctrl_in = CalleeIfcCL(
             method=_backward_ctrl_in_method,
             rdy=lambda: s._pending_bc_in is None,
+        )
+
+        # ------------------------------------------------------------------
+        # interrupt_in — Plan-set 2026-08-14 (SSIP delivery, Decision 1):
+        # external interrupt controller (testbench) → Commit pending latch.
+        # The TB computes (mip & mie & delegation/privilege-gated) from the
+        # CSR file and drives a FaultInfo with fault_code = (1<<63)|cause.
+        # Commit does NOT read CSRs. Always-ready single slot: the latest
+        # pending interrupt wins; up_commit latches it only when the
+        # _next_interrupt[tid] latch is empty (Spec Section 3.11).
+        # ------------------------------------------------------------------
+
+        def _interrupt_in_method(fault_info):
+            """Buffer a pending interrupt FaultInfo from the TB controller."""
+            s._pending_interrupt[0] = fault_info
+
+        s.interrupt_in = CalleeIfcCL(
+            method=_interrupt_in_method,
+            rdy=lambda: True,
         )
 
         # ==================================================================
@@ -504,6 +529,19 @@ class CommitCL(Component):
             s._next_drain_pending = s._state_drain_pending
             s._next_drain_imminent = s._state_drain_imminent
 
+            # Interrupt capture (Spec Section 3.11, plan-set 2026-08-14
+            # Decision 1): consume the pending interrupt driven by the
+            # external interrupt controller. Latch it into _next_interrupt
+            # ONLY when the latch is empty (one in-flight interrupt per
+            # thread). The latch feeds bc_interrupt_pending (fetch-side
+            # TrapPending stall → ROB drain) and the take gate at the ROB
+            # head (Spec Section 3.2 step 2 / Decision 2).
+            for tid in range(s._cfg_max_threads):
+                if s._pending_interrupt[tid] is not None:
+                    if not s._next_interrupt[tid].fault_valid:
+                        s._next_interrupt[tid] = s._pending_interrupt[tid]
+                    s._pending_interrupt[tid] = None
+
             # Clear backward bus outputs to safe defaults.
             # After reset, the ROB is empty: all entries are free, and
             # the pipeline is ready to accept instructions.  Defaulting
@@ -514,7 +552,14 @@ class CommitCL(Component):
                 s._next_bc_commit_pc[tid] = 0
                 s._next_bc_done_seqnum[tid] = 0
                 s._next_bc_branch_taken[tid] = False
-                s._next_bc_interrupt_pending[tid] = False
+                # Spec Section 3.11: bc_interrupt_pending is driven by the
+                # captured interrupt latch unless drainImminent is set.
+                if not s._next_drain_imminent:
+                    s._next_bc_interrupt_pending[tid] = s._next_interrupt[
+                        tid
+                    ].fault_valid
+                else:
+                    s._next_bc_interrupt_pending[tid] = False
                 s._next_bc_clear_interrupt[tid] = False
                 s._next_bc_trap_pending[tid] = False
                 s._next_bc_mispredict_inst[tid] = None
@@ -983,6 +1028,77 @@ class CommitCL(Component):
                             rob_req.rob_retire_thread = selected_tid
                             rob_req.rob_retire_count = s._cfg_commit_width
                             rob_req.rob_retire_squashed_only = True
+                        # Step 2 (Spec Section 3.2): check/handle pending
+                        # interrupt BEFORE commitHead. Plan-set 2026-08-14
+                        # (SSIP delivery, Decision 2): take at the ROB head,
+                        # after the MIE-enabling write has retired.
+                        # can_handle_interrupts is set on commit, so
+                        # recognition only begins once the enabling write
+                        # retires. Gate on the COMMITTED latch
+                        # (_state_interrupt) so the take is one cycle after
+                        # capture — the ROB head is then the next-to-execute
+                        # instruction (the interrupted instruction), never
+                        # the MIE-enabling csrsi itself.
+                        elif (
+                            s._state_interrupt[selected_tid].fault_valid
+                            and s._next_can_handle_interrupts[selected_tid]
+                            and rob_req.rob_retire_count == 0
+                            and not iew_has_stores[selected_tid]
+                            and not s._next_committed_stores[selected_tid]
+                        ):
+                            # Reuse the §3.6 fault path verbatim: cpu_trap
+                            # (TB handler routes on the bit-63 sentinel and
+                            # returns the vectored target), TrapPending,
+                            # noSquashFromTC, trap_squash (trapLatency),
+                            # _next_trap_pc = handler return.
+                            commit_trap_flag[selected_tid] = True
+                            s._next_commit_status[selected_tid] = (
+                                CommitStatus.TrapPending
+                            )
+                            s._next_bc_trap_pending[selected_tid] = True
+                            s._next_no_squash_from_tc[selected_tid] = True
+                            _int_fault = s._state_interrupt[selected_tid]
+                            _int_redirect_pc = None
+                            if (
+                                s.cpu_trap.rdy.method is not None
+                                and s.cpu_trap.rdy()
+                            ):
+                                # interrupted_pc = ROB-head next-to-execute
+                                # PC (Decision 4: exact mepc source).
+                                _int_redirect_pc = s.cpu_trap(
+                                    _int_fault, head.robhi_pc
+                                )
+                            if _int_redirect_pc is not None:
+                                s._next_trap_pc[selected_tid] = (
+                                    _int_redirect_pc
+                                )
+                            else:
+                                s._next_trap_pc[selected_tid] = 0x80000004
+                            # Retire the interrupted head (same rationale as
+                            # the fault path): it must not re-trigger, and
+                            # an un-executed head must not block the handler.
+                            rob_req.rob_retire_req = True
+                            rob_req.rob_retire_thread = selected_tid
+                            rob_req.rob_retire_count = 1
+                            s._next_bc_done_seqnum[selected_tid] = (
+                                head.robhi_seqnum
+                            )
+                            s._next_last_committed_seqnum[selected_tid] = (
+                                head.robhi_seqnum
+                            )
+                            # Schedule trap squash (Bug Fix m3:
+                            # trapCount = trapLatency, not trapLatency-1.)
+                            if s._cfg_trap_latency <= 1:
+                                s._next_trap_squash[selected_tid] = True
+                                s._next_trap_in_flight[selected_tid] = False
+                            else:
+                                s._next_trap_in_flight[selected_tid] = True
+                                s._next_trap_count[selected_tid] = (
+                                    s._cfg_trap_latency
+                                )
+                            # Acknowledge the interrupt and clear the latch.
+                            s._next_bc_clear_interrupt[selected_tid] = True
+                            s._next_interrupt[selected_tid] = FaultInfo()
                         # Step 7: noCapableFU MCE path (Spec Section 3.2
                         # step 7, Bug Fix M3).  CL-model convention:
                         # robhi_status == 3 indicates the head requires an
@@ -1691,6 +1807,7 @@ class CommitCL(Component):
                 s._pending_rob_resp = None
                 s._pending_fip = None
                 s._pending_bc_in = None
+                s._pending_interrupt = [None] * s._cfg_max_threads
                 # Reset next_* variables
                 s._next_commit_status = [0] * s._cfg_max_threads
                 s._next_pc = [s._cfg_initial_pc] * s._cfg_max_threads
@@ -1812,6 +1929,10 @@ class CommitCL(Component):
             M(s.fip_write) < U(up_commit),
             M(s.backward_ctrl_in) < U(up_commit),
             U(up_commit) < U(up_commit_ff),
+            # Plan-set 2026-08-14: the TB interrupt controller calls
+            # interrupt_in before up_commit consumes the pending latch.
+            M(s.interrupt_in) < U(up_commit),
+            M(s.interrupt_in.rdy) < U(up_commit),
             # PendingVarCheckPass: missing constraint
             M(s.rob_resp.rdy) < U(up_commit),
             M(s.fip_write.rdy) < U(up_commit),
