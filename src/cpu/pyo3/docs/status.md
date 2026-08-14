@@ -15,7 +15,8 @@ squash-walk fix (icache-alias), `dc816456cf` hypervisor two-stage + H CSRs,
 rv64mi 16/17 (illegal TIMEOUT = known SSIP gap) + user spot-checks PASS;
 block tests only 2 pre-existing failures (FUPool fadds, IEW misa). MMU +
 cache both OUTSIDE the core — TB emulates, core is interface-only
-(grill DECISION 1+2). Prior arcs: rv64mi/rv64si `8ce8f595ad`.)
+(grill DECISION 1+2). Interfaces documented: ADR 0039 (MMU) + ADR 0018
+(CBO), `e9f0715456`. Prior arcs: rv64mi/rv64si `8ce8f595ad`.)
 2026-08-11 (session: **ALL 45 BLOCK-TEST FAILURES + ma_data
 FIXED — block tests 100% green; rv64ui 51/51.**) Commit `658e19ed4d`
 (cpu: fix block-test failures + ma_data). 27 stale-test fixes (P1 D4 3-tuple,
@@ -327,7 +328,9 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
   (Sv39 core↔MMU interface + TB walker) unblocked rv64ssvnapot-p-napot +
   rv64si-p-dirty + rv64si-p-icache-alias; `dc816456cf` (two-stage + H CSRs)
   added hypervisor. MMU + cache live OUTSIDE the core (TB emulates); core is
-  interface-only.
+  interface-only. **Interface contract documented in ADR 0039** (`e9f0715456`,
+  supersedes ADR 0012 identity-TLB section; CONTEXT.md + DTLBProbeCL/LSQ
+  block specs updated).
 - **NEW — LQ squash-walk latent (2026-08-14):** the SQ squash-walk fix
   (`c5b6d01801`) noted the LQ squash walk in `lsq_parent_cl.py` uses the SAME
   break-on-head pattern (and LQCoreCL shares the holes strategy) — a latent
