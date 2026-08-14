@@ -9,6 +9,28 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-14: **system-level/extensions arc COMPLETE — zicbo + Sv39 VM +
+  hypervisor all PASS.** Plan-set `2026-08-13-plan-set-syslevel-extensions.md`;
+  5 commits: `2e89f6fd70` (runner adds simple/ld_st/st_ld, 54/54),
+  `c3acdbf405` (zicbo CBO core→cache interface, all 4 ops, ADR 0018
+  renumbered 0=NONE/1=INVAL/2=CLEAN/3=FLUSH/4=ZERO), `9610128bb0` (Sv39
+  core↔MMU interface + TB walker — per-request VMContext on lsq_dtlb_req,
+  fault-descriptor response, F2 store-fault trap path, F3 mtval, I-side
+  fetch context, NAPOT-as-reserved, HADE-gated A/D), `c5b6d01801` (SQ
+  squash-walk ring termination — pre-existing bug exposed by Sv39, wrong-path
+  store leaked to memory; defense-in-depth is_squashed marker),
+  `dc816456cf` (hypervisor two-stage MMU + H CSRs — VS via vsatp → G via
+  hgatp, guest-page-fault 0x14-0x17 + mtval2/mtinst, Svadu HADE bit 61 A/D
+  writeback, medeleg delegation, FORCE_VIRT decode attr, dtlb_resp
+  one-per-cycle serialization). **Grill DECISIONS:** (1) do everything with
+  MMU OUTSIDE core (TB emulates, core interface-only), (2) implement all 4
+  CBO ops with cache OUTSIDE core (TB emulates), (3) fix icache-alias SQ
+  bug now. **Full sweep ALL GREEN** (det=1): 9 arc passes + rv64si 7/7 +
+  rv64mi 16/17 (illegal SSIP TIMEOUT) + user spot-checks; block tests only
+  2 pre-existing failures (FUPool fadds, IEW misa). Open: rv64mi-p-illegal
+  SSIP delivery; LQ squash-walk latent; rv64si-p-dirty schedule-flaky
+  observation.
+
 - 2026-08-13: **rv64mi 16/17 + rv64si 5/7 PASS — trap/privilege arc
   (commit `8ce8f595ad`).** Plan-set `2026-08-13-plan-set-rv64mi-si-trap-
   privilege.md`: 6 analyzers (mi-breakpoint/mi-mafetch/mi-illegal/si-csr/

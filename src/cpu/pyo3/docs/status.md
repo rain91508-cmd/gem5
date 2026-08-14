@@ -6,13 +6,16 @@
 
 ---
 
-Last updated: 2026-08-13 (session: **system-level/extensions arc — ANALYSIS
-PHASE.** Goal: rv64ui-p leftovers + svnapot + zicbo + hypervisor. Leftovers
-DONE via runner add: `rv64ui-p-simple`/`-ld_st`/`-st_ld` all PASS (696/3862/
-1693 cy) + ma_data/fence_i raised-cap fix; runner now 54/54 PASS. Analyzers
-dispatched on `sa-{svnapot,zicbo,hypervisor}-pymtl3`: svnapot + zicbo returned
-(virtual-memory / CBO-size gaps), hypervisor re-dispatched after API error.
-Prior arcs: rv64mi/rv64si `8ce8f595ad`.)
+Last updated: 2026-08-14 (session: **system-level/extensions arc COMPLETE —
+zicbo + Sv39 VM + hypervisor all PASS, committed.** 5 commits: `c3acdbf405`
+zicbo CBO interface, `9610128bb0` Sv39 core↔MMU + TB walker, `c5b6d01801` SQ
+squash-walk fix (icache-alias), `dc816456cf` hypervisor two-stage + H CSRs,
+`2e89f6fd70` runner adds. **Full sweep ALL GREEN:** 9 arc passes
+(napot/zicbo/hypervisor 5/dirty/icache-alias) + all prior rv64si 7/7 +
+rv64mi 16/17 (illegal TIMEOUT = known SSIP gap) + user spot-checks PASS;
+block tests only 2 pre-existing failures (FUPool fadds, IEW misa). MMU +
+cache both OUTSIDE the core — TB emulates, core is interface-only
+(grill DECISION 1+2). Prior arcs: rv64mi/rv64si `8ce8f595ad`.)
 2026-08-11 (session: **ALL 45 BLOCK-TEST FAILURES + ma_data
 FIXED — block tests 100% green; rv64ui 51/51.**) Commit `658e19ed4d`
 (cpu: fix block-test failures + ma_data). 27 stale-test fixes (P1 D4 3-tuple,
@@ -187,7 +190,10 @@ Both are clean for the suites below.
 | rv64ud-p-* (12) | 12/12 PASS | **FP feature COMPLETE (2026-08-10).** Re-verified det=1 seed=0: all 12 PASS (fadd 616, fclass 521, fcmp 691, fcvt 686, fcvt_w 1198, fdiv 559, fmadd 683, fmin 757, ldst 512, move 1972, recoding 519, structural 1021). Baseline 2026-08-09 was 0/12. |
 | rv64uz-p-* (62) | 62/62 PASS | **Z-suite COMPLETE (2026-08-13, commit `9b9ca838c3`).** All rv64uz* physical suites green (zba 8, zbb 24, zbc 3, zbkb 4, zbkx 2, zbs 8, zfh 11, zicond 2) + ziccid. Baseline 2026-08-13 was 36/63. Root causes all pyisa (gen/body fixes, f16 RNE) + SMC coherence. Excluded: ziccid -v- variant. |
 | rv64mi-p-* (17) | 16/17 PASS | **Trap/privilege COMPLETE (2026-08-13, commit `8ce8f595ad`).** breakpoint (MCONTROL), ma_fetch (misa WARL + fetch-misalign trap), csr, all misaligned, pmpaddr, zicntr, instret_overflow etc PASS. `illegal` = TIMEOUT-at-vectored-interrupt (SSIP delivery gap, separate). |
-| rv64si-p-* (7) | 5/7 PASS | **Trap/privilege COMPLETE (2026-08-13, commit `8ce8f595ad`).** csr (sstatus alias + sepc), sbreak/scall/wfi (medeleg + trap-return), ma_fetch PASS. `dirty`/`icache-alias` = known-unsupported (need Sv39 VM, deferred). |
+| rv64si-p-* (7) | **7/7 PASS** | **COMPLETE (2026-08-14).** csr (sstatus alias + sepc), sbreak/scall/wfi (medeleg + trap-return), ma_fetch PASS. `dirty` + `icache-alias` unblocked by Sv39 VM (`9610128bb0`) + SQ squash-walk fix (`c5b6d01801`). |
+| rv64ssvnapot-p-* (1) | **1/1 PASS** | **COMPLETE (2026-08-14, commit `9610128bb0`).** Sv39 core↔MMU interface + TB walker (NAPOT-as-reserved, MPRV/MPP/S SUM). MMU outside core, TB emulates. |
+| rv64mzicbo-p-* (1) | **1/1 PASS** | **COMPLETE (2026-08-14, commit `c3acdbf405`).** All 4 CBO ops (inval/clean/flush/zero) via core→cache interface + TB emulation (ZERO zeros 64B). ADR 0018 renumbered. |
+| hypervisor-p-* + hypervisor-svadu (5) | **5/5 PASS** | **COMPLETE (2026-08-14, commit `dc816456cf`).** Two-stage MMU (VS via vsatp → G via hgatp) + H CSRs + guest-page-fault encoding (mtval2/mtinst) + Svadu HADE A/D + medeleg. |
 
 ### Block-level unit tests (canonical, PYMTL3_SEED=0)
 
@@ -256,13 +262,13 @@ which need trap/M-mode validation, then system-level (hypervisor, svnapot).
 | rv64uzicond | 2+2 | ✅ **DONE 2026-08-13** | was already PASS |
 | rv64uzfh (Zfh) | 11+11 | ✅ **DONE 2026-08-13** (`float16_to_bits` RNE) | `fcvt_h_l`/`fcvt_h_lu` not in suite |
 | rv64uziccid | 1+1 | ✅ **DONE 2026-08-13** (ADR 0011 SMC coherence) | was TIMEOUT; not a CSR test — SMC eventuality |
-| rv64mi | 17+0 | 🟡 decoded (mret/CSR/misaligned path); needs trap/M-mode validation | privileged; **`rv64mi-p-csr` known-remaining** |
-| rv64si | 7+0 | 🟡 decoded (sret/wfi/sfence_vma); supervisor mode unverified | privileged |
-| rv64ssvnapot | 1+0 | ❓ svnapot — `enable_svnapot` default-on in runtime but no decode gating | low priority |
-| rv64mzicbo | 1+0 | 🟡 `enable_zicbom/zicboz` default-on; cbo ops present? | low priority |
+| rv64mi | 17+0 | ✅ **16/17** (illegal = SSIP TIMEOUT) | privileged; `illegal` needs SSIP interrupt delivery |
+| rv64si | 7+0 | ✅ **7/7 DONE 2026-08-14** | privileged; Sv39 VM + SQ squash-walk fix |
+| rv64ssvnapot | 1+0 | ✅ **DONE 2026-08-14** (`9610128bb0`) | Sv39 MMU interface + TB walker |
+| rv64mzicbo | 1+0 | ✅ **DONE 2026-08-14** (`c3acdbf405`) | CBO core→cache interface + TB emulation |
 | rv64up | 0 | — | empty dir in this tree |
-| hypervisor | 3+0 | 🟡 `hfence_vvma`/`hinval_vvma` decoded (warn "unimplemented") | requires H-extension; last |
-| hypervisor-svadu | 2+0 | ❓ svadu not gated/implemented | last |
+| hypervisor | 3+0 | ✅ **3/3 DONE 2026-08-14** (`dc816456cf`) | two-stage MMU + H CSRs |
+| hypervisor-svadu | 2+0 | ✅ **2/2 DONE 2026-08-14** | Svadu HADE-gated A/D writeback |
 
 Explicitly **excluded**: RVK crypto (Zk\*, `rv64uzbkb`-adjacent AES/SHA) — no
 riscv-tests suite exists, out of scope per user. **Vector (OP-V `0x57`) is
@@ -316,6 +322,21 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
   **interrupt source wired** (Commit `_state_interrupt` never populated; no
   mip→interrupt delivery). Fixing it (SSIP/global-interrupt delivery to the
   trap path) is a separate mechanism; until then `rv64mi-p-illegal` TIMEOUTs.
+- **RESOLVED — Sv39 VM deferral (2026-08-14):** GRILL DECISION 2 (2026-08-13)
+  deferred full Sv39 VM. RESOLVED by the system-level arc: `9610128bb0`
+  (Sv39 core↔MMU interface + TB walker) unblocked rv64ssvnapot-p-napot +
+  rv64si-p-dirty + rv64si-p-icache-alias; `dc816456cf` (two-stage + H CSRs)
+  added hypervisor. MMU + cache live OUTSIDE the core (TB emulates); core is
+  interface-only.
+- **NEW — LQ squash-walk latent (2026-08-14):** the SQ squash-walk fix
+  (`c5b6d01801`) noted the LQ squash walk in `lsq_parent_cl.py` uses the SAME
+  break-on-head pattern (and LQCoreCL shares the holes strategy) — a latent
+  same-class issue for loads, not exercised by any current test. Worth a
+  future mechanism decision.
+- **NEW — rv64si-p-dirty schedule-flaky observation (2026-08-14):** the
+  hypervisor implementer reported rv64si-p-dirty flakes under some copy-path/
+  ASLR schedules (canonical byte-identical tree also flaked 7/20 in its test);
+  the det=1 standard passes stably (verified 4/4 seeds on canonical HEAD).
 - **RESOLVED — rv64ui ISA Testbench integration TIMEOUT (2026-08-11):** caused
   by the P2 `iq_cl.py` rewrite dropping the `-1 → Int` cluster normalization
   (`iq_dispatch_fanout[-1]` aliased the MEM IQ → mem-IQ entry leaked →
