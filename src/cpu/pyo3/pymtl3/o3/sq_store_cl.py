@@ -179,6 +179,10 @@ class SQStoreCL(Component):
                     # is_store_barred scans for is_fence_store && !completed.
                     # fence_complete marks completed=True (early barrier release).
                     "is_fence_store": False,
+                    # Hypervisor (plan-set 2026-08-13): FORCE_VIRT flag for
+                    # hlv/hsv — set at insert; carried to the DTLB request so
+                    # the TB two-stage walker translates this access.
+                    "force_virt": False,
                     "completed": False,
                     "split": None,
                     "fsm": "idle",
@@ -414,6 +418,8 @@ class SQStoreCL(Component):
         s.pending_insert_is_fence_store = False  # ADR 0029
         s.pending_insert_predicted_producer_seq = 0  # ADR 0024 D5 REVERSAL
         s.pending_insert_predicted_producer_sq_idx = 0
+        # Hypervisor (plan-set 2026-08-13): FORCE_VIRT flag for hlv/hsv.
+        s.pending_insert_force_virt = False
         # P1 class B: nonSpecInstReady — CAM search + non_spec clear + SC
         # canWB, applied in up_process_insert (before up_once_store_translated).
         # The state_storesToWB increment is buffered per-tid and applied in
@@ -578,6 +584,7 @@ class SQStoreCL(Component):
                 is_fence_store=False,  # P1 class E: ADR 0029
                 predicted_producer_seq=0,  # P1 class E: ADR 0024 D5 REVERSAL
                 predicted_producer_sq_idx=0,  # P1 class E: ADR 0024 D5 REVERSAL
+                force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
             ):
                 s.pending_insert = True
                 s.pending_insert_sq_idx = sq_idx  # ADR 0024 D1
@@ -606,6 +613,7 @@ class SQStoreCL(Component):
                 s.pending_insert_predicted_producer_sq_idx = (  # P1 E
                     predicted_producer_sq_idx
                 )
+                s.pending_insert_force_virt = force_virt  # Hypervisor
                 s.pending_insert_processed = False
 
             return method
@@ -1306,6 +1314,7 @@ class SQStoreCL(Component):
                 # P1 class E: decode fields now set by the child's insert
                 # handler (parent no longer writes them directly).
                 entry["is_fence_store"] = s.pending_insert_is_fence_store
+                entry["force_virt"] = s.pending_insert_force_virt  # Hypervisor
                 entry["predicted_producer_seq"] = (
                     s.pending_insert_predicted_producer_seq
                 )
@@ -2221,7 +2230,14 @@ class SQStoreCL(Component):
                     and not entry["stale_retranslate_in_flight"]
                     and s.state_stale_scan_enable[entry["tid"]]
                 ):
-                    s.translate_req(idx, entry["vaddr"], entry["tid"], False)
+                    if entry.get("force_virt", False):
+                        s.translate_req(
+                            idx, entry["vaddr"], entry["tid"], False, True
+                        )
+                    else:
+                        s.translate_req(
+                            idx, entry["vaddr"], entry["tid"], False
+                        )
                     entry["stale_retranslate_in_flight"] = True
 
         s.up_once_tlbi_stale_scan = up_once_tlbi_stale_scan
@@ -2432,6 +2448,7 @@ class SQStoreCL(Component):
                 s.pending_insert_is_fence_store = False  # ADR 0029
                 s.pending_insert_predicted_producer_seq = 0
                 s.pending_insert_predicted_producer_sq_idx = 0
+                s.pending_insert_force_virt = False  # Hypervisor
                 # P1 class B: reset non_spec_release pending state.
                 s.pending_non_spec_release = False
                 s.pending_non_spec_release_seqnum = 0

@@ -851,6 +851,8 @@ class RenameCL(Component):
                 ri_inst_size=dr_inst.dr_inst_size,
                 ri_inst_fault=dr_inst.dr_inst_fault,
                 ri_inst_fault_addr=dr_inst.dr_inst_fault_addr,
+                # Hypervisor (plan-set 2026-08-13): FORCE_VIRT for hlv/hsv.
+                ri_inst_force_virt=dr_inst.dr_inst_force_virt,
             )
 
             # Derive has_misc_dest from dest_reg classes

@@ -66,6 +66,8 @@ class DynInstRename:
     ri_inst_is_load: bool = False  # Load instruction
     ri_inst_is_store: bool = False  # Store instruction
     ri_inst_is_atomic: bool = False  # Atomic instruction
+    # Hypervisor (plan-set 2026-08-13): FORCE_VIRT flag for hlv/hsv.
+    ri_inst_force_virt: bool = False
 
     # --- Serialization flags ---
     ri_inst_serialize_before: bool = False  # Serialization before flag
@@ -126,6 +128,7 @@ class DynInstRename:
             "ri_inst_is_load": bool(self.ri_inst_is_load),
             "ri_inst_is_store": bool(self.ri_inst_is_store),
             "ri_inst_is_atomic": bool(self.ri_inst_is_atomic),
+            "ri_inst_force_virt": bool(self.ri_inst_force_virt),
             "ri_inst_serialize_before": bool(self.ri_inst_serialize_before),
             "ri_inst_serialize_after": bool(self.ri_inst_serialize_after),
             "ri_inst_serialize_before_temporary": bool(
@@ -197,6 +200,7 @@ class DynInstRename:
             ri_inst_is_load=d.get("ri_inst_is_load", False),
             ri_inst_is_store=d.get("ri_inst_is_store", False),
             ri_inst_is_atomic=d.get("ri_inst_is_atomic", False),
+            ri_inst_force_virt=d.get("ri_inst_force_virt", False),
             ri_inst_serialize_before=d.get("ri_inst_serialize_before", False),
             ri_inst_serialize_after=d.get("ri_inst_serialize_after", False),
             ri_inst_serialize_before_temporary=d.get(

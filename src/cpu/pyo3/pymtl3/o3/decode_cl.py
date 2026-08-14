@@ -284,6 +284,21 @@ def _extract_mem_size(machInst):
         # 2026-08-13).  Without this, _extract_mem_size returns 0 and the LSQ
         # §3.5 zero-size shortcut retires cbo.zero as a no-op.
         return 64
+    # Hypervisor load/store (hlv/hsv): SYSTEM opcode 0x73, funct3=4
+    # (plan-set 2026-08-13 Problem HYPERVISOR).  Without this the LSQ §3.5
+    # zero-size shortcut completes the access as a no-op (hlv.w reads 0).
+    # funct7 selects the element width: 0x30/0x31=byte, 0x32/0x33=half,
+    # 0x34/0x35=word, 0x36/0x37=dword.
+    if opcode == 0x73 and ((machInst >> 12) & 0x7) == 0x4:
+        funct7 = (machInst >> 25) & 0x7F
+        if funct7 in (0x30, 0x31):
+            return 1
+        if funct7 in (0x32, 0x33):
+            return 2
+        if funct7 in (0x34, 0x35):
+            return 4
+        if funct7 in (0x36, 0x37):
+            return 8
     return 0
 
 
@@ -334,6 +349,13 @@ def _extract_is_signed(machInst):
     ):  # LOAD, AMO/LR (W forms sign-extend; funct3 bit 2 = 0)
         funct3 = (machInst >> 12) & 0x7
         return (funct3 & 0x4) == 0
+    # Hypervisor loads (hlv): SYSTEM opcode 0x73, funct3=4.  rs2 bit 0
+    # distinguishes signed (hlv.b/hlv.h/hlv.w/hlv.d, rs2=0) from unsigned
+    # (hlv.bu/hlv.hu/hlv.wu, rs2=1; hlvx.hu/hlvx.wu, rs2=3).
+    if opcode == 0x73 and ((machInst >> 12) & 0x7) == 0x4:
+        funct7 = (machInst >> 25) & 0x7F
+        if funct7 in (0x30, 0x32, 0x34, 0x36):
+            return ((machInst >> 20) & 0x1) == 0
     return False
 
 
@@ -356,6 +378,28 @@ def _extract_mem_flags(machInst):
     if funct5 == 0x3:  # SC
         return (False, True, False, True)
     return (True, True, True, False)  # AMO
+
+
+def _extract_force_virt(machInst):
+    """Derive the FORCE_VIRT flag from a RISC-V instruction encoding.
+
+    Hypervisor loads/stores (hlv/hsv, plan-set 2026-08-13 Problem
+    HYPERVISOR): SYSTEM opcode 0x73, funct3=4, funct7 0x30-0x37 (decoder.isa
+    `HyperLoad/HyperStore ... mem_flags=[ARCH_BITS & XlateFlags::FORCE_VIRT]`).
+    The flag forces the access through the two-stage (GVA→GPA→SPA) walker in
+    the TB regardless of hstatus.V.  hlvx (funct7 0x32/0x34, rs2=3) shares the
+    flag (its extra HLVX X-requirement is untested by the suite).
+    """
+    if (machInst & 0x3) != 0x3:
+        return False  # compressed
+    opcode = machInst & 0x7F
+    if opcode != 0x73:
+        return False
+    funct3 = (machInst >> 12) & 0x7
+    if funct3 != 0x4:
+        return False
+    funct7 = (machInst >> 25) & 0x7F
+    return 0x30 <= funct7 <= 0x37
 
 
 def mnemonic_to_amo_op(mnemonic):
@@ -1141,6 +1185,8 @@ class DecodeCL(Component):
                 dr_inst_is_store_conditional=(
                     inst.fd_inst_is_store_conditional
                 ),
+                # Hypervisor (plan-set 2026-08-13): FORCE_VIRT for hlv/hsv.
+                dr_inst_force_virt=inst.fd_inst_force_virt,
             )
 
         # ===================================================================
@@ -1189,6 +1235,13 @@ class DecodeCL(Component):
                 inst.fd_inst_is_atomic,
                 inst.fd_inst_is_store_conditional,
             ) = _extract_mem_flags(machInst)
+
+            # Hypervisor (plan-set 2026-08-13 Problem HYPERVISOR): FORCE_VIRT
+            # attr for hlv/hsv (SYSTEM opcode 0x73, funct3=4, funct7 0x30-0x37).
+            # Carried per-instruction through Rename/Dispatch to the LQ/SQ
+            # entry and into the DTLB request so the TB two-stage walker knows
+            # to translate this access with vsatp+hgatp.
+            inst.fd_inst_force_virt = _extract_force_virt(machInst)
 
             # Per-field: register counts (Spec Section 1.3)
             inst.fd_inst_num_srcs = decode_numSrcRegs(machInst)

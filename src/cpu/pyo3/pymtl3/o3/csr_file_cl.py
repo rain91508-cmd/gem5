@@ -391,8 +391,13 @@ class CSRFileCL(Component):
                 satp=_state.get(0x180, 0),
                 vsatp=_state.get(0x280, 0),
                 hgatp=_state.get(0x680, 0),
-                hade_m=bool((_state.get(0x30A, 0) >> 60) & 0x1),  # menvcfg
-                hade_h=bool((_state.get(0x60A, 0) >> 60) & 0x1),  # henvcfg
+                # Svadu HADE: riscv-tests env/encoding.h + Spike define
+                # MENVCFG_HADE/HENVCFG_HADE as 0x2000000000000000 = bit 61
+                # (the plan-set's "bit 60" was a spec-version artifact).  The
+                # svadu tests set exactly this bit; the two-stage walker gates
+                # the implicit PTE A/D writeback on it.
+                hade_m=bool((_state.get(0x30A, 0) >> 61) & 0x1),  # menvcfg
+                hade_h=bool((_state.get(0x60A, 0) >> 61) & 0x1),  # henvcfg
                 size=0,
             )
 

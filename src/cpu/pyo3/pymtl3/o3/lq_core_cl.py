@@ -162,6 +162,10 @@ class LQCoreCL(Component):
                     # is_load_barred scans for is_fence_load && !completed.
                     # fence_complete marks completed=True (early barrier release).
                     "is_fence_load": False,
+                    # Hypervisor (plan-set 2026-08-13): FORCE_VIRT flag for
+                    # hlv/hsv — set at insert; carried to the DTLB request so
+                    # the TB two-stage walker translates this access.
+                    "force_virt": False,
                     # ADR 0024 D3 (H4): AMO LQ+SQ pair flag. Set at insert_load
                     # for AMO instructions. Causes forward_query to SKIP this
                     # LQ's own SQ entry (same seqnum) — the AMO LQ needs the
@@ -469,6 +473,7 @@ class LQCoreCL(Component):
         s.pending_insert_dest_phys_reg = 0  # Bug 5
         s.pending_insert_predicted_producer_sq_idx = 0  # ADR 0024 D5
         s.pending_insert_predicted_producer_seq = 0  # ADR 0024 D5
+        s.pending_insert_force_virt = False  # Hypervisor: hlv/hsv
         # P1 class F/G: set_execute_fields — execute-load vaddr + mem-IQ
         # identity + split.  Multi-slot buffer (up to cfg_load_ports loads
         # issue per cycle).  Applied in up_process.
@@ -722,6 +727,7 @@ class LQCoreCL(Component):
                 dest_phys_reg=0,  # Bug 5
                 predicted_producer_sq_idx=0,  # ADR 0024 D5 REVERSAL
                 predicted_producer_seq=0,  # ADR 0024 D5 REVERSAL
+                force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
             ):
                 s.pending_insert = True
                 s.pending_insert_lq_idx = lq_idx  # ADR 0024 D1
@@ -746,6 +752,7 @@ class LQCoreCL(Component):
                 s.pending_insert_predicted_producer_seq = (  # P1 D
                     predicted_producer_seq
                 )
+                s.pending_insert_force_virt = force_virt  # Hypervisor
                 s.pending_insert_processed = False
 
             return method
@@ -1296,6 +1303,7 @@ class LQCoreCL(Component):
                 entry["predicted_producer_seq"] = (
                     s.pending_insert_predicted_producer_seq
                 )
+                entry["force_virt"] = s.pending_insert_force_virt  # Hypervisor
                 s.pending_insert_tail = (
                     s.state_lq_tail[tid] + 1
                 ) % s.cfg_lq_per_thread
@@ -2168,7 +2176,14 @@ class LQCoreCL(Component):
                 if not entry["has_stale_translation"]:
                     continue
                 # Eager re-translation: re-issue DTLB with stored vaddr.
-                s.translate_req(idx, entry["vaddr"], entry["tid"], True)
+                # FORCE_VIRT (5th arg) only for hlv/hsv (block-test mocks
+                # capture 4 args).
+                if entry.get("force_virt", False):
+                    s.translate_req(
+                        idx, entry["vaddr"], entry["tid"], True, True
+                    )
+                else:
+                    s.translate_req(idx, entry["vaddr"], entry["tid"], True)
 
         s.up_once_tlbi_stale_scan = up_once_tlbi_stale_scan
 
@@ -2760,6 +2775,7 @@ class LQCoreCL(Component):
                 s.pending_insert_dest_phys_reg = 0  # Bug 5
                 s.pending_insert_predicted_producer_sq_idx = 0
                 s.pending_insert_predicted_producer_seq = 0
+                s.pending_insert_force_virt = False  # Hypervisor
                 s.pending_dcache_resp = False
                 s.pending_dcache_resp_idx = 0
                 s.pending_dcache_resp_is_frag1 = False

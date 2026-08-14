@@ -41,6 +41,8 @@ class DynInstDecodeRename:
     dr_inst_is_load: bool = False  # Load instruction
     dr_inst_is_store: bool = False  # Store instruction
     dr_inst_is_atomic: bool = False  # Atomic instruction
+    # Hypervisor (plan-set 2026-08-13): FORCE_VIRT flag for hlv/hsv.
+    dr_inst_force_virt: bool = False
     dr_inst_serialize_before: bool = False  # Serialization before flag
     dr_inst_serialize_after: bool = False  # Serialization after flag
     dr_inst_is_non_speculative: bool = False  # Non-speculative instruction
@@ -81,6 +83,7 @@ class DynInstDecodeRename:
             "dr_inst_is_load": bool(self.dr_inst_is_load),
             "dr_inst_is_store": bool(self.dr_inst_is_store),
             "dr_inst_is_atomic": bool(self.dr_inst_is_atomic),
+            "dr_inst_force_virt": bool(self.dr_inst_force_virt),
             "dr_inst_serialize_before": bool(self.dr_inst_serialize_before),
             "dr_inst_serialize_after": bool(self.dr_inst_serialize_after),
             "dr_inst_is_non_speculative": bool(
@@ -133,6 +136,7 @@ class DynInstDecodeRename:
             dr_inst_is_load=d.get("dr_inst_is_load", False),
             dr_inst_is_store=d.get("dr_inst_is_store", False),
             dr_inst_is_atomic=d.get("dr_inst_is_atomic", False),
+            dr_inst_force_virt=d.get("dr_inst_force_virt", False),
             dr_inst_serialize_before=d.get("dr_inst_serialize_before", False),
             dr_inst_serialize_after=d.get("dr_inst_serialize_after", False),
             dr_inst_is_non_speculative=d.get(

@@ -47,6 +47,9 @@ class DynInstFetchDecode:
     fd_inst_is_store: bool = False
     fd_inst_is_atomic: bool = False
     fd_inst_is_store_conditional: bool = False
+    # Hypervisor (plan-set 2026-08-13): FORCE_VIRT flag for hlv/hsv — the
+    # access translates through the TB two-stage walker (vsatp+hgatp).
+    fd_inst_force_virt: bool = False
     fd_inst_can_issue: bool = False
     fd_inst_pred_taken: bool = False
     fd_inst_is_branch: bool = False
@@ -93,6 +96,7 @@ class DynInstFetchDecode:
             "fd_inst_is_store_conditional": bool(
                 self.fd_inst_is_store_conditional
             ),
+            "fd_inst_force_virt": bool(self.fd_inst_force_virt),
             "fd_inst_can_issue": bool(self.fd_inst_can_issue),
             "fd_inst_pred_taken": bool(self.fd_inst_pred_taken),
             "fd_inst_is_branch": bool(self.fd_inst_is_branch),
@@ -143,6 +147,7 @@ class DynInstFetchDecode:
             fd_inst_is_store_conditional=d.get(
                 "fd_inst_is_store_conditional", False
             ),
+            fd_inst_force_virt=d.get("fd_inst_force_virt", False),
             fd_inst_can_issue=d.get("fd_inst_can_issue", False),
             fd_inst_pred_taken=d.get("fd_inst_pred_taken", False),
             fd_inst_is_branch=d.get("fd_inst_is_branch", False),

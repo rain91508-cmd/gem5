@@ -483,6 +483,10 @@ class LSQParentCL(Component):
         s.pending_insert_load_is_signed = False  # sign-extend lb/lh/lw
         s.pending_insert_load_is_data_prefetch = False  # GAP-R3-2
         s.pending_insert_load_is_fence_load = False  # ADR 0029
+        # Hypervisor (plan-set 2026-08-13): FORCE_VIRT flag for hlv/hsv —
+        # forwarded to the LQ entry so the DTLB request selects the TB
+        # two-stage walker.
+        s.pending_insert_load_force_virt = False
         # Bug 5: dest_phys_reg for WriteBack (plumbed from dispatch).
         # Written directly to state_lq[lq_idx] in up_process (same
         # direct-write pattern as predicted_producer_seq below).
@@ -528,6 +532,10 @@ class LSQParentCL(Component):
         s.pending_insert_store_dest_phys_reg = 0  # rv64ua SC
         s.pending_insert_store_amo_op = ""  # rv64ua
         s.pending_insert_store_is_fence_store = False  # ADR 0029
+        # Hypervisor (plan-set 2026-08-13): FORCE_VIRT flag for hlv/hsv —
+        # forwarded to the SQ entry so the DTLB request selects the TB
+        # two-stage walker.
+        s.pending_insert_store_force_virt = False
         # C2 + ADR 0024 D5 REVERSAL: StoreSet predicted producer.  check_inst
         # now returns producer_sq_idx (3rd return, was seqnum).  _producer_seq
         # is informational-only on the SQ entry (stores don't stall on StoreSet
@@ -709,6 +717,7 @@ class LSQParentCL(Component):
                 is_signed=False,
                 is_acquire=False,  # rv64ua: aq acquire barrier (Tier-2)
                 sq_idx=-1,  # rv64ua: paired AMO SQ entry (for set_amo_data)
+                force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
             ):
                 lq_idx = tid * s.cfg_lq_per_thread + s.state_lq_alloc[tid]
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
@@ -741,6 +750,7 @@ class LSQParentCL(Component):
                     is_data_prefetch  # GAP-R3-2
                 )
                 s.pending_insert_load_is_fence_load = is_fence_load  # ADR 0029
+                s.pending_insert_load_force_virt = force_virt  # Hypervisor
                 s.pending_insert_load_dest_phys_reg = dest_phys_reg  # Bug 5
                 s.pending_insert_load_is_acquire = is_acquire  # rv64ua
                 s.pending_insert_load_sq_idx = sq_idx  # rv64ua
@@ -783,6 +793,7 @@ class LSQParentCL(Component):
                 is_release=False,  # rv64ua: aq/rl release barrier (Tier-2)
                 dest_phys_reg=0,  # rv64ua: SC result dest (0/1) writeback
                 amo_op="",  # rv64ua: AMO op (from mnemonic at dispatch)
+                force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
             ):
                 sq_idx = tid * s.cfg_sq_per_thread + s.state_sq_alloc[tid]
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
@@ -823,6 +834,7 @@ class LSQParentCL(Component):
                 s.pending_insert_store_is_fence_store = (
                     is_fence_store  # ADR 0029
                 )
+                s.pending_insert_store_force_virt = force_virt  # Hypervisor
                 s.pending_insert_store_sq_idx = sq_idx
                 s.pending_insert_store_processed = False
                 # rv64ua (D2): PLAIN atomics are SPECULATIVE — drop the blanket
@@ -1339,6 +1351,7 @@ class LSQParentCL(Component):
                     dest_phys_reg=s.pending_insert_load_dest_phys_reg,  # Bug 5
                     predicted_producer_sq_idx=producer_sq_idx,  # ADR 0024 D5
                     predicted_producer_seq=producer_seqnum,  # ADR 0024 D5
+                    force_virt=s.pending_insert_load_force_virt,  # Hypervisor
                 )
                 # C3: Buffer dependents setup for Cycle N+1 (two-phase
                 # pattern).  LQCoreCL's insert handler resets
@@ -1395,6 +1408,7 @@ class LSQParentCL(Component):
                     predicted_producer_sq_idx=(
                         s.pending_insert_store_producer_sq_idx  # ADR 0024 D5
                     ),
+                    force_virt=s.pending_insert_store_force_virt,  # Hypervisor
                 )
                 # ADR 0024 D5 REVERSAL (Part 2): fire populate_lfst at dispatch.
                 # The SQ entry is now allocated (sq_store.insert above) with
@@ -1524,6 +1538,9 @@ class LSQParentCL(Component):
                     size = entry[
                         "size"
                     ]  # N2: read insert-time value for split detection
+                    # Hypervisor (plan-set 2026-08-13): FORCE_VIRT flag from
+                    # the LQ entry — the TB two-stage walker keys on it.
+                    force_virt = entry.get("force_virt", False)
 
                     # ADR 0005: split detection — page boundary is 4KB (0x1000)
                     page_offset = vaddr & 0xFFF
@@ -1548,15 +1565,27 @@ class LSQParentCL(Component):
                         # Issue two DTLB translate_reqs (ADR 0005, ADR 0022):
                         # frag0 uses tag=lq_idx (is_sq=0, is_frag1=0);
                         # frag1 uses tag=(1<<N)|lq_idx (is_sq=0, is_frag1=1).
-                        s.parent_translate_req(tag, vaddr, tid, True)
-                        frag1_tag = (1 << s.cfg_tag_n) | tag
-                        s.parent_translate_req(
-                            frag1_tag, frag1_vaddr, tid, True
-                        )
+                        # FORCE_VIRT (5th arg) is passed only for hlv/hsv so
+                        # the block-test mocks (4-arg capture) keep working.
+                        if force_virt:
+                            s.parent_translate_req(tag, vaddr, tid, True, True)
+                            frag1_tag = (1 << s.cfg_tag_n) | tag
+                            s.parent_translate_req(
+                                frag1_tag, frag1_vaddr, tid, True, True
+                            )
+                        else:
+                            s.parent_translate_req(tag, vaddr, tid, True)
+                            frag1_tag = (1 << s.cfg_tag_n) | tag
+                            s.parent_translate_req(
+                                frag1_tag, frag1_vaddr, tid, True
+                            )
                     else:
                         # Single DTLB translate_req (split field cleared via
                         # set_execute_fields split=None).
-                        s.parent_translate_req(tag, vaddr, tid, True)
+                        if force_virt:
+                            s.parent_translate_req(tag, vaddr, tid, True, True)
+                        else:
+                            s.parent_translate_req(tag, vaddr, tid, True)
                     # P1 class F/G: vaddr + mem-IQ identity + split routed
                     # through the child's set_execute_fields (buffered,
                     # applied in the child's up_process to next_lq_A).
@@ -1686,6 +1715,10 @@ class LSQParentCL(Component):
                     # (buffered, applied in the child's up_process_insert).
                     if store_uop == "ADDR":
                         size = sq_entry["size"]
+                        # Hypervisor (plan-set 2026-08-13): FORCE_VIRT flag
+                        # from the SQ entry — the TB two-stage walker keys on
+                        # it for hsv.
+                        force_virt = sq_entry.get("force_virt", False)
                         # ADR 0027: DTLB only for STA (store_uop == "ADDR")
                         page_offset = vaddr & 0xFFF
                         is_split = (page_offset + size) > 0x1000
@@ -1709,14 +1742,33 @@ class LSQParentCL(Component):
                                 "frag1_done": False,
                             }
                             sq_tag = (1 << (s.cfg_tag_n + 1)) | tag
-                            s.parent_translate_req(sq_tag, vaddr, tid, False)
+                            if force_virt:
+                                s.parent_translate_req(
+                                    sq_tag, vaddr, tid, False, True
+                                )
+                            else:
+                                s.parent_translate_req(
+                                    sq_tag, vaddr, tid, False
+                                )
                             frag1_tag = sq_tag | (1 << s.cfg_tag_n)
-                            s.parent_translate_req(
-                                frag1_tag, frag1_vaddr, tid, False
-                            )
+                            if force_virt:
+                                s.parent_translate_req(
+                                    frag1_tag, frag1_vaddr, tid, False, True
+                                )
+                            else:
+                                s.parent_translate_req(
+                                    frag1_tag, frag1_vaddr, tid, False
+                                )
                         else:
                             sq_tag = (1 << (s.cfg_tag_n + 1)) | tag
-                            s.parent_translate_req(sq_tag, vaddr, tid, False)
+                            if force_virt:
+                                s.parent_translate_req(
+                                    sq_tag, vaddr, tid, False, True
+                                )
+                            else:
+                                s.parent_translate_req(
+                                    sq_tag, vaddr, tid, False
+                                )
                         s.parent_sq_set_execute_fields(
                             sq_idx,
                             vaddr,

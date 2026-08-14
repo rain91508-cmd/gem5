@@ -48,6 +48,19 @@ class RiscvISA:
     # so this constant IS the mcause value.
     FAULT_TYPE_BREAKPOINT = 3
 
+    # Two-stage (hypervisor) guest-page-fault mcause codes (RISC-V H
+    # extension; riscv-tests env/encoding.h):
+    #   0x14 (20) = fetch guest-page fault
+    #   0x15 (21) = load guest-page fault
+    #   0x16 (22) = virtual instruction (not a page fault; reserved)
+    #   0x17 (23) = store/AMO guest-page fault
+    # Raised by the TB two-stage walker for hlv/hsv accesses (plan-set
+    # 2026-08-13 Problem HYPERVISOR, DECISION 1 fault encoding).
+    FAULT_TYPE_FETCH_GUEST_PAGE_FAULT = 0x14
+    FAULT_TYPE_LOAD_GUEST_PAGE_FAULT = 0x15
+    FAULT_TYPE_VIRTUAL_INSTRUCTION = 0x16
+    FAULT_TYPE_STORE_GUEST_PAGE_FAULT = 0x17
+
     # Misc register indices
     MISCREG_ISA = 0
     MISCREG_PRV = 1
@@ -252,6 +265,12 @@ class RiscvISA:
         CSR_MCAUSE: (3, False, False, False, False),  # PRV_M
         CSR_MTVAL: (3, False, False, False, False),  # PRV_M
         CSR_MIP: (3, False, False, False, False),  # PRV_M
+        # Hypervisor machine-level CSRs (plan-set 2026-08-13 Problem
+        # HYPERVISOR): mtval2/mtinst carry the two-stage fault descriptor;
+        # menvcfg carries Svadu HADE (bit 61 in this encoding.h).
+        0x34A: (3, False, False, False, False),  # mtinst
+        0x34B: (3, False, False, False, False),  # mtval2
+        0x30A: (3, False, False, False, False),  # menvcfg
         # Smrnimi extension (machine next-mode CSRs: mnstatus 0x744 /
         # mnepc 0x745 / mncause 0x746) is NOT enabled under Spike's
         # --isa=rv64gc.  Spike raises illegal_instruction on any access
@@ -277,6 +296,23 @@ class RiscvISA:
         CSR_STVAL: (1, False, False, False, False),  # PRV_S
         CSR_SIP: (1, False, False, False, False),  # PRV_S
         CSR_SATP: (1, False, False, False, False),  # PRV_S
+        # Hypervisor CSRs (plan-set 2026-08-13 Problem HYPERVISOR; GRILL
+        # DECISION 1: register them so the FUPool CSR-legality check passes;
+        # the walker emulation lives in the TB).  HS ≡ S in this model, so
+        # the h* CSRs are PRV_S; the m* hypervisor CSRs are PRV_M.  The vs*
+        # virtualized S-views are registered for completeness (no V-mode
+        # aliasing implemented — VS ≡ S storage).
+        0x200: (1, False, False, False, False),  # vsstatus (V-mode SSTATUS)
+        0x205: (1, False, False, False, False),  # vstvec
+        0x241: (1, False, False, False, False),  # vsepc
+        0x242: (1, False, False, False, False),  # vscause
+        0x243: (1, False, False, False, False),  # vstval
+        0x280: (1, False, False, False, False),  # vsatp
+        0x600: (1, False, False, False, False),  # hstatus
+        0x60A: (1, False, False, False, False),  # henvcfg
+        0x643: (1, False, False, False, False),  # htval
+        0x64A: (1, False, False, False, False),  # htinst
+        0x680: (1, False, False, False, False),  # hgatp
         # Machine read-only ID registers (PRV_M, read-only)
         CSR_MVENDORID: (3, True, False, False, False),  # 0xf11
         CSR_MARCHID: (3, True, False, False, False),  # 0xf12

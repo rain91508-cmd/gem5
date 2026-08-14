@@ -783,6 +783,14 @@ class DispatchCL(Component):
                     _is_lr = bool(
                         getattr(_inst, "IsLR", False)
                     ) or head_inst.get("IsLR", False)
+                    # Hypervisor (plan-set 2026-08-13): FORCE_VIRT flag for
+                    # hlv/hsv — carried from Decode through Rename; forwarded
+                    # to the LQ/SQ entry so the DTLB request selects the TB
+                    # two-stage walker.
+                    _force_virt = head_inst.get(
+                        "ri_inst_force_virt",
+                        head_inst.get("dr_inst_force_virt", False),
+                    )
                     _is_acquire = bool(getattr(_inst, "IsAcquire", False))
                     _is_release = bool(getattr(_inst, "IsRelease", False))
                     # rv64ua: derive the AMO op from the mnemonic (construct-local
@@ -943,6 +951,7 @@ class DispatchCL(Component):
                             is_release=_is_release,
                             cache_maintenance=(_cbo_type != 0),
                             cbo_type=_cbo_type,
+                            force_virt=_force_virt,
                             dest_phys_reg=(
                                 iq_req.phys_dest_reg[0].flat_index
                                 if iq_req.phys_dest_reg and _is_sc
@@ -972,6 +981,7 @@ class DispatchCL(Component):
                             is_signed=head_is_signed,
                             is_acquire=_is_acquire,
                             sq_idx=sq_idx,
+                            force_virt=_force_virt,
                         )
                         iq_req.lq_idx = lq_idx
 

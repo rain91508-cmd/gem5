@@ -99,6 +99,10 @@ class DTLBProbeCL(Component):
         s.pending_translate_vaddr = 0
         s.pending_translate_tid = 0
         s.pending_translate_is_load = True
+        # Hypervisor (plan-set 2026-08-13): per-request FORCE_VIRT flag
+        # (hlv/hsv) — overrides the CSR-derived VMContext.force_virt (which is
+        # always False; the decode-side attribute is the two-stage trigger).
+        s.pending_translate_force_virt = False
         # R_FV03: ring-buffer instead of list with .pop()/.append()
         s.pending_translate_reqs = [None] * s.cfg_DTLBPorts  # overflow queue
         s.pending_translate_reqs_head = 0  # ring-buffer head index
@@ -148,12 +152,13 @@ class DTLBProbeCL(Component):
 
         # Layer 1: translate_req CalleeIfcCL — GAP-R3-5: multi-port support
         def _translate_req_method():
-            def method(tag, vaddr, tid, is_load):
+            def method(tag, vaddr, tid, is_load, force_virt=False):
                 req = {
                     "tag": tag,
                     "vaddr": vaddr,
                     "tid": tid,
                     "is_load": is_load,
+                    "force_virt": force_virt,
                 }
                 if not s.pending_translate_req:
                     s.pending_translate_req = True
@@ -161,6 +166,7 @@ class DTLBProbeCL(Component):
                     s.pending_translate_vaddr = vaddr
                     s.pending_translate_tid = tid
                     s.pending_translate_is_load = is_load
+                    s.pending_translate_force_virt = force_virt
                 else:
                     # R_FV03: ring-buffer write instead of .append()
                     idx = (
@@ -209,7 +215,13 @@ class DTLBProbeCL(Component):
         # R33: Local helper to extract translate request fields without
         # string literals appearing in s.X = ... assignments.
         def _extract_translate_fields(nr):
-            return nr["tag"], nr["vaddr"], nr["tid"], nr["is_load"]
+            return (
+                nr["tag"],
+                nr["vaddr"],
+                nr["tid"],
+                nr["is_load"],
+                nr["force_virt"],
+            )
 
         # Layer 2-4: @update_once — process pending requests
         # cl_check: allow=R15  Same-tick state_in_flight visibility required
@@ -260,6 +272,12 @@ class DTLBProbeCL(Component):
                         ctx = s.vm_context_read(s.pending_translate_tid)
                     except Exception:
                         ctx = VMContext()  # fallback: M-mode bare
+                # Hypervisor (plan-set 2026-08-13): the per-instruction
+                # FORCE_VIRT flag (hlv/hsv) overrides the CSR-derived context
+                # (read_vm_context hardcodes force_virt=False).  The TB
+                # two-stage walker keys on this to use vsatp+hgatp.
+                if s.pending_translate_force_virt:
+                    ctx.force_virt = True
                 # Send DTLB request (per-request self-contained context)
                 s.dtlb_req(
                     tag,
@@ -297,13 +315,18 @@ class DTLBProbeCL(Component):
                     ) % s.cfg_DTLBPorts
                     s.pending_translate_reqs_count -= 1
                     s.pending_translate_req = True
-                    _tag, _vaddr, _tid, _is_load = _extract_translate_fields(
-                        nr
-                    )
+                    (
+                        _tag,
+                        _vaddr,
+                        _tid,
+                        _is_load,
+                        _force_virt,
+                    ) = _extract_translate_fields(nr)
                     s.pending_translate_tag = _tag
                     s.pending_translate_vaddr = _vaddr
                     s.pending_translate_tid = _tid
                     s.pending_translate_is_load = _is_load
+                    s.pending_translate_force_virt = _force_virt
 
             # Process DTLB response
             if s.pending_dtlb_resp:
@@ -425,6 +448,7 @@ class DTLBProbeCL(Component):
                 s.pending_translate_vaddr = 0
                 s.pending_translate_tid = 0
                 s.pending_translate_is_load = True
+                s.pending_translate_force_virt = False
                 s.pending_translate_reqs = [
                     None
                 ] * s.cfg_DTLBPorts  # ring-buffer

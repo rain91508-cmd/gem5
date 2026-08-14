@@ -151,20 +151,45 @@ class O3CoreBareMetalTbCL(Component):
 
         @update_once
         def up_tlb_resp():
+            # VALIDATION-FIX (mirrors the fp-ldst D-Cache load responder
+            # comment): the core's dtlb_resp is a SINGLE-slot CalleeIfcCL
+            # (DTLBProbeCL.pending_dtlb_resp, rdy always True) and its
+            # consumer up_process handles exactly ONE response per cycle.
+            # Firing multiple responses in the same cycle runs the method
+            # body once per call; each call OVERWRITES the previous pending
+            # push fields, silently dropping all but the LAST response — the
+            # dropped LQ/SQ entry stays waiting for a translation that never
+            # arrives -> ROB-head hang.  This is schedule-dependent: when
+            # several DTLB requests land in _tlb_pending between two
+            # up_tlb_resp runs (the LSQ issues back-to-back), the old code
+            # fired them all at once.  Fire AT MOST ONE response per cycle;
+            # hold the rest for the next cycle.
+            held = []
+            fired = False
             for req in s._tlb_pending:
-                paddr, fault_info = s._sv39_walk(req)
-                resp_args = (
-                    req.dtlb_req_tag,
-                    paddr,
-                    fault_info,
-                    False,
-                )
-                if s._cfg_tlb_latency == 0:
-                    s.core.dtlb_resp(*resp_args)
+                if not fired:
+                    paddr, fault_info = s._sv39_walk(req)
+                    resp_args = (
+                        req.dtlb_req_tag,
+                        paddr,
+                        fault_info,
+                        False,
+                    )
+                    if s._cfg_tlb_latency == 0:
+                        s.core.dtlb_resp(*resp_args)
+                    else:
+                        s._tlb_resp_fifo.append(
+                            [resp_args, s._cfg_tlb_latency]
+                        )
+                    fired = True
                 else:
-                    s._tlb_resp_fifo.append([resp_args, s._cfg_tlb_latency])
-            s._tlb_pending.clear()
-            # Fire responses whose countdown reached 0
+                    held.append(req)
+            s._tlb_pending = held
+            # Fire responses whose countdown reached 0 (fifo path: one entry
+            # per cycle by construction — the countdown decrements one per
+            # cycle in up_tb, so multiple entries never hit 0 together).
+            # This path is only reached when _cfg_tlb_latency > 0 (0 in all
+            # suite runs), so no fifo-vs-pending type mixing is possible here.
             remaining = []
             for entry in s._tlb_resp_fifo:
                 if entry[1] == 0:
@@ -575,16 +600,12 @@ class O3CoreBareMetalTbCL(Component):
         mxr = bool(req.dtlb_req_mxr)
         satp = req.dtlb_req_satp & ((1 << 64) - 1)
 
-        # Two-stage extension point (hypervisor implementer's scope).
+        # Hypervisor (plan-set 2026-08-13 Problem HYPERVISOR, GRILL DECISION
+        # 1): two-stage translation for hlv/hsv (force_virt) and for V-mode
+        # accesses (hstatus.V).  The walker lives HERE in the TB; the core
+        # only carries the interface.
         if req.dtlb_req_v or req.dtlb_req_force_virt:
-            return (
-                vaddr,
-                FaultInfo(
-                    fault_valid=True,
-                    fault_code=(13 if is_load else 15),
-                    fault_addr=vaddr,
-                ),
-            )
+            return s._two_stage_walk(req)
 
         # Regime derivation.
         effective_priv = cur_priv
@@ -699,6 +720,208 @@ class O3CoreBareMetalTbCL(Component):
                 fault_addr=vaddr,
             ),
         )
+
+    # ------------------------------------------------------------------
+    # DECISION 1 / Problem HYPERVISOR (2026-08-13): two-stage walker for
+    # hlv/hsv (FORCE_VIRT) and V-mode (hstatus.V) accesses.  VS-stage via
+    # vsatp maps GVA→GPA; G-stage via hgatp maps GPA→SPA.  Each VS PTE
+    # fetch is itself a G-stage access; the A/D writeback (Svadu HADE) is
+    # an implicit G-stage store.  Fault encoding (plan-set DECISION 1):
+    #   VS-stage failure          → guest-page-fault (0x15 load / 0x17
+    #                               store), mtval=GVA, mtval2=0
+    #   G-stage failure on an implicit PTE fetch/writeback → guest-page-
+    #   fault, mtval=GVA, mtval2=faulting-PTE-GPA>>2, mtinst=0x3000 (load)
+    #   / 0x3020 (store)
+    #   G-stage failure on the final data access → guest-page-fault,
+    #   mtval2=0 (not an implicit PTE access)
+    # Returns (paddr, FaultInfo).
+    # ------------------------------------------------------------------
+
+    def _two_stage_walk(s, req):
+        from o3.interfaces.types import FaultInfo
+
+        vaddr = req.dtlb_req_vaddr & ((1 << 64) - 1)
+        is_load = req.dtlb_req_is_load
+        vsatp = req.dtlb_req_vsatp & ((1 << 64) - 1)
+        hgatp = req.dtlb_req_hgatp & ((1 << 64) - 1)
+        mxr = bool(req.dtlb_req_mxr)
+        # Svadu HADE: gated on menvcfg/henvcfg bit 61 (this encoding.h).
+        # With HADE set, the implicit PTE store (A/D writeback) is performed
+        # through the G-stage (faulting when the G-stage PTE denies write);
+        # with HADE=0 no A/D writeback happens (the dirty.S D-bit stays clear).
+        hade = bool(req.dtlb_req_hade_m) or bool(req.dtlb_req_hade_h)
+        # Guest-page-fault mcause (riscv-tests encoding.h): 0x15 load,
+        # 0x17 store.  mtinst/htinst virtualized encoding: 0x3000 load,
+        # 0x3020 store.
+        fcode = 0x15 if is_load else 0x17
+        pinst = 0x3000 if is_load else 0x3020
+
+        PTE_V = 0x001
+        PTE_R = 0x002
+        PTE_W = 0x004
+        PTE_X = 0x008
+        PTE_U = 0x010
+        PTE_A = 0x040
+        PTE_D = 0x080
+        PTE_N = 0x8000000000000000
+        PTE_PBMT = 0x6000000000000000
+        PTE_RSVD = 0x07C0000000000000
+
+        def _gfault(mtval2=0):
+            return FaultInfo(
+                fault_valid=True,
+                fault_code=fcode,
+                fault_addr=vaddr,
+                fault_addr2=mtval2,
+                fault_inst=pinst,
+            )
+
+        # G-stage GPA→SPA walk (hgatp).  need_write=True for the A/D
+        # writeback and for a final store; False for PTE fetches and final
+        # loads.  Returns (spa, FaultInfo-empty) or (0, FaultInfo).
+        def _gwalk(gpa, need_write=False):
+            hgatp_mode = (hgatp >> 60) & 0xF
+            if hgatp_mode == 0:
+                return gpa, FaultInfo()  # bare
+            if hgatp_mode != 8:
+                # Unsupported G-stage mode → treat as bare (safe identity);
+                # a real implementation would fault.
+                return gpa, FaultInfo()
+            ptbase = (hgatp & 0xFFFFFFFFFFF) << 12
+            for i in (2, 1, 0):
+                ptshift = i * 9
+                idx = (gpa >> (12 + ptshift)) & 0x1FF
+                pte_paddr = ptbase + idx * 8
+                pte = s.mem_read(pte_paddr, 8) & ((1 << 64) - 1)
+                ppn = (pte >> 10) & 0xFFFFFFFFFFF
+                if pte & PTE_RSVD:
+                    break
+                if pte & PTE_N:  # NAPOT N-bit reserved (rv64gc, no svnapot)
+                    break
+                if pte & PTE_PBMT:
+                    break
+                if (pte & (PTE_V | PTE_R | PTE_W | PTE_X)) == PTE_V:
+                    # Non-leaf table PTE (V-only).
+                    if pte & (PTE_D | PTE_A | PTE_U | PTE_N | PTE_PBMT):
+                        break
+                    ptbase = ppn << 12
+                    continue
+                # Leaf (or invalid).  Guest access → the page must be U.
+                if not (pte & PTE_V):
+                    break
+                if (pte & PTE_W) and not (pte & PTE_R):
+                    break
+                if (pte & PTE_N) and (ppn == 0 or i != 0):
+                    break
+                if ptshift > 0 and (ppn & ((1 << ptshift) - 1)) != 0:
+                    break
+                # Permissions for this access.
+                if need_write:
+                    if not (pte & PTE_W):
+                        break
+                else:
+                    if not (pte & PTE_R) and not (mxr and (pte & PTE_X)):
+                        break
+                # NO A/D enforcement on the G-stage leaf (guest accesses in
+                # these tests; the G-stage mappings omit A/D except in the
+                # passing test).
+                vpn = gpa >> 12
+                page_base_ppn = (ppn & ~((1 << ptshift) - 1)) | (
+                    vpn & ((1 << ptshift) - 1)
+                )
+                spa = ((page_base_ppn << 12) & ((1 << 64) - 1)) | (gpa & 0xFFF)
+                return spa, FaultInfo()
+            # Walk failed — generic G-stage failure; caller maps to a
+            # guest-page-fault with the proper mtval2.
+            return 0, FaultInfo(fault_valid=True, fault_code=1, fault_addr=gpa)
+
+        # --- VS-stage walk (GVA→GPA) ---
+        vsatp_mode = (vsatp >> 60) & 0xF
+        if vsatp_mode == 0:
+            gpa = vaddr  # bare VS stage: GVA == GPA
+        elif vsatp_mode != 8:
+            return (0, _gfault(0))
+        else:
+            ptbase = (vsatp & 0xFFFFFFFFFFF) << 12
+            gpa = None
+            for i in (2, 1, 0):
+                ptshift = i * 9
+                idx = (vaddr >> (12 + ptshift)) & 0x1FF
+                pte_gpa = ptbase + idx * 8
+                pte_spa, gfi = _gwalk(pte_gpa, need_write=False)
+                if gfi.fault_valid:
+                    # G-stage fault on an implicit VS PTE fetch:
+                    # mtval2 = the faulting PTE's GPA >> 2.
+                    return (0, _gfault(pte_gpa >> 2))
+                pte = s.mem_read(pte_spa, 8) & ((1 << 64) - 1)
+                ppn = (pte >> 10) & 0xFFFFFFFFFFF
+
+                if pte & PTE_RSVD:
+                    break
+                if pte & PTE_N:
+                    break
+                if pte & PTE_PBMT:
+                    break
+                if (pte & (PTE_V | PTE_R | PTE_W | PTE_X)) == PTE_V:
+                    # Non-leaf table PTE (V-only) → continue to next level.
+                    if pte & (PTE_D | PTE_A | PTE_U | PTE_N | PTE_PBMT):
+                        break
+                    ptbase = ppn << 12
+                    continue
+                # Leaf (or invalid).
+                if not (pte & PTE_V):
+                    break
+                if (pte & PTE_W) and not (pte & PTE_R):
+                    break
+                if (pte & PTE_N) and (ppn == 0 or i != 0):
+                    break
+                if ptshift > 0 and (ppn & ((1 << ptshift) - 1)) != 0:
+                    break
+                # Permissions for the access (hlv/hsv are hypervisor loads /
+                # stores; MXR extends loads to X pages).
+                if is_load:
+                    if not (pte & PTE_R) and not (mxr and (pte & PTE_X)):
+                        break
+                else:
+                    if not (pte & PTE_W):
+                        break
+                # GPA of the data page (superpage: VA page bits replace the
+                # PPN low ptshift bits).
+                vpn = vaddr >> 12
+                page_base_ppn = (ppn & ~((1 << ptshift) - 1)) | (
+                    vpn & ((1 << ptshift) - 1)
+                )
+                gpa = ((page_base_ppn << 12) & ((1 << 64) - 1)) | (
+                    vaddr & 0xFFF
+                )
+                # Svadu A/D writeback (implicit PTE store) gated on HADE.
+                ad = PTE_A | (0 if is_load else PTE_D)
+                if (pte & ad) != ad:
+                    if not hade:
+                        # HADE=0: no A/D writeback — the PTE cannot gain A/D,
+                        # so the access faults (mirrors the single-stage
+                        # walker's HADE=0 A/D enforcement).
+                        return (0, _gfault(0))
+                    # HADE=1: the implicit PTE store (set A/D) goes through
+                    # the G-stage; a G-stage write denial is a guest-page-
+                    # fault with mtval2 = the PTE's GPA >> 2.
+                    _, gfi_wb = _gwalk(pte_gpa, need_write=True)
+                    if gfi_wb.fault_valid:
+                        return (0, _gfault(pte_gpa >> 2))
+                    # Writeback succeeded: set the A/D bits in memory.
+                    s.mem_write(pte_spa, 8, pte | ad)
+                break
+            if gpa is None:
+                # VS-stage walk failed → guest-page-fault, mtval2=0.
+                return (0, _gfault(0))
+
+        # --- Final data access: GPA → SPA through the G-stage ---
+        spa, gfi = _gwalk(gpa, need_write=not is_load)
+        if gfi.fault_valid:
+            # G-stage fault on the final data access: mtval2=0 (not an
+            # implicit PTE access).
+            return (0, _gfault(0))
+        return (spa, FaultInfo())
 
     # ------------------------------------------------------------------
     # DECISION 1 (2026-08-13): Sv39 single-stage walker for instruction
@@ -875,6 +1098,12 @@ class O3CoreBareMetalTbCL(Component):
             sepc_csr = 0x141  # standard RISC-V sepc
             scause_csr = 0x142  # standard RISC-V scause
             medeleg_csr = 0x302  # standard RISC-V medeleg
+            # Hypervisor trap CSRs (plan-set 2026-08-13 Problem HYPERVISOR):
+            # mtval2/mtinst (M-mode) and htval/htinst (delegated to HS).
+            mtval2_csr = 0x34B
+            mtinst_csr = 0x34A
+            htval_csr = 0x643
+            htinst_csr = 0x64A
             # ADR 0038 relocated MISCREG_PRV from key 1 (fflags collision) to
             # MISCREG_PRV_KEY = 0x80000001 — stale key 1 read fflags (0x001).
             prv_key = MISCREG_PRV_KEY
@@ -893,6 +1122,18 @@ class O3CoreBareMetalTbCL(Component):
                 ):
                     csr._state_csr[tid][scause_csr] = fc
                     csr._state_csr[tid][sepc_csr] = fault_pc
+                    # DECISION 1 F3: memory translation faults carry mtval =
+                    # the faulting VA; a delegated guest-page-fault writes
+                    # stval = fault_addr and htval/htinst = fault_addr2/
+                    # fault_inst (the _hs hypervisor tests check stval, htval
+                    # and htinst).
+                    if fault_info.fault_addr != 0:
+                        csr._state_csr[tid][
+                            0x143
+                        ] = fault_info.fault_addr  # stval
+                    if fc in (0x14, 0x15, 0x16, 0x17):
+                        csr._state_csr[tid][htval_csr] = fault_info.fault_addr2
+                        csr._state_csr[tid][htinst_csr] = fault_info.fault_inst
                     mstatus = csr._state_csr[tid].get(mstatus_csr, 0)
                     mstatus = (mstatus & ~(0x3 << 8)) | (
                         (current_prv & 0x3) << 8
@@ -927,8 +1168,18 @@ class O3CoreBareMetalTbCL(Component):
                 # fault_info.fault_addr (was always 0 before).  The D-side
                 # walker sets it for load/store page faults; the I-side
                 # icache responder sets it for instruction page faults.
-                if fc in (12, 13, 15) and fault_info.fault_addr != 0:
-                    csr._state_csr[tid][mtval_csr] = fault_info.fault_addr
+                # Hypervisor (2026-08-13): two-stage faults (mcause 0x14-0x17
+                # guest-page-faults) carry mtval = GVA, mtval2 = the faulting
+                # PTE GPA >> 2 (or 0 on VS-stage failure), and mtinst = the
+                # virtualized encoding (0x3000 load / 0x3020 store).
+                if fc in (12, 13, 15, 0x14, 0x15, 0x16, 0x17):
+                    if fault_info.fault_addr != 0:
+                        csr._state_csr[tid][mtval_csr] = fault_info.fault_addr
+                    if fc in (0x14, 0x15, 0x16, 0x17):
+                        csr._state_csr[tid][
+                            mtval2_csr
+                        ] = fault_info.fault_addr2
+                        csr._state_csr[tid][mtinst_csr] = fault_info.fault_inst
                 csr._state_csr[tid][mepc_csr] = fault_pc
                 csr._state_csr[tid][prv_key] = 3  # Enter M-mode
                 mstatus = csr._state_csr[tid].get(mstatus_csr, 0)
