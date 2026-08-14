@@ -59,17 +59,20 @@ fp-fcmp, fp-ldst, fp-move.)**)
 
 **rv64si-p-dirty schedule-flakiness (2026-08-14) — fixing the open issue.** The
 test PASSES stably det=1 (4/4 seeds) but flakes under some copy-path/ASLR
-schedules (canonical flaked 7/20 in the hypervisor implementer's test).
-**Phase 1 analyzer root cause:** the TB walker reads PTEs from TB memory,
-bypassing the core's SQ — a ROB-retired but not-yet-SQ-written-back store is
-invisible to a younger store's walk (FAIL exit=9 TESTNUM 4 / TIMEOUT TESTNUM 3).
-Proposed fix: SQ store-to-walk forwarding probe. **User redirect (grill):**
-"isn't there a sync operation after writing the PTEs? normally a sync should
-flush the write to memory" — investigating whether the fix should be a
-sync-flush (sfence.vma drains SQ→TB) vs the probe; follow-up analyzer on
-`sa-rv64si-dirty-pymtl3` dispatched. Prior: review-fix arc DONE — HF1
-amendment debt (`1cc6f10cab`) + F5.3 sNaN-NV (`559a88d330`), deferred
-F1.2/F-B1.2/F-T1.1/F-T1.2/BGE_DEBUG + NX/Zfa-adjacent.
+schedules. **Root cause:** the TB walker reads PTEs from TB memory, bypassing
+the core's SQ — a ROB-retired but not-yet-SQ-written-back store is invisible to
+a younger store's walk. **User redirect resolved:** the test DOES use
+`sfence.vma` after both PTE writes, and the model's fence is ALREADY a
+store-draining sync (`IsNonSpeculative`, Commit releases only when
+`not iew_has_stores`) — but its gate has a ~1-cycle lag that lets it slip past a
+not-yet-fired store, and the A/D-writeback case has NO software sync. **Probe
+required; sync-flush alone insufficient.** **Grill-approved mechanism
+(plan `2026-08-14-plan-rv64si-dirty-store-forwarding.md`):** keep the fence gate;
+add the **TB-side store-forwarding probe** (D1: TB-only) so walker PTE reads
+observe committed-but-unfired stores in the D-Cache store buffers; update ADR
+0039 wording (D2). Phase 2 implementer dispatched on `sa-rv64si-dirty-pymtl3`.
+Prior: review-fix arc DONE — HF1 amendment debt (`1cc6f10cab`) + F5.3 sNaN-NV
+(`559a88d330`), deferred F1.2/F-B1.2/F-T1.1/F-T1.2/BGE_DEBUG + NX/Zfa-adjacent.
 
 **rv64mi 16/17 + rv64si 5/7 PASS — privileged arc COMPLETE + committed
 `8ce8f595ad` (2026-08-13).** Two-phase arc (plan-set
