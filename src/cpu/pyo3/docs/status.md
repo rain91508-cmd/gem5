@@ -57,20 +57,22 @@ fp-fcmp, fp-ldst, fp-move.)**)
 
 ## Current Focus
 
-**Review-fix arc (2026-08-14) — fixing the validated findings from
-`response_2026-08-14_last_3days_commits.md`.** Doc debt DONE + committed
-(`1cc6f10cab`): HF1 amendment debt (SQStore/LQCore `fault_info`+`force_virt`
-+ extended `set_phys_addr`, `is_squashed`, ADR 0033 §12 pending-clear +
-cancel-at-stall, Commit `squashed_only`, new ADR 0012 true-NOP elimination)
-+ docstrings (F-T3.1 both sites, F1.1 bit-61). **F5.3 sNaN-NV** in flight:
-`float_to_bits_cvt` returns IEEE default NaN for any NaN, never sets NV on an
-sNaN fcvt operand (RISC-V §8.4; signaling bit destroyed by f32/f16→f64 host
-widening, so detection uses source bits). Plan `2026-08-14-plan-f53-snan-nv-fcvt.md`
-grill-approved (change converter signature to source-bits+src_sew; shared
-sNaN predicate helper; NV→fflags via existing FpuRIResult/FUPool OR-accrual
-path). Phase 2 implementer dispatched on `sa-snan-nv-pymtl3`. Deferred:
-F1.2 (block-test signature), F-B1.2 (SRE), F-T1.1/F-T1.2 (harmless smells),
-BGE_DEBUG (deferred diagnostic). Prior: review-validation (commit `1afd556572`).
+**Review-fix arc (2026-08-14) — validated findings from
+`response_2026-08-14_last_3days_commits.md`: doc debt + F5.3 DONE.** Doc debt
+committed (`1cc6f10cab`): HF1 amendment debt (SQStore/LQCore `fault_info`+
+`force_virt`+extended `set_phys_addr`, `is_squashed`, ADR 0033 §12
+pending-clear + cancel-at-stall, Commit `squashed_only`, new ADR 0012
+true-NOP elimination) + docstrings (F-T3.1 both sites, F1.1 bit-61).
+**F5.3 sNaN-NV FIXED + committed `559a88d330`**: `float_to_bits_cvt` now
+takes source bits + src_sew (host widening quiets the f32/f16 signaling bit,
+so detection reads SOURCE bits) and returns `(bits, flags)`, setting NV on an
+sNaN source; shared `is_signaling_nan_bits` helper; 6 float→float fcvt
+bodies rewired; flags flow via FpuRIResult → FUPool OR-accrual (ADR 0007).
+Verified: 18/18 pyisa matrix + 6/6 fcvt ELFs + 6/6 broader FP regressions
+PASS. Plan `2026-08-14-plan-f53-snan-nv-fcvt.md`. Deferred: F1.2
+(block-test signature), F-B1.2 (SRE), F-T1.1/F-T1.2 (harmless smells),
+BGE_DEBUG (deferred diagnostic), NX-on-narrowing + Zfa fround (F5.3-adjacent,
+tracked separately). Prior: review-validation (commit `1afd556572`).
 
 **rv64mi 16/17 + rv64si 5/7 PASS — privileged arc COMPLETE + committed
 `8ce8f595ad` (2026-08-13).** Two-phase arc (plan-set
@@ -383,12 +385,7 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
   failure (2026-08-11):** fails identically with and without the iq-stall fix.
   Independent of the regression arc; needs its own diagnosis.
 
-- **NEW — sNaN-NV completeness for float→float fcvt (F5.3, 2026-08-12):**
-  `float_to_bits_cvt` returns the canonical qNaN for any NaN (incl. sNaN)
-  without setting NV — matches IEEE 754-2008 default NaN propagation but
-  violates RISC-V §8.4 (NV required on sNaN). 6 tests pass (they don't
-  exercise sNaN-to-float-fcvt). Tracked under the D3/R2-A sNaN-NV scope;
-  see `docs/reviews/review_2026-08-11-fp-isa-support.md` F5.3.
+- **RESOLVED — sNaN-NV completeness for float→float fcvt (F5.3, 2026-08-14, commit `559a88d330`):** `float_to_bits_cvt` now sets NV (0x10) when the SOURCE bits encode an sNaN (RISC-V §8.4; detection reads source bits because host widening quiets the f32/f16 signaling bit), via a shared `is_signaling_nan_bits` helper; the 6 float→float fcvt bodies pass `(Fs1_bits, src_sew, dest_sew)` and OR the returned flags. Verified 18/18 pyisa matrix + 6/6 fcvt ELFs + 6/6 broader FP. Plan: `2026-08-14-plan-f53-snan-nv-fcvt.md`. Adjacent tracked separately: NX-on-inexact-narrowing, Zfa `fround`/`froundnx` NV.
 
 - **RESOLVED — rv64uc-p-rvc REGRESSION (2026-08-08):** fixed in
   `dispatch_cl.py` (memory classification from rename-carried flags only;
