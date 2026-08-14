@@ -150,6 +150,13 @@ class SQStoreCL(Component):
                     "iq_local_id": 0,  # rv64ua: SC result fu_real_complete routing
                     "sc_failed": False,  # rv64ua: SC failure (no memory write)
                     "canWB": False,
+                    # IALIAS (plan-set 2026-08-13): sticky "squashed" marker.
+                    # Set by up_clear's squash processing; checked by
+                    # up_once_writeback_stores so a store that was squashed can
+                    # never fire to memory (defense-in-depth behind the
+                    # valid=False invalidation). Reset on fresh insert
+                    # (entry-reuse safety).
+                    "is_squashed": False,
                     "pc": 0,
                     "is_sc": False,
                     "is_release": False,
@@ -1247,6 +1254,9 @@ class SQStoreCL(Component):
                 entry["cache_maintenance"] = s.pending_insert_cache_maintenance
                 entry["cbo_type"] = s.pending_insert_cbo_type
                 entry["canWB"] = False
+                entry["is_squashed"] = (
+                    False  # IALIAS: clear sticky squash marker on reuse
+                )
                 entry["completed"] = False
                 entry["fsm"] = "idle"
                 # Fix 4 (rv64ua lrsc): reset the execute-time mem-IQ identity on
@@ -1868,7 +1878,16 @@ class SQStoreCL(Component):
                 # entry had canWB=True (otherwise storesToWB was never
                 # incremented for this entry — e.g., a squashed entry that
                 # was invalidated before commit_stores ran).
-                if not entry["valid"] or entry["committed"]:
+                # IALIAS (plan-set 2026-08-13): also skip any entry marked
+                # squashed — a store may write memory only if its ROB entry
+                # committed AND was not squashed (defense-in-depth behind the
+                # valid=False invalidation; the sticky marker survives even if
+                # a stale path re-raises canWB on a reused slot).
+                if (
+                    not entry["valid"]
+                    or entry["committed"]
+                    or entry.get("is_squashed")
+                ):
                     s.next_storeWBIt[tid] = (
                         local_wb_it + 1
                     ) % s.cfg_sq_per_thread
@@ -2637,6 +2656,10 @@ class SQStoreCL(Component):
                         ):
                             s.state_storesToWB[e["tid"]] -= 1
                         e["valid"] = False
+                        # IALIAS: sticky squash marker — a squashed store must
+                        # never write memory even if a later path resurrects
+                        # canWB.  Cleared only on fresh insert (entry reuse).
+                        e["is_squashed"] = True
                         e["data_valid"] = False  # ADR 0027: reset on free
                         e["canWB"] = False
                         e["committed"] = False

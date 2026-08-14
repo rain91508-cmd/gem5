@@ -1183,8 +1183,17 @@ class LSQParentCL(Component):
                                 sq_entry["cluster_id"], sq_entry["iq_local_id"]
                             )
                         s.sq_squash_entry(idx)
-                    if local_idx == s.sq_store.state_store_head[stid]:
-                        break
+                    # IALIAS (plan-set 2026-08-13): NO break-on-head.  The holes
+                    # strategy (tail NOT rolled back on squash) reuses freed slots,
+                    # so live entries also live in [0, head) — the ring is
+                    # fragmented.  A head-terminated walk never reaches those
+                    # wrapped-region survivors; they later get canWB=True from a
+                    # correct-path commit_stores and the writeback engine fires a
+                    # speculative store to memory.  Instead, iterate the FULL
+                    # per-thread partition (bounded loop == cfg_sq_per_thread —
+                    # every slot is visited exactly once) and squash every
+                    # valid && seq > squashed_num && !canWB entry.  The canWB
+                    # guard STAYS: committed SC/AMO entries survive squash.
                 s.pending_squash_complete = True  # 1-cycle pulse: set in @update_once, cleared in @update_ff next cycle
                 s.pending_squash = False
 
