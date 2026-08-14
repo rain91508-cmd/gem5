@@ -95,6 +95,13 @@ Called by the IQ when a memory instruction is issued (all register dependencies 
 | Method (CallerIfcCL) | Args | Consumer | When asserted (Layer 4 `@update_once`) |
 |----------------------|------|----------|------------------------------------------|
 | `execute_resp` | `(seqnum, tid, is_load, fault, result, forwarding_valid)` | WriteBack | Load: on forward hit (combinational, `FORWARDING_LATENCY` cycles after `execute_load`) **or** on D-Cache response (async). Store: combinational same-cycle as `execute_store` (address+data captured). AMO: combinational at execute **and** a second async response carrying the old value. Signal-level interface: `lsq_execute_resp_valid`, `lsq_execute_resp_result`, `lsq_execute_resp_fault`, `lsq_execute_resp_seqnum` (SeqNumWidth — needed by WriteBack to CAM its in-flight table per ADR 0007/0009). |
+
+> **ADR 0039 F2 — store translation faults trap (2026-08-14):** a store whose
+> translation faults now fires a fault-carrying `lsq_execute_resp` (mirroring
+> the LQ `fault_complete` path) so the ROB traps. Previously the SQ's
+> `set_phys_addr` marked the faulted store completed/committed with no fault
+> bundle — the trap never fired (rv64si-p-dirty/napot depend on store
+> page-fault traps). The `fault` payload is the ADR 0039 fault descriptor.
 | `ro_inst_executed` | `(seqnum, tid)` | WriteBack | Load/store execute completes — signals WriteBack's in-flight tracking state machine (issued/executed/completed per ADR 0007). |
 | `violation` | `(tid, violator_seqnum, violator_pc, load_seqnum, load_pc)` | IEW Control | Same-cycle as store execute when the violation CAM finds a younger overlapping load. **Sticky+ack** (ADR 0003): the signal and its full payload are held asserted from cycle N (detection) until `violation_ack(tid)` is received (§1.1). IEW Control may assert `violation_ack` any cycle after consuming the payload. Payload carries **both seqnum + PC**: `violator_seqnum` (squash boundary), `violator_pc` (SSIT training), `load_seqnum` (alternative squash target), `load_pc` (LFST training) — resolution [D2]. Oldest-store-wins arbitration when multiple stores detect violations the same cycle; a second violation on the same thread before `violation_ack` is dropped (not queued). Also drives StoreSet training via LSQ→StoreSetCL (ADR 0017, ADR 0020). |
 | `load_retry` | `(seqnum, tid)` | IEW Control | D-Cache NAK, cache not blocked — instructs IQ to re-issue next cycle. |
@@ -142,8 +149,8 @@ Request is issued from `@update_once` (Layer 4); the asynchronous response arriv
 
 | Direction | Signal/Arg | Width | Description |
 |-----------|-----------|-------|-------------|
-| LSQ→DTLB (req) | `dtlb_req(vaddr, tid, is_load, tag)` | — | `tag` = LQ index for loads, `LQSize + SQ index` for stores (unique per in-flight translation) |
-| DTLB→LSQ (resp) | `dtlb_resp(tag, paddr, fault, miss)` | — | `miss=1` → page walk; LSQ stalls entry and re-issues after walk. `paddr` is the **physical** address used for all forwarding/violation CAM comparisons. |
+| LSQ→DTLB (req) | `dtlb_req(vaddr, tid, is_load, tag)` | — | `tag` = LQ index for loads, `LQSize + SQ index` for stores (unique per in-flight translation). **ADR 0039:** the request carries a per-request self-contained VM context (size, cur_priv, MPRV/MPP, SUM/MXR, v, force_virt, satp, vsatp, hgatp, HADE) — see `LSQToDTLBReq`. |
+| DTLB→LSQ (resp) | `dtlb_resp(tag, paddr, fault, miss)` | — | `miss=1` → page walk; LSQ stalls entry and re-issues after walk. `paddr` is the **physical** address used for all forwarding/violation CAM comparisons. **ADR 0039:** `fault` is a **fault descriptor** (`FaultInfo` fault_code/fault_addr/fault_addr2/fault_inst), not a bare int. |
 
 `ReqTagWidth = log2(LQSize + SQSize)`. The response is buffered into `pending_dtlb_resp[tag]` and committed to `state_lq_phys_addr`/`state_sq_phys_addr` at the next edge.
 

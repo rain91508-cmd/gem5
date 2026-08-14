@@ -71,11 +71,19 @@ response (e.g., `s.core.dtlb_resp`, `s.core.icache_resp`).
 - **Page fault**: on first access to an uninitialized page, allocate a zeroed 4 KiB bytearray. Loads return 0, stores allocate the page.
 - **Load/store to uninitialized address**: return 0 (load) or allocate fresh page (store). Programs legitimately write to stack/BSS outside PT_LOAD.
 
-### Identity TLB (refined 2026-07-15)
+### Identity TLB (refined 2026-07-15; SUPERSEDED 2026-08-14 by ADR 0039)
 
 - `LSQToDTLBReq(vaddr, tid, is_load)` -> `DTLBToLSQResp(paddr=vaddr, fault=FaultInfo(), miss=False)`.
 - Configurable latency via FIFO response queue (`tlb_latency` param, default 1 cycle).
 - No TLB state - every access hits with PA=VA.
+
+> **SUPERSEDED:** the identity TLB is replaced by the MMU-outside-core interface
+> (ADR 0039, 2026-08-14). The TB now performs a functional Sv39 3-level walker
+> and a two-stage walker (hypervisor). The request carries a per-request VM
+> context (`LSQToDTLBReq` extended with size/cur_priv/MPRV/MPP/SUM/MXR/v/
+> force_virt/satp/vsatp/hgatp/hade_m/hade_h); the response carries a fault
+> descriptor (`FaultInfo` with fault_addr/fault_addr2/fault_inst). The TB must
+> emit at most one `dtlb_resp` per cycle. See ADR 0039 for the full contract.
 
 ### VIPT VA probe coordination (refined 2026-07-15)
 

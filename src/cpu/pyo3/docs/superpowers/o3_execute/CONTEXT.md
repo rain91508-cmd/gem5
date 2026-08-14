@@ -45,6 +45,27 @@ The CL model collapses gem5's 5 distinct memory replay/retry paths (Reschedule, 
 **Full split (two-fragment)**:
 The LSQ models gem5's `SplitDataRequest` mechanism: unaligned accesses spanning two cache lines or pages are split into two fragments, each translated separately, with partial-fault tracking. See ADR 0005.
 
+### Translation & MMU (2026-08-14)
+
+**MMU outside the core**:
+The MMU (page-table walker) is NOT part of the core. The core emits per-request, self-contained translation context on the DTLB request; the TB (testbench) emulates the MMU behavior (Sv39 3-level walk + two-stage walk). Core scope is interface-only. See ADR 0039.
+_Avoid_: "in-core walker", "core caches translations"
+
+**Per-request VM context**:
+The D-side request carries the full translation context per access (size, cur_priv, MPRV/MPP, SUM/MXR, v, force_virt, satp, vsatp, hgatp, HADE) so the MMU is stateless and derives the regime itself. No reprogram events; sfence.vma/hfence are no-ops (the next request sees a mapping change). See ADR 0039.
+_Avoid_: "MMU caches CSRs", "reprogram port"
+
+**Fault descriptor**:
+The DTLB response's bare `fault:int` is replaced by a descriptor extending `FaultInfo`: fault_code (mcause), fault_addr (mtval), fault_addr2 (mtval2), fault_inst (htinst/mtinst). Flows through set_phys_addr → LSQExecuteRespBundle → FaultInfo → ROB → Commit → cpu_trap. See ADR 0039.
+_Avoid_: "fault is just an int", "mtval always 0"
+
+**Store translation-fault trap (F2)**:
+A store whose translation faults now fires a fault-carrying `lsq_execute_resp` (mirroring the LQ `fault_complete` path) so the ROB traps — previously the SQ marked the faulted store committed and dropped the fault silently. See ADR 0039.
+
+**Two-stage translation (force_virt)**:
+hlv/hsv and V-mode accesses carry `force_virt` (a decode-derived per-instruction attr for funct7 0x30–0x37). The TB walker then does VS-stage (vsatp, GVA→GPA) then G-stage (hgatp, GPA→SPA), each VS PTE fetch itself through G-stage. VS-fail → guest-page-fault mtval2=0; G-fail → mtval2=PTE-GPA>>2. Svadu gates A/D writeback on HADE (menvcfg/henvcfg bit 61). See ADR 0039.
+_Avoid_: "single-stage only", "hlv as plain load"
+
 ### Scoreboard Shadow
 
 **IQ regScoreboard shadow**:

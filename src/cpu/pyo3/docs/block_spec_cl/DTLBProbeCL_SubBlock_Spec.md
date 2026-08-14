@@ -14,19 +14,19 @@ The DTLBProbeCL is a sub-block of the LSQ responsible for DTLB translation and V
 
 | Method | Args | Description |
 |--------|------|-------------|
-| `translate_req` | `tag: int, vaddr: int, tid: int, is_load: bool` | Request DTLB translation + speculative L1 probe. `tag` = LQ index (loads) or LQSize+SQ index (stores). |
+| `translate_req` | `tag: int, vaddr: int, tid: int, is_load: bool, force_virt: bool = False` | Request DTLB translation + speculative L1 probe. `tag` = LQ index (loads) or LQSize+SQ index (stores). `force_virt` (ADR 0039) overrides the CSR-derived `VMContext.force_virt` so the TB walker keys on it for hlv/hsv. |
 
 ### 1.2 DTLBProbe → DTLB: DTLB Request (CallerIfcCL)
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `dtlb_req(tag, vaddr, tid, is_load)` | — | DTLB translation request (VA → PA) |
+| `dtlb_req(tag, vaddr, tid, is_load)` | — | DTLB translation request (VA → PA). **ADR 0039:** the request carries a per-request self-contained VM context (`LSQToDTLBReq` extended with size/cur_priv/MPRV/MPP/SUM/MXR/v/force_virt/satp/vsatp/hgatp/hade_m/hade_h). |
 
 ### 1.3 DTLB → DTLBProbe: DTLB Response (CalleeIfcCL)
 
 | Method | Args | Description |
 |--------|------|-------------|
-| `dtlb_resp` | `tag: int, paddr: int, fault: int, miss: bool` | DTLB response. `miss=True` → page walk in progress; `fault!=0` → translation fault. |
+| `dtlb_resp` | `tag: int, paddr: int, fault: FaultInfo, miss: bool` | DTLB response. `miss=True` → page walk in progress; `fault` is a **fault descriptor** (ADR 0039) — `fault.fault_code` (mcause 12/13/15 single-stage, 0x14–0x17 two-stage), `fault_addr` (mtval), `fault_addr2` (mtval2), `fault_inst` (htinst/mtinst). The bare `fault:int` is replaced; `fault_code!=0` → translation fault. The TB MMU must emit at most one `dtlb_resp` per cycle. |
 
 ### 1.4 DTLBProbe → D-Cache: Speculative L1 Probe (CallerIfcCL)
 
@@ -45,7 +45,7 @@ The DTLBProbeCL is a sub-block of the LSQ responsible for DTLB translation and V
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `translate_result(tag, paddr, fault, l1_hit, l1_data)` | — | Translation + L1 probe result. If `l1_hit=True` → load data available (bypass L2). If `l1_hit=False` → parent sends `dcache_pa_req`. If `fault!=0` → translation fault. |
+| `translate_result(tag, paddr, fault, l1_hit, l1_data)` | — | Translation + L1 probe result. If `l1_hit=True` → load data available (bypass L2). If `l1_hit=False` → parent sends `dcache_pa_req`. `fault` is a **fault descriptor** (ADR 0039); `fault.fault_code!=0` → translation fault. |
 
 ---
 
