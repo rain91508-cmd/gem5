@@ -1139,6 +1139,21 @@ def isNaNF16UI(v):
     return exp == 31 and mant != 0
 
 
+def is_signaling_nan_bits(bits, sew):
+    """True if `bits` (sew = 16/32/64 float width) encode a signaling NaN.
+
+    Matches softfloat specialize.h (f16 bit 9, f32 bit 22, f64 bit 51
+    mantissa-MSB clear: an all-ones exponent, nonzero mantissa, and the quiet
+    bit clear). Must read the SOURCE bits, because the host widening in
+    bits_to_float16/32/64 quiets sNaNs (verified: 0x7F800001 -> 0x7FC00001).
+    """
+    if sew == 16:
+        return isNaNF16UI(bits) and not (bits & 0x0200)
+    if sew == 32:
+        return isNaNF32UI(bits) and not (bits & 0x00400000)
+    return isNaNF64UI(bits) and not (bits & 0x0008000000000000)
+
+
 # Default NaN values
 defaultNaNF32UI = 0x7FC00000
 defaultNaNF64UI = 0x7FF8000000000000
@@ -1869,23 +1884,35 @@ def f_to_int_rtz(fs, is_signed, nbits, sext_result):
     return (result, flags)
 
 
-def float_to_bits_cvt(fs, dest_sew):
-    """RISC-V fcvt float->float: convert a Python float to dest-format bits.
+def float_to_bits_cvt(Fs1_bits, src_sew, dest_sew):
+    """RISC-V fcvt float->float: convert source-format bits to dest bits.
 
-    A NaN input yields the IEEE DEFAULT NaN of the destination format
+    Returns (bits, flags). A qNaN/finite source converts normally (RNE via
+    the struct round-trip, matching the reference ``float32_to_bits`` etc.),
+    with a NaN source yielding the IEEE DEFAULT NaN of the destination format
     (0x7FC00000 / 0x7FF8000000000000 / 0x7E00 for s/d/h — Spike gold:
     fcvt.s.d of a non-canonical NaN -> 0x7fc00000, fcvt.d.s -> 0x7ff8...
-    canonical). Finite values convert normally (RNE via the struct
-    round-trip, matching the reference ``float32_to_bits`` etc.).
+    canonical). An sNaN source (detected from the SOURCE bits, since the
+    host widening in bits_to_float16/32/64 quiets the signaling bit) also
+    yields the destination default NaN but sets FFLAG_NV (RISC-V §8.4).
     """
+    flags = 0
+    if is_signaling_nan_bits(Fs1_bits, src_sew):
+        flags = FFLAG_NV
+    if src_sew == 16:
+        fs = bits_to_float16(Fs1_bits)
+    elif src_sew == 32:
+        fs = bits_to_float32(Fs1_bits)
+    else:
+        fs = bits_to_float64(Fs1_bits)
     if math.isnan(fs):
         if dest_sew == 16:
-            return defaultNaNF16UI
+            return (defaultNaNF16UI, flags)
         if dest_sew == 32:
-            return defaultNaNF32UI
-        return defaultNaNF64UI
+            return (defaultNaNF32UI, flags)
+        return (defaultNaNF64UI, flags)
     if dest_sew == 16:
-        return float16_to_bits(fs)
+        return (float16_to_bits(fs), flags)
     if dest_sew == 32:
-        return float32_to_bits(fs)
-    return float64_to_bits(fs)
+        return (float32_to_bits(fs), flags)
+    return (float64_to_bits(fs), flags)

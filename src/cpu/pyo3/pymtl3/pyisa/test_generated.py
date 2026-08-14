@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
 """Test script for generated RISC-V ISA Python code."""
 
+import os
 import sys
 
-# Add parent of pyisa so 'pyisa.runtime' can be found
-sys.path.insert(0, "/home/cp/gem5/src/cpu/pyo3/pymtl3")
-sys.path.insert(0, "/home/cp/gem5/src/cpu/pyo3/pymtl3/pyisa/out")  # For generated riscv module
-sys.path.insert(0, "/home/cp/gem5/src/cpu/pyo3/pymtl3/pyisa")  # For riscv module
+# Add parent of pyisa so 'pyisa.runtime' can be found. Honor PYO3_PYMTL3_COPY
+# so the same test file exercises an isolated copy tree (sa-*-pymtl3).
+_PYTL3_DIR = os.environ.get(
+    "PYO3_PYMTL3_COPY", "/home/cp/gem5/src/cpu/pyo3/pymtl3"
+)
+sys.path.insert(0, _PYTL3_DIR)
+sys.path.insert(
+    0, os.path.join(_PYTL3_DIR, "pyisa", "out")
+)  # For generated riscv module
+sys.path.insert(0, os.path.join(_PYTL3_DIR, "pyisa"))  # For riscv module
 
+from pyisa.riscv.phase_dataclasses import FpuRIOperands
 from pyisa.riscv.runtime import (
     CSR_JVT,
     CSR_MARCHID,
@@ -4288,6 +4296,167 @@ def test_scalar_float_execution():
     return failed == 0
 
 
+def test_fcvt_float_float_snan_nv():
+    """F5.3: the 6 float->float fcvt ops raise NV (0x10) on an sNaN source.
+
+    RISC-V §8.4: an sNaN fcvt operand must set NV and produce the destination
+    default NaN. Detection reads the SOURCE bits (host widening quiets the
+    signaling bit). qNaN/finite sources raise no flags.
+    """
+    print("\nTesting fcvt float->float sNaN->NV (F5.3)...")
+    decoder = Decoder()
+
+    # (name, funct7, rs2, src_sew, dest_sew, sNaN_bits, qNaN_bits,
+    #  fin_src_bits, fin_dst_bits, dest_default_nan) — finite test value is 1.0
+    # in each source/dest width.
+    ops = [
+        (
+            "fcvt.s.d",
+            0x20,
+            0x1,
+            64,
+            32,
+            0x7FF0000000000001,
+            0x7FF8000000000000,
+            0x3FF0000000000000,  # 1.0 f64
+            0x3F800000,  # 1.0 f32
+            0x7FC00000,
+        ),
+        (
+            "fcvt.s.h",
+            0x20,
+            0x2,
+            16,
+            32,
+            0x7C01,
+            0x7E00,
+            0x3C00,  # 1.0 f16
+            0x3F800000,  # 1.0 f32
+            0x7FC00000,
+        ),
+        (
+            "fcvt.d.s",
+            0x21,
+            0x0,
+            32,
+            64,
+            0x7F800001,
+            0x7FC00000,
+            0x3F800000,  # 1.0 f32
+            0x3FF0000000000000,  # 1.0 f64
+            0x7FF8000000000000,
+        ),
+        (
+            "fcvt.d.h",
+            0x21,
+            0x2,
+            16,
+            64,
+            0x7C01,
+            0x7E00,
+            0x3C00,  # 1.0 f16
+            0x3FF0000000000000,  # 1.0 f64
+            0x7FF8000000000000,
+        ),
+        (
+            "fcvt.h.s",
+            0x22,
+            0x0,
+            32,
+            16,
+            0x7F800001,
+            0x7FC00000,
+            0x3F800000,  # 1.0 f32
+            0x3C00,  # 1.0 f16
+            0x7E00,
+        ),
+        (
+            "fcvt.h.d",
+            0x22,
+            0x1,
+            64,
+            16,
+            0x7FF0000000000001,
+            0x7FF8000000000000,
+            0x3FF0000000000000,  # 1.0 f64
+            0x3C00,  # 1.0 f16
+            0x7E00,
+        ),
+    ]
+
+    passed = 0
+    failed = 0
+    for (
+        name,
+        funct7,
+        rs2,
+        src_sew,
+        dest_sew,
+        snan,
+        qnan,
+        fin_src,
+        fin_dst,
+        default_nan,
+    ) in ops:
+
+        def enc(rs1=1, rd=3):
+            return (
+                (funct7 << 25)
+                | (rs2 << 20)
+                | (rs1 << 15)
+                | (0x0 << 12)
+                | (rd << 7)
+                | 0x53
+            )
+
+        inst = decoder.decode_inst(enc(), 1)
+        if getattr(inst, "category", None) != "FPU_RI":
+            failed += 1
+            print(
+                f"  ✗ {name}: unexpected category {getattr(inst, 'category', None)}"
+            )
+            continue
+
+        # sNaN source -> dest default NaN + NV
+        r = inst.compute(FpuRIOperands(src_val_0=snan))
+        if r.result_0 == default_nan and r.flags == 0x10:
+            passed += 1
+            print(f"  ✓ {name}: sNaN -> 0x{default_nan:x}, flags NV (0x10)")
+        else:
+            failed += 1
+            print(
+                f"  ✗ {name}: sNaN -> 0x{r.result_0:x} (want 0x{default_nan:x}), "
+                f"flags 0x{r.flags:x} (want 0x10)"
+            )
+
+        # qNaN source -> dest default NaN + no flags
+        r = inst.compute(FpuRIOperands(src_val_0=qnan))
+        if r.result_0 == default_nan and r.flags == 0:
+            passed += 1
+            print(f"  ✓ {name}: qNaN -> 0x{default_nan:x}, flags 0")
+        else:
+            failed += 1
+            print(
+                f"  ✗ {name}: qNaN -> 0x{r.result_0:x} (want 0x{default_nan:x}), "
+                f"flags 0x{r.flags:x} (want 0)"
+            )
+
+        # finite source -> correct conversion + no flags
+        r = inst.compute(FpuRIOperands(src_val_0=fin_src))
+        if r.result_0 == fin_dst and r.flags == 0:
+            passed += 1
+            print(f"  ✓ {name}: finite 1.0 -> 0x{fin_dst:x}, flags 0")
+        else:
+            failed += 1
+            print(
+                f"  ✗ {name}: finite -> 0x{r.result_0:x} (want 0x{fin_dst:x}), "
+                f"flags 0x{r.flags:x} (want 0)"
+            )
+
+    print(f"\nfcvt float->float sNaN->NV: {passed} passed, {failed} failed")
+    return failed == 0
+
+
 def main():
     print("=" * 60)
     print("Testing Generated RISC-V ISA Python Code")
@@ -4325,6 +4494,7 @@ def main():
         ),
         ("Vector mask execution", test_vector_mask_execution),
         ("Scalar float execution", test_scalar_float_execution),
+        ("fcvt float->float sNaN->NV", test_fcvt_float_float_snan_nv),
     ]
 
     for name, test_func in tests:

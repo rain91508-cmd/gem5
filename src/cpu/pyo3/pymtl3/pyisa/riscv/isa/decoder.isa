@@ -2634,12 +2634,14 @@ decode QUADRANT default Unknown::unknown() {
                 }
                 0x20: decode CONV_SGN {
                     0x1: fcvt_s_d({{
-                        fs1 = bits_to_float64(Fs1_bits)
-                        Fd_bits = float_to_bits_cvt(fs1, 32)
+                        _cvt_result = float_to_bits_cvt(Fs1_bits, 64, 32)
+                        Fd_bits = _cvt_result[0]
+                        flags |= _cvt_result[1]
                     }}, FloatCvtOp);
                     0x2: fcvt_s_h({{
-                        fs1 = bits_to_float16(Fs1_bits)
-                        Fd_bits = float_to_bits_cvt(fs1, 32)
+                        _cvt_result = float_to_bits_cvt(Fs1_bits, 16, 32)
+                        Fd_bits = _cvt_result[0]
+                        flags |= _cvt_result[1]
                     }}, FloatCvtOp);
                     0x4: fround_s({{
                         import math
@@ -2664,12 +2666,14 @@ decode QUADRANT default Unknown::unknown() {
                 }
                 0x21: decode CONV_SGN {
                     0x0: fcvt_d_s({{
-                        fs1 = bits_to_float32(Fs1_bits)
-                        Fd_bits = float_to_bits_cvt(fs1, 64)
+                        _cvt_result = float_to_bits_cvt(Fs1_bits, 32, 64)
+                        Fd_bits = _cvt_result[0]
+                        flags |= _cvt_result[1]
                     }}, FloatCvtOp);
                     0x2: fcvt_d_h({{
-                        fs1 = bits_to_float16(Fs1_bits)
-                        Fd_bits = float_to_bits_cvt(fs1, 64)
+                        _cvt_result = float_to_bits_cvt(Fs1_bits, 16, 64)
+                        Fd_bits = _cvt_result[0]
+                        flags |= _cvt_result[1]
                     }}, FloatCvtOp);
                     0x4: fround_d({{
                         import math
@@ -2694,12 +2698,14 @@ decode QUADRANT default Unknown::unknown() {
                 }
                 0x22: decode CONV_SGN {
                     0x0: fcvt_h_s({{
-                        fs1 = bits_to_float32(Fs1_bits)
-                        Fd_bits = float_to_bits_cvt(fs1, 16)
+                        _cvt_result = float_to_bits_cvt(Fs1_bits, 32, 16)
+                        Fd_bits = _cvt_result[0]
+                        flags |= _cvt_result[1]
                     }}, FloatCvtOp);
                     0x1: fcvt_h_d({{
-                        fs1 = bits_to_float64(Fs1_bits)
-                        Fd_bits = float_to_bits_cvt(fs1, 16)
+                        _cvt_result = float_to_bits_cvt(Fs1_bits, 64, 16)
+                        Fd_bits = _cvt_result[0]
+                        flags |= _cvt_result[1]
                     }}, FloatCvtOp);
                     0x4: fround_h({{
                         import math

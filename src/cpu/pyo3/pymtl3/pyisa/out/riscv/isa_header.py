@@ -24459,8 +24459,9 @@ class Fcvt_s_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        Fd_bits = float_to_bits_cvt(fs1, 32)
+        _cvt_result = float_to_bits_cvt(Fs1_bits, 64, 32)
+        Fd_bits = _cvt_result[0]
+        flags |= _cvt_result[1]
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -24477,8 +24478,9 @@ class Fcvt_s_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        Fd_bits = float_to_bits_cvt(fs1, 32)
+        _cvt_result = float_to_bits_cvt(Fs1_bits, 64, 32)
+        Fd_bits = _cvt_result[0]
+        flags |= _cvt_result[1]
 
         # Construct and return result dataclass
         return FpuRIResult(result_0=Fd_bits, flags=flags)
@@ -24518,8 +24520,9 @@ class Fcvt_s_h(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        Fd_bits = float_to_bits_cvt(fs1, 32)
+        _cvt_result = float_to_bits_cvt(Fs1_bits, 16, 32)
+        Fd_bits = _cvt_result[0]
+        flags |= _cvt_result[1]
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -24536,8 +24539,9 @@ class Fcvt_s_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        Fd_bits = float_to_bits_cvt(fs1, 32)
+        _cvt_result = float_to_bits_cvt(Fs1_bits, 16, 32)
+        Fd_bits = _cvt_result[0]
+        flags |= _cvt_result[1]
 
         # Construct and return result dataclass
         return FpuRIResult(result_0=Fd_bits, flags=flags)
@@ -24723,8 +24727,9 @@ class Fcvt_d_s(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        Fd_bits = float_to_bits_cvt(fs1, 64)
+        _cvt_result = float_to_bits_cvt(Fs1_bits, 32, 64)
+        Fd_bits = _cvt_result[0]
+        flags |= _cvt_result[1]
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -24741,8 +24746,9 @@ class Fcvt_d_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        Fd_bits = float_to_bits_cvt(fs1, 64)
+        _cvt_result = float_to_bits_cvt(Fs1_bits, 32, 64)
+        Fd_bits = _cvt_result[0]
+        flags |= _cvt_result[1]
 
         # Construct and return result dataclass
         return FpuRIResult(result_0=Fd_bits, flags=flags)
@@ -24782,8 +24788,9 @@ class Fcvt_d_h(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        Fd_bits = float_to_bits_cvt(fs1, 64)
+        _cvt_result = float_to_bits_cvt(Fs1_bits, 16, 64)
+        Fd_bits = _cvt_result[0]
+        flags |= _cvt_result[1]
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -24800,8 +24807,9 @@ class Fcvt_d_h(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float16(Fs1_bits)
-        Fd_bits = float_to_bits_cvt(fs1, 64)
+        _cvt_result = float_to_bits_cvt(Fs1_bits, 16, 64)
+        Fd_bits = _cvt_result[0]
+        flags |= _cvt_result[1]
 
         # Construct and return result dataclass
         return FpuRIResult(result_0=Fd_bits, flags=flags)
@@ -24987,8 +24995,9 @@ class Fcvt_h_s(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        Fd_bits = float_to_bits_cvt(fs1, 16)
+        _cvt_result = float_to_bits_cvt(Fs1_bits, 32, 16)
+        Fd_bits = _cvt_result[0]
+        flags |= _cvt_result[1]
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -25005,8 +25014,9 @@ class Fcvt_h_s(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float32(Fs1_bits)
-        Fd_bits = float_to_bits_cvt(fs1, 16)
+        _cvt_result = float_to_bits_cvt(Fs1_bits, 32, 16)
+        Fd_bits = _cvt_result[0]
+        flags |= _cvt_result[1]
 
         # Construct and return result dataclass
         return FpuRIResult(result_0=Fd_bits, flags=flags)
@@ -25046,8 +25056,9 @@ class Fcvt_h_d(Instruction):
         # OR into `flags`; the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        Fd_bits = float_to_bits_cvt(fs1, 16)
+        _cvt_result = float_to_bits_cvt(Fs1_bits, 64, 16)
+        Fd_bits = _cvt_result[0]
+        flags |= _cvt_result[1]
 
         # Write destination operands
         xc.set_float_reg(FD(self.machInst), Fd_bits)
@@ -25064,8 +25075,9 @@ class Fcvt_h_d(Instruction):
         # the default 0 means "no exceptions raised".
         flags = 0
 
-        fs1 = bits_to_float64(Fs1_bits)
-        Fd_bits = float_to_bits_cvt(fs1, 16)
+        _cvt_result = float_to_bits_cvt(Fs1_bits, 64, 16)
+        Fd_bits = _cvt_result[0]
+        flags |= _cvt_result[1]
 
         # Construct and return result dataclass
         return FpuRIResult(result_0=Fd_bits, flags=flags)
