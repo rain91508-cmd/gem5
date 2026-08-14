@@ -31,6 +31,11 @@ from .interfaces.fu_complete_ifc import (
     LSQExecuteRespBundle,  # rv64ua SC result
 )
 from .interfaces.lsq_dcache_ifc import StoreToDCacheReq
+from .interfaces.types import (
+    FaultInfo,
+    as_fault_info,
+    fault_code_of,
+)
 from .params import O3Params as P
 
 
@@ -209,6 +214,13 @@ class SQStoreCL(Component):
                     # Reset to False on insert.  Prevents WriteBack from
                     # receiving duplicate store completion notifications.
                     "execute_resp_notified": False,
+                    # DECISION 1 F2 (2026-08-13): translation fault descriptor.
+                    # Set by up_process_insert when set_phys_addr reports a
+                    # fault.  The faulted store is marked completed/committed
+                    # (writeback skipped) AND fires a fault-carrying
+                    # lsq_execute_resp so the ROB traps — store page faults
+                    # were previously SILENTLY DROPPED (no bundle -> no trap).
+                    "fault_info": None,
                     # ADR 0024 D3 (C3): dependents bit vector (width LQSize).
                     # Bit i is set when LQ entry i is predicted dependent on
                     # this store (by parent.insert_load via StoreSet). When
@@ -388,7 +400,8 @@ class SQStoreCL(Component):
         # P1 (lsq-parent-r15): extended set_phys_addr covers the split-frag /
         # fault / fsm / eff_addr_valid paths that the parent used to write
         # directly to state_sq in its translate_result processing.
-        s.pending_set_phys_addr_fault = 0
+        # DECISION 1: fault is a FaultInfo descriptor.
+        s.pending_set_phys_addr_fault = FaultInfo()
         s.pending_set_phys_addr_is_frag1 = False
         # P1 class E: insert-store decode fields now buffered by the child.
         s.pending_insert_is_fence_store = False  # ADR 0029
@@ -598,11 +611,13 @@ class SQStoreCL(Component):
         # state_sq in its translate_result processing.  The child's
         # up_process_insert applies the full translation outcome to next_sq_A.
         def _set_phys_addr_method():
+            # DECISION 1: fault is a FaultInfo descriptor (legacy ints from
+            # block tests normalized via as_fault_info).
             def method(idx, phys_addr, fault=0, is_frag1=False):
                 s.pending_set_phys_addr = True
                 s.pending_set_phys_addr_idx = idx
                 s.pending_set_phys_addr_paddr = phys_addr
-                s.pending_set_phys_addr_fault = fault
+                s.pending_set_phys_addr_fault = as_fault_info(fault)
                 s.pending_set_phys_addr_is_frag1 = is_frag1
                 s.pending_set_phys_addr_processed = False
 
@@ -1277,6 +1292,7 @@ class SQStoreCL(Component):
                 )  # rv64ua SC
                 entry["amo_op"] = s.pending_insert_amo_op  # rv64ua
                 entry["execute_resp_notified"] = False  # reset on reuse
+                entry["fault_info"] = None  # DECISION 1 F2: reset on reuse
                 # P1 class E: decode fields now set by the child's insert
                 # handler (parent no longer writes them directly).
                 entry["is_fence_store"] = s.pending_insert_is_fence_store
@@ -1310,6 +1326,10 @@ class SQStoreCL(Component):
                         # translated → check fault, else eff_addr_valid + PA.
                         # Reads use .get() so minimal test split dicts (which
                         # omit the valid/fault keys) don't KeyError.
+                        # DECISION 1 F2: on fault, record the fault descriptor
+                        # so up_once_waiting_data_to_executed can fire the
+                        # fault-carrying lsq_execute_resp (store page faults
+                        # were silently dropped before this fix).
                         if is_frag1:
                             entry["split"]["frag1_valid"] = True
                             entry["split"]["frag1_paddr"] = paddr
@@ -1317,10 +1337,18 @@ class SQStoreCL(Component):
                             if entry["split"].get("frag0_valid", False):
                                 f0 = entry["split"].get("frag0_fault", 0)
                                 f1 = entry["split"]["frag1_fault"]
-                                if f0 != 0 or f1 != 0:
+                                if (
+                                    fault_code_of(f0) != 0
+                                    or fault_code_of(f1) != 0
+                                ):
                                     entry["completed"] = True
                                     entry["committed"] = True
                                     entry["fsm"] = "complete"
+                                    entry["fault_info"] = (
+                                        fault
+                                        if fault_code_of(fault) != 0
+                                        else as_fault_info(f0)
+                                    )
                                 else:
                                     entry["eff_addr_valid"] = True
                                     entry["phys_addr"] = entry["split"][
@@ -1337,10 +1365,18 @@ class SQStoreCL(Component):
                             if entry["split"].get("frag1_valid", False):
                                 f0 = entry["split"]["frag0_fault"]
                                 f1 = entry["split"].get("frag1_fault", 0)
-                                if f0 != 0 or f1 != 0:
+                                if (
+                                    fault_code_of(f0) != 0
+                                    or fault_code_of(f1) != 0
+                                ):
                                     entry["completed"] = True
                                     entry["committed"] = True
                                     entry["fsm"] = "complete"
+                                    entry["fault_info"] = (
+                                        fault
+                                        if fault_code_of(fault) != 0
+                                        else as_fault_info(f1)
+                                    )
                                 else:
                                     entry["eff_addr_valid"] = True
                                     entry["phys_addr"] = paddr
@@ -1354,13 +1390,16 @@ class SQStoreCL(Component):
                             # A frag1 result on a non-split entry is a no-op
                             # (only split entries issue frag1 tags).
                             pass
-                        elif fault != 0:
+                        elif fault.fault_code != 0:
                             # C5: Translation fault — complete the store, skip
                             # D-Cache writeback.  Set committed so the writeback
-                            # engine skips this entry.
+                            # engine skips this entry.  DECISION 1 F2: record
+                            # the descriptor so the fault-carrying
+                            # lsq_execute_resp fires (ROB trap).
                             entry["completed"] = True
                             entry["committed"] = True
                             entry["fsm"] = "complete"
+                            entry["fault_info"] = fault
                         else:
                             entry["phys_addr"] = paddr
                             entry["eff_addr_valid"] = True
@@ -1683,6 +1722,30 @@ class SQStoreCL(Component):
                             entry["seqnum"],
                             entry["tid"],
                             squashed=False,
+                        )
+                    )
+                    entry["execute_resp_notified"] = True
+
+            # DECISION 1 F2 (2026-08-13): fire a fault-carrying
+            # lsq_execute_resp for a store with a translation fault.  The
+            # faulted store is marked committed (fsm='complete') so the
+            # normal executed path above never fires; without this the store
+            # page fault was SILENTLY DROPPED and the ROB never trapped.
+            # Mirrors the LQ fault_complete path (is_async=False).
+            for idx in range(s.cfg_sq_size):
+                entry = s.next_sq_W[idx]
+                fi = entry.get("fault_info")
+                if (
+                    entry["valid"]
+                    and fi is not None
+                    and fi.fault_code != 0
+                    and not entry["execute_resp_notified"]
+                ):
+                    s.lsq_execute_resp(
+                        LSQExecuteRespBundle.create_store_fault(
+                            entry["seqnum"],
+                            entry["tid"],
+                            fi,
                         )
                     )
                     entry["execute_resp_notified"] = True
@@ -2378,7 +2441,7 @@ class SQStoreCL(Component):
                 s.pending_insert_processed = False
                 s.pending_set_phys_addr_processed = False
                 # P1 class J: reset the extended set_phys_addr fields.
-                s.pending_set_phys_addr_fault = 0
+                s.pending_set_phys_addr_fault = FaultInfo()
                 s.pending_set_phys_addr_is_frag1 = False
                 s.pending_forward_processed = False
                 s.pending_insert_tail = 0

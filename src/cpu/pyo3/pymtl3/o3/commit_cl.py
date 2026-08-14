@@ -1115,16 +1115,21 @@ class CommitCL(Component):
                                 # Set trap redirect PC. For return-from-trap
                                 # instructions (mret/sret/mnret), fault_code
                                 # is 0 and fault_addr holds the return target
-                                # (mepc/sepc). For exceptions (ecall/ebreak/
-                                # illegal), fault_code > 0 and fault_addr is
-                                # 0 — redirect to mtvec (the actual mtvec CSR
+                                # (mepc/sepc).  fault_addr may be 0 — e.g.
+                                # rv64si-p-icache-alias sets mepc=0 to enter
+                                # S-mode at VA 0 (the Sv39 test target) — so
+                                # the redirect uses fault_addr unconditionally
+                                # for return-from-trap (the cpu_trap handler
+                                # returns None only for fc==0, so the fallback
+                                # below would otherwise clobber a valid
+                                # redirect-to-0 with the reset vector).
+                                # For exceptions (ecall/ebreak/illegal),
+                                # fault_code > 0 and fault_addr is 0 —
+                                # redirect to mtvec (the actual mtvec CSR
                                 # value returned by the cpu_trap handler; falls
                                 # back to the reset-vector default 0x80000004
                                 # if the handler returned no value).
-                                if (
-                                    head.robhi_fault.fault_code == 0
-                                    and head.robhi_fault.fault_addr != 0
-                                ):
+                                if head.robhi_fault.fault_code == 0:
                                     # Return-from-trap: redirect to mepc/sepc
                                     s._next_trap_pc[selected_tid] = (
                                         head.robhi_fault.fault_addr

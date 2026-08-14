@@ -1131,6 +1131,7 @@ class DecodeCL(Component):
                 dr_inst_is_uncond=inst.fd_inst_is_uncond,
                 dr_inst_branch_type=inst.fd_inst_branch_type,
                 dr_inst_fault=inst.fd_inst_fault,
+                dr_inst_fault_addr=inst.fd_inst_fault_addr,
                 dr_inst_fetch_tick=inst.fd_inst_fetch_tick,
                 dr_inst_size=inst.fd_inst_size,
                 # rv64ua: memory classification (F)-fields carried from Decode.

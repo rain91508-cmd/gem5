@@ -147,7 +147,9 @@ class TestVIPTCancellation:
         # translate_result must have l1_hit=False, l1_data=0
         assert results[0][0] == 0  # tag
         assert results[0][1] == 0x4000  # paddr
-        assert results[0][2] == 0  # fault
+        # DECISION 1 (2026-08-13): fault is a FaultInfo descriptor (was a bare
+        # int).  Normalize for the legacy assertion.
+        assert results[0][2].fault_code == 0  # fault
         assert (
             results[0][3] is False
         )  # l1_hit — must be False (probe cancelled)

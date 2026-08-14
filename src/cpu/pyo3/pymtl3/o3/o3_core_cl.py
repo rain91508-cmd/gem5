@@ -132,6 +132,9 @@ class O3CoreCL(Component):
         # CalleeIfcCL (reads committed _state_csr). Fan-in: the same read
         # port already serves WriteBack + the 5 ReadOperand clusters.
         s.frontend.fetch.csr_read //= s.iew.csr_file.read
+        # DECISION 1 (2026-08-13): fetch reads the VM context at I-Cache
+        # request-emit time for the TB's Sv39 fetch walker.
+        s.frontend.fetch.csr_vm_read //= s.iew.csr_file.read_vm_context
 
         # Rename.rename_to_iew → IEW.rename_to_iew
         # O3ControlCL exposes call_rename_to_iew (CallerIfcCL) that fires

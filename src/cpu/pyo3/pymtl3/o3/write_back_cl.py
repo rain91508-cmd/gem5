@@ -774,16 +774,35 @@ class WriteBackCL(Component):
                     _rob_update.wb_rob_update_set_can_commit[_wb_slot] = True
                     if bundle.fault_detect:
                         # cl_check: allow=R32
-                        # Store actual_target in fault_addr so Commit can
-                        # use it as redirect PC for return-from-trap
-                        # instructions (mret/sret/mnret). For ecall/ebreak,
-                        # actual_target is 0 (redirect uses mtvec instead).
+                        # DECISION 1 (F3): memory translation faults carry a
+                        # full FaultInfo descriptor (mcause/mtval/mtval2/
+                        # mtinst) from the LSQ — use it so mtval is the
+                        # faulting VA (no longer always 0).  FUPool faults
+                        # (fault_info empty) fall back to the legacy behavior:
+                        # actual_target in fault_addr so Commit can use it as
+                        # redirect PC for return-from-trap instructions
+                        # (mret/sret/mnret). For ecall/ebreak, actual_target
+                        # is 0 (redirect uses mtvec instead).
                         # cl_check: allow=R32 -- message-dataclass constructor
-                        _rob_update.wb_rob_update_fault[_wb_slot] = FaultInfo(
-                            fault_valid=True,
-                            fault_code=bundle.fault_type,
-                            fault_addr=bundle.actual_target,
-                        )
+                        _bundle_fi = getattr(bundle, "fault_info", None)
+                        if _bundle_fi is not None and _bundle_fi.fault_valid:
+                            _rob_update.wb_rob_update_fault[_wb_slot] = (
+                                FaultInfo(
+                                    fault_valid=True,
+                                    fault_code=_bundle_fi.fault_code,
+                                    fault_addr=_bundle_fi.fault_addr,
+                                    fault_addr2=_bundle_fi.fault_addr2,
+                                    fault_inst=_bundle_fi.fault_inst,
+                                )
+                            )
+                        else:
+                            _rob_update.wb_rob_update_fault[_wb_slot] = (
+                                FaultInfo(
+                                    fault_valid=True,
+                                    fault_code=bundle.fault_type,
+                                    fault_addr=bundle.actual_target,
+                                )
+                            )
                     _rob_update.wb_rob_update_branch_taken[_wb_slot] = (
                         bundle.branch_taken
                     )

@@ -27,6 +27,7 @@ from pymtl3 import (
     update_ff,
 )
 
+from .interfaces.types import VMContext
 from .params import O3Params as P
 
 # ---------------------------------------------------------------------------
@@ -363,6 +364,40 @@ class CSRFileCL(Component):
 
         s.read = CalleeIfcCL(
             method=_read_method,
+            rdy=lambda: True,
+        )
+
+        # ------------------------------------------------------------------
+        # DECISION 1 (2026-08-13): read_vm_context — per-request VM context
+        # for the TB MMU.  Pure combinational read of committed state
+        # (like `read`); the LSQ DTLB request and the fetch I-Cache request
+        # call it at request-emit time so the stateless TB walker can derive
+        # the regime.  The hypervisor CSRs (vsatp/hgatp/hstatus/menvcfg/
+        # henvcfg) are absent from this model (hypervisor implementer's
+        # scope) and therefore read 0 — the two-stage walker extension point.
+        # ------------------------------------------------------------------
+
+        def _read_vm_context_method(tid=0):
+            _state = s._state_csr[tid]
+            _mstatus = _state.get(0x300, 0)
+            return VMContext(
+                cur_priv=_state.get(MISCREG_PRV_KEY, 3),
+                mprv=bool((_mstatus >> 17) & 0x1),
+                mpp=(_mstatus >> 11) & 0x3,
+                sum=bool((_mstatus >> 18) & 0x1),
+                mxr=bool((_mstatus >> 19) & 0x1),
+                v=bool((_state.get(0x600, 0) >> 0) & 0x1),  # hstatus.V
+                force_virt=False,
+                satp=_state.get(0x180, 0),
+                vsatp=_state.get(0x280, 0),
+                hgatp=_state.get(0x680, 0),
+                hade_m=bool((_state.get(0x30A, 0) >> 60) & 0x1),  # menvcfg
+                hade_h=bool((_state.get(0x60A, 0) >> 60) & 0x1),  # henvcfg
+                size=0,
+            )
+
+        s.read_vm_context = CalleeIfcCL(
+            method=_read_vm_context_method,
             rdy=lambda: True,
         )
 

@@ -32,6 +32,11 @@ from .interfaces.lsq_dcache_ifc import (
     LoadDCacheResp,
     LoadToDCacheReq,
 )
+from .interfaces.types import (
+    FaultInfo,
+    as_fault_info,
+    fault_code_of,
+)
 from .params import O3Params as P
 
 
@@ -493,8 +498,9 @@ class LQCoreCL(Component):
         s.pending_set_phys_addr_paddr = 0
         # P1 class K: extended set_phys_addr covers the split-frag / fault /
         # fsm / eff_addr_valid paths the parent used to write directly to
-        # state_lq in its translate_result processing.
-        s.pending_set_phys_addr_fault = 0
+        # state_lq in its translate_result processing.  DECISION 1: fault is
+        # a FaultInfo descriptor (mcause/mtval/...).
+        s.pending_set_phys_addr_fault = FaultInfo()
         s.pending_set_phys_addr_is_frag1 = False
         s.pending_set_phys_addr_l1_hit = False
 
@@ -757,9 +763,14 @@ class LQCoreCL(Component):
         # fu_real_complete / sb_setReg / fu_nack / L2 push).  The state
         # writes are applied by up_process.
         def _set_phys_addr_method():
+            # DECISION 1: fault is a FaultInfo descriptor; returns
+            # (outcome, fault_val) where fault_val is a FaultInfo so the
+            # parent can fire the fault-carrying lsq_execute_resp (F3:
+            # mtval = faulting VA).  Legacy int faults normalized.
             def method(idx, phys_addr, fault=0, is_frag1=False, l1_hit=False):
+                fault = as_fault_info(fault)
                 outcome = "invalid"
-                fault_val = 0
+                fault_val = FaultInfo()
                 if 0 <= idx < s.cfg_lq_size:
                     entry = s.state_lq[idx]
                     if entry["valid"]:
@@ -769,9 +780,22 @@ class LQCoreCL(Component):
                             if is_frag1:
                                 if entry["split"].get("frag0_valid", False):
                                     f0 = entry["split"].get("frag0_fault", 0)
-                                    if fault != 0 or f0 != 0:
+                                    if (
+                                        fault.fault_code != 0
+                                        or fault_code_of(f0) != 0
+                                    ):
                                         outcome = "fault_complete"
-                                        fault_val = fault if fault != 0 else f0
+                                        fault_val = (
+                                            fault
+                                            if fault.fault_code != 0
+                                            else FaultInfo(
+                                                fault_valid=True,
+                                                fault_code=fault_code_of(f0),
+                                                fault_addr=entry["split"].get(
+                                                    "frag0_vaddr", 0
+                                                ),
+                                            )
+                                        )
                                     else:
                                         outcome = "ok"
                                 else:
@@ -779,9 +803,22 @@ class LQCoreCL(Component):
                             else:
                                 if entry["split"].get("frag1_valid", False):
                                     f1 = entry["split"].get("frag1_fault", 0)
-                                    if fault != 0 or f1 != 0:
+                                    if (
+                                        fault.fault_code != 0
+                                        or fault_code_of(f1) != 0
+                                    ):
                                         outcome = "fault_complete"
-                                        fault_val = fault if fault != 0 else f1
+                                        fault_val = (
+                                            fault
+                                            if fault.fault_code != 0
+                                            else FaultInfo(
+                                                fault_valid=True,
+                                                fault_code=fault_code_of(f1),
+                                                fault_addr=entry["split"].get(
+                                                    "frag1_vaddr", 0
+                                                ),
+                                            )
+                                        )
                                     else:
                                         outcome = "ok"
                                 else:
@@ -792,7 +829,7 @@ class LQCoreCL(Component):
                                 # A frag1 result on a non-split entry is a
                                 # no-op (only split entries issue frag1 tags).
                                 outcome = "invalid"
-                            elif fault != 0:
+                            elif fault.fault_code != 0:
                                 outcome = "fault_complete"
                                 fault_val = fault
                             else:
@@ -1326,7 +1363,10 @@ class LQCoreCL(Component):
                             if entry["split"].get("frag0_valid", False):
                                 f0 = entry["split"].get("frag0_fault", 0)
                                 f1 = entry["split"]["frag1_fault"]
-                                if f0 != 0 or f1 != 0:
+                                if (
+                                    fault_code_of(f0) != 0
+                                    or fault_code_of(f1) != 0
+                                ):
                                     entry["completed"] = True
                                     entry["fsm"] = "complete"
                                 else:
@@ -1343,7 +1383,10 @@ class LQCoreCL(Component):
                             if entry["split"].get("frag1_valid", False):
                                 f0 = entry["split"]["frag0_fault"]
                                 f1 = entry["split"].get("frag1_fault", 0)
-                                if f0 != 0 or f1 != 0:
+                                if (
+                                    fault_code_of(f0) != 0
+                                    or fault_code_of(f1) != 0
+                                ):
                                     entry["completed"] = True
                                     entry["fsm"] = "complete"
                                 else:
@@ -1357,7 +1400,7 @@ class LQCoreCL(Component):
                             # A frag1 result on a non-split entry is a no-op
                             # (only split entries issue frag1 tags).
                             pass
-                        elif fault != 0:
+                        elif fault.fault_code != 0:
                             entry["completed"] = True
                             entry["fsm"] = "complete"
                         else:
@@ -2658,7 +2701,7 @@ class LQCoreCL(Component):
                 s.pending_set_phys_addr_idx = 0
                 s.pending_set_phys_addr_paddr = 0
                 # P1 class K: reset the extended set_phys_addr fields.
-                s.pending_set_phys_addr_fault = 0
+                s.pending_set_phys_addr_fault = FaultInfo()
                 s.pending_set_phys_addr_is_frag1 = False
                 s.pending_set_phys_addr_l1_hit = False
                 # P1 class F/G: reset the execute-field buffer.

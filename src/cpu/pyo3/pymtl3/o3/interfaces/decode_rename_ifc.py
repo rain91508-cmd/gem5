@@ -55,6 +55,8 @@ class DynInstDecodeRename:
     dr_inst_is_uncond: bool = False
     dr_inst_branch_type: int = 0
     dr_inst_fault: int = 0
+    # DECISION 1 (F3): faulting VA for a fetch fault (mtval no longer 0).
+    dr_inst_fault_addr: int = 0
     dr_inst_fetch_tick: int = 0
     dr_inst_size: int = 0
 
@@ -97,6 +99,7 @@ class DynInstDecodeRename:
             "dr_inst_is_uncond": bool(self.dr_inst_is_uncond),
             "dr_inst_branch_type": self.dr_inst_branch_type & 0x7,
             "dr_inst_fault": self.dr_inst_fault,
+            "dr_inst_fault_addr": _u64(self.dr_inst_fault_addr),
             "dr_inst_fetch_tick": _u48(self.dr_inst_fetch_tick),
             "dr_inst_size": self.dr_inst_size & 0xFF,
         }
@@ -148,6 +151,7 @@ class DynInstDecodeRename:
             dr_inst_is_uncond=d.get("dr_inst_is_uncond", False),
             dr_inst_branch_type=d.get("dr_inst_branch_type", 0),
             dr_inst_fault=d.get("dr_inst_fault", 0),
+            dr_inst_fault_addr=d.get("dr_inst_fault_addr", 0),
             dr_inst_fetch_tick=d.get("dr_inst_fetch_tick", 0),
             dr_inst_size=d.get("dr_inst_size", 0),
         )

@@ -7,10 +7,10 @@ and provides: identity TLB, paged sparse memory, I-Cache fetch responder,
 D-Cache load/store responder with VIPT VA probe, magic store exit.
 """
 
-import pytest
-
 import os
 import sys
+
+import pytest
 
 # Ensure conftest is loaded for real pymtl3 setup
 sys.path.insert(0, os.path.dirname(__file__))
@@ -31,18 +31,22 @@ class TestConstruction:
         from o3.o3_core_cl import O3CoreCL
 
         dut = make_testbench()
-        assert hasattr(dut, "core"), "Testbench must expose `core` sub-component"
-        assert isinstance(dut.core, O3CoreCL), (
-            f"Expected dut.core to be O3CoreCL, got {type(dut.core).__name__}"
-        )
+        assert hasattr(
+            dut, "core"
+        ), "Testbench must expose `core` sub-component"
+        assert isinstance(
+            dut.core, O3CoreCL
+        ), f"Expected dut.core to be O3CoreCL, got {type(dut.core).__name__}"
 
     def test_exposes_pages_memory_dict(self):
         """Testbench exposes paged sparse memory as `dut.pages` dict."""
         dut = make_testbench()
-        assert hasattr(dut, "pages"), "Testbench must expose `pages` memory dict"
-        assert isinstance(dut.pages, dict), (
-            f"Expected pages to be dict, got {type(dut.pages).__name__}"
-        )
+        assert hasattr(
+            dut, "pages"
+        ), "Testbench must expose `pages` memory dict"
+        assert isinstance(
+            dut.pages, dict
+        ), f"Expected pages to be dict, got {type(dut.pages).__name__}"
 
     def test_exposes_halted_flag(self):
         """Testbench exposes `dut.halted` flag (False after reset)."""
@@ -92,9 +96,9 @@ class TestPagedSparseMemory:
         dut = make_testbench()
         dut.mem_write(0x10000, size=8, data=0xDEADBEEFCAFEBABE)
         val = dut.mem_read(0x10000, size=8)
-        assert val == 0xDEADBEEFCAFEBABE, (
-            f"Expected 0xDEADBEEFCAFEBABE, got {hex(val)}"
-        )
+        assert (
+            val == 0xDEADBEEFCAFEBABE
+        ), f"Expected 0xDEADBEEFCAFEBABE, got {hex(val)}"
 
     def test_write_to_uninitialized_page_allocates_page(self):
         """Writing to an uninitialized page allocates it."""
@@ -116,9 +120,9 @@ class TestPagedSparseMemory:
         dut.mem_write(0x10000, size=8, data=0x1111111111111111)
         dut.mem_write(0x10008, size=4, data=0x22222222)
         val_at_0 = dut.mem_read(0x10000, size=8)
-        assert val_at_0 == 0x1111111111111111, (
-            f"Adjacent write corrupted bytes 0-7: got {hex(val_at_0)}"
-        )
+        assert (
+            val_at_0 == 0x1111111111111111
+        ), f"Adjacent write corrupted bytes 0-7: got {hex(val_at_0)}"
 
     def test_load_elf_segment_populates_memory(self):
         """Loading an ELF segment writes bytes into the correct pages."""
@@ -128,17 +132,22 @@ class TestPagedSparseMemory:
         dut.load_segment(vaddr=0x1000, data=segment_data)
         # Verify the bytes are readable
         val = dut.mem_read(0x1000, size=4)
-        assert val == 0x00000013, f"Expected 0x00000013 (little-endian), got {hex(val)}"
+        assert (
+            val == 0x00000013
+        ), f"Expected 0x00000013 (little-endian), got {hex(val)}"
 
     def test_load_elf_segment_zero_fills_bss(self):
         """Loading a segment with memsz > filesz zero-fills the BSS region."""
         dut = make_testbench()
         # filesz=4, memsz=12: 4 bytes of data + 8 bytes of zero-fill
-        dut.load_segment(vaddr=0x2000, data=bytes([0x01, 0x02, 0x03, 0x04]),
-                         memsz=12)
+        dut.load_segment(
+            vaddr=0x2000, data=bytes([0x01, 0x02, 0x03, 0x04]), memsz=12
+        )
         # Bytes 0-3 should be the data
         val_data = dut.mem_read(0x2000, size=4)
-        assert val_data == 0x04030201, f"Expected 0x04030201, got {hex(val_data)}"
+        assert (
+            val_data == 0x04030201
+        ), f"Expected 0x04030201, got {hex(val_data)}"
         # Bytes 4-7 should be zero (BSS)
         val_bss = dut.mem_read(0x2004, size=4)
         assert val_bss == 0, f"Expected 0 (BSS), got {hex(val_bss)}"
@@ -150,10 +159,14 @@ class TestPagedSparseMemory:
         dut.load_segment(vaddr=0xFFC, data=bytes([0xAA] * 8))
         # Last 4 bytes of page 0
         val_p0 = dut.mem_read(0xFFC, size=4)
-        assert val_p0 == 0xAAAAAAAA, f"Page 0 end: expected 0xAAAAAAAA, got {hex(val_p0)}"
+        assert (
+            val_p0 == 0xAAAAAAAA
+        ), f"Page 0 end: expected 0xAAAAAAAA, got {hex(val_p0)}"
         # First 4 bytes of page 1
         val_p1 = dut.mem_read(0x1000, size=4)
-        assert val_p1 == 0xAAAAAAAA, f"Page 1 start: expected 0xAAAAAAAA, got {hex(val_p1)}"
+        assert (
+            val_p1 == 0xAAAAAAAA
+        ), f"Page 1 start: expected 0xAAAAAAAA, got {hex(val_p1)}"
 
 
 class TestIdentityTLB:
@@ -200,11 +213,16 @@ class TestIdentityTLB:
         dut.core.lsq_dtlb_req(7, 0xABCD, 0, True)
         dut.sim_tick()
         # Verify the response was delivered with paddr=vaddr
-        assert len(responses) == 1, f"Expected 1 response, got {len(responses)}"
+        assert (
+            len(responses) == 1
+        ), f"Expected 1 response, got {len(responses)}"
         tag, paddr, fault, miss = responses[0]
         assert tag == 7, f"Expected tag=7, got {tag}"
-        assert paddr == 0xABCD, f"Expected paddr=0xABCD (identity), got {hex(paddr)}"
-        assert fault == 0, f"Expected fault=0, got {fault}"
+        assert (
+            paddr == 0xABCD
+        ), f"Expected paddr=0xABCD (identity), got {hex(paddr)}"
+        # DECISION 1 (2026-08-13): fault is a FaultInfo descriptor.
+        assert fault.fault_code == 0, f"Expected fault=0, got {fault}"
         assert miss is False, f"Expected miss=False, got {miss}"
 
 
@@ -231,11 +249,17 @@ class TestConfigurableLatency:
         # Cycle 0: fire request
         dut.core.lsq_dtlb_req(0, 0x1000, 0, True)
         dut.sim_tick()  # tick 1: request queued, no response yet
-        assert len(responses) == 0, "No response expected after 1 tick (latency=2)"
+        assert (
+            len(responses) == 0
+        ), "No response expected after 1 tick (latency=2)"
         dut.sim_tick()  # tick 2: still no response
-        assert len(responses) == 0, "No response expected after 2 ticks (latency=2)"
+        assert (
+            len(responses) == 0
+        ), "No response expected after 2 ticks (latency=2)"
         dut.sim_tick()  # tick 3: response fires
-        assert len(responses) == 1, f"Expected response after 3 ticks, got {len(responses)}"
+        assert (
+            len(responses) == 1
+        ), f"Expected response after 3 ticks, got {len(responses)}"
 
     def test_tlb_latency_1_default_delays_response_by_1_cycle(self):
         """tlb_latency=1: response fires 1 tick after request (2 sim_ticks total)."""
@@ -252,14 +276,16 @@ class TestConfigurableLatency:
         dut.sim_tick()  # tick 1: request queued, no response yet
         assert len(responses) == 0, "No response after 1 tick (latency=1)"
         dut.sim_tick()  # tick 2: response fires
-        assert len(responses) == 1, f"Expected response after 2 ticks, got {len(responses)}"
+        assert (
+            len(responses) == 1
+        ), f"Expected response after 2 ticks, got {len(responses)}"
 
     def test_mem_latency_2_delays_dcache_load_by_2_cycles(self):
         """mem_latency=2: D-Cache load response fires 2 ticks after request."""
         from o3.interfaces.lsq_dcache_ifc import LoadToDCacheReq
 
         dut = make_testbench(mem_latency=2)
-        dut.load_segment(0x3000, b"\xAA\xBB\xCC\xDD\xEE\xFF\x00\x11")
+        dut.load_segment(0x3000, b"\xaa\xbb\xcc\xdd\xee\xff\x00\x11")
         responses = []
         _orig = dut.core.lsq_dcache_load_resp.method
 
@@ -314,8 +340,12 @@ class TestICacheFetchResponder:
 
         dut.core.icache_resp.method = _cap
         # Drive an I-Cache request for vaddr=0x1000
-        req = FetchToICacheReq(icache_req_valid=True, icache_req_vaddr=0x1000,
-                               icache_req_tid=0, icache_req_txn_id=1)
+        req = FetchToICacheReq(
+            icache_req_valid=True,
+            icache_req_vaddr=0x1000,
+            icache_req_tid=0,
+            icache_req_txn_id=1,
+        )
         dut.core.icache_req(req)
         dut.sim_tick()
         # Filter by txn_id: the O3 core's Fetch may emit a spurious
@@ -327,15 +357,15 @@ class TestICacheFetchResponder:
         )
         resp = my_resp[0]
         assert resp.icache_resp_valid is True, "Response should be valid"
-        assert resp.icache_resp_data == 0x00130113, (
-            f"Expected data=0x00130113, got {hex(resp.icache_resp_data)}"
-        )
-        assert resp.icache_resp_txn_id == 1, (
-            f"Expected txn_id=1, got {resp.icache_resp_txn_id}"
-        )
-        assert resp.icache_resp_fault == 0, (
-            f"Expected fault=0, got {resp.icache_resp_fault}"
-        )
+        assert (
+            resp.icache_resp_data == 0x00130113
+        ), f"Expected data=0x00130113, got {hex(resp.icache_resp_data)}"
+        assert (
+            resp.icache_resp_txn_id == 1
+        ), f"Expected txn_id=1, got {resp.icache_resp_txn_id}"
+        assert (
+            resp.icache_resp_fault == 0
+        ), f"Expected fault=0, got {resp.icache_resp_fault}"
 
     def test_icache_req_fault_on_unloaded_address(self):
         """Fetching from an address with no loaded segment returns fault=1.
@@ -355,8 +385,12 @@ class TestICacheFetchResponder:
             _orig(resp)
 
         dut.core.icache_resp.method = _cap
-        req = FetchToICacheReq(icache_req_valid=True, icache_req_vaddr=0xFFFF0000,
-                               icache_req_tid=0, icache_req_txn_id=2)
+        req = FetchToICacheReq(
+            icache_req_valid=True,
+            icache_req_vaddr=0xFFFF0000,
+            icache_req_tid=0,
+            icache_req_txn_id=2,
+        )
         dut.core.icache_req(req)
         dut.sim_tick()
         my_resp = [r for r in responses if r.icache_resp_txn_id == 2]
@@ -365,17 +399,22 @@ class TestICacheFetchResponder:
             f"(all: {responses})"
         )
         resp = my_resp[0]
-        assert resp.icache_resp_fault == 1, (
-            f"Expected fault=1 for unloaded address, got fault={resp.icache_resp_fault}"
-        )
+        # DECISION 1 (2026-08-13): a fetch to an unloaded address faults with
+        # mcause 12 (instruction page fault) — the old sentinel was 1.
+        assert (
+            resp.icache_resp_fault == 12
+        ), f"Expected fault=12 for unloaded address, got fault={resp.icache_resp_fault}"
 
     def test_icache_req_no_fault_for_loaded_range(self, tmp_path):
         """Fetching from an address inside a loaded segment returns fault=0."""
         from o3.interfaces.fetch_icache_ifc import FetchToICacheReq
 
         elf_path = tmp_path / "test.elf"
-        _create_minimal_elf(elf_path, entry=0x1000,
-                            segments=[(0x1000, b"\x13\x00\x00\x00" * 4)])
+        _create_minimal_elf(
+            elf_path,
+            entry=0x1000,
+            segments=[(0x1000, b"\x13\x00\x00\x00" * 4)],
+        )
         dut = make_testbench()
         dut.load_elf(str(elf_path))
         responses = []
@@ -387,8 +426,12 @@ class TestICacheFetchResponder:
 
         dut.core.icache_resp.method = _cap
         # Fetch from 0x1000 - inside the loaded segment
-        req = FetchToICacheReq(icache_req_valid=True, icache_req_vaddr=0x1000,
-                               icache_req_tid=0, icache_req_txn_id=3)
+        req = FetchToICacheReq(
+            icache_req_valid=True,
+            icache_req_vaddr=0x1000,
+            icache_req_tid=0,
+            icache_req_txn_id=3,
+        )
         dut.core.icache_req(req)
         dut.sim_tick()
         my_resp = [r for r in responses if r.icache_resp_txn_id == 3]
@@ -396,9 +439,9 @@ class TestICacheFetchResponder:
             f"Expected 1 response with txn_id=3, got {len(my_resp)} "
             f"(all: {responses})"
         )
-        assert my_resp[0].icache_resp_fault == 0, (
-            f"Expected fault=0 for loaded address, got {my_resp[0].icache_resp_fault}"
-        )
+        assert (
+            my_resp[0].icache_resp_fault == 0
+        ), f"Expected fault=0 for loaded address, got {my_resp[0].icache_resp_fault}"
 
     def test_icache_req_fault_for_address_outside_loaded_range(self, tmp_path):
         """Fetching from just outside a loaded segment returns fault=1."""
@@ -406,8 +449,9 @@ class TestICacheFetchResponder:
 
         elf_path = tmp_path / "test.elf"
         # Load 16 bytes at 0x1000-0x100F
-        _create_minimal_elf(elf_path, entry=0x1000,
-                            segments=[(0x1000, b"\x00" * 16)])
+        _create_minimal_elf(
+            elf_path, entry=0x1000, segments=[(0x1000, b"\x00" * 16)]
+        )
         dut = make_testbench()
         dut.load_elf(str(elf_path))
         responses = []
@@ -419,8 +463,12 @@ class TestICacheFetchResponder:
 
         dut.core.icache_resp.method = _cap
         # Fetch from 0x2000 - outside the loaded segment (0x1000-0x100F)
-        req = FetchToICacheReq(icache_req_valid=True, icache_req_vaddr=0x2000,
-                               icache_req_tid=0, icache_req_txn_id=4)
+        req = FetchToICacheReq(
+            icache_req_valid=True,
+            icache_req_vaddr=0x2000,
+            icache_req_tid=0,
+            icache_req_txn_id=4,
+        )
         dut.core.icache_req(req)
         dut.sim_tick()
         my_resp = [r for r in responses if r.icache_resp_txn_id == 4]
@@ -428,9 +476,10 @@ class TestICacheFetchResponder:
             f"Expected 1 response with txn_id=4, got {len(my_resp)} "
             f"(all: {responses})"
         )
-        assert my_resp[0].icache_resp_fault == 1, (
-            f"Expected fault=1 for address outside loaded range, got {my_resp[0].icache_resp_fault}"
-        )
+        # DECISION 1 (2026-08-13): fetch fault uses mcause 12.
+        assert (
+            my_resp[0].icache_resp_fault == 12
+        ), f"Expected fault=12 for address outside loaded range, got {my_resp[0].icache_resp_fault}"
 
 
 class TestDCacheLoadResponder:
@@ -445,7 +494,10 @@ class TestDCacheLoadResponder:
 
     def test_load_req_returns_data_after_tick(self):
         """A load_pa_req returns LoadDCacheResp with data from memory."""
-        from o3.interfaces.lsq_dcache_ifc import LoadToDCacheReq, LoadDCacheResp
+        from o3.interfaces.lsq_dcache_ifc import (
+            LoadDCacheResp,
+            LoadToDCacheReq,
+        )
 
         dut = make_testbench()
         # Pre-load 8 bytes at address 0x2000
@@ -464,13 +516,17 @@ class TestDCacheLoadResponder:
         dut.core.lsq_dcache_load_pa_req(req)
         dut.sim_tick()
         # Verify the response
-        assert len(responses) == 1, f"Expected 1 response, got {len(responses)}"
+        assert (
+            len(responses) == 1
+        ), f"Expected 1 response, got {len(responses)}"
         resp = responses[0]
         assert resp.idx == 3, f"Expected idx=3, got {resp.idx}"
-        assert resp.is_frag1 is False, f"Expected is_frag1=False, got {resp.is_frag1}"
-        assert resp.data == 0xDEADBEEFCAFEBABE, (
-            f"Expected data=0xDEADBEEFCAFEBABE, got {hex(resp.data)}"
-        )
+        assert (
+            resp.is_frag1 is False
+        ), f"Expected is_frag1=False, got {resp.is_frag1}"
+        assert (
+            resp.data == 0xDEADBEEFCAFEBABE
+        ), f"Expected data=0xDEADBEEFCAFEBABE, got {hex(resp.data)}"
         assert resp.fault == 0, f"Expected fault=0, got {resp.fault}"
 
     def test_load_req_4byte_size(self):
@@ -492,9 +548,9 @@ class TestDCacheLoadResponder:
         dut.sim_tick()
         assert len(responses) == 1
         resp = responses[0]
-        assert resp.data == 0x55667788, (
-            f"Expected 0x55667788 (low 4 bytes), got {hex(resp.data)}"
-        )
+        assert (
+            resp.data == 0x55667788
+        ), f"Expected 0x55667788 (low 4 bytes), got {hex(resp.data)}"
 
 
 class TestDCacheStoreResponder:
@@ -522,18 +578,23 @@ class TestDCacheStoreResponder:
 
         dut.core.lsq_dcache_store_resp.method = _cap
         # Drive a store request
-        req = StoreToDCacheReq(phys_addr=0x4000, size=4, data=0xCAFE1234,
-                               idx=7, is_frag1=False)
+        req = StoreToDCacheReq(
+            phys_addr=0x4000, size=4, data=0xCAFE1234, idx=7, is_frag1=False
+        )
         dut.core.lsq_dcache_store_pa_req(req)
         dut.sim_tick()
         # Verify the store response
-        assert len(responses) == 1, f"Expected 1 response, got {len(responses)}"
+        assert (
+            len(responses) == 1
+        ), f"Expected 1 response, got {len(responses)}"
         resp = responses[0]
         assert resp.idx == 7, f"Expected idx=7, got {resp.idx}"
         assert resp.fault == 0, f"Expected fault=0, got {resp.fault}"
         # Verify the data was written to memory
         val = dut.mem_read(0x4000, size=4)
-        assert val == 0xCAFE1234, f"Expected 0xCAFE1234 in memory, got {hex(val)}"
+        assert (
+            val == 0xCAFE1234
+        ), f"Expected 0xCAFE1234 in memory, got {hex(val)}"
 
     def test_store_to_exit_addr_halts_testbench(self):
         """A store to exit_addr sets halted=True and captures exit_code."""
@@ -541,12 +602,15 @@ class TestDCacheStoreResponder:
 
         dut = make_testbench(exit_addr=0x80001000)
         # Drive a store to the exit address with exit code 0
-        req = StoreToDCacheReq(phys_addr=0x80001000, size=4, data=0,
-                               idx=0, is_frag1=False)
+        req = StoreToDCacheReq(
+            phys_addr=0x80001000, size=4, data=0, idx=0, is_frag1=False
+        )
         dut.core.lsq_dcache_store_pa_req(req)
         dut.sim_tick()
         # Verify the testbench halted
-        assert dut.halted is True, "Testbench should halt after store to exit_addr"
+        assert (
+            dut.halted is True
+        ), "Testbench should halt after store to exit_addr"
         assert dut.exit_code == 0, f"Expected exit_code=0, got {dut.exit_code}"
 
     def test_store_to_exit_addr_captures_exit_code(self):
@@ -554,27 +618,33 @@ class TestDCacheStoreResponder:
         from o3.interfaces.lsq_dcache_ifc import StoreToDCacheReq
 
         dut = make_testbench(exit_addr=0x80001000)
-        req = StoreToDCacheReq(phys_addr=0x80001000, size=4, data=42,
-                               idx=0, is_frag1=False)
+        req = StoreToDCacheReq(
+            phys_addr=0x80001000, size=4, data=42, idx=0, is_frag1=False
+        )
         dut.core.lsq_dcache_store_pa_req(req)
         dut.sim_tick()
         assert dut.halted is True
-        assert dut.exit_code == 42, f"Expected exit_code=42, got {dut.exit_code}"
+        assert (
+            dut.exit_code == 42
+        ), f"Expected exit_code=42, got {dut.exit_code}"
 
     def test_store_to_exit_addr_does_not_write_memory(self):
         """A store to exit_addr is suppressed (not written to memory)."""
         from o3.interfaces.lsq_dcache_ifc import StoreToDCacheReq
 
         dut = make_testbench(exit_addr=0x80001000)
-        req = StoreToDCacheReq(phys_addr=0x80001000, size=4, data=0xDEAD,
-                               idx=0, is_frag1=False)
+        req = StoreToDCacheReq(
+            phys_addr=0x80001000, size=4, data=0xDEAD, idx=0, is_frag1=False
+        )
         dut.core.lsq_dcache_store_pa_req(req)
         dut.sim_tick()
         # The exit address page may have been allocated (by the store
         # handler checking the address), but the data should NOT be there.
         # Check that the bytes at exit_addr are 0 (not 0xDEAD).
         val = dut.mem_read(0x80001000, size=4)
-        assert val == 0, f"Store to exit_addr should be suppressed, but got {hex(val)}"
+        assert (
+            val == 0
+        ), f"Store to exit_addr should be suppressed, but got {hex(val)}"
 
     def test_store_to_exit_addr_still_acks_store(self):
         """A store to exit_addr still fires store_resp (ack the store)."""
@@ -589,8 +659,9 @@ class TestDCacheStoreResponder:
             _orig(resp)
 
         dut.core.lsq_dcache_store_resp.method = _cap
-        req = StoreToDCacheReq(phys_addr=0x80001000, size=4, data=0,
-                               idx=0, is_frag1=False)
+        req = StoreToDCacheReq(
+            phys_addr=0x80001000, size=4, data=0, idx=0, is_frag1=False
+        )
         dut.core.lsq_dcache_store_pa_req(req)
         dut.sim_tick()
         assert len(responses) == 1, "Store to exit_addr should still ack"
@@ -609,14 +680,18 @@ class TestELFLoading:
 
     def test_load_elf_populates_memory_from_pt_load_segment(self, tmp_path):
         """load_elf() writes PT_LOAD segment data into memory pages."""
-        from o3_testbench.o3_core_bare_metal_tb_cl import O3CoreBareMetalTbCL
-        from elftools.elf.elffile import ELFFile
         import struct
+
+        from elftools.elf.elffile import ELFFile
+        from o3_testbench.o3_core_bare_metal_tb_cl import O3CoreBareMetalTbCL
 
         # Create a minimal RISC-V 64-bit ELF with one PT_LOAD segment.
         elf_path = tmp_path / "test.elf"
-        _create_minimal_elf(elf_path, entry=0x1000,
-                            segments=[(0x1000, b"\x13\x00\x00\x00" * 4)])
+        _create_minimal_elf(
+            elf_path,
+            entry=0x1000,
+            segments=[(0x1000, b"\x13\x00\x00\x00" * 4)],
+        )
         dut = make_testbench()
         dut.load_elf(str(elf_path))
         # Verify the segment data was loaded
@@ -625,35 +700,45 @@ class TestELFLoading:
 
     def test_load_elf_sets_elf_entry(self, tmp_path):
         """load_elf() sets dut.elf_entry from the ELF header."""
-        from o3_testbench.o3_core_bare_metal_tb_cl import O3CoreBareMetalTbCL
         import struct
 
+        from o3_testbench.o3_core_bare_metal_tb_cl import O3CoreBareMetalTbCL
+
         elf_path = tmp_path / "test.elf"
-        _create_minimal_elf(elf_path, entry=0x8000,
-                            segments=[(0x8000, b"\x00" * 8)])
+        _create_minimal_elf(
+            elf_path, entry=0x8000, segments=[(0x8000, b"\x00" * 8)]
+        )
         dut = make_testbench()
         dut.load_elf(str(elf_path))
-        assert dut.elf_entry == 0x8000, (
-            f"Expected elf_entry=0x8000, got {hex(dut.elf_entry)}"
-        )
+        assert (
+            dut.elf_entry == 0x8000
+        ), f"Expected elf_entry=0x8000, got {hex(dut.elf_entry)}"
 
     def test_load_elf_multiple_segments(self, tmp_path):
         """load_elf() loads multiple PT_LOAD segments."""
-        from o3_testbench.o3_core_bare_metal_tb_cl import O3CoreBareMetalTbCL
         import struct
 
+        from o3_testbench.o3_core_bare_metal_tb_cl import O3CoreBareMetalTbCL
+
         elf_path = tmp_path / "test.elf"
-        _create_minimal_elf(elf_path, entry=0x1000,
-                            segments=[
-                                (0x1000, b"\x01\x02\x03\x04"),
-                                (0x2000, b"\x05\x06\x07\x08"),
-                            ])
+        _create_minimal_elf(
+            elf_path,
+            entry=0x1000,
+            segments=[
+                (0x1000, b"\x01\x02\x03\x04"),
+                (0x2000, b"\x05\x06\x07\x08"),
+            ],
+        )
         dut = make_testbench()
         dut.load_elf(str(elf_path))
         val1 = dut.mem_read(0x1000, size=4)
         val2 = dut.mem_read(0x2000, size=4)
-        assert val1 == 0x04030201, f"Segment 1: expected 0x04030201, got {hex(val1)}"
-        assert val2 == 0x08070605, f"Segment 2: expected 0x08070605, got {hex(val2)}"
+        assert (
+            val1 == 0x04030201
+        ), f"Segment 1: expected 0x04030201, got {hex(val1)}"
+        assert (
+            val2 == 0x08070605
+        ), f"Segment 2: expected 0x08070605, got {hex(val2)}"
 
 
 class TestInitialPC:
@@ -668,9 +753,9 @@ class TestInitialPC:
     def test_cfg_initial_pc_sets_commit_state_pc(self, tmp_path):
         """cfg_initial_pc=0x8000 sets commit._state_pc[0] to 0x8000 after reset."""
         dut = make_testbench(cfg_initial_pc=0x8000)
-        assert dut.core.control.commit._state_pc[0] == 0x8000, (
-            f"Expected _state_pc[0]=0x8000, got {hex(dut.core.control.commit._state_pc[0])}"
-        )
+        assert (
+            dut.core.control.commit._state_pc[0] == 0x8000
+        ), f"Expected _state_pc[0]=0x8000, got {hex(dut.core.control.commit._state_pc[0])}"
 
     def test_cfg_initial_pc_sets_bac_pc(self, tmp_path):
         """cfg_initial_pc=0x9000 sets BAC._state_reg_bacPC[0] to 0x9000 after reset.
@@ -681,9 +766,9 @@ class TestInitialPC:
         state (_state_reg_bacPC) is the canonical post-reset value.
         """
         dut = make_testbench(cfg_initial_pc=0x9000)
-        assert dut.core.frontend.bac._state_reg_bacPC[0] == 0x9000, (
-            f"Expected _state_reg_bacPC[0]=0x9000, got {hex(dut.core.frontend.bac._state_reg_bacPC[0])}"
-        )
+        assert (
+            dut.core.frontend.bac._state_reg_bacPC[0] == 0x9000
+        ), f"Expected _state_reg_bacPC[0]=0x9000, got {hex(dut.core.frontend.bac._state_reg_bacPC[0])}"
 
     def test_get_pc_returns_cfg_initial_pc(self, tmp_path):
         """get_pc(0) returns cfg_initial_pc after reset."""
@@ -708,7 +793,11 @@ class TestVAProbeCoordinator:
 
     def test_va_probe_resp_fires_2_cycles_after_req(self):
         """va_probe_req on cycle N, va_probe_pa on N+1, resp on N+2."""
-        from o3.interfaces.lsq_dcache_ifc import VAProbeReq, VAProbePA, VAProbeResp
+        from o3.interfaces.lsq_dcache_ifc import (
+            VAProbePA,
+            VAProbeReq,
+            VAProbeResp,
+        )
 
         dut = make_testbench()
         # Pre-load memory at an even-cacheline address (0x1000, hit)
@@ -729,17 +818,24 @@ class TestVAProbeCoordinator:
         dut.core.lsq_dcache_va_probe_pa(VAProbePA(tag=0, paddr=0x1000))
         dut.sim_tick()  # N+1 -> N+2
         # Cycle N+2: resp should have fired
-        assert len(responses) == 1, f"Expected 1 response, got {len(responses)}"
+        assert (
+            len(responses) == 1
+        ), f"Expected 1 response, got {len(responses)}"
         resp = responses[0]
         assert resp.tag == 0
-        assert resp.hit is True, f"Expected hit=True (even cacheline), got {resp.hit}"
-        assert resp.data == 0xDEADBEEFCAFEBABE, (
-            f"Expected data=0xDEADBEEFCAFEBABE, got {hex(resp.data)}"
-        )
+        assert (
+            resp.hit is True
+        ), f"Expected hit=True (even cacheline), got {resp.hit}"
+        assert (
+            resp.data == 0xDEADBEEFCAFEBABE
+        ), f"Expected data=0xDEADBEEFCAFEBABE, got {hex(resp.data)}"
 
     def test_va_probe_odd_cacheline_misses(self):
         """paddr on odd cacheline (bit 6 set) -> hit=False."""
-        from o3.interfaces.lsq_dcache_ifc import VAProbeReq, VAProbePA
+        from o3.interfaces.lsq_dcache_ifc import (
+            VAProbePA,
+            VAProbeReq,
+        )
 
         dut = make_testbench()
         dut.mem_write(0x1040, size=8, data=0x1234)  # 0x1040 = odd cacheline
@@ -757,7 +853,9 @@ class TestVAProbeCoordinator:
         dut.sim_tick()
         assert len(responses) == 1
         assert responses[0].tag == 1
-        assert responses[0].hit is False, f"Expected miss (odd cacheline), got hit=True"
+        assert (
+            responses[0].hit is False
+        ), f"Expected miss (odd cacheline), got hit=True"
 
     def test_va_probe_miss_when_no_pa_arrives(self):
         """If va_probe_pa doesn't arrive on N+1, resp fires with hit=False on N+2."""
@@ -776,7 +874,9 @@ class TestVAProbeCoordinator:
         dut.core.lsq_dcache_va_probe_req(VAProbeReq(tag=2, vaddr=0x2000))
         dut.sim_tick()  # N -> N+1 (no pa)
         dut.sim_tick()  # N+1 -> N+2 (resp should fire with miss)
-        assert len(responses) == 1, f"Expected 1 miss response, got {len(responses)}"
+        assert (
+            len(responses) == 1
+        ), f"Expected 1 miss response, got {len(responses)}"
         assert responses[0].tag == 2
         assert responses[0].hit is False, "Expected miss when no PA arrives"
         assert responses[0].data == 0, "Expected data=0 on miss"
@@ -797,8 +897,9 @@ class TestRunElfFactory:
 
         elf_path = tmp_path / "test.elf"
         # Minimal ELF with 4 NOPs - won't store to exit_addr
-        _create_minimal_elf(elf_path, entry=0x1000,
-                            segments=[(0x1000, b"\x00" * 16)])
+        _create_minimal_elf(
+            elf_path, entry=0x1000, segments=[(0x1000, b"\x00" * 16)]
+        )
         with pytest.raises(TimeoutError):
             run_elf(str(elf_path), exit_addr=0x80001000, max_cycles=10)
 
@@ -813,8 +914,10 @@ class TestRunElfFactory:
         # This test is a placeholder - real end-to-end testing requires
         # a RISC-V cross-compiler to build test programs. The function
         # signature and timeout behavior are verified in the timeout test.
-        from o3_testbench.o3_core_bare_metal_tb_cl import run_elf
         import inspect
+
+        from o3_testbench.o3_core_bare_metal_tb_cl import run_elf
+
         sig = inspect.signature(run_elf)
         assert "elf_path" in sig.parameters
         assert "exit_addr" in sig.parameters
@@ -824,6 +927,7 @@ class TestRunElfFactory:
 # ---------------------------------------------------------------------------
 # Helper: create a minimal RISC-V 64-bit ELF file with PT_LOAD segments.
 # ---------------------------------------------------------------------------
+
 
 def _create_minimal_elf(path, entry, segments):
     """Create a minimal RISC-V 64-bit little-endian ELF file with PT_LOAD.
@@ -862,41 +966,47 @@ def _create_minimal_elf(path, entry, segments):
         offset = data_start + len(seg_data)
         phdrs += struct.pack(
             "<IIQQQQQQ",
-            PT_LOAD,       # p_type
-            0x7,           # p_flags (RWX)
-            offset,        # p_offset
-            vaddr,         # p_vaddr
-            vaddr,         # p_paddr
-            len(data),     # p_filesz
-            len(data),     # p_memsz
-            0x1000,        # p_align
+            PT_LOAD,  # p_type
+            0x7,  # p_flags (RWX)
+            offset,  # p_offset
+            vaddr,  # p_vaddr
+            vaddr,  # p_paddr
+            len(data),  # p_filesz
+            len(data),  # p_memsz
+            0x1000,  # p_align
         )
         seg_data += data
 
     # ELF header
-    e_ident = b"\x7fELF" + bytes([
-        ELFCLASS64,    # EI_CLASS
-        ELFDATA2LSB,   # EI_DATA
-        1,             # EI_VERSION
-        0,             # EI_OSABI
-        0,             # EI_ABIVERSION
-    ]) + b"\x00" * 7   # EI_PAD
+    e_ident = (
+        b"\x7fELF"
+        + bytes(
+            [
+                ELFCLASS64,  # EI_CLASS
+                ELFDATA2LSB,  # EI_DATA
+                1,  # EI_VERSION
+                0,  # EI_OSABI
+                0,  # EI_ABIVERSION
+            ]
+        )
+        + b"\x00" * 7
+    )  # EI_PAD
 
     ehdr = e_ident + struct.pack(
         "<HHIQQQIHHHHHH",
-        ET_EXEC,       # e_type
-        EM_RISCV,      # e_machine
-        1,             # e_version
-        entry,         # e_entry
-        ehdr_size,     # e_phoff (program headers right after ELF header)
-        0,             # e_shoff (no section headers)
-        0,             # e_flags
-        ehdr_size,     # e_ehsize
-        phdr_size,     # e_phentsize
-        num_segs,      # e_phnum
-        0,             # e_shentsize
-        0,             # e_shnum
-        0,             # e_shstrndx
+        ET_EXEC,  # e_type
+        EM_RISCV,  # e_machine
+        1,  # e_version
+        entry,  # e_entry
+        ehdr_size,  # e_phoff (program headers right after ELF header)
+        0,  # e_shoff (no section headers)
+        0,  # e_flags
+        ehdr_size,  # e_ehsize
+        phdr_size,  # e_phentsize
+        num_segs,  # e_phnum
+        0,  # e_shentsize
+        0,  # e_shnum
+        0,  # e_shstrndx
     )
 
     # Pad between headers and data
@@ -907,9 +1017,3 @@ def _create_minimal_elf(path, entry, segments):
         f.write(phdrs)
         f.write(b"\x00" * padding)
         f.write(seg_data)
-
-
-
-
-
-

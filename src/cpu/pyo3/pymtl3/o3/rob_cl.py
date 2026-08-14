@@ -1712,10 +1712,7 @@ class ROBCL(Component):
                         # can_commit entries that became can_commit in the same
                         # cycle via the WB update (intra-@update_ff race),
                         # silently discarding them with no commit accounting.
-                        if (
-                            retire_req.squashed_only
-                            and not entry.is_squashed
-                        ):
+                        if retire_req.squashed_only and not entry.is_squashed:
                             break
                         if max_e > 0:
                             rhead = (rhead + 1) % max_e
@@ -2017,3 +2014,20 @@ class ROBCL(Component):
         entry.is_executed = set_executed
         entry.can_commit = set_can_commit
         entry.fault = FaultInfo()
+        # DECISION 1 (2026-08-13): a fetch translation fault (fd_inst_fault
+        # routed through decode → rename as ri_inst_fault) is known at ROB
+        # insert — there is nothing to execute (the instruction never
+        # fetched).  Set the fault here so Commit traps on the faulting head
+        # (mcause = ri_inst_fault, mtval = ri_inst_fault_addr).  Normal
+        # instructions have ri_inst_fault == 0 and WriteBack overwrites
+        # entry.fault on execution faults — this path is inert for them.
+        _ri_fault = inst.get("ri_inst_fault", inst.get("fault", 0))
+        if _ri_fault:
+            entry.fault = FaultInfo(
+                fault_valid=True,
+                fault_code=_ri_fault,
+                fault_addr=inst.get(
+                    "ri_inst_fault_addr", inst.get("fault_addr", 0)
+                )
+                or entry.pc,
+            )

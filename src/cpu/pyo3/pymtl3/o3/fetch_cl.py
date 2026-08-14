@@ -532,6 +532,10 @@ class FetchCL(Component):
         # misa.C (IALIGN). Wired at O3Core to IEW's CSRFile.read; left
         # unwired in Fetch/FrontEnd block tests (guarded — defaults to C set).
         s.csr_read = CallerIfcCL()
+        # DECISION 1 (2026-08-13): per-request VM context for the TB I-Cache
+        # responder (Sv39 fetch walker).  Read at request-emit time; MPRV/MPP
+        # do NOT apply to fetch (F5) so the context carries cur_priv only.
+        s.csr_vm_read = CallerIfcCL()
 
         # ===================================================================
         # Local dispatch helpers (R32: local wrappers for interface calls)
@@ -1184,11 +1188,42 @@ class FetchCL(Component):
             # Buffer I-cache request for @update_once dispatch
             # (Fetch Block Spec Section 3.3.17)
             if resp.pt_icache_req_valid:
-                s._next_caller_icache_req = FetchToICacheReq(
-                    icache_req_valid=True,
-                    icache_req_vaddr=resp.pt_icache_req_vaddr,
-                    icache_req_tid=tid,
-                )
+                # DECISION 1: read the committed VM context at request-emit
+                # time and carry it on the I-Cache request so the TB responder
+                # can run the Sv39 fetch walker.  MPRV/MPP do NOT apply to
+                # fetch (F5).  The guarded default keeps unwired Fetch/
+                # FrontEnd block tests on the identity path.
+                _vctx = None
+                if (
+                    s.csr_vm_read.rdy.method is not None
+                    and s.csr_vm_read.rdy()
+                ):
+                    try:
+                        _vctx = s.csr_vm_read(tid)
+                    except Exception:
+                        _vctx = None
+                if _vctx is not None:
+                    s._next_caller_icache_req = FetchToICacheReq(
+                        icache_req_valid=True,
+                        icache_req_vaddr=resp.pt_icache_req_vaddr,
+                        icache_req_tid=tid,
+                        icache_req_cur_priv=_vctx.cur_priv,
+                        icache_req_satp=_vctx.satp,
+                        icache_req_mxr=_vctx.mxr,
+                        icache_req_sum=_vctx.sum,
+                        icache_req_v=_vctx.v,
+                        icache_req_force_virt=_vctx.force_virt,
+                        icache_req_vsatp=_vctx.vsatp,
+                        icache_req_hgatp=_vctx.hgatp,
+                        icache_req_hade_m=_vctx.hade_m,
+                        icache_req_hade_h=_vctx.hade_h,
+                    )
+                else:
+                    s._next_caller_icache_req = FetchToICacheReq(
+                        icache_req_valid=True,
+                        icache_req_vaddr=resp.pt_icache_req_vaddr,
+                        icache_req_tid=tid,
+                    )
                 s._next_caller_icache_req_valid = True
 
             # Buffer BAC resteer request for @update_once dispatch

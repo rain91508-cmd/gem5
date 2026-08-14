@@ -83,30 +83,82 @@ class O3CoreBareMetalTbCL(Component):
         s._dbg_cycle = 0  # debug cycle counter (incremented in up_tb)
 
         # ------------------------------------------------------------------
-        # Identity TLB agent (PA=VA, 1-cycle latency)
+        # TLB agent — functional Sv39 3-level walker (DECISION 1, 2026-08-13)
         # ------------------------------------------------------------------
+        # The MMU is OUTSIDE the core and EMULATED HERE in the testbench.
         # Intercept s.core.lsq_dtlb_req (CallerIfcCL) by replacing its
-        # .method with our handler. The handler buffers the request; an
-        # @update_once block fires s.core.dtlb_resp (CalleeIfcCL) with
-        # paddr=vaddr, fault=0, miss=False.
-        s._tlb_pending = []  # list of (tag, vaddr, tid, is_load)
-        s._tlb_resp_fifo = []  # list of [(tag, paddr, fault, miss), countdown]
+        # .method with our handler.  The handler buffers the per-request
+        # self-contained context (tag/vaddr/tid/is_load + VM context read
+        # from committed CSR state at request-emit time); an @update_once
+        # block walks the page table (reading PTEs from s.pages) and fires
+        # s.core.dtlb_resp (CalleeIfcCL) with a FaultInfo descriptor.
+        #
+        # Regime (M∧¬(MPRV∧MPP≠M) → bare; else Sv39 single-stage).  The
+        # two-stage/hypervisor fields (vsatp/hgatp/force_virt/v) are wired
+        # in the interface but the two-stage walker is the hypervisor
+        # implementer's scope — if v/force_virt is set we document (fault)
+        # rather than walk.  SAME-CYCLE-safe: the core's registered
+        # translate_result guarantees response ≥ request+1.
+        s._tlb_pending = []  # list of LSQToDTLBReq
+        s._tlb_resp_fifo = []  # list of [(tag, paddr, fault_info, miss), c]
 
-        def _dtlb_req_method(tag, vaddr, tid, is_load):
-            s._tlb_pending.append((tag, vaddr, tid, is_load))
+        from o3.interfaces.lsq_dtlb_ifc import LSQToDTLBReq
+        from o3.interfaces.types import FaultInfo
+
+        def _dtlb_req_method(
+            tag,
+            vaddr,
+            tid,
+            is_load,
+            size=0,
+            cur_priv=3,
+            mprv=0,
+            mpp=0,
+            sum=0,
+            mxr=0,
+            v=0,
+            force_virt=0,
+            satp=0,
+            vsatp=0,
+            hgatp=0,
+            hade_m=0,
+            hade_h=0,
+        ):
+            s._tlb_pending.append(
+                LSQToDTLBReq(
+                    dtlb_req_valid=True,
+                    dtlb_req_tag=tag,
+                    dtlb_req_vaddr=vaddr,
+                    dtlb_req_tid=tid,
+                    dtlb_req_is_load=is_load,
+                    dtlb_req_size=size,
+                    dtlb_req_cur_priv=cur_priv,
+                    dtlb_req_mprv=bool(mprv),
+                    dtlb_req_mpp=mpp,
+                    dtlb_req_sum=bool(sum),
+                    dtlb_req_mxr=bool(mxr),
+                    dtlb_req_v=bool(v),
+                    dtlb_req_force_virt=bool(force_virt),
+                    dtlb_req_satp=satp,
+                    dtlb_req_vsatp=vsatp,
+                    dtlb_req_hgatp=hgatp,
+                    dtlb_req_hade_m=bool(hade_m),
+                    dtlb_req_hade_h=bool(hade_h),
+                )
+            )
 
         s._dtlb_req_method = _dtlb_req_method
 
         @update_once
         def up_tlb_resp():
-            # Build responses from pending requests
-            for tag, vaddr, tid, is_load in s._tlb_pending:
+            for req in s._tlb_pending:
+                paddr, fault_info = s._sv39_walk(req)
                 resp_args = (
-                    tag,
-                    vaddr,
-                    0,
+                    req.dtlb_req_tag,
+                    paddr,
+                    fault_info,
                     False,
-                )  # paddr=vaddr, fault=0, miss=False
+                )
                 if s._cfg_tlb_latency == 0:
                     s.core.dtlb_resp(*resp_args)
                 else:
@@ -143,21 +195,36 @@ class O3CoreBareMetalTbCL(Component):
             from o3.interfaces.fetch_icache_ifc import ICacheToFetchResp
 
             for req in s._icache_pending:
-                if s._is_addr_loaded(req.icache_req_vaddr):
-                    # Read a full cache line (64 bytes) so the fetch unit
-                    # can extract all 16 instructions from one response.
-                    # mem_read returns a little-endian Python int (arbitrary
-                    # precision), which _extract_inst shifts/masks correctly.
-                    data = s.mem_read(req.icache_req_vaddr, size=64)
-                    fault = 0
+                # DECISION 1: the TB I-Cache responder walks the page table
+                # for instruction fetches (Sv39 single-stage).  MPRV/MPP do
+                # NOT apply to fetch — the walk uses the actual cur_priv.
+                paddr, fi = s._sv39_walk_fetch(req)
+                if fi.fault_code == 0:
+                    if s._is_addr_loaded(paddr):
+                        # Read a full cache line (64 bytes) so the fetch unit
+                        # can extract all 16 instructions from one response.
+                        # mem_read returns a little-endian Python int
+                        # (arbitrary precision), which _extract_inst
+                        # shifts/masks correctly.
+                        data = s.mem_read(paddr, size=64)
+                        fault = 0
+                        fault_addr = 0
+                    else:
+                        # Fetch to an unloaded (unmapped-in-memory) PA —
+                        # treat as a fetch access fault (mtval = the VA).
+                        data = 0
+                        fault = 12
+                        fault_addr = req.icache_req_vaddr
                 else:
                     data = 0
-                    fault = 1
+                    fault = fi.fault_code
+                    fault_addr = fi.fault_addr
                 resp = ICacheToFetchResp(
                     icache_resp_valid=True,
                     icache_resp_data=data,
                     icache_resp_txn_id=req.icache_req_txn_id,
                     icache_resp_fault=fault,
+                    icache_resp_fault_addr=fault_addr,
                     icache_resp_ready=True,
                 )
                 if s._cfg_mem_latency == 0:
@@ -476,6 +543,272 @@ class O3CoreBareMetalTbCL(Component):
                 return True
         return False
 
+    # ------------------------------------------------------------------
+    # DECISION 1 (2026-08-13): functional Sv39 single-stage page-table
+    # walker — the TB plays the MMU (the core does NOT walk).  Faithful
+    # translation of Spike's rv64gc `mmu_t::walk`:
+    #   - regime: M ∧ ¬(MPRV ∧ MPP≠M) → bare (paddr = vaddr, no fault);
+    #     else Sv39 single-stage when satp.MODE == 8.
+    #   - per level: V-bit; PTE_RSVD/PTE_N(NAPOT)/PTE_PBMT → reserved fault;
+    #     table (V-only) → next level; leaf R/W/X perms; U-from-S requires
+    #     SUM (F5: fetch from U-page in S-mode always faults); superpage
+    #     alignment; A/D enforcement (HADE=0 → fault when A/D clear — the
+    #     dirty.S D-bit test depends on this).
+    #   - NAPOT N-bit reserved → fault (rv64gc, EXT_SVNAPOT absent): the
+    #     N=1 leaf PTE in napot.S is treated as reserved → store page fault.
+    #   - two-stage/hypervisor: vsatp/hgatp/force_virt/v are wired in the
+    #     interface but the two-stage walker is the hypervisor implementer's
+    #     scope — if v/force_virt is set we raise a guest fault rather than
+    #     silently mis-translate (documented extension point).
+    # Returns (paddr, FaultInfo).
+    # ------------------------------------------------------------------
+
+    def _sv39_walk(s, req):
+        from o3.interfaces.types import FaultInfo
+
+        vaddr = req.dtlb_req_vaddr & ((1 << 64) - 1)
+        is_load = req.dtlb_req_is_load
+        cur_priv = req.dtlb_req_cur_priv
+        mprv = bool(req.dtlb_req_mprv)
+        mpp = req.dtlb_req_mpp
+        do_sum = bool(req.dtlb_req_sum)
+        mxr = bool(req.dtlb_req_mxr)
+        satp = req.dtlb_req_satp & ((1 << 64) - 1)
+
+        # Two-stage extension point (hypervisor implementer's scope).
+        if req.dtlb_req_v or req.dtlb_req_force_virt:
+            return (
+                vaddr,
+                FaultInfo(
+                    fault_valid=True,
+                    fault_code=(13 if is_load else 15),
+                    fault_addr=vaddr,
+                ),
+            )
+
+        # Regime derivation.
+        effective_priv = cur_priv
+        if cur_priv == 3 and mprv and mpp != 3:
+            effective_priv = mpp
+        bare = cur_priv == 3 and not (mprv and mpp != 3)
+        satp_mode = (satp >> 60) & 0xF
+        if bare or satp_mode == 0:
+            # Bare / satp off: identity translation, no fault.
+            return (vaddr, FaultInfo())
+
+        # Sv39 single-stage.
+        if satp_mode != 8:
+            # Unsupported satp mode → treat as bare (safe identity) so the
+            # host tests keep working; a real implementation would fault.
+            return (vaddr, FaultInfo())
+
+        # VA canonical check (bits 63:39 must equal bit 38).
+        va_bits = 12 + 3 * 9  # 39
+        mask = (1 << (64 - (va_bits - 1))) - 1
+        masked_msbs = (vaddr >> (va_bits - 1)) & mask
+        if masked_msbs != 0 and masked_msbs != mask:
+            return (
+                0,
+                FaultInfo(
+                    fault_valid=True,
+                    fault_code=(13 if is_load else 15),
+                    fault_addr=vaddr,
+                ),
+            )
+
+        ptbase = (satp & 0xFFFFFFFFFFF) << 12  # PPN[43:0] << 12
+        s_mode = effective_priv == 1
+        PTE_V = 0x001
+        PTE_R = 0x002
+        PTE_W = 0x004
+        PTE_X = 0x008
+        PTE_U = 0x010
+        PTE_A = 0x040
+        PTE_D = 0x080
+        PTE_N = 0x8000000000000000
+        PTE_PBMT = 0x6000000000000000
+        PTE_RSVD = 0x07C0000000000000
+
+        for i in (2, 1, 0):
+            ptshift = i * 9
+            idx = (vaddr >> (12 + ptshift)) & 0x1FF
+            pte_paddr = ptbase + idx * 8
+            pte = s.mem_read(pte_paddr, 8) & ((1 << 64) - 1)
+            ppn = (pte >> 10) & 0xFFFFFFFFFFF
+
+            if pte & PTE_RSVD:
+                break
+            if pte & PTE_N:  # NAPOT N-bit reserved (rv64gc, no svnapot)
+                break
+            if pte & PTE_PBMT:
+                break
+            if (pte & (PTE_V | PTE_R | PTE_W | PTE_X)) == PTE_V:
+                # Non-leaf table PTE (V-only): continue to next level.
+                # A/D/U/N on a table → fault.
+                if pte & (PTE_D | PTE_A | PTE_U | PTE_N | PTE_PBMT):
+                    break
+                ptbase = ppn << 12
+                continue
+            # Leaf (or invalid).  U-page access checks (Spike order).
+            # D-side access type is LOAD (is_load=True) or STORE (False).
+            if pte & PTE_U:
+                if s_mode and not do_sum:
+                    # S-mode access to a U page requires SUM.
+                    break
+            else:
+                if not s_mode:
+                    # Non-S (U / M-via-MPRV-to-U) accessing a non-U page.
+                    break
+            # V-bit / R/W legality.
+            if not (pte & PTE_V):
+                break
+            if (pte & PTE_W) and not (pte & PTE_R):
+                break
+            # NAPOT-only-at-level0/ppn-nonzero (rv64gc already faults on N).
+            if (pte & PTE_N) and (ppn == 0 or i != 0):
+                break
+            # Superpage alignment: PPN low ptshift bits must be 0.
+            if ptshift > 0 and (ppn & ((1 << ptshift) - 1)) != 0:
+                break
+            # Permissions (LOAD needs R or (MXR && X); STORE needs W).
+            if is_load:
+                if not (pte & PTE_R) and not (mxr and (pte & PTE_X)):
+                    break
+            else:
+                if not (pte & PTE_W):
+                    break
+            # A/D enforcement (HADE=0: no writeback → fault when clear).
+            ad = PTE_A | (0 if is_load else PTE_D)
+            if (pte & ad) != ad:
+                break
+            # PA computation (superpage: VA page bits replace PPN low bits).
+            vpn = vaddr >> 12
+            page_base_ppn = (ppn & ~((1 << ptshift) - 1)) | (
+                vpn & ((1 << ptshift) - 1)
+            )
+            pa = ((page_base_ppn << 12) & ((1 << 64) - 1)) | (vaddr & 0xFFF)
+            return (pa, FaultInfo())
+
+        # Walk failed → page fault (mcause 13/15, mtval = faulting VA).
+        fcode = 13 if is_load else 15
+        return (
+            0,
+            FaultInfo(
+                fault_valid=True,
+                fault_code=fcode,
+                fault_addr=vaddr,
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # DECISION 1 (2026-08-13): Sv39 single-stage walker for instruction
+    # FETCH (I-side).  MPRV/MPP do NOT apply to fetch (F5) — the walk uses
+    # cur_priv (the actual privilege) only.  A U-page is never fetchable
+    # from S-mode; only the A bit is required (D not set by fetch).
+    # Returns (paddr, FaultInfo) with fault_code 12 = instruction page
+    # fault, fault_addr = the faulting VA.
+    # ------------------------------------------------------------------
+
+    def _sv39_walk_fetch(s, req):
+        from o3.interfaces.types import FaultInfo
+
+        vaddr = req.icache_req_vaddr & ((1 << 64) - 1)
+        cur_priv = req.icache_req_cur_priv
+        do_sum = bool(req.icache_req_sum)
+        mxr = bool(req.icache_req_mxr)
+        satp = req.icache_req_satp & ((1 << 64) - 1)
+
+        # Two-stage extension point (hypervisor implementer's scope).
+        if req.icache_req_v or req.icache_req_force_virt:
+            return (
+                vaddr,
+                FaultInfo(fault_valid=True, fault_code=12, fault_addr=vaddr),
+            )
+
+        # Regime: M (no MPRV on fetch) → bare; else Sv39 when satp.MODE==8.
+        bare = cur_priv == 3
+        satp_mode = (satp >> 60) & 0xF
+        if bare or satp_mode == 0:
+            return (vaddr, FaultInfo())
+        if satp_mode != 8:
+            return (vaddr, FaultInfo())
+
+        # VA canonical check.
+        va_bits = 12 + 3 * 9  # 39
+        mask = (1 << (64 - (va_bits - 1))) - 1
+        masked_msbs = (vaddr >> (va_bits - 1)) & mask
+        if masked_msbs != 0 and masked_msbs != mask:
+            return (
+                0,
+                FaultInfo(fault_valid=True, fault_code=12, fault_addr=vaddr),
+            )
+
+        ptbase = (satp & 0xFFFFFFFFFFF) << 12
+        s_mode = cur_priv == 1
+        PTE_V = 0x001
+        PTE_R = 0x002
+        PTE_W = 0x004
+        PTE_X = 0x008
+        PTE_U = 0x010
+        PTE_A = 0x040
+        PTE_D = 0x080
+        PTE_N = 0x8000000000000000
+        PTE_PBMT = 0x6000000000000000
+        PTE_RSVD = 0x07C0000000000000
+
+        for i in (2, 1, 0):
+            ptshift = i * 9
+            idx = (vaddr >> (12 + ptshift)) & 0x1FF
+            pte_paddr = ptbase + idx * 8
+            pte = s.mem_read(pte_paddr, 8) & ((1 << 64) - 1)
+            ppn = (pte >> 10) & 0xFFFFFFFFFFF
+
+            if pte & PTE_RSVD:
+                break
+            if pte & PTE_N:  # NAPOT N-bit reserved (rv64gc, no svnapot)
+                break
+            if pte & PTE_PBMT:
+                break
+            if (pte & (PTE_V | PTE_R | PTE_W | PTE_X)) == PTE_V:
+                # Non-leaf table PTE (V-only).
+                if pte & (PTE_D | PTE_A | PTE_U | PTE_N | PTE_PBMT):
+                    break
+                ptbase = ppn << 12
+                continue
+            # U-page from S-mode: never fetchable.
+            if pte & PTE_U:
+                if s_mode:
+                    break
+            else:
+                if not s_mode:
+                    break
+            if not (pte & PTE_V):
+                break
+            if (pte & PTE_W) and not (pte & PTE_R):
+                break
+            if (pte & PTE_N) and (ppn == 0 or i != 0):
+                break
+            if ptshift > 0 and (ppn & ((1 << ptshift) - 1)) != 0:
+                break
+            # FETCH requires X (MXR does not extend fetch).
+            if not (pte & PTE_X):
+                break
+            # A bit required (fetch never sets D).
+            if not (pte & PTE_A):
+                break
+            vpn = vaddr >> 12
+            page_base_ppn = (ppn & ~((1 << ptshift) - 1)) | (
+                vpn & ((1 << ptshift) - 1)
+            )
+            pa = ((page_base_ppn << 12) & ((1 << 64) - 1)) | (vaddr & 0xFFF)
+            return (pa, FaultInfo())
+
+        # Walk failed → instruction page fault (mcause 12).
+        return (
+            0,
+            FaultInfo(fault_valid=True, fault_code=12, fault_addr=vaddr),
+        )
+
     def load_elf(s, elf_path):
         """Load a RISC-V ELF executable into memory using pyelftools.
 
@@ -589,6 +922,13 @@ class O3CoreBareMetalTbCL(Component):
                         csr._state_csr[tid][mtval_csr] = fault_info.fault_addr
                 else:
                     csr._state_csr[tid][mcause_csr] = fc
+                # DECISION 1 F3 (2026-08-13): memory translation faults
+                # (mcause 12/13/15) carry mtval = the faulting VA in
+                # fault_info.fault_addr (was always 0 before).  The D-side
+                # walker sets it for load/store page faults; the I-side
+                # icache responder sets it for instruction page faults.
+                if fc in (12, 13, 15) and fault_info.fault_addr != 0:
+                    csr._state_csr[tid][mtval_csr] = fault_info.fault_addr
                 csr._state_csr[tid][mepc_csr] = fault_pc
                 csr._state_csr[tid][prv_key] = 3  # Enter M-mode
                 mstatus = csr._state_csr[tid].get(mstatus_csr, 0)

@@ -58,6 +58,10 @@ class DynInstFetchDecode:
     fd_inst_is_uncond: bool = False
     fd_inst_branch_type: int = 0
     fd_inst_fault: int = 0
+    # DECISION 1 (2026-08-13): faulting VA for a fetch translation fault
+    # (mcause 12) so mtval is no longer 0 (F3).  Carried with fd_inst_fault
+    # through Decode → Rename → ROB insert (entry.fault at insert).
+    fd_inst_fault_addr: int = 0
     fd_inst_fetch_tick: int = 0
     fd_inst_size: int = 0
     fd_inst_squashed: bool = False
@@ -98,6 +102,7 @@ class DynInstFetchDecode:
             "fd_inst_is_uncond": bool(self.fd_inst_is_uncond),
             "fd_inst_branch_type": self.fd_inst_branch_type & 0x7,
             "fd_inst_fault": self.fd_inst_fault,
+            "fd_inst_fault_addr": _u64(self.fd_inst_fault_addr),
             "fd_inst_fetch_tick": _u48(self.fd_inst_fetch_tick),
             "fd_inst_size": self.fd_inst_size & 0xFF,
             "fd_inst_squashed": bool(self.fd_inst_squashed),
@@ -147,6 +152,7 @@ class DynInstFetchDecode:
             fd_inst_is_uncond=d.get("fd_inst_is_uncond", False),
             fd_inst_branch_type=d.get("fd_inst_branch_type", 0),
             fd_inst_fault=d.get("fd_inst_fault", 0),
+            fd_inst_fault_addr=d.get("fd_inst_fault_addr", 0),
             fd_inst_fetch_tick=d.get("fd_inst_fetch_tick", 0),
             fd_inst_size=d.get("fd_inst_size", 0),
             fd_inst_squashed=d.get("fd_inst_squashed", False),

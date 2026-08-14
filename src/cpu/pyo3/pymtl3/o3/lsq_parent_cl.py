@@ -49,6 +49,10 @@ from .interfaces.lsq_dcache_ifc import (
     StoreDCacheResp,
     VAProbeResp,
 )
+from .interfaces.types import (
+    FaultInfo,
+    as_fault_info,
+)
 from .lq_core_cl import LQCoreCL
 from .params import O3Params as P
 from .sq_store_cl import SQStoreCL
@@ -556,7 +560,8 @@ class LSQParentCL(Component):
         s.pending_translate_result = False
         s.pending_translate_result_tag = 0
         s.pending_translate_result_paddr = 0
-        s.pending_translate_result_fault = 0
+        # DECISION 1: FaultInfo descriptor (mcause/mtval/...)
+        s.pending_translate_result_fault = FaultInfo()
         s.pending_translate_result_processed = False
         # ADR 0033 §12 Q15: L1 hit/miss info propagated from DTLBProbeCL's
         # VA probe response. l1_hit=False triggers fu_nack to undo the
@@ -1033,11 +1038,13 @@ class LSQParentCL(Component):
         # //= s.translate_result), but the CALLEE ports on dtlb_probe (dtlb_resp,
         # dcache_va_probe_resp) need parent-level CalleeIfcCLs that forward to them.
         def _translate_result_method():
+            # DECISION 1: fault is a FaultInfo descriptor (legacy ints from
+            # block tests normalized via as_fault_info).
             def method(tag, paddr, fault, l1_hit, l1_data):
                 s.pending_translate_result = True
                 s.pending_translate_result_tag = tag
                 s.pending_translate_result_paddr = paddr
-                s.pending_translate_result_fault = fault
+                s.pending_translate_result_fault = as_fault_info(fault)
                 s.pending_translate_result_l1_hit = l1_hit
                 s.pending_translate_result_processed = False
 
@@ -1761,14 +1768,25 @@ class LSQParentCL(Component):
                         # fault, skip D-Cache access.
                         # Bug 5: fire LSQExecuteRespBundle (not 3 positional args).
                         # is_async=False: translation fault is combinational.
+                        # DECISION 1 F3: fault_val is a FaultInfo descriptor —
+                        # carry it so mtval = faulting VA reaches the trap.
+                        _fi = (
+                            fault_val
+                            if isinstance(fault_val, FaultInfo)
+                            else FaultInfo(
+                                fault_valid=(fault_val != 0),
+                                fault_code=fault_val or 0,
+                            )
+                        )
                         s.lsq_execute_resp(
                             LSQExecuteRespBundle.create_load(
                                 entry["seqnum"],
                                 entry["tid"],
                                 0,
-                                fault_val,
+                                _fi.fault_code,
                                 entry["dest_phys_reg"],
                                 is_async=False,
+                                fault_info=_fi,
                             )
                         )
                         # ADR 0033 §9: Translation fault LDA completion — fire
@@ -2046,7 +2064,7 @@ class LSQParentCL(Component):
                 s.pending_translate_result = False
                 s.pending_translate_result_tag = 0
                 s.pending_translate_result_paddr = 0
-                s.pending_translate_result_fault = 0
+                s.pending_translate_result_fault = FaultInfo()
                 s.pending_translate_result_processed = False
                 s.pending_squash = False
                 s.pending_squash_num = 0

@@ -29,6 +29,8 @@ from typing import (
 if TYPE_CHECKING:
     from .iq_issue_ifc import MemUopType
 
+from .types import FaultInfo
+
 
 @dataclass
 class FUDestResult:
@@ -184,6 +186,11 @@ class FUCompleteBundle:
     actual_target: int = 0
     inst_list_idx: int = 0
     decr_wb_outstanding: bool = False
+    # DECISION 1 (2026-08-13): full fault descriptor for memory faults
+    # (mcause/mtval/mtval2/mtinst).  The LSQ path populates it from the
+    # translate_result fault descriptor; FUPool leaves it empty and WriteBack
+    # falls back to fault_type/actual_target for non-memory faults.
+    fault_info: "FaultInfo" = field(default_factory=FaultInfo)
     # ADR 0030: Mem micro-op routing info for FUPool->LSQ direct eff_addr.
     # Copied from FUOperandReq by FUPool at compute-latch time. Used by
     # up_fire_completions to fire fu_complete_lsq_load/store.
@@ -220,6 +227,7 @@ class FUCompleteBundle:
             "sq_idx": int(self.sq_idx),
             "wbinfo": self.wbinfo.to_dict(),
             "fp_flags": int(self.fp_flags),
+            "fault_info": self.fault_info.to_dict(),
         }
 
     @classmethod
@@ -247,6 +255,7 @@ class FUCompleteBundle:
             sq_idx=d.get("sq_idx", -1),
             wbinfo=WBInfo.from_dict(d.get("wbinfo", {})),
             fp_flags=d.get("fp_flags", 0),
+            fault_info=FaultInfo.from_dict(d.get("fault_info", {})),
         )
 
 
@@ -291,6 +300,11 @@ class LSQExecuteRespBundle:
     tid: int = 0
     result: int = 0
     fault: int = 0
+    # DECISION 1 (2026-08-13): full fault descriptor (mcause/mtval/...)
+    # for translation faults.  Carries fault_addr so mtval is no longer 0
+    # (F3) and fault_code for the trap mcause.  WriteBack uses this when
+    # fault_valid; falls back to fault_type/actual_target otherwise.
+    fault_info: "FaultInfo" = field(default_factory=FaultInfo)
     is_sc: bool = False
     is_async: bool = False
     squashed: bool = False
@@ -310,6 +324,7 @@ class LSQExecuteRespBundle:
             "tid": int(self.tid),
             "result": int(self.result),
             "fault": int(self.fault),
+            "fault_info": self.fault_info.to_dict(),
             "is_sc": bool(self.is_sc),
             "is_async": bool(self.is_async),
             "squashed": bool(self.squashed),
@@ -327,6 +342,7 @@ class LSQExecuteRespBundle:
             tid=d.get("tid", 0),
             result=d.get("result", 0),
             fault=d.get("fault", 0),
+            fault_info=FaultInfo.from_dict(d.get("fault_info", {})),
             is_sc=d.get("is_sc", False),
             is_async=d.get("is_async", False),
             squashed=d.get("squashed", False),
@@ -346,6 +362,7 @@ class LSQExecuteRespBundle:
             dest_count=self.dest_count,
             fault_detect=(self.fault != 0),
             fault_type=self.fault,
+            fault_info=self.fault_info,
             wbinfo=self.wbinfo,
             decr_wb_outstanding=False,  # LSQ always sets 0 per spec
         )
@@ -379,6 +396,7 @@ class LSQExecuteRespBundle:
         is_sc=False,
         cluster_id=0,
         iq_local_id=0,
+        fault_info=None,
     ):
         """Factory for load/AMO execute responses (dest_count=1).
 
@@ -399,6 +417,9 @@ class LSQExecuteRespBundle:
             tid:            Thread ID
             result:         Load data (0 for squashed/predicated bypass)
             fault:          Fault code (0 = NoFault)
+            fault_info:     DECISION 1 — full FaultInfo descriptor for a
+                            translation fault (fault_addr = faulting VA so
+                            mtval is no longer 0, F3)
             dest_phys_reg:  Physical register flat index for the destination
             squashed:       True for squashed-bypass / predicated-false path
             is_async:       True for D-Cache response (latency);
@@ -413,6 +434,7 @@ class LSQExecuteRespBundle:
             tid=tid,
             result=result,
             fault=fault,
+            fault_info=fault_info if fault_info is not None else FaultInfo(),
             is_sc=is_sc,
             is_async=is_async,
             squashed=squashed,
@@ -436,6 +458,30 @@ class LSQExecuteRespBundle:
             seqnum=seqnum,
             tid=tid,
             squashed=squashed,
+            dest_count=0,
+            wbinfo=WBInfo(),
+        )
+
+    @classmethod
+    def create_store_fault(cls, seqnum, tid, fault_info):
+        """Factory for store translation-fault responses (dest_count=0).
+
+        DECISION 1 F2 (2026-08-13): store translation faults were silently
+        dropped — the SQ marked the faulted store completed/committed with
+        no fault bundle, so the ROB never trapped.  This mirrors the LQ
+        `fault_complete` path: the store completes (SQ skips writeback) AND
+        the ROB gets the fault via WriteBack → wb_rob_update_fault so
+        Commit traps on the store page fault.
+        """
+        return cls(
+            valid=True,
+            seqnum=seqnum,
+            tid=tid,
+            fault=fault_info.fault_code,
+            fault_info=fault_info,
+            is_sc=False,
+            is_async=False,
+            squashed=False,
             dest_count=0,
             wbinfo=WBInfo(),
         )

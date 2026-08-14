@@ -88,15 +88,35 @@ class RegId:
 
 @dataclass
 class FaultInfo:
+    """Translation/access fault descriptor (plan-set DECISION 1, 2026-08-13).
+
+    Replaces the bare `fault:int` on the DTLB response / translate_result /
+    set_phys_addr chain with a descriptor carrying everything the trap path
+    needs:
+        fault_valid:  descriptor is valid (fault present)
+        fault_code:   mcause (12 instr page fault / 13 load / 15 store in
+                      single-stage; 0x14-0x17 guest faults in two-stage)
+        fault_addr:   mtval — the faulting VA / GVA (single-stage +
+                      VS-stage; F3 fix: no longer always 0)
+        fault_addr2:  mtval2 — faulting-PTE-GPA>>2 on G-stage fail, 0 on
+                      VS-stage fail (two-stage; hypervisor implementer fills)
+        fault_inst:   htinst/mtinst virtualized encoding (two-stage;
+                      hypervisor implementer fills)
+    """
+
     fault_valid: bool = False
     fault_code: int = 0
     fault_addr: int = 0
+    fault_addr2: int = 0
+    fault_inst: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "fault_valid": self.fault_valid,
             "fault_code": self.fault_code,
             "fault_addr": _u64(self.fault_addr),
+            "fault_addr2": _u64(self.fault_addr2),
+            "fault_inst": _u64(self.fault_inst),
         }
 
     @classmethod
@@ -105,4 +125,56 @@ class FaultInfo:
             fault_valid=d.get("fault_valid", False),
             fault_code=d.get("fault_code", 0),
             fault_addr=d.get("fault_addr", 0),
+            fault_addr2=d.get("fault_addr2", 0),
+            fault_inst=d.get("fault_inst", 0),
         )
+
+
+@dataclass
+class VMContext:
+    """Per-request self-contained translation context (plan-set DECISION 1).
+
+    Read from committed CSR state at request-emit time and carried on every
+    core->MMU request so the (stateless) TB walker derives the regime itself:
+        cur_priv:   actual privilege (0=U,1=S,3=M)
+        mprv/mpp:   mstatus.MPRV/MPP — M-mode memory-address override
+        sum/mxr:    mstatus.SUM/MXR
+        v:          hstatus.V (virtualization; hypervisor implementer)
+        force_virt: HLVX-style forced-virtual flag (hypervisor implementer)
+        satp:       S-mode translation CSR (Sv39 MODE / ASID / PPN)
+        vsatp/hgatp: hypervisor translation CSRs (two-stage; wired, unused
+                     by the single-stage walker)
+        hade_m/hade_h: menvcfg/henvcfg bit 60 (A/D writeback enable)
+        size:       access size in bytes (carried per plan; unused by the
+                    functional Sv39 walker — the D-Cache uses the LQ/SQ
+                    entry's own size for the access)
+    """
+
+    cur_priv: int = 3
+    mprv: bool = False
+    mpp: int = 0
+    sum: bool = False
+    mxr: bool = False
+    v: bool = False
+    force_virt: bool = False
+    satp: int = 0
+    vsatp: int = 0
+    hgatp: int = 0
+    hade_m: bool = False
+    hade_h: bool = False
+    size: int = 0
+
+
+def fault_code_of(f) -> int:
+    """Return the mcause fault code from an int (legacy) or FaultInfo."""
+    if isinstance(f, FaultInfo):
+        return f.fault_code
+    return int(f) if f else 0
+
+
+def as_fault_info(f) -> "FaultInfo":
+    """Normalize an int (legacy bare fault code) or FaultInfo to a FaultInfo."""
+    if isinstance(f, FaultInfo):
+        return f
+    code = int(f) if f else 0
+    return FaultInfo(fault_valid=(code != 0), fault_code=code)

@@ -402,6 +402,10 @@ class IEWCL(Component):
         # D3: WriteBack also reads fflags for the FPU-exception OR-accrual
         # (bundle.fp_flags → fcsr.fflags). Same combinational read port.
         s.write_back.csr_read //= s.csr_file.read
+        # DECISION 1 (2026-08-13): per-request VM context for the TB MMU —
+        # the DTLBProbe reads it at request-emit time and carries it on the
+        # DTLB request (core scope = the core↔MMU interface; the TB walks).
+        s.lsq.dtlb_probe.vm_context_read //= s.csr_file.read_vm_context
         # ADR 0011: wire all 5 ReadOperand clusters' csr_read to csr_file.read.
         # Combinational read — CSR value returned same cycle as Execute.
         s.ro_int.csr_read //= s.csr_file.read

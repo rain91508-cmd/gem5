@@ -35,6 +35,11 @@ from .interfaces.lsq_dcache_ifc import (
     VAProbeReq,
     VAProbeResp,
 )
+from .interfaces.types import (
+    FaultInfo,
+    VMContext,
+    as_fault_info,
+)
 from .params import O3Params as P
 
 
@@ -102,7 +107,9 @@ class DTLBProbeCL(Component):
         s.pending_dtlb_resp = False
         s.pending_dtlb_tag = 0
         s.pending_dtlb_paddr = 0
-        s.pending_dtlb_fault = 0
+        # DECISION 1: fault is a FaultInfo descriptor (legacy ints normalized
+        # at the method boundary via as_fault_info).
+        s.pending_dtlb_fault = FaultInfo()
         s.pending_dtlb_miss = False
 
         s.pending_l1_resp = False
@@ -115,6 +122,10 @@ class DTLBProbeCL(Component):
         s.dcache_va_probe_req = CallerIfcCL()
         s.dcache_va_probe_pa = CallerIfcCL()
         s.translate_result = CallerIfcCL()
+        # DECISION 1: per-request VM context read (wired to CSRFileCL
+        # read_vm_context in IEWCL).  Read at request-emit time so the
+        # stateless TB walker gets a self-contained request.
+        s.vm_context_read = CallerIfcCL()
 
         # Registered translate_result output: up_process writes to pending_*,
         # @update_ff commits to state_*, up_fire_result fires translate_result.
@@ -125,13 +136,13 @@ class DTLBProbeCL(Component):
         s.pending_result_valid = False
         s.pending_result_tag = 0
         s.pending_result_paddr = 0
-        s.pending_result_fault = 0
+        s.pending_result_fault = FaultInfo()
         s.pending_result_l1_hit = False
         s.pending_result_l1_data = 0
         s.state_result_valid = False
         s.state_result_tag = 0
         s.state_result_paddr = 0
-        s.state_result_fault = 0
+        s.state_result_fault = FaultInfo()
         s.state_result_l1_hit = False
         s.state_result_l1_data = 0
 
@@ -168,11 +179,13 @@ class DTLBProbeCL(Component):
 
         # Layer 1: dtlb_resp CalleeIfcCL
         def _dtlb_resp_method():
+            # DECISION 1: fault is a FaultInfo descriptor; legacy ints (block
+            # tests, identity TLB) normalized via as_fault_info.
             def method(tag, paddr, fault, miss):
                 s.pending_dtlb_resp = True
                 s.pending_dtlb_tag = tag
                 s.pending_dtlb_paddr = paddr
-                s.pending_dtlb_fault = fault
+                s.pending_dtlb_fault = as_fault_info(fault)
                 s.pending_dtlb_miss = miss
 
             return method
@@ -231,12 +244,41 @@ class DTLBProbeCL(Component):
                 entry["result_sent"] = False
                 entry["l1_cancelled"] = False  # reset for tag reuse (ADR 0015)
 
-                # Send DTLB request
+                # DECISION 1: read the per-request VM context from the
+                # committed CSR state at request-emit time and carry it on
+                # the DTLB request so the stateless TB walker can derive the
+                # regime.  (vm_context_read is wired to CSRFileCL
+                # read_vm_context; the guarded default keeps DTLBProbe block
+                # tests — where the port is unwired — on the M-mode identity
+                # path.)
+                ctx = VMContext()  # default: M-mode bare (block tests)
+                if (
+                    s.vm_context_read.rdy.method is not None
+                    and s.vm_context_read.rdy()
+                ):
+                    try:
+                        ctx = s.vm_context_read(s.pending_translate_tid)
+                    except Exception:
+                        ctx = VMContext()  # fallback: M-mode bare
+                # Send DTLB request (per-request self-contained context)
                 s.dtlb_req(
                     tag,
                     s.pending_translate_vaddr,
                     s.pending_translate_tid,
                     s.pending_translate_is_load,
+                    ctx.size,
+                    ctx.cur_priv,
+                    ctx.mprv,
+                    ctx.mpp,
+                    ctx.sum,
+                    ctx.mxr,
+                    ctx.v,
+                    ctx.force_virt,
+                    ctx.satp,
+                    ctx.vsatp,
+                    ctx.hgatp,
+                    ctx.hade_m,
+                    ctx.hade_h,
                 )
                 # Send speculative L1 probe
                 s.dcache_va_probe_req(
@@ -271,11 +313,13 @@ class DTLBProbeCL(Component):
                     s.pending_dtlb_resp = False
                 else:
                     entry["paddr"] = s.pending_dtlb_paddr
-                    entry["fault"] = s.pending_dtlb_fault
+                    # Keep the in-flight fault as the int mcause (block-test
+                    # contract); the full descriptor lives in pending_dtlb_fault.
+                    entry["fault"] = s.pending_dtlb_fault.fault_code
                     if not s.pending_dtlb_miss:
                         entry["dtlb_done"] = True
                         # If fault, send result immediately
-                        if s.pending_dtlb_fault != 0:
+                        if s.pending_dtlb_fault.fault_code != 0:
                             entry["l1_cancelled"] = True
                             s.pending_result_valid = True
                             s.pending_result_tag = tag
@@ -293,7 +337,7 @@ class DTLBProbeCL(Component):
                             s.pending_result_valid = True
                             s.pending_result_tag = tag
                             s.pending_result_paddr = s.pending_dtlb_paddr
-                            s.pending_result_fault = 0
+                            s.pending_result_fault = FaultInfo()
                             s.pending_result_l1_hit = False
                             s.pending_result_l1_data = 0
                             entry["result_sent"] = True
@@ -326,7 +370,9 @@ class DTLBProbeCL(Component):
                         s.pending_result_valid = True
                         s.pending_result_tag = tag
                         s.pending_result_paddr = entry["paddr"]
-                        s.pending_result_fault = entry["fault"]
+                        # in-flight fault is the int mcause; wrap for the
+                        # fault-descriptor translate_result contract.
+                        s.pending_result_fault = as_fault_info(entry["fault"])
                         s.pending_result_l1_hit = s.pending_l1_hit
                         s.pending_result_l1_data = s.pending_l1_data
                         entry["result_sent"] = True
@@ -387,7 +433,7 @@ class DTLBProbeCL(Component):
                 s.pending_dtlb_resp = False
                 s.pending_dtlb_tag = 0
                 s.pending_dtlb_paddr = 0
-                s.pending_dtlb_fault = 0
+                s.pending_dtlb_fault = FaultInfo()
                 s.pending_dtlb_miss = False
                 s.pending_l1_resp = False
                 s.pending_l1_tag = 0
@@ -396,15 +442,15 @@ class DTLBProbeCL(Component):
                 s.pending_result_valid = False
                 s.state_result_valid = False
                 # R17: reset result data fields to match construct init
-                # (tag=0, paddr=0, fault=0, l1_hit=False, l1_data=0).
+                # (tag=0, paddr=0, fault=FaultInfo(), l1_hit=False, l1_data=0).
                 s.pending_result_tag = 0
                 s.pending_result_paddr = 0
-                s.pending_result_fault = 0
+                s.pending_result_fault = FaultInfo()
                 s.pending_result_l1_hit = False
                 s.pending_result_l1_data = 0
                 s.state_result_tag = 0
                 s.state_result_paddr = 0
-                s.state_result_fault = 0
+                s.state_result_fault = FaultInfo()
                 s.state_result_l1_hit = False
                 s.state_result_l1_data = 0
             else:

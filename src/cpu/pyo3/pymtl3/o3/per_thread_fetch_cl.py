@@ -309,6 +309,8 @@ class PerThreadFetchCL(Component):
         s._state_trap_pending = False
         s._state_fault_pending_valid = False
         s._state_fault_pending_data = 0
+        # DECISION 1 (F3): faulting VA carried with a deferred fetch fault.
+        s._state_fault_pending_data_addr = 0
         s._state_resteering = False
         s._state_predicted_branch = False
         # Interrupt/trap pending: next-state wires for CL discipline
@@ -336,6 +338,7 @@ class PerThreadFetchCL(Component):
         s._pending_delayed_commit = False
         s._pending_fault_pending_valid = False
         s._pending_fault_pending_data = 0
+        s._pending_fault_pending_data_addr = 0
         s._pending_resteering = False
         s._pending_predicted_branch = False
         # Fetch queue current-cycle state
@@ -386,6 +389,7 @@ class PerThreadFetchCL(Component):
                 s._pending_trap_pending = False
                 s._state_fault_pending_valid = False
                 s._state_fault_pending_data = 0
+                s._state_fault_pending_data_addr = 0
                 s._state_resteering = False
                 s._state_predicted_branch = False
                 # Reset fetch queue ring buffer. R17: match construct init
@@ -410,6 +414,7 @@ class PerThreadFetchCL(Component):
                 s._pending_delayed_commit = False
                 s._pending_fault_pending_valid = False
                 s._pending_fault_pending_data = 0
+                s._pending_fault_pending_data_addr = 0
                 s._pending_resteering = False
                 s._pending_predicted_branch = False
                 # R17: match construct init (whole-array assignment).
@@ -470,6 +475,9 @@ class PerThreadFetchCL(Component):
                 s._state_delayed_commit = s._pending_delayed_commit
                 s._state_fault_pending_valid = s._pending_fault_pending_valid
                 s._state_fault_pending_data = s._pending_fault_pending_data
+                s._state_fault_pending_data_addr = (
+                    s._pending_fault_pending_data_addr
+                )
                 s._state_resteering = s._pending_resteering
                 s._state_predicted_branch = s._pending_predicted_branch
                 s._state_interrupt_pending = s._pending_interrupt_pending
@@ -826,6 +834,7 @@ class PerThreadFetchCL(Component):
         s._pending_fetch_buf_merge_valid = False
         s._pending_fault_pending_valid = False
         s._pending_fault_pending_data = 0
+        s._pending_fault_pending_data_addr = 0
         # Squash I-cache linked buffer entries
         s._icache_buf_squash()
 
@@ -904,6 +913,7 @@ class PerThreadFetchCL(Component):
                 pc=s._pending_pc,
                 next_pc=s._pending_pc + s._cfg_inst_size,
                 fault=s._pending_fault_pending_data,
+                fault_addr=s._pending_fault_pending_data_addr,
                 ftq_is_branch=s._pending_ftq_is_branch,
                 ftq_predicted_taken=s._pending_ftq_predicted_taken,
                 ftq_pred_target=s._pending_ftq_pred_target,
@@ -1253,6 +1263,12 @@ class PerThreadFetchCL(Component):
         resp_fault = 0
         if hasattr(icache_resp, "icache_resp_fault"):
             resp_fault = icache_resp.icache_resp_fault
+        # DECISION 1 (F3): faulting VA for mcause 12 (mtval no longer 0).
+        _fault_addr = 0
+        if hasattr(icache_resp, "icache_resp_fault_addr"):
+            _fault_addr = icache_resp.icache_resp_fault_addr or 0
+        if _fault_addr == 0:
+            _fault_addr = s._pending_pc
 
         if resp_fault != 0:
             # Translation fault from I-cache
@@ -1265,6 +1281,8 @@ class PerThreadFetchCL(Component):
                 # Defer fault via fault_pending registers
                 s._pending_fault_pending_valid = True
                 s._pending_fault_pending_data = resp_fault
+                # DECISION 1 (F3): carry the faulting VA alongside.
+                s._pending_fault_pending_data_addr = _fault_addr
             else:
                 # Create fault DynInst immediately
                 # Spec reference: Section 2.5 DynInst Creation
@@ -1278,6 +1296,7 @@ class PerThreadFetchCL(Component):
                     pc=s._pending_pc,
                     next_pc=s._pending_pc + s._cfg_inst_size,
                     fault=resp_fault,
+                    fault_addr=_fault_addr,
                     ftq_is_branch=s._pending_ftq_is_branch,
                     ftq_predicted_taken=s._pending_ftq_predicted_taken,
                     ftq_pred_target=s._pending_ftq_pred_target,
@@ -1384,6 +1403,7 @@ class PerThreadFetchCL(Component):
         pc,
         next_pc,
         fault=None,
+        fault_addr=0,
         ftq_is_branch=False,
         ftq_predicted_taken=False,
         ftq_pred_target=0,
@@ -1400,6 +1420,8 @@ class PerThreadFetchCL(Component):
             pc: Current instruction PC.
             next_pc: Fetch pointer for next instruction (PC + inst_size).
             fault: Fault code (0 if no fault).
+            fault_addr: DECISION 1 — faulting VA for a fetch translation
+                fault (mcause 12) so mtval is no longer 0 (F3).
             ftq_is_branch: FTQ head's is_branch flag (for BTB miss detection).
             ftq_predicted_taken: FTQ head's branch_taken flag.
             ftq_pred_target: BPU predicted target for the FTQ entry
@@ -1500,6 +1522,7 @@ class PerThreadFetchCL(Component):
             fd_inst_is_uncond=is_uncond,
             fd_inst_branch_type=int(branch_type),
             fd_inst_fault=fault if fault is not None else 0,
+            fd_inst_fault_addr=fault_addr,
             fd_inst_fetch_tick=0,  # Set by FetchCL
             fd_inst_size=inst_size,
         )
@@ -1968,6 +1991,7 @@ class PerThreadFetchCL(Component):
         s._pending_delayed_commit = False
         s._pending_fault_pending_valid = False
         s._pending_fault_pending_data = 0
+        s._pending_fault_pending_data_addr = 0
         s._pending_resteering = False
         s._pending_predicted_branch = False
 
