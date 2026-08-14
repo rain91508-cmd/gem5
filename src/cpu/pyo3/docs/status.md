@@ -58,16 +58,19 @@ fp-fcmp, fp-ldst, fp-move.)**)
 ## Current Focus
 
 **Review-fix arc (2026-08-14) — fixing the validated findings from
-`response_2026-08-14_last_3days_commits.md`.** Two workstreams, agent flow:
-(1) **F5.3 sNaN-NV** for float→float fcvt — `float_to_bits_cvt`
-(fp.py:1872-1891) returns the IEEE default NaN for any NaN, never sets NV on
-an sNaN operand (RISC-V §8.4). Phase 1 analyzer dispatched on
-`sa-snan-nv-pymtl3`; grill + implement pending. (2) **HF1 spec/ADR amendment
-debt (5 instances)** + docstring fixes (F-T3.1 + do_squash, F1.1 bit-60) —
-doc-implementer drafting deltas in `sa-review-docs-pymtl3`; carve-out merge
-into canonical docs. Deferred: F1.2 (block-test signature), F-B1.2 (SRE),
-F-T1.1/F-T1.2 (harmless smells), BGE_DEBUG (deferred diagnostic). Prior:
-review-validation session (commit `1afd556572`).
+`response_2026-08-14_last_3days_commits.md`.** Doc debt DONE + committed
+(`1cc6f10cab`): HF1 amendment debt (SQStore/LQCore `fault_info`+`force_virt`
++ extended `set_phys_addr`, `is_squashed`, ADR 0033 §12 pending-clear +
+cancel-at-stall, Commit `squashed_only`, new ADR 0012 true-NOP elimination)
++ docstrings (F-T3.1 both sites, F1.1 bit-61). **F5.3 sNaN-NV** in flight:
+`float_to_bits_cvt` returns IEEE default NaN for any NaN, never sets NV on an
+sNaN fcvt operand (RISC-V §8.4; signaling bit destroyed by f32/f16→f64 host
+widening, so detection uses source bits). Plan `2026-08-14-plan-f53-snan-nv-fcvt.md`
+grill-approved (change converter signature to source-bits+src_sew; shared
+sNaN predicate helper; NV→fflags via existing FpuRIResult/FUPool OR-accrual
+path). Phase 2 implementer dispatched on `sa-snan-nv-pymtl3`. Deferred:
+F1.2 (block-test signature), F-B1.2 (SRE), F-T1.1/F-T1.2 (harmless smells),
+BGE_DEBUG (deferred diagnostic). Prior: review-validation (commit `1afd556572`).
 
 **rv64mi 16/17 + rv64si 5/7 PASS — privileged arc COMPLETE + committed
 `8ce8f595ad` (2026-08-13).** Two-phase arc (plan-set
