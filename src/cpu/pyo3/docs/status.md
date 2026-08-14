@@ -57,22 +57,15 @@ fp-fcmp, fp-ldst, fp-move.)**)
 
 ## Current Focus
 
-**Review-fix arc (2026-08-14) — validated findings from
-`response_2026-08-14_last_3days_commits.md`: doc debt + F5.3 DONE.** Doc debt
-committed (`1cc6f10cab`): HF1 amendment debt (SQStore/LQCore `fault_info`+
-`force_virt`+extended `set_phys_addr`, `is_squashed`, ADR 0033 §12
-pending-clear + cancel-at-stall, Commit `squashed_only`, new ADR 0012
-true-NOP elimination) + docstrings (F-T3.1 both sites, F1.1 bit-61).
-**F5.3 sNaN-NV FIXED + committed `559a88d330`**: `float_to_bits_cvt` now
-takes source bits + src_sew (host widening quiets the f32/f16 signaling bit,
-so detection reads SOURCE bits) and returns `(bits, flags)`, setting NV on an
-sNaN source; shared `is_signaling_nan_bits` helper; 6 float→float fcvt
-bodies rewired; flags flow via FpuRIResult → FUPool OR-accrual (ADR 0007).
-Verified: 18/18 pyisa matrix + 6/6 fcvt ELFs + 6/6 broader FP regressions
-PASS. Plan `2026-08-14-plan-f53-snan-nv-fcvt.md`. Deferred: F1.2
-(block-test signature), F-B1.2 (SRE), F-T1.1/F-T1.2 (harmless smells),
-BGE_DEBUG (deferred diagnostic), NX-on-narrowing + Zfa fround (F5.3-adjacent,
-tracked separately). Prior: review-validation (commit `1afd556572`).
+**rv64si-p-dirty schedule-flakiness (2026-08-14) — fixing the open issue.** The
+test PASSES stably det=1 (4/4 seeds) but flakes under some copy-path/ASLR
+schedules (canonical flaked 7/20 in the hypervisor implementer's test) — a
+schedule-dependent bug, likely a missing M<U/U<U same-cycle constraint in the
+Sv39 A/D-writeback translation path (ADR 0039). Phase 1 analyzer dispatched on
+`sa-rv64si-dirty-pymtl3` (gold-trace-first + SCHED_BISECT discipline); grill +
+implement pending. Prior: review-fix arc DONE — HF1 amendment debt
+(`1cc6f10cab`) + F5.3 sNaN-NV (`559a88d330`), deferred F1.2/F-B1.2/F-T1.1/F-T1.2/
+BGE_DEBUG + NX/Zfa-adjacent.
 
 **rv64mi 16/17 + rv64si 5/7 PASS — privileged arc COMPLETE + committed
 `8ce8f595ad` (2026-08-13).** Two-phase arc (plan-set
