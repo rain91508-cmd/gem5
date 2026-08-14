@@ -57,6 +57,18 @@ fp-fcmp, fp-ldst, fp-move.)**)
 
 ## Current Focus
 
+**Review-fix arc (2026-08-14) — fixing the validated findings from
+`response_2026-08-14_last_3days_commits.md`.** Two workstreams, agent flow:
+(1) **F5.3 sNaN-NV** for float→float fcvt — `float_to_bits_cvt`
+(fp.py:1872-1891) returns the IEEE default NaN for any NaN, never sets NV on
+an sNaN operand (RISC-V §8.4). Phase 1 analyzer dispatched on
+`sa-snan-nv-pymtl3`; grill + implement pending. (2) **HF1 spec/ADR amendment
+debt (5 instances)** + docstring fixes (F-T3.1 + do_squash, F1.1 bit-60) —
+doc-implementer drafting deltas in `sa-review-docs-pymtl3`; carve-out merge
+into canonical docs. Deferred: F1.2 (block-test signature), F-B1.2 (SRE),
+F-T1.1/F-T1.2 (harmless smells), BGE_DEBUG (deferred diagnostic). Prior:
+review-validation session (commit `1afd556572`).
+
 **rv64mi 16/17 + rv64si 5/7 PASS — privileged arc COMPLETE + committed
 `8ce8f595ad` (2026-08-13).** Two-phase arc (plan-set
 `docs/superpowers/plans/2026-08-13-plan-set-rv64mi-si-trap-privilege.md`) for
