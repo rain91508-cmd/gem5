@@ -33,7 +33,7 @@ The LQCoreCL is a sub-block of the LSQ responsible for load queue management, me
 
 | Method | Args | Description |
 |--------|------|-------------|
-| `set_phys_addr` | `idx: int, phys_addr: int` | Set PA after DTLB translation completes. Sets `eff_addr_valid=True`. |
+| `set_phys_addr` | `idx: int, phys_addr: int, fault=0, is_frag1=False, l1_hit=False` | Set PA after DTLB translation completes — or carry a translation fault (see §3.2). `fault` is a `FaultInfo` descriptor (legacy `int` faults normalized via `as_fault_info`); `is_frag1` identifies a split-load fragment-1 result; `l1_hit` carries the VA-probe L1 hit/miss for the L2-speculation push (ADR 0033 §12 Q15). Returns `(outcome, fault_val)` to the parent (outcome ∈ `invalid / ok / pending / fault_complete`); on `fault_complete` the parent fires the fault-carrying `lsq_execute_resp` (ADR 0039 F3 — mtval = faulting VA). |
 
 ### 1.3 SQStoreCL → LQCore: Violation Check (CalleeIfcCL)
 
@@ -119,7 +119,15 @@ The LQCoreCL is a sub-block of the LSQ responsible for load queue management, me
 
 | Variable | Type | Description |
 |----------|------|-------------|
-| `state_lq[idx]` | dict | LQ entry: `{valid, seqnum, vaddr, phys_addr, size, eff_addr_valid, completed, sq_head, data, pc, strictly_ordered, possible_load_violation, split, fsm, predicted_producer_seqnum, pending_producers, stalled, stalling_store_seq, pending_resp, resp_data, has_stale_translation, frag0_data, frag0_fault, frag0_received, frag1_data, frag1_fault, frag1_received, sqIt, is_atomic, inst_list_idx, squashed}` |
+| `state_lq[idx]` | dict | LQ entry: `{valid, seqnum, vaddr, phys_addr, size, eff_addr_valid, completed, sq_head, data, pc, strictly_ordered, possible_load_violation, split, fsm, predicted_producer_seqnum, pending_producers, stalled, stalling_store_seq, pending_resp, resp_data, has_stale_translation, frag0_data, frag0_fault, frag0_received, frag1_data, frag1_fault, frag1_received, sqIt, is_atomic, inst_list_idx, squashed, force_virt}` |
+
+> **plan-set 2026-08-13 update (hypervisor):** one new entry field:
+>
+> | Field | Width | Description |
+> |-------|-------|-------------|
+> | `force_virt` | 1 | Hypervisor forced-virtual flag (hlv/hsv). Set at dispatch `insert` (`lq_core_cl.py:730/:755`); carried to the DTLB request so the TB two-stage walker translates this load's access (ADR 0039 §Decision — request-side `LSQToDTLBReq` `force_virt` field). |
+>
+> The translation-fault descriptor is NOT persisted on the LQ entry — it is returned as `(outcome, fault_val)` from `set_phys_addr` and fired by the parent (see §3.2).
 | `state_lq_head` | int | Oldest load (commit pointer) |
 | `state_lq_tail` | int | Next free slot (insert pointer) |
 | `state_lq_count` | int | Number of valid entries |
@@ -211,13 +219,17 @@ The LQCoreCL is a sub-block of the LSQ responsible for load queue management, me
 
 > **ADR 0024 (Decision 1):** the execute-time method is renamed from the prior `insert(seqnum, size, ...)` to `execute`. It takes the dispatch-allocated `lq_idx` (echoed from the DynInst) and skips allocation. `inst_list_idx` is persisted (§2) so `fu_or_lsq_done_idx` can fire at every completion (gap C5). `squashed` carries the lazy-squash flag (gap C6).
 
-### 3.2 `set_phys_addr(idx, phys_addr)` — DTLB Translation Complete
+### 3.2 `set_phys_addr(idx, phys_addr, fault=0, is_frag1=False, l1_hit=False)` — DTLB Translation Complete
 
-1. Set `state_lq[idx].phys_addr = phys_addr, eff_addr_valid=True, fsm=translated`
-2. Continuation: call `forward_query` to SQStoreCL — **EXCEPT** when `state_lq[idx].is_atomic=True` (see ADR 0024 note below)
-3. If forward hit: set `data, completed=True`, send `lsq_execute_resp`
-4. If forward miss: send `dcache_req` to D-Cache
-5. If forward partial: stall (retry next cycle)
+Returns `(outcome, fault_val)` to the parent; the parent fires the side effects (fault bundles, `fu_real_complete`, `sb_setReg`, `fu_nack`, L2 push — `lsq_parent_cl.py:1823-1862`).
+
+1. **On translation fault** (outcome=`fault_complete`): complete the load WITH the fault and skip D-Cache access. The parent fires a fault-carrying `lsq_execute_resp` (`create_load(..., fault_info=fault_val)`, is_async=False) so the ROB traps — ADR 0039 F3 (mtval = faulting VA), plus `fu_real_complete` + `sb_setReg` (ADR 0033 §9/§10 LDA completion). For split loads, the combined per-fragment outcome is computed from the committed fragment state (`fault` if the current fragment faulted, else the other fragment's fault — `lq_core_cl.py:794-817`).
+2. **On success** (outcome=`ok`): set `state_lq[idx].phys_addr = phys_addr, eff_addr_valid=True, fsm=translated`.
+3. Continuation: call `forward_query` to SQStoreCL — **EXCEPT** when `state_lq[idx].is_atomic=True` (see ADR 0024 note below)
+4. If forward hit: set `data, completed=True`, send `lsq_execute_resp`
+5. If forward miss: send `dcache_req` to D-Cache
+6. If forward partial: stall (retry next cycle)
+7. `force_virt` (set at insert, §2) is carried through to the DTLB request so the TB two-stage walker translates this load's access (ADR 0039).
 
 > **ADR 0024 (Decision 3 — AMO as LQ+SQ pair, 2026-07-07):** LQ entries with `is_atomic=True` SKIP the SQ forwarding CAM (`forward_query` is not called in step 2). An AMO instruction allocates BOTH an LQ entry (for the read/old value) AND an SQ entry (for the write/new value) at dispatch. The AMO load must read the OLD value from the D-Cache — if it forwarded from its own paired SQ entry, it would read the NEW value (correctness violation). The `is_atomic` flag is checked in the `set_phys_addr` continuation (and in `up_once_load_translated` Stage B, §3.10) before issuing `forward_query`; when set, the load proceeds directly to Stage C (D-Cache request) with the PA. The paired SQ entry's `non_spec` flag gates the store write until commit (atomicity). No dual-response mechanism needed — two separate entries, two separate responses. See "AMO as LQ+SQ pair" in CONTEXT.md (LSQ Round 10).
 >

@@ -144,7 +144,7 @@ class VMContext:
         satp:       S-mode translation CSR (Sv39 MODE / ASID / PPN)
         vsatp/hgatp: hypervisor translation CSRs (two-stage; wired, unused
                      by the single-stage walker)
-        hade_m/hade_h: menvcfg/henvcfg bit 60 (A/D writeback enable)
+        hade_m/hade_h: menvcfg/henvcfg bit 61 (A/D writeback enable)
         size:       access size in bytes (carried per plan; unused by the
                     functional Sv39 walker — the D-Cache uses the LQ/SQ
                     entry's own size for the access)

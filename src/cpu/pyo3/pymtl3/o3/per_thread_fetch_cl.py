@@ -810,7 +810,7 @@ class PerThreadFetchCL(Component):
 
     # ==================================================================
     # do_squash() --- Section 2.11
-    # Writes ONLY to _next_* variables; @update_ff commits to _*.
+    # Writes to _pending_* variables; @update_ff commits to _*.
     # ==================================================================
 
     def do_squash(s, new_pc):
@@ -819,7 +819,10 @@ class PerThreadFetchCL(Component):
         Spec reference: Section 2.11 Squash Handling.
         Called by FetchCL when a commit or decode squash is signalled.
         Invalidates both fetch buffers and merge register.
-        Writes only to _next_*; @update_ff commits to _* at cycle end.
+        Writes to _pending_* variables (_pending_pc, _pending_fetch_offset,
+        _pending_status, _pending_delayed_commit, _pending_resteering,
+        _pending_fetch_buf_*, _pending_fault_pending_*) plus
+        _icache_buf_squash(); @update_ff commits to _* at cycle end.
 
         Args:
             new_pc: The new PC to redirect fetch to.
@@ -857,7 +860,9 @@ class PerThreadFetchCL(Component):
         Also squashes the I-Cache linked buffer so an in-flight stale response
         cannot re-fill the shadow buffer after the flush.
 
-        Writes only to _next_*; @update_ff commits to _* at cycle end.
+        Writes to _pending_* variables (_pending_fetch_buf_valid,
+        _pending_fetch_buf_merge_valid) plus _icache_buf_squash();
+        @update_ff commits to _* at cycle end.
         """
         s._pending_fetch_buf_valid = [False, False]
         s._pending_fetch_buf_merge_valid = False

@@ -33,7 +33,7 @@ The SQStoreCL is a sub-block of the LSQ responsible for store queue management, 
 
 | Method | Args | Description |
 |--------|------|-------------|
-| `set_phys_addr` | `idx: int, phys_addr: int` | Set PA after DTLB translation completes. Sets `eff_addr_valid=True`. |
+| `set_phys_addr` | `idx: int, phys_addr: int, fault=0, is_frag1=False` | Set PA after DTLB translation completes — or carry a translation fault (see §3.2). `fault` is a `FaultInfo` descriptor (legacy `int` faults from sub-block tests normalized via `as_fault_info`); `is_frag1` identifies a split-store fragment-1 result (only split entries issue frag1 tags). On fault: records `fault_info`, marks the entry `completed`/`committed` (writeback skipped), clears `eff_addr_valid`, and the fault-carrying `lsq_execute_resp` fires from `up_once_waiting_data_to_executed` (ADR 0039 F2 — store page faults now trap). On success: sets `eff_addr_valid=True`. |
 
 ### 1.3 LQCoreCL → SQStore: Forwarding Query (CalleeIfcCL)
 
@@ -121,7 +121,15 @@ The SQStoreCL is a sub-block of the LSQ responsible for store queue management, 
 
 | Variable | Type | Description |
 |----------|------|-------------|
-| `state_sq[idx]` | dict | SQ entry: `{valid, seqnum, vaddr, phys_addr, size, store_data, eff_addr_valid, committed, canWB, is_atomic, is_sc, is_release, is_all_zeros, cache_maintenance, completed, has_stale_translation, pc, split, fsm, dependents, non_spec, is_data_prefetch, inst_list_idx, squashed}` |
+| `state_sq[idx]` | dict | SQ entry: `{valid, seqnum, vaddr, phys_addr, size, store_data, eff_addr_valid, committed, canWB, is_atomic, is_sc, is_release, is_all_zeros, cache_maintenance, completed, has_stale_translation, pc, split, fsm, dependents, non_spec, is_data_prefetch, inst_list_idx, squashed, is_squashed, force_virt, fault_info}` |
+
+> **DECISION 1 / plan-set 2026-08-13 update (store-translation-fault path + hypervisor + IALIAS sticky squash):** three new entry fields:
+>
+> | Field | Width | Description |
+> |-------|-------|-------------|
+> | `fault_info` | FaultInfo | Translation-fault descriptor. Set by `up_process_insert` when `set_phys_addr` reports a fault (`sq_store_cl.py:1421`); the faulted store is marked `completed=True, committed=True, fsm="complete"` so the writeback engine skips it (no D-Cache write), AND a fault-carrying `lsq_execute_resp` (`create_store_fault`) fires so the ROB traps — store page faults were previously SILENTLY DROPPED (no bundle → no trap). Mirrors the LQ `fault_complete` path (ADR 0039 §Decision "Response side" + §Consequences F2). Reset to `None` on insert reuse (`:1313`). For split stores the combined per-fragment outcome is recorded (`fault` if the current fragment faulted, else the other fragment's fault — `:1366-1398`). |
+> | `force_virt` | 1 | Hypervisor forced-virtual flag (hlv/hsv). Set at dispatch `insert` (`:587/:616`); carried to the DTLB request (`parent_translate_req`/`translate_req`) so the TB two-stage walker translates this store's access (ADR 0039 §Decision — request-side `LSQToDTLBReq` `force_virt` field). |
+> | `is_squashed` | 1 | Sticky "squashed" marker — a store that was squashed must NEVER write memory even if a later path re-raises `canWB` on a reused slot. Set by `up_clear`'s squash processing (`:2679`); checked by `up_once_writeback_stores` so a squashed store can never fire to the D-Cache (`:1898` — defense-in-depth behind the `valid=False` invalidation); cleared on fresh insert (entry-reuse safety, `:1265`). **DISTINCT from ADR 0024's `squashed` field:** `squashed` is the lazy-issue flag carried from the IQ issue path (`execute(..., squashed=True)` short-circuits to completion — §3.12, gap C6); `is_squashed` is a squash-recovery marker set by the `up_clear` squash walk. Conceptual mirror of ADR 0034 D3 (IQ-entry sticky flag) — track for removal when ADR 0034/SRE lands. |
 | `state_store_head` | int | Oldest store (commit pointer) |
 | `state_store_tail` | int | Next free slot (insert pointer) |
 | `state_store_count` | int | Number of valid entries |
@@ -201,9 +209,11 @@ The SQStoreCL is a sub-block of the LSQ responsible for store queue management, 
 
 > **ADR 0024 (Decision 1):** the execute-time method is renamed from the prior `insert(seqnum, size, sq_head, ...)` to `execute`. It takes the dispatch-allocated `sq_idx` (echoed from the DynInst) and skips allocation. `inst_list_idx` is persisted (§2) so `fu_or_lsq_done_idx` can fire at every completion (gap C5). `squashed` carries the lazy-squash flag (gap C6).
 
-### 3.2 `set_phys_addr(idx, phys_addr)` — DTLB Translation Complete
+### 3.2 `set_phys_addr(idx, phys_addr, fault=0, is_frag1=False)` — DTLB Translation Complete
 
-1. Set `state_sq[idx].phys_addr = phys_addr, eff_addr_valid=True, fsm=translated`
+1. **On translation fault** (`fault.fault_code != 0`): record `state_sq[idx].fault_info = fault`, set `completed=True, committed=True, fsm="complete"`, and clear `eff_addr_valid`. The D-Cache writeback engine (§3.10) skips the entry; the fault-carrying `lsq_execute_resp` fires from `up_once_waiting_data_to_executed` (§3.10 note, `create_store_fault` — ADR 0039 F2). For split stores, the combined per-fragment outcome is recorded (`fault` if the current fragment faulted, else the other fragment's fault — `sq_store_cl.py:1366-1398`).
+2. **On success**: set `state_sq[idx].phys_addr = phys_addr, eff_addr_valid=True, fsm=translated`. `is_frag1=True` on a non-split entry is a no-op (only split entries issue frag1 tags).
+3. `force_virt` (set at insert, §2) is carried through to the DTLB request so the TB two-stage walker translates this store's access (ADR 0039).
 
 ### 3.3 `forward_query(tag, phys_addr, size, sq_head)` — Forwarding CAM
 
@@ -340,8 +350,12 @@ def up_once_writeback_stores():
         if local_wb_it == local_tail: continue
         idx   = base + local_wb_it
         entry = s.state_sq[idx]
-        if not entry["valid"] or entry["committed"]:
-            # Skip invalid/committed; advance WBIt + decrement storesToWB.
+        if not entry["valid"] or entry["committed"] or entry.get("is_squashed"):
+            # Skip invalid/committed/squashed; advance WBIt + decrement storesToWB.
+            # is_squashed (sticky marker, §2): a store may write memory only if
+            # its ROB entry committed AND was not squashed. Defense-in-depth
+            # behind the valid=False invalidation — the sticky marker survives
+            # even if a stale path re-raises canWB on a reused slot.
             s.next_storeWBIt[tid]  = (local_wb_it + 1) % s.cfg_sq_per_thread
             s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
             continue

@@ -273,6 +273,13 @@ decodeInsts(tid):
         count++
 ```
 
+> **True-NOP elimination — see ADR 0012:** a true NOP (IntAlu/IntMult/IntDiv ∧
+> `num_dests==0` ∧ no fault ∧ ¬serialize_after ∧ ¬is_branch ∧ ¬is_return) is
+> pushed to the decode→rename buffer with `dr_valid=False` (`decode_cl.py:1978-2015`),
+> so Rename skips the slot and the instruction is never renamed / ROB-inserted /
+> dispatched. The ADR records the cross-block seqnum-gap invariants this
+> relaxation relies on.
+
 > **Same-cycle accept + process:** Instructions pulled from Fetch this cycle are pushed to the preload buffer first, then immediately popped by `decodeInsts()`. The preload buffer can be bypassed (combinational path) for the selected thread — instructions flow directly from Fetch through decode logic to the decode-to-rename buffer without intermediate register staging.
 
 ### 3.3 Early Mispredict Detection

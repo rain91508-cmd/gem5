@@ -54,6 +54,7 @@ Carries only squash/redirect information. Instruction completion is written dire
 | `rob_retire_req` | 1 | Commit → ROB | Retire head entry |
 | `rob_retire_thread` | ThreadIdWidth | Commit → ROB | Thread for retire |
 | `rob_retire_count` | log2(commitWidth+1) | Commit → ROB | Number of entries to retire (0..commitWidth) |
+| `rob_retire_squashed_only` | 1 | Commit → ROB | Squashed-head bulk-drain qualifier (step 6, §3.2). When asserted, the ROB retire loop retires only CONTIGUOUS squashed heads — it stops at the first entry with `is_squashed == False`. Non-squashed `can_commit` entries are NEVER consumed by the drain; they remain for Commit's normal per-instruction retire path (`count=1`), which performs full accounting. Round-trips through `CommitToROBReq.rob_retire_squashed_only` and `ROBRetireReq.squashed_only` (`commit_rob_ifc.py:43, 237`). |
 | `rob_retire_count_actual` | log2(commitWidth+1) | ROB → Commit | Number of entries actually retired (may be < `rob_retire_count`) |
 | `rob_squash_req` | 1 | Commit → ROB | Squash request |
 | `rob_squash_thread` | ThreadIdWidth | Commit → ROB | Thread for squash |
@@ -266,7 +267,7 @@ Up to `commitWidth` instructions are attempted for the selected thread. Each ite
 3. Read ROB head.
 4. Update `pc[tid]` to head instruction's PC.
 5. If the head is a `SerializeAfter` instruction and is not yet committed this cycle, assert `bc_serialize_after_active[tid]`.
-6. If head is squashed, silently retire it and **continue**.
+6. If head is squashed, silently retire it — **in bulk** — and **continue**. When the ROB head is squashed (`rob_head_inst.robhi_status == 2`), Commit issues a single `rob_retire_req` with `rob_retire_count = commitWidth` AND the `rob_retire_squashed_only = True` qualifier (§1.2) instead of per-instruction retires. The ROB retire loop retires up to `commitWidth` CONTIGUOUS squashed-head entries per cycle and **stops at the first non-squashed entry** (`rob_cl.py:602, 1715`). A non-squashed `can_commit` entry behind the squashed region is NEVER consumed by the bulk drain — it remains for Commit's normal per-instruction path (`count=1`), which performs full accounting (`last_cmt` + `commit_set_req` → arch_map). Without the guard, a bulk drain could silently pop a non-squashed instruction that became `can_commit` in the same cycle via the WB update (intra-`@update_ff` race), discarding it with no commit accounting.
 7. If head requires a functional unit not present in the FU pool, inject a machine-check exception fault on `head_inst`, set `head_inst.completed = 1`, and follow the fault path in §3.6 (`cpu_trap`, `noSquashFromTC` critical section, `generateTrapEvent`, `TrapPending`). **Break**.
 8. Call `commitHead(head_inst, inst_num)`.
 9. If `commitHead` returns false, **break** the loop.
