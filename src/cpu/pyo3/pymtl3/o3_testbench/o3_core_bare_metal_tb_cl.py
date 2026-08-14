@@ -215,6 +215,19 @@ class O3CoreBareMetalTbCL(Component):
                 if _is_exit:
                     s.exit_code = req.data
                     s.halted = True
+                elif req.cbo_type == 4:
+                    # CBO.ZERO (plan-set DECISION 2, 2026-08-13): zero the
+                    # full 64-byte cache block.  The TB does the block
+                    # alignment — the core must NOT align (it carries the
+                    # raw EA).  INVAL/CLEAN/FLUSH fall through to the no-op
+                    # branch below.
+                    block_addr = pa & ~(req.size - 1)
+                    s.mem_write(block_addr, size=req.size, data=0)
+                elif req.cbo_type in (1, 2, 3):
+                    # CBO.INVAL/CLEAN/FLUSH — cache-hint no-ops: no memory
+                    # write; still ack below (core must not decide which op
+                    # zeros — the TB emulation honors cbo_type only).
+                    pass
                 else:
                     s.mem_write(pa, size=req.size, data=req.data)
                 if os.environ.get("BGE_DEBUG"):

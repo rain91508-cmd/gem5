@@ -915,6 +915,24 @@ class DispatchCL(Component):
                         # the independent `if` (not elif) allocates the LQ+SQ pair.
                         # The SQ is allocated FIRST so the paired LQ can carry
                         # sq_idx (for the AMO RMW set_amo_data at LQ completion).
+                        # Plan-set DECISION 2 (2026-08-13): CBO (cache
+                        # maintenance) stores derive cbo_type from the machInst
+                        # and forward it via lsq_insert_store (signature already
+                        # accepts both ADR 0018 fields).  The core only CARRIES
+                        # cbo_type/address to the cache interface — the TB
+                        # emulates the per-op cache behavior.
+                        _cbo_type = 0
+                        _cbo_mi = head_inst.get(
+                            "ri_inst_static_opcode",
+                            head_inst.get("dr_inst_static_opcode", 0),
+                        )
+                        if _cbo_mi != 0:
+                            from .decode_cl import _extract_cbo_type
+
+                            # R32 waiver: _extract_cbo_type is a pure decoder
+                            # helper in decode_cl.py (machInst → cbo_type).
+                            # cl_check: allow=R32
+                            _cbo_type = _extract_cbo_type(_cbo_mi)
                         sq_idx = s.lsq_insert_store(
                             head_seqnum,
                             tid,
@@ -923,6 +941,8 @@ class DispatchCL(Component):
                             mem_size=head_mem_size,
                             is_sc=_is_sc,
                             is_release=_is_release,
+                            cache_maintenance=(_cbo_type != 0),
+                            cbo_type=_cbo_type,
                             dest_phys_reg=(
                                 iq_req.phys_dest_reg[0].flat_index
                                 if iq_req.phys_dest_reg and _is_sc

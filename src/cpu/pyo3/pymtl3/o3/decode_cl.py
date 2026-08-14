@@ -278,6 +278,34 @@ def _extract_mem_size(machInst):
     if opcode == 0x2F:  # AMO / LR / SC
         funct3 = (machInst >> 12) & 0x7
         return 1 << (funct3 & 0x3)
+    if opcode == 0x0F and ((machInst >> 12) & 0x7) == 0x2:
+        # CBO (cache maintenance) — MISC-MEM opcode 0x0F, funct3=2.
+        # CBOs operate on a full 64-byte cache block (plan-set DECISION 2,
+        # 2026-08-13).  Without this, _extract_mem_size returns 0 and the LSQ
+        # §3.5 zero-size shortcut retires cbo.zero as a no-op.
+        return 64
+    return 0
+
+
+def _extract_cbo_type(machInst):
+    """Extract the CBO operation type from a RISC-V instruction encoding.
+
+    CBO (cache maintenance) ops share opcode 0x0F (MISC-MEM) with funct3=2;
+    funct12 (bits [31:20]) selects the operation:
+      funct12 0x0 = cbo.inval -> INVAL(1)
+      funct12 0x1 = cbo.clean -> CLEAN(2)
+      funct12 0x2 = cbo.flush -> FLUSH(3)
+      funct12 0x4 = cbo.zero  -> ZERO(4)
+    Returns 0 (NONE) for non-CBO instructions.  cbo_type numbering matches
+    the CboType enum in o3/interfaces/lsq_dcache_ifc.py (plan-set DECISION 2,
+    2026-08-13, renumbered from ADR 0018).
+    """
+    if (machInst & 0x3) != 0x3:
+        return 0  # compressed (RVC) — no CBO encoding
+    if (machInst & 0x7F) == 0x0F and ((machInst >> 12) & 0x7) == 0x2:
+        funct12 = (machInst >> 20) & 0xFFF
+        _cbo_map = {0: 1, 1: 2, 2: 3, 4: 4}  # INVAL/CLEAN/FLUSH/ZERO
+        return _cbo_map.get(funct12, 0)
     return 0
 
 
@@ -1227,10 +1255,7 @@ class DecodeCL(Component):
                 _funct3_csr = (machInst >> 12) & 0x7
                 # RISC-V SYSTEM opcode 0x73, funct3 = CSRRW/CSRRS/CSRRC/
                 # CSRRWI/CSRRSI/CSRRCI (1,2,3,5,6,7) → CSR-category op.
-                if (
-                    _opcode_csr == 0x73
-                    and _funct3_csr in (1, 2, 3, 5, 6, 7)
-                ):
+                if _opcode_csr == 0x73 and _funct3_csr in (1, 2, 3, 5, 6, 7):
                     _csr_num = (machInst >> 20) & 0xFFF
                     if _csr_num in (0x001, 0x002, 0x003):
                         _fflags_needed = True
@@ -1259,6 +1284,7 @@ class DecodeCL(Component):
                 inst.fd_inst_flat_src_reg = src_regs[: P.MaxSrcRegs]
                 inst.fd_inst_flat_dest_reg = dest_regs[: P.MaxDestRegs]
                 import os as _os_dff
+
                 if _os_dff.environ.get("BGE_DEBUG"):
                     print(
                         f"[DEC_FFLAGS] seq={inst.fd_inst_seqnum} "

@@ -9,13 +9,37 @@ Load and store responses use separate CalleeIfcCL ports on the parent,
 eliminating the is_sq discriminator from the dataclass fields.
 """
 
-from dataclasses import dataclass, field
-from typing import Any, Dict
+from dataclasses import (
+    dataclass,
+    field,
+)
+from enum import Enum
+from typing import (
+    Any,
+    Dict,
+)
 
 from .types import _u64
 
 
+class CboType(Enum):
+    """Cache maintenance operation type carried on a store request (ADR 0018).
+
+    Plan-set DECISION 2 (2026-08-13) renumbered ADR 0018's CLEAN/FLUSH/ZERO
+    numbering and added INVAL.  Only ZERO causes a memory write in the TB
+    cache emulation; INVAL/CLEAN/FLUSH are cache-hint no-ops.  0 = NONE for
+    regular stores.
+    """
+
+    NONE = 0  # regular store (not a cache maintenance op)
+    INVAL = 1  # cbo.inval  (funct12 0x0)
+    CLEAN = 2  # cbo.clean  (funct12 0x1)
+    FLUSH = 3  # cbo.flush  (funct12 0x2)
+    ZERO = 4  # cbo.zero   (funct12 0x4)
+
+
 # ── Load request: LQCoreCL → D-Cache ──────────────────────────────────────
+
 
 @dataclass
 class LoadToDCacheReq:
@@ -24,9 +48,10 @@ class LoadToDCacheReq:
     seqnum is NOT carried — the D-Cache does not echo it in the response;
     response matching uses idx/is_frag1 only.
     """
+
     phys_addr: int = 0
     size: int = 4
-    idx: int = 0       # LQ entry index
+    idx: int = 0  # LQ entry index
     is_frag1: bool = False  # True for second fragment of a split load
 
     def to_dict(self) -> Dict[str, Any]:
@@ -49,14 +74,18 @@ class LoadToDCacheReq:
 
 # ── Store request: SQStoreCL → D-Cache ────────────────────────────────────
 
+
 @dataclass
 class StoreToDCacheReq:
     """SQ → D-Cache PA store request (dcache_store_pa_req)."""
+
     phys_addr: int = 0
     size: int = 4
     data: int = 0
-    cbo_type: int = 0
-    idx: int = 0       # SQ entry index
+    cbo_type: int = (
+        0  # CboType enum value (0=NONE, 1=INVAL, 2=CLEAN, 3=FLUSH, 4=ZERO)
+    )
+    idx: int = 0  # SQ entry index
     is_frag1: bool = False  # True for second fragment of a split store
 
     def to_dict(self) -> Dict[str, Any]:
@@ -83,13 +112,15 @@ class StoreToDCacheReq:
 
 # ── D-Cache → LSQ responses (separate load / store ports) ─────────────────
 
+
 @dataclass
 class LoadDCacheResp:
     """D-Cache → LQ load-data response (dcache_load_resp on LSQParentCL)."""
+
     idx: int = 0
     is_frag1: bool = False
     data: int = 0
-    fault: int = 0   # 0 = no fault; non-zero = fault code
+    fault: int = 0  # 0 = no fault; non-zero = fault code
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -117,9 +148,10 @@ class StoreDCacheResp:
     cache level (e.g. access fault after DTLB passed).  The SQ currently
     ignores it (ADR 0023) but the interface reserves the field.
     """
+
     idx: int = 0
     is_frag1: bool = False
-    fault: int = 0   # 0 = no fault; non-zero = fault code
+    fault: int = 0  # 0 = no fault; non-zero = fault code
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -139,9 +171,11 @@ class StoreDCacheResp:
 
 # ── VIPT speculative L1 D-Cache probe interfaces ──────────────────────────
 
+
 @dataclass
 class VAProbeReq:
     """LSQ → L1 D-Cache VA-indexed probe request (dcache_va_probe_req)."""
+
     tag: int = 0
     vaddr: int = 0
 
@@ -159,6 +193,7 @@ class VAProbeReq:
 @dataclass
 class VAProbePA:
     """LSQ → L1 D-Cache PA for tag comparison (dcache_va_probe_pa)."""
+
     tag: int = 0
     paddr: int = 0
 
@@ -176,6 +211,7 @@ class VAProbePA:
 @dataclass
 class VAProbeResp:
     """L1 D-Cache → LSQ VA probe response (dcache_va_probe_resp)."""
+
     tag: int = 0
     hit: bool = False
     data: int = 0
