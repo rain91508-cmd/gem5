@@ -6,7 +6,7 @@
 
 ---
 
-Last updated: 2026-08-14 (session: **interrupt delivery MERGED — the
+Last updated: 2026-08-14 (session: **review-validation — `review_2026-08-14_last_3days_commits.md` (17 commits 08-11→08-14) validated by 4 parallel read-only sub-agents; response in `docs/reviews/response_2026-08-14_last_3days_commits.md`.** 28 numbered findings: 22 CONFIRMED, 3 CONFIRMED-with-nuance, 3 REFUTED (F2.2/F-S2.2 — transitive U<U chain exists at sq_store_cl.py:2276-2277, stale block name; F-T1.3 — `if req.squashed: return` at fu_pool_cl.py:718 precedes the trigger match, guard would be dead code; F-B6.1 — constraints already added by F1 at lq_core_cl.py:2596-2599). **HF2 (latent constraint non-determinism) is a false positive in both instances — §6 top-priority #2 dropped.** Closure table 12/12 verified (10 RESOLVED closed, F5.3 + BGE_DEBUG genuinely OPEN). HF1 amendment debt (5 instances) stands as the substantive follow-up. All 17 commit verdicts hold. Prior session: **interrupt delivery MERGED — the
 `rv64mi-p-illegal` SSIP/interrupt TIMEOUT is fixed.** Plan-set
 `2026-08-14-plan-set-ssip-interrupt-delivery.md` (grilled D1-D4: TB
 interrupt controller, take at ROB head, bit-63 sentinel, exact mepc).
@@ -329,6 +329,7 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
 
 ## Open Issues / TODOs
 
+- **[OPEN] — Spec/ADR amendment debt paydown (5 instances, validated 2026-08-14 review):** the `review_2026-08-14` HF1 finding (all 5 CONFIRMED at HEAD): F-S2.1 (SQStore §2/§3.2 + LQCore §3.2 — F2 store-fault `fault_info` + `force_virt` entry field + extended `set_phys_addr` signature), F-B1.1 (SQStore §2/§3.10 `is_squashed`), F-B3.1 (ADR 0033 §12 pending-buffer cancel-clear), F-B4.1 (Commit §3.2 `squashed_only` bulk-drain), F-B5.1 (Decode/ROB no-ROB-slot NOP-elimination ADR). Recommend a single doc-commit pass. Details: `docs/reviews/response_2026-08-14_last_3days_commits.md` §8.
 - **[OPEN] — rv64mi-p-illegal: interrupt delivery MERGED, TVM/TSR gap remains (2026-08-14):** the SSIP/interrupt delivery gap is **FIXED** — plan-set `2026-08-14-plan-set-ssip-interrupt-delivery.md`, grilled D1-D4 (TB interrupt controller, take at ROB head, bit-63 sentinel `FAULT_TYPE_INTERRUPT=1<<63`, exact mepc from ROB-head next-to-execute PC). Merged + verified: `rv64mi-p-illegal` no longer TIMEOUTs (completes ~1718cy), interrupt delivery matches the Spike gold trace (taken after the MIE-enabling `csrsi mstatus,8`, mepc=0x800001f8, mcause=`0x8000000000000001`, vectored target 0x80000404, mret + mideleg=2 prevents re-fire). **BUT the test now FAILs exit=5 at `bad6`**: `sfence.vma` with `mstatus.TVM=1` fails to trap — the **mstatus.TVM/TSR privilege checks are commented out** in pyisa `pyisa/riscv/isa/formats/standard.isa:504` (`tvmChecks`) with no replacement. This is the next blocker; a new plan-set for TVM/TSR in the pyisa compute path will let `rv64mi-p-illegal` PASS. The interrupt mechanism (commit_cl.py capture+take, o3_control/o3_core `interrupt_in` aliases, TB `up_interrupt_controller` + vectored handler, riscv_isa sentinel) is committed independently.
 - **RESOLVED — Sv39 VM deferral (2026-08-14):** GRILL DECISION 2 (2026-08-13)
   deferred full Sv39 VM. RESOLVED by the system-level arc: `9610128bb0`
