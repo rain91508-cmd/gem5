@@ -57,43 +57,22 @@ fp-fcmp, fp-ldst, fp-move.)**)
 
 ## Current Focus
 
-**rv64si-p-dirty schedule-flakiness (2026-08-14) — fixing the open issue.** The
-test PASSES stably det=1 (4/4 seeds) but flakes under some copy-path/ASLR
-schedules. **Root cause:** the TB walker reads PTEs from TB memory, bypassing
-the core's SQ. **User redirect resolved:** the test uses `sfence.vma` after PTE
-writes; the model's fence is ALREADY a store-draining sync but its gate has a
-~1-cycle lag; the A/D-writeback case has no software sync. **Probe required;
-sync-flush alone insufficient.** **Grill-approved mechanism
-(plan `2026-08-14-plan-rv64si-dirty-store-forwarding.md`):** keep the fence gate;
-add the TB-side store-forwarding probe; update ADR 0039 wording. **Round-1 plan
-gap + diagnosis:** the probe eliminates the FAIL exit=9 but ELEVATED a
-pre-existing natural-schedule TIMEOUT (~0-17% → ~50-100%). Ruled out (analyzer):
-icache_resp "drop" (zero drops) + "stale MPRV/MPP" (Spike-proven correct). Root
-cause: an **unconstrained core↔TB responder ordering** (TB `up_tlb_resp`/
-`up_icache_resp` vs core `DTLBProbeCL.up_process`/`up_fire_result`) lets the
-trap-squash race fetch, which free-runs off `.text.init` → fetch access-fault
-livelock. **RE-GRILL APPROVED (D1: rdy-guard + trap-first ordering; D2: both
-fixes in arc)** — plan updated (`50a30b9243`). **Round-2 implementer STOPPED
-(2nd plan gap, 2-round cap reached → escalation).** The re-grilled "responder
-ordering" root cause was itself INCORRECT: the actual root cause is a
-**data-loss bug in `DTLBProbeCL.up_process`** — a DTLB store-fault result is
-staged in the single-slot `pending_result_*`, and a same-cycle L1 D-Cache probe
-result for a DIFFERENT entry overwrites it → fault silently dropped → TIMEOUT.
-**User escalation:** approved the full arc (probe + responder + DTLB fix + ADR),
-and asked why the rdy()/pending mechanism doesn't prevent the overwrite.
-**Answer (investigated):** `pending_result_*` is written directly by two branches
-of the internal `@update_once` block `up_process` (not via a CalleeIfcCL method),
-so no rdy() deassertion can intercept the same-block overwrite — rdy() guards
-Layer-1 method entry, not internal staging; and rdy() deassertion affects the
-next cycle, not the mid-cycle collision. **RE-GRILL APPROVED (round 3):**
-**fault-priority defer inside `up_process`** — DTLB claims the slot; the L1 branch
-checks `not pending_result_valid` and defers via a per-entry `l1_result_ready`
-latch (data already in `entry["l1_hit"]/["l1_data"]`). Plan updated
-(`a9ec2660ad`). **Round-3 implementer dispatched** on `sa-rv64si-dirty-pymtl3`
-(probe + rdy-guarded icache_resp + trap-first constraint + DTLB fault-priority
-defer). If round 3 gaps → escalate to user (round cap reached). Prior:
-review-fix arc DONE — HF1 amendment debt (`1cc6f10cab`) + F5.3 sNaN-NV
-(`559a88d330`), deferred F1.2/F-B1.2/F-T1.1/F-T1.2/BGE_DEBUG + NX/Zfa-adjacent.
+**rv64si-p-dirty schedule-flakiness FIXED + committed `43c05331c1` (2026-08-14).**
+The open issue is resolved. Root cause was twofold (analyze→grill→implement with
+2 revision rounds + user escalation): (1) the TB walker read PTEs from TB memory,
+bypassing the core's SQ — a ROB-retired not-yet-written-back store was invisible
+to a younger store's walk (FAIL exit=9); (2) a `DTLBProbeCL` data-loss bug — a
+same-cycle L1 probe result overwrote the single-slot `pending_result_*` DTLB
+fault (silently dropped → TIMEOUT). Fix (`43c05331c1`, 4 files): TB
+store-forwarding probe `_dcache_fwd_probe` (all 4 walker PTE-read sites) +
+icache_resp rdy-guard + countdown-stops-at-0 + trap-first
+`U(up_tlb_resp)<U(up_fire_result)` + DTLB fault-priority defer (`l1_result_ready`
+latch + drain pass). ADR 0039 + DTLBProbeCL spec updated. **Verified on
+canonical: rv64si-p-dirty 20/20 natural-schedule PASS, 14/14 seeds, 7/7
+regression ELFs, 511/511 block tests.** Plan:
+`2026-08-14-plan-rv64si-dirty-store-forwarding.md`. Prior: review-fix arc DONE —
+HF1 amendment debt (`1cc6f10cab`) + F5.3 sNaN-NV (`559a88d330`), deferred
+F1.2/F-B1.2/F-T1.1/F-T1.2/BGE_DEBUG + NX/Zfa-adjacent.
 
 **rv64mi 16/17 + rv64si 5/7 PASS — privileged arc COMPLETE + committed
 `8ce8f595ad` (2026-08-13).** Two-phase arc (plan-set
@@ -382,10 +361,7 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
   break-on-head pattern (and LQCoreCL shares the holes strategy) — a latent
   same-class issue for loads, not exercised by any current test. Worth a
   future mechanism decision.
-- **NEW — rv64si-p-dirty schedule-flaky observation (2026-08-14):** the
-  hypervisor implementer reported rv64si-p-dirty flakes under some copy-path/
-  ASLR schedules (canonical byte-identical tree also flaked 7/20 in its test);
-  the det=1 standard passes stably (verified 4/4 seeds on canonical HEAD).
+- **RESOLVED — rv64si-p-dirty schedule-flaky observation (2026-08-14, commit `43c05331c1`):** fixed via the analyze→grill→implement flow. Two root causes: (1) the TB walker read PTEs from TB memory, bypassing the core's SQ (store-buffer window invisible to younger walks → FAIL exit=9); (2) a `DTLBProbeCL` single-slot `pending_result_*` data-loss — a same-cycle L1 probe result overwrote the DTLB fault (→ TIMEOUT). Fix: TB store-forwarding probe + icache_resp rdy-guard + trap-first constraint + DTLB fault-priority defer. Verified on canonical: 20/20 natural-schedule PASS, 14/14 seeds, 7/7 regression, 511/511 block tests.
 - **RESOLVED — rv64ui ISA Testbench integration TIMEOUT (2026-08-11):** caused
   by the P2 `iq_cl.py` rewrite dropping the `-1 → Int` cluster normalization
   (`iq_dispatch_fanout[-1]` aliased the MEM IQ → mem-IQ entry leaked →
