@@ -252,15 +252,26 @@ class O3CoreBareMetalTbCL(Component):
                     icache_resp_fault_addr=fault_addr,
                     icache_resp_ready=True,
                 )
-                if s._cfg_mem_latency == 0:
+                if s.core.icache_resp.rdy():
                     s.core.icache_resp(resp)
                 else:
-                    s._icache_resp_fifo.append([resp, s._cfg_mem_latency])
+                    # ROUND-2 FIX (rdy-guard): the core's icache_resp is a
+                    # SINGLE-slot CalleeIfcCL (fetch_cl.py rdy: pending slot
+                    # must be empty).  Firing blindly overwrites an
+                    # un-consumed response (silent drop -> fetch hang) when
+                    # >1 response is produced in a cycle.  Hold at countdown 0
+                    # and retry next cycle (backpressure), mirroring
+                    # ICacheCL.up_forward_outputs (icache_cl.py:712-729).
+                    s._icache_resp_fifo.append([resp, 0])
             s._icache_pending.clear()
             remaining = []
             for entry in s._icache_resp_fifo:
                 if entry[1] == 0:
-                    s.core.icache_resp(entry[0])
+                    if s.core.icache_resp.rdy():
+                        s.core.icache_resp(entry[0])
+                    else:
+                        # backpressure: hold at countdown 0, retry next cycle
+                        remaining.append(entry)
                 else:
                     remaining.append(entry)
             s._icache_resp_fifo = remaining
@@ -532,16 +543,23 @@ class O3CoreBareMetalTbCL(Component):
                 s.state_va_probe_tag = 0
                 s._va_probe_fifo = []
             else:
-                # Decrement countdowns in all response FIFOs
+                # Decrement countdowns in all response FIFOs.  ROUND-2 FIX:
+                # do not decrement below 0 — the icache_resp fifo now holds
+                # backpressured responses at countdown 0 (rdy-guard) that must
+                # stay at 0 until the core accepts them.
                 s._dbg_cycle += 1
                 for entry in s._tlb_resp_fifo:
-                    entry[1] -= 1
+                    if entry[1] > 0:
+                        entry[1] -= 1
                 for entry in s._icache_resp_fifo:
-                    entry[1] -= 1
+                    if entry[1] > 0:
+                        entry[1] -= 1
                 for entry in s._dcache_load_resp_fifo:
-                    entry[1] -= 1
+                    if entry[1] > 0:
+                        entry[1] -= 1
                 for entry in s._dcache_store_resp_fifo:
-                    entry[1] -= 1
+                    if entry[1] > 0:
+                        entry[1] -= 1
                 # VA probe phase machine (FIFO head serviced per 3-cycle slot)
                 if s.state_va_probe_phase == 0:
                     if s._va_probe_fifo:
@@ -555,6 +573,24 @@ class O3CoreBareMetalTbCL(Component):
                         s._va_probe_fifo.pop(0)
 
         s.up_tb = up_tb
+
+        # ROUND-2 FIX (trap-first ordering, plan §2.4 re-grill D1): anchor the
+        # TB's DTLB fault-result path ahead of core dispatch so the trap lands
+        # before fetch runs off the end of .text.init.  The TB up_tlb_resp is
+        # already transitively ordered before DTLBProbeCL up_process via
+        # M(s.dtlb_resp) < U(up_process), but up_process and up_fire_result are
+        # deliberately unconstrained (the result is registered through
+        # @update_ff).  A bad random.shuffle can place up_fire_result before
+        # up_tlb_resp, delaying the trap-squash while fetch free-runs off the
+        # end -> fetch access-fault livelock -> TIMEOUT.  Same-cycle constraint
+        # discipline: U(up_tlb_resp) before U(up_fire_result) forces the TB
+        # walker (which produces the DTLB fault) to run before the result-fire
+        # block in the same cycle.
+        from pymtl3 import U
+
+        s.add_constraints(
+            U(s.up_tlb_resp) < U(s.core.iew.lsq.dtlb_probe.up_fire_result),
+        )
 
     # ------------------------------------------------------------------
     # Paged sparse memory model (4 KiB pages, lazy allocation)
@@ -657,6 +693,24 @@ class O3CoreBareMetalTbCL(Component):
     # Returns (paddr, FaultInfo).
     # ------------------------------------------------------------------
 
+    def _dcache_fwd_probe(s, pte_addr):
+        """Store-buffer forwarding probe (plan 2026-08-14, grill D1).
+
+        The MMU walkers read PTEs from TB memory directly, which bypasses the
+        store queue: a store that ROB-retired but has not yet reached TB
+        memory (still in `_dcache_store_pending`) is invisible to a younger
+        store's walk -> stale PTE -> rv64si-p-dirty FAIL/TIMEOUT.  Before each
+        `mem_read(pte_addr, 8)`, probe the D-Cache store buffer for a store
+        whose `phys_addr` matches the PTE address (8-byte aligned) and return
+        the latest forwarded data on hit (later stores win).  Returns None on
+        miss (caller falls back to TB memory).
+        """
+        _fwd = None
+        for st in s._dcache_store_pending:
+            if (st.phys_addr & ~0x7) == (pte_addr & ~0x7):
+                _fwd = st.data
+        return _fwd
+
     def _sv39_walk(s, req):
         from o3.interfaces.types import FaultInfo
 
@@ -723,7 +777,14 @@ class O3CoreBareMetalTbCL(Component):
             ptshift = i * 9
             idx = (vaddr >> (12 + ptshift)) & 0x1FF
             pte_paddr = ptbase + idx * 8
-            pte = s.mem_read(pte_paddr, 8) & ((1 << 64) - 1)
+            # Store-forwarding probe (plan 2026-08-14, grill D1): committed
+            # stores buffered in the TB D-Cache store path must be visible to
+            # this PTE read even before writeback (see _dcache_fwd_probe).
+            pte = s._dcache_fwd_probe(pte_paddr)
+            if pte is None:
+                pte = s.mem_read(pte_paddr, 8) & ((1 << 64) - 1)
+            else:
+                pte &= (1 << 64) - 1
             ppn = (pte >> 10) & 0xFFFFFFFFFFF
 
             if pte & PTE_RSVD:
@@ -861,7 +922,14 @@ class O3CoreBareMetalTbCL(Component):
                 ptshift = i * 9
                 idx = (gpa >> (12 + ptshift)) & 0x1FF
                 pte_paddr = ptbase + idx * 8
-                pte = s.mem_read(pte_paddr, 8) & ((1 << 64) - 1)
+                # Store-forwarding probe (plan 2026-08-14, grill D1) — same
+                # latent bug class as the single-stage walker: a pending
+                # D-Cache store to this G-stage PTE must be visible here.
+                pte = s._dcache_fwd_probe(pte_paddr)
+                if pte is None:
+                    pte = s.mem_read(pte_paddr, 8) & ((1 << 64) - 1)
+                else:
+                    pte &= (1 << 64) - 1
                 ppn = (pte >> 10) & 0xFFFFFFFFFFF
                 if pte & PTE_RSVD:
                     break
@@ -922,7 +990,13 @@ class O3CoreBareMetalTbCL(Component):
                     # G-stage fault on an implicit VS PTE fetch:
                     # mtval2 = the faulting PTE's GPA >> 2.
                     return (0, _gfault(pte_gpa >> 2))
-                pte = s.mem_read(pte_spa, 8) & ((1 << 64) - 1)
+                # Store-forwarding probe (plan 2026-08-14, grill D1) — the
+                # VS-stage PTE fetch must see pending D-Cache stores too.
+                pte = s._dcache_fwd_probe(pte_spa)
+                if pte is None:
+                    pte = s.mem_read(pte_spa, 8) & ((1 << 64) - 1)
+                else:
+                    pte &= (1 << 64) - 1
                 ppn = (pte >> 10) & 0xFFFFFFFFFFF
 
                 if pte & PTE_RSVD:
@@ -1052,7 +1126,14 @@ class O3CoreBareMetalTbCL(Component):
             ptshift = i * 9
             idx = (vaddr >> (12 + ptshift)) & 0x1FF
             pte_paddr = ptbase + idx * 8
-            pte = s.mem_read(pte_paddr, 8) & ((1 << 64) - 1)
+            # Store-forwarding probe (plan 2026-08-14, grill D1): committed
+            # stores buffered in the TB D-Cache store path must be visible to
+            # this PTE read even before writeback (see _dcache_fwd_probe).
+            pte = s._dcache_fwd_probe(pte_paddr)
+            if pte is None:
+                pte = s.mem_read(pte_paddr, 8) & ((1 << 64) - 1)
+            else:
+                pte &= (1 << 64) - 1
             ppn = (pte >> 10) & 0xFFFFFFFFFFF
 
             if pte & PTE_RSVD:

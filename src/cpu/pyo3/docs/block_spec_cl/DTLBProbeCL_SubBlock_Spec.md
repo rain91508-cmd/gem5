@@ -80,6 +80,8 @@ The DTLBProbeCL is a sub-block of the LSQ responsible for DTLB translation and V
 1. If `hit=True`: L1 hit! Send `translate_result(tag, paddr, fault=0, l1_hit=True, l1_data=data)` to parent
 2. If `hit=False`: L1 miss. Send `translate_result(tag, paddr, fault=0, l1_hit=False, l1_data=0)` to parent (parent will send `dcache_pa_req`)
 
+> **Registered single-slot result output + same-cycle arbitration (2026-08-14, round-3 fix):** `translate_result` is a **registered, single-slot** output — staged in `up_process` (`pending_result_*`), committed by `@update_ff`, fired by `up_fire_result` (one result per cycle). When a DTLB fault/miss-recovery result and an L1 probe result for **different** entries arrive in the same cycle, the **DTLB result takes the slot** (block order in `up_process`) and the **L1 result is deferred**, not dropped: it is latched in the entry (`l1_result_ready`) and staged by a drain pass at the top of `up_process` whenever the slot is free (held in the entry, `result_sent=False`). The slot is released at the cycle boundary by `up_clear`. Without this arbitration, the L1 path would overwrite the DTLB fault, silently dropping it (store page fault lost → ROB stall → TIMEOUT).
+
 ### 3.4 DTLB Miss Recovery
 
 If DTLB misses (multi-cycle page walk):

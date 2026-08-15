@@ -86,6 +86,13 @@ class DTLBProbeCL(Component):
                     "dtlb_done": False,
                     "result_sent": False,
                     "l1_cancelled": False,
+                    # ROUND-3 FIX (plan §2.5): per-entry latch — an L1 probe
+                    # result for this entry is ready to send but the single
+                    # pending_result_* slot was claimed by a higher-priority
+                    # DTLB fault/miss-recovery in the same cycle.  The drain
+                    # pass at the top of up_process stages it when the slot
+                    # frees (defer, never drop).
+                    "l1_result_ready": False,
                 }
             return result
 
@@ -242,6 +249,51 @@ class DTLBProbeCL(Component):
             # @update_once writer of next_in_flight — merged copy block keeps
             # R14b single-writer satisfied).
             s.next_in_flight = list(s.state_in_flight)
+
+            # ROUND-3 FIX (plan §2.5): drain pass — stage a deferred L1
+            # result (entry["l1_result_ready"] latch, set by the L1 branch
+            # when the single result slot was busy) whenever the slot is free
+            # this cycle.  Deferring holds the result in the entry instead of
+            # dropping it, so a same-cycle DTLB fault/miss-recovery that
+            # claimed the slot (priority, handled below by block order) no
+            # longer loses the L1 result.  The drain pass itself yields to a
+            # same-cycle DTLB claim: the DTLB branch below runs later in this
+            # block and would otherwise overwrite the slot with the fault,
+            # re-introducing the overwrite (a "second overwrite" on a
+            # stretched deferral).
+            _dtlb_will_claim = False
+            if s.pending_dtlb_resp:
+                _d_entry = s.next_in_flight[s.pending_dtlb_tag]
+                if (
+                    _d_entry["active"]
+                    and not s.pending_dtlb_miss
+                    and (
+                        s.pending_dtlb_fault.fault_code != 0
+                        or _d_entry["l1_cancelled"]
+                    )
+                ):
+                    _dtlb_will_claim = True
+            if not s.pending_result_valid and not _dtlb_will_claim:
+                for _i in range(s.cfg_max_tags):
+                    _l_entry = s.next_in_flight[_i]
+                    if (
+                        _l_entry["active"]
+                        and _l_entry["l1_result_ready"]
+                        and _l_entry["dtlb_done"]
+                        and not _l_entry["result_sent"]
+                    ):
+                        s.pending_result_valid = True
+                        s.pending_result_tag = _i
+                        s.pending_result_paddr = _l_entry["paddr"]
+                        s.pending_result_fault = as_fault_info(
+                            _l_entry["fault"]
+                        )
+                        s.pending_result_l1_hit = _l_entry["l1_hit"]
+                        s.pending_result_l1_data = _l_entry["l1_data"]
+                        _l_entry["result_sent"] = True
+                        _l_entry["l1_result_ready"] = False
+                        break
+
             # Process translate_req: send DTLB + L1 probe
             if s.pending_translate_req:
                 tag = s.pending_translate_tag
@@ -255,6 +307,9 @@ class DTLBProbeCL(Component):
                 entry["dtlb_done"] = False
                 entry["result_sent"] = False
                 entry["l1_cancelled"] = False  # reset for tag reuse (ADR 0015)
+                entry["l1_result_ready"] = (
+                    False  # round-3: reset for tag reuse
+                )
 
                 # DECISION 1: read the per-request VM context from the
                 # committed CSR state at request-emit time and carry it on
@@ -390,15 +445,28 @@ class DTLBProbeCL(Component):
                     entry["l1_data"] = s.pending_l1_data
                     # If DTLB done and result not sent, send result
                     if entry["dtlb_done"] and not entry["result_sent"]:
-                        s.pending_result_valid = True
-                        s.pending_result_tag = tag
-                        s.pending_result_paddr = entry["paddr"]
-                        # in-flight fault is the int mcause; wrap for the
-                        # fault-descriptor translate_result contract.
-                        s.pending_result_fault = as_fault_info(entry["fault"])
-                        s.pending_result_l1_hit = s.pending_l1_hit
-                        s.pending_result_l1_data = s.pending_l1_data
-                        entry["result_sent"] = True
+                        # ROUND-3 FIX (plan §2.5): the single pending_result_*
+                        # slot may already be claimed by a higher-priority DTLB
+                        # fault/miss-recovery for a DIFFERENT entry earlier in
+                        # this block.  Do NOT overwrite (that silently drops the
+                        # fault -> ROB head stall -> fetch free-run -> TIMEOUT).
+                        # Latch the ready result in the entry instead; the drain
+                        # pass at the top of up_process stages it when the slot
+                        # frees (defer one or more cycles, never drop).
+                        if not s.pending_result_valid:
+                            s.pending_result_valid = True
+                            s.pending_result_tag = tag
+                            s.pending_result_paddr = entry["paddr"]
+                            # in-flight fault is the int mcause; wrap for the
+                            # fault-descriptor translate_result contract.
+                            s.pending_result_fault = as_fault_info(
+                                entry["fault"]
+                            )
+                            s.pending_result_l1_hit = s.pending_l1_hit
+                            s.pending_result_l1_data = s.pending_l1_data
+                            entry["result_sent"] = True
+                        else:
+                            entry["l1_result_ready"] = True
                 s.pending_l1_resp = False
 
         s.up_process = up_process
@@ -484,6 +552,10 @@ class DTLBProbeCL(Component):
                     if s.state_in_flight[i]["result_sent"]:
                         s.state_in_flight[i]["active"] = False
                         s.state_in_flight[i]["result_sent"] = False
+                        # ROUND-3 FIX (plan §2.5): clear the deferral latch on
+                        # deactivation (a stale latch on a recycled tag would
+                        # otherwise be a spurious drain-pass candidate).
+                        s.state_in_flight[i]["l1_result_ready"] = False
                 # Commit pending translate_result output -> state
                 s.state_result_valid = s.pending_result_valid
                 s.state_result_tag = s.pending_result_tag

@@ -29,7 +29,7 @@ The core's D-side translation request `lsq_dtlb_req` carries, in addition to the
 - `vsatp` (64b), `hgatp` (64b) — hypervisor translation CSRs (two-stage)
 - `hade_m`/`hade_h` (1b each) — menvcfg/henvcfg bit 61 (A/D writeback enable)
 
-**Why per-request context (F1):** the request is self-contained so the MMU can be **stateless** — it derives the translation regime purely from the request (M∧¬(MPRV∧MPP≠M) → bare; S/U → Sv39 single-stage; `force_virt ∨ v` → two-stage). No reprogram events; `sfence.vma`/`hfence` remain no-ops — the walker reads committed memory, so the next request sees a mapping change (exactly what rv64si-p-icache-alias demands). This avoids an event-based `csr_program` port's same-cycle reprogram-vs-request ordering hazard.
+**Why per-request context (F1):** the request is self-contained so the MMU can be **stateless** — it derives the translation regime purely from the request (M∧¬(MPRV∧MPP≠M) → bare; S/U → Sv39 single-stage; `force_virt ∨ v` → two-stage). No reprogram events; `sfence.vma`/`hfence` are not MMU events — the walker reads through the D-Cache store path (committed memory + a store-buffer forwarding probe), so the next request sees a mapping change (exactly what rv64si-p-icache-alias demands). This avoids an event-based `csr_program` port's same-cycle reprogram-vs-request ordering hazard.
 
 ### Response side — fault descriptor (replaces bare `fault:int`)
 
@@ -73,6 +73,7 @@ The page-table walker lives inside the core (gem5-style).
 - The core emits a wide per-request context; the TB MMU is stateless and derives the regime itself.
 - Memory faults carry a full descriptor (mcause/mtval/mtval2/mtinst) — mtval is no longer always 0.
 - Store translation faults now trap (F2).
-- `sfence.vma`/`hfence.*` remain no-ops — a stateless walker sees mapping changes on the next request.
+- `sfence.vma`/`hfence.*` are not MMU events — the MMU stays stateless (no reprogram). The walker probes the store buffer, so committed stores are visible **without** a sync; the fence's ordering (serialize behind the store-buffer drain) is a **core-side** behavior (`commit_cl.py` releases the fence only when `not iew_has_stores`), not an MMU event.
 - Hypervisor two-stage translation (hlv/hsv via `force_virt`) works through the same interface.
 - The TB must serialize `dtlb_resp` to one per cycle.
+- **TB responder scheduling contract (2026-08-14):** (1) the TB I-Cache responder is **rdy-guarded** — it fires `icache_resp` only when `s.core.icache_resp.rdy()` (the core's single-slot CalleeIfcCL; a blind send overwrites an un-consumed response → fetch hang); backpressured responses are held at countdown 0 and retried next cycle (mirrors `ICacheCL.up_forward_outputs`). (2) the TB `up_tlb_resp` (which produces the DTLB fault) is ordered **before** core `DTLBProbeCL.up_fire_result` (`U(up_tlb_resp) < U(up_fire_result)`) so a store page fault lands before fetch free-runs off the end of the code — without it, a bad `random.shuffle` delays the trap-squash and fetch livelocks on an access fault.
