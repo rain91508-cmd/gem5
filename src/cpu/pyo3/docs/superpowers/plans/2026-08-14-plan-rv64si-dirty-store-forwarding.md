@@ -2,6 +2,11 @@
 
 > **Status:** REVISED + RE-GRILL APPROVED (2026-08-14) — Phase 2 implementer authorized
 > (round 2 of the plan-revision loop; the revised mechanism adds the TB responder fix).
+> **REVISED AGAIN (2026-08-14, escalation + re-grill)** — round-2 implementer's "responder
+> ordering" root cause was itself incorrect; the actual root cause is the `DTLBProbeCL`
+> single-slot `pending_result_*` overwrite (data-loss). User re-grill approved the
+> **fault-priority defer inside `up_process`** (round-3 DTLB fix, on top of the probe +
+> responder work already in the copy).
 > **Date:** 2026-08-14
 > **Problem:** `rv64si-p-dirty` schedule-flakiness (open issue). The TB walker reads PTEs
 > from TB memory directly, bypassing the store queue — a ROB-retired but not-yet-SQ-
@@ -75,6 +80,33 @@ order the trap-squash races fetch, which free-runs off `.text.init` → fetch ac
    fetch runs off the end of the code.
 **Re-grill-approved scope (D2 — both fixes in this arc):** the probe (FAIL) + the responder race
 (TIMEOUT), plus the ADR 0039 wording update (probe + responder ordering contract).
+
+## 2.5 REVISED mechanism (round 3, escalation) — DTLBProbeCL single-slot fault-priority defer
+
+The round-2 implementer's second plan gap: the re-grilled "responder ordering" was itself
+incorrect. The actual root cause of the elevated TIMEOUT is a **data-loss bug in
+`DTLBProbeCL.up_process`** (canonical shared model): a DTLB store-fault result is staged into the
+single-slot `pending_result_*` (`dtlb_probe_cl.py:347`), and a same-cycle L1 D-Cache probe result
+for a DIFFERENT entry overwrites it (`:393`) → the fault is silently dropped → ROB head stalls at
+the faulting store → fetch free-runs → access-fault livelock → TIMEOUT.
+
+**Why rdy() cannot fix it (investigated):** `pending_result_*` is written directly by two branches
+of the internal `@update_once` block `up_process` (not via a CalleeIfcCL method), so no rdy()
+deassertion can intercept the same-block overwrite; and rdy() deassertion would affect the NEXT
+cycle, not the mid-cycle collision (the L1 response is already queued before `up_process` runs).
+
+**Grill-approved fix (fault-priority defer inside `up_process`):**
+1. The DTLB branch claims the single slot first (as it does today).
+2. The L1 branch checks `not pending_result_valid` before staging; its data is already saved in
+   `entry["l1_hit"]`/`entry["l1_data"]` at `:395-396`.
+3. Robust form: a per-entry `l1_result_ready` latch + a small drain pass at the top of
+   `up_process` that stages a ready entry's result whenever the slot is free (defer the L1 result
+   one cycle rather than dropping it; avoid a second-overwrite on a stretched deferral).
+4. Priority (DTLB fault/miss-recovery > L1 result) is preserved by block order.
+**Spec impact:** `DTLBProbeCL_SubBlock_Spec.md` §3.2/§3.3 must document: (1) `translate_result` is a
+registered single-slot output; (2) same-cycle DTLB-fault + L1-result for different entries →
+DTLB takes the slot, L1 deferred (held in the entry, not dropped); (3) slot released at cycle
+boundary by `up_clear`.
 
 ## 3. Scope boundaries
 
