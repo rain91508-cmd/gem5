@@ -65,15 +65,19 @@ writes; the model's fence is ALREADY a store-draining sync but its gate has a
 ~1-cycle lag; the A/D-writeback case has no software sync. **Probe required;
 sync-flush alone insufficient.** **Grill-approved mechanism
 (plan `2026-08-14-plan-rv64si-dirty-store-forwarding.md`):** keep the fence gate;
-add the TB-side store-forwarding probe; update ADR 0039 wording. **Implementer
-reported PLAN GAP:** the probe eliminates the FAIL exit=9 but ELEVATES a
-pre-existing TIMEOUT flake to ~50-100% (fetch livelock: FTQ fills at 0x8000042c
-with ack=0, I-Cache never responds — TB `up_icache_resp` drops an unconsumed
-response when core rdy()=false; plus a contributing stale MPRV/MPP in the DTLB
-req). Plan-gap analyzer dispatched on `sa-rv64si-dirty-pymtl3` to diagnose the
-elevated TIMEOUT and propose the revised mechanism. Prior: review-fix arc DONE —
-HF1 amendment debt (`1cc6f10cab`) + F5.3 sNaN-NV (`559a88d330`), deferred
-F1.2/F-B1.2/F-T1.1/F-T1.2/BGE_DEBUG + NX/Zfa-adjacent.
+add the TB-side store-forwarding probe; update ADR 0039 wording. **Round-1 plan
+gap + diagnosis:** the probe eliminates the FAIL exit=9 but ELEVATED a
+pre-existing natural-schedule TIMEOUT (~0-17% → ~50-100%). Ruled out (analyzer):
+icache_resp "drop" (zero drops) + "stale MPRV/MPP" (Spike-proven correct). Root
+cause: an **unconstrained core↔TB responder ordering** (TB `up_tlb_resp`/
+`up_icache_resp` vs core `DTLBProbeCL.up_process`/`up_fire_result`) lets the
+trap-squash race fetch, which free-runs off `.text.init` → fetch access-fault
+livelock. **RE-GRILL APPROVED (D1: rdy-guard + trap-first ordering; D2: both
+fixes in arc)** — plan updated (`50a30b9243`). **Round-2 implementer dispatched**
+on `sa-rv64si-dirty-pymtl3` (probe + rdy-guarded icache_resp + trap-first DTLB
+ordering). If round 2 hits another gap → escalate to user (2-round cap). Prior:
+review-fix arc DONE — HF1 amendment debt (`1cc6f10cab`) + F5.3 sNaN-NV
+(`559a88d330`), deferred F1.2/F-B1.2/F-T1.1/F-T1.2/BGE_DEBUG + NX/Zfa-adjacent.
 
 **rv64mi 16/17 + rv64si 5/7 PASS — privileged arc COMPLETE + committed
 `8ce8f595ad` (2026-08-13).** Two-phase arc (plan-set
