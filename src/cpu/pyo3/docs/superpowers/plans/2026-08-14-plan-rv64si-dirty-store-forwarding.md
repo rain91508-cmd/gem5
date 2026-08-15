@@ -1,6 +1,7 @@
 # Plan rv64si-p-dirty — walker must observe committed stores (store-forwarding probe)
 
-> **Status:** GRILL APPROVED (2026-08-14) — Phase 2 implementer authorized.
+> **Status:** REVISED + RE-GRILL APPROVED (2026-08-14) — Phase 2 implementer authorized
+> (round 2 of the plan-revision loop; the revised mechanism adds the TB responder fix).
 > **Date:** 2026-08-14
 > **Problem:** `rv64si-p-dirty` schedule-flakiness (open issue). The TB walker reads PTEs
 > from TB memory directly, bypassing the store queue — a ROB-retired but not-yet-SQ-
@@ -54,12 +55,35 @@ Two phrasing changes to `/home/cp/gem5/src/cpu/pyo3/docs/superpowers/o3_execute/
    the store buffer so committed stores are visible without a sync, and that the fence's
    ordering (serialize behind the store-buffer drain) is a core-side behavior, not an MMU event.
 
+## 2.4 REVISED mechanism — TB responder scheduling fix (re-grill D1+D2, 2026-08-14)
+
+The implementer's plan-gap analysis (round 1) showed the probe eliminates the FAIL exit=9 but
+elevates a pre-existing natural-schedule TIMEOUT (~0-17% → ~50-100%). The plan-gap analyzer
+(root cause): the elevated TIMEOUT is a **pre-existing missing-scheduling-constraint bug** at the
+core↔TB responder boundary — the relative order of TB `up_tlb_resp`/`up_icache_resp` vs core
+`DTLBProbeCL.up_process`/`up_fire_result` is unconstrained, so under a bad `random.shuffle`
+order the trap-squash races fetch, which free-runs off `.text.init` → fetch access-fault livelock
+→ TIMEOUT. Ruled out: icache_resp "drop" (zero drops by instrumentation) and "stale MPRV/MPP"
+(Spike-proven architecturally correct).
+
+**Re-grill-approved fix (D1 — rdy-guard + trap-first ordering):**
+1. **rdy-guard the TB `up_icache_resp`:** mirror the in-core `ICacheCL.up_forward_outputs`
+   pattern (`icache_cl.py:712-729` — `if s.icache_to_fetch.rdy(): s.icache_to_fetch(resp)`) so
+   the TB only fires a response when the core can accept it (backpressure, not blind send).
+2. **trap-first ordering:** constrain the DTLB fault-result path ahead of fetch's free-run — the
+   TB `up_tlb_resp`/`dtlb_resp` must be ordered before core dispatch so the trap lands before
+   fetch runs off the end of the code.
+**Re-grill-approved scope (D2 — both fixes in this arc):** the probe (FAIL) + the responder race
+(TIMEOUT), plus the ADR 0039 wording update (probe + responder ordering contract).
+
 ## 3. Scope boundaries
 
 - **NOT in scope:** the SQ-side phys-addr probe (future-proofing, deferred); draining the store
   buffer on a fence (HW-unfriendly); the natural flake (not reproducible without stall injection
   — the latent bug is the walker bypassing the store buffer).
 - `_two_stage_walk` and `_sv39_walk_fetch` get the same probe (same latent bug class).
+- **NOT in scope:** the "stale MPRV/MPP" (ruled out — Spike-proven correct); the icache_resp
+  "drop" (ruled out — zero drops).
 
 ## 4. Repro + validation test set
 
