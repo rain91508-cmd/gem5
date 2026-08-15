@@ -80,13 +80,20 @@ ordering" root cause was itself INCORRECT: the actual root cause is a
 staged in the single-slot `pending_result_*`, and a same-cycle L1 D-Cache probe
 result for a DIFFERENT entry overwrites it → fault silently dropped → TIMEOUT.
 **User escalation:** approved the full arc (probe + responder + DTLB fix + ADR),
-and asked a precise mechanism question — "normally a pending var is not
-overwritten if rdy() is deasserted — why is this mechanism not working?" A
-focused analyzer is investigating exactly that (is the overwrite below the
-rdy() level inside `up_process`, or should rdy() be wired to deassert?) before
-the DTLB fix is re-grilled. Prior: review-fix arc DONE — HF1 amendment debt
-(`1cc6f10cab`) + F5.3 sNaN-NV (`559a88d330`), deferred F1.2/F-B1.2/F-T1.1/F-T1.2/
-BGE_DEBUG + NX/Zfa-adjacent.
+and asked why the rdy()/pending mechanism doesn't prevent the overwrite.
+**Answer (investigated):** `pending_result_*` is written directly by two branches
+of the internal `@update_once` block `up_process` (not via a CalleeIfcCL method),
+so no rdy() deassertion can intercept the same-block overwrite — rdy() guards
+Layer-1 method entry, not internal staging; and rdy() deassertion affects the
+next cycle, not the mid-cycle collision. **RE-GRILL APPROVED (round 3):**
+**fault-priority defer inside `up_process`** — DTLB claims the slot; the L1 branch
+checks `not pending_result_valid` and defers via a per-entry `l1_result_ready`
+latch (data already in `entry["l1_hit"]/["l1_data"]`). Plan updated
+(`a9ec2660ad`). **Round-3 implementer dispatched** on `sa-rv64si-dirty-pymtl3`
+(probe + rdy-guarded icache_resp + trap-first constraint + DTLB fault-priority
+defer). If round 3 gaps → escalate to user (round cap reached). Prior:
+review-fix arc DONE — HF1 amendment debt (`1cc6f10cab`) + F5.3 sNaN-NV
+(`559a88d330`), deferred F1.2/F-B1.2/F-T1.1/F-T1.2/BGE_DEBUG + NX/Zfa-adjacent.
 
 **rv64mi 16/17 + rv64si 5/7 PASS — privileged arc COMPLETE + committed
 `8ce8f595ad` (2026-08-13).** Two-phase arc (plan-set
