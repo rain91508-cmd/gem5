@@ -73,11 +73,20 @@ cause: an **unconstrained core↔TB responder ordering** (TB `up_tlb_resp`/
 `up_icache_resp` vs core `DTLBProbeCL.up_process`/`up_fire_result`) lets the
 trap-squash race fetch, which free-runs off `.text.init` → fetch access-fault
 livelock. **RE-GRILL APPROVED (D1: rdy-guard + trap-first ordering; D2: both
-fixes in arc)** — plan updated (`50a30b9243`). **Round-2 implementer dispatched**
-on `sa-rv64si-dirty-pymtl3` (probe + rdy-guarded icache_resp + trap-first DTLB
-ordering). If round 2 hits another gap → escalate to user (2-round cap). Prior:
-review-fix arc DONE — HF1 amendment debt (`1cc6f10cab`) + F5.3 sNaN-NV
-(`559a88d330`), deferred F1.2/F-B1.2/F-T1.1/F-T1.2/BGE_DEBUG + NX/Zfa-adjacent.
+fixes in arc)** — plan updated (`50a30b9243`). **Round-2 implementer STOPPED
+(2nd plan gap, 2-round cap reached → escalation).** The re-grilled "responder
+ordering" root cause was itself INCORRECT: the actual root cause is a
+**data-loss bug in `DTLBProbeCL.up_process`** — a DTLB store-fault result is
+staged in the single-slot `pending_result_*`, and a same-cycle L1 D-Cache probe
+result for a DIFFERENT entry overwrites it → fault silently dropped → TIMEOUT.
+**User escalation:** approved the full arc (probe + responder + DTLB fix + ADR),
+and asked a precise mechanism question — "normally a pending var is not
+overwritten if rdy() is deasserted — why is this mechanism not working?" A
+focused analyzer is investigating exactly that (is the overwrite below the
+rdy() level inside `up_process`, or should rdy() be wired to deassert?) before
+the DTLB fix is re-grilled. Prior: review-fix arc DONE — HF1 amendment debt
+(`1cc6f10cab`) + F5.3 sNaN-NV (`559a88d330`), deferred F1.2/F-B1.2/F-T1.1/F-T1.2/
+BGE_DEBUG + NX/Zfa-adjacent.
 
 **rv64mi 16/17 + rv64si 5/7 PASS — privileged arc COMPLETE + committed
 `8ce8f595ad` (2026-08-13).** Two-phase arc (plan-set
