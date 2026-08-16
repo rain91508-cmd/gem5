@@ -40,6 +40,8 @@ from .interfaces.commit_rob_ifc import (
     CommitToROBReq,
     ROBClearCanCommitReq,
     ROBClearCanCommitResp,
+    ROBFindReq,
+    ROBFindResp,
     ROBHeadInst,
     ROBReadHeadReq,
     ROBReadHeadResp,
@@ -271,6 +273,15 @@ class CommitCL(Component):
         s._next_bc_commit_pc = [0] * s._cfg_max_threads
         s._next_bc_done_seqnum = [0] * s._cfg_max_threads
         s._next_bc_branch_taken = [False] * s._cfg_max_threads
+        # bpred bb_idx carriers (bpred arc 2026-08-16):
+        #   bc_bb_idx      — bb_idx of the squashed/committed branch for a
+        #                    commit-initiated squash (corrective type=1 uses
+        #                    the branch's bb_idx; simple type=0 uses the
+        #                    committed head's propagated bb_idx).
+        #   bc_commit_bb_idx — bb_idx of the normally-committed head (drives
+        #                    the BAC BPU training walk; Frontend Spec §3.4).
+        s._next_bc_bb_idx = [-1] * s._cfg_max_threads
+        s._next_bc_commit_bb_idx = [None] * s._cfg_max_threads
         # DEBUG: track last committed PC (not +4) for trace comparison
         s._next_bc_committed_pc = [0] * s._cfg_max_threads
         s._next_bc_interrupt_pending = [False] * s._cfg_max_threads
@@ -432,6 +443,10 @@ class CommitCL(Component):
         s.rob_retire = CallerIfcCL(Type=ROBRetireResp)
         s.rob_squash = CallerIfcCL(Type=ROBSquashResp)
         s.rob_clear_can_commit = CallerIfcCL(Type=ROBClearCanCommitResp)
+        # rob_find (bpred arc 2026-08-16): combinational lookup of an ROB
+        # entry by seqnum — used by the IEW-squash path to recover the
+        # mispredicted branch's bb_idx for bc_bb_idx (corrective squash).
+        s.rob_find = CallerIfcCL(Type=ROBFindResp)
         s.cmt_rmap_req = CallerIfcCL(Type=CommitRenameMapResp)
         s.cmt_fl_req = CallerIfcCL()
         s.cpu_trap = CallerIfcCL()
@@ -552,6 +567,8 @@ class CommitCL(Component):
                 s._next_bc_commit_pc[tid] = 0
                 s._next_bc_done_seqnum[tid] = 0
                 s._next_bc_branch_taken[tid] = False
+                s._next_bc_bb_idx[tid] = -1
+                s._next_bc_commit_bb_idx[tid] = None
                 # Spec Section 3.11: bc_interrupt_pending is driven by the
                 # captured interrupt latch unless drainImminent is set.
                 if not s._next_drain_imminent:
@@ -877,6 +894,30 @@ class CommitCL(Component):
                                         s._next_bc_branch_taken[tid] = (
                                             iew.ic_branch_taken[tid]
                                         )
+                                        # bpred arc: recover the mispredicted
+                                        # branch's bb_idx from the ROB (via
+                                        # rob_find) so the corrective squash
+                                        # (BAC P1, type=1) targets the right
+                                        # hist_buf entry (Frontend §3.3 Case 4).
+                                        if (
+                                            s.rob_find.rdy.method is not None
+                                            and s.rob_find.rdy()
+                                        ):
+                                            _find_resp = s.rob_find(
+                                                ROBFindReq(
+                                                    tid=tid,
+                                                    seqnum=(
+                                                        mp.ic_misp_inst_seqnum
+                                                    ),
+                                                )
+                                            )
+                                            if (
+                                                _find_resp is not None
+                                                and _find_resp.found
+                                            ):
+                                                s._next_bc_bb_idx[tid] = (
+                                                    _find_resp.inst.robhi_bb_idx
+                                                )
                                         break
                             squash_active[tid] = True
                             # ADR 0008: fire violation_ack to clear LSQ's
@@ -1421,6 +1462,11 @@ class CommitCL(Component):
                             # DEBUG: track committed PC for trace
                             s._next_bc_committed_pc[selected_tid] = (
                                 head.robhi_pc
+                            )
+                            # bpred arc: emit the committed head's bb_idx so
+                            # BAC fires the BPU training walk (Frontend §3.4).
+                            s._next_bc_commit_bb_idx[selected_tid] = (
+                                head.robhi_bb_idx
                             )
 
                             # Store flag

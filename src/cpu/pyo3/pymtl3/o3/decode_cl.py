@@ -215,6 +215,13 @@ class DecodeBPUCorrectionReq:
     dec_bpu_btb_miss: bool = (
         False  # BTB missed this branch (decode discovered it)
     )
+    # BTB-miss branch metadata for the type=2 placeholder squash (BPredUnit
+    # §3.6): branch PC, branch type, call/uncond flags, inst size.
+    dec_bpu_pc: int = 0  # Branch PC (pc= for the placeholder squash)
+    dec_bpu_branch_type: int = 0  # BranchType enum (3 bits)
+    dec_bpu_is_call: bool = False  # Is call instruction
+    dec_bpu_is_uncond: bool = False  # Is unconditional branch
+    dec_bpu_inst_size: int = 1  # 1=32-bit, 0=16-bit RVC
 
 
 @dataclass
@@ -708,6 +715,11 @@ class DecodeCL(Component):
         # None in standalone tests; set to a CalleeIfcCL in the integrated frontend.
         s._cfg_fetch_tid_not_empty = None
 
+        # BAC's get_last_valid_bb_idx CalleeIfcCL (wired by frontend_cl.py).
+        # None in standalone tests; set to a CalleeIfcCL in the integrated
+        # frontend. Read by the BTB-miss path to patch the dr-entry bb_idx.
+        s._cfg_bac_get_last_valid_bb_idx = None
+
         # Pre-allocated request objects (avoid R32 violations)
         # Note: _pre_dr_pop_resp is a local (not s.) to avoid R19 in CalleeIfcCL methods
         s._pre_squash_req = DecodeSquashToFetchReq()
@@ -1157,6 +1169,7 @@ class DecodeCL(Component):
                 dr_inst_seqnum=inst.fd_inst_seqnum,
                 dr_inst_tid=inst.fd_inst_tid,
                 dr_inst_pc=inst.fd_inst_pc,
+                dr_inst_bb_idx=getattr(inst, "fd_inst_bb_idx", 0),
                 dr_inst_pred_pc=inst.fd_inst_pred_pc,
                 dr_inst_is_macroop=inst.fd_inst_is_macroop,
                 dr_inst_static_opcode=inst.fd_inst_static_opcode,
@@ -1539,7 +1552,10 @@ class DecodeCL(Component):
                 return True
 
             # Case 2: Direct branch mispredict (Spec Section 3.3 Case 2)
-            # IS a branch mispredict — set both dec_bpu_squash and dec_bpu_branch_mispredict
+            # IS a branch mispredict — set both dec_bpu_squash and dec_bpu_branch_mispredict.
+            # An uncond branch in a non-branch FT (the BAC missed it) is
+            # ALWAYS taken; its target differs from the fallthrough pred_pc →
+            # a REAL mispredict that must REDIRECT fetch to the target.
             if branch_flags.isDirectControl and (
                 branch_flags.isUncondControl or inst.fd_inst_pred_taken
             ):
@@ -1560,8 +1576,12 @@ class DecodeCL(Component):
                     return True
 
             # Case 3: BTB miss (Spec Section 3.3 Case 3)
-            # Instruction IS a direct branch but FTQ said non-branch
-            # → BTB missed it. PlaceholderOnly — no pipeline redirect.
+            # Instruction IS a direct CONDITIONAL branch but FTQ said
+            # non-branch → BTB missed it. PlaceholderOnly — no pipeline
+            # redirect (the branch executes and the mispredict is detected at
+            # IEW/commit; the placeholder gives it a hist entry so the BTB +
+            # gshare are trained). Checked AFTER Case 2 so uncond branches
+            # (which must redirect) are not misrouted here.
             if (
                 branch_flags.isDirectControl
                 and not ftq_is_branch
@@ -1648,6 +1668,32 @@ class DecodeCL(Component):
                 if btb_miss_target is not None
                 else corrected_pc
             )
+            # BTB-miss branch metadata (BPredUnit §3.6 type=2 squash):
+            # pc = branch PC, target = dec_bpu_next_pc, plus type/call/uncond.
+            bpu_req.dec_bpu_pc = inst.fd_inst_pc
+            bpu_req.dec_bpu_branch_type = getattr(
+                inst, "fd_inst_branch_type", 0
+            )
+            bpu_req.dec_bpu_is_call = inst.fd_inst_is_call
+            bpu_req.dec_bpu_is_uncond = inst.fd_inst_is_uncond
+            # The placeholder's `bpu_squash_taken` should be the branch's
+            # actual direction where known: an unconditional branch is ALWAYS
+            # taken (fd_inst_pred_taken is False on a BTB miss — the FTQ
+            # default — which would wrongly mark the placeholder not-taken).
+            if is_btb_miss:
+                bpu_req.dec_bpu_branch_taken = inst.fd_inst_pred_taken or bool(
+                    getattr(inst, "fd_inst_is_uncond", False)
+                )
+                # Placeholder ANCHOR: chain the new placeholder after the LAST
+                # valid placeholder (BAC's _last_valid_bb_idx) when one exists;
+                # otherwise keep the FTQ's bb_idx (the original anchor).  The
+                # StorageManager's insert_after is robust to an invalid /
+                # unreachable anchor (empty list → head insert).  bpred arc
+                # 2026-08-16.
+                if s._cfg_bac_get_last_valid_bb_idx is not None:
+                    _lvb = s._cfg_bac_get_last_valid_bb_idx(tid)
+                    if _lvb >= 0:
+                        bpu_req.dec_bpu_bb_idx = _lvb
 
             # Thread state (Spec Section 6.3)
             # For BTB miss (Case 3), no squash is sent to Fetch, so decode
@@ -1757,6 +1803,11 @@ class DecodeCL(Component):
             _bpu_req.dec_bpu_bb_idx = 0
             _bpu_req.dec_bpu_next_pc = 0
             _bpu_req.dec_bpu_btb_miss = False
+            _bpu_req.dec_bpu_pc = 0
+            _bpu_req.dec_bpu_branch_type = 0
+            _bpu_req.dec_bpu_is_call = False
+            _bpu_req.dec_bpu_is_uncond = False
+            _bpu_req.dec_bpu_inst_size = 1
 
             # Track which threads have a commit squash this cycle
             # (used to suppress BPU correction when commit squash takes priority)
@@ -1965,6 +2016,23 @@ class DecodeCL(Component):
                                     flush=True,
                                 )
                             dr_inst = _convert_to_decode_rename(inst)
+                            # BTB-miss placeholder patch (Frontend Spec §3.3
+                            # Case 4): the dr-entry bb_idx must carry the
+                            # placeholder's allocated new_bb_idx (from BAC's
+                            # bpu_squash_resp → _last_valid_bb_idx) so the ROB
+                            # entry reaches commit with a real bb_idx and the
+                            # commit walk / corrective squash targets it.  For
+                            # a loop branch, the previous iteration's
+                            # placeholder has the same PC — the corrective
+                            # squash trains it, converging in ~2 iterations.
+                            if _bpu_req.dec_bpu_btb_miss and (
+                                s._cfg_bac_get_last_valid_bb_idx is not None
+                            ):
+                                dr_inst.dr_inst_bb_idx = (
+                                    s._cfg_bac_get_last_valid_bb_idx(
+                                        selected_tid
+                                    )
+                                )
                             _dr_push_tail(selected_tid, dr_inst)
                             decoded_insts[count] = dr_inst
                             decoded_valid[count] = True
@@ -2066,6 +2134,7 @@ class DecodeCL(Component):
                     _bpu_req.dec_bpu_branch_taken = False
                     _bpu_req.dec_bpu_bb_idx = 0
                     _bpu_req.dec_bpu_next_pc = 0
+                    _bpu_req.dec_bpu_btb_miss = False
 
             if _squash_req.dec_squash_valid:
                 s._next_caller_decode_squash_to_fetch_req = _squash_req

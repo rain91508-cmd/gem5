@@ -47,6 +47,7 @@ from .interfaces.bpu_ras_ifc import (
 )
 from .interfaces.bpu_squash_ifc import (
     BPUSquashReq,
+    BPUSquashResp,
 )
 from .interfaces.bpu_update_ifc import BPUUpdateReq
 from .ras_cl import RASCL
@@ -176,7 +177,7 @@ class BPredUnitCL(Component):
         cfg_max_hist_depth=64,
         cfg_num_threads=1,
         cfg_requiresBTBHit=True,
-        cfg_updateBTBAtSquash=False,
+        cfg_updateBTBAtSquash=True,
         cfg_speculativeHistUpdate=True,
     ):
         s.cfg_cpred_type = cfg_cpred_type
@@ -268,6 +269,18 @@ class BPredUnitCL(Component):
         s._pending_update_valid = [False] * s.cfg_num_threads
         s._pending_squash_req = [None] * s.cfg_num_threads
         s._pending_squash_valid = [False] * s.cfg_num_threads
+        # Pre-allocated placeholder bb_idx for a type=2 squash. Written by
+        # _buffer_squash (Layer-1 callee, immediate insert_after reservation);
+        # consumed by _do_placeholder_alloc (fills the entry via write_entry).
+        # Spec: BPredUnit §3.6 / §1.3a — squash_resp computed same-cycle.
+        s._pending_squash_prealloc_bb_idx = [
+            s._cfg_INVALID
+        ] * s.cfg_num_threads
+        # Persistent last placeholder bb_idx (committed by @update_ff).
+        # Used to REUSE a placeholder for the same branch PC so wrong-path
+        # re-fetches of a btb_miss branch do not leak a fresh placeholder
+        # each time (bpred arc 2026-08-16).
+        s._state_last_placeholder_bb_idx = [s._cfg_INVALID] * s.cfg_num_threads
 
         # --- Update walk FSM state (committed by @update_ff) ---
         s._state_update_fsm_active = [False] * s.cfg_num_threads
@@ -305,6 +318,68 @@ class BPredUnitCL(Component):
             tid = msg.bpu_squash_tid
             s._pending_squash_req[tid] = msg
             s._pending_squash_valid[tid] = True
+
+            # Same-cycle response for type=2 (placeholder-only): pre-allocate
+            # the hist_buf entry via insert_after (pure Python index
+            # reservation) and return the allocated bb_idx.  Spec: BPredUnit
+            # §1.3a — "_buffer_squash (in @update_once) computes the response
+            # immediately ... Returns valid=True with bb_idx if StorageManager
+            # has space, valid=False if full. _do_squash_placeholder skips
+            # insert_after when pre-allocated by _buffer_squash."
+            if msg.bpu_squash_type == 2:
+                anchor = msg.bpu_squash_bb_idx
+                # REUSE: if the last placeholder for this thread is still valid
+                # and carries the SAME branch PC, return it instead of
+                # allocating a new entry.  A btb_miss branch is re-decoded on
+                # every wrong-path re-fetch (and every loop iteration until
+                # the BTB trains); without reuse each re-decode leaks a fresh
+                # placeholder that the squash path may not free.
+                last_idx = s._state_last_placeholder_bb_idx[tid]
+                if 0 <= last_idx < s.cfg_max_hist_depth:
+                    _lentry = s.hist_get_by_index(last_idx)
+                    if (
+                        _lentry is not None
+                        and _lentry["valid"]
+                        and _lentry["pc"] == msg.bpu_squash_pc
+                    ):
+                        s._pending_squash_prealloc_bb_idx[tid] = last_idx
+                        return BPUSquashResp(
+                            bpu_squash_resp_valid=True,
+                            bpu_squash_resp_bb_idx=last_idx,
+                        )
+                # Validate the anchor: it must be a VALID hist_buf entry that
+                # is still in the thread list.  A stale anchor (an already-
+                # released placeholder, or the FTQ's 0/-1 default for a
+                # non-branch FT) would splice after a FREE-list entry and
+                # corrupt the list.  Fall back to INVALID (head-insert).
+                anchor_ok = False
+                if 0 <= anchor < s.cfg_max_hist_depth:
+                    _aentry = s.hist_get_by_index(anchor)
+                    if _aentry is not None and _aentry["valid"]:
+                        anchor_ok = True
+                if not anchor_ok:
+                    anchor = s._cfg_INVALID
+                # Pre-allocate the hist_buf entry via insert_after.  The
+                # StorageManager handles INVALID anchor (or an empty list) by
+                # inserting at the head — so a btb_miss branch whose FTQ
+                # anchor is 0/-1 (non-branch FT, no prior branch) still gets a
+                # valid placeholder.  valid=False ONLY when the StorageManager
+                # is full (spec §1.3a: "Returns valid=True with bb_idx if
+                # StorageManager has space, valid=False if full").
+                try:
+                    new_idx = s.hist_insert_after(tid, anchor, None)
+                    s._pending_squash_prealloc_bb_idx[tid] = new_idx
+                    return BPUSquashResp(
+                        bpu_squash_resp_valid=True,
+                        bpu_squash_resp_bb_idx=new_idx,
+                    )
+                except (RuntimeError, AssertionError):
+                    # StorageManager full — BAC retries (§3.8)
+                    return BPUSquashResp(bpu_squash_resp_valid=False)
+
+            # Type=0/1 always succeed same-cycle; the response bb_idx is not
+            # consumed by the caller (only type=2 reads the response).
+            return BPUSquashResp(bpu_squash_resp_valid=True)
 
         def _buffer_drain_complete(msg):
             # msg intentionally unused: drain_complete is a signal-only interface
@@ -364,7 +439,7 @@ class BPredUnitCL(Component):
             method=_buffer_update, rdy=_update_rdy, Type=None
         )
         s.squash_req = CalleeIfcCL(
-            method=_buffer_squash, rdy=_squash_rdy, Type=None
+            method=_buffer_squash, rdy=_squash_rdy, Type=BPUSquashResp
         )
         s.drain_complete_req = CalleeIfcCL(
             method=_buffer_drain_complete, rdy=lambda: True, Type=None
@@ -449,6 +524,9 @@ class BPredUnitCL(Component):
         s.hist_insert_after = CallerIfcCL(Type=None)
         s.hist_insert_after //= s.hist_buf.insert_after
 
+        s.hist_write_entry = CallerIfcCL(Type=None)
+        s.hist_write_entry //= s.hist_buf.write_entry
+
         s.hist_squash_to = CallerIfcCL(Type=None)
         s.hist_squash_to //= s.hist_buf.squash_to
 
@@ -478,6 +556,12 @@ class BPredUnitCL(Component):
                 s._pending_update_valid = [False] * s.cfg_num_threads
                 s._pending_squash_req = [None] * s.cfg_num_threads
                 s._pending_squash_valid = [False] * s.cfg_num_threads
+                s._pending_squash_prealloc_bb_idx = [
+                    s._cfg_INVALID
+                ] * s.cfg_num_threads
+                s._state_last_placeholder_bb_idx = [
+                    s._cfg_INVALID
+                ] * s.cfg_num_threads
 
                 # Reset update walk FSM state
                 s._state_update_fsm_active = [False] * s.cfg_num_threads
@@ -562,6 +646,9 @@ class BPredUnitCL(Component):
                     s._do_squash(req)
                     s._pending_squash_valid[tid] = False
                     s._pending_squash_req[tid] = None
+                    # Clear the pre-allocated placeholder index (consumed by
+                    # _do_squash → _do_placeholder_alloc for type=2).
+                    s._pending_squash_prealloc_bb_idx[tid] = s._cfg_INVALID
                     # Cancel any active update walk for this thread
                     s._next_update_fsm_active[tid] = False
                     s._next_update_fsm_target[tid] = s._cfg_INVALID
@@ -898,7 +985,17 @@ class BPredUnitCL(Component):
                 "inst_size": btb_inst_size,
             }
         )
-        bb_idx = s.hist_alloc(tid, data=hist_entry)
+        try:
+            bb_idx = s.hist_alloc(tid, data=hist_entry)
+        except RuntimeError:
+            # StorageManager free list exhausted between the is_full() check
+            # and this alloc (a same-cycle insert_after can consume the last
+            # free entry).  Treat as a no-history prediction: return invalid
+            # so the BAC falls back to bb_idx=0 for this FT.
+            return BPUPredictResp(
+                bpu_predict_resp_valid=False,
+                bpu_hist_full=True,
+            )
 
         # Step 9: Return BPUPredictResp
         return BPUPredictResp(
@@ -961,12 +1058,13 @@ class BPredUnitCL(Component):
 
         # Stop if we have passed the target boundary. Because entries are
         # released from the head, the head always points to the oldest
-        # remaining entry; if it is already newer than the target, stop.
-        if curr != target_bb_idx and s.hist_next_ptr(curr) == s._cfg_INVALID:
-            # Last remaining entry is newer than target — walk is done.
-            s._next_update_fsm_active[tid] = False
-            s._next_update_fsm_target[tid] = s._cfg_INVALID
-            return
+        # remaining entry.  If the current entry is the TAIL (next==INVALID)
+        # and it is NOT the target, the target was already released (a floor
+        # anchor, e.g. 0/-1 from an unanchored commit) — the walk has drained
+        # everything reachable.  Fall through to train+release the tail as
+        # well so the history buffer does not accumulate drained entries.
+        # (bpred arc 2026-08-16: the prior tail-stop leaked the newest
+        # placeholder when the target was an already-released anchor.)
 
         # Train conditional predictor.
         # If this entry was already corrected by a squash, the squash-time
@@ -1137,16 +1235,24 @@ class BPredUnitCL(Component):
         bb_idx = req.bpu_squash_bb_idx
         squash_type = req.bpu_squash_type
 
+        # Placeholder allocation (type=2) does not squash younger entries and
+        # does NOT require a valid anchor entry: the entry was PRE-ALLOCATED
+        # by _buffer_squash (insert_after handles INVALID/empty by inserting
+        # at the head), and _do_placeholder_alloc fills it.  The anchor entry
+        # (if valid) is only used to clone condBbIdx — when invalid, the
+        # placeholder gets condBbIdx=-1 (gshare trains with the current GHR).
+        if squash_type == 2:
+            entry = None
+            if 0 <= bb_idx < s.cfg_max_hist_depth:
+                entry = s.hist_get_by_index(bb_idx)
+            s._do_placeholder_alloc(req, entry)
+            return
+
         if bb_idx < 0 or bb_idx >= s.cfg_max_hist_depth:
             return
 
         entry = s.hist_get_by_index(bb_idx)
         if entry is None or not entry["valid"]:
-            return
-
-        # Placeholder allocation (type=2) does not squash younger entries
-        if squash_type == 2:
-            s._do_placeholder_alloc(req, entry)
             return
 
         # Type 0/1: bulk squash younger entries and restore checkpoints
@@ -1224,13 +1330,26 @@ class BPredUnitCL(Component):
     def _do_placeholder_alloc(s, req, anchor_entry):
         """BPredUnit Block Spec Section 3.6: Placeholder allocation.
 
-        Inserts a placeholder history entry after the anchor, clones the
-        conditional predictor checkpoint from the anchor, and updates the
-        BTB with the corrected target. The placeholder is marked as a
+        The hist_buf entry was PRE-ALLOCATED by _buffer_squash (Layer-1
+        callee, same-cycle index reservation via insert_after). This method
+        fills the pre-allocated entry's data (via write_entry) and updates
+        the BTB with the corrected target. The placeholder is marked as a
         mispredict so commit-time update will train predictors.
+
+        If the entry was NOT pre-allocated (e.g. a caller invoked the squash
+        without going through _buffer_squash, or pre-allocation failed),
+        falls back to insert_after for robustness.
         """
         tid = req.bpu_squash_tid
         anchor_bb_idx = req.bpu_squash_bb_idx
+
+        # Clone the cpred checkpoint from the anchor entry when it is valid;
+        # otherwise use -1 (gshare train with an invalid bb_idx falls back to
+        # the current GHR — safe for a placeholder that is only training the
+        # BTB target at squash time).
+        anchor_cond_bb_idx = -1
+        if anchor_entry is not None and anchor_entry.get("valid", False):
+            anchor_cond_bb_idx = anchor_entry["condBbIdx"]
 
         placeholder_data = _make_hist_entry()
         placeholder_data.update(
@@ -1240,7 +1359,7 @@ class BPredUnitCL(Component):
                 "call": req.bpu_squash_is_call,
                 "uncond": req.bpu_squash_is_uncond,
                 "mispredict": True,
-                "condBbIdx": anchor_entry["condBbIdx"],
+                "condBbIdx": anchor_cond_bb_idx,
                 "rasBbIdx": -1,
                 "indBbIdx": -1,
                 "pc": req.bpu_squash_pc,
@@ -1251,9 +1370,33 @@ class BPredUnitCL(Component):
             }
         )
 
-        s.hist_insert_after(tid, anchor_bb_idx, placeholder_data)
+        prealloc_idx = s._pending_squash_prealloc_bb_idx[tid]
+        if (
+            prealloc_idx != s._cfg_INVALID
+            and 0 <= prealloc_idx < s.cfg_max_hist_depth
+        ):
+            # Pre-allocated by _buffer_squash — fill the entry (no second insert).
+            s.hist_write_entry(prealloc_idx, placeholder_data)
+            # Record as the last placeholder for this thread (persistent, so a
+            # later re-decode of the same branch PC reuses it).
+            s._state_last_placeholder_bb_idx[tid] = prealloc_idx
+        else:
+            # Fallback: not pre-allocated (e.g. the StorageManager was full at
+            # _buffer_squash time and the BAC is retrying, or a caller bypassed
+            # _buffer_squash) — insert now.  If the hist is still full, skip
+            # the placeholder gracefully (the BAC will retry via §3.8).
+            try:
+                s.hist_insert_after(tid, anchor_bb_idx, placeholder_data)
+            except (RuntimeError, AssertionError):
+                pass
 
-        # Update BTB with the corrected target when updateBTBAtSquash is set
+        # Update BTB with the corrected target when updateBTBAtSquash is set.
+        # Gated on actually_taken: a NOT-taken conditional check-branch (e.g.
+        # a bne that passes and falls through) must NOT be installed with its
+        # fail target — the BTB hit would make the BAC detect it as a taken
+        # branch on the next fetch, redirecting to the fail label on a
+        # wrong-path storm.  The taken branches are trained by the corrective
+        # squash (Part B) and the commit-time walk.
         if req.bpu_squash_taken and s.cfg_update_btb_at_squash:
             s.btb_update_req(
                 BTBUpdateReq(

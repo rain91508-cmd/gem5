@@ -12,6 +12,7 @@ from ..params import O3Params as P
 from .types import (
     PhysRegId,
     RegId,
+    _u8,
     _u32,
     _u48,
     _u64,
@@ -31,6 +32,9 @@ class DynInstRename:
     ri_inst_seqnum: int = 0  # Global sequence number (from decode)
     ri_inst_tid: int = 0  # Thread ID
     ri_inst_pc: int = 0  # PC
+    ri_inst_bb_idx: int = (
+        0  # Basic block index (ROB training anchor) — added 2026-08-16
+    )
     ri_inst_num_srcs: int = 0  # Number of source registers
     ri_inst_num_dests: int = 0  # Number of destination registers
     # Machine instruction word (32-bit RISC-V encoding, or 16-bit compressed
@@ -103,6 +107,7 @@ class DynInstRename:
             "ri_inst_seqnum": _u48(self.ri_inst_seqnum),
             "ri_inst_tid": self.ri_inst_tid,
             "ri_inst_pc": _u64(self.ri_inst_pc),
+            "ri_inst_bb_idx": _u8(self.ri_inst_bb_idx),
             "ri_inst_num_srcs": self.ri_inst_num_srcs,
             "ri_inst_num_dests": self.ri_inst_num_dests,
             "ri_inst_static_opcode": _u32(self.ri_inst_static_opcode),
@@ -161,6 +166,7 @@ class DynInstRename:
             ri_inst_seqnum=d.get("ri_inst_seqnum", 0),
             ri_inst_tid=d.get("ri_inst_tid", 0),
             ri_inst_pc=d.get("ri_inst_pc", 0),
+            ri_inst_bb_idx=d.get("ri_inst_bb_idx", 0),
             ri_inst_num_srcs=d.get("ri_inst_num_srcs", 0),
             ri_inst_num_dests=d.get("ri_inst_num_dests", 0),
             ri_inst_static_opcode=d.get("ri_inst_static_opcode", 0),

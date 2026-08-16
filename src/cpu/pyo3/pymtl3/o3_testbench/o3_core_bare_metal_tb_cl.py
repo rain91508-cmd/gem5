@@ -667,11 +667,18 @@ class O3CoreBareMetalTbCL(Component):
                 s._get_page(page_num)[offset] = 0
 
     def _is_addr_loaded(s, addr):
-        """Check if `addr` falls inside any loaded PT_LOAD range."""
-        for start, end in s.loaded_ranges:
-            if start <= addr < end:
-                return True
-        return False
+        """Check if the 4 KiB page containing `addr` is allocated in `s.pages`.
+
+        Round-4 TB responder fix (plan-set 2026-08-14 rv64vv): treat a PA as
+        fetchable when its page is allocated in `s.pages` (written by the ELF
+        load OR by the demand-paging memcpy in handle_fault), NOT merely when
+        it falls inside `loaded_ranges`.  The demand-paged user page
+        (allocated by the handler's memcpy) is NOT in loaded_ranges — the old
+        policy forced fc=12 on it, causing a fetch livelock (3rd fault NOP →
+        handle_fault assert → exit 0x41).
+        """
+        page_num = addr >> s._PAGE_SHIFT
+        return page_num in s.pages
 
     # ------------------------------------------------------------------
     # DECISION 1 (2026-08-13): functional Sv39 single-stage page-table

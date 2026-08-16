@@ -60,6 +60,14 @@ class BACBackwardCtrlBus:
     # BTB instruction-size encoding (1=32-bit, 0=16-bit RVC) for the branch
     # discovered at decode — used to train the BTB entry with the correct size.
     dec_bpu_inst_size: int = 1
+    # BTB-miss branch metadata for the type=2 placeholder squash (spec
+    # BPredUnit §3.6): the branch PC (pc=), the actual target (target=), and
+    # branch type/call/uncond flags. Fixes the compound bug where BAC sent
+    # pc=target (bac_cl P3b swap). Added 2026-08-16 bpred recreation.
+    dec_bpu_pc: int = 0  # Branch PC
+    dec_bpu_branch_type: int = 0  # BranchType enum (3 bits)
+    dec_bpu_is_call: bool = False  # Is call instruction
+    dec_bpu_is_uncond: bool = False  # Is unconditional branch
 
     # --- Stall signals (Section 2.9) ---
     bc_drain_stall: List[bool] = field(
@@ -88,6 +96,10 @@ class BACBackwardCtrlBus:
             "dec_bpu_bb_idx": _u8(self.dec_bpu_bb_idx),
             "dec_bpu_btb_miss": bool(self.dec_bpu_btb_miss),
             "dec_bpu_inst_size": self.dec_bpu_inst_size & 0x1,
+            "dec_bpu_pc": _u64(self.dec_bpu_pc),
+            "dec_bpu_branch_type": self.dec_bpu_branch_type & 0x7,
+            "dec_bpu_is_call": bool(self.dec_bpu_is_call),
+            "dec_bpu_is_uncond": bool(self.dec_bpu_is_uncond),
             "bc_drain_stall": list(self.bc_drain_stall),
             "bc_committed_pc": [_u64(v) for v in self.bc_committed_pc],
         }
@@ -114,6 +126,10 @@ class BACBackwardCtrlBus:
             dec_bpu_branch_taken=d.get("dec_bpu_branch_taken", False),
             dec_bpu_bb_idx=d.get("dec_bpu_bb_idx", 0),
             dec_bpu_inst_size=d.get("dec_bpu_inst_size", 1),
+            dec_bpu_pc=d.get("dec_bpu_pc", 0),
+            dec_bpu_branch_type=d.get("dec_bpu_branch_type", 0),
+            dec_bpu_is_call=d.get("dec_bpu_is_call", False),
+            dec_bpu_is_uncond=d.get("dec_bpu_is_uncond", False),
             bc_drain_stall=d.get("bc_drain_stall", [False] * P.MaxThreads),
             bc_committed_pc=d.get("bc_committed_pc", [0] * P.MaxThreads),
         )

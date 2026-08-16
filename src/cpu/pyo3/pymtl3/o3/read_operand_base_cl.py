@@ -30,7 +30,10 @@ from .interfaces.fu_complete_ifc import (
     WBInfo,
 )
 from .interfaces.fu_operand_ifc import FUOperandReq
-from .interfaces.types import REG_CLASS_FFLAGS
+from .interfaces.types import (
+    REG_CLASS_FFLAGS,
+    FaultInfo,
+)
 from .params import O3Params as P
 
 
@@ -446,6 +449,12 @@ class ReadOperandBaseCL(Component):
             if fu_idx == P.NoNeedFU or (fault is not None) or (not predicate):
                 # Short-circuit: fire direct_complete instead of fu_operand
                 # cl_check: allow=R32
+                # R3a (2026-08-14, plan-set rv64vv): a pre-exec fetch fault
+                # carries mtval = the faulting PC (Spike mmu.cc:64 → mtval=virt;
+                # Rob_insert DECISION 1 already falls back to entry.pc).  Fill
+                # fault_info so WriteBack's F3 path (write_back_cl.py:787-805)
+                # forwards fault_addr=inst.pc (e.g. 0x2a00) instead of the
+                # legacy actual_target=0 zeroing mtval.
                 bundle = FUCompleteBundle(
                     valid=True,
                     seqnum=inst.seqnum if inst else 0,
@@ -454,6 +463,15 @@ class ReadOperandBaseCL(Component):
                     wbinfo=wbinfo,
                     fault_detect=(fault is not None),
                     fault_type=fault if fault is not None else 0,
+                    fault_info=(
+                        FaultInfo(
+                            fault_valid=True,
+                            fault_code=fault,
+                            fault_addr=getattr(inst, "pc", 0),
+                        )
+                        if fault is not None
+                        else None
+                    ),
                 )
                 s.direct_complete(bundle)
                 # CL 5-layer: signal clear to @update_ff (preserves 1-tick latency)

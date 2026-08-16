@@ -542,7 +542,17 @@ class IEWCL(Component):
 
         # --- Internal wiring: LSQ → WriteBack ---
         s.lsq.lsq_execute_resp //= s.write_back.lsq_execute_resp
-        s.ro_mem.direct_complete //= s.write_back.direct_complete
+        # R3b (2026-08-14, plan-set rv64vv): wire EVERY ReadOperand cluster's
+        # direct_complete to its own per-cluster WB callee port.  Previously
+        # only ro_mem was wired (ro_int.direct_complete UNWIRED → a non-mem
+        # pre-exec-fault NOP crashed with TypeError); wiring two clusters to
+        # the single shared wb.direct_complete collapsed them into one method
+        # group → UpblkCyclicError via the M<M constraints.
+        s.ro_int.direct_complete //= s.write_back.direct_complete_int
+        s.ro_float.direct_complete //= s.write_back.direct_complete_float
+        s.ro_branch.direct_complete //= s.write_back.direct_complete_branch
+        s.ro_vector.direct_complete //= s.write_back.direct_complete_vector
+        s.ro_mem.direct_complete //= s.write_back.direct_complete_mem
 
         # ADR 0033 §10, §15: legacy wb_wake_destreg wiring REMOVED.
         # Wakeup is now driven by FU/LSQ → IQ fu_real_complete + IQ internal

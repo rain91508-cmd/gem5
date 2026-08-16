@@ -454,6 +454,16 @@ squash(tid, bb_idx, pc, actually_taken, target):
     // Step 3: Correct cPred — replay correct direction into GHR
     cPred.train(pc, actually_taken, entry.condHistIdx, squashed=True)
     // Does NOT update counter tables
+    //
+    // §3.5.3 AMENDMENT (2026-08-16, rv64vv arc): when the mispredicted entry is a
+    // BTB-miss PLACEHOLDER (type=2, allocated at decode-time), the corrective squash's
+    // cPred train ALSO updates the counter table at (pc, GHR) — so an always-taken
+    // conditional loop branch that commits-with-squash (BAC P1 preempts P2) still learns
+    // its taken DIRECTION. Without this, such a branch never updates its counter (its
+    // commit always carries a squash) and stays mispredicted. For non-placeholder
+    // entries the "does not update counter tables" behavior is unchanged (the commit
+    // walk's non-squashed train handles those). This complements the placeholder BTB
+    // target install (bpred_unit_cl.py, cfg_update_btb_at_squash).
 
     // Step 4: Correct iPred — install correct target
     if iPred: iPred.correct(tid, bb_idx, pc, actually_taken, target, entry.type)

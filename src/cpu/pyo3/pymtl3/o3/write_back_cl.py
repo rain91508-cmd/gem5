@@ -368,6 +368,23 @@ class WriteBackCL(Component):
             method=_direct_complete_method(),
             rdy=lambda: True,
         )
+        # R3b (2026-08-14, plan-set rv64vv): per-cluster direct_complete_<c>
+        # callee ports — pymtl3 //= is 1-to-1, and wiring two ReadOperand
+        # clusters to the SINGLE shared direct_complete above collapses them
+        # into one method group → UpblkCyclicError via the M<M constraints.
+        # Mirror the bypass_query_* fan-out: five ports, each a DISTINCT
+        # wrapper method (fresh _direct_complete_method() closure) so the
+        # scheduler sees separate callees.  All append to the same
+        # _state_pending_completion_inserts / pending_complete.
+        for _cluster in ("int", "float", "branch", "vector", "mem"):
+            setattr(
+                s,
+                f"direct_complete_{_cluster}",
+                CalleeIfcCL(
+                    method=_direct_complete_method(),
+                    rdy=lambda: True,
+                ),
+            )
 
         # -------------------------------------------------------------------
         # Layer 1: bypass_query CalleeIfcCL (ADR 0033 §10 Primary path)
@@ -1044,6 +1061,24 @@ class WriteBackCL(Component):
             M(s.direct_complete) < M(s.bypass_query_branch),
             M(s.direct_complete) < M(s.bypass_query_vector),
             M(s.direct_complete) < M(s.bypass_query_mem),
+            # R3b: per-cluster direct_complete_<c> — the ONLY safe edges are
+            # M < U(up_process) so WB's F3 scan sees the same-cycle insert.
+            # M<M edges (e.g. M(dc_<c>) < M(bq_<c>)) are VERBOTEN: the five
+            # bypass_query_<c> ports SHARE the _bypass_query_method object,
+            # so an M<M edge from dc_<c> fans out through the shared method
+            # to ALL clusters' up_process (method_blks[shared] = all 5 RO's),
+            # closing a complete-digraph cycle → UpblkCyclicError.  The
+            # same-cycle value-bypass ordering is not load-bearing for
+            # direct_complete bundles (NoNeedFU / pre-exec-fault /
+            # predicate-false carry no real dest data).
+            *(
+                c
+                for _c in ("int", "float", "branch", "vector", "mem")
+                for c in (
+                    M(getattr(s, f"direct_complete_{_c}")) < U(up_process),
+                    M(getattr(s, f"direct_complete_{_c}").rdy) < U(up_process),
+                )
+            ),
             # drain_complete scans pending_completion_inserts (written by
             # fu_complete/lsq_execute_resp/direct_complete same-cycle) to
             # check if all in-flight completions have drained. M<M is

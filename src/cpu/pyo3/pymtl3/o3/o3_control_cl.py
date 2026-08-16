@@ -126,6 +126,9 @@ class O3ControlCL(Component):
         s.commit.rob_retire //= s.rob.rob_retire
         s.commit.rob_squash //= s.rob.rob_squash
         s.commit.rob_clear_can_commit //= s.rob.rob_clear_can_commit
+        # bpred arc (2026-08-16): rob_find for the IEW-squash path to recover
+        # the mispredicted branch's bb_idx (bc_bb_idx for the corrective squash).
+        s.commit.rob_find //= s.rob.rob_find
 
         # 5. Commit.cmt_rmap_req -> RenameMap.commit_set_req
         s.commit.cmt_rmap_req //= s.rename.rename_map.commit_set_req
@@ -371,6 +374,15 @@ class O3ControlCL(Component):
                 ci.mispredictInst = s.commit._next_bc_mispredict_inst[tid]
                 # ADR 0011: store-to-fetch coherence flush request.
                 ci.icacheFlush = s.commit._next_bc_icache_flush[tid]
+
+                # bpred arc (2026-08-16): replace the hardcoded defaults with
+                # Commit's real bb_idx outputs.  bc_bb_idx drives the BAC
+                # corrective/simple squash (Frontend Spec §3.3 Case 4);
+                # bc_commit_bb_idx drives the BPU training walk (§3.4).
+                bus.bc_bb_idx[tid] = s.commit._next_bc_bb_idx[tid]
+                bus.bc_commit_bb_idx[tid] = s.commit._next_bc_commit_bb_idx[
+                    tid
+                ]
 
                 # Rename-targeted signals
                 bus.bc_rename_squash[tid] = s.commit._next_bc_rename_squash[

@@ -500,6 +500,22 @@ class DispatchCL(Component):
                     pred_target=pred_target,
                 )
 
+            # R2 (2026-08-14, plan-set rv64vv): stamp the fetch-fault onto the
+            # re-decoded inst so ReadOperand's pre-exec-fault short-circuit
+            # fires (read_operand_base_cl.py up_process: `fault is not None`).
+            # A fetch translation fault (fd_inst_fault routed through decode →
+            # rename as ri_inst_fault) has NOTHING to execute — the NOP must
+            # never reach the FUPool, or the execute-path fault (fc=2) would
+            # OVERWRITE the ROB's fc=12 (Rob_insert DECISION 1,
+            # rob_cl.py:2028-2037) and Commit would trap the wrong cause.
+            # Normal instructions carry ri_inst_fault == 0, so this is inert
+            # for them; the mi-illegal `.word 0` (ri_inst_fault=0) is untouched.
+            _ri_fault = inst_dict.get(
+                "ri_inst_fault", inst_dict.get("fault", 0)
+            )
+            if _ri_fault:
+                inst.fault = _ri_fault
+
             return IQDispatchReq(
                 inst=inst,
                 num_src_regs=num_srcs,

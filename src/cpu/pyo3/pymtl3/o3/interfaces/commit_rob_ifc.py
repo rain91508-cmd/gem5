@@ -479,6 +479,9 @@ class ROBHeadInst:
     robhi_seqnum: int = 0
     robhi_tid: int = 0
     robhi_pc: int = 0
+    robhi_bb_idx: int = (
+        -1  # Basic block index (bpred training anchor) — added 2026-08-16
+    )
     robhi_inst_size: int = 4
     robhi_fault: FaultInfo = field(default_factory=FaultInfo)
     robhi_can_commit: bool = False
@@ -514,6 +517,7 @@ class ROBHeadInst:
             "robhi_seqnum": _u48(self.robhi_seqnum),
             "robhi_tid": self.robhi_tid,
             "robhi_pc": _u64(self.robhi_pc),
+            "robhi_bb_idx": _u8(self.robhi_bb_idx),
             "robhi_inst_size": _u8(self.robhi_inst_size),
             "robhi_fault": self.robhi_fault.to_dict(),
             "robhi_can_commit": bool(self.robhi_can_commit),
@@ -544,6 +548,7 @@ class ROBHeadInst:
             robhi_seqnum=d.get("robhi_seqnum", 0),
             robhi_tid=d.get("robhi_tid", 0),
             robhi_pc=d.get("robhi_pc", 0),
+            robhi_bb_idx=d.get("robhi_bb_idx", -1),
             robhi_inst_size=d.get("robhi_inst_size", 4),
             robhi_fault=FaultInfo.from_dict(
                 d.get("robhi_fault", FaultInfo().to_dict())

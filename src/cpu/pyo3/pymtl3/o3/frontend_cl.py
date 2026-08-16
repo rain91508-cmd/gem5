@@ -177,6 +177,11 @@ class FrontendCL(Component):
         # Must match DecodeCL's internal name _cfg_fetch_tid_not_empty.
         s.decode._cfg_fetch_tid_not_empty = s.fetch.get_fd_tid_not_empty
 
+        # Decode needs to read BAC's last valid placeholder bb_idx to patch the
+        # BTB-miss branch's dr-entry bb_idx (Frontend Spec §3.3 Case 4).
+        # Must match DecodeCL's internal name _cfg_bac_get_last_valid_bb_idx.
+        s.decode._cfg_bac_get_last_valid_bb_idx = s.bac.get_last_valid_bb_idx
+
         # ------------------------------------------------------------------
         # R26: CallerIfcCL ports for forwarding to sub-components
         # Instead of calling s.sub_comp.method() directly (R26 violation),
@@ -284,6 +289,11 @@ class FrontendCL(Component):
                 req.dec_bpu_branch_taken = corr.dec_bpu_branch_taken
                 req.dec_bpu_bb_idx = corr.dec_bpu_bb_idx
                 req.dec_bpu_btb_miss = corr.dec_bpu_btb_miss
+                req.dec_bpu_inst_size = corr.dec_bpu_inst_size
+                req.dec_bpu_pc = corr.dec_bpu_pc
+                req.dec_bpu_branch_type = corr.dec_bpu_branch_type
+                req.dec_bpu_is_call = corr.dec_bpu_is_call
+                req.dec_bpu_is_uncond = corr.dec_bpu_is_uncond
             if s.call_bac_bc.rdy():
                 s.call_bac_bc(req)
 
@@ -345,6 +355,11 @@ class FrontendCL(Component):
                 bac_bus.dec_bpu_branch_taken = corr.dec_bpu_branch_taken
                 bac_bus.dec_bpu_bb_idx = corr.dec_bpu_bb_idx
                 bac_bus.dec_bpu_btb_miss = corr.dec_bpu_btb_miss
+                bac_bus.dec_bpu_inst_size = corr.dec_bpu_inst_size
+                bac_bus.dec_bpu_pc = corr.dec_bpu_pc
+                bac_bus.dec_bpu_branch_type = corr.dec_bpu_branch_type
+                bac_bus.dec_bpu_is_call = corr.dec_bpu_is_call
+                bac_bus.dec_bpu_is_uncond = corr.dec_bpu_is_uncond
 
             # Best-effort: skip if BAC isn't ready (it will catch up next cycle
             # via the next backward bus).  Fetch and Decode must NOT be gated

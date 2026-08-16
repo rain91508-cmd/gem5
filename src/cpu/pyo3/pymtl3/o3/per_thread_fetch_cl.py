@@ -362,6 +362,8 @@ class PerThreadFetchCL(Component):
         s._pending_ftq_is_branch = False
         s._pending_ftq_predicted_taken = False
         s._pending_ftq_pred_target = 0
+        s._pending_ftq_bb_idx = 0
+        s._pending_ftq_end_pc = 0
 
         # ===================================================================
         # @update_ff --- Next-state commit (replaces latch_state)
@@ -458,6 +460,8 @@ class PerThreadFetchCL(Component):
                 s._pending_ftq_is_branch = False
                 s._pending_ftq_predicted_taken = False
                 s._pending_ftq_pred_target = 0
+                s._pending_ftq_bb_idx = 0
+                s._pending_ftq_end_pc = 0
             else:
                 # Commit: copy _next_* to _*
                 s._state_status = s._pending_status
@@ -736,13 +740,23 @@ class PerThreadFetchCL(Component):
         # did not define TrapPending as a source state for -> Running.
         # Without this, Fetch stays in TrapPending forever when commit's
         # trap cycle re-asserts trap_pending.
+        #
+        # R1 (2026-08-14, plan-set rv64vv): yield to a SAME-CYCLE commit
+        # squash.  do_squash (called by FetchCL before this tick) sets
+        # _pending_status = Squashing + _pending_delayed_commit = True; P3a
+        # firing on the STALE committed _state_status == TrapPending would
+        # consume the Squashing transient and strand delayed_commit forever.
+        # Fetch_Block_Spec Section 6.3: "TrapPending | Commit squash |
+        # Squashing -- New squash overrides".  Stay Squashing one cycle;
+        # Priority 6 fires next cycle and clears delayed_commit.
         if s._state_status == FetchStatus.TrapPending:
-            if not tick_req.pt_stalls_drain:
-                if tick_req.pt_ftq_head_valid:
-                    s._pending_status = FetchStatus.Running
-                else:
-                    s._pending_status = FetchStatus.FtqWait
-                return True
+            if s._pending_status != FetchStatus.Squashing:
+                if not tick_req.pt_stalls_drain:
+                    if tick_req.pt_ftq_head_valid:
+                        s._pending_status = FetchStatus.Running
+                    else:
+                        s._pending_status = FetchStatus.FtqWait
+                    return True
 
         # Priority 4: decode squash -> do_squash(), return
         # Decode squash is also handled at the FetchCL level.
@@ -898,6 +912,8 @@ class PerThreadFetchCL(Component):
         s._pending_ftq_is_branch = tick_req.pt_ftq_is_branch
         s._pending_ftq_predicted_taken = tick_req.pt_ftq_predicted_taken
         s._pending_ftq_pred_target = tick_req.pt_ftq_pred_target
+        s._pending_ftq_bb_idx = tick_req.pt_ftq_bb_idx
+        s._pending_ftq_end_pc = tick_req.pt_ftq_end_pc
         if s._pending_status == FetchStatus.IcacheAccessComplete:
             s._pending_status = FetchStatus.Running
             # Fall through to instruction extraction
@@ -922,6 +938,8 @@ class PerThreadFetchCL(Component):
                 ftq_is_branch=s._pending_ftq_is_branch,
                 ftq_predicted_taken=s._pending_ftq_predicted_taken,
                 ftq_pred_target=s._pending_ftq_pred_target,
+                ftq_bb_idx=s._pending_ftq_bb_idx,
+                ftq_end_pc=s._pending_ftq_end_pc,
             )
             s._pending_fault_pending_valid = False
             s._pending_resp.pt_activity = True
@@ -959,7 +977,10 @@ class PerThreadFetchCL(Component):
             # ALL FTQ entries (including valid ones for subsequent PCs),
             # causing an infinite squash-refill loop. The next FTQ entry
             # should cover the current PC (BAC generates contiguous entries).
-            if s._pending_pc >= tick_req.pt_ftq_end_pc:
+            # bpred arc (2026-08-16): boundary is `>` not `>=` so a branch
+            # FT's EXIT instruction (at end_pc) is fetched — the exit branch
+            # must reach Decode for BTB-miss placeholder allocation.
+            if s._pending_pc > tick_req.pt_ftq_end_pc:
                 s._pending_resp.pt_ftq_pop_req = True
                 s._pending_resp.pt_ftq_clear_head_history = True
                 s._pending_status = FetchStatus.FtqWait
@@ -1001,9 +1022,11 @@ class PerThreadFetchCL(Component):
             # loop would overshoot end_pc and fetch instructions from
             # the next FTQ entry without popping the current one first,
             # causing UB-RESTEER and stale head desync.
+            # bpred arc: boundary is `>` so the exit branch (at end_pc) IS
+            # fetched and reaches Decode for BTB-miss placeholder allocation.
             if (
                 tick_req.pt_ftq_head_valid
-                and current_pc >= tick_req.pt_ftq_end_pc
+                and current_pc > tick_req.pt_ftq_end_pc
             ):
                 break
 
@@ -1040,6 +1063,8 @@ class PerThreadFetchCL(Component):
                     ftq_is_branch=s._pending_ftq_is_branch,
                     ftq_predicted_taken=s._pending_ftq_predicted_taken,
                     ftq_pred_target=s._pending_ftq_pred_target,
+                    ftq_bb_idx=s._pending_ftq_bb_idx,
+                    ftq_end_pc=s._pending_ftq_end_pc,
                 )
                 insts_fetched += 1
                 s._pending_resp.pt_activity = True
@@ -1079,6 +1104,8 @@ class PerThreadFetchCL(Component):
                         ftq_is_branch=s._pending_ftq_is_branch,
                         ftq_predicted_taken=s._pending_ftq_predicted_taken,
                         ftq_pred_target=s._pending_ftq_pred_target,
+                        ftq_bb_idx=s._pending_ftq_bb_idx,
+                        ftq_end_pc=s._pending_ftq_end_pc,
                         machInst=merge_machInst,
                         inst_size=inst_size,
                     )
@@ -1111,6 +1138,8 @@ class PerThreadFetchCL(Component):
                 ftq_is_branch=s._pending_ftq_is_branch,
                 ftq_predicted_taken=s._pending_ftq_predicted_taken,
                 ftq_pred_target=s._pending_ftq_pred_target,
+                ftq_bb_idx=s._pending_ftq_bb_idx,
+                ftq_end_pc=s._pending_ftq_end_pc,
                 machInst=s._extract_inst(current_pc),
                 inst_size=inst_size,
             )
@@ -1155,9 +1184,11 @@ class PerThreadFetchCL(Component):
 
             # Pop FTQ entry if we've consumed it (Section 2.1)
             # Spec change 3/8: clear_head_history before popHead on normal match
+            # bpred arc: boundary is `>` so the exit branch (at end_pc) is
+            # fetched before the FT is popped.
             if (
                 tick_req.pt_ftq_head_valid
-                and current_pc >= tick_req.pt_ftq_end_pc
+                and current_pc > tick_req.pt_ftq_end_pc
             ):
                 s._pending_resp.pt_ftq_pop_req = True
                 s._pending_resp.pt_ftq_clear_head_history = True
@@ -1305,6 +1336,8 @@ class PerThreadFetchCL(Component):
                     ftq_is_branch=s._pending_ftq_is_branch,
                     ftq_predicted_taken=s._pending_ftq_predicted_taken,
                     ftq_pred_target=s._pending_ftq_pred_target,
+                    ftq_bb_idx=s._pending_ftq_bb_idx,
+                    ftq_end_pc=s._pending_ftq_end_pc,
                 )
 
             # Discard the linked buffer entry.
@@ -1412,6 +1445,8 @@ class PerThreadFetchCL(Component):
         ftq_is_branch=False,
         ftq_predicted_taken=False,
         ftq_pred_target=0,
+        ftq_bb_idx=0,
+        ftq_end_pc=0,
         machInst=None,
         inst_size=4,
     ):
@@ -1432,6 +1467,18 @@ class PerThreadFetchCL(Component):
             ftq_pred_target: BPU predicted target for the FTQ entry
                 (branch target if predicted taken, PC+4 if not-taken,
                 0 if no branch). Used as fd_inst_pred_pc.
+            ftq_bb_idx: FTQ head entry's bb_idx (the basic-block anchor).
+                For branch FT entries this is the branch's own predicted
+                bb_idx; for non-branch entries it is the propagated most
+                recent branch bb_idx (FTQ §1.1). Carried as fd_inst_bb_idx.
+            ftq_end_pc: FTQ head entry's end_pc. The FT's predicted-taken /
+                predicted-target apply ONLY to the EXIT instruction at
+                end_pc (the branch the prediction is about).  Non-exit
+                instructions (including non-branch instructions in a branch
+                FT) must NOT inherit the FT's prediction — otherwise a
+                non-branch instruction in a branch FT is wrongly marked
+                predicted-taken → Decode Case-1 control-miss on every
+                iteration (bpred arc 2026-08-16).
             machInst: Raw 32-bit instruction encoding from fetch buffer.
 
         Returns:
@@ -1498,11 +1545,17 @@ class PerThreadFetchCL(Component):
                 # argument types) and must propagate per project hard constraint.
                 pass  # pyisa decode failed; leave fields at defaults
 
+        # The FT's prediction applies ONLY to the exit instruction at
+        # ftq_end_pc.  Non-exit instructions are not predicted (they were
+        # not looked up / not covered by the FT's prediction).
+        is_exit = ftq_end_pc != 0 and pc == ftq_end_pc
+        pred_taken = ftq_predicted_taken and is_exit
+
         # fd_inst_pred_pc = predicted next PC (Decode Block Spec §1.3).
-        # For branch instructions, use the BPU predicted target from the
+        # For the EXIT branch, use the BPU predicted target from the
         # FTQ entry (branch target if predicted taken, PC+4 if not-taken).
-        # For non-branches, use PC+4 (sequential).
-        if is_branch and ftq_pred_target != 0:
+        # For non-exit / non-branch instructions, use PC+4 (sequential).
+        if is_exit and is_branch and ftq_pred_target != 0:
             pred_pc = ftq_pred_target
         else:
             pred_pc = next_pc
@@ -1511,6 +1564,7 @@ class PerThreadFetchCL(Component):
             fd_inst_seqnum=0,  # Assigned later by FetchCL
             fd_inst_tid=s._cfg_tid,
             fd_inst_pc=pc,
+            fd_inst_bb_idx=ftq_bb_idx,
             fd_inst_pred_pc=pred_pc,
             fd_inst_is_macroop=False,  # RISC-V: no macro-ops
             fd_inst_static_opcode=machInst if machInst is not None else 0,
@@ -1519,7 +1573,7 @@ class PerThreadFetchCL(Component):
             fd_inst_num_dests=num_dests,
             fd_inst_is_nop=is_nop,
             fd_inst_can_issue=can_issue,
-            fd_inst_pred_taken=ftq_predicted_taken,
+            fd_inst_pred_taken=pred_taken,
             fd_inst_is_branch=is_branch,
             fd_inst_ftq_is_branch=ftq_is_branch,
             fd_inst_is_call=is_call,

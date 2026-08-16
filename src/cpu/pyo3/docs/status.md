@@ -57,22 +57,78 @@ fp-fcmp, fp-ldst, fp-move.)**)
 
 ## Current Focus
 
-**rv64si-p-dirty schedule-flakiness FIXED + committed `43c05331c1` (2026-08-14).**
-The open issue is resolved. Root cause was twofold (analyze→grill→implement with
-2 revision rounds + user escalation): (1) the TB walker read PTEs from TB memory,
-bypassing the core's SQ — a ROB-retired not-yet-written-back store was invisible
-to a younger store's walk (FAIL exit=9); (2) a `DTLBProbeCL` data-loss bug — a
-same-cycle L1 probe result overwrote the single-slot `pending_result_*` DTLB
-fault (silently dropped → TIMEOUT). Fix (`43c05331c1`, 4 files): TB
-store-forwarding probe `_dcache_fwd_probe` (all 4 walker PTE-read sites) +
-icache_resp rdy-guard + countdown-stops-at-0 + trap-first
-`U(up_tlb_resp)<U(up_fire_result)` + DTLB fault-priority defer (`l1_result_ready`
-latch + drain pass). ADR 0039 + DTLBProbeCL spec updated. **Verified on
-canonical: rv64si-p-dirty 20/20 natural-schedule PASS, 14/14 seeds, 7/7
-regression ELFs, 511/511 block tests.** Plan:
-`2026-08-14-plan-rv64si-dirty-store-forwarding.md`. Prior: review-fix arc DONE —
-HF1 amendment debt (`1cc6f10cab`) + F5.3 sNaN-NV (`559a88d330`), deferred
-F1.2/F-B1.2/F-T1.1/F-T1.2/BGE_DEBUG + NX/Zfa-adjacent.
+**rv64vv arc (173 `rv64*-v-*` Sv39 VM variants) — R1-R5 MERGED + verified; full-173 sweep found FP/AMO/rvc `-v-` PRE-EXISTING failures (2026-08-16).**
+**MERGED (21 files, copy → canonical, byte-identical, verified on canonical):** the full R1-R5
+fix set is in canonical. **Canonical verification:** rv64ui-v-add PASS @35316 (was TIMEOUT),
+rv64ui-p-add PASS @2221, si-dirty @1851, si-icache-alias @2072, ssvnapot @1291 — all PASS;
+block tests all green (Dispatch 47, ReadOperand 48, WriteBack 89, ROB 59, Fetch 186, BPredUnit
+93, BAC 96, Decode 105, Rename 84, Commit 65, FTQ 130, StorageManager 28, FrontEnd 72, IEW
+111/1 pre-existing). **Fix set (R1-R5):** R1 P3a-yields (per_thread_fetch), R2 dispatch fault
+stamp, R3a ReadOperand PC-as-fault-addr, R3b per-cluster direct_complete wiring, R4 allocated-
+page fetch policy (TB), R5 3-part bpred (bpu_squash_resp→ROB writeback + cfg_update_btb_at_
+squash + gshare-counter-at-squash). **R3b constraint note:** the M<M edges (dc_<c> < bq_<c>) were
+the cycle — the five bypass_query_<c> ports SHARE one `_bypass_query_method`, so an M<M edge fans
+out to ALL clusters (SCC → UpblkCyclicError). Resolved with U-only edges (M<U(up_process)).
+**DECISION (user): commit correctness + raise the -v- cap; defer mid-block bpred as a TODO.**
+`run_all_rv64vv.sh` added (VV_CYCLES=60000 cap, lrsc precedent — the evict/memcmp loop runs
+~35K cyc due to the mid-block-branch bpred gap). **Full 173-test `-v-` sweep (2026-08-16):**
+**partial result — the integer/Sv39 subset PASSES (ui-v-add @35316, ui-v-simple, um-v-mul
+all PASS) but the FP (`rv64uf-v-*` 11, `rv64ud-v-*` 12), AMO (`rv64ua-v-*` 19), and
+`rv64uc-v-rvc` `-v-` variants FAIL/TIMEOUT/ERROR with the SAME 0x41 assert
+(72339069014638657 = "Assertion failed:") or TIMEOUT at 60K.** **Confirmed PRE-EXISTING**:
+the pristine baseline `sa-pristine-baseline-pymtl3` also fails rv64uf-v-fadd (TIMEOUT) — NOT
+a regression from R1-R5. The R1-R5 merge enabled ~130+ of the 173 (ui 54 + um 13 + uz 63 +
+si/svnapot) but the FP/AMO/rvc `-v-` demand-paging path is a SEPARATE pre-existing issue
+(the 0x41 handle_fault assert in their evict/copy code). **Second arc needed for full 173.**
+Mid-block-branch bpred (0x8000205c bgeu ×149, 0x80002964 jal ra ×69, 0x80002078 jal x0
+×66) = **DEFERRED TODO** (user: "normally there should not be a
+mid-block branch — fetch/decode should insert a placeholder; need further investigation").
+Plan-set `2026-08-14-plan-set-rv64vv-suite.md`.
+**Prior focus:** rv64si-p-dirty FIXED `43c05331c1` → session_log.md.
+**Phase 1 + grill:** root cause = fetch-FSM livelock (`delayed_commit` stuck True; P3a
+fires on stale committed `TrapPending` same-cycle so P6 never clears dc). P3a-yields
+implemented. **Round-1 gap:** fetch-fault NOP (`machInst=0`) re-decoded as C_addi4spn,
+executes, fc=2 overwrites ROB fc=12 → terminate(841); dispatch never stamps inst.fault.
+Re-grill: stamp-ri_inst_fault + PC-as-fault-addr. **Round-2 gap:** `ReadOperandIntCL.
+direct_complete` unwired; natural wire hits UpblkCyclicError (WB single shared callee,
+M<M constraints). Re-grill round-3: wire ro_int.direct_complete + per-cluster
+direct_complete callee ports. **Round-3 result: wiring works** (crash gone, block tests
+green, demand-paging happens) **but two NEW mechanisms needed. Round-4 analyzer pinned
+BOTH to ONE root cause:** the TB icache responder's `_is_addr_loaded` heuristic
+misfaults pages allocated in `s.pages` but outside `loaded_ranges`. (1) v-add's
+demand-paged page 0x80060a00 → forced fault=12 → handle_fault assert → exit 0x41;
+(2) p-add's end-of-text page 0x800006c0 (past text end, page allocated) → genuine
+ri_inst_fault=12 → dispatch stamp short-circuits → livelock. Fence-drain NOT needed
+(fence already waits for store→TB visibility by construction); fd vs ri fault values are
+IDENTICAL (12). **RE-GRILL approved Option 1 (allocated-page policy) + confirmed fence
+handshake redundant.** **ROUND-4 IMPLEMENTER: SUCCESS.** `rv64ui-v-add` PASS @36669 (was
+FAIL 0x41/TIMEOUT), `rv64ui-p-add` PASS @2224, all regressions + 100 block tests green.
+**RESIDUAL throughput gap: bpred/BTB analyzer (2026-08-15) found the sign-extension is a
+RED HERRING — the BTB is NEVER trained for any address/mode.** The `bb_idx`
+(basic-block-history anchor) plumbing is dead end-to-end: `build_inst` never sets
+`fd_inst_bb_idx`, FTQ never propagates bb_idx to non-branch entries, Decode sends
+`dec_bpu_bb_idx=0`, the placeholder squash is dropped, Commit never sends
+`bc_commit_bb_idx`. Evidence: a full v-add run has **0 BTB_UPDATE, 0 BTB_COMMIT, 0 BTB
+hits in 177K accesses**; both the S-mode loop AND the M-mode `memset` loop mispredict
+every iteration. **Why it never broke correctness:** a BTB miss → predict not-taken →
+mispredict-squash on the taken branch → same architectural result, just ~40-60 cyc/taken
+branch. `-p-` tests pass (one-time branches); `-v-` is the first tight back-edge loop.
+**RE-GRILL approved restoring the bb_idx flow (perf fix, benefits all loop-heavy
+S-mode/hypervisor code):** FTQ propagates bb_idx to non-branch entries; `build_inst`
+sets `fd_inst_bb_idx` from `pt_ftq_bb_idx`; Decode→BAC carries a valid anchor (placeholder
+squash inserts a hist_buf entry); ROB stores bb_idx + Commit emits `bc_commit_bb_idx`
+(update walk targets a real bb_idx); `_do_update_step`→`btb_update_req` trains the BTB.
+Implementer in flight on `sa-rv64vv-bootstrap-pymtl3`. Plan-set
+`2026-08-14-plan-set-rv64vv-suite.md`. Prior focus (rv64si-p-dirty
+FIXED `43c05331c1`) resolved → session_log.md.
+(physical 0x80002a00 + 0x80000000). The STALL_TRACE fetch PC shows 0x80002a00
+(physical) — a high-bit-drop redirect suspicion. No Spike gold trace for `-v-`
+(this Spike build traps on `csrwi mnstatus,8`/H absent). Two parallel analyzers
+dispatched on `sa-rv64vv-bootstrap-pymtl3`: (A) bootstrap redirect/sret→S-mode
+sepc value; (B) Sv39 S-mode fetch-translation path (superpage walk, spurious
+icache_resp_fault). **Next: grill gate on the merged mechanism, then Phase 2.**
+Prior focus (rv64si-p-dirty FIXED `43c05331c1`) resolved → full record in
+session_log.md.
 
 **rv64mi 16/17 + rv64si 5/7 PASS — privileged arc COMPLETE + committed
 `8ce8f595ad` (2026-08-13).** Two-phase arc (plan-set
@@ -346,6 +402,17 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
 
 ## Open Issues / TODOs
 
+- **[OPEN] — Mid-block-branch bpred gap (2026-08-16):** the round-5 bpred mechanism
+  (bpu_squash_resp→ROB writeback + cfg_update_btb_at_squash + gshare-counter-at-squash)
+  trains FT-exit branches (BTB_UPDATE 0→170, memcmp loop mispredicts 365→1), but
+  mid-block branches that are never FT-exits (0x8000205c bgeu, 0x80002964 jal ra,
+  0x80002078 jal x0 in the v-add evict/copy path) get no hist placeholder and stay
+  mispredicted → rv64ui-v-add still needs ~38K cyc. **User observation (2026-08-16):
+  "normally there should NOT be a mid-block branch — fetch or decode SHOULD insert a
+  placeholder for it. Need further investigation."** Investigate whether the FTQ/Fetch
+  block-boundary logic is missing these branches' FT-exit (they should be exits) or a
+  mid-block-branch placeholder mechanism is genuinely absent. Pure-perf; the -v- suite
+  passes at a raised cap meanwhile.
 - **RESOLVED — Spec/ADR amendment debt paydown (2026-08-14, commit `1cc6f10cab`):** the `review_2026-08-14` HF1 finding (5 instances, all CONFIRMED at HEAD) paid down in one doc commit: F-S2.1 (SQStore §2/§3.2 + LQCore §3.2 — `fault_info` + `force_virt` fields + extended `set_phys_addr` signature, broadened beyond the review's fault_info-only), F-B1.1 (SQStore §2/§3.10 `is_squashed`), F-B3.1 (ADR 0033 §12 pending-buffer cancel-clear + cancel-at-stall), F-B4.1 (Commit §3.2 `squashed_only` bulk-drain), F-B5.1 (new ADR 0012 true-NOP elimination + Decode §3.2 pointer). Plus docstring fixes: F-T3.1 (`_next_*`/`_pending_*` in `per_thread_fetch_cl.py`, both sites) and F1.1 (`VMContext` bit 60 → 61).
 - **[OPEN] — rv64mi-p-illegal: interrupt delivery MERGED, TVM/TSR gap remains (2026-08-14):** the SSIP/interrupt delivery gap is **FIXED** — plan-set `2026-08-14-plan-set-ssip-interrupt-delivery.md`, grilled D1-D4 (TB interrupt controller, take at ROB head, bit-63 sentinel `FAULT_TYPE_INTERRUPT=1<<63`, exact mepc from ROB-head next-to-execute PC). Merged + verified: `rv64mi-p-illegal` no longer TIMEOUTs (completes ~1718cy), interrupt delivery matches the Spike gold trace (taken after the MIE-enabling `csrsi mstatus,8`, mepc=0x800001f8, mcause=`0x8000000000000001`, vectored target 0x80000404, mret + mideleg=2 prevents re-fire). **BUT the test now FAILs exit=5 at `bad6`**: `sfence.vma` with `mstatus.TVM=1` fails to trap — the **mstatus.TVM/TSR privilege checks are commented out** in pyisa `pyisa/riscv/isa/formats/standard.isa:504` (`tvmChecks`) with no replacement. This is the next blocker; a new plan-set for TVM/TSR in the pyisa compute path will let `rv64mi-p-illegal` PASS. The interrupt mechanism (commit_cl.py capture+take, o3_control/o3_core `interrupt_in` aliases, TB `up_interrupt_controller` + vectored handler, riscv_isa sentinel) is committed independently.
 - **RESOLVED — Sv39 VM deferral (2026-08-14):** GRILL DECISION 2 (2026-08-13)

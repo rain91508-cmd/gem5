@@ -80,6 +80,7 @@ class ROBEntry:
         "seqnum",
         "tid",
         "pc",
+        "bb_idx",
         "inst_size",
         "is_squashed",
         "squash_seq",
@@ -106,6 +107,7 @@ class ROBEntry:
         self.seqnum = 0
         self.tid = 0
         self.pc = 0
+        self.bb_idx = 0
         self.inst_size = 4
         self.is_squashed = False
         # squash_seq: seqnum of the squash that marked this entry is_squashed.
@@ -1932,6 +1934,7 @@ class ROBCL(Component):
         head_inst.robhi_seqnum = entry.seqnum
         head_inst.robhi_tid = entry.tid
         head_inst.robhi_pc = entry.pc
+        head_inst.robhi_bb_idx = entry.bb_idx
         head_inst.robhi_inst_size = entry.inst_size
         head_inst.robhi_can_commit = entry.can_commit
         if entry.is_squashed:
@@ -1970,6 +1973,7 @@ class ROBCL(Component):
         entry.seqnum = inst.get("ri_inst_seqnum", inst.get("seqnum", 0))
         entry.tid = inst.get("ri_inst_tid", inst.get("tid", 0))
         entry.pc = inst.get("ri_inst_pc", inst.get("pc", 0))
+        entry.bb_idx = inst.get("ri_inst_bb_idx", inst.get("bb_idx", 0))
         entry.inst_size = inst.get("ri_inst_size", inst.get("inst_size", 4))
         entry.num_dests = inst.get(
             "ri_inst_num_dests", inst.get("num_dests", 0)

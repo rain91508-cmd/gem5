@@ -160,6 +160,12 @@ class FTQCL(Component):
             False
         ] * cfg_max_threads  # SRAM read bubble after popHead
 
+        # --- Per-thread most-recent branch bb_idx (FTQ §1.1 propagation) ---
+        # Non-branch FT entries inherit the most recent branch entry's bb_idx
+        # so get_oldest_bpu_anchor() = head entry's bb_idx (O(1) lookup).
+        s._state_last_anchor_bb_idx = [-1] * cfg_max_threads
+        s._next_last_anchor_bb_idx = [-1] * cfg_max_threads
+
         # --- Next-cycle shadow registers (CL discipline) ---
         # @update_once writes _next_*; @update_ff commits to _state_*
         # This ensures state updates follow proper CL modeling rules (R15)
@@ -570,12 +576,14 @@ class FTQCL(Component):
                 s._state_head_reg = [None] * cfg_max_threads
                 s._state_head_valid = [False] * cfg_max_threads
                 s._state_sram_read_pending = [False] * cfg_max_threads
+                s._state_last_anchor_bb_idx = [-1] * cfg_max_threads
                 # Reset shadow registers to match
                 s._next_ftq_status = [1] * cfg_max_threads
                 s._next_ftq_count = [0] * cfg_max_threads
                 s._next_head_reg = [None] * cfg_max_threads
                 s._next_head_valid = [False] * cfg_max_threads
                 s._next_sram_read_pending = [False] * cfg_max_threads
+                s._next_last_anchor_bb_idx = [-1] * cfg_max_threads
                 # Reset pending flags
                 s._pending_squash = [False] * cfg_max_threads
                 s._pending_reset_state = [False] * cfg_max_threads
@@ -598,6 +606,9 @@ class FTQCL(Component):
                     s._state_head_valid[tid] = s._next_head_valid[tid]
                     s._state_sram_read_pending[tid] = (
                         s._next_sram_read_pending[tid]
+                    )
+                    s._state_last_anchor_bb_idx[tid] = (
+                        s._next_last_anchor_bb_idx[tid]
                     )
                     # Commit entry lookup dict (copy to avoid aliasing)
                     s._state_entries_by_bb_idx[tid] = (
@@ -639,6 +650,9 @@ class FTQCL(Component):
                 s._next_head_reg[tid] = s._state_head_reg[tid]
                 s._next_head_valid[tid] = s._state_head_valid[tid]
                 s._next_sram_read_pending[tid] = s._state_sram_read_pending[
+                    tid
+                ]
+                s._next_last_anchor_bb_idx[tid] = s._state_last_anchor_bb_idx[
                     tid
                 ]
                 # Initialize lookup dict from state (copy to avoid aliasing)
@@ -691,6 +705,8 @@ class FTQCL(Component):
                     s._pending_push_to_fetch[tid] = True
                     # Clear entry lookup dict
                     s._next_entries_by_bb_idx[tid] = {}
+                    # Reset the propagated anchor (no prior branch after squash)
+                    s._next_last_anchor_bb_idx[tid] = -1
                     if s._pending_reset_state[tid]:
                         s._pending_reset_state[tid] = False
                     if s._pending_squash[tid]:
@@ -787,6 +803,16 @@ class FTQCL(Component):
                         s._next_ftq_count[tid] = s._next_ftq_count[tid] + 1
                         # Use write_entry CalleeIfcCL instead of direct s.sm.data[idx]
                         entry = _make_ftq_entry(req)
+                        # FTQ §1.1: non-branch entries inherit the most recent
+                        # branch entry's bb_idx (propagated forward). This keeps
+                        # get_oldest_bpu_anchor() = head entry's bb_idx. When no
+                        # prior branch exists (anchor<0), fall back to the
+                        # request's bb_idx (standalone/test compatibility).
+                        if not req.ftq_is_branch:
+                            if s._next_last_anchor_bb_idx[tid] >= 0:
+                                entry.bb_idx = s._next_last_anchor_bb_idx[tid]
+                        else:
+                            s._next_last_anchor_bb_idx[tid] = req.ftq_bb_idx
                         s.sm_write_entry(idx, entry)
                         if head_was_empty:
                             s._next_head_reg[tid] = _entry_to_head_entry(entry)
@@ -795,7 +821,7 @@ class FTQCL(Component):
                         # Add to entry lookup dict
                         if s._next_entries_by_bb_idx[tid] is None:
                             s._next_entries_by_bb_idx[tid] = {}
-                        s._next_entries_by_bb_idx[tid][req.ftq_bb_idx] = (
+                        s._next_entries_by_bb_idx[tid][entry.bb_idx] = (
                             _ftq_entry_to_dict(entry)
                         )
             # Process bac_to_ftq insert (after regular insert)
@@ -823,6 +849,13 @@ class FTQCL(Component):
                     if idx != StorageManagerCL.INVALID:
                         s._next_ftq_count[tid] = s._next_ftq_count[tid] + 1
                         entry = _make_ftq_entry(req)
+                        # FTQ §1.1: propagate the last branch bb_idx to
+                        # non-branch entries (see regular insert above).
+                        if not req.ftq_is_branch:
+                            if s._next_last_anchor_bb_idx[tid] >= 0:
+                                entry.bb_idx = s._next_last_anchor_bb_idx[tid]
+                        else:
+                            s._next_last_anchor_bb_idx[tid] = req.ftq_bb_idx
                         s.sm_write_entry(idx, entry)
                         if head_was_empty:
                             s._next_head_reg[tid] = _entry_to_head_entry(entry)
@@ -831,7 +864,7 @@ class FTQCL(Component):
                         # Add to entry lookup dict
                         if s._next_entries_by_bb_idx[tid] is None:
                             s._next_entries_by_bb_idx[tid] = {}
-                        s._next_entries_by_bb_idx[tid][req.ftq_bb_idx] = (
+                        s._next_entries_by_bb_idx[tid][entry.bb_idx] = (
                             _ftq_entry_to_dict(entry)
                         )
             # Process pending invalidate status changes

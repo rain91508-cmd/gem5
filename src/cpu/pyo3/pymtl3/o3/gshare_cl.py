@@ -493,12 +493,31 @@ class GshareCL(Component):
             # Step 1: Restore GHR from saved checkpoint data
             if 0 <= bb_idx < s.chkpt_depth():
                 s._next_ghr[tid] = s._pending_train_saved_ghr[slot_idx]
+            # Step 1.5: §3.5.3 amendment — a squashed train ALSO updates the
+            # counter table when the branch's own checkpoint is INVALID
+            # (placeholder case): a placeholder reuses the anchor's condBbIdx,
+            # which is typically consumed/released by the time the placeholder
+            # commits.  Training the counter there lets the loop branch learn
+            # its direction through the corrective squash.  For a normal
+            # branch (valid checkpoint) the commit-time walk already trains
+            # the counter, so the squashed train only replays the GHR.
+            chkpt_valid = False
+            if 0 <= bb_idx < s.chkpt_depth():
+                _centry = s.chkpt_get_by_index(bb_idx)
+                if _centry is not None and _centry.valid:
+                    chkpt_valid = True
+            if not chkpt_valid:
+                idx = s._compute_index(req.cPred_train_pc, s._next_ghr[tid])
+                counter = s._next_counters[idx]
+                if req.cPred_train_taken:
+                    s._next_counters[idx] = min(counter + 1, 3)
+                else:
+                    s._next_counters[idx] = max(counter - 1, 0)
             # Step 2: Replay correct direction into GHR
             old = s._next_ghr[tid]
             s._next_ghr[tid] = (
                 (s._next_ghr[tid] << 1) | (1 if req.cPred_train_taken else 0)
             ) & s._cfg_ghr_mask
-            # Step 3: DO NOT update counter tables
         else:
             # Non-squashed commit-time training
             chkpt_ghr = s._next_ghr[tid]

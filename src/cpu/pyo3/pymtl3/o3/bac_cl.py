@@ -41,6 +41,7 @@ from .interfaces.bpu_predict_ifc import (
 )
 from .interfaces.bpu_squash_ifc import (
     BPUSquashReq,
+    BPUSquashResp,
 )
 from .interfaces.bpu_update_ifc import BPUUpdateReq
 from .interfaces.fetch_bac_ifc import (
@@ -279,12 +280,24 @@ class BACCL(Component):
         # --- Per-thread tick response (written by @update_once up_tick, readable after sim_tick) ---
         s._next_tick_resp = [None] * cfg_num_threads
 
+        # --- Per-thread last valid placeholder bb_idx (BAC Block Spec §2.1) ---
+        # Updated from bpu_squash_resp on a type=2 placeholder squash; read by
+        # Decode to patch the BTB-miss branch's dr-entry bb_idx so the ROB
+        # carries the placeholder's new_bb_idx (Frontend Spec §3.3 Case 4).
+        s._state_last_valid_bb_idx = [-1] * cfg_num_threads
+        s._next_last_valid_bb_idx = [-1] * cfg_num_threads
+
+        # --- Per-thread buffered placeholder squash retry (BAC Block Spec §3.8) ---
+        # When StorageManager is full (bpu_squash_resp_valid=False), buffer
+        # the request and retry in Phase 0 of the next up_tick.
+        s._pending_placeholder_squash = [None] * cfg_num_threads
+
         # --- BPU split interface callers (BAC -> BPU) ---
         # BAC accesses BTB directly via s.bpu.btb for branch scanning.
         s.bpu_predict_req = CallerIfcCL(Type=BPUPredictResp)
         s.bpu_update_req = CallerIfcCL(Type=None)
-        s.bpu_squash_req = CallerIfcCL(Type=None)
-        s.bpu_squash_to = CallerIfcCL(Type=None)
+        s.bpu_squash_req = CallerIfcCL(Type=BPUSquashResp)
+        s.bpu_squash_to = CallerIfcCL(Type=BPUSquashResp)
 
         # Wire BAC callers to BPU callees
         s.bpu_predict_req //= s.bpu.predict_req
@@ -360,6 +373,23 @@ class BACCL(Component):
                 s._next_resteer_ack_output[tid] = (
                     s._state_reg_pending_resteer_ack[tid]
                 )
+
+                # Phase 0: Retry pending placeholder squash (BAC Block Spec §3.8).
+                # When StorageManager was full on the previous attempt
+                # (bpu_squash_resp_valid=False), re-issue the type=2 squash.
+                # On success, store the allocated bb_idx and clear the buffer.
+                if s._pending_placeholder_squash[tid] is not None:
+                    retry_req = s._pending_placeholder_squash[tid]
+                    retry_resp = s.bpu_squash_req(retry_req)
+                    if (
+                        retry_resp is not None
+                        and retry_resp.bpu_squash_resp_valid
+                    ):
+                        s._next_last_valid_bb_idx[tid] = (
+                            retry_resp.bpu_squash_resp_bb_idx
+                        )
+                        s._pending_placeholder_squash[tid] = None
+                    # else: remains pending, retry next cycle
 
                 # Priority 11: Was Squashing -> Running (one-cycle transient)
                 # Moved out of _check_signals_and_update so it fires even
@@ -506,13 +536,17 @@ class BACCL(Component):
                 update_bb_idx = tick_req.bc_commit_bb_idx[tid]
                 if update_bb_idx is None:
                     update_bb_idx = ci.doneSeqNum
-                s.bpu_update_req(
-                    BPUUpdateReq(
-                        bpu_update_valid=True,
-                        bpu_update_bb_idx=update_bb_idx,
-                        bpu_update_tid=tid,
+                # Guard: a negative bb_idx (no valid placeholder / anchor yet)
+                # must not fire the walk — the walk would spuriously train the
+                # head entry.  bpred arc 2026-08-16.
+                if update_bb_idx is not None and update_bb_idx >= 0:
+                    s.bpu_update_req(
+                        BPUUpdateReq(
+                            bpu_update_valid=True,
+                            bpu_update_bb_idx=update_bb_idx,
+                            bpu_update_tid=tid,
+                        )
                     )
-                )
                 # actually_taken is no longer stored in FTQ (stored in hist_buf/ROB)
                 # Does NOT return — falls through to lower priorities
 
@@ -525,17 +559,54 @@ class BACCL(Component):
                     # PlaceholderOnly squash: BTB miss discovered by decode.
                     # No pipeline redirect, no FTQ flush — just allocate a
                     # placeholder entry in the BPU so the branch can be trained
-                    # at commit time.
-                    s.bpu_squash_req(
+                    # at commit time. Spec (BPredUnit §3.6 / BAC §3.2 P3b):
+                    #   pc = dec_bpu_pc (branch PC), target = dec_bpu_next_pc
+                    #   (actual branch target), taken = dec_bpu_branch_taken,
+                    #   plus branch_type / is_call / is_uncond / inst_size.
+                    squash_resp = s.bpu_squash_req(
                         BPUSquashReq(
                             bpu_squash_valid=True,
                             bpu_squash_type=SquashType.PlaceholderOnly,
                             bpu_squash_bb_idx=bb_idx,
                             bpu_squash_tid=tid,
-                            bpu_squash_pc=corrected_pc,
+                            bpu_squash_pc=tick_req.dec_bpu_pc,
+                            bpu_squash_target=tick_req.dec_bpu_next_pc,
+                            bpu_squash_taken=tick_req.dec_bpu_branch_taken,
+                            bpu_squash_branch_type=(
+                                tick_req.dec_bpu_branch_type
+                            ),
+                            bpu_squash_is_call=tick_req.dec_bpu_is_call,
+                            bpu_squash_is_uncond=tick_req.dec_bpu_is_uncond,
                             bpu_squash_inst_size=tick_req.dec_bpu_inst_size,
                         )
                     )
+                    # Read bpu_squash_resp same-cycle (BAC Spec §3.2 P3b).
+                    # If StorageManager is full (valid=False), buffer the
+                    # request for retry (§3.8) and keep the pipeline running.
+                    if (
+                        squash_resp is not None
+                        and squash_resp.bpu_squash_resp_valid
+                    ):
+                        s._next_last_valid_bb_idx[tid] = (
+                            squash_resp.bpu_squash_resp_bb_idx
+                        )
+                        s._pending_placeholder_squash[tid] = None
+                    else:
+                        s._pending_placeholder_squash[tid] = BPUSquashReq(
+                            bpu_squash_valid=True,
+                            bpu_squash_type=SquashType.PlaceholderOnly,
+                            bpu_squash_bb_idx=bb_idx,
+                            bpu_squash_tid=tid,
+                            bpu_squash_pc=tick_req.dec_bpu_pc,
+                            bpu_squash_target=tick_req.dec_bpu_next_pc,
+                            bpu_squash_taken=tick_req.dec_bpu_branch_taken,
+                            bpu_squash_branch_type=(
+                                tick_req.dec_bpu_branch_type
+                            ),
+                            bpu_squash_is_call=tick_req.dec_bpu_is_call,
+                            bpu_squash_is_uncond=(tick_req.dec_bpu_is_uncond),
+                            bpu_squash_inst_size=(tick_req.dec_bpu_inst_size),
+                        )
                     # BAC remains Running; no status change for this path
                     return False
 
@@ -1171,6 +1242,22 @@ class BACCL(Component):
 
         s.set_status = set_status
 
+        # --- get_last_valid_bb_idx() — read the last valid placeholder bb_idx ---
+        def _get_last_valid_bb_idx_method(tid):
+            """Return the last valid bb_idx allocated by a type=2 placeholder squash.
+
+            Spec reference: BAC Block Spec §2.1 (_last_valid_bb_idx[tid]).
+            Read by Decode to patch the BTB-miss branch's dr-entry bb_idx.
+            Reads the COMMITTED state (set by up_tick last cycle) so Decode
+            sees the previous cycle's placeholder — which for a loop branch is
+            the placeholder allocated for the SAME branch PC.
+            """
+            return s._state_last_valid_bb_idx[tid]
+
+        s.get_last_valid_bb_idx = CalleeIfcCL(
+            method=_get_last_valid_bb_idx_method, rdy=lambda: True
+        )
+
         # ===================================================================
         # External CalleeIfcCL interfaces (Checklist Item 4)
         # Wired to actual methods AFTER method definitions.
@@ -1245,6 +1332,9 @@ class BACCL(Component):
                 s._pending_bac_resteer = [None] * cfg_num_threads
                 s._pending_deactivate_thread = [False] * cfg_num_threads
                 s._next_tick_resp = [None] * cfg_num_threads
+                s._state_last_valid_bb_idx = [-1] * cfg_num_threads
+                s._next_last_valid_bb_idx = [-1] * cfg_num_threads
+                s._pending_placeholder_squash = [None] * cfg_num_threads
             else:
                 # Commit: copy _next_* to _state_reg_*
                 for tid in range(s._cfg_num_threads):
@@ -1255,6 +1345,9 @@ class BACCL(Component):
                     )
                     s._state_reg_resteer_ack_output[tid] = (
                         s._next_resteer_ack_output[tid]
+                    )
+                    s._state_last_valid_bb_idx[tid] = (
+                        s._next_last_valid_bb_idx[tid]
                     )
 
         # Expose update blocks for mock sim_tick/sim_reset

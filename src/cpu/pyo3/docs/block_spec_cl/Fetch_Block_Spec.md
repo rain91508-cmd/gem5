@@ -59,6 +59,7 @@ Per-instruction field bundle. Fields marked with (D) are populated by Decode, no
 | `fd_inst_pred_pc` | AddrWidth | Predicted next PC | Fetch |
 | `fd_inst_pred_taken` | 1 | Branch predicted taken | Fetch |
 | `fd_inst_fault` | FaultWidth (8–16) | Fault encountered during fetch/translation (`NoFault` for normal) | Fetch |
+| `fd_inst_bb_idx` | log2(ftq_entries) bits | Basic-block-history anchor (the FTQ entry's propagated `bb_idx`) — carried on every DynInst so Decode can forward the BTB-miss placeholder's anchor to BAC (`dec_bpu_bb_idx`) and the ROB can carry it to Commit for the `bc_commit_bb_idx` BTB-training walk. **2026-08-16 (rv64vv arc):** this field was previously undocumented (a spec gap — Decode §3.3 used `inst.bb_idx` but the Fetch carrier was missing); it is now populated by `build_inst` from the FTQ head's propagated `bb_idx` (the `pt_ftq_bb_idx` signal). | Fetch |
 | `fd_inst_size` | InstSizeWidth (8) | Instruction byte size | Fetch |
 | `fd_inst_fetch_tick` | TickWidth | Cycle timestamp when fetched | Fetch |
 | `fd_inst_is_macroop` | 1 | Part of a macro-op sequence | Fetch |

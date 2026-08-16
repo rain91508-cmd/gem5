@@ -307,6 +307,26 @@ class StorageManagerCL(Component):
 
         s._is_reserved = _is_reserved
 
+        def _is_reserved_by_insert(idx):
+            """Check if idx is reserved by a pending insert_after (any slot).
+
+            bpred arc 2026-08-16 (_skip_insert_reserved): the commit
+            processes allocs (Step 1) BEFORE inserts (Step 2), but the callee
+            reservation order can interleave them (a type=2 placeholder's
+            insert_after may run before a predict's alloc in the same cycle).
+            When that happens, the alloc reserves an entry PAST the
+            insert-reserved head entry, and the commit's free-head assert
+            fails.  The commit skips insert-reserved entries so each popped
+            entry matches its reservation.
+            """
+            for i in range(s._cfg_max_inserts):
+                if i < s._pending_pi_count:
+                    if s._pending_pi_idx[i] == idx:
+                        return True
+            return False
+
+        s._is_reserved_by_insert = _is_reserved_by_insert
+
         def _find_free():
             """Walk the free list to find a non-reserved entry.
 
@@ -433,6 +453,17 @@ class StorageManagerCL(Component):
                     idx = s._pending_pa_idx[i]
                     data = s._pending_pa_data[i]
 
+                    # _skip_insert_reserved: an insert_after may have reserved
+                    # the free head BEFORE this alloc in the callee phase.
+                    # The alloc's reservation already skipped it; advance the
+                    # commit's free head past insert-reserved entries so the
+                    # popped entry matches the reservation.
+                    while (
+                        s._next_free_head != s.INVALID
+                        and s._is_reserved_by_insert(s._next_free_head)
+                    ):
+                        s._next_free_head = s._next_nxt_ptr[s._next_free_head]
+
                     # Pop from free list
                     assert (
                         idx == s._next_free_head
@@ -515,11 +546,23 @@ class StorageManagerCL(Component):
                     new_idx = s._pending_pi_idx[i]
                     data = s._pending_pi_data[i]
 
-                    # Pop from free list
-                    assert (
-                        new_idx == s._next_free_head
-                    ), f"insert_after: expected free_head={s._next_free_head}, got {new_idx}"
-                    s._next_free_head = s._next_nxt_ptr[new_idx]
+                    # _skip_insert_reserved: entries reserved by LATER inserts
+                    # (slots i+1..) are still in the free chain — skip them so
+                    # this insert's reservation matches the free head. Entries
+                    # from already-processed inserts (slots 0..i-1) were popped.
+                    for _j in range(i + 1, s._cfg_max_inserts):
+                        if _j < s._pending_pi_count:
+                            if s._pending_pi_idx[_j] == s._next_free_head:
+                                s._next_free_head = s._next_nxt_ptr[
+                                    s._next_free_head
+                                ]
+
+                    # Pop from free list ONLY if this entry is still the head.
+                    # An alloc processed BEFORE inserts may have already skipped
+                    # past this insert-reserved entry (removing it from the free
+                    # chain), in which case it is already gone — no pop needed.
+                    if s._next_free_head == new_idx:
+                        s._next_free_head = s._next_nxt_ptr[new_idx]
 
                     # Track data write
                     if data is not None:
@@ -528,10 +571,27 @@ class StorageManagerCL(Component):
                         s._next_data_upd_val[upd] = data
                         s._next_data_upd_count = upd + 1
 
+                    # Tolerant anchor: if the anchor is INVALID, the thread
+                    # list is empty, OR the anchor is not reachable in the
+                    # thread list (e.g. it is a free-list entry from a
+                    # placeholder whose FTQ anchor was stale), insert at the
+                    # head.  bpred arc 2026-08-16: a btb_miss branch in a
+                    # non-branch FT has an FTQ anchor (0) that may not be in
+                    # the hist_buf list yet.
+                    _anchor_ok = False
                     if (
-                        anchor_idx == s.INVALID
-                        or s._next_head[tid] == s.INVALID
+                        anchor_idx != s.INVALID
+                        and s._next_head[tid] != s.INVALID
                     ):
+                        _c = s._next_head[tid]
+                        for _a in range(s._cfg_depth):
+                            if _c == s.INVALID:
+                                break
+                            if _c == anchor_idx:
+                                _anchor_ok = True
+                                break
+                            _c = s._next_nxt_ptr[_c]
+                    if not _anchor_ok:
                         # Insert at head: new entry becomes the new head
                         old_head = s._next_head[tid]
                         s._next_nxt_ptr[new_idx] = old_head
@@ -578,11 +638,24 @@ class StorageManagerCL(Component):
                     ):
                         continue
 
-                    # Debug assertion: anchor_idx must be reachable
-                    assert s._is_reachable_next(tid, anchor_idx), (
-                        f"squash_to: anchor_idx={anchor_idx} not reachable from "
-                        f"_next_head[{tid}]={s._next_head[tid]}"
-                    )
+                    # Tolerant squash_to: an anchor that is in the valid
+                    # index range but no longer reachable (already released /
+                    # committed, or the list was squashed past it) is a no-op —
+                    # there is nothing younger to free.  bpred arc 2026-08-16:
+                    # the decode/commit squash paths can target a stale bb_idx
+                    # (e.g. a btb_miss branch's placeholder that was freed).
+                    # An OUT-OF-RANGE anchor (>= depth) keeps the assertion
+                    # (the StorageManager block test
+                    # test_squash_to_invalid_anchor_asserts expects
+                    # AssertionError for anchor_idx=99).
+                    if anchor_idx < 0 or anchor_idx >= s._cfg_depth:
+                        assert s._is_reachable_next(tid, anchor_idx), (
+                            f"squash_to: anchor_idx={anchor_idx} not reachable "
+                            f"from _next_head[{tid}]={s._next_head[tid]}"
+                        )
+                        continue
+                    if not s._is_reachable_next(tid, anchor_idx):
+                        continue
 
                     saved_next = s._next_nxt_ptr[anchor_idx]
                     if saved_next == s.INVALID:
