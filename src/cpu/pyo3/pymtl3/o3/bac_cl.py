@@ -504,12 +504,20 @@ class BACCL(Component):
                 if is_mispredict:
                     # Corrective squash (BAC Block Spec Section 2.2 priority 1)
                     s._squash(corrected_pc, tid)
+                    # ADR-0015 (c): carry the committing/mispredicted branch's
+                    # PC (ci.mispredictInst.bc_misp_inst_pc) so a TAKEN cond
+                    # re-promotes bb=0 to its own pc via the same
+                    # entry["pc"]=bpu_squash_pc write in _do_squash.
+                    _mpc = 0
+                    if ci.mispredictInst is not None:
+                        _mpc = ci.mispredictInst.bc_misp_inst_pc
                     s.bpu_squash_req(
                         BPUSquashReq(
                             bpu_squash_valid=True,
                             bpu_squash_type=SquashType.Corrective,
                             bpu_squash_bb_idx=tick_req.bc_bb_idx[tid],
                             bpu_squash_tid=tid,
+                            bpu_squash_pc=_mpc,
                             bpu_squash_target=corrected_pc,
                             bpu_squash_taken=ci.branchTaken,
                         )
@@ -615,12 +623,19 @@ class BACCL(Component):
                 if tick_req.dec_bpu_branch_mispredict:
                     # Corrective squash from decode
                     s._squash(corrected_pc, tid)
+                    # ADR-0015 (b): carry the mispredicting branch's PC
+                    # (dec_bpu_pc — the jal's pc for the Case-2 resteer) so
+                    # the type-1 corrective can PROMOTE bb=0 to the branch's
+                    # own pc (entry["pc"]=bpu_squash_pc in _do_squash),
+                    # preventing the jal's squash from writing its target
+                    # over a conditional branch's row.
                     s.bpu_squash_req(
                         BPUSquashReq(
                             bpu_squash_valid=True,
                             bpu_squash_type=SquashType.Corrective,
                             bpu_squash_bb_idx=bb_idx,
                             bpu_squash_tid=tid,
+                            bpu_squash_pc=tick_req.dec_bpu_pc,
                             bpu_squash_target=corrected_pc,
                             bpu_squash_taken=tick_req.dec_bpu_branch_taken,
                         )

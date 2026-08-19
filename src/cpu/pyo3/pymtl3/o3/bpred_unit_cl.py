@@ -1269,6 +1269,13 @@ class BPredUnitCL(Component):
             entry["mispredict"] = True
             entry["actuallyTaken"] = req.bpu_squash_taken
             entry["target"] = req.bpu_squash_target
+            # ADR-0015 (b)/(c): PROMOTE-IN-PLACE — the type-1 corrective
+            # overwrites the shared row's PC with the promoter branch's own
+            # pc (the jal's pc on the decode-origin path, the taken cond's
+            # pc on the commit-origin path).  This makes each promoter own
+            # the shared bb=0 row, so the jal can never leave its target in
+            # a cond's row (the 0x2138→0x2160 poison).
+            entry["pc"] = req.bpu_squash_pc
 
             # cPred train with squash=True
             if entry["condBbIdx"] >= 0:

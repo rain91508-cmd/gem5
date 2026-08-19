@@ -918,6 +918,16 @@ class CommitCL(Component):
                                                 s._next_bc_bb_idx[tid] = (
                                                     _find_resp.inst.robhi_bb_idx
                                                 )
+                                                # ADR-0015 (c): carry the
+                                                # mispredicted branch's ACTUAL
+                                                # pc (from the ROB) so the
+                                                # commit-origin type-1
+                                                # corrective can re-promote
+                                                # bb=0 with the cond's own pc
+                                                # (the IEW path passes pc=0).
+                                                mp_inst.bc_misp_inst_pc = (
+                                                    _find_resp.inst.robhi_pc
+                                                )
                                         break
                             squash_active[tid] = True
                             # ADR 0008: fire violation_ack to clear LSQ's

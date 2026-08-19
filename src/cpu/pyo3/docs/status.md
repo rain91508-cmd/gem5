@@ -57,7 +57,91 @@ fp-fcmp, fp-ldst, fp-move.)**)
 
 ## Current Focus
 
-**rv64vv arc (173 `rv64*-v-*` Sv39 VM variants) — R1-R5 MERGED + verified; full-173 sweep found FP/AMO/rvc `-v-` PRE-EXISTING failures (2026-08-16).**
+**ADR 0015: POISON FIX MERGED to canonical; HOLD deferred (2026-08-19).** Per user decision,
+merged ONLY the poison fix (parts a-c) into canonical `/home/cp/gem5/src/cpu/pyo3/pymtl3/o3/`:
+`entry["pc"]=req.bpu_squash_pc` in the type-1 `_do_squash` body (bpred_unit), `bpu_squash_pc`
+threaded onto both Corrective squash paths (bac commit-origin `_mpc` + decode-origin
+`dec_bpu_pc`), cond pc sourced in commit_cl (`bc_misp_inst_pc=robhi_pc`), and the Case-3 `_lvb`
+re-point removed in decode (part a — the cond keeps bb=0). **The release-at-block-end HOLD
+(part d), `ft_end_pc` plumbing, and `condBbIdx<0` gate are DEFERRED** (beq unstable there). Merge
+verified: 4 files, +39/-10, no hold/block_end/ft_end_pc lines, all parse, canonical fadd runs
+clean (no no-free/crash). Diff surfaces exactly the poison fix. **Deferred TODO: the hold
+discriminator (blanket hold leaks si-p-dirty; condBbIdx<0 gate stabilizes fadd but beq flips
+TIMEOUT/no-free) + the separate `0xffffffffffe0xxxx` PC-sign-extension defect.**
+**Prior (ADR 0015 arc):** promote-in-place model → fadd PASS@59134 + poison gone (a3d7179,
+with -1 gate removed) → per-row holder over-hold → revert-releak → restore gate → merge poison-fix
+only. PG-1 (same-cycle), PG-2 (fresh-row leak), PG-3 (block-end -1 leak).
+
+**ADR 0015 held-row discriminator is STUCK empirically (2026-08-19).** Three forms of the
+`_do_update_step` hold were tried:
+- **blanket `block_end` hold** (a3d7179): fadd TIMEOUT, beq no-free ERROR, si-p-dirty no-free — LEAKS + regresses.
+- **`condBbIdx<0` gate** (a63622d): fadd PASS @59689, jal/add PASS, si-p-dirty no-free-gone, BUT **beq unstable** — TIMEOUT@60000 in one run / `status=ERROR no-free cycles=-1` in another (nondeterministic).
+- The analyzer's theoretical "drop the gate, ROB-order suffices" (a0529c2) did NOT hold empirically (revert leaked + regressed fadd).
+
+**Current state: `condBbIdx<0` gate restored (fadd PASS @59689 confirmed), but beq is unstable
+(TIMEOUT or no-free depending on run).** The gate fixes the leak + fadd but does NOT cleanly
+handle beq. Genuine FSM tension: the shared-row-hold and the loop-drain conflict; the
+`condBbIdx<0` distinction is incomplete but strictly better than blanket-hold. Restore confirmed
+(abe3d96): predicate back to `reached_target && !block_end && entry.condBbIdx<0`, fadd PASS
+@59689, beq ERROR this run.
+**Prior:** PG-1 (same-cycle), PG-2 (fresh-row leak), PG-3 (block-end -1 leak), fadd PASS@59134 +
+poison gone. The blanket `block_end` hold (analyzer-confirmed leak root) was replaced
+by a per-row gate: hold only when `reached_target && !block_end && entry.condBbIdx<0`
+(implementer a63622d). **Results: `rv64uf-v-fadd` PASS @59689 (hold goal holds), `rv64ui-v-jal`
+PASS @34080, `rv64ui-v-add` PASS @35457; `rv64si-p-dirty` no-longer-`no free entries` (the ERROR
+is gone; now fails a different deterministic way exit=1339@1323). BUT `rv64ui-v-beq` REGRESSED
+to TIMEOUT @60000 (was PASS@34835).** Root: the `condBbIdx<0` gate holds the beq's shared row
+too (it's a conditional with a shared/no-checkpoint row), so beq stalls — over-hold. The
+"held-shared-row" must be distinguished from "loop row" by a sharper test than `condBbIdx<0`
+(e.g. only hold a live no-branch-FT shared row that genuinely has a pending cond resolve, not
+every condBbIdx<0 row).**
+**Prior:** blanket-hold leak root-caused (ab9fd18); `rv64uf-v-fadd` PASS @59134 + poison gone
+(a3d7179) with the `-1`-gate removed; PG-1 (same-cycle), PG-2 (fresh-row leak), PG-3 (block-end
+-1 leak).
+The user's "wrong free-condition" diagnosis was right and the fix landed on the working copy
+`sa-uncondpromote-pymtl3`: replaced the leak-causing global `bc_commit_bb_idx=-1` gate with
+ALWAYS-emit-`bb_idx` + block-end-only flag (commit_cl.py), and the `_do_update_step` hold defers
+ONLY the shared bb=0 row to its terminal commit while every other row's per-step drain continues.
+**Results (implementer a3d7179):** `rv64uf-v-fadd` status=PASS @59134 (was baseline 0x41 @35757
+→ PG attempts TIMEOUT / ERROR-leak; now end-to-end clean). Block tests 366 passed/0 failed.
+Leak eliminated, 0x2138→0x2160 poison CONFIRMED gone. **`rv64uc-v-rvc` still FAIL exit=0x41
+@16461** — attributed to the SEPARATE pre-existing `0xffffffffffe0xxxx` PC-sign-extension defect
+(fails at 16461, far short of a 64-entry hist leak; out of scope). **Regression VERIFIED (verifier aad61d): 3/4 PASS, `rv64si-p-dirty` LEAKS.** beq PASS@34835,
+jal PASS@35522, v-add PASS@35381 (baseline 35401), **but rv64si-p-dirty `status=ERROR`
+`StorageManager: no free entries depth=64`** — the exact leak the corrected free condition was
+supposed to resolve. So the fix is PARTIAL: it fixes fadd + non-loop tests but si-p-dirty still
+leaks under the hold → **NOT ready to merge.** (The implementer's truthful "si-p-dirty not
+verified, won't claim PASS" was correct; the verifier shows it FAILs.) Validation is on the
+working copy only, not merged to canonical. Next: another round on the si-p-dirty leak.
+**Prior arc (ADR 0015):** grill (Q1 cond inherits FT bb; Q2 uncond promote; Q3 guardrails) →
+promote-in-place model → release-at-block-end corrected from a global -1 gate to per-block-end →
+fadd PASS. Earlier PG-1 (same-cycle collision), PG-2 (fresh-row leak), PG-3 (block-end -1 leak).
+The shared-bb PROMOTE-IN-PLACE mechanism (user design, a4f7715c-validated) was fully implemented
+(ad9c8619): (a) cond Case-3 placeholder `_lvb` re-point removed (cond keeps bb=0); (b) uncond
+Case-2 type-1 carries `bpu_squash_pc`; (c) commit-origin type-1 carries the cond's pc; the core
+`entry["pc"]=req.bpu_squash_pc` write in the type-1 body; (d) release-at-block-end via `ft_end_pc`
+plumbing + `bc_commit_bb_idx=-1` on non-terminal commits. **RESULT: the `0x2138→0x2160` POISON IS
+CONFIRMED GONE (0 writes of 0x2160 in trace). beq/jal/si-p-dirty PASS; block tests ~baseline.**
+**But fadd/rvc `ERROR StorageManager: no free entries` and rv64ui-v-add regressed
+PASS→ERROR(leak): the Q4 block-end gating suppresses the incremental every-commit walks the
+codebase relies on to drain predict-allocated rows (loop branch 0x8000294c allocates a fresh row
+per iteration via `_lvb`), so block-end-only gating leaks them.** Release-at-block-end is not
+expressible in this commit-walk FSM without a hist leak (walk's drain role conflicts with the
+hold). Also: the pre-existing `0xffffffffffe0xxxx` PC-sign-extension defect is ACTIVE on this
+master and dominates fadd/rvc (baseline is TIMEOUT/livelock, not the ADR's 0x41@35757 which was
+on the pre-5-round-fix commit).
+**Prior:** ADR 0015 grill (Q1-Q3) + PG-1 (same-cycle alloc+corrective collision) + PG-2
+(fresh-row leaks; one-shot jal never re-decodes) + user's shared-bb promote model + Q4
+release-at-block-end.
+- **PG-1 (ab08e21a):** the CL single-slot `_pending_squash_req` + StorageManager squash-to capacity=1 cannot express "type=2 alloc then same-cycle type=1 corrective"; the type=2 `write_entry` commits next cycle so a same-cycle corrective sees the fresh row invalid. Also a type=2 alloc for a taken uncond trains the BTB → mid-block-jal livelock (auipc loop); BTB-suppression removed the livelock but disturbed beq/jal/si-p-dirty commit timing.
+- **PG-2 (ac0cadfb, revised seeded-insert mechanism):** the seeded `insert_after(tid, anchor, data)` (same-cycle-visible fresh row) landed, but the "cycle N+1 re-decode + REUSE" deferred-corrective NEVER fires — a mid-block one-shot `jal` redirects fetch PAST itself, so the same PC never re-decodes and `_state_last_placeholder_bb_idx` REUSE stays `reused=False` on every alloc → **each uncond resteer leaks a hist row until the 64-entry hist_buf exhausts (`StorageManager: no free entries`)**. Interleaved bne placeholders re-anchor `_last_valid_bb_idx` away from the jal's row, so REUSE cannot match even a live row; the seeded rows + vm_boot `0x8000294c bne` corrupt the 0x80002950 FTQ entry (is_branch=True → fetch livelock).
+  Results: fadd `ERROR no free entries`, rvc/beq/jal `TIMEOUT@60000`, si-p-dirty `FAIL exit=9`, block tests 394 PASS/0 FAIL.
+- **Cap reached → escalate.** The fresh-row mechanism is not implementable as specified (the deferred-corrective-on-redecode primitive does not exist for one-shot redirecting branches). User decision needed: A=PC-keyed corrective (simplest, kills the overwrite, no leak), B=full same-cycle alloc+corrective (HW-costly), C=abandon fresh-row, D=re-scope to the separate `0xffffffffffe00xxx` PC-truncation defect.
+- **Prior (resolved):** ADR 0015 grill (Q1 cond inherits FT bb; Q2 uncond fresh row; Q3 guardrails) + baseline `rv64uf-v-fadd` 0x41 @35757 on `sa-uncondrow-pymtl3`.
+
+## Previous Focus (prior era)
+
+**rv64vv arc (173 `rv64*-v-*` Sv39 VM variants) — R1-R5 COMMITTED `66762e6ef5`; not-taken BTB + placeholder-both scheme (3 fixes) implemented cleanly on fresh master copy (217 block tests, si-p-dirty PASS, no regressions); fadd/rvc 0x41 root-caused as OoO rename-map squash-restore register loss (x11/a1 in the memcmp loop) — analyzer pinning the RenameCL squash-restore fix (2026-08-18).**
 **MERGED (21 files, copy → canonical, byte-identical, verified on canonical):** the full R1-R5
 fix set is in canonical. **Canonical verification:** rv64ui-v-add PASS @35316 (was TIMEOUT),
 rv64ui-p-add PASS @2221, si-dirty @1851, si-icache-alias @2072, ssvnapot @1291 — all PASS;

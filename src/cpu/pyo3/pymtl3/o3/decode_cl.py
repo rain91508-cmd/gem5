@@ -1684,16 +1684,13 @@ class DecodeCL(Component):
                 bpu_req.dec_bpu_branch_taken = inst.fd_inst_pred_taken or bool(
                     getattr(inst, "fd_inst_is_uncond", False)
                 )
-                # Placeholder ANCHOR: chain the new placeholder after the LAST
-                # valid placeholder (BAC's _last_valid_bb_idx) when one exists;
-                # otherwise keep the FTQ's bb_idx (the original anchor).  The
-                # StorageManager's insert_after is robust to an invalid /
-                # unreachable anchor (empty list → head insert).  bpred arc
-                # 2026-08-16.
-                if s._cfg_bac_get_last_valid_bb_idx is not None:
-                    _lvb = s._cfg_bac_get_last_valid_bb_idx(tid)
-                    if _lvb >= 0:
-                        bpu_req.dec_bpu_bb_idx = _lvb
+                # ADR-0015 (a): a conditional BTB-miss placeholder keeps the
+                # FT's OWN bb_idx (0 in a no-branch FT) — it does NOT re-point
+                # to a fresh row via _cfg_bac_get_last_valid_bb_idx.  The
+                # shared bb=0 row is then promoted by the uncond resteer
+                # (Case 2, decode-origin type-1) and by a taken cond at
+                # resolve/commit (commit-origin type-1), via the
+                # entry["pc"]=bpu_squash_pc write in bpred_unit _do_squash.
 
             # Thread state (Spec Section 6.3)
             # For BTB miss (Case 3), no squash is sent to Fetch, so decode
