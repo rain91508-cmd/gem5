@@ -30,6 +30,9 @@ class DynInstFetchDecode:
     fd_inst_bb_idx: int = (
         0  # Basic block index for BPU correction (Spec Section 1.5)
     )
+    fd_inst_end_of_bb: bool = (
+        False  # This instruction is the block terminal (ADR 0016)
+    )
     fd_inst_static_opcode: int = 0
     fd_inst_op_class: int = 0
     fd_inst_num_srcs: int = 0
@@ -77,6 +80,7 @@ class DynInstFetchDecode:
             "fd_inst_pred_pc": _u64(self.fd_inst_pred_pc),
             "fd_inst_is_macroop": bool(self.fd_inst_is_macroop),
             "fd_inst_bb_idx": self.fd_inst_bb_idx,
+            "fd_inst_end_of_bb": bool(self.fd_inst_end_of_bb),
             "fd_inst_static_opcode": _u32(self.fd_inst_static_opcode),
             # BUGFIX: mask must match OpClassWidth=5 (IprAccessOp=16 is 5 bits).
             "fd_inst_op_class": self.fd_inst_op_class & 0x1F,
@@ -121,6 +125,7 @@ class DynInstFetchDecode:
             fd_inst_pred_pc=d.get("fd_inst_pred_pc", 0),
             fd_inst_is_macroop=d.get("fd_inst_is_macroop", False),
             fd_inst_bb_idx=d.get("fd_inst_bb_idx", 0),
+            fd_inst_end_of_bb=d.get("fd_inst_end_of_bb", False),
             fd_inst_static_opcode=d.get("fd_inst_static_opcode", 0),
             fd_inst_op_class=d.get("fd_inst_op_class", 0),
             fd_inst_num_srcs=d.get("fd_inst_num_srcs", 0),

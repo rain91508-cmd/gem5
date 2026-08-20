@@ -35,6 +35,9 @@ class DynInstRename:
     ri_inst_bb_idx: int = (
         0  # Basic block index (ROB training anchor) — added 2026-08-16
     )
+    ri_inst_end_of_bb: bool = (
+        False  # This instruction is the block terminal (ADR 0016)
+    )
     ri_inst_num_srcs: int = 0  # Number of source registers
     ri_inst_num_dests: int = 0  # Number of destination registers
     # Machine instruction word (32-bit RISC-V encoding, or 16-bit compressed
@@ -108,6 +111,7 @@ class DynInstRename:
             "ri_inst_tid": self.ri_inst_tid,
             "ri_inst_pc": _u64(self.ri_inst_pc),
             "ri_inst_bb_idx": _u8(self.ri_inst_bb_idx),
+            "ri_inst_end_of_bb": bool(self.ri_inst_end_of_bb),
             "ri_inst_num_srcs": self.ri_inst_num_srcs,
             "ri_inst_num_dests": self.ri_inst_num_dests,
             "ri_inst_static_opcode": _u32(self.ri_inst_static_opcode),
@@ -167,6 +171,7 @@ class DynInstRename:
             ri_inst_tid=d.get("ri_inst_tid", 0),
             ri_inst_pc=d.get("ri_inst_pc", 0),
             ri_inst_bb_idx=d.get("ri_inst_bb_idx", 0),
+            ri_inst_end_of_bb=d.get("ri_inst_end_of_bb", False),
             ri_inst_num_srcs=d.get("ri_inst_num_srcs", 0),
             ri_inst_num_dests=d.get("ri_inst_num_dests", 0),
             ri_inst_static_opcode=d.get("ri_inst_static_opcode", 0),

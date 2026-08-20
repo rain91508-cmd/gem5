@@ -81,6 +81,7 @@ class ROBEntry:
         "tid",
         "pc",
         "bb_idx",
+        "end_of_bb",
         "inst_size",
         "is_squashed",
         "squash_seq",
@@ -108,6 +109,7 @@ class ROBEntry:
         self.tid = 0
         self.pc = 0
         self.bb_idx = 0
+        self.end_of_bb = False
         self.inst_size = 4
         self.is_squashed = False
         # squash_seq: seqnum of the squash that marked this entry is_squashed.
@@ -349,6 +351,7 @@ class ROBCL(Component):
         s._pending_squash_req = None
         s._pending_clear_can_commit_req = None
         s._pending_wb_update = None
+        s._pending_set_end_of_bb = None
         # Each entry: [req, walk_ptr, in_progress, done, abort]
         s._pending_replay_walk = None
         s._pending_free_walk = None
@@ -725,6 +728,23 @@ class ROBCL(Component):
         s.rob_wb_update = CalleeIfcCL(
             method=_rob_wb_update_method,
             rdy=lambda: s._pending_wb_update is None,
+            Type=None,
+        )
+
+        # rob_set_end_of_bb — ADR 0016 site (c): buffered by-seqnum write of a
+        # ROB entry's end_of_bb bit. Uses the same buffered-request +
+        # @update_ff by-seqnum mutation pattern as rob_wb_update, but is
+        # scoped to only the end_of_bb flag (no can_commit/result side
+        # effects). A taken BTB-missed cond marks itself block-end here.
+        def _rob_set_end_of_bb_method(seqnum):
+            s._pending_set_end_of_bb = (seqnum, True)
+
+        def _rob_set_end_of_bb_rdy():
+            return s._pending_set_end_of_bb is None
+
+        s.rob_set_end_of_bb = CalleeIfcCL(
+            method=_rob_set_end_of_bb_method,
+            rdy=_rob_set_end_of_bb_rdy,
             Type=None,
         )
 
@@ -1613,6 +1633,32 @@ class ROBCL(Component):
                                     break
                 s._pending_wb_update = None
 
+            # ADR 0016 site (c): apply a buffered by-seqnum end_of_bb write.
+            # Marks a taken BTB-missed cond as its block's terminal so the
+            # commit-walk free can gate off it (monotonic OR-accumulated).
+            if s._pending_set_end_of_bb is not None:
+                seg = s._pending_set_end_of_bb
+                s._pending_set_end_of_bb = None
+                set_seq = seg[0]
+                set_val = seg[1]
+                for tid in range(s._cfg_max_threads):
+                    cnt = s._state_count[tid]
+                    for j in range(s._cfg_rob_size):
+                        if j >= cnt:
+                            break
+                        max_e = s._state_max_entries[tid]
+                        lp = s._state_head_ptr[tid] + j
+                        if max_e > 0:
+                            lp = lp % max_e
+                        phys_idx = s._phys_index(tid, lp)
+                        entry = s._state_rob_entries[phys_idx]
+                        if entry.seqnum == set_seq:
+                            entry.end_of_bb = set_val
+                            break
+                    else:
+                        continue
+                    break
+
             # 6. Process insert (spec Section 3.1, ADR 0005: allocated_new)
             if s._pending_insert_req is not None:
                 ireq = s._pending_insert_req
@@ -1935,6 +1981,7 @@ class ROBCL(Component):
         head_inst.robhi_tid = entry.tid
         head_inst.robhi_pc = entry.pc
         head_inst.robhi_bb_idx = entry.bb_idx
+        head_inst.robhi_end_of_bb = entry.end_of_bb
         head_inst.robhi_inst_size = entry.inst_size
         head_inst.robhi_can_commit = entry.can_commit
         if entry.is_squashed:
@@ -1974,6 +2021,9 @@ class ROBCL(Component):
         entry.tid = inst.get("ri_inst_tid", inst.get("tid", 0))
         entry.pc = inst.get("ri_inst_pc", inst.get("pc", 0))
         entry.bb_idx = inst.get("ri_inst_bb_idx", inst.get("bb_idx", 0))
+        entry.end_of_bb = inst.get(
+            "ri_inst_end_of_bb", inst.get("end_of_bb", False)
+        )
         entry.inst_size = inst.get("ri_inst_size", inst.get("inst_size", 4))
         entry.num_dests = inst.get(
             "ri_inst_num_dests", inst.get("num_dests", 0)

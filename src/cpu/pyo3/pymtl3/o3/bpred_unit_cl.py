@@ -285,10 +285,14 @@ class BPredUnitCL(Component):
         # --- Update walk FSM state (committed by @update_ff) ---
         s._state_update_fsm_active = [False] * s.cfg_num_threads
         s._state_update_fsm_target = [s._cfg_INVALID] * s.cfg_num_threads
+        s._state_update_fsm_target_end = [False] * s.cfg_num_threads
 
         # --- Update walk FSM next state (written by @update_once) ---
         s._next_update_fsm_active = [False] * s.cfg_num_threads
         s._next_update_fsm_target = [s._cfg_INVALID] * s.cfg_num_threads
+        # ADR 0016: committed head is this block's terminal — gates whether the
+        # walk may release the shared hist row (hold until block-end commits).
+        s._next_update_fsm_target_end = [False] * s.cfg_num_threads
 
         # --- Performance counters ---
         s._state_perf_branches = 0
@@ -568,10 +572,12 @@ class BPredUnitCL(Component):
                 s._state_update_fsm_target = [
                     s._cfg_INVALID
                 ] * s.cfg_num_threads
+                s._state_update_fsm_target_end = [False] * s.cfg_num_threads
                 s._next_update_fsm_active = [False] * s.cfg_num_threads
                 s._next_update_fsm_target = [
                     s._cfg_INVALID
                 ] * s.cfg_num_threads
+                s._next_update_fsm_target_end = [False] * s.cfg_num_threads
 
                 # Reset performance counters
                 s._state_perf_branches = 0
@@ -602,6 +608,9 @@ class BPredUnitCL(Component):
                     )
                     s._state_update_fsm_target[tid] = (
                         s._next_update_fsm_target[tid]
+                    )
+                    s._state_update_fsm_target_end[tid] = (
+                        s._next_update_fsm_target_end[tid]
                     )
 
                 # Flush buffered performance counters to state
@@ -659,6 +668,9 @@ class BPredUnitCL(Component):
                     req = s._pending_update_req[tid]
                     if req.bpu_update_valid:
                         s._next_update_fsm_target[tid] = req.bpu_update_bb_idx
+                        s._next_update_fsm_target_end[tid] = (
+                            req.bpu_update_tgt_end
+                        )
                         s._next_update_fsm_active[tid] = not s.hist_is_empty(
                             tid
                         )
@@ -1056,6 +1068,20 @@ class BPredUnitCL(Component):
             s._next_update_fsm_target[tid] = s._cfg_INVALID
             return
 
+        # ADR 0016 gate (taken-only scheme): training AND freeing happen ONLY
+        # at a block-end commit. A committed NON-terminal head (its block's
+        # terminal is still in-flight — a mid-block conditional with younger
+        # instructions uncommitted) trains NOTHING and frees NOTHING: the
+        # shared row stays valid through the conditional's resolve, and the
+        # walk holds here until the block's end_of_bb terminal commits and
+        # advances the boundary. Loop rows are never an unresolved block-end
+        # (each is its own block's terminal), so they still drain. Reads the
+        # _next (same-cycle) target_end, consistent with how target_bb_idx is
+        # read, so a block-end update commits immediately rather than one
+        # cycle late.
+        if not s._next_update_fsm_target_end[tid]:
+            return False
+
         # Stop if we have passed the target boundary. Because entries are
         # released from the head, the head always points to the oldest
         # remaining entry.  If the current entry is the TAIL (next==INVALID)
@@ -1158,7 +1184,10 @@ class BPredUnitCL(Component):
         # Spec Section 3.6: Increment mispredict counter on commit
         mispredict = entry["mispredict"]
 
-        # Release history entry (buffered through StorageManager interface)
+        # Release history entry (buffered through StorageManager interface).
+        # The ADR 0016 train+free gate at the top has already held non-block-end
+        # targets (they train AND free nothing); reaching here means this IS a
+        # block-end, so the head frees normally.
         s.hist_release_head(tid)
 
         # Walk completes when the released entry was the target

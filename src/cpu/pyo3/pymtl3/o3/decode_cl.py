@@ -1170,6 +1170,7 @@ class DecodeCL(Component):
                 dr_inst_tid=inst.fd_inst_tid,
                 dr_inst_pc=inst.fd_inst_pc,
                 dr_inst_bb_idx=getattr(inst, "fd_inst_bb_idx", 0),
+                dr_inst_end_of_bb=getattr(inst, "fd_inst_end_of_bb", False),
                 dr_inst_pred_pc=inst.fd_inst_pred_pc,
                 dr_inst_is_macroop=inst.fd_inst_is_macroop,
                 dr_inst_static_opcode=inst.fd_inst_static_opcode,
@@ -1565,6 +1566,11 @@ class DecodeCL(Component):
                 if actual_target is not None and actual_target != (
                     inst.fd_inst_pred_pc & ((1 << 64) - 1)
                 ):
+                    # Site (b) / ADR 0016: the Case-2 uncond resteer is the
+                    # block terminal (it redirects fetch past the rest of the
+                    # block). Mark end_of_bb on the inst so its dr_inst/ROB
+                    # entry carries the block-end bit.
+                    inst.fd_inst_end_of_bb = True
                     _initiate_decode_squash(
                         inst,
                         tid,

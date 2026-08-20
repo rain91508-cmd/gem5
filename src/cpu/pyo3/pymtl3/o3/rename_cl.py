@@ -829,6 +829,7 @@ class RenameCL(Component):
                 ri_inst_tid=dr_inst.dr_inst_tid,
                 ri_inst_pc=dr_inst.dr_inst_pc,
                 ri_inst_bb_idx=getattr(dr_inst, "dr_inst_bb_idx", 0),
+                ri_inst_end_of_bb=getattr(dr_inst, "dr_inst_end_of_bb", False),
                 ri_inst_num_srcs=dr_inst.dr_inst_num_srcs,
                 ri_inst_num_dests=dr_inst.dr_inst_num_dests,
                 ri_inst_static_opcode=dr_inst.dr_inst_static_opcode,

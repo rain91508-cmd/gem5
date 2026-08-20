@@ -1565,6 +1565,10 @@ class PerThreadFetchCL(Component):
             fd_inst_tid=s._cfg_tid,
             fd_inst_pc=pc,
             fd_inst_bb_idx=ftq_bb_idx,
+            # Site (a) / ADR 0016: the fetched FT-terminal instruction
+            # (is_exit == (pc == ftq_end_pc)) is marked end_of_bb. This is the
+            # monotonic OR-accumulated block-end bit carried to the ROB.
+            fd_inst_end_of_bb=is_exit,
             fd_inst_pred_pc=pred_pc,
             fd_inst_is_macroop=False,  # RISC-V: no macro-ops
             fd_inst_static_opcode=machInst if machInst is not None else 0,

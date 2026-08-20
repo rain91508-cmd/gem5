@@ -57,7 +57,28 @@ fp-fcmp, fp-ldst, fp-move.)**)
 
 ## Current Focus
 
-**ADR 0015: POISON FIX MERGED to canonical; HOLD deferred (2026-08-19).** Per user decision,
+**ADR 0016: end_of_bb RELEASE DISCRIMINATOR — MECHANISM VALIDATED on working copy
+`sa-endofbb-release-pymtl3` (2026-08-19).** The deferred ADR-0015 part-d hold is resolved with a
+positive, monotonic `end_of_bb` (OR-accumulated) discriminator instead of the three failed
+inferred holds (blanket / `condBbIdx<0` / ROB-order-only). Implemented as a direct transcription
+(the implementer sub-agents failed to land it) after grill consensus:
+- **Carry chain:** `fd_inst_end_of_bb` → `dr_inst_end_of_bb` → `ri_inst_end_of_bb` →
+  `ROBEntry.end_of_bb` → `robhi_end_of_bb` (fetch_decode/decode_rename/rename_types/commit_rob_ifc
+  + rob/per_thread_fetch/decode/rename).
+- **Set-sites:** (a) BAC predict terminal (`fd_inst_end_of_bb=is_exit` in per_thread_fetch);
+  (b) decode Case-2 uncond resteer (`inst.fd_inst_end_of_bb=True`); (c) commit-origin taken-cond via
+  a new buffered `rob_set_end_of_bb` by-seqnum ROB write (WB-update pattern) wired o3_control.
+- **Gate:** commit emits `bc_commit_end_of_bb` → BAC `bpu_update_tgt_end` → `_next_update_fsm_target_end`;
+  `_do_update_step` gates BOTH train AND free on it — a non-block-end target trains+frees nothing
+  and the walk holds the shared row until its terminal commits (taken-only scheme).
+- **Result:** fadd/beq/jal/add all PASS; **si-p-dirty exit=1339 with 0 `no free entries`** (the
+  hist leak is ELIMINATED — all three prior hold forms leaked). The remaining si-p-dirty exit=1339
+  is the pre-existing non-leak trap (baseline-identical, NOT this mechanism). Block tests:
+  BPredUnit 93, BAC 96, Commit 65, ROB 59, Decode 105, Rename 84 — all pass individually (vs
+  baseline 418; the earlier single-shot pollution was inter-test state, not a real regression).
+  Working-copy only; NOT yet merged to canonical.
+
+**Prior (ADR 0015: POISON FIX MERGED; HOLD deferred):** Per user decision,
 merged ONLY the poison fix (parts a-c) into canonical `/home/cp/gem5/src/cpu/pyo3/pymtl3/o3/`:
 `entry["pc"]=req.bpu_squash_pc` in the type-1 `_do_squash` body (bpred_unit), `bpu_squash_pc`
 threaded onto both Corrective squash paths (bac commit-origin `_mpc` + decode-origin

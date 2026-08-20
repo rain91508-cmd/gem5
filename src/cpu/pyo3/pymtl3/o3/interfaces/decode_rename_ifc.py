@@ -31,6 +31,9 @@ class DynInstDecodeRename:
     dr_inst_bb_idx: int = (
         0  # Basic block index (ROB training anchor) — added 2026-08-16
     )
+    dr_inst_end_of_bb: bool = (
+        False  # This instruction is the block terminal (ADR 0016)
+    )
     dr_inst_static_opcode: int = 0
     dr_inst_op_class: int = 0
     dr_inst_num_srcs: int = 0
@@ -73,6 +76,7 @@ class DynInstDecodeRename:
             "dr_inst_pred_pc": _u64(self.dr_inst_pred_pc),
             "dr_inst_is_macroop": bool(self.dr_inst_is_macroop),
             "dr_inst_bb_idx": _u8(self.dr_inst_bb_idx),
+            "dr_inst_end_of_bb": bool(self.dr_inst_end_of_bb),
             "dr_inst_static_opcode": _u32(self.dr_inst_static_opcode),
             # BUGFIX: mask must match OpClassWidth=5 (IprAccessOp=16 is 5 bits).
             "dr_inst_op_class": self.dr_inst_op_class & 0x1F,
@@ -120,6 +124,7 @@ class DynInstDecodeRename:
             dr_inst_pred_pc=d.get("dr_inst_pred_pc", 0),
             dr_inst_is_macroop=d.get("dr_inst_is_macroop", False),
             dr_inst_bb_idx=d.get("dr_inst_bb_idx", 0),
+            dr_inst_end_of_bb=d.get("dr_inst_end_of_bb", False),
             dr_inst_static_opcode=d.get("dr_inst_static_opcode", 0),
             dr_inst_op_class=d.get("dr_inst_op_class", 0),
             dr_inst_num_srcs=d.get("dr_inst_num_srcs", 0),

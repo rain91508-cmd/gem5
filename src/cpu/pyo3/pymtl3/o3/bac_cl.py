@@ -553,6 +553,11 @@ class BACCL(Component):
                             bpu_update_valid=True,
                             bpu_update_bb_idx=update_bb_idx,
                             bpu_update_tid=tid,
+                            bpu_update_tgt_end=(
+                                tick_req.bc_commit_end_of_bb[tid]
+                                if update_bb_idx is not None
+                                else False
+                            ),
                         )
                     )
                 # actually_taken is no longer stored in FTQ (stored in hist_buf/ROB)

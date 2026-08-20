@@ -282,6 +282,9 @@ class CommitCL(Component):
         #                    the BAC BPU training walk; Frontend Spec §3.4).
         s._next_bc_bb_idx = [-1] * s._cfg_max_threads
         s._next_bc_commit_bb_idx = [None] * s._cfg_max_threads
+        # ADR 0016: committed head is this block's terminal (gates the hist
+        # release in the BPU walk).
+        s._next_bc_commit_end_of_bb = [False] * s._cfg_max_threads
         # DEBUG: track last committed PC (not +4) for trace comparison
         s._next_bc_committed_pc = [0] * s._cfg_max_threads
         s._next_bc_interrupt_pending = [False] * s._cfg_max_threads
@@ -447,6 +450,9 @@ class CommitCL(Component):
         # entry by seqnum — used by the IEW-squash path to recover the
         # mispredicted branch's bb_idx for bc_bb_idx (corrective squash).
         s.rob_find = CallerIfcCL(Type=ROBFindResp)
+        # rob_set_end_of_bb (ADR 0016 site (c)): buffered by-seqnum write to
+        # mark a taken BTB-missed cond's ROB entry end_of_bb.
+        s.rob_set_end_of_bb = CallerIfcCL(Type=None)
         s.cmt_rmap_req = CallerIfcCL(Type=CommitRenameMapResp)
         s.cmt_fl_req = CallerIfcCL()
         s.cpu_trap = CallerIfcCL()
@@ -918,6 +924,21 @@ class CommitCL(Component):
                                                 s._next_bc_bb_idx[tid] = (
                                                     _find_resp.inst.robhi_bb_idx
                                                 )
+                                                # ADR 0016 site (c): the taken
+                                                # BTB-missed cond becomes its
+                                                # block's terminal (younger
+                                                # inst are squashed). Mark its
+                                                # ROB entry end_of_bb via the
+                                                # buffered by-seqnum write so
+                                                # the commit-walk free can gate
+                                                # off it.
+                                                if (
+                                                    _find_resp.inst.robhi_bb_idx
+                                                    >= 0
+                                                ):
+                                                    s.rob_set_end_of_bb(
+                                                        mp.ic_misp_inst_seqnum
+                                                    )
                                                 # ADR-0015 (c): carry the
                                                 # mispredicted branch's ACTUAL
                                                 # pc (from the ROB) so the
@@ -1477,6 +1498,9 @@ class CommitCL(Component):
                             # BAC fires the BPU training walk (Frontend §3.4).
                             s._next_bc_commit_bb_idx[selected_tid] = (
                                 head.robhi_bb_idx
+                            )
+                            s._next_bc_commit_end_of_bb[selected_tid] = (
+                                head.robhi_end_of_bb
                             )
 
                             # Store flag

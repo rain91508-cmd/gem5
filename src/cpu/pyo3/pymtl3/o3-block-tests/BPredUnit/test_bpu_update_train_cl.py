@@ -23,8 +23,14 @@ Timing note (VERIFIED by trace):
     Tick N+1: up_gshare processes cpred ops → counters updated
 """
 
-from o3.bpred_unit_cl import BPredUnitCL, BranchType
-from o3.interfaces.bpu_predict_ifc import BPUPredictReq, BPUPredictResp
+from o3.bpred_unit_cl import (
+    BPredUnitCL,
+    BranchType,
+)
+from o3.interfaces.bpu_predict_ifc import (
+    BPUPredictReq,
+    BPUPredictResp,
+)
 from o3.interfaces.bpu_squash_ifc import BPUSquashReq
 from o3.interfaces.bpu_update_ifc import BPUUpdateReq
 from pymtl3 import DefaultPassGroup
@@ -100,6 +106,7 @@ def train_taken_cycle(bpu, pc, tid, target_pc):
             bpu_update_valid=True,
             bpu_update_bb_idx=resp.bpu_predict_bb_idx,
             bpu_update_tid=tid,
+            bpu_update_tgt_end=True,
         )
     )
     # Tick 1: up_bpu processes squash+update → buffers cpred ops, up_btb commits BTB update
@@ -135,45 +142,58 @@ class TestBPUTrainPipeline:
             if i == 0:
                 assert resp.bpu_predict_taken is False
             else:
-                assert resp.bpu_predict_taken is False, (
-                    f"cycle {i}: should be not-taken"
-                )
+                assert (
+                    resp.bpu_predict_taken is False
+                ), f"cycle {i}: should be not-taken"
 
         bpu.sim_tick()  # commit final _next_ghr → _state_ghr
 
         final = bpu.predict_req(
             BPUPredictReq(
-                bpu_predict_req_valid=True, bpu_predict_pc=0, bpu_predict_tid=0,
+                bpu_predict_req_valid=True,
+                bpu_predict_pc=0,
+                bpu_predict_tid=0,
             )
         )
 
-        assert final.bpu_predict_taken is True, "predictor should predict taken"
-        assert final.bpu_predict_target == target_pc, (
-            f"expected target={target_pc:#x}, got {final.bpu_predict_target:#x}"
-        )
+        assert (
+            final.bpu_predict_taken is True
+        ), "predictor should predict taken"
+        assert (
+            final.bpu_predict_target == target_pc
+        ), f"expected target={target_pc:#x}, got {final.bpu_predict_target:#x}"
 
         # --- Phase 2: Clean commit (correctly-predicted) ---
         resp = bpu.predict_req(
             BPUPredictReq(
-                bpu_predict_req_valid=True, bpu_predict_pc=0, bpu_predict_tid=0,
+                bpu_predict_req_valid=True,
+                bpu_predict_pc=0,
+                bpu_predict_tid=0,
             )
         )
         assert resp.bpu_predict_taken is True
         bb_idx = resp.bpu_predict_bb_idx
 
         bpu.update_req(
-            BPUUpdateReq(bpu_update_valid=True, bpu_update_bb_idx=bb_idx, bpu_update_tid=0)
+            BPUUpdateReq(
+                bpu_update_valid=True,
+                bpu_update_bb_idx=bb_idx,
+                bpu_update_tid=0,
+                bpu_update_tgt_end=True,
+            )
         )
         bpu.sim_tick()
         bpu.sim_tick()
 
-        assert bpu.cpred._state_counters[4095] == 3, (
-            f"expected counter[4095]=3, got {bpu.cpred._state_counters[4095]}"
-        )
+        assert (
+            bpu.cpred._state_counters[4095] == 3
+        ), f"expected counter[4095]=3, got {bpu.cpred._state_counters[4095]}"
 
         next_resp = bpu.predict_req(
             BPUPredictReq(
-                bpu_predict_req_valid=True, bpu_predict_pc=0, bpu_predict_tid=0,
+                bpu_predict_req_valid=True,
+                bpu_predict_pc=0,
+                bpu_predict_tid=0,
             )
         )
         assert next_resp.bpu_predict_taken is True
@@ -181,7 +201,9 @@ class TestBPUTrainPipeline:
         # --- Phase 3: Reversal (squash not-taken) ---
         resp3 = bpu.predict_req(
             BPUPredictReq(
-                bpu_predict_req_valid=True, bpu_predict_pc=0, bpu_predict_tid=0,
+                bpu_predict_req_valid=True,
+                bpu_predict_pc=0,
+                bpu_predict_tid=0,
             )
         )
         assert resp3.bpu_predict_taken is True
@@ -189,14 +211,22 @@ class TestBPUTrainPipeline:
 
         bpu.squash_req(
             BPUSquashReq(
-                bpu_squash_valid=True, bpu_squash_type=1,
-                bpu_squash_bb_idx=taken_bb_idx, bpu_squash_tid=0,
-                bpu_squash_pc=0, bpu_squash_target=target_pc,
+                bpu_squash_valid=True,
+                bpu_squash_type=1,
+                bpu_squash_bb_idx=taken_bb_idx,
+                bpu_squash_tid=0,
+                bpu_squash_pc=0,
+                bpu_squash_target=target_pc,
                 bpu_squash_taken=False,
             )
         )
         bpu.update_req(
-            BPUUpdateReq(bpu_update_valid=True, bpu_update_bb_idx=taken_bb_idx, bpu_update_tid=0)
+            BPUUpdateReq(
+                bpu_update_valid=True,
+                bpu_update_bb_idx=taken_bb_idx,
+                bpu_update_tid=0,
+                bpu_update_tgt_end=True,
+            )
         )
         bpu.sim_tick()
         bpu.sim_tick()
@@ -206,7 +236,9 @@ class TestBPUTrainPipeline:
         # so we check predict_taken behavior rather than a specific counter value.
         reversal_resp = bpu.predict_req(
             BPUPredictReq(
-                bpu_predict_req_valid=True, bpu_predict_pc=0, bpu_predict_tid=0,
+                bpu_predict_req_valid=True,
+                bpu_predict_pc=0,
+                bpu_predict_tid=0,
             )
         )
         # The predictor may still predict taken if decrement hit a different index

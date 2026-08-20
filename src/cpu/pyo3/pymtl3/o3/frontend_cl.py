@@ -330,6 +330,7 @@ class FrontendCL(Component):
                 bac_bus.commit_info[tid] = bc.commit_info[tid]
                 bac_bus.bc_bb_idx[tid] = bc.bc_bb_idx[tid]
                 bac_bus.bc_commit_bb_idx[tid] = bc.bc_commit_bb_idx[tid]
+                bac_bus.bc_commit_end_of_bb[tid] = bc.bc_commit_end_of_bb[tid]
                 bac_bus.bc_drain_stall[tid] = bc.stalls_drain[tid]
                 # bc_committed_pc: BackwardCtrlBus doesn't carry this
                 # explicitly, but commit_info.pc serves the same role.

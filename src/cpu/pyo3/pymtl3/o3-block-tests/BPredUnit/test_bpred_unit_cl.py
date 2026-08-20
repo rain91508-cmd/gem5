@@ -32,6 +32,8 @@ def _count_entries(sm):
             total += 1
             curr = sm.next_ptr(curr)
     return total
+
+
 from o3.interfaces.bpu_squash_ifc import (
     BPUSquashReq,
     BPUSquashResp,
@@ -508,6 +510,7 @@ class TestUpdate:
             bpu_update_valid=True,
             bpu_update_bb_idx=resp1.bpu_predict_bb_idx,
             bpu_update_tid=0,
+            bpu_update_tgt_end=True,
         )
         bpu.update_req(update_req)
         bpu.sim_tick()  # Tick 1: up_commit_fsm processes FSM → buffers release_head
@@ -720,6 +723,7 @@ class TestDrainComplete:
             bpu_update_valid=True,
             bpu_update_bb_idx=resp.bpu_predict_bb_idx,
             bpu_update_tid=0,
+            bpu_update_tgt_end=True,
         )
         bpu.update_req(update_req)
         bpu.sim_tick()  # Process update, buffers cpred train (releases checkpoint)
@@ -917,7 +921,11 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
         Each predict is followed by a sim_tick to drain the hist_buf
         alloc buffer before the next predict (max_allocs_per_cycle=2).
         """
-        bpu = make_bpu(cfg_requiresBTBHit=False, cfg_updateBTBAtSquash=False, cfg_ipred_type="simple")
+        bpu = make_bpu(
+            cfg_requiresBTBHit=False,
+            cfg_updateBTBAtSquash=False,
+            cfg_ipred_type="simple",
+        )
 
         # Helper: count BTB updates via direct BTB state inspection
         def btb_entry_count():
@@ -931,64 +939,128 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
 
         # --- Case 1: Call branch → BTB update expected ---
         entries_before = btb_entry_count()
-        install_btb_entry(bpu, pc=0x500, target=0x1000, br_type=BranchType.CallDirect, is_call=True)
+        install_btb_entry(
+            bpu,
+            pc=0x500,
+            target=0x1000,
+            br_type=BranchType.CallDirect,
+            is_call=True,
+        )
         idx_call = (0x500 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx_call] = 2
-        resp1 = bpu.predict_req(BPUPredictReq(
-            bpu_predict_req_valid=True, bpu_predict_pc=0x500, bpu_predict_tid=0,
-        ))
-        bpu.update_req(BPUUpdateReq(
-            bpu_update_valid=True, bpu_update_bb_idx=resp1.bpu_predict_bb_idx, bpu_update_tid=0,
-        ))
+        resp1 = bpu.predict_req(
+            BPUPredictReq(
+                bpu_predict_req_valid=True,
+                bpu_predict_pc=0x500,
+                bpu_predict_tid=0,
+            )
+        )
+        bpu.update_req(
+            BPUUpdateReq(
+                bpu_update_valid=True,
+                bpu_update_bb_idx=resp1.bpu_predict_bb_idx,
+                bpu_update_tid=0,
+                bpu_update_tgt_end=True,
+            )
+        )
         bpu.sim_tick()  # FSM processes call entry
         bpu.sim_tick()  # drain
-        assert btb_entry_count() == entries_before + 1, "call should add BTB entry"
+        assert (
+            btb_entry_count() == entries_before + 1
+        ), "call should add BTB entry"
 
         # --- Case 2: Return branch → BTB update skipped ---
-        install_btb_entry(bpu, pc=0x1000, target=0x0, br_type=BranchType.Return, is_return=True)
+        install_btb_entry(
+            bpu,
+            pc=0x1000,
+            target=0x0,
+            br_type=BranchType.Return,
+            is_return=True,
+        )
         idx_ret = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx_ret] = 2
-        resp2 = bpu.predict_req(BPUPredictReq(
-            bpu_predict_req_valid=True, bpu_predict_pc=0x1000, bpu_predict_tid=0,
-        ))
-        bpu.update_req(BPUUpdateReq(
-            bpu_update_valid=True, bpu_update_bb_idx=resp2.bpu_predict_bb_idx, bpu_update_tid=0,
-        ))
+        resp2 = bpu.predict_req(
+            BPUPredictReq(
+                bpu_predict_req_valid=True,
+                bpu_predict_pc=0x1000,
+                bpu_predict_tid=0,
+            )
+        )
+        bpu.update_req(
+            BPUUpdateReq(
+                bpu_update_valid=True,
+                bpu_update_bb_idx=resp2.bpu_predict_bb_idx,
+                bpu_update_tid=0,
+                bpu_update_tgt_end=True,
+            )
+        )
         bpu.sim_tick()  # FSM processes return entry
         entries_after_return = btb_entry_count()
         bpu.sim_tick()  # drain
         # Return should NOT add a new BTB entry (target comes from RAS)
-        assert btb_entry_count() == entries_after_return, "return should NOT add BTB entry"
+        assert (
+            btb_entry_count() == entries_after_return
+        ), "return should NOT add BTB entry"
 
         # --- Case 3: Conditional branch → BTB update expected ---
-        install_btb_entry(bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond)
+        install_btb_entry(
+            bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond
+        )
         idx3 = (0x2000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx3] = 2
-        resp3 = bpu.predict_req(BPUPredictReq(
-            bpu_predict_req_valid=True, bpu_predict_pc=0x2000, bpu_predict_tid=0,
-        ))
-        bpu.update_req(BPUUpdateReq(
-            bpu_update_valid=True, bpu_update_bb_idx=resp3.bpu_predict_bb_idx, bpu_update_tid=0,
-        ))
+        resp3 = bpu.predict_req(
+            BPUPredictReq(
+                bpu_predict_req_valid=True,
+                bpu_predict_pc=0x2000,
+                bpu_predict_tid=0,
+            )
+        )
+        bpu.update_req(
+            BPUUpdateReq(
+                bpu_update_valid=True,
+                bpu_update_bb_idx=resp3.bpu_predict_bb_idx,
+                bpu_update_tid=0,
+                bpu_update_tgt_end=True,
+            )
+        )
         bpu.sim_tick()  # FSM processes cond entry
         bpu.sim_tick()  # drain
-        assert btb_entry_count() == entries_after_return + 1, "cond should add BTB entry"
+        assert (
+            btb_entry_count() == entries_after_return + 1
+        ), "cond should add BTB entry"
 
         # --- Case 4: Indirect branch (with ipred) → BTB update skipped ---
-        install_btb_entry(bpu, pc=0x3000, target=0x4000, br_type=BranchType.IndirectCond, is_indirect=True)
+        install_btb_entry(
+            bpu,
+            pc=0x3000,
+            target=0x4000,
+            br_type=BranchType.IndirectCond,
+            is_indirect=True,
+        )
         idx4 = (0x3000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx4] = 2
-        resp4 = bpu.predict_req(BPUPredictReq(
-            bpu_predict_req_valid=True, bpu_predict_pc=0x3000, bpu_predict_tid=0,
-        ))
-        bpu.update_req(BPUUpdateReq(
-            bpu_update_valid=True, bpu_update_bb_idx=resp4.bpu_predict_bb_idx, bpu_update_tid=0,
-        ))
+        resp4 = bpu.predict_req(
+            BPUPredictReq(
+                bpu_predict_req_valid=True,
+                bpu_predict_pc=0x3000,
+                bpu_predict_tid=0,
+            )
+        )
+        bpu.update_req(
+            BPUUpdateReq(
+                bpu_update_valid=True,
+                bpu_update_bb_idx=resp4.bpu_predict_bb_idx,
+                bpu_update_tid=0,
+                bpu_update_tgt_end=True,
+            )
+        )
         entries_before_indirect = btb_entry_count()
         bpu.sim_tick()  # FSM processes indirect entry
         bpu.sim_tick()  # drain
         # Indirect should NOT add a new BTB entry (target comes from iPred)
-        assert btb_entry_count() == entries_before_indirect, "indirect should NOT add BTB entry"
+        assert (
+            btb_entry_count() == entries_before_indirect
+        ), "indirect should NOT add BTB entry"
 
 
 # ===========================================================================
@@ -1201,6 +1273,7 @@ class TestBPUPerfCounters:
                 bpu_update_valid=True,
                 bpu_update_bb_idx=resp.bpu_predict_bb_idx,
                 bpu_update_tid=0,
+                bpu_update_tgt_end=True,
             )
         )
         bpu.sim_tick()
@@ -1288,20 +1361,22 @@ class TestPlaceholderAllocation:
 
         # Verify linked list order: head → anchor → placeholder → younger → INVALID
         head = bpu.hist_buf.head(0)
-        assert head == anchor_bb_idx, f"Expected head={anchor_bb_idx}, got {head}"
+        assert (
+            head == anchor_bb_idx
+        ), f"Expected head={anchor_bb_idx}, got {head}"
 
         # anchor's next should be the placeholder (not younger directly)
         anchor_next = bpu.hist_buf.next_ptr(anchor_bb_idx)
-        assert anchor_next != younger_bb_idx, (
-            "Placeholder should be between anchor and younger"
-        )
+        assert (
+            anchor_next != younger_bb_idx
+        ), "Placeholder should be between anchor and younger"
         placeholder_bb_idx = anchor_next
 
         # placeholder's next should be younger
         placeholder_next = bpu.hist_buf.next_ptr(placeholder_bb_idx)
-        assert placeholder_next == younger_bb_idx, (
-            f"Expected placeholder->next={younger_bb_idx}, got {placeholder_next}"
-        )
+        assert (
+            placeholder_next == younger_bb_idx
+        ), f"Expected placeholder->next={younger_bb_idx}, got {placeholder_next}"
 
     def test_placeholder_clones_cpred_checkpoint(self):
         """Type=2 squash clones the cpred checkpoint from the anchor entry.
@@ -1355,12 +1430,12 @@ class TestPlaceholderAllocation:
         placeholder_entry = bpu.hist_buf.get_by_index(placeholder_bb_idx)
 
         # Placeholder should have condBbIdx set (cloned from anchor)
-        assert placeholder_entry.condBbIdx >= 0, (
-            "Placeholder should have valid condBbIdx"
-        )
-        assert placeholder_entry.mispredict is True, (
-            "Placeholder should be marked as mispredict"
-        )
+        assert (
+            placeholder_entry.condBbIdx >= 0
+        ), "Placeholder should have valid condBbIdx"
+        assert (
+            placeholder_entry.mispredict is True
+        ), "Placeholder should be marked as mispredict"
 
     def test_placeholder_updates_btb(self):
         """Type=2 squash updates the BTB with the correct target.
@@ -1411,9 +1486,9 @@ class TestPlaceholderAllocation:
             )
         )
         assert btb_resp.btb_access_hit, "BTB should have the placeholder entry"
-        assert btb_resp.btb_access_target == 0x4000, (
-            f"Expected target=0x4000, got 0x{btb_resp.btb_access_target:x}"
-        )
+        assert (
+            btb_resp.btb_access_target == 0x4000
+        ), f"Expected target=0x4000, got 0x{btb_resp.btb_access_target:x}"
 
     def test_placeholder_no_squash_to(self):
         """Type=2 squash does NOT squash younger entries.
@@ -1471,9 +1546,9 @@ class TestPlaceholderAllocation:
         bpu.sim_tick()  # commit pending insert
 
         # All original entries should remain (plus the placeholder)
-        assert _count_entries(bpu.hist_buf) == 3, (
-            f"Expected 3 entries (2 original + 1 placeholder), got {_count_entries(bpu.hist_buf)}"
-        )
+        assert (
+            _count_entries(bpu.hist_buf) == 3
+        ), f"Expected 3 entries (2 original + 1 placeholder), got {_count_entries(bpu.hist_buf)}"
 
     def test_placeholder_commit_time_corrective_squash(self):
         """After placeholder allocation, commit-time type=1 corrective squash works.
