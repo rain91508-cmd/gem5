@@ -9,6 +9,42 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-20: **ADR 0016 end_of_bb RELEASE DISCRIMINATOR MERGED to canonical
+  (commit `315855be9e`).** The ADR-0015 part-d hold is resolved with a
+  positive, monotonic `end_of_bb` (OR-accumulated) discriminator carried
+  fetch→ROB and gating BOTH train+free in the commit-walk on a block-end
+  (replaces the three failed inferred holds: blanket / `condBbIdx<0` /
+  ROB-order-only). Carry chain `fd_inst_end_of_bb → dr_inst_end_of_bb →
+  ri_inst_end_of_bb → ROBEntry.end_of_bb → robhi_end_of_bb`; set-sites
+  (a) BAC predict terminal, (b) decode Case-2 uncond resteer, (c) a new
+  buffered `rob_set_end_of_bb` by-seqnum ROB write; gate commit emits
+  `bc_commit_end_of_bb` → `bpu_update_tgt_end` → `_do_update_step` gates
+  both train AND free. hist leak eliminated; fadd/beq/jal/add PASS.
+  **Resolves prior Current-Focus "ADR 0016 mechanism validated, working-copy
+  only, NOT yet merged".**
+- 2026-08-20: **Regression/validation session (session `check1`).** Repo was
+  un-runnable: canonical `src/cpu/pyo3/pymtl3/__init__.py` hard-coded the
+  stale absolute path `/home/cp/gem5/pymtl3_submodule/pymtl3/__init__.py`,
+  which on this machine broke `from pymtl3.o3.* import` (`ModuleNotFoundError:
+  No module named 'pymtl3.o3'`; bare `import pymtl3` masked it via
+  site-packages). Fix: repo-relative 4-levels-up path resolution. Also fixed
+  an ADR 0016 SMT bug the block-test verifier found: the O3Control
+  `nt > MaxThreads` resize helper resized every `bus.bc_*` array EXCEPT
+  `bc_commit_end_of_bb` → `IndexError: list assignment index out of range`
+  at o3_control_cl.py:388 under SMT; added `bus.bc_commit_end_of_bb =
+  [False] * nt` (O3Control 45/45). Block tests green: BPredUnit 93, BAC 96,
+  Commit 65, Decode 105, Rename 84, FrontEnd 72, FTQ 130, ROB 59, O3Control
+  45/45; Testbench 98/100 (auipc + fence_i fail — see status). **Widespread
+  REGRESSIONS surfaced at this HEAD vs the documented green state** (see the
+  status.md Test Status board): rv64ui auipc+fence_i 200K-stall + ld_st
+  TIMEOUT; rv64ua 13/19 TIMEOUT (a sweep of AMO ops); rv64uc-rvc exit=71;
+  rv64mi illegal (TIMEOUT, no longer FAIL=5) + ma_fetch TIMEOUT + breakpoint
+  exit=1341; rv64si dirty+icache-alias exit=1339. Suite counts:
+  ui 48/51, um 13/13, uc 0/1, ua 6/19, uf 11/11, ud 12/12, mi 15/17,
+  si 5/7, svnapot 1/1, zicbo 1/1, hypervisor 5/5.
+  lrsc now PASS (was the slow one). These regressions cluster after the ADR
+  0016 merge and need routing through the analyze→grill→implement flow (not
+  root-caused here).
 - 2026-08-14: **system-level/extensions arc COMPLETE — zicbo + Sv39 VM +
   hypervisor all PASS.** Plan-set `2026-08-13-plan-set-syslevel-extensions.md`;
   5 commits: `2e89f6fd70` (runner adds simple/ld_st/st_ld, 54/54),

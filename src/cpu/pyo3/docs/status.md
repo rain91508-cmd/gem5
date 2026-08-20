@@ -6,7 +6,7 @@
 
 ---
 
-Last updated: 2026-08-14 (session: **review-validation — `review_2026-08-14_last_3days_commits.md` (17 commits 08-11→08-14) validated by 4 parallel read-only sub-agents; response in `docs/reviews/response_2026-08-14_last_3days_commits.md`.** 28 numbered findings: 22 CONFIRMED, 3 CONFIRMED-with-nuance, 3 REFUTED (F2.2/F-S2.2 — transitive U<U chain exists at sq_store_cl.py:2276-2277, stale block name; F-T1.3 — `if req.squashed: return` at fu_pool_cl.py:718 precedes the trigger match, guard would be dead code; F-B6.1 — constraints already added by F1 at lq_core_cl.py:2596-2599). **HF2 (latent constraint non-determinism) is a false positive in both instances — §6 top-priority #2 dropped.** Closure table 12/12 verified (10 RESOLVED closed, F5.3 + BGE_DEBUG genuinely OPEN). HF1 amendment debt (5 instances) stands as the substantive follow-up. All 17 commit verdicts hold. Prior session: **interrupt delivery MERGED — the
+Last updated: 2026-08-20 (session: **check1-analyze — the rv64*-p-* regression cluster analyzed to a CONFIRMED class root cause: `csrwi mnstatus`'s illegal-CSR trap is computed (FUPool `_ok=False`→ft=2) + carried on the bundle + fired via `s.wb_fault`, but LOST in Commit's non-spec-head handling (never released as executed → trap branch commit_cl.py:1265 unreached → commits benign → diverge #38 in rv64mi-p-illegal/csr/breakpoint/ma_fetch). ADR 0016 refuted as the single common cause; several earlier findings retracted this session. Fix NOT landed; both `sa-*` copies canonical-clean. Full trace: Current Focus + 2026-08-20 plan-set.** Prior (check1 validation: repo made runnable via `__init__.py` path + ADR 0016 SMT `bc_commit_end_of_bb` resize) (2026-08-14 review-validation): `review_2026-08-14_last_3days_commits.md` (17 commits 08-11→08-14) validated by 4 parallel read-only sub-agents; response in `docs/reviews/response_2026-08-14_last_3days_commits.md`.** 28 numbered findings: 22 CONFIRMED, 3 CONFIRMED-with-nuance, 3 REFUTED (F2.2/F-S2.2 — transitive U<U chain exists at sq_store_cl.py:2276-2277, stale block name; F-T1.3 — `if req.squashed: return` at fu_pool_cl.py:718 precedes the trigger match, guard would be dead code; F-B6.1 — constraints already added by F1 at lq_core_cl.py:2596-2599). **HF2 (latent constraint non-determinism) is a false positive in both instances — §6 top-priority #2 dropped.** Closure table 12/12 verified (10 RESOLVED closed, F5.3 + BGE_DEBUG genuinely OPEN). HF1 amendment debt (5 instances) stands as the substantive follow-up. All 17 commit verdicts hold. Prior session: **interrupt delivery MERGED — the
 `rv64mi-p-illegal` SSIP/interrupt TIMEOUT is fixed.** Plan-set
 `2026-08-14-plan-set-ssip-interrupt-delivery.md` (grilled D1-D4: TB
 interrupt controller, take at ROB head, bit-63 sentinel, exact mepc).
@@ -57,108 +57,43 @@ fp-fcmp, fp-ldst, fp-move.)**)
 
 ## Current Focus
 
-**ADR 0016: end_of_bb RELEASE DISCRIMINATOR — MECHANISM VALIDATED on working copy
-`sa-endofbb-release-pymtl3` (2026-08-19).** The deferred ADR-0015 part-d hold is resolved with a
-positive, monotonic `end_of_bb` (OR-accumulated) discriminator instead of the three failed
-inferred holds (blanket / `condBbIdx<0` / ROB-order-only). Implemented as a direct transcription
-(the implementer sub-agents failed to land it) after grill consensus:
-- **Carry chain:** `fd_inst_end_of_bb` → `dr_inst_end_of_bb` → `ri_inst_end_of_bb` →
-  `ROBEntry.end_of_bb` → `robhi_end_of_bb` (fetch_decode/decode_rename/rename_types/commit_rob_ifc
-  + rob/per_thread_fetch/decode/rename).
-- **Set-sites:** (a) BAC predict terminal (`fd_inst_end_of_bb=is_exit` in per_thread_fetch);
-  (b) decode Case-2 uncond resteer (`inst.fd_inst_end_of_bb=True`); (c) commit-origin taken-cond via
-  a new buffered `rob_set_end_of_bb` by-seqnum ROB write (WB-update pattern) wired o3_control.
-- **Gate:** commit emits `bc_commit_end_of_bb` → BAC `bpu_update_tgt_end` → `_next_update_fsm_target_end`;
-  `_do_update_step` gates BOTH train AND free on it — a non-block-end target trains+frees nothing
-  and the walk holds the shared row until its terminal commits (taken-only scheme).
-- **Result:** fadd/beq/jal/add all PASS; **si-p-dirty exit=1339 with 0 `no free entries`** (the
-  hist leak is ELIMINATED — all three prior hold forms leaked). The remaining si-p-dirty exit=1339
-  is the pre-existing non-leak trap (baseline-identical, NOT this mechanism). Block tests:
-  BPredUnit 93, BAC 96, Commit 65, ROB 59, Decode 105, Rename 84 — all pass individually (vs
-  baseline 418; the earlier single-shot pollution was inter-test state, not a real regression).
-  Working-copy only; NOT yet merged to canonical.
+**rv64*-p-* regression cluster — analyzed to a CONFIRMED class root cause; the
+surgical fix is NOT yet landed. Both working copies are canonical-clean
+(2026-08-20).**
 
-**Prior (ADR 0015: POISON FIX MERGED; HOLD deferred):** Per user decision,
-merged ONLY the poison fix (parts a-c) into canonical `/home/cp/gem5/src/cpu/pyo3/pymtl3/o3/`:
-`entry["pc"]=req.bpu_squash_pc` in the type-1 `_do_squash` body (bpred_unit), `bpu_squash_pc`
-threaded onto both Corrective squash paths (bac commit-origin `_mpc` + decode-origin
-`dec_bpu_pc`), cond pc sourced in commit_cl (`bc_misp_inst_pc=robhi_pc`), and the Case-3 `_lvb`
-re-point removed in decode (part a — the cond keeps bb=0). **The release-at-block-end HOLD
-(part d), `ft_end_pc` plumbing, and `condBbIdx<0` gate are DEFERRED** (beq unstable there). Merge
-verified: 4 files, +39/-10, no hold/block_end/ft_end_pc lines, all parse, canonical fadd runs
-clean (no no-free/crash). Diff surfaces exactly the poison fix. **Deferred TODO: the hold
-discriminator (blanket hold leaks si-p-dirty; condBbIdx<0 gate stabilizes fadd but beq flips
-TIMEOUT/no-free) + the separate `0xffffffffffe0xxxx` PC-sign-extension defect.**
-**Prior (ADR 0015 arc):** promote-in-place model → fadd PASS@59134 + poison gone (a3d7179,
-with -1 gate removed) → per-row holder over-hold → revert-releak → restore gate → merge poison-fix
-only. PG-1 (same-cycle), PG-2 (fresh-row leak), PG-3 (block-end -1 leak).
+The regression sweep at HEAD `315855be9e` surfaced broad failures (rv64ui
+48/51 auipc+fence_i+ld_st, rv64ua 6/19 AMO TIMEOUTs, rv64uc rvc FAIL, rv64mi
+illegal/ma_fetch TIMEOUT + breakpoint FAIL, rv64si dirty+icache-alias FAIL).
+Phase-1 analyzers ran; ADR 0016 was REFUTED as the single common cause; the
+cluster splits into distinct causes.
 
-**ADR 0015 held-row discriminator is STUCK empirically (2026-08-19).** Three forms of the
-`_do_update_step` hold were tried:
-- **blanket `block_end` hold** (a3d7179): fadd TIMEOUT, beq no-free ERROR, si-p-dirty no-free — LEAKS + regresses.
-- **`condBbIdx<0` gate** (a63622d): fadd PASS @59689, jal/add PASS, si-p-dirty no-free-gone, BUT **beq unstable** — TIMEOUT@60000 in one run / `status=ERROR no-free cycles=-1` in another (nondeterministic).
-- The analyzer's theoretical "drop the gate, ROB-order suffices" (a0529c2) did NOT hold empirically (revert leaked + regressed fadd).
+**P1 (rv64mi-p-illegal) — class root cause FULLY traced (verified on a clean
+canonical copy; all env-gated probes restored):**
+- All four `rv64mi-p-*` (illegal, csr, breakpoint, ma_fetch) diverge from Spike
+  at instruction #38: `csrwi mnstatus,8` (0x800000e4). Spike raises
+  `trap_illegal_instruction epc=0x800000e4`; pyisa correctly rejects it
+  (`validate_csr_access_for_prv(0x744)`→`ok=False, 'CSR 0x744 not implemented'`).
+- The illegal fault IS computed and propagated through the CL fully: FUPool
+  `_ok=False`→`fault_detect=True` (ft=2) → bundle `fd=True ft=2 cat=CSR` → main
+  WriteBack loop (dc=0) → **`s.wb_fault(...)` fires** (verified via `[WB_FIRE]`).
+- The loss is in **Commit handling of the fault for a NON-SPEC (not-executed,
+  `can_commit=False`) head**: seq=236/e4 is never released as executed, so
+  Commit's trap branch (`elif head.robhi_fault.fault_valid`, commit_cl.py:1265)
+  is never reached for it → the `wb_fault` never becomes a trap → the mnstatus
+  commits benign (not a trap) → diverge #38.
+- Earlier findings RETRACTED this session: the "exit=5 was a pass" framing
+  (exit==1 is the ONLY riscv-tests pass) and the "stuck `iew_has_stores`" theory
+  (that was a probe artifact of the incidental interrupt hoist, since reverted).
 
-**Current state: `condBbIdx<0` gate restored (fadd PASS @59689 confirmed), but beq is unstable
-(TIMEOUT or no-free depending on run).** The gate fixes the leak + fadd but does NOT cleanly
-handle beq. Genuine FSM tension: the shared-row-hold and the loop-drain conflict; the
-`condBbIdx<0` distinction is incomplete but strictly better than blanket-hold. Restore confirmed
-(abe3d96): predicate back to `reached_target && !block_end && entry.condBbIdx<0`, fadd PASS
-@59689, beq ERROR this run.
-**Prior:** PG-1 (same-cycle), PG-2 (fresh-row leak), PG-3 (block-end -1 leak), fadd PASS@59134 +
-poison gone. The blanket `block_end` hold (analyzer-confirmed leak root) was replaced
-by a per-row gate: hold only when `reached_target && !block_end && entry.condBbIdx<0`
-(implementer a63622d). **Results: `rv64uf-v-fadd` PASS @59689 (hold goal holds), `rv64ui-v-jal`
-PASS @34080, `rv64ui-v-add` PASS @35457; `rv64si-p-dirty` no-longer-`no free entries` (the ERROR
-is gone; now fails a different deterministic way exit=1339@1323). BUT `rv64ui-v-beq` REGRESSED
-to TIMEOUT @60000 (was PASS@34835).** Root: the `condBbIdx<0` gate holds the beq's shared row
-too (it's a conditional with a shared/no-checkpoint row), so beq stalls — over-hold. The
-"held-shared-row" must be distinguished from "loop row" by a sharper test than `condBbIdx<0`
-(e.g. only hold a live no-branch-FT shared row that genuinely has a pending cond resolve, not
-every condBbIdx<0 row).**
-**Prior:** blanket-hold leak root-caused (ab9fd18); `rv64uf-v-fadd` PASS @59134 + poison gone
-(a3d7179) with the `-1`-gate removed; PG-1 (same-cycle), PG-2 (fresh-row leak), PG-3 (block-end
--1 leak).
-The user's "wrong free-condition" diagnosis was right and the fix landed on the working copy
-`sa-uncondpromote-pymtl3`: replaced the leak-causing global `bc_commit_bb_idx=-1` gate with
-ALWAYS-emit-`bb_idx` + block-end-only flag (commit_cl.py), and the `_do_update_step` hold defers
-ONLY the shared bb=0 row to its terminal commit while every other row's per-step drain continues.
-**Results (implementer a3d7179):** `rv64uf-v-fadd` status=PASS @59134 (was baseline 0x41 @35757
-→ PG attempts TIMEOUT / ERROR-leak; now end-to-end clean). Block tests 366 passed/0 failed.
-Leak eliminated, 0x2138→0x2160 poison CONFIRMED gone. **`rv64uc-v-rvc` still FAIL exit=0x41
-@16461** — attributed to the SEPARATE pre-existing `0xffffffffffe0xxxx` PC-sign-extension defect
-(fails at 16461, far short of a 64-entry hist leak; out of scope). **Regression VERIFIED (verifier aad61d): 3/4 PASS, `rv64si-p-dirty` LEAKS.** beq PASS@34835,
-jal PASS@35522, v-add PASS@35381 (baseline 35401), **but rv64si-p-dirty `status=ERROR`
-`StorageManager: no free entries depth=64`** — the exact leak the corrected free condition was
-supposed to resolve. So the fix is PARTIAL: it fixes fadd + non-loop tests but si-p-dirty still
-leaks under the hold → **NOT ready to merge.** (The implementer's truthful "si-p-dirty not
-verified, won't claim PASS" was correct; the verifier shows it FAILs.) Validation is on the
-working copy only, not merged to canonical. Next: another round on the si-p-dirty leak.
-**Prior arc (ADR 0015):** grill (Q1 cond inherits FT bb; Q2 uncond promote; Q3 guardrails) →
-promote-in-place model → release-at-block-end corrected from a global -1 gate to per-block-end →
-fadd PASS. Earlier PG-1 (same-cycle collision), PG-2 (fresh-row leak), PG-3 (block-end -1 leak).
-The shared-bb PROMOTE-IN-PLACE mechanism (user design, a4f7715c-validated) was fully implemented
-(ad9c8619): (a) cond Case-3 placeholder `_lvb` re-point removed (cond keeps bb=0); (b) uncond
-Case-2 type-1 carries `bpu_squash_pc`; (c) commit-origin type-1 carries the cond's pc; the core
-`entry["pc"]=req.bpu_squash_pc` write in the type-1 body; (d) release-at-block-end via `ft_end_pc`
-plumbing + `bc_commit_bb_idx=-1` on non-terminal commits. **RESULT: the `0x2138→0x2160` POISON IS
-CONFIRMED GONE (0 writes of 0x2160 in trace). beq/jal/si-p-dirty PASS; block tests ~baseline.**
-**But fadd/rvc `ERROR StorageManager: no free entries` and rv64ui-v-add regressed
-PASS→ERROR(leak): the Q4 block-end gating suppresses the incremental every-commit walks the
-codebase relies on to drain predict-allocated rows (loop branch 0x8000294c allocates a fresh row
-per iteration via `_lvb`), so block-end-only gating leaks them.** Release-at-block-end is not
-expressible in this commit-walk FSM without a hist leak (walk's drain role conflicts with the
-hold). Also: the pre-existing `0xffffffffffe0xxxx` PC-sign-extension defect is ACTIVE on this
-master and dominates fadd/rvc (baseline is TIMEOUT/livelock, not the ADR's 0x41@35757 which was
-on the pre-5-round-fix commit).
-**Prior:** ADR 0015 grill (Q1-Q3) + PG-1 (same-cycle alloc+corrective collision) + PG-2
-(fresh-row leaks; one-shot jal never re-decodes) + user's shared-bb promote model + Q4
-release-at-block-end.
-- **PG-1 (ab08e21a):** the CL single-slot `_pending_squash_req` + StorageManager squash-to capacity=1 cannot express "type=2 alloc then same-cycle type=1 corrective"; the type=2 `write_entry` commits next cycle so a same-cycle corrective sees the fresh row invalid. Also a type=2 alloc for a taken uncond trains the BTB → mid-block-jal livelock (auipc loop); BTB-suppression removed the livelock but disturbed beq/jal/si-p-dirty commit timing.
-- **PG-2 (ac0cadfb, revised seeded-insert mechanism):** the seeded `insert_after(tid, anchor, data)` (same-cycle-visible fresh row) landed, but the "cycle N+1 re-decode + REUSE" deferred-corrective NEVER fires — a mid-block one-shot `jal` redirects fetch PAST itself, so the same PC never re-decodes and `_state_last_placeholder_bb_idx` REUSE stays `reused=False` on every alloc → **each uncond resteer leaks a hist row until the 64-entry hist_buf exhausts (`StorageManager: no free entries`)**. Interleaved bne placeholders re-anchor `_last_valid_bb_idx` away from the jal's row, so REUSE cannot match even a live row; the seeded rows + vm_boot `0x8000294c bne` corrupt the 0x80002950 FTQ entry (is_branch=True → fetch livelock).
-  Results: fadd `ERROR no free entries`, rvc/beq/jal `TIMEOUT@60000`, si-p-dirty `FAIL exit=9`, block tests 394 PASS/0 FAIL.
-- **Cap reached → escalate.** The fresh-row mechanism is not implementable as specified (the deferred-corrective-on-redecode primitive does not exist for one-shot redirecting branches). User decision needed: A=PC-keyed corrective (simplest, kills the overwrite, no leak), B=full same-cycle alloc+corrective (HW-costly), C=abandon fresh-row, D=re-scope to the separate `0xffffffffffe00xxx` PC-truncation defect.
-- **Prior (resolved):** ADR 0015 grill (Q1 cond inherits FT bb; Q2 uncond fresh row; Q3 guardrails) + baseline `rv64uf-v-fadd` 0x41 @35757 on `sa-uncondrow-pymtl3`.
+**Fix point (narrowed, NOT implemented):** Commit must recognize the illegal
+fault on a non-spec head and trap it (route the non-spec release AND the pending
+fault together), instead of waiting for the CSR to execute. This requires a
+dedicated implementer pass with regression safety. Both `sa-*` copies are
+source-identical to canonical (0 model diffs); `status.md` + the plan-set doc
+record the full trace.
+
+**P2 broad-cluster (unstarted):** ADR 0016 hist over-hold leak (grill pending),
+auipc wedge, ld_st/AMO sched nondet, si-p-dirty/icache-alias wrong-value.
 
 ## Previous Focus (prior era)
 
@@ -370,17 +305,17 @@ Both are clean for the suites below.
 
 | Suite | Status | Notes |
 |-------|--------|-------|
-| rv64ui-p-* (51) | 51/51 PASS | fixed-seed det=0+det=1. Original 50: **500/500** across 50 × PERM_SEED 0-9 (det=1). **`ma_data` PASSES** (2026-08-11, commit `658e19ed4d` — P6 forward byte-select + P7 cancel-at-stall; added to `run_all_rv64ui_p.sh`). `fence_i` needs 6463 cyc — TIMEOUTs at run_all's 5000-cyc cap only (pre-existing; PASSes @20000). |
+| rv64ui-p-* (51) | **48/51 REGRESSED (2026-08-20)** | Auipc + fence_i FAIL (200K cycle-stall, `did not halt` — reproduce in BOTH standalone runner and Testbench block harness), ld_st TIMEOUT; the other 48 PASS. Was 51/51 at `658e19ed4d` (2026-08-11). **auipc + fence_i are genuine regressions, not caps** (stall at 200K). |
 | rv64um-p-* (13) | 13/13 PASS | Problem 8 (M-extension). PASS det=1 + all PERM_SEED 0-9. |
 | **ALL rv64 (110 tests) × PERM_SEED 0-9** | **1100/1100 PASS** | **Random-schedule sweep (2026-08-11).** Every `rv64*-p-*` ELF (50 ui + 4 extras incl. ma_data + 13 um + 1 uc + 19 ua + 11 uf + 12 ud = 110) × `PYMTL3_SCHED_PERM_SEED` 0-9 = 1100 runs, process-isolated. **1090 PASS + 10 TIMEOUT — all 10 TIMEOUTs are `rv64ua-p-lrsc` at the 20K sweep cap only** (genuinely needs ~53.8K cyc; PASSes under random seeds at the 60K cap). So effectively **all 110 tests pass under every random schedule**. Tool: `tools/sched_bisect/sweep_all_rv64.sh`, log `/tmp/rv64_sweep.out`. |
 | rv64um-p-* (13) | 13/13 PASS | Problem 8 (M-extension). PASS det=1 + all PERM_SEED 0-9. |
-| rv64uc-p-* (1) | 1/1 PASS | Problem 9 (C-extension). **2026-08-08 regression FIXED** + **2026-08-12 deadlock FIXED** (`a4300c1878`, age-guard): rvc now PASS@877 (det=1) / @870 (det=0), 10/10 PERM_SEED. Root causes: (1) 2026-08-08 — A-extension dispatch OR'd pyisa `IsLoad`/`IsStore` class attrs into memory classification (each C-store allocated a bogus LQ entry, drained the 32-entry LQ, deadlocked); (2) 2026-08-12 — same-cycle-store `sq_head += 1` applied without store age (younger store in the forward scan → ld→addi→sd→ld circular → full-ROB deadlock), exposed by iq-stall Part C. Fixes: dispatch classifies from rename-carried flags; `sq_head += 1` only for an older store. See `docs/superpowers/plans/2026-08-08-plan-set-rvc-regression-fix.md` + `2026-08-12-plan-set-timeout-characterization.md`. |
-| rv64ua-p-* (19) | 19/19 PASS | Problem 10 (A-extension, committed `5729807d49`). AMO 18/18; **`rv64ua-p-lrsc` FIXED (2026-08-08): PASS@53,820 cyc (det=0) / @53,827 (det=1)** — was a 4-layer deadlock chain, now functionally correct. Runner `run_all_rv64ua_p.sh` raises lrsc's cap to 60000 (genuine throughput: 1024 serialized non-spec SC iterations). See the open issue + plan `2026-08-08-plan-set-lrsc-deadlock-fix.md`. |
+| rv64uc-p-* (1) | **0/1 REGRESSED (2026-08-20)** | rvc FAIL exit=71 (was PASS@877/870). 2026-08-08 regression + 2026-08-12 deadlock had both been fixed; now failing again at this HEAD. Root causes: (1) 2026-08-08 — A-extension dispatch OR'd pyisa `IsLoad`/`IsStore` class attrs into memory classification (each C-store allocated a bogus LQ entry, drained the 32-entry LQ, deadlocked); (2) 2026-08-12 — same-cycle-store `sq_head += 1` applied without store age (younger store in the forward scan → ld→addi→sd→ld circular → full-ROB deadlock), exposed by iq-stall Part C. Fixes: dispatch classifies from rename-carried flags; `sq_head += 1` only for an older store. See `docs/superpowers/plans/2026-08-08-plan-set-rvc-regression-fix.md` + `2026-08-12-plan-set-timeout-characterization.md`. |
+| rv64ua-p-* (19) | **6/19 REGRESSED (2026-08-20)** | 6 PASS (amoand_d/w, amoswap_d/w, amoxor_w, lrsc); 13 TIMEOUT at 20K (amoadd_d/w, amomax_d/maxu_d/maxu_w/max_w, amomin_d/minu_d/minu_w/min_w, amoor_d/w, amoxor_d). Was 19/19; **a broad AMO schedule/throughput regression**. |
 | rv64uf-p-* (11) | 11/11 PASS | **FP feature COMPLETE (2026-08-10).** Re-verified det=1 seed=0: all 11 PASS (fadd 616cy, fclass 549, fcmp 691, fcvt 587, fcvt_w 1075, fdiv 582, fmadd 683, fmin 757, ldst 447, move 785, recoding 501). Baseline 2026-08-09 was 0/11 (TypeError/FAIL/ERROR). D4 implementation (`c7b5e8759f`) user-approved 2026-08-12 (F3.2 record). |
 | rv64ud-p-* (12) | 12/12 PASS | **FP feature COMPLETE (2026-08-10).** Re-verified det=1 seed=0: all 12 PASS (fadd 616, fclass 521, fcmp 691, fcvt 686, fcvt_w 1198, fdiv 559, fmadd 683, fmin 757, ldst 512, move 1972, recoding 519, structural 1021). Baseline 2026-08-09 was 0/12. |
 | rv64uz-p-* (62) | 62/62 PASS | **Z-suite COMPLETE (2026-08-13, commit `9b9ca838c3`).** All rv64uz* physical suites green (zba 8, zbb 24, zbc 3, zbkb 4, zbkx 2, zbs 8, zfh 11, zicond 2) + ziccid. Baseline 2026-08-13 was 36/63. Root causes all pyisa (gen/body fixes, f16 RNE) + SMC coherence. Excluded: ziccid -v- variant. |
-| rv64mi-p-* (17) | **16/17 PASS + illegal near-PASS** | **Trap/privilege (2026-08-13, commit `8ce8f595ad`).** breakpoint (MCONTROL), ma_fetch (misa WARL + fetch-misalign trap), csr, all misaligned, pmpaddr, zicntr, instret_overflow etc PASS. `illegal`: **interrupt delivery MERGED (2026-08-14, plan-set `2026-08-14-plan-set-ssip-interrupt-delivery.md`) — SSIP TIMEOUT FIXED** (vectored take at ROB head, bit-63 sentinel, exact mepc, TB interrupt controller; verified vs gold trace, mepc=0x1f8/mcause=#1/target=0x404). Test now completes ~1718cy but **FAILs exit=5** at `bad6` — next blocker is the **mstatus.TVM/TSR privilege checks** (commented out in pyisa `standard.isa:504`, separate follow-up). |
-| rv64si-p-* (7) | **7/7 PASS** | **COMPLETE (2026-08-14).** csr (sstatus alias + sepc), sbreak/scall/wfi (medeleg + trap-return), ma_fetch PASS. `dirty` + `icache-alias` unblocked by Sv39 VM (`9610128bb0`) + SQ squash-walk fix (`c5b6d01801`). |
+| rv64mi-p-* (17) | **15/17 REGRESSED (2026-08-20)** | 15 PASS; **illegal TIMEOUT** (~60K — no longer the FAIL-exit=5 @~1718cy the interrupt-delivery merge achieved), **ma_fetch TIMEOUT**, **breakpoint FAIL exit=1341**. The interrupt-delivery merge (2026-08-14) is not reproducing at this HEAD. |
+| rv64si-p-* (7) | **5/7 REGRESSED (2026-08-20)** | csr, sbreak, scall, wfi, ma_fetch PASS; **dirty FAIL exit=1339** + **icache-alias FAIL exit=1339** (the Current Focus's `dirty exit=1339` was correct; the earlier table's 7/7 was not). |
 | rv64ssvnapot-p-* (1) | **1/1 PASS** | **COMPLETE (2026-08-14, commit `9610128bb0`).** Sv39 core↔MMU interface + TB walker (NAPOT-as-reserved, MPRV/MPP/S SUM). MMU outside core, TB emulates. |
 | rv64mzicbo-p-* (1) | **1/1 PASS** | **COMPLETE (2026-08-14, commit `c3acdbf405`).** All 4 CBO ops (inval/clean/flush/zero) via core→cache interface + TB emulation (ZERO zeros 64B). ADR 0018 renumbered. |
 | hypervisor-p-* + hypervisor-svadu (5) | **5/5 PASS** | **COMPLETE (2026-08-14, commit `dc816456cf`).** Two-stage MMU (VS via vsatp → G via hgatp) + H CSRs + guest-page-fault encoding (mtval2/mtinst) + Svadu HADE A/D + medeleg. |
@@ -396,7 +331,8 @@ NaN-box/PRV-key ×4, LSQParent dispatch-tick stimulus + D4 asserts + SC-fail
 ×32, BAC/Fetch/SQStore ×4) and 2 model fixes (P6 sq_store forward
 byte-select; P7 lq_core cancel-at-stall). Constraint checker
 (PendingVarCheckPass, R14b, R17): 0 violations. Separate Testbench dir:
-**100/100 PASS** (see below).
+**98/100 PASS (2026-08-20)** — fails = rv64ui-p-auipc + rv64ui-p-fence_i
+(200K cycle-stall; matched by the standalone ui suite — genuine regressions).
 
 | Block | Pass/Total | Notes |
 |-------|------------|-------|
@@ -507,6 +443,13 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
 
 ## Open Issues / TODOs
 
+- **[OPEN][CRITICAL] — REGRESSION CLUSTER at HEAD `315855be9e` (2026-08-20, validation session `check1`):** a full sweep surfaced MANY suite divergences vs the previously-documented green state. NOT root-caused yet; must route through the analyze→grill→implement flow (main goal: scope priority, then one analyzer per problem). Tests affected:
+  - rv64ui: **auipc + fence_i** FAIL (200K stall — reproduce in standalone + Testbench block harness), **ld_st** TIMEOUT. (Was 51/51.)
+  - rv64ua: **13 AMO ops** TIMEOUT (amoadd_d/w, amomax\*, amomin\*, amoor\*, amoxor_d). (Was 19/19.)
+  - rv64uc: **rvc** FAIL exit=71. (Was 1/1.)
+  - rv64mi: **illegal TIMEOUT** (see separate CRITICAL entry), **ma_fetch TIMEOUT**, **breakpoint FAIL exit=1341**. (Was 16/17.)
+  - rv64si: **dirty** + **icache-alias** FAIL exit=1339. (Was 7/7.)
+  All suspected to cluster after the ADR 0016 `end_of_bb` merge (top commit), but unconfirmed. The two working-tree fixes (path + o3_control) are behavior-neutral for single-thread suites and do NOT explain these.
 - **[OPEN] — Mid-block-branch bpred gap (2026-08-16):** the round-5 bpred mechanism
   (bpu_squash_resp→ROB writeback + cfg_update_btb_at_squash + gshare-counter-at-squash)
   trains FT-exit branches (BTB_UPDATE 0→170, memcmp loop mispredicts 365→1), but
@@ -519,7 +462,20 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
   mid-block-branch placeholder mechanism is genuinely absent. Pure-perf; the -v- suite
   passes at a raised cap meanwhile.
 - **RESOLVED — Spec/ADR amendment debt paydown (2026-08-14, commit `1cc6f10cab`):** the `review_2026-08-14` HF1 finding (5 instances, all CONFIRMED at HEAD) paid down in one doc commit: F-S2.1 (SQStore §2/§3.2 + LQCore §3.2 — `fault_info` + `force_virt` fields + extended `set_phys_addr` signature, broadened beyond the review's fault_info-only), F-B1.1 (SQStore §2/§3.10 `is_squashed`), F-B3.1 (ADR 0033 §12 pending-buffer cancel-clear + cancel-at-stall), F-B4.1 (Commit §3.2 `squashed_only` bulk-drain), F-B5.1 (new ADR 0012 true-NOP elimination + Decode §3.2 pointer). Plus docstring fixes: F-T3.1 (`_next_*`/`_pending_*` in `per_thread_fetch_cl.py`, both sites) and F1.1 (`VMContext` bit 60 → 61).
-- **[OPEN] — rv64mi-p-illegal: interrupt delivery MERGED, TVM/TSR gap remains (2026-08-14):** the SSIP/interrupt delivery gap is **FIXED** — plan-set `2026-08-14-plan-set-ssip-interrupt-delivery.md`, grilled D1-D4 (TB interrupt controller, take at ROB head, bit-63 sentinel `FAULT_TYPE_INTERRUPT=1<<63`, exact mepc from ROB-head next-to-execute PC). Merged + verified: `rv64mi-p-illegal` no longer TIMEOUTs (completes ~1718cy), interrupt delivery matches the Spike gold trace (taken after the MIE-enabling `csrsi mstatus,8`, mepc=0x800001f8, mcause=`0x8000000000000001`, vectored target 0x80000404, mret + mideleg=2 prevents re-fire). **BUT the test now FAILs exit=5 at `bad6`**: `sfence.vma` with `mstatus.TVM=1` fails to trap — the **mstatus.TVM/TSR privilege checks are commented out** in pyisa `pyisa/riscv/isa/formats/standard.isa:504` (`tvmChecks`) with no replacement. This is the next blocker; a new plan-set for TVM/TSR in the pyisa compute path will let `rv64mi-p-illegal` PASS. The interrupt mechanism (commit_cl.py capture+take, o3_control/o3_core `interrupt_in` aliases, TB `up_interrupt_controller` + vectored handler, riscv_isa sentinel) is committed independently.
+- **[OPEN][CRITICAL] — rv64mi-p-illegal TIMEOUT at HEAD — root-caused as the
+  `csrwi mnstatus` illegal-trap class bug (2026-08-20):** WAS mis-framed as an
+  interrupt-delivery regression, but direct tracing (gold-trace #38 + env-gated
+  probes) shows the true first cause is BEFORE any interrupt: at instruction #38
+  the model commits `csrwi mnstatus,8` benign instead of trapping it (Spike
+  raises `trap_illegal_instruction epc=0x800000e4`; pyisa rejects 0x744). On
+  clean canonical HEAD the model then deadlocks (~60K TIMEOUT, exit=None, stuck
+  near 0x1f4 after enabling interrupts). The 2026-08-14 interrupt-delivery
+  merge (SSIP take, D1-D4) is INCIDENTAL to this — it fixes a later signal that
+  the setup CSR bug already derailed. The illegal/CSR/breakpoint/ma_fetch
+  failures are ONE class (see the other OPEN CRITICAL `csrwi mnstatus` entry);
+  the surgical fix belongs in Commit's non-spec-head fault handling, NOT the
+  interrupt path. Remainder (TVM/TSR checks commented out in pyisa
+  `standard.isa:504`) remains a separate stretch goal.
 - **RESOLVED — Sv39 VM deferral (2026-08-14):** GRILL DECISION 2 (2026-08-13)
   deferred full Sv39 VM. RESOLVED by the system-level arc: `9610128bb0`
   (Sv39 core↔MMU interface + TB walker) unblocked rv64ssvnapot-p-napot +
@@ -579,12 +535,19 @@ invalid (squashed) head entries to hold "head = oldest VALID load."
   rv64ua 19/19, rv64ui 50/50, rv64um 13/13, rv64uc 1/1, block tests.
   Plan: `docs/superpowers/plans/2026-08-08-plan-set-lrsc-deadlock-fix.md`.
 
-- **LOW — Problem 1 CSR-trap follow-up:** `csrwi mnstatus` converges with
-  Spike via silent no-op (fall-through PC = mtvec), NOT via an
-  illegal-instruction trap. The FUPool `validate_csr_access_for_prv`
-  legality check does not raise a runtime fault for unknown CSRs. Benign
-  for the store family (converges) but the trap-redirect path is
-  unverified for genuinely-illegal CSRs.
+- **[OPEN][CRITICAL] — `csrwi mnstatus` illegal-CSR trap lost in Commit
+  non-spec-head handling (2026-08-20, supersedes the old LOW item):** the
+  FUPool `validate_csr_access_for_prv(0x744)` legality check DOES reject the
+  CSR with a runtime `fault_detect`/`fault_type=2` (an illegal-instruction
+  trap), and the fault propagates through the bundle to `s.wb_fault(...)`
+  (all verified by env-gated probes). The loss is in **Commit**: the fault sits
+  on a NON-SPEC (not-executed, `can_commit=False`) ROB head (seq=236/e4), which
+  is never released as executed, so Commit's trap branch
+  (`elif head.robhi_fault.fault_valid`, commit_cl.py:1265) is never reached →
+  the mnstatus commits benign instead of trapping → diverge #38. Fix point:
+  Commit must recognize the illegal fault on a non-spec head and trap it
+  (route the non-spec release AND the pending fault together). NOT implemented;
+  both `sa-*` copies canonical-clean, full trace in the 2026-08-20 plan-set.
 
 - **LOW — PendingVarCheckPass host filtering bug:** pymtl3 submodule
   `23ec3ea5` misattributes reader host for some same-host violations

@@ -301,6 +301,7 @@ class O3ControlCL(Component):
                 # buffer index (default 0).
                 bus.bc_bb_idx = [0] * nt
                 bus.bc_commit_bb_idx = [None] * nt
+                bus.bc_commit_end_of_bb = [False] * nt
                 bus.bc_rename_block = [False] * nt
                 bus.bc_rename_unblock = [False] * nt
                 bus.bc_rename_squash = [False] * nt
