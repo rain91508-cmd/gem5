@@ -1151,7 +1151,11 @@ class PerThreadFetchCL(Component):
             # Check: pre-decoded instruction is NOT a branch but FTQ predicted
             # taken → control miss.  Resteer BAC with fallthrough PC, clear the
             # stale FTQ head, and stop the fetch loop.
-            if not inst.fd_inst_is_branch and s._pending_ftq_predicted_taken:
+            if (
+                not inst.fd_inst_is_branch
+                and inst.fd_inst_end_of_bb  # is_exit gating (matches build_inst pred_taken)
+                and s._pending_ftq_predicted_taken
+            ):
                 s._pending_resp.pt_bac_resteer_req_valid = True
                 s._pending_resp.pt_bac_resteer_req_pc = next_pc
                 s._pending_resp.pt_ftq_pop_req = True

@@ -1563,8 +1563,13 @@ class DecodeCL(Component):
                 actual_target = _compute_branch_target(
                     inst, branch_flags, machInst
                 )
-                if actual_target is not None and actual_target != (
-                    inst.fd_inst_pred_pc & ((1 << 64) - 1)
+                uncond_flush_ft = (
+                    branch_flags.isUncondControl
+                    and not inst.fd_inst_pred_taken
+                )
+                if actual_target is not None and (
+                    actual_target != (inst.fd_inst_pred_pc & ((1 << 64) - 1))
+                    or uncond_flush_ft
                 ):
                     # Site (b) / ADR 0016: the Case-2 uncond resteer is the
                     # block terminal (it redirects fetch past the rest of the
