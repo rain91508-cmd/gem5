@@ -57,6 +57,32 @@ fp-fcmp, fp-ldst, fp-move.)**)
 
 ## Current Focus
 
+**rv64ui-p-auipc (control-miss livelock) + rv64uc-p-rvc (fall-through flush)
+FIXED, VERIFIED, COMMITTED `5e47c902e6` (2026-08-21).** Plan-set:
+`docs/superpowers/plans/2026-08-21-plan-set-rv64-p-continued.md` (grilled: P1 +
+rv64ua-doc + auipc now; rvc = Option B).
+- auipc `per_thread_fetch_cl.py` (control-miss `is_exit` gating): PASS (exit=1);
+  regressions + Fetch/BPredUnit block tests green. **Merged.**
+- rvc `decode_cl.py` (Option B `uncond_flush_ft`): PASS (exit=1); Decode block
+  tests green. **Merged.**
+- rv64ua re-verified 19/19 @60K (13-AMO TIMEOUT was a stale artifact).
+
+**OPEN — P2 (rv64mi-illegal bad5 = cpu_trap returns None):** The P1 interrupt-priority reorder
+**COMMITTED `000efb6894`** (2026-08-21) — fixes the SSIP interrupt livelock: rv64mi-p-illegal
+now runs to completion (1709 cyc) instead of TIMEOUT; auipc/rvc regressions PASS. **But
+rv64mi-p-illegal still FAILs (exit=5 = bad5 `.word 0`).** Root cause (confirmed via P1_TRAP_DEBUG
+on copy `sa-p1-illegal-pymtl3`): `cpu_trap` returns **None** for subsequent illegal-instruction
+traps (e.g. 0x800001a4, 0x80000260) and the ecall (0x800002f4), so the commit fault branch falls
+back to redirect=0x80000004 (reset vector) instead of mtvec. The `synchronous_exception` handler
+then receives the wrong redirect, fails to match mepc, and falls through to `j fail`. The first
+trap (csrwi mnstatus,8 → 0x800000e8) IS correct. **rv64mi-p-ma_fetch still TIMEOUT** (500K cyc,
+1933s) — its first 3 traps have correct redirects, but it livelocks elsewhere after the 3rd trap
+(non-trap path). Next: dispatch analyzer for the cpu_trap-returns-None bug (testbench handler
+returns None for some traps).
+
+**PENDING grill (separate):** fence_i ADR-0016 hist leak (2-A, per-row free
+redesign) + si-p-dirty/icache-alias wrong-value (2-D).
+
 **rv64*-p-* regression cluster — analyzed to a CONFIRMED class root cause; the
 surgical fix is NOT yet landed. Both working copies are canonical-clean
 (2026-08-20).**
@@ -310,7 +336,7 @@ Both are clean for the suites below.
 | **ALL rv64 (110 tests) × PERM_SEED 0-9** | **1100/1100 PASS** | **Random-schedule sweep (2026-08-11).** Every `rv64*-p-*` ELF (50 ui + 4 extras incl. ma_data + 13 um + 1 uc + 19 ua + 11 uf + 12 ud = 110) × `PYMTL3_SCHED_PERM_SEED` 0-9 = 1100 runs, process-isolated. **1090 PASS + 10 TIMEOUT — all 10 TIMEOUTs are `rv64ua-p-lrsc` at the 20K sweep cap only** (genuinely needs ~53.8K cyc; PASSes under random seeds at the 60K cap). So effectively **all 110 tests pass under every random schedule**. Tool: `tools/sched_bisect/sweep_all_rv64.sh`, log `/tmp/rv64_sweep.out`. |
 | rv64um-p-* (13) | 13/13 PASS | Problem 8 (M-extension). PASS det=1 + all PERM_SEED 0-9. |
 | rv64uc-p-* (1) | **0/1 REGRESSED (2026-08-20)** | rvc FAIL exit=71 (was PASS@877/870). 2026-08-08 regression + 2026-08-12 deadlock had both been fixed; now failing again at this HEAD. Root causes: (1) 2026-08-08 — A-extension dispatch OR'd pyisa `IsLoad`/`IsStore` class attrs into memory classification (each C-store allocated a bogus LQ entry, drained the 32-entry LQ, deadlocked); (2) 2026-08-12 — same-cycle-store `sq_head += 1` applied without store age (younger store in the forward scan → ld→addi→sd→ld circular → full-ROB deadlock), exposed by iq-stall Part C. Fixes: dispatch classifies from rename-carried flags; `sq_head += 1` only for an older store. See `docs/superpowers/plans/2026-08-08-plan-set-rvc-regression-fix.md` + `2026-08-12-plan-set-timeout-characterization.md`. |
-| rv64ua-p-* (19) | **6/19 REGRESSED (2026-08-20)** | 6 PASS (amoand_d/w, amoswap_d/w, amoxor_w, lrsc); 13 TIMEOUT at 20K (amoadd_d/w, amomax_d/maxu_d/maxu_w/max_w, amomin_d/minu_d/minu_w/min_w, amoor_d/w, amoxor_d). Was 19/19; **a broad AMO schedule/throughput regression**. |
+| rv64ua-p-* (19) | **19/19 PASS @60K (re-verified 2026-08-21)** | The prior "13 AMO TIMEOUT @20K" does NOT reproduce at HEAD (all AMOs PASS ~830-895cy, exit=1; 130/130 sweep + PERM_SEED 0-9 all PASS). Resolved-by-re-verification. `lrsc` is the sole 20K-cap known-slow (needs ~53.8K, PASSes @60K). |
 | rv64uf-p-* (11) | 11/11 PASS | **FP feature COMPLETE (2026-08-10).** Re-verified det=1 seed=0: all 11 PASS (fadd 616cy, fclass 549, fcmp 691, fcvt 587, fcvt_w 1075, fdiv 582, fmadd 683, fmin 757, ldst 447, move 785, recoding 501). Baseline 2026-08-09 was 0/11 (TypeError/FAIL/ERROR). D4 implementation (`c7b5e8759f`) user-approved 2026-08-12 (F3.2 record). |
 | rv64ud-p-* (12) | 12/12 PASS | **FP feature COMPLETE (2026-08-10).** Re-verified det=1 seed=0: all 12 PASS (fadd 616, fclass 521, fcmp 691, fcvt 686, fcvt_w 1198, fdiv 559, fmadd 683, fmin 757, ldst 512, move 1972, recoding 519, structural 1021). Baseline 2026-08-09 was 0/12. |
 | rv64uz-p-* (62) | 62/62 PASS | **Z-suite COMPLETE (2026-08-13, commit `9b9ca838c3`).** All rv64uz* physical suites green (zba 8, zbb 24, zbc 3, zbkb 4, zbkx 2, zbs 8, zfh 11, zicond 2) + ziccid. Baseline 2026-08-13 was 36/63. Root causes all pyisa (gen/body fixes, f16 RNE) + SMC coherence. Excluded: ziccid -v- variant. |
