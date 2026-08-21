@@ -52869,6 +52869,13 @@ class Sret(Instruction):
         if operands.priv_mode == 0:
             _result.fault_detect = True
             _result.fault_type = 1  # FAULT_ILLEGAL_SRET
+        # Plan-set 2026-08-21 bad5: SRET in S-mode (priv_mode==1) with
+        # MSTATUS.TSR=1 raises illegal-instruction (mcause=2, RISC-V priv
+        # §3.1.6.4). priv_mode cannot be both U and S, so a separate `if`
+        # is safe.
+        if operands.priv_mode == 1 and operands.mstatus_tsr == 1:
+            _result.fault_detect = True
+            _result.fault_type = 2  # FAULT_TYPE_ILLEGAL_INSTRUCTION (TSR=1)
 
         return _result
 

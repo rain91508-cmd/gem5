@@ -317,6 +317,16 @@ class ReadOperandBaseCL(Component):
                     inst.sepc = s.csr_read(_tid, 0x141)
                     # Read privilege mode (MISCREG_PRV)
                     inst.priv_mode = s.csr_read(_tid, MISCREG_PRV_KEY)
+                    # Plan-set 2026-08-21 bad5: capture mstatus.TVM (bit 20)
+                    # and mstatus.TSR (bit 22) at Execute time so FUPool's
+                    # post-compute block can raise the S-mode TVM/TSR
+                    # conditional illegal-instruction trap (RISC-V priv
+                    # §3.1.6.1, §3.1.6.4, §4.2.1). Single csr_read(0x300) —
+                    # extract both bits, no extra CSR read port. Sret.compute
+                    # also reads inst.mstatus_tsr via the operands dataclass.
+                    _mstatus_sp = s.csr_read(_tid, 0x300)
+                    inst.mstatus_tvm = (_mstatus_sp >> 20) & 0x1
+                    inst.mstatus_tsr = (_mstatus_sp >> 22) & 0x1
                     # Plan-set 2026-08-13 mi-mafetch SECONDARY: read misa.C
                     # at Execute time so FUPool can apply the IALIGN=32
                     # mepc[1] mask on MRET (priv §3.1.6.4). Mirror the
@@ -367,6 +377,15 @@ class ReadOperandBaseCL(Component):
                     # MISCREG_PRV is stored at MISCREG_PRV_KEY, not key 1
                     # (key 1 = fflags 0x001, FP CSR).
                     inst.priv_mode = s.csr_read(_tid, MISCREG_PRV_KEY)
+                    # Plan-set 2026-08-21 bad5: capture mstatus.TVM (bit 20)
+                    # and mstatus.TSR (bit 22) at Execute time so FUPool's
+                    # post-compute block can raise the S-mode TVM conditional
+                    # illegal-instruction trap for satp (CSR 0x180) reads/
+                    # writes (RISC-V priv §3.1.6.1). Single csr_read(0x300) —
+                    # extract both bits, no extra CSR read port.
+                    _mstatus_csr = s.csr_read(_tid, 0x300)
+                    inst.mstatus_tvm = (_mstatus_csr >> 20) & 0x1
+                    inst.mstatus_tsr = (_mstatus_csr >> 22) & 0x1
 
             # mstatus.FS for floating-point ops (plan-set 2026-08-12 FS-trap
             # gap): read mstatus.FS bits [14:13] at Execute time so FUPool's

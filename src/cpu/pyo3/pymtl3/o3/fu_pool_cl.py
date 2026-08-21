@@ -878,6 +878,42 @@ class FUPoolCL(Component):
                                 RiscvISA.FAULT_TYPE_ILLEGAL_INSTRUCTION
                             )
 
+                    # Plan-set 2026-08-21 bad5: MSTATUS.TVM conditional
+                    # illegal-instruction trap (RISC-V priv §3.1.6.1, §4.2.1).
+                    # In S-mode (PRV_S=1) with MSTATUS.TVM=1:
+                    #   - sfence.vma (SYSTEM_PRIV, mnemonic 'sfence_vma')
+                    #     raises illegal-instruction (mcause=2).
+                    #   - satp (CSR 0x180) read/write raises illegal-instruction.
+                    # M-mode is never gated; TVM=0 S-mode is never gated.
+                    # ReadOperandBaseCL captured inst.mstatus_tvm at Execute
+                    # time (getattr default 0 = not gated for insts that did
+                    # not carry the attribute). TVM trap takes precedence over
+                    # the normal sfence.vma no-op / satp access path
+                    # (fault_detect=True suppresses the normal path).
+                    _priv_tvm = getattr(req.inst, "priv_mode", RiscvISA.PRV_M)
+                    _tvm = getattr(req.inst, "mstatus_tvm", 0)
+                    if _priv_tvm == RiscvISA.PRV_S and _tvm == 1:
+                        if (
+                            category == "SYSTEM_PRIV"
+                            and getattr(req.inst, "mnemonic", "")
+                            == "sfence_vma"
+                        ):
+                            result.fault_detect = True
+                            result.fault_type = (
+                                RiscvISA.FAULT_TYPE_ILLEGAL_INSTRUCTION
+                            )
+                        elif category == "CSR" or (
+                            category and category.startswith("CSR_")
+                        ):
+                            _tvm_csr_num = getattr(
+                                req.inst, "csr_num", 0
+                            ) or getattr(result, "csr_num", 0)
+                            if _tvm_csr_num == 0x180:  # satp
+                                result.fault_detect = True
+                                result.fault_type = (
+                                    RiscvISA.FAULT_TYPE_ILLEGAL_INSTRUCTION
+                                )
+
                     # Extract results
                     if _extract_results is not None:
                         extracted = _extract_results(category, result)
@@ -1376,6 +1412,9 @@ class FUPoolCL(Component):
                     ),  # default M-mode for bare-metal
                     mepc=getattr(inst, "mepc", 0),
                     sepc=getattr(inst, "sepc", 0),
+                    # Plan-set 2026-08-21 bad5: pass pre-extracted mstatus.TSR
+                    # so Sret.compute can gate on TSR=1 in S-mode.
+                    mstatus_tsr=getattr(inst, "mstatus_tsr", 0),
                 )
             elif category == "SYSTEM_MISC_STUB":
                 return SystemMiscStubOperands()

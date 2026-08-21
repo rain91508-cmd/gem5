@@ -678,6 +678,18 @@ def format SystemOp(code, *opt_flags) {{
     # SRET-from-U-mode fault: SRET in U-mode (priv_mode==0) is illegal
     if name == 'sret':
         post += '        if operands.priv_mode == 0:\n            _result.fault_detect = True\n            _result.fault_type = 1  # FAULT_ILLEGAL_SRET\n'
+        # Plan-set 2026-08-21 bad5: SRET in S-mode (priv_mode==1) with
+        # MSTATUS.TSR=1 raises illegal-instruction (mcause=2, RISC-V priv
+        # §3.1.6.4). operands.mstatus_tsr is pre-extracted by ReadOperand-
+        # BaseCL and packaged into SystemPrivOperands by FUPool. priv_mode
+        # cannot be both U and S, so a separate `if` is safe.
+        post += (
+            '        if operands.priv_mode == 1'
+            ' and operands.mstatus_tsr == 1:\n'
+            '            _result.fault_detect = True\n'
+            '            _result.fault_type = 2'
+            '  # FAULT_TYPE_ILLEGAL_INSTRUCTION (TSR=1)\n'
+        )
     iop = InstObjParams(name, Name, 'SystemOp',
         {'code': code}, opt_flags)
     iop.phased_post_code = post

@@ -276,6 +276,10 @@ class SystemPrivOperands:
     mepc: int = 0
     sepc: int = 0
     mstatus: int = 0
+    # Plan-set 2026-08-21 bad5: pre-extracted mstatus.TSR (bit 22) so
+    # Sret.compute can raise the S-mode TSR=1 illegal-instruction fault
+    # (RISC-V priv §3.1.6.4). ReadOperandBaseCL captures inst.mstatus_tsr.
+    mstatus_tsr: int = 0
 
 
 @dataclass
