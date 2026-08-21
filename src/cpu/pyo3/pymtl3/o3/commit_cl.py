@@ -1095,11 +1095,6 @@ class CommitCL(Component):
                         # a non-squashed instruction that became can_commit in
                         # the same cycle via the WB update (intra-@update_ff
                         # race), discarding it with no commit accounting.
-                        if head.robhi_status == 2:
-                            rob_req.rob_retire_req = True
-                            rob_req.rob_retire_thread = selected_tid
-                            rob_req.rob_retire_count = s._cfg_commit_width
-                            rob_req.rob_retire_squashed_only = True
                         # Step 2 (Spec Section 3.2): check/handle pending
                         # interrupt BEFORE commitHead. Plan-set 2026-08-14
                         # (SSIP delivery, Decision 2): take at the ROB head,
@@ -1111,7 +1106,14 @@ class CommitCL(Component):
                         # capture — the ROB head is then the next-to-execute
                         # instruction (the interrupted instruction), never
                         # the MIE-enabling csrsi itself.
-                        elif (
+                        #
+                        # P1 fix (rv64mi-p-illegal/ma_fetch): evaluate the
+                        # interrupt-take BEFORE the squashed-head drain so a
+                        # pending eligible interrupt is taken even when the
+                        # ROB head is squashed (e.g. after a trap squash).
+                        # Without this, the squashed-drain swallows the cycle
+                        # and the interrupt is never taken -> livelock.
+                        if (
                             s._state_interrupt[selected_tid].fault_valid
                             and s._next_can_handle_interrupts[selected_tid]
                             and rob_req.rob_retire_count == 0
@@ -1171,6 +1173,27 @@ class CommitCL(Component):
                             # Acknowledge the interrupt and clear the latch.
                             s._next_bc_clear_interrupt[selected_tid] = True
                             s._next_interrupt[selected_tid] = FaultInfo()
+                        # Step 6: If head is squashed, silently retire.
+                        # (Now an elif — interrupt-take has priority over
+                        # the squashed drain per the P1 fix above.)
+                        # Retire up to commitWidth squashed heads per cycle.
+                        # The request is qualified squashed_only so the ROB
+                        # retire loop stops at the first non-squashed entry:
+                        # only contiguous squashed heads at the ROB head are
+                        # retired in bulk. Non-squashed can_commit entries
+                        # behind the squashed region are NEVER consumed by
+                        # this drain — they remain for commit's normal
+                        # per-instruction path (count=1), which performs full
+                        # accounting (last_cmt + commit_set_req -> arch_map).
+                        # Without the guard, a bulk drain could silently pop
+                        # a non-squashed instruction that became can_commit in
+                        # the same cycle via the WB update (intra-@update_ff
+                        # race), discarding it with no commit accounting.
+                        elif head.robhi_status == 2:
+                            rob_req.rob_retire_req = True
+                            rob_req.rob_retire_thread = selected_tid
+                            rob_req.rob_retire_count = s._cfg_commit_width
+                            rob_req.rob_retire_squashed_only = True
                         # Step 7: noCapableFU MCE path (Spec Section 3.2
                         # step 7, Bug Fix M3).  CL-model convention:
                         # robhi_status == 3 indicates the head requires an
@@ -1220,8 +1243,16 @@ class CommitCL(Component):
                                         s._cfg_trap_latency
                                     )
                         # Step 8: commitHead
+                        # P1 fix (rv64mi-p-illegal/ma_fetch): guard the
+                        # non-spec release with not fault_valid so a head
+                        # carrying an illegal-CSR fault (e.g. csrwi
+                        # mnstatus,8) falls through to the §3.6 fault branch
+                        # below (cpu_trap) instead of being silently released
+                        # — the fault was being lost here.
                         elif (
-                            not head.robhi_executed and head.robhi_status == 0
+                            not head.robhi_executed
+                            and head.robhi_status == 0
+                            and not head.robhi_fault.fault_valid
                         ):
                             # Non-speculative handling (Spec Section 3.5)
                             # Fix 11: rob_clear_can_commit removed — it
