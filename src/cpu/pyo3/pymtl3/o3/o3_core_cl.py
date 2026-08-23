@@ -196,6 +196,10 @@ class O3CoreCL(Component):
         s.control.violation_ack //= s.iew.violation_ack
         # D9: Commit → IEW CSRFile architectural fflags write at retirement.
         s.control.cmt_csr_write //= s.iew.cmt_csr_write
+        # ADR 0040 FINAL DESIGN (2026-08-21): Commit applies the ROB-head
+        # trap/return update dict via CSRFile.trap_write — routed through
+        # IEW (which owns the CSRFile instance).
+        s.control.trap_write //= s.iew.trap_write
 
         # ------------------------------------------------------------------
         # External interfaces — I-Cache (ADR 0003: skip I-Cache, alias Fetch)

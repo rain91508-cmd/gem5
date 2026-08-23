@@ -840,6 +840,17 @@ class DispatchCL(Component):
                         and hasattr(iq_req.inst, "op_class")
                         else head_inst.get("op_class", "IntAluOp")
                     )
+                    # ADR 0040: SYSTEM_PRIV (SRET/MRET/MNRET) decodes with
+                    # opClass "IntAluOp" (isa_header.py) but must route to
+                    # the Branch cluster's dedicated CSR SFU. Resolve the
+                    # category-based marker BEFORE the opClass mapping so
+                    # these never reach the Int cluster.
+                    if (
+                        iq_req.inst is not None
+                        and getattr(iq_req.inst, "category", "")
+                        == "SYSTEM_PRIV"
+                    ):
+                        _op_class = P.OpClass_SYSTEM_PRIV_ROUTE
                     cluster_id = P.get_cluster_for_opclass(_op_class)
                     # Normalize cluster_id for capacity tracking: No_OpClass
                     # (cluster_id=-1) routes to int_iq just like IntAluOp

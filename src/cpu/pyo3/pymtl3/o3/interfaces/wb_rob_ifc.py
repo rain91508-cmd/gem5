@@ -69,6 +69,14 @@ class WBToROBUpdate:
     wb_rob_update_fflags_val: List[int] = field(
         default_factory=lambda: [0] * P.MaxWidth
     )
+    # ADR 0040 §4 (FINAL DESIGN 2026-08-21): per-slot per-CSR trap/return
+    # update dict {csr_num: value} carried from the FUCompleteBundle.
+    # WriteBack copies bundle.trap_updates here; the ROB stores it on the
+    # entry (Mechanism 1) / the shared per-thread fault slot (Mechanism 2);
+    # Commit applies it at the head via csr_file.trap_write. None = none.
+    wb_rob_update_trap_updates: List[dict] = field(
+        default_factory=lambda: [None] * P.MaxWidth
+    )
     wb_rob_update_size: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
@@ -108,6 +116,10 @@ class WBToROBUpdate:
             ],
             "wb_rob_update_fflags_val": [
                 _u64(v) for v in self.wb_rob_update_fflags_val
+            ],
+            "wb_rob_update_trap_updates": [
+                (dict(v) if v else None)
+                for v in self.wb_rob_update_trap_updates
             ],
             "wb_rob_update_size": self.wb_rob_update_size,
         }
@@ -163,6 +175,9 @@ class WBToROBUpdate:
             ),
             wb_rob_update_fflags_val=d.get(
                 "wb_rob_update_fflags_val", [0] * P.MaxWidth
+            ),
+            wb_rob_update_trap_updates=d.get(
+                "wb_rob_update_trap_updates", [None] * P.MaxWidth
             ),
             wb_rob_update_size=d.get("wb_rob_update_size", 0),
         )

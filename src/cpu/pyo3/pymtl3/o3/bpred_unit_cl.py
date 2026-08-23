@@ -98,6 +98,15 @@ def _make_hist_entry():
     In the new scheme, bb_idx replaces seqnum for BPU-internal tracking
     (squash, checkpoint access). done_seqnum in BPUUpdateReq remains for
     the commit walk boundary.
+
+    P3 record-all-idxs (plan-set 2026-08-21, user-grilled): condBbIdx/rasBbIdx/
+    indBbIdx ALWAYS carry each predictor's CURRENT checkpoint head at entry
+    allocation — the branch's own new idx when it allocated that predictor,
+    otherwise an inherited idx (the newest allocating branch at-or-before).
+    INVALID (-1) only when that predictor's checkpoint SM was EMPTY at alloc.
+    The raw rasOwnAlloc/indOwnAlloc flags preserve "this branch allocated its
+    OWN RAS/iPred checkpoint" so the commit-walk release and corrective gates
+    keep firing exactly once per owned row (inherited idxs never release).
     """
     return _AttrDict(
         valid=False,
@@ -108,6 +117,14 @@ def _make_hist_entry():
         condBbIdx=-1,
         rasBbIdx=-1,
         indBbIdx=-1,
+        # P3: raw own-allocation signals (True = this branch allocated its own
+        # RAS / iPred checkpoint; False = inherited or no allocation)
+        rasOwnAlloc=False,
+        # P3: raw own-allocation signal for the cPred checkpoint. Defaults
+        # True (pre-P3 entries / placeholders cloned the anchor's row and the
+        # commit walk released it positionally); predict sets it explicitly.
+        condOwnAlloc=True,
+        indOwnAlloc=False,
         # Training data (needed by _do_update)
         pc=0,
         target=0,
@@ -922,6 +939,12 @@ class BPredUnitCL(Component):
                     )
                 )
                 ras_hist_idx = pop_resp.ras_pop_bb_idx
+                # P3: an empty-RAS pop allocates NO checkpoint (resp bb_idx=0
+                # is a placeholder value, not an allocation). Treat as
+                # non-allocating so the entry inherits the current RAS
+                # checkpoint head below and rasOwnAlloc stays False.
+                if pop_resp.ras_pop_empty:
+                    ras_hist_idx = -1
                 if not pop_resp.ras_pop_empty:
                     target = pop_resp.ras_pop_target
                     target_provider = TargetProvider.RAS
@@ -977,10 +1000,28 @@ class BPredUnitCL(Component):
                 )
 
         # Step 8: Allocate PredictorHistory entry via StorageManager
+        #
+        # P3 record-all-idxs (plan-set 2026-08-21, user-grilled): every entry
+        # records the CURRENT checkpoint idx of ALL predictors at allocation —
+        # the branch's own new idx when it allocated that predictor (cond on
+        # every BTB-hit predict per ADR 0014; RAS/iPred only on own push/pop /
+        # indirect lookup), otherwise the inherited current head. INVALID (-1)
+        # ONLY when that predictor's checkpoint SM is empty here. Consequence:
+        # several entries may share one recorded idx; that checkpoint row stays
+        # OWNED by its newest allocating branch, and a bulk squash_to reads the
+        # anchor's recorded idxs to truncate each checkpoint list in O(1).
+        _ras_cur = -1
+        if s.ras_checkpoint_empty_req(tid) is False:
+            _ras_cur = s.ras.head(tid)
+        _ind_cur = -1
+        if s.cfg_ipred_enabled and s.ipred_checkpoint_empty_req(tid) is False:
+            _ind_cur = s.ipred.ckpt_head(tid)
+
         hist_entry = _make_hist_entry()
         hist_entry.update(
             {
                 "valid": True,
+                "condOwnAlloc": cond_bb_idx >= 0,
                 "type": (
                     branch_type if branch_detected else BranchType.NoBranch
                 ),
@@ -988,8 +1029,10 @@ class BPredUnitCL(Component):
                 "uncond": is_uncond,
                 "mispredict": False,
                 "condBbIdx": cond_bb_idx,
-                "rasBbIdx": ras_hist_idx,
-                "indBbIdx": ind_hist_idx,
+                "rasBbIdx": ras_hist_idx if ras_hist_idx >= 0 else _ras_cur,
+                "indBbIdx": ind_hist_idx if ind_hist_idx >= 0 else _ind_cur,
+                "rasOwnAlloc": ras_hist_idx >= 0,
+                "indOwnAlloc": ind_hist_idx >= 0,
                 "pc": pc,
                 "target": target,
                 "actuallyTaken": pred_taken,
@@ -1098,7 +1141,15 @@ class BPredUnitCL(Component):
         # Commit-time training must still update the counter table, but it
         # should preserve the squash-corrected GHR rather than replaying from
         # the stale predict-time checkpoint.
-        if entry["condBbIdx"] >= 0:
+        #
+        # P3 release-once (plan-set INTRA-P3 note): with record-all-idxs a
+        # non-allocating entry INHERITS the anchor's condBbIdx. The gshare
+        # train_req method bundles chkpt_release_head(tid) — releasing the
+        # shared checkpoint row. Only the OWNING entry (the branch whose
+        # BTB-hit predict allocated that checkpoint) may fire it; inherited
+        # idxs must NOT double-release (each row freed exactly once: by its
+        # allocating branch's commit or by squash truncation).
+        if entry["condBbIdx"] >= 0 and entry.get("condOwnAlloc", True):
             s.cpred_train_req(
                 CPredTrainReq(
                     cPred_train_valid=True,
@@ -1112,8 +1163,15 @@ class BPredUnitCL(Component):
                 )
             )
 
-        # Commit indirect predictor
-        if s.cfg_ipred_enabled and entry["indBbIdx"] >= 0:
+        # Commit indirect predictor — P3 release-once: only the OWNING entry
+        # (the branch that allocated its own iPred checkpoint) releases the
+        # checkpoint row. Inherited idxs (record-all-idxs) must NOT fire a
+        # second commit for the shared row.
+        if (
+            s.cfg_ipred_enabled
+            and entry["indBbIdx"] >= 0
+            and entry.get("indOwnAlloc", False)
+        ):
             s.ipred_commit_req(
                 IPredCommitReq(
                     iPred_commit_valid=True,
@@ -1122,8 +1180,8 @@ class BPredUnitCL(Component):
                 )
             )
 
-        # Commit RAS
-        if entry["rasBbIdx"] >= 0:
+        # Commit RAS — P3 release-once: same ownership rule as iPred.
+        if entry["rasBbIdx"] >= 0 and entry.get("rasOwnAlloc", False):
             s.ras_commit_req(
                 RASCommitReq(
                     ras_commit_valid=True,
@@ -1197,12 +1255,34 @@ class BPredUnitCL(Component):
 
         return mispredict
 
+    def _cpred_squash_to_all(s, tid):
+        """P3 INVALID-idx edge (plan-set item 2): squash_to(INVALID) truncates
+        the WHOLE cPred checkpoint SM — free every checkpoint row. Implemented
+        as a StorageManager clear(tid) pending op (ADR 0004 pattern: buffered
+        now, applied by the SM's @update_ff). NEVER a no-op — that would
+        re-leak the younger checkpoints."""
+        s.cpred.chkpt.clear(tid)
+
     def _bulk_squash_to(s, tid, bb_idx):
         """O(1) bulk squash_to helper used by type=0/1 squashes.
 
-        Restores sub-predictor checkpoint SRAMs to the checkpoint stored
-        in the anchor entry, then releases all history entries after
-        bb_idx via StorageManager.squash_to.
+        P3 mechanism (plan-set 2026-08-21, user-grilled): with record-all-idxs,
+        EVERY hist entry carries each predictor's CURRENT checkpoint idx (own
+        new idx when it allocated; inherited head otherwise; INVALID -1 only
+        when that SM was empty at anchor alloc). The squash therefore reads the
+        ANCHOR entry's three recorded idxs and issues exactly ONE truncate per
+        predictor:
+          valid idx   -> cpred/ras/ipred squash_to(idx): keeps the anchor's
+                         snapshot row and frees ALL checkpoints younger than it
+                         (ADR 0014 1:1 hist<->checkpoint discipline) — exactly
+                         the checkpoints of the hist chain being freed.
+          INVALID idx -> the checkpoint SM was empty at anchor alloc; any rows
+                         present now are all younger garbage -> truncate the
+                         WHOLE SM (clear). Never a no-op.
+        Then releases the freed hist chain itself via StorageManager.squash_to.
+        Constant work (3 calls) per bulk squash; all ops are CalleeIfcCL method
+        calls from this @update_once path, committed by sub-predictor /
+        StorageManager @update_ff blocks.
         """
         if bb_idx < 0 or bb_idx >= s.cfg_max_hist_depth:
             return
@@ -1211,7 +1291,7 @@ class BPredUnitCL(Component):
         if entry is None or not entry["valid"]:
             return
 
-        # cPred squash_to
+        # cPred squash_to (INVALID idx -> truncate whole checkpoint SM)
         if entry["condBbIdx"] >= 0:
             s.cpred_squash_to_req(
                 CPredSquashToReq(
@@ -1220,8 +1300,10 @@ class BPredUnitCL(Component):
                     cPred_squash_to_bb_idx=entry["condBbIdx"],
                 )
             )
+        else:
+            s._cpred_squash_to_all(tid)
 
-        # RAS squash_to
+        # RAS squash_to (INVALID idx -> truncate whole checkpoint SM)
         if entry["rasBbIdx"] >= 0:
             s.ras_squash_to_req(
                 RASSquashToReq(
@@ -1230,16 +1312,21 @@ class BPredUnitCL(Component):
                     ras_squash_to_bb_idx=entry["rasBbIdx"],
                 )
             )
+        else:
+            s.ras.ckpt_sram.clear(tid)
 
-        # iPred squash_to
-        if s.cfg_ipred_enabled and entry["indBbIdx"] >= 0:
-            s.ipred_squash_to_req(
-                IPredSquashToReq(
-                    iPred_squash_to_valid=True,
-                    iPred_squash_to_tid=tid,
-                    iPred_squash_to_bb_idx=entry["indBbIdx"],
+        # iPred squash_to (INVALID idx -> truncate whole checkpoint SM)
+        if s.cfg_ipred_enabled:
+            if entry["indBbIdx"] >= 0:
+                s.ipred_squash_to_req(
+                    IPredSquashToReq(
+                        iPred_squash_to_valid=True,
+                        iPred_squash_to_tid=tid,
+                        iPred_squash_to_bb_idx=entry["indBbIdx"],
+                    )
                 )
-            )
+            else:
+                s.ipred.ckpt_sram.clear(tid)
 
         # Release all history buffer entries after bb_idx
         s.hist_squash_to(tid, bb_idx)
@@ -1320,8 +1407,14 @@ class BPredUnitCL(Component):
                     )
                 )
 
-            # iPred correct
-            if s.cfg_ipred_enabled and entry["indBbIdx"] >= 0:
+            # iPred correct — P3: only for the entry that allocated its OWN
+            # iPred checkpoint; an inherited idx is a shared row owned by an
+            # older branch and must not be corrected/released twice.
+            if (
+                s.cfg_ipred_enabled
+                and entry["indBbIdx"] >= 0
+                and entry.get("indOwnAlloc", False)
+            ):
                 s.ipred_correct_req(
                     IPredCorrectReq(
                         iPred_correct_valid=True,
@@ -1334,7 +1427,7 @@ class BPredUnitCL(Component):
                     )
                 )
 
-            # RAS correction
+            # RAS correction (gated internally on the anchor's own RAS alloc)
             s._ras_correct(entry, req, tid)
 
             # BTB update at corrective squash (Spec 2.5.2 step 7)
@@ -1379,25 +1472,35 @@ class BPredUnitCL(Component):
         tid = req.bpu_squash_tid
         anchor_bb_idx = req.bpu_squash_bb_idx
 
-        # Clone the cpred checkpoint from the anchor entry when it is valid;
-        # otherwise use -1 (gshare train with an invalid bb_idx falls back to
-        # the current GHR — safe for a placeholder that is only training the
-        # BTB target at squash time).
-        anchor_cond_bb_idx = -1
+        # P3 record-all-idxs (plan-set item 2, placeholder bullet): the
+        # placeholder INHERITS the anchor's CURRENT recorded idxs like any
+        # non-allocating entry — no checkpoint row is cloned. The checkpoint
+        # row (if any) stays OWNED by the anchor and is released exactly once
+        # (anchor commit or squash truncation); the placeholder's inherited
+        # idx never triggers a second release (commit walk gates on
+        # condOwnAlloc/rasOwnAlloc/indOwnAlloc). INVALID (-1) is inherited
+        # as-is: the gshare squashed train then falls back to the current GHR
+        # (§3.5.3 amendment).
+        _ph_cond = -1
+        _ph_ras = -1
+        _ph_ind = -1
         if anchor_entry is not None and anchor_entry.get("valid", False):
-            anchor_cond_bb_idx = anchor_entry["condBbIdx"]
+            _ph_cond = anchor_entry["condBbIdx"]
+            _ph_ras = anchor_entry["rasBbIdx"]
+            _ph_ind = anchor_entry["indBbIdx"]
 
         placeholder_data = _make_hist_entry()
         placeholder_data.update(
             {
                 "valid": True,
                 "type": req.bpu_squash_branch_type,
+                "condOwnAlloc": False,
                 "call": req.bpu_squash_is_call,
                 "uncond": req.bpu_squash_is_uncond,
                 "mispredict": True,
-                "condBbIdx": anchor_cond_bb_idx,
-                "rasBbIdx": -1,
-                "indBbIdx": -1,
+                "condBbIdx": _ph_cond,
+                "rasBbIdx": _ph_ras,
+                "indBbIdx": _ph_ind,
                 "pc": req.bpu_squash_pc,
                 "target": req.bpu_squash_target,
                 "actuallyTaken": req.bpu_squash_taken,
@@ -1467,13 +1570,20 @@ class BPredUnitCL(Component):
         Case 1: actuallyTaken=True, rasBbIdx=-1 → push (call) or pop (return)
         Case 2: actuallyTaken=True, rasBbIdx>=0 → no correction
         Case 3: actuallyTaken=False, rasBbIdx=-1 → no correction
-
         Case 4 (actuallyTaken=False, rasBbIdx>=0) is now handled by
         the bulk squash_to — the RAS state is already restored to the
         pre-prediction checkpoint, so no additional correction is needed.
         """
         actually_taken = req.bpu_squash_taken
         ras_idx = entry["rasBbIdx"]
+
+        # P3: Case 1 fires a NEW push/pop, which allocates a fresh checkpoint —
+        # only valid for an entry that allocated its own RAS checkpoint (the
+        # mispredicted call/return itself). An inherited idx means the anchor is
+        # a non-allocating entry (e.g. a placeholder); the bulk squash_to above
+        # has already restored the owning branch's RAS state.
+        if ras_idx >= 0 and not entry.get("rasOwnAlloc", False):
+            return
 
         if actually_taken and ras_idx == -1:
             # Case 1: push (call) or pop (return)

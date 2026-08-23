@@ -204,6 +204,10 @@ class O3ControlCL(Component):
 
         # cpu_trap: aliased from Commit
         s.cpu_trap = s.commit.cpu_trap
+        # ADR 0040 FINAL DESIGN (2026-08-21): Commit's trap_write CallerIfcCL
+        # (ROB-head per-CSR trap/return update) exposed at O3Control → wired
+        # to IEW's CSRFile in o3_core_cl.
+        s.trap_write = s.commit.trap_write
 
         # interrupt_in: aliased from Commit (plan-set 2026-08-14, Decision 1).
         # The external interrupt controller (testbench) calls this to drive

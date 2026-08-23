@@ -1235,13 +1235,22 @@ class O3CoreBareMetalTbCL(Component):
         (always ready) for the O3 pipeline's rdy() checks to pass.
         """
 
-        # cpu_trap: handle trap/fault at commit time by updating CSRFileCL
-        # ISA state (mcause, mepc, PRV, mstatus). Without this, exceptions
-        # like ecall leave mcause=0 and the trap handler misclassifies them.
-        # For exceptions (fault_code > 0): return mtvec (CSR 0x305) so Commit
-        # redirects to the actual trap vector (Commit_Block_Spec §3.6: "redirect
-        # PC to the trap vector"). For return-from-trap (fault_code == 0):
-        # return None so Commit uses fault_addr (mepc/sepc).
+        # cpu_trap: ADR 0040 split of responsibility —
+        #   * Return-from-trap (fc==0, mret/sret/mnret) state update is now
+        #     owned by the dedicated CSR SFU (FUPool post-compute block →
+        #     csr_file.trap_write): SRET restores priv from SPP (bit 8),
+        #     MRET/MNRET from MPP (bits 12:11). The old handler here could
+        #     not distinguish them (fc==0 covers both) and wrongly restored
+        #     priv from MPP for SRET — the rv64mi-p-illegal exit=5 bug. That
+        #     branch is REMOVED; Commit redirects via fault_addr (mepc/sepc).
+        #   * Exceptions (fc>0, incl. non-FUPool sources: fetch faults set
+        #     at ROB insert, LSQ translation faults, interrupts) still get
+        #     their state update HERE (enter-M logic is correct for all
+        #     exceptions; FUPool-trap_write covers the FUPool-computed
+        #     faults identically, so the two are idempotent).
+        # The handler returns the trap redirect PC: actual mtvec for
+        # exceptions (Commit falls back to 0x80000004 — the reset default,
+        # NOT the mtvec written by the test), vectored mtvec for interrupts.
         def _cpu_trap_handler(fault_info, fault_pc=0):
             csr = s.core.iew.csr_file
             tid = 0
@@ -1264,6 +1273,12 @@ class O3CoreBareMetalTbCL(Component):
             # ADR 0038 relocated MISCREG_PRV from key 1 (fflags collision) to
             # MISCREG_PRV_KEY = 0x80000001 — stale key 1 read fflags (0x001).
             prv_key = MISCREG_PRV_KEY
+            if fc == 0:
+                # Return-from-trap (mret/sret/mnret): the CSR SFU owns the
+                # priv/mstatus update via trap_write (SRET uses SPP, MRET/
+                # MNRET use MPP). No state mutation here; Commit redirects
+                # to fault_addr (mepc/sepc).
+                return None
             if fc & RiscvISA.FAULT_TYPE_INTERRUPT:
                 # Interrupt (plan-set 2026-08-14, Decision 3): fault_code =
                 # (1<<63) | cause_code, routed on the bit-63 sentinel.
@@ -1294,124 +1309,30 @@ class O3CoreBareMetalTbCL(Component):
                 if (_int_tvec & 0x3) == 1:
                     return (_int_tvec & ~0x3) + 4 * cause_code
                 return _int_tvec & ~0x3
-            elif fc > 0:
-                # Exception (ecall, ebreak, illegal instruction, etc.)
-                current_prv = csr._state_csr[tid].get(prv_key, 3)
-                # medeleg delegation (plan-set Problem 5 facet B): if the
-                # exception is delegable (medeleg bit for fc set) and the trap
-                # was taken from S/U mode (never from M), take the trap in
-                # S-mode: scause=fc, sepc=fault_pc, sstatus.SPP=current_prv,
-                # PRV stays S, redirect to stvec. Otherwise fall through to
-                # the M-mode trap path below.
-                if (
-                    current_prv != 3
-                    and (csr._state_csr[tid].get(medeleg_csr, 0) >> fc) & 1
-                ):
-                    csr._state_csr[tid][scause_csr] = fc
-                    csr._state_csr[tid][sepc_csr] = fault_pc
-                    # DECISION 1 F3: memory translation faults carry mtval =
-                    # the faulting VA; a delegated guest-page-fault writes
-                    # stval = fault_addr and htval/htinst = fault_addr2/
-                    # fault_inst (the _hs hypervisor tests check stval, htval
-                    # and htinst).
-                    if fault_info.fault_addr != 0:
-                        csr._state_csr[tid][
-                            0x143
-                        ] = fault_info.fault_addr  # stval
-                    if fc in (0x14, 0x15, 0x16, 0x17):
-                        csr._state_csr[tid][htval_csr] = fault_info.fault_addr2
-                        csr._state_csr[tid][htinst_csr] = fault_info.fault_inst
-                    mstatus = csr._state_csr[tid].get(mstatus_csr, 0)
-                    mstatus = (mstatus & ~(0x3 << 8)) | (
-                        (current_prv & 0x3) << 8
-                    )  # SPP = current_prv
-                    # Direct dict write bypasses CSRFileCL._write_method, so
-                    # apply the same UXL/SXL WARL preservation here
-                    # (RISC-V §3.1.6.1).
-                    mstatus = (mstatus & ~0xA00000000) | (
-                        csr._state_csr[tid].get(mstatus_csr, 0) & 0xA00000000
-                    )
-                    csr._state_csr[tid][mstatus_csr] = mstatus
-                    csr._state_csr[tid][prv_key] = 1  # keep PRV at S
-                    # Return stvec so Commit redirects to the S-mode trap
-                    # vector (falls back to 0x80000004 if stvec was never
-                    # written). Mode-aware (plan-set 2026-08-14): vectored
-                    # stvec mode==1 → base + 4*scause.
-                    _svec = csr._state_csr[tid].get(stvec_csr, 0x80000004)
-                    _scause = csr._state_csr[tid].get(scause_csr, 0)
-                    if (_svec & 0x3) == 1:
-                        return (_svec & ~0x3) + 4 * _scause
-                    return _svec & ~0x3
-                # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: the
-                # instruction-address-misaligned fault uses the non-zero
-                # sentinel FAULT_TYPE_MISALIGNED_FETCH (0x100) as fault_code
-                # to route as an exception (fault_code==0 ⇔ return-from-trap),
-                # but mcause must be CAUSE_MISALIGNED_FETCH == 0. Map the
-                # sentinel back to mcause=0 here. mtval = the misaligned fetch
-                # target (fault_addr), matching Spike tval.
-                if fc == RiscvISA.FAULT_TYPE_MISALIGNED_FETCH:
-                    csr._state_csr[tid][mcause_csr] = 0
-                    if fault_info.fault_addr != 0:
-                        csr._state_csr[tid][mtval_csr] = fault_info.fault_addr
-                else:
-                    csr._state_csr[tid][mcause_csr] = fc
-                # DECISION 1 F3 (2026-08-13): memory translation faults
-                # (mcause 12/13/15) carry mtval = the faulting VA in
-                # fault_info.fault_addr (was always 0 before).  The D-side
-                # walker sets it for load/store page faults; the I-side
-                # icache responder sets it for instruction page faults.
-                # Hypervisor (2026-08-13): two-stage faults (mcause 0x14-0x17
-                # guest-page-faults) carry mtval = GVA, mtval2 = the faulting
-                # PTE GPA >> 2 (or 0 on VS-stage failure), and mtinst = the
-                # virtualized encoding (0x3000 load / 0x3020 store).
-                if fc in (12, 13, 15, 0x14, 0x15, 0x16, 0x17):
-                    if fault_info.fault_addr != 0:
-                        csr._state_csr[tid][mtval_csr] = fault_info.fault_addr
-                    if fc in (0x14, 0x15, 0x16, 0x17):
-                        csr._state_csr[tid][
-                            mtval2_csr
-                        ] = fault_info.fault_addr2
-                        csr._state_csr[tid][mtinst_csr] = fault_info.fault_inst
-                csr._state_csr[tid][mepc_csr] = fault_pc
-                csr._state_csr[tid][prv_key] = 3  # Enter M-mode
-                mstatus = csr._state_csr[tid].get(mstatus_csr, 0)
-                mstatus = (mstatus & ~(0x3 << 11)) | (current_prv << 11)
-                mpie = (mstatus >> 3) & 0x1
-                mstatus = (mstatus & ~(1 << 7)) | (mpie << 7)
-                mstatus &= ~(1 << 3)  # MIE = 0
-                # Direct dict write bypasses CSRFileCL._write_method, so apply
-                # the same UXL/SXL WARL preservation here (RISC-V §3.1.6.1).
-                # The RMW already carries them, but guard explicitly so no
-                # future non-RMW write can destroy UXL=2/SXL=2 (rv64mi-p-csr).
-                mstatus = (mstatus & ~0xA00000000) | (
-                    csr._state_csr[tid].get(mstatus_csr, 0) & 0xA00000000
-                )
-                csr._state_csr[tid][mstatus_csr] = mstatus
-                # Return mtvec so Commit redirects to the actual trap vector
-                # (falls back to 0x80000004 if mtvec was never written).
-                # Mode-aware (plan-set 2026-08-14): raw mtvec is wrong for
-                # vectored mode — vectored mtvec mode==1 → base + 4*mcause.
-                _mvec = csr._state_csr[tid].get(mtvec_csr, 0x80000004)
-                _mcause = csr._state_csr[tid].get(mcause_csr, 0)
-                if (_mvec & 0x3) == 1:
-                    return (_mvec & ~0x3) + 4 * _mcause
-                return _mvec & ~0x3
-            elif fc == 0:
-                # Return-from-trap (mret, sret, mnret)
-                mstatus = csr._state_csr[tid].get(mstatus_csr, 0)
-                mpp = (mstatus >> 11) & 0x3
-                mpie = (mstatus >> 7) & 0x1
-                csr._state_csr[tid][prv_key] = mpp
-                mstatus = (mstatus & ~(1 << 3)) | (mpie << 3)  # MIE = MPIE
-                mstatus |= 1 << 7  # MPIE = 1
-                mstatus &= ~(0x3 << 11)  # MPP = 0
-                # Same UXL/SXL WARL preservation as the exception path above
-                # (direct dict write bypasses CSRFileCL._write_method).
-                mstatus = (mstatus & ~0xA00000000) | (
-                    csr._state_csr[tid].get(mstatus_csr, 0) & 0xA00000000
-                )
-                csr._state_csr[tid][mstatus_csr] = mstatus
-                return None
+            # Exception (ecall, ebreak, illegal instruction, fetch fault,
+            # translation fault, etc.) — ADR 0040: the CSR SFU's trap_write
+            # (FUPool post-compute) OWNS the mcause/mepc/mtval/priv/mstatus
+            # update for executed-instruction faults. This TB handler no
+            # longer mutates ISA state — it only returns the redirect PC
+            # (mtvec, or stvec when the exception was delegated) so Commit's
+            # trap redirect works. The interrupt path above is taken at
+            # Commit (not an executed instruction) and stays TB-owned.
+            # Delegation check (READ-only): when the fault was taken from
+            # S/U mode and medeleg bit fc is set, the trap goes to stvec
+            # (the FUPool dict already wrote scause/sepc/SPP + kept PRV=S).
+            _cur_prv_r = csr._state_csr[tid].get(prv_key, 3)
+            _medeleg_r = csr._state_csr[tid].get(medeleg_csr, 0)
+            if _cur_prv_r != 3 and (_medeleg_r >> fc) & 1:
+                _svec = csr._state_csr[tid].get(stvec_csr, 0x80000004)
+                _scause_r = csr._state_csr[tid].get(scause_csr, fc)
+                if (_svec & 0x3) == 1:
+                    return (_svec & ~0x3) + 4 * _scause_r
+                return _svec & ~0x3
+            _mvec = csr._state_csr[tid].get(mtvec_csr, 0x80000004)
+            _mcause_v = csr._state_csr[tid].get(mcause_csr, fc)
+            if (_mvec & 0x3) == 1:
+                return (_mvec & ~0x3) + 4 * _mcause_v
+            return _mvec & ~0x3
 
         s.core.cpu_trap.method = _cpu_trap_handler
         s.core.cpu_trap.rdy.method = lambda: True

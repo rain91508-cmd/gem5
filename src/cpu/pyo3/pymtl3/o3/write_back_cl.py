@@ -26,6 +26,7 @@ from pymtl3 import (
     update_once,
 )
 
+from .csr_file_cl import MISCREG_PRV_KEY
 from .interfaces.fu_complete_ifc import (
     FUCompleteBundle,
     LSQExecuteRespBundle,
@@ -859,6 +860,102 @@ class WriteBackCL(Component):
                     _rob_update.wb_rob_update_effective_addr[_wb_slot] = (
                         bundle.eff_addr
                     )
+                    # ADR 0040 §4 (FINAL DESIGN 2026-08-21): forward the
+                    # FUPool-computed per-CSR trap/return update dict so the
+                    # ROB can carry it to the head (Mechanism 1 SFU commit
+                    # update + Mechanism 2 fault-taken update). Copied (not
+                    # aliased) — the completion buffer entry may be reused.
+                    # For a fault whose dict the FUPool did NOT compute (the
+                    # LSQ-detected store/load translation fault — the FUPool
+                    # result carries no fault_detect for these; the fault
+                    # rides bundle.fault_info), BUILD the dict here from the
+                    # LSQ FaultInfo so the fault-taken update still writes
+                    # mcause/mepc/mtval at Commit (rv64si-p-dirty's
+                    # store-page-fault handler reads mcause=15).
+                    _bfi2 = None
+                    if bundle.fault_detect:
+                        _bfi2 = getattr(bundle, "fault_info", None)
+                    _trap_d = (
+                        dict(bundle.trap_updates)
+                        if bundle.trap_updates
+                        else None
+                    )
+                    if (
+                        _trap_d is None
+                        and _bfi2 is not None
+                        and _bfi2.fault_valid
+                    ):
+                        # LSQ-detected fault (store/load translation): build
+                        # the exception-update dict (enter M-mode, mcause/
+                        # mtval). mepc (0x341) is filled by Commit from the
+                        # faulting head PC (it is not on the bundle).
+                        # ADR 0040 enter-M mstatus RMW (mirror FUPool's
+                        # exception dict): MPP = current_prv, MPIE = old MIE,
+                        # MIE = 0.  The current privilege is read from the
+                        # COMMITTED CSR state at completion time.
+                        # NOTE: no nested def / mid-method import here —
+                        # pymtl3's @update_once source re-parse is fragile
+                        # with them (IndentationError at runtime).
+                        _trap_prv = 3  # PRV_M default
+                        _cm_r = getattr(s.csr_read, "method", None)
+                        if _cm_r is not None and not hasattr(_cm_r, "method"):
+                            _prv_rv = s.csr_read(bundle.tid, MISCREG_PRV_KEY)
+                            if _prv_rv is not None:
+                                _trap_prv = _prv_rv
+                        elif _cm_r is not None:
+                            if _cm_r.method is not None:
+                                _prv_rv = _cm_r.method(
+                                    bundle.tid, MISCREG_PRV_KEY
+                                )
+                                if _prv_rv is not None:
+                                    _trap_prv = _prv_rv
+                        _cur_mst = 0
+                        if _cm_r is not None and not hasattr(_cm_r, "method"):
+                            _mst_rv = s.csr_read(bundle.tid, 0x300)
+                            if _mst_rv is not None:
+                                _cur_mst = _mst_rv & 0xFFFFFFFFFFFFFFFF
+                        elif _cm_r is not None:
+                            if _cm_r.method is not None:
+                                _mst_rv = _cm_r.method(bundle.tid, 0x300)
+                                if _mst_rv is not None:
+                                    _cur_mst = _mst_rv & 0xFFFFFFFFFFFFFFFF
+                        _mst_m = (_cur_mst & ~(0x3 << 11)) | (
+                            (_trap_prv & 0x3) << 11
+                        )  # MPP = current_prv
+                        _mpie_m = (_cur_mst >> 3) & 0x1  # current MIE
+                        _mst_m = (_mst_m & ~(1 << 7)) | (_mpie_m << 7)  # MPIE
+                        _mst_m &= ~(1 << 3)  # MIE = 0
+                        _trap_d = {
+                            0x342: (_bfi2.fault_code & 0xFFFFFFFFFFFFFFFF),
+                            MISCREG_PRV_KEY: 3,  # PRV_M (or delegated S — see below)
+                            0x300: _mst_m,
+                        }
+                        if _bfi2.fault_addr != 0:
+                            _trap_d[0x343] = _bfi2.fault_addr
+                        if _bfi2.fault_addr2 != 0:
+                            _trap_d[0x34B] = _bfi2.fault_addr2
+                        if _bfi2.fault_inst != 0:
+                            _trap_d[0x34A] = _bfi2.fault_inst
+                    if _trap_d is not None:
+                        # ADR 0040: a fault's mtval/mtval2/mtinst come from
+                        # the LSQ's full FaultInfo (the FUPool result lacks
+                        # the faulting VA for store/load translation faults).
+                        # Merge them in so the fault-taken dict writes the
+                        # correct mtval (rv64si-p-dirty's store-page-fault
+                        # handler reads mtval/PTE state). _bundle_fi is only
+                        # defined when bundle.fault_detect — guard with
+                        # getattr/bound-flag.
+                        _bfi = None
+                        if bundle.fault_detect:
+                            _bfi = getattr(bundle, "fault_info", None)
+                        if _bfi is not None and _bfi.fault_valid:
+                            if _bfi.fault_addr != 0:
+                                _trap_d.setdefault(0x343, _bfi.fault_addr)
+                            if _bfi.fault_addr2 != 0:
+                                _trap_d.setdefault(0x34B, _bfi.fault_addr2)
+                            if _bfi.fault_inst != 0:
+                                _trap_d.setdefault(0x34A, _bfi.fault_inst)
+                    _rob_update.wb_rob_update_trap_updates[_wb_slot] = _trap_d
                     # Populate dest_reg + result arrays for the slot
                     for d in range(s.cfg_max_dest_regs):
                         if d < bundle.dest_count:

@@ -581,10 +581,20 @@ class TAGECL(Component):
             s.chkpt_release_head(tid)
 
     def _do_squash_to(s, req):
-        """Bulk squash: restore GHR and path_hist from checkpoint (writes to _next_*)."""
+        """Bulk squash: restore GHR and path_hist from checkpoint (writes to _next_*).
+
+        P3 INVALID-idx edge (plan-set 2026-08-21, user-grilled): bb_idx == -1
+        means the hist anchor recorded INVALID — the checkpoint SM was EMPTY
+        when the anchor was allocated. Any checkpoints present now are all
+        younger than the anchor → truncate the WHOLE SM via clear(tid)
+        (pending op, applied in the StorageManager @update_ff). NEVER a no-op.
+        """
         tid = req.cPred_squash_to_tid
         bb_idx = req.cPred_squash_to_bb_idx
-        if bb_idx < 0 or bb_idx >= s.chkpt_depth():
+        if bb_idx < 0:
+            s.chkpt.clear(tid)
+            return
+        if bb_idx >= s.chkpt_depth():
             return
         entry = s.chkpt_get_by_index(bb_idx)
         if entry.valid:

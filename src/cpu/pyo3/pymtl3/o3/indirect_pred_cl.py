@@ -567,10 +567,19 @@ class SimpleIndirectPredictorCL(Component):
         """Bulk squash: restore GHR+path_hist from checkpoint, invalidate from bb_idx to tail.
 
         Spec reference: Frontend Block Spec Section 3.5.2.
+
+        P3 INVALID-idx edge (plan-set 2026-08-21, user-grilled): bb_idx == -1
+        means the hist anchor recorded INVALID — the checkpoint SM was EMPTY
+        when the anchor was allocated. Any checkpoints present now are all
+        younger than the anchor → truncate the WHOLE SM via clear(tid)
+        (pending op, applied in the StorageManager @update_ff). NEVER a no-op.
         """
         tid = req.iPred_squash_to_tid
         bb_idx = req.iPred_squash_to_bb_idx
-        if bb_idx < 0 or bb_idx >= s.ckpt_depth():
+        if bb_idx < 0:
+            s.ckpt_sram.clear(tid)
+            return None
+        if bb_idx >= s.ckpt_depth():
             return
         ckpt = s.ckpt_get_by_index(bb_idx)
         if ckpt.valid:

@@ -80,7 +80,9 @@ class O3Params:
     FreeInProgressBufDepth = 384
     LoadPorts = 4
     StorePorts = 2
-    DTLBPorts = 1  # ADR 0019: va_probe port count (matches DTLB; spec §7 default)
+    DTLBPorts = (
+        1  # ADR 0019: va_probe port count (matches DTLB; spec §7 default)
+    )
     # GAP-R3-4 (deferred): ResponseBufferDepth — D-Cache response FIFO depth.
     # Default 1 matches single-entry direct-forward pattern. For LoadPorts>1,
     # convert to multi-entry FIFO with dcache_resp_stall CallerIfcCL.
@@ -97,13 +99,13 @@ class O3Params:
 
     # --- MemDepUnit parameters (MemDepUnit_Block_Spec §7) ---
     SSITSize = 1024  # SSIT entries (power of 2)
-    SSITAssoc = 1    # direct-mapped (default)
+    SSITAssoc = 1  # direct-mapped (default)
     LFSTSize = 1024  # LFST entries; determines SSID space
     store_set_clear_period = 250000  # memory ops before global predictor clear
     MDU_EntryPoolSize = 64  # MemDepEntry pool slots (>= IQSize)
-    MaxMemDependents = 8    # max dependents per producer
-    MDU_SquashWidth = 8     # entries squashed per cycle
-    StallTimeout = 0        # 0 = disable force-wake (rely on LSQ)
+    MaxMemDependents = 8  # max dependents per producer
+    MDU_SquashWidth = 8  # entries squashed per cycle
+    StallTimeout = 0  # 0 = disable force-wake (rely on LSQ)
 
     # --- BPU Configuration (Spec Section 8.1) ---
     # ISA: RISC-V 64-bit, fixed 4-byte instructions
@@ -163,7 +165,9 @@ class O3Params:
 
     # --- O3 Control Subsystem Parameters (ROB_Block_Spec Section 7, Commit_Block_Spec Section 7) ---
     commitWidth = 8  # Max instructions retired per cycle per thread
-    CommitPolicy = "RoundRobin"  # SMT commit arbitration: RoundRobin or OldestReady
+    CommitPolicy = (
+        "RoundRobin"  # SMT commit arbitration: RoundRobin or OldestReady
+    )
     robPolicy = "Dynamic"  # ROB SMT sharing: Dynamic, Partitioned, Threshold
     smtROBThreshold = 0  # Per-thread cap for Threshold policy
     trapLatency = 1  # Cycles from trap event to squash initiation
@@ -186,7 +190,9 @@ class O3Params:
     # Per-class data widths (Spec §7, §3.1)
     IntDataWidth = 64  # Integer register data width (RegVal)
     FltDataWidth = 64  # Float register data width (RegVal)
-    VecDataWidth = 128  # Vector register data width (CL-abstracted single-cycle wide)
+    VecDataWidth = (
+        128  # Vector register data width (CL-abstracted single-cycle wide)
+    )
     VecElemDataWidth = 64  # Vector-element data width (RegVal)
     VecPredDataWidth = 64  # Predicate register data width (CL-abstracted)
     MatDataWidth = 128  # Matrix register data width (CL-abstracted)
@@ -345,10 +351,14 @@ class O3Params:
 
     # --- OpClass constants (matching pyisa decoder output) ---
     # These are the opClass strings set on generated Instruction subclasses.
-    OpClass_NoOp = "No_OpClass"           # NOPs, system instructions
-    OpClass_IntAlu = "IntAluOp"           # Int ALU (decoder)
-    OpClass_CondBranch = "CondBranchOp"   # Conditional branches (BEQ/BNE/...) ADR 0031
-    OpClass_DirectBranch = "DirectBranchOp"  # Direct jumps (JAL/JALR/...) ADR 0031
+    OpClass_NoOp = "No_OpClass"  # NOPs, system instructions
+    OpClass_IntAlu = "IntAluOp"  # Int ALU (decoder)
+    OpClass_CondBranch = (
+        "CondBranchOp"  # Conditional branches (BEQ/BNE/...) ADR 0031
+    )
+    OpClass_DirectBranch = (
+        "DirectBranchOp"  # Direct jumps (JAL/JALR/...) ADR 0031
+    )
     OpClass_IntMult = "IntMultOp"
     OpClass_IntDiv = "IntDivOp"
     OpClass_FloatAdd = "FloatAddOp"
@@ -375,8 +385,14 @@ class O3Params:
     OpClass_MemWrite = "MemWriteOp"
     OpClass_FloatMemRead = "FloatMemReadOp"
     OpClass_FloatMemWrite = "FloatMemWriteOp"
-    OpClass_SimdAdd = "SimdAddOp"         # Vector ops (decoder uses SimdAddOp)
-    OpClass_IprAccess = "IprAccessOp"     # ECALL/EBREAK/CSRRW/WFI (pyisa decoder)
+    OpClass_SimdAdd = "SimdAddOp"  # Vector ops (decoder uses SimdAddOp)
+    OpClass_IprAccess = "IprAccessOp"  # ECALL/EBREAK/CSRRW/WFI (pyisa decoder)
+    # ADR 0040: SYSTEM_PRIV (SRET/MRET/MNRET) is re-routed from the Int
+    # cluster IntALU to the dedicated CSR SFU in the Branch cluster. The
+    # decoder emits IntAluOp for these (decoder.py:9241/9280/9284), so the
+    # routing change is keyed on the instruction CATEGORY (SYSTEM_PRIV),
+    # applied in get_cluster_for_opclass below.
+    OpClass_SYSTEM_PRIV_ROUTE = "SYSTEM_PRIV"  # category-based route marker
 
     # --- opClass → cluster mapping (Spec §6) ---
     # Returns the cluster ID for a given opClass string.
@@ -388,11 +404,14 @@ class O3Params:
         Returns -1 for No_OpClass (no FU needed).
         """
         if op_class in (
-            cls.OpClass_IntAlu, cls.OpClass_IntMult, cls.OpClass_IntDiv,
+            cls.OpClass_IntAlu,
+            cls.OpClass_IntMult,
+            cls.OpClass_IntDiv,
         ):
             return cls.Cluster_Int
         if op_class in (
-            cls.OpClass_CondBranch, cls.OpClass_DirectBranch,
+            cls.OpClass_CondBranch,
+            cls.OpClass_DirectBranch,
             cls.OpClass_IprAccess,
         ):
             # ADR 0031: branches and jumps have their own opClass and
@@ -401,20 +420,34 @@ class O3Params:
             # Branch cluster — these are non-speculative system ops
             # that wait for commit head before executing.
             return cls.Cluster_Branch
+        if op_class == cls.OpClass_SYSTEM_PRIV_ROUTE:
+            # ADR 0040: SYSTEM_PRIV (SRET/MRET/MNRET) — the decoder emits
+            # IntAluOp for these (isa_header.py Sret/Mret/Mnret opClass =
+            # "IntAluOp"), so the caller (Dispatch/Decode) resolves the
+            # CATEGORY to this marker BEFORE calling get_cluster_for_opclass
+            # when the instruction's category is SYSTEM_PRIV. Routes to the
+            # Branch cluster's dedicated CSR SFU (removes the latent config
+            # inconsistency of BranchFU claiming IntAluOp — SRET/MRET no
+            # longer execute on IntALU).
+            return cls.Cluster_Branch
         if op_class in (
-            cls.OpClass_FloatAdd, cls.OpClass_FloatCmp, cls.OpClass_FloatCvt,
-            cls.OpClass_FloatDiv, cls.OpClass_FloatMult,
-            cls.OpClass_FloatMultAcc, cls.OpClass_FloatSqrt,
+            cls.OpClass_FloatAdd,
+            cls.OpClass_FloatCmp,
+            cls.OpClass_FloatCvt,
+            cls.OpClass_FloatDiv,
+            cls.OpClass_FloatMult,
+            cls.OpClass_FloatMultAcc,
+            cls.OpClass_FloatSqrt,
             cls.OpClass_FloatMisc,
         ):
             return cls.Cluster_Float
-        if op_class in (
-            cls.OpClass_SimdAdd,
-        ):
+        if op_class in (cls.OpClass_SimdAdd,):
             return cls.Cluster_Vector
         if op_class in (
-            cls.OpClass_MemRead, cls.OpClass_MemWrite,
-            cls.OpClass_FloatMemRead, cls.OpClass_FloatMemWrite,
+            cls.OpClass_MemRead,
+            cls.OpClass_MemWrite,
+            cls.OpClass_FloatMemRead,
+            cls.OpClass_FloatMemWrite,
         ):
             return cls.Cluster_Mem
         # LSU_* categories (pyisa decoder output for LW/SW/FLW/FSW per
@@ -424,14 +457,33 @@ class O3Params:
         # Backward compatibility: pyisa category strings used by test harness.
         # These are NOT gem5-standard opClass values but are used in gray-box
         # tests to exercise cluster-specific routing.  Map by prefix.
-        if op_class.startswith("INT_ALU") or op_class.startswith("CSR_") or \
-           op_class.startswith("SYSTEM_VSETVL") or op_class.startswith("SYSTEM_FENCE") or \
-           op_class.startswith("ZCMP_") or op_class in ("LUI", "AUIPC"):
+        # ADR 0040: CSR_* categories and SYSTEM_FENCE_I route to the Branch
+        # cluster (the CSR SFU accepts them); SYSTEM_FENCE (plain fence) and
+        # SYSTEM_VSETVL stay on the Int cluster (no CSR access needed).
+        # ORDER MATTERS: SYSTEM_FENCE_I must be checked before the
+        # SYSTEM_FENCE prefix (fence.i's category starts with "SYSTEM_FENCE").
+        if op_class.startswith("SYSTEM_FENCE_I"):
+            # ADR 0040: fence.i executes on the dedicated CSR SFU.
+            return cls.Cluster_Branch
+        if (
+            op_class.startswith("INT_ALU")
+            or op_class.startswith("SYSTEM_VSETVL")
+            or op_class.startswith("SYSTEM_FENCE")
+            or op_class.startswith("ZCMP_")
+            or op_class in ("LUI", "AUIPC")
+        ):
             return cls.Cluster_Int
+        if op_class.startswith("CSR_"):
+            # ADR 0040: CSR instructions execute on the dedicated CSR SFU
+            # (Branch cluster).
+            return cls.Cluster_Branch
         if op_class.startswith("FPU_"):
             return cls.Cluster_Float
-        if op_class.startswith("BRANCH") or op_class.startswith("JAL") or \
-           op_class.startswith("SYSTEM_PRIV"):
+        if (
+            op_class.startswith("BRANCH")
+            or op_class.startswith("JAL")
+            or op_class.startswith("SYSTEM_PRIV")
+        ):
             return cls.Cluster_Branch
         if op_class.startswith("VEC_"):
             return cls.Cluster_Vector
@@ -462,9 +514,9 @@ class O3Params:
             11: cls.OpClass_FloatMemWrite,
             12: cls.OpClass_MemRead,
             13: cls.OpClass_MemWrite,
-            14: cls.OpClass_CondBranch,     # ADR 0031
-            15: cls.OpClass_DirectBranch,   # ADR 0031
-            16: cls.OpClass_IprAccess,      # ECALL/EBREAK/CSRRW/WFI
+            14: cls.OpClass_CondBranch,  # ADR 0031
+            15: cls.OpClass_DirectBranch,  # ADR 0031
+            16: cls.OpClass_IprAccess,  # ECALL/EBREAK/CSRRW/WFI
             18: cls.OpClass_SimdAdd,
         }
         return _MAP.get(op_class_int, cls.OpClass_NoOp)
@@ -485,18 +537,34 @@ class O3Params:
     # Int cluster FUs (Spec §6: IntALU, IntMult, IntDiv)
     FU_Int = [
         # (name, opClasses, opLatency, pipelined, count)
-        ("IntALU",   [OpClass_IntAlu],                         1, True,  4),  # 4 IntALUs
-        ("IntMult",  [OpClass_IntMult],                        3, True,  1),  # 1 IntMult
-        ("IntDiv",   [OpClass_IntDiv],                        20, False, 1),  # 1 IntDiv (non-pipelined in real HW)
+        ("IntALU", [OpClass_IntAlu], 1, True, 4),  # 4 IntALUs
+        ("IntMult", [OpClass_IntMult], 3, True, 1),  # 1 IntMult
+        (
+            "IntDiv",
+            [OpClass_IntDiv],
+            20,
+            False,
+            1,
+        ),  # 1 IntDiv (non-pipelined in real HW)
     ]
     NumFUs_Int = sum(fu[4] for fu in FU_Int)  # 6
 
     # Float cluster FUs (Spec §6: FPMult, FPAdd, FPDiv)
     FU_Float = [
-        ("FPAdd",    [OpClass_FloatAdd, OpClass_FloatCmp,
-                      OpClass_FloatCvt, OpClass_FloatMisc],    4, True,  2),
-        ("FPMult",   [OpClass_FloatMult, OpClass_FloatMultAcc], 4, True,  1),
-        ("FPDiv",    [OpClass_FloatDiv, OpClass_FloatSqrt],   12, False, 1),
+        (
+            "FPAdd",
+            [
+                OpClass_FloatAdd,
+                OpClass_FloatCmp,
+                OpClass_FloatCvt,
+                OpClass_FloatMisc,
+            ],
+            4,
+            True,
+            2,
+        ),
+        ("FPMult", [OpClass_FloatMult, OpClass_FloatMultAcc], 4, True, 1),
+        ("FPDiv", [OpClass_FloatDiv, OpClass_FloatSqrt], 12, False, 1),
     ]
     NumFUs_Float = sum(fu[4] for fu in FU_Float)  # 4
 
@@ -505,18 +573,47 @@ class O3Params:
     # DirectBranchOp) and route to the Branch cluster with dedicated FUs.
     # IprAccessOp (ECALL/EBREAK/CSRRW/WFI) routes to Branch cluster —
     # these are non-speculative system ops that wait for commit head.
-    # IntAluOp is also supported for SYSTEM_PRIV instructions (SRET/MRET).
+    # ADR 0040: the dedicated CSR SFU (1 instance, latency 1) is the ONLY
+    # FU that accesses the general CSR space. It accepts IprAccessOp
+    # (ECALL/EBREAK/CSRRW/CSRRS/CSRRC + imm + WFI), SYSTEM_PRIV
+    # (SRET/MRET/MNRET — re-routed from the Int cluster; marker
+    # OpClass_SYSTEM_PRIV_ROUTE), SYSTEM_FENCE_I (fence.i) and the
+    # CSR_* pyisa categories. The old IntAluOp config-fallback on
+    # BranchFU is removed (nothing routes IntAluOp there anymore —
+    # SYSTEM_PRIV now routes by category marker, eliminating the latent
+    # inconsistency the ADR called out).
     FU_Branch = [
-        ("BranchFU", [OpClass_CondBranch, OpClass_DirectBranch,
-                      OpClass_IntAlu, OpClass_IprAccess],
-         1, True, 2),  # 2 BranchFUs (was 0)
+        (
+            "BranchFU",
+            [OpClass_CondBranch, OpClass_DirectBranch, OpClass_IprAccess],
+            1,
+            True,
+            2,
+        ),  # 2 BranchFUs (was 0)
+        (
+            "CsrSFU",
+            [
+                OpClass_IprAccess,
+                OpClass_SYSTEM_PRIV_ROUTE,
+                "SYSTEM_FENCE_I",
+                "CSR_CSRRW",
+                "CSR_CSRRS",
+                "CSR_CSRRC",
+                "CSR_CSRRWI",
+                "CSR_CSRRSI",
+                "CSR_CSRRCI",
+            ],
+            1,
+            True,
+            1,
+        ),  # ADR 0040: dedicated CSR SFU (1 instance)
     ]
-    NumFUs_Branch = sum(fu[4] for fu in FU_Branch)  # 2
+    NumFUs_Branch = sum(fu[4] for fu in FU_Branch)  # 3
 
     # Vector cluster FUs (Spec §6: VecALU, VecMult)
     FU_Vector = [
-        ("VecALU",   [OpClass_SimdAdd], 1, True, 2),
-        ("VecMult",  [OpClass_SimdAdd], 4, True, 1),  # placeholder opClass
+        ("VecALU", [OpClass_SimdAdd], 1, True, 2),
+        ("VecMult", [OpClass_SimdAdd], 4, True, 1),  # placeholder opClass
     ]
     NumFUs_Vector = sum(fu[4] for fu in FU_Vector)  # 3
 
@@ -525,19 +622,37 @@ class O3Params:
     # LSU_INT_LOAD/LSU_INT_STORE/LSU_FLOAT_LOAD/LSU_FLOAT_STORE are the
     # pyisa-decoded categories for LW/SW/FLW/FSW (per phase_executor.py).
     FU_Mem = [
-        ("AddressCalcFU", [OpClass_MemRead, OpClass_MemWrite,
-                           OpClass_FloatMemRead, OpClass_FloatMemWrite,
-                           "LSU_INT_LOAD", "LSU_INT_STORE",
-                           "LSU_FLOAT_LOAD", "LSU_FLOAT_STORE"], 1, True, 2),
+        (
+            "AddressCalcFU",
+            [
+                OpClass_MemRead,
+                OpClass_MemWrite,
+                OpClass_FloatMemRead,
+                OpClass_FloatMemWrite,
+                "LSU_INT_LOAD",
+                "LSU_INT_STORE",
+                "LSU_FLOAT_LOAD",
+                "LSU_FLOAT_STORE",
+            ],
+            1,
+            True,
+            2,
+        ),
     ]
     NumFUs_Mem = sum(fu[4] for fu in FU_Mem)  # 2
 
     # Per-cluster FU count list (indexed by cluster ID)
-    NumFUs_PerCluster = [NumFUs_Int, NumFUs_Float, NumFUs_Branch,
-                         NumFUs_Vector, NumFUs_Mem]
+    NumFUs_PerCluster = [
+        NumFUs_Int,
+        NumFUs_Float,
+        NumFUs_Branch,
+        NumFUs_Vector,
+        NumFUs_Mem,
+    ]
 
     # --- Width parameters (Spec §7) ---
     import math
+
     MaxNumFUs_PerCluster = max(NumFUs_PerCluster) if NumFUs_PerCluster else 1
     FUIdxWidth = max(1, math.ceil(math.log2(MaxNumFUs_PerCluster + 1)))
     MaxOpLatency = max(
@@ -557,7 +672,9 @@ class O3Params:
     # CompletionWidth_c is advisory (max completions per cycle per cluster).
     CompletionWidth_Int = min(IssueWidth_Int, NumFUs_Int)
     CompletionWidth_Float = min(IssueWidth_Float, NumFUs_Float)
-    CompletionWidth_Branch = min(IssueWidth_Branch, NumFUs_Branch) if NumFUs_Branch > 0 else 0
+    CompletionWidth_Branch = (
+        min(IssueWidth_Branch, NumFUs_Branch) if NumFUs_Branch > 0 else 0
+    )
     CompletionWidth_Vector = min(IssueWidth_Vector, NumFUs_Vector)
     CompletionWidth_Mem = min(IssueWidth_Mem, NumFUs_Mem)
 

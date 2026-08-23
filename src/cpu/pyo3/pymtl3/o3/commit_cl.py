@@ -456,6 +456,15 @@ class CommitCL(Component):
         s.cmt_rmap_req = CallerIfcCL(Type=CommitRenameMapResp)
         s.cmt_fl_req = CallerIfcCL()
         s.cpu_trap = CallerIfcCL()
+        # ADR 0040 FINAL DESIGN (2026-08-21): trap_write — Commit applies
+        # the ROB-head trap/return per-CSR update dict (carried via
+        # FUCompleteBundle.trap_updates → WB → ROB) at the §3.6 fault-taken
+        # point by calling csr_file.trap_write(tid, dict). Wired in
+        # o3_control/o3_core through IEW to CSRFileCL's single-slot
+        # CalleeIfcCL; the CSRFile @update_ff commits it. CalleeIfcCL call
+        # from Commit's @update_once up_commit — no same-cycle RAW, no
+        # cross-cycle U<U (same SAME-CYCLE rule as cpu_trap/cmt_csr_write).
+        s.trap_write = CallerIfcCL(Type=None)
 
         # ADR 0008: 5 LSQ pass-through CallerIfcCL outputs.
         # These fire from up_commit at the appropriate commit-stage transitions
@@ -1323,8 +1332,67 @@ class CommitCL(Component):
                                 # a hardcoded address).  For return-from-trap
                                 # (mret/sret/mnret) the handler returns None
                                 # and Commit uses fault_addr (mepc/sepc).
+                                # ADR 0040 FINAL DESIGN (2026-08-21): BEFORE
+                                # the trap-take, Commit applies the per-CSR
+                                # trap/return update dict carried from the
+                                # ROB head (computed by the FUPool at execute,
+                                # never applied there):
+                                #   - Mechanism 1 (SFU commit update): a
+                                #     return-from-trap (mret/sret/mnret,
+                                #     fault_code==0) restores priv + mstatus
+                                #     from SPP/MPP.
+                                #   - Mechanism 2 (fault-taken update): an
+                                #     exception/fault (fault_code>0) enters
+                                #     M-mode — mcause/mepc/mtval/priv.
+                                # The dict is the FUPool-computed snapshot
+                                # (ReadOperand pre-read at execute), so the
+                                # write is idempotent with the tb handler's
+                                # (no-mutation) exception redirect. A
+                                # squashed/wrong-path faulted instruction
+                                # never reaches this branch — its dict never
+                                # applies (the old execute-time trap_write
+                                # poisoned mepc/mstatus speculatively).
+                                _head_trap_updates = getattr(
+                                    head, "robhi_trap_updates", None
+                                )
+                                if _head_trap_updates:
+                                    # ADR 0040: fill mepc (0x341) from the
+                                    # faulting head PC when the dict lacks it
+                                    # (LSQ-detected store/load faults build
+                                    # their dict in WB without the PC).
+                                    if 0x341 not in _head_trap_updates:
+                                        _head_trap_updates = dict(
+                                            _head_trap_updates
+                                        )
+                                        _head_trap_updates[0x341] = (
+                                            head.robhi_pc & 0xFFFFFFFFFFFFFFFF
+                                        )
+                                    if (
+                                        s.trap_write.rdy.method is not None
+                                        and s.trap_write.rdy()
+                                    ):
+                                        s.trap_write(
+                                            selected_tid, _head_trap_updates
+                                        )
+                                # ADR 0040: a delegated S-mode fault carries
+                                # its redirect PC ("_redirect" special key,
+                                # computed at execute from stvec) so Commit
+                                # redirects correctly WITHOUT the TB (the TB
+                                # cannot see the just-buffered trap_write
+                                # same-cycle, and the old execute-time
+                                # trap_write is gone).
+                                _dict_redirect = None
+                                if _head_trap_updates:
+                                    _dict_redirect = _head_trap_updates.get(
+                                        "_redirect"
+                                    )
                                 _trap_redirect_pc = None
                                 if (
+                                    _dict_redirect is not None
+                                    and head.robhi_fault.fault_code != 0
+                                ):
+                                    _trap_redirect_pc = _dict_redirect
+                                elif (
                                     s.cpu_trap.rdy.method is not None
                                     and s.cpu_trap.rdy()
                                 ):

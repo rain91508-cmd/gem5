@@ -100,6 +100,7 @@ from pymtl3 import (
 )
 
 from .csr_file_cl import (
+    MISCREG_PRV_KEY,
     TRIGGER_TYPE_MCONTROL,
     TRIGGER_TYPE_MCONTROL6,
 )
@@ -799,6 +800,7 @@ class FUPoolCL(Component):
                             branch_taken=False,
                             new_csr_val=0,
                             trap_detect=False,
+                            trap_type=0,
                             trap_cause=0,
                             flags=0,
                         )
@@ -913,6 +915,214 @@ class FUPoolCL(Component):
                                 result.fault_type = (
                                     RiscvISA.FAULT_TYPE_ILLEGAL_INSTRUCTION
                                 )
+
+                    # =========================================================
+                    # ADR 0040: CSR SFU — trap/return state update.
+                    # The dedicated CSR SFU owns the architectural
+                    # trap/return update (priv + mstatus + trap CSRs) for
+                    # SYSTEM_PRIV instructions, mirroring pyisa
+                    # runtime.py do_mret/do_sret (lines 1671-1741) EXACTLY:
+                    #   - SRET (trap_type==4): SPP bit 8 → priv; mstatus
+                    #     SIE=SPIE, SPIE=1, SPP=0, MPRV clear if leaving S.
+                    #   - MRET (trap_type==3) / MNRET (trap_type==7): MPP
+                    #     bits 12:11 → priv; MIE=MPIE, MPIE=1, MPP=U(0),
+                    #     MPRV clear if leaving M.
+                    #   - Exceptions/faults (fault_detect + fault_code>0,
+                    #     incl. ECALL/EBREAK/WFI): enter M-mode —
+                    #     mcause=fault_code, mepc=pc, mtval=fault_addr,
+                    #     mstatus MPP=current_prv, MPIE=old MIE, MIE=0.
+                    # The fault_detect/fault_type flow to the bundle (and
+                    # hence Commit's trap redirect) is UNCHANGED — Commit
+                    # still performs the squash + redirect. This block ONLY
+                    # applies the state update; it must NOT double-apply for
+                    # normal instructions (no trap_write for benign system
+                    # ops like sfence.vma / fence).
+                    # =========================================================
+                    # ADR 0040 gate: the CSR SFU's trap/return state update
+                    # fires for ANY trap/return instruction — NOT only
+                    # SYSTEM_PRIV-with-fault_detect. The raw compute result
+                    # flags traps in two ways:
+                    #   - fault_detect=True (ecall/ebreak/wfi, IllegalInstFault
+                    #     conversions, operand-dependent faults)
+                    #   - trap_detect=True (mret/sret/mnret set ONLY
+                    #     trap_detect + trap_type, NOT fault_detect — the
+                    #     previous SYSTEM_PRIV-and-fault_detect gate silently
+                    #     skipped return-from-trap, so priv/mstatus were never
+                    #     updated on MRET/SRET: the rv64mi-p-illegal mret
+                    #     never restored MPP/MPIE).
+                    # Illegal/fault results of ANY category (e.g. the c.unimp
+                    # all-zeros pattern that decodes to C_addi4spn and raises
+                    # IllegalInstFault from compute) must also update mcause/
+                    # mepc/mstatus (ADR 0040 §4 — the core owns the trap state
+                    # update for every executed-instruction fault).
+                    _any_trap = getattr(
+                        result, "fault_detect", False
+                    ) or getattr(result, "trap_detect", False)
+                    # ADR 0040 §4 (FINAL DESIGN, user-grilled 2026-08-21):
+                    # Mechanism 1 + Mechanism 2 — the FUPool COMPUTES the
+                    # per-CSR update dict for ANY trap/return instruction
+                    # (SFU-routed mret/sret/mnret/ecall/wfi/CSR_* AND any
+                    # faulted instruction of ANY category — e.g. a
+                    # speculative c.unimp decoding to C_addi4spn that raises
+                    # IllegalInstFault) but NEVER writes CSR state at
+                    # execute. The dict is carried in bundle.trap_updates →
+                    # WB → ROB → ROB head; Commit applies it via
+                    # csr_file.trap_write only when the instruction reaches
+                    # the ROB head. A wrong-path faulted instruction is
+                    # squashed before commit → its dict never applies (the
+                    # old execute-time s.trap_write poisoned mepc/mstatus for
+                    # speculative faults — the rv64mi-p-illegal exit=5 bug).
+                    if _any_trap:
+                        _trap_type = getattr(result, "trap_type", 0)
+                        _trap_fc = getattr(result, "fault_type", 0) or getattr(
+                            result, "trap_cause", 0
+                        )
+                        _is_ret = _trap_type in (3, 4, 7) and _trap_fc == 0
+                        if _is_ret:
+                            # --- Return-from-trap (mret/sret/mnret) ---
+                            # inst.mstatus_pre/mtvec_pre/medeleg_pre were
+                            # pre-read by ReadOperandBaseCL at Execute time
+                            # (same cycle as inst.priv_mode) — the FUPool
+                            # reads THIS snapshot, never the (possibly
+                            # updated) commit-time CSRFile state.
+                            _mst = getattr(req.inst, "mstatus_pre", None)
+                            if _mst is None:
+                                _mst = 0
+                            _mst &= 0xFFFFFFFFFFFFFFFF
+                            if _trap_type == 4:
+                                # SRET: mirror pyisa do_sret lines 1730-1738.
+                                _spp = (_mst >> 8) & 0x1
+                                _new_prv = (
+                                    RiscvISA.PRV_S if _spp else RiscvISA.PRV_U
+                                )
+                                _spie = (_mst >> 5) & 0x1
+                                _new_mst = (_mst & ~(1 << 1)) | (_spie << 1)
+                                _new_mst |= 1 << 5
+                                _new_mst &= ~(1 << 8)
+                                if _new_prv != RiscvISA.PRV_M:
+                                    _new_mst &= ~(1 << 17)
+                                bundle.trap_updates = {
+                                    MISCREG_PRV_KEY: _new_prv,
+                                    0x300: _new_mst,
+                                }
+                            else:
+                                # MRET (3) / MNRET (7): mirror pyisa do_mret
+                                # lines 1691-1700. The model has NO Smrnmi
+                                # mnstatus/mnepc CSRs (0x744/0x745 read 0 and
+                                # are illegal-writes) — MNRET is treated as
+                                # MRET (NMI uses mepc, riscv_isa.py comment).
+                                _mpp = (_mst >> 11) & 0x3
+                                _mpie = (_mst >> 7) & 0x1
+                                _new_mst = (_mst & ~(1 << 3)) | (_mpie << 3)
+                                _new_mst |= 1 << 7
+                                _new_mst &= ~(0x3 << 11)
+                                _new_mst |= RiscvISA.PRV_U << 11
+                                if _mpp != RiscvISA.PRV_M:
+                                    _new_mst &= ~(1 << 17)
+                                bundle.trap_updates = {
+                                    MISCREG_PRV_KEY: _mpp,
+                                    0x300: _new_mst,
+                                }
+                        else:
+                            # --- Exception / fault (ecall/ebreak/wfi/illegal/
+                            #     misaligned-fetch/trigger/translation) ---
+                            # Enter M-mode: mirror the old testbench handler
+                            # (fc>0 branch) — mcause=fault_code (the
+                            # misaligned-fetch sentinel 0x100 is mapped to
+                            # mcause=0 by the handler-equivalent here),
+                            # mepc=pc, mtval=fault_addr, mstatus MPP=current
+                            # prv, MPIE=old MIE, MIE=0.
+                            _cur_prv = getattr(
+                                req.inst, "priv_mode", RiscvISA.PRV_M
+                            )
+                            _fault_addr = getattr(result, "fault_addr", 0) or 0
+                            _mst = getattr(req.inst, "mstatus_pre", 0)
+                            if _mst is None:
+                                _mst = 0
+                            _mst &= 0xFFFFFFFFFFFFFFFF
+                            _mcause = _trap_fc
+                            if _mcause == RiscvISA.FAULT_TYPE_MISALIGNED_FETCH:
+                                _mcause = 0  # sentinel → real mcause 0
+                            _new_mst = (_mst & ~(0x3 << 11)) | (
+                                (_cur_prv & 0x3) << 11
+                            )
+                            _mpie = (_mst >> 3) & 0x1
+                            _new_mst = (_new_mst & ~(1 << 7)) | (_mpie << 7)
+                            _new_mst &= ~(1 << 3)  # MIE = 0
+                            _updates = {
+                                0x342: _mcause & 0xFFFFFFFFFFFFFFFF,
+                                0x341: (
+                                    getattr(req.inst, "pc", 0)
+                                    & 0xFFFFFFFFFFFFFFFF
+                                ),
+                                MISCREG_PRV_KEY: RiscvISA.PRV_M,
+                                0x300: _new_mst,
+                            }
+                            # medeleg delegation (mirrors the old TB handler,
+                            # plan-set Problem 5 facet B): if the exception is
+                            # delegable (medeleg bit for fc set — pre-read at
+                            # Execute as inst.medeleg_pre) and the trap was
+                            # taken from S/U mode (never from M), take it in
+                            # S-mode: scause=fc, sepc=fault_pc,
+                            # sstatus.SPP=current_prv, PRV stays S, redirect
+                            # to stvec. ADR 0040 Mechanism 2 carries this in
+                            # the dict; Commit applies it at the fault-taken
+                            # point. (rv64si-p-dirty runs delegated S-mode
+                            # page faults — without this it wrongly enters
+                            # M-mode.)
+                            _medeleg = getattr(req.inst, "medeleg_pre", 0) or 0
+                            if (
+                                _cur_prv != RiscvISA.PRV_M
+                                and (_medeleg >> _mcause) & 1
+                            ):
+                                _updates[0x142] = _mcause  # scause
+                                _updates[0x141] = (
+                                    getattr(req.inst, "pc", 0)
+                                    & 0xFFFFFFFFFFFFFFFF
+                                )  # sepc
+                                if _fault_addr != 0:
+                                    _updates[0x143] = _fault_addr  # stval
+                                if _mcause in (0x14, 0x15, 0x16, 0x17):
+                                    _updates[0x643] = (
+                                        getattr(result, "fault_addr2", 0) or 0
+                                    )  # htval
+                                    _updates[0x64A] = (
+                                        getattr(result, "fault_inst", 0) or 0
+                                    )  # htinst
+                                # S-mode trap: sstatus.SPP = current_prv,
+                                # PRV stays S (not M).
+                                _updates[MISCREG_PRV_KEY] = RiscvISA.PRV_S
+                                _del_mst = _updates.get(0x300, _new_mst)
+                                _del_mst = (_del_mst & ~(0x3 << 8)) | (
+                                    (_cur_prv & 0x3) << 8
+                                )
+                                _updates[0x300] = _del_mst
+                                # Redirect to stvec (mode-aware). Carried in
+                                # the dict as a special key so Commit can
+                                # redirect WITHOUT the TB (which cannot see
+                                # the just-buffered trap_write same-cycle).
+                                _svec_pre = getattr(
+                                    req.inst, "stvec_pre", 0
+                                ) or getattr(req.inst, "mtvec_pre", 0x80000004)
+                                if _svec_pre & 0x3 == 1:
+                                    _updates["_redirect"] = (
+                                        _svec_pre & ~0x3
+                                    ) + 4 * (_mcause & 0xFFFFFFFFFFFFFFFF)
+                                else:
+                                    _updates["_redirect"] = _svec_pre & ~0x3
+                            else:
+                                if _fault_addr != 0:
+                                    _updates[0x343] = _fault_addr
+                                if _trap_fc in (0x14, 0x15, 0x16, 0x17):
+                                    # Hypervisor two-stage faults: mtval2/
+                                    # mtinst.
+                                    _updates[0x34B] = (
+                                        getattr(result, "fault_addr2", 0) or 0
+                                    )
+                                    _updates[0x34A] = (
+                                        getattr(result, "fault_inst", 0) or 0
+                                    )
+                            bundle.trap_updates = _updates
 
                     # Extract results
                     if _extract_results is not None:
@@ -1622,6 +1832,10 @@ class FUPoolCL(Component):
         #               sb_setReg per §10 squashed-completion special case).
         #               Skipped for LDA (LSQ owns sb_setReg for LDA) and
         #               STA/STD (no dest reg, fu_real_complete fired at issue).
+        # NOTE (ADR 0040 FINAL DESIGN 2026-08-21): the per-CSR trap/return
+        # update is NO LONGER a trap_write CallerIfcCL out of FUPool — the
+        # post-compute block sets bundle.trap_updates (computed, never
+        # applied) and Commit calls csr_file.trap_write at the ROB head.
         # -------------------------------------------------------------------
         s.fu_complete = CallerIfcCL(Type=FUCompleteBundle)
         s.fu_complete_lsq_load = CallerIfcCL(

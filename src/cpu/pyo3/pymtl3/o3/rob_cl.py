@@ -102,6 +102,12 @@ class ROBEntry:
         # by WB's wb_rob_update (mirrors dest_misc_reg_val); Commit writes it
         # to the architectural CSRFile via cmt_csr_write at retirement.
         "dest_fflags_val",
+        # ADR 0040 §4 (FINAL DESIGN 2026-08-21): the per-CSR trap/return
+        # update dict {csr_num: value} computed by the FUPool and carried via
+        # WB's wb_rob_update. Mechanism 1 (SFU commit update) stores it here
+        # for the head; Mechanism 2 (fault-taken update) copies it into the
+        # shared per-thread fault slot (oldest non-squashed faulted entry).
+        "trap_updates",
     )
 
     def __init__(self):
@@ -134,6 +140,7 @@ class ROBEntry:
         self.dest_misc_reg_idx = [0] * P.MaxMiscRegs
         self.dest_misc_reg_val = [0] * P.MaxMiscRegs
         self.dest_fflags_val = 0
+        self.trap_updates = None
 
 
 def _make_entry():
@@ -263,6 +270,18 @@ class ROBCL(Component):
         s._state_ckpt_restore_seqnum = [0] * s._cfg_max_threads
         s._state_rob_entries = _make_entry_list()
         s._state_entries_changed = [False] * s._cfg_max_threads
+        # ADR 0040 §4 (FINAL DESIGN 2026-08-21) — Mechanism 2: one shared
+        # per-thread fault slot holding the OLDEST NON-SQUASHED faulted
+        # entry's info (seqnum + fault + trap_updates). A younger fault
+        # never overwrites the oldest; a squashed faulted entry is skipped
+        # (the next-oldest non-squashed fault survives and re-populates the
+        # slot when its WB update lands). dict per thread:
+        #   {"seqnum": int, "fault": FaultInfo, "trap_updates": dict|None}
+        # seqnum == 0 with fault_valid False = empty slot.
+        s._state_fault_info = [
+            {"seqnum": 0, "fault": FaultInfo(), "trap_updates": None}
+            for _ in range(s._cfg_max_threads)
+        ]
 
         # ------------------------------------------------------------------
         # ADR 0034 §2: SRE (Squash Range Entry) state — lives in the ROB.
@@ -1332,6 +1351,11 @@ class ROBCL(Component):
                 s._state_ckpt_restore_seqnum = [0] * s._cfg_max_threads
                 s._state_rob_entries = _make_entry_list()
                 s._state_entries_changed = [False] * s._cfg_max_threads
+                # ADR 0040 §4: reset the shared per-thread fault slot.
+                s._state_fault_info = [
+                    {"seqnum": 0, "fault": FaultInfo(), "trap_updates": None}
+                    for _ in range(s._cfg_max_threads)
+                ]
                 # ADR 0034 §2: reset SRE state.
                 s._state_sre_list = _make_sre_list()
                 s._state_dispatching_sre_id = [-1] * s._cfg_max_threads
@@ -1561,6 +1585,17 @@ class ROBCL(Component):
                             # them now) from entries squashed by an earlier
                             # squash (squash_seq != SQ, already freed, skip).
                             entry.squash_seq = s._state_squashed_seqnum[tid]
+                        # ADR 0040 §4 (FINAL DESIGN 2026-08-21) — Mechanism 2:
+                        # a squashed faulted entry releases the shared
+                        # per-thread fault slot (if it holds it). The
+                        # next-oldest non-squashed faulted entry re-populates
+                        # the slot when its WB update lands, or the head read
+                        # sees no fault (its dict never applies — wrong path).
+                        _slot = s._state_fault_info[tid]
+                        if _slot["seqnum"] == entry.seqnum:
+                            _slot["seqnum"] = 0
+                            _slot["fault"] = FaultInfo()
+                            _slot["trap_updates"] = None
                         # ADR 0034 §2: mark squashed entries can_commit=True
                         # so they retire normally (advancing head). The SRE
                         # recycles to IDLE when committed_seqnum passes
@@ -1616,6 +1651,60 @@ class ROBCL(Component):
                                         if wb.wb_rob_update_set_can_commit[i]:
                                             entry.can_commit = True
                                         entry.fault = wb.wb_rob_update_fault[i]
+                                        # ADR 0040 §4 (FINAL DESIGN
+                                        # 2026-08-21): carry the per-CSR
+                                        # trap/return update dict. Stored on
+                                        # the entry (Mechanism 1 — SFU commit
+                                        # update for mret/sret/ecall/wfi) and
+                                        # merged into the shared per-thread
+                                        # fault slot when this entry is the
+                                        # OLDEST non-squashed faulted entry
+                                        # (Mechanism 2 — the TAKE decision
+                                        # uses the slot, so a wrong-path
+                                        # younger fault can never overwrite
+                                        # the oldest; a squashed faulted
+                                        # entry is skipped and its dict never
+                                        # applies).
+                                        _tupd = (
+                                            wb.wb_rob_update_trap_updates[i]
+                                            if i
+                                            < len(
+                                                wb.wb_rob_update_trap_updates
+                                            )
+                                            else None
+                                        )
+                                        entry.trap_updates = (
+                                            dict(_tupd) if _tupd else None
+                                        )
+                                        _fi = wb.wb_rob_update_fault[i]
+                                        if _fi.fault_valid:
+                                            _slot = s._state_fault_info[
+                                                entry.tid
+                                            ]
+                                            _slot_seq = _slot["seqnum"]
+                                            _slot_fault = _slot["fault"]
+                                            # Update iff slot empty OR this
+                                            # entry is strictly older. The
+                                            # entry is NOT squashed here (the
+                                            # outer guard) — squashed entries
+                                            # never reach this point.
+                                            if (
+                                                not _slot_fault.fault_valid
+                                                or target_seq < _slot_seq
+                                            ):
+                                                _slot["seqnum"] = target_seq
+                                                _slot["fault"] = FaultInfo(
+                                                    fault_valid=True,
+                                                    fault_code=_fi.fault_code,
+                                                    fault_addr=_fi.fault_addr,
+                                                    fault_addr2=_fi.fault_addr2,
+                                                    fault_inst=_fi.fault_inst,
+                                                )
+                                                _slot["trap_updates"] = (
+                                                    dict(_tupd)
+                                                    if _tupd
+                                                    else None
+                                                )
                                         for misc_i in range(
                                             s._cfg_max_misc_regs
                                         ):
@@ -1762,6 +1851,20 @@ class ROBCL(Component):
                         # silently discarding them with no commit accounting.
                         if retire_req.squashed_only and not entry.is_squashed:
                             break
+                        # ADR 0040 §4 (FINAL DESIGN 2026-08-21) — Mechanism 2:
+                        # a retired (committed) faulted entry releases the
+                        # shared per-thread fault slot (if it holds it), so
+                        # the next-oldest non-squashed faulted entry's WB
+                        # update can re-populate the slot (its fault becomes
+                        # the one Commit should take when it reaches the
+                        # head). Without this, the slot would point at an
+                        # already-retired seqnum forever, re-trapping the
+                        # retired head.
+                        _slot = s._state_fault_info[rtid]
+                        if _slot["seqnum"] == entry.seqnum:
+                            _slot["seqnum"] = 0
+                            _slot["fault"] = FaultInfo()
+                            _slot["trap_updates"] = None
                         if max_e > 0:
                             rhead = (rhead + 1) % max_e
                         rcount -= 1
@@ -1997,6 +2100,21 @@ class ROBCL(Component):
             head_inst.robhi_phys_dest_reg[d] = entry.phys_dest_reg[d]
             head_inst.robhi_allocated_new[d] = entry.allocated_new[d]
         head_inst.robhi_fault = entry.fault
+        # ADR 0040 §4 (FINAL DESIGN 2026-08-21) — Mechanism 2: the TAKE
+        # decision uses the shared per-thread fault slot (the OLDEST
+        # NON-SQUASHED faulted entry). When the head IS the slot's entry,
+        # forward the slot's fault + trap_updates so Commit takes it with
+        # the correct per-CSR update dict. When the head is a different
+        # (older, benign) instruction, use its own entry fault/trap_updates
+        # (Mechanism 1 SFU commit update for a normal-committing
+        # mret/sret/ecall/wfi) — the slot's fault belongs to a younger
+        # instruction and must not be taken yet.
+        _slot = s._state_fault_info[entry.tid]
+        if _slot["fault"].fault_valid and _slot["seqnum"] == entry.seqnum:
+            head_inst.robhi_fault = _slot["fault"]
+            head_inst.robhi_trap_updates = _slot["trap_updates"]
+        else:
+            head_inst.robhi_trap_updates = entry.trap_updates
         head_inst.robhi_is_store = entry.is_store
         # COMMIT-S1/S3: copy dedicated flags to ROBHeadInst
         head_inst.robhi_strictly_ordered = entry.strictly_ordered
@@ -2068,6 +2186,11 @@ class ROBCL(Component):
         entry.is_executed = set_executed
         entry.can_commit = set_can_commit
         entry.fault = FaultInfo()
+        # ADR 0040 §4: a freshly-inserted entry has no per-CSR trap/return
+        # update dict yet (WB provides it at completion). Cleared so a
+        # recycled ROB slot never inherits a stale dict from the previous
+        # occupant.
+        entry.trap_updates = None
         # DECISION 1 (2026-08-13): a fetch translation fault (fd_inst_fault
         # routed through decode → rename as ri_inst_fault) is known at ROB
         # insert — there is nothing to execute (the instruction never

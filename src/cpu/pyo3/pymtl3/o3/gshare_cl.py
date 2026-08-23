@@ -260,6 +260,14 @@ class GshareCL(Component):
 
             StorageManager operations are buffered NOW during combinational
             phase.  Checkpoint data is saved for @update_ff use.
+
+            P3 INVALID-idx edge (plan-set 2026-08-21, user-grilled): bb_idx
+            == -1 means the hist anchor recorded INVALID — the checkpoint SM
+            was EMPTY when the anchor was allocated. Any checkpoints present
+            now are all younger than the anchor → truncate the WHOLE SM via
+            clear(tid) (pending op, applied in the StorageManager @update_ff).
+            NEVER a no-op: a no-op would re-leak the younger checkpoints
+            (P3 root cause).
             """
             if req.cPred_squash_to_valid:
                 bb_idx = req.cPred_squash_to_bb_idx
@@ -270,7 +278,9 @@ class GshareCL(Component):
                     f"(max={len(s._pending_squash_to_valid)})"
                 )
 
-                if 0 <= bb_idx < s.chkpt_depth():
+                if bb_idx < 0:
+                    s.chkpt.clear(tid)
+                elif 0 <= bb_idx < s.chkpt_depth():
                     entry = s.chkpt_get_by_index(bb_idx)
 
                     if req.cPred_squash_to_clone:

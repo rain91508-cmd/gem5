@@ -229,7 +229,16 @@ class BimodalCL(Component):
             if req.cPred_squash_to_valid:
                 # Buffer squash_to on StorageManager NOW (combinational)
                 bb_idx = req.cPred_squash_to_bb_idx
-                if 0 <= bb_idx < s.chkpt_depth():
+                #
+                # P3 INVALID-idx edge (plan-set 2026-08-21, user-grilled):
+                # bb_idx == -1 means the hist anchor recorded INVALID — the
+                # checkpoint SM was EMPTY when the anchor was allocated. Any
+                # checkpoints present now are all younger than the anchor →
+                # truncate the WHOLE SM via clear(tid) (pending op, applied in
+                # the StorageManager @update_ff). NEVER a no-op.
+                if bb_idx < 0:
+                    s.chkpt.clear(req.cPred_squash_to_tid)
+                elif 0 <= bb_idx < s.chkpt_depth():
                     s.chkpt_squash_to(req.cPred_squash_to_tid, bb_idx)
                 assert s._pending_squash_to_count < len(
                     s._pending_squash_to_req

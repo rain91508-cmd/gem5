@@ -191,6 +191,14 @@ class FUCompleteBundle:
     # translate_result fault descriptor; FUPool leaves it empty and WriteBack
     # falls back to fault_type/actual_target for non-memory faults.
     fault_info: "FaultInfo" = field(default_factory=FaultInfo)
+    # ADR 0040: the CSR SFU's trap/return redirect PC. For exceptions
+    # (ECALL/EBREAK/illegal) this is the mode-aware trap vector target
+    # (mtvec/stvec base + 4*cause for vectored mode); for return-from-trap
+    # (MRET/SRET/MNRET) it is 0 — Commit redirects to the ROB FaultInfo's
+    # fault_addr (mepc/sepc) instead. WriteBack forwards it into the ROB
+    # FaultInfo.fault_addr for the exception case so Commit's existing
+    # trap redirect (mtvec) works without a CSR read at Commit.
+    trap_redirect: int = 0
     # ADR 0030: Mem micro-op routing info for FUPool->LSQ direct eff_addr.
     # Copied from FUOperandReq by FUPool at compute-latch time. Used by
     # up_fire_completions to fire fu_complete_lsq_load/store.
@@ -203,6 +211,16 @@ class FUCompleteBundle:
     # them into CSRFile fcsr.fflags (CSR 0x001). Top-level (not on WBInfo)
     # because it is a COMPUTE result, unlike WBInfo's dispatch-time metadata.
     fp_flags: int = 0
+    # ADR 0040 §4 (FINAL DESIGN, user-grilled 2026-08-21): the per-CSR
+    # trap/return update dict {csr_num: value, ...} computed by the FUPool
+    # at EXECUTE time (mirroring pyisa do_mret/do_sret/do_ecall) but NEVER
+    # applied there. Carried FUPool → WB → ROB, and applied by Commit at
+    # the ROB head via csr_file.trap_write(tid, dict) — Mechanism 1 (SFU
+    # commit update: priv/mstatus for mret/sret/mnret; mcause/mepc for
+    # ecall/wfi) and Mechanism 2 (fault-taken update: mcause/mepc/mtval/
+    # priv for ANY faulted instruction, incl. a wrong-path c.unimp whose
+    # fault is only taken if it survives to the head). None = no update.
+    trap_updates: dict = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -228,6 +246,9 @@ class FUCompleteBundle:
             "wbinfo": self.wbinfo.to_dict(),
             "fp_flags": int(self.fp_flags),
             "fault_info": self.fault_info.to_dict(),
+            "trap_updates": (
+                dict(self.trap_updates) if self.trap_updates else None
+            ),
         }
 
     @classmethod
@@ -256,6 +277,9 @@ class FUCompleteBundle:
             wbinfo=WBInfo.from_dict(d.get("wbinfo", {})),
             fp_flags=d.get("fp_flags", 0),
             fault_info=FaultInfo.from_dict(d.get("fault_info", {})),
+            trap_updates=(
+                dict(d["trap_updates"]) if d.get("trap_updates") else None
+            ),
         )
 
 

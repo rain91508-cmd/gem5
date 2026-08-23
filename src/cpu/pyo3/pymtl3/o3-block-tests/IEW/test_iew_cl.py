@@ -2049,21 +2049,23 @@ class TestBranchClusterWiring:
         ), "ro_branch.rf_read //= phys_reg_file.read_reg_branch not wired"
 
     def test_branch_cluster_has_dedicated_fus(self):
-        """ADR 0031: FU_Branch has 2 FUs for branch/jump instructions.
+        """ADR 0031 + ADR 0040: FU_Branch has 3 FUs (2 BranchFU + 1 CSR SFU).
 
         The pyisa decoder emits CondBranchOp for BEQ/BNE/etc and
-        DirectBranchOp for JAL/JALR/etc. IntAluOp also supported for
-        SYSTEM_PRIV instructions (SRET/ECALL).
+        DirectBranchOp for JAL/JALR/etc. IprAccessOp (ECALL/EBREAK/CSRRW/WFI)
+        and SYSTEM_PRIV (SRET/MRET) route to the Branch cluster's dedicated
+        CSR SFU (ADR 0040) — 2 BranchFUs for branches/jumps + 1 CsrSFU.
         """
-        # FU_Branch config: count=2 -> 2 BranchFU instances
-        assert P.NumFUs_Branch == 2, (
-            f"Expected 2 branch FUs (ADR 0031), " f"got {P.NumFUs_Branch}"
+        # FU_Branch config: 2 BranchFU + 1 CsrSFU = 3
+        assert P.NumFUs_Branch == 3, (
+            f"Expected 3 branch FUs (ADR 0031 + ADR 0040 CSR SFU), "
+            f"got {P.NumFUs_Branch}"
         )
 
-        # Verify IEW's FUPool has 2 branch FUs configured
+        # Verify IEW's FUPool has 3 branch FUs configured
         dut = make_iew()
-        assert dut.fu_pool.cfg_num_fus_branch == 2, (
-            f"FUPool branch FU count: expected 2, got "
+        assert dut.fu_pool.cfg_num_fus_branch == 3, (
+            f"FUPool branch FU count: expected 3, got "
             f"{dut.fu_pool.cfg_num_fus_branch}"
         )
 

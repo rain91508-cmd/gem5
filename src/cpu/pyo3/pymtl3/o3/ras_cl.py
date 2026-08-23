@@ -393,7 +393,16 @@ class RASCL(Component):
                 bb_idx = req.ras_squash_to_bb_idx
 
                 # Read checkpoint data NOW (combinational) and save for @update_ff
-                if 0 <= bb_idx < s.ckpt_depth():
+                #
+                # P3 INVALID-idx edge (plan-set 2026-08-21, user-grilled):
+                # bb_idx == -1 means the hist anchor recorded INVALID — the
+                # checkpoint SM was EMPTY when the anchor was allocated. Any
+                # checkpoints present now are all younger than the anchor →
+                # truncate the WHOLE SM via clear(tid) (pending op, applied in
+                # the StorageManager @update_ff). NEVER a no-op.
+                if bb_idx < 0:
+                    s.ckpt_sram.clear(tid)
+                elif 0 <= bb_idx < s.ckpt_depth():
                     entry = s.ckpt_get_by_index(bb_idx)
                     if entry.valid:
                         s._pending_saved_tos[slot] = entry.tos

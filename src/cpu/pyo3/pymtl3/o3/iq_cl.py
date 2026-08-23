@@ -257,6 +257,17 @@ class IQCL(Component):
                     break
                 req = reqs[orig_idx]
                 op_class = req.inst.op_class if req.inst else ""
+                # ADR 0040: SYSTEM_PRIV (SRET/MRET/MNRET) decodes with
+                # opClass "IntAluOp" but must route to the Branch cluster's
+                # dedicated CSR SFU. Dispatch already resolved the category
+                # marker before calling iq_dispatch; re-apply it here so the
+                # IQ parent's own cluster re-derivation (ADR 0033 §2 routing)
+                # agrees with Dispatch's cluster_id.
+                if (
+                    req.inst is not None
+                    and getattr(req.inst, "category", "") == "SYSTEM_PRIV"
+                ):
+                    op_class = P.OpClass_SYSTEM_PRIV_ROUTE
                 cluster_id = P.get_cluster_for_opclass(op_class)
                 # Plan-set Part A (IQ-STALL-1): NoOp / No_OpClass →
                 # Cluster_Int. get_cluster_for_opclass returns -1 for

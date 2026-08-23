@@ -301,6 +301,11 @@ class CSRFileCL(Component):
         # R_FV07/R_FV12: scalar None init -- not a state array, constant init.
         s._pending_cmt_write = None
 
+        # ADR 0040: CSR SFU trap/return pending slot (per-CSR update set).
+        # Single-slot — the CSR SFU serializes (one CSR instruction in
+        # flight), so at most one trap update is ever in-flight.
+        s._pending_trap_write = None
+
         # ------------------------------------------------------------------
         # CalleeIfcCL: read(tid, csr_num) -> int
         # Combinational — returns current CSR value immediately.
@@ -508,6 +513,51 @@ class CSRFileCL(Component):
         )
 
         # ------------------------------------------------------------------
+        # ADR 0040 (2026-08-21): trap_write — per-CSR write port for the
+        # dedicated CSR SFU's multi-CSR trap/return update.
+        #
+        # One CalleeIfcCL call carries the FULL per-CSR update set as a
+        # structured payload: (tid, {csr_num: value, ...}) — each dict entry
+        # is an INDEPENDENTLY-ENABLED per-CSR write (the ADR's per-CSR
+        # wen/wdata semantics in CL form). The payload is buffered into a
+        # bounded single-slot pending array (_pending_trap_write) and ALL
+        # entries commit at the SAME @update_ff edge (up_csr_write) — the
+        # atomic multi-CSR update with single-cycle trap latency the ADR
+        # requires. Single-slot is safe because the CSR SFU serializes
+        # (one CSR instruction in flight, ADR 0011 extension).
+        #
+        # The existing single-slot write/cmt_write stay untouched for
+        # legacy callers (CSR instructions via WriteBack, Commit's fflags
+        # retire).
+        # ------------------------------------------------------------------
+
+        def _trap_write_method(tid=0, updates=None):
+            if updates is None:
+                return
+            _clean = {}
+            for _csr_num, _val in updates.items():
+                # ADR 0040: string-keyed metadata (e.g. "_redirect" — the
+                # delegated-fault redirect PC consumed by Commit) is NOT a
+                # CSR write — skip it here.
+                if not isinstance(_csr_num, int):
+                    continue
+                _val = _val & 0xFFFFFFFFFFFFFFFF
+                if _csr_num == 0x300:
+                    # mstatus: preserve the WARL UXL[33:32]/SXL[35:34]
+                    # fields (same idiom as _write_method 0x300 case) — the
+                    # CSR SFU's trap/return mstatus RMW must not destroy
+                    # them (rv64mi-p-csr reads UXL back).
+                    _cur = s._state_csr[tid].get(0x300, 0)
+                    _val = (_val & ~0xA00000000) | (_cur & 0xA00000000)
+                _clean[_csr_num] = _val
+            s._pending_trap_write = (tid, _clean)
+
+        s.trap_write = CalleeIfcCL(
+            method=_trap_write_method,
+            rdy=lambda: s._pending_trap_write is None,
+        )
+
+        # ------------------------------------------------------------------
         # CalleeIfcCL: read_triggers(tid) -> list of slot dicts
         # Combinational — returns the FULL committed trigger snapshot
         # (tdata1/tdata2/tdata3 per slot) so the FUPool can match MCONTROL
@@ -610,6 +660,8 @@ class CSRFileCL(Component):
                 s._state_csr = _make_csr_storage()
                 s._pending_write = None
                 s._pending_cmt_write = None
+                # ADR 0040: clear the CSR SFU trap slot on reset.
+                s._pending_trap_write = None
                 # D9: reset the physical fflags SRAM (arch index 0 → 0) and
                 # clear pending fflags writes (R17: match construct init).
                 s._state_fflags = _make_fflags_state()
@@ -660,6 +712,18 @@ class CSRFileCL(Component):
                     tid, csr_num, value = s._pending_cmt_write
                     s._state_csr[tid][csr_num] = value
                     s._pending_cmt_write = None
+                if s._pending_trap_write is not None:
+                    # ADR 0040: the CSR SFU's per-CSR trap/return update —
+                    # ALL entries commit at this SAME clock edge (atomic
+                    # multi-CSR update, single-cycle trap latency). Applied
+                    # BEFORE the WB single-slot write so a same-cycle
+                    # trap-then-CSR-instruction order is preserved (the
+                    # write() slot is the WB retirement path for a CSR
+                    # instruction; the trap path owns the arch update).
+                    _ttid, _updates = s._pending_trap_write
+                    for _csr_num, _val in _updates.items():
+                        s._state_csr[_ttid][_csr_num] = _val
+                    s._pending_trap_write = None
                 if s._pending_write is not None:
                     tid, csr_num, value = s._pending_write
                     if csr_num == TRIGGER_TSELECT:

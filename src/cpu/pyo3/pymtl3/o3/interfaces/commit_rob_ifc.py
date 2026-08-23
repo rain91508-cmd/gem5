@@ -514,6 +514,14 @@ class ROBHeadInst:
     # D9: renamed fflags dest value (8-bit fcsr composite). Commit writes
     # it to the architectural CSRFile via cmt_csr_write at retirement.
     robhi_dest_fflags_val: int = 0
+    # ADR 0040 §4 (FINAL DESIGN 2026-08-21): the per-CSR trap/return update
+    # dict {csr_num: value} carried to the ROB head. For a return-from-trap
+    # (mret/sret/mnret) it restores priv/mstatus (Mechanism 1); for an
+    # exception/fault it enters M-mode — mcause/mepc/mtval/priv (Mechanism
+    # 2, from the shared oldest-non-squashed-fault slot). Commit applies it
+    # via csr_file.trap_write(tid, dict) at the §3.6 fault-taken point.
+    # None = no per-CSR update (e.g. fetch faults set at ROB insert).
+    robhi_trap_updates: dict = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -544,6 +552,11 @@ class ROBHeadInst:
                 _u64(v) for v in self.robhi_dest_misc_reg_val
             ],
             "robhi_dest_fflags_val": _u64(self.robhi_dest_fflags_val),
+            "robhi_trap_updates": (
+                dict(self.robhi_trap_updates)
+                if self.robhi_trap_updates
+                else None
+            ),
         }
 
     @classmethod
@@ -593,6 +606,11 @@ class ROBHeadInst:
                 "robhi_dest_misc_reg_val", [0] * P.MaxMiscRegs
             ),
             robhi_dest_fflags_val=d.get("robhi_dest_fflags_val", 0),
+            robhi_trap_updates=(
+                dict(d["robhi_trap_updates"])
+                if d.get("robhi_trap_updates")
+                else None
+            ),
         )
 
 

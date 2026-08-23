@@ -215,6 +215,31 @@ class ReadOperandBaseCL(Component):
                         inst.priv_mode = _csr_m.method(_tid, MISCREG_PRV_KEY)
                 else:
                     inst.priv_mode = s.csr_read(_tid, MISCREG_PRV_KEY)
+            # ADR 0040 Mechanism 2: stamp the mstatus/medeleg/mtvec snapshot
+            # on EVERY instruction (not just SYSTEM_PRIV) so the FUPool's
+            # fault-update dict (computed for ANY faulted instruction — e.g.
+            # a store page fault) can apply the correct medeleg delegation
+            # (S-mode stvec vs M-mode mtvec) and mstatus MPP/MPIE/MIE update.
+            # rv64si-p-dirty: a delegated S-mode store-page-fault needs
+            # medeleg_pre; without it the fault wrongly takes the M-mode
+            # path (redirect to mtvec instead of stvec). The SYSTEM_PRIV
+            # block below re-reads mstatus into inst.mstatus_pre for the
+            # SFU's return instructions — harmless duplication; the
+            # non-SYSTEM_PRIV stamp here covers faulted loads/stores/ALU.
+            if _csr_m is not None:
+                _meth = (
+                    _csr_m.method
+                    if hasattr(_csr_m, "method") and _csr_m.method is not None
+                    else s.csr_read
+                )
+                try:
+                    _mst_all = _meth(_tid, 0x300)
+                    inst.mstatus_pre = _mst_all
+                    inst.medeleg_pre = _meth(_tid, 0x302)
+                    inst.mtvec_pre = _meth(_tid, 0x305)
+                    inst.stvec_pre = _meth(_tid, 0x105)
+                except Exception:
+                    pass
             _trig_m = getattr(s.read_triggers, "method", None)
             if _trig_m is not None:
                 if hasattr(_trig_m, "method"):
@@ -327,6 +352,16 @@ class ReadOperandBaseCL(Component):
                     _mstatus_sp = s.csr_read(_tid, 0x300)
                     inst.mstatus_tvm = (_mstatus_sp >> 20) & 0x1
                     inst.mstatus_tsr = (_mstatus_sp >> 22) & 0x1
+                    # ADR 0040: CSR SFU pre-reads — the mstatus/mtvec/medeleg
+                    # snapshot the dedicated CSR SFU consumes for the
+                    # trap/return state update (SRET/MRET/MNRET mstatus RMW,
+                    # exception mstatus MPP/MPIE/MIE + mepc). inst.priv_mode
+                    # (read above) is the same-cycle priv snapshot. Read at
+                    # Execute time so the SFU's RMW never races the
+                    # (commit-later) CSRFile updates.
+                    inst.mstatus_pre = _mstatus_sp
+                    inst.mtvec_pre = s.csr_read(_tid, 0x305)
+                    inst.medeleg_pre = s.csr_read(_tid, 0x302)
                     # Plan-set 2026-08-13 mi-mafetch SECONDARY: read misa.C
                     # at Execute time so FUPool can apply the IALIGN=32
                     # mepc[1] mask on MRET (priv §3.1.6.4). Mirror the

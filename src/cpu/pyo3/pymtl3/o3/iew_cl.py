@@ -399,6 +399,13 @@ class IEWCL(Component):
             cfg_max_threads=cfg_max_threads
         )  # cl_check: allow=R30
         s.write_back.wb_csr_write //= s.csr_file.write
+        # ADR 0040 FINAL DESIGN (2026-08-21): the per-CSR trap/return update
+        # is now applied by Commit at the ROB head via csr_file.trap_write
+        # (wired in o3_core_cl: s.commit.trap_write //= s.iew.trap_write →
+        # s.iew.trap_write //= s.csr_file.trap_write). The FUPool no longer
+        # owns a trap_write port — it computes bundle.trap_updates instead.
+        s.trap_write = CallerIfcCL(Type=None)
+        s.trap_write //= s.csr_file.trap_write
         # D3: WriteBack also reads fflags for the FPU-exception OR-accrual
         # (bundle.fp_flags → fcsr.fflags). Same combinational read port.
         s.write_back.csr_read //= s.csr_file.read
