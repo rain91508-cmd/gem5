@@ -9,6 +9,150 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-21/22: **rv64mi-p-illegal RESOLVED — BPU checkpoint leak + CSR SFU
+  trap path (commits `d4da141e78` + `6ed1a78192`, ADR 0040).** P3: the bulk
+  squash-to path freed hist_buf rows but never released the gshare checkpoint
+  rows they referenced → gshare_chkpt filled after ~4 traps → deadlock
+  (`StorageManager: no free entries depth=64`). Fixed with the user-grilled
+  O(1) per-predictor squash_to + record-all-idxs (every hist entry records
+  each predictor's checkpoint idx; _bulk_squash_to truncates each checkpoint
+  list from the anchor's idxs; INVALID → whole-SM clear; release-once
+  ownership). Second defect (exit=5 at bad5): the TB `_cpu_trap_handler`
+  restored privilege from MPP instead of SPP for SRET (RISC-V priv
+  §3.1.6.4) — pyisa `do_sret()` was never called by the CL. Per the
+  user-grilled architecture, trap/return ISA-state updates moved into a
+  dedicated **CSR SFU** (ADR 0040): SYSTEM_PRIV/CSR_*/SYSTEM_FENCE_I route to
+  the Branch cluster CsrSFU (SRET/MRET re-routed from IntALU); CSRFileCL
+  gains a per-CSR `trap_write` port (atomic multi-CSR commit, WARL mstatus
+  preserved); the FUPool computes per-CSR dicts carried bundle→WB→ROB and
+  applied at the ROB head only (Mechanism 1 — SFU commit update SPP/MPP;
+  Mechanism 2 — fault-taken update via a shared oldest-non-squashed
+  per-thread fault slot); speculative/wrong-path faults never write CSR
+  state; the TB is reduced to external effects only (magic-store exit +
+  memory emulation; cpu_trap state mutation removed, redirect-only with
+  READ-only medeleg/stvec delegation). Verified on canonical:
+  rv64mi-p-illegal PASS (2706cy, was ERROR-deadlock then exit=5);
+  auipc/rvc/add/jal/csr PASS; rv64si-p-icache-alias PASS (1854cy);
+  BPredUnit/CSRFile/Commit/ReadOperand/ROB/Dispatch/IQ/WriteBack block tests
+  PASS (FUPool fadds + IEW misa failures pre-existing; IEW dedicated-fus
+  test updated for NumFUs_Branch 2→3). Known residuals: rv64si-p-dirty
+  exit=9 (store-page-fault-retry store-forward race — sfence.vma/PTE
+  visibility class, memory-subsystem, separate task) and rv64mi-p-ma_fetch
+  TIMEOUT (pre-existing P3b). Plan-set
+  `2026-08-21-plan-set-p3-bpu-leak.md`; ADR
+  `o3_execute/adr/0040-csr-sfu-architecture.md`.
+- 2026-08-21: **auipc + rvc fixes merged (`5e47c902e6`), P1 SSIP livelock
+  (`000efb6894`), P2 MSTATUS.TVM/TSR trap (`1f593409bd`).** auipc
+  control-miss `is_exit` gating in `per_thread_fetch_cl.py`; rvc Option B
+  `uncond_flush_ft` in `decode_cl.py`; P1 reordered commit-walk so the SSIP
+  interrupt-take is evaluated before the squashed-head drain; P2 TVM/TSR
+  conditional illegal-instruction traps (sfence.vma + satp in S-mode TVM=1,
+  sret TSR=1).
+- 2026-08-21: **RV64 regression cluster continued (auipc wedge, rvc
+  fall-through, ua-AMO re-verify, illegal-CSR benign commit).** Analyzers
+  dispatched per the 2026-08-20 plan-set; the `csrwi mnstatus` illegal-CSR
+  fault was confirmed lost in Commit's non-spec-head handling (P1 root
+  cause class); ua-AMO "TIMEOUTs" were a stale artifact (19/19 PASS @60K).
+
+--- ARCHIVED FROM status.md (2026-08-22 cleanup) ---
+
+The following are historical status entries from prior sessions, archived
+here to keep `status.md` a live board. They are reference only.
+
+### 2026-08-20 era (regression cluster analysis)
+
+**rv64*-p-* regression cluster — analyzed to a CONFIRMED class root cause;
+the surgical fix is NOT yet landed (2026-08-20).** The regression sweep at
+HEAD `315855be9e` surfaced broad failures (rv64ui 48/51 auipc+fence_i+ld_st,
+rv64ua 6/19 AMO TIMEOUTs, rv64uc rvc FAIL, rv64mi illegal/ma_fetch TIMEOUT +
+breakpoint FAIL, rv64si dirty+icache-alias FAIL). Phase-1 analyzers ran;
+ADR 0016 was REFUTED as the single common cause; the cluster splits into
+distinct causes. **P1 (rv64mi-p-illegal) class root cause FULLY traced:**
+all four rv64mi-p-* diverge from Spike at instruction #38 (`csrwi mnstatus,8`
+0x800000e4); pyisa correctly rejects CSR 0x744; the illegal fault IS
+computed + propagated (FUPool `_ok=False`→ft=2 → bundle → `s.wb_fault` fires)
+but LOST in Commit's non-spec-head handling (never released as executed →
+trap branch commit_cl.py:1265 unreached → commits benign → diverge #38).
+Fix point (narrowed, later superseded by P1 `000efb6894` + the CSR SFU):
+Commit must recognize the illegal fault on a non-spec head and trap it.
+**P2 broad-cluster (unstarted then):** ADR 0016 hist over-hold leak (grill
+pending), auipc wedge, ld_st/AMO sched nondet, si-p-dirty/icache-alias
+wrong-value.
+
+**check1 validation session (2026-08-20):** repo made runnable via
+`__init__.py` path fix + ADR 0016 SMT `bc_commit_end_of_bb` resize; 28
+numbered findings (22 CONFIRMED, 3 CONFIRMED-with-nuance, 3 REFUTED);
+closure table 12/12 verified; HF1 amendment debt (5 instances) stands.
+
+### 2026-08-16..18 era (rv64vv arc)
+
+**rv64vv arc (173 `rv64*-v-*` Sv39 VM variants) — R1-R5 COMMITTED
+`66762e6ef5`.** Fix set: R1 P3a-yields (per_thread_fetch), R2 dispatch fault
+stamp, R3a ReadOperand PC-as-fault-addr, R3b per-cluster direct_complete
+wiring, R4 allocated-page fetch policy (TB), R5 3-part bpred
+(bpu_squash_resp→ROB writeback + cfg_update_btb_at_squash +
+gshare-counter-at-squash). R3b constraint note: the M<M edges (dc_<c> <
+bq_<c>) were the cycle (five bypass_query_<c> ports share one
+`_bypass_query_method`) → resolved with U-only edges. The full 173-test -v-
+sweep: integer/Sv39 subset PASSES but FP/AMO/rvc -v- variants FAIL with the
+0x41 assert or TIMEOUT — confirmed PRE-EXISTING (pristine baseline also
+fails rv64uf-v-fadd). Mid-block-branch bpred gap = DEFERRED TODO (user:
+"normally there should not be a mid-block branch — fetch/decode should
+insert a placeholder"). Round-4 root cause: the TB icache responder's
+`_is_addr_loaded` heuristic misfaults pages allocated in `s.pages` but
+outside `loaded_ranges`; RE-GRILL approved Option 1 (allocated-page policy);
+rv64ui-v-add PASS @36669. Residual throughput gap: the BTB is NEVER trained
+(bb_idx plumbing dead end-to-end); RE-GRILL approved restoring the bb_idx
+flow (perf fix). Plan-set `2026-08-14-plan-set-rv64vv-suite.md`.
+
+### 2026-08-13..14 era (privileged + system arcs)
+
+**rv64mi 16/17 + rv64si 5/7 PASS — privileged arc COMPLETE + committed
+`8ce8f595ad` (2026-08-13).** 6 analyzers + MRET double-squash analyzer, 3
+grill decisions (full MCONTROL, defer Sv39 VM, fetch-misalign trap) + MRET
+trap-only. Fixes: MCONTROL breakpoints, misa.C WARL + fetch-misalign trap,
+IllegalInstFault fault-flags + dispatch re-decode guard + MRET trap-only
+(double-squash double-free), sstatus↔mstatus alias, sepc 0x141 + medeleg +
+WFI no-op, sfence_vma no-op. **rv64uz suite 62/63 PASS — arc COMPLETE +
+committed `9b9ca838c3` (2026-08-13).** Root causes all pyisa (isa body
+translation errors, unsigned-width truncation, f16 RNE, store-to-fetch SMC
+coherence ADR 0011). **rv64mi-p-csr PASS — 7-fix cascade + committed
+`16a4d2ec8a` (2026-08-13).** **System-level/extensions arc COMPLETE
+(2026-08-14):** zicbo `c3acdbf405`, Sv39 core↔MMU + TB walker `9610128bb0`,
+SQ squash-walk fix `c5b6d01801`, hypervisor two-stage + H CSRs `dc816456cf`,
+runner adds `2e89f6fd70`; full sweep ALL GREEN (9 arc passes + rv64si 7/7 +
+rv64mi 16/17); MMU + cache OUTSIDE the core (TB emulates, grill DECISION
+1+2), interface contract in ADR 0039 `e9f0715456`. **Interrupt delivery
+MERGED (2026-08-14):** SSIP take at ROB head, mepc 0x800001f8, mcause
+0x8000000000000001, vectored target 0x80000404; rv64mi 16/16 + rv64si 7/7
+green; illegal completes ~1718cy but FAILs exit=5 at bad6 (later resolved
+by the CSR SFU). **Spec/ADR amendment debt paydown (2026-08-14, `1cc6f10cab`):**
+5 HF1 instances (F-S2.1, F-B1.1, F-B3.1, F-B4.1, F-B5.1) + docstring fixes.
+**Sv39 VM deferral RESOLVED (2026-08-14)** by the system-level arc.
+**rv64si-p-dirty schedule-flaky RESOLVED (2026-08-14, `43c05331c1`):** TB
+walker store-forwarding probe + DTLB fault-priority defer.
+
+### 2026-08-08..12 era (user-mode suites)
+
+**rv64ui ISA Testbench integration TIMEOUT RESOLVED (2026-08-11):** P2
+`iq_cl.py` dropped the -1→Int cluster normalization → mem-IQ entry leak →
+deadlock. Fix: Part A (NoOp→Int), Part B (illegal-op sentinel→fault),
+Part C (true-NOP elimination at decode); rv64ui-p-add PASS@1857.
+**ALL 45 BLOCK-TEST FAILURES + ma_data FIXED (2026-08-11, `658e19ed4d`):**
+27 stale-test fixes + 2 model fixes (P6 sq_store forward byte-select; P7
+lq_core cancel-at-stall); block tests 100% green; rv64ui 51/51.
+**rv64ui-p-auipc tohost=3 RESOLVED (2026-08-12, `ec99747948`):** squashed-head
+drain `squashed_only` qualifier. **rv64ui-p-ma_data exit=245 RESOLVED
+(2026-08-12, `975bf0dd03`):** `_cancel_shift_speculation` also invalidates a
+matching `pending_push_l1/l2_spec`. **rv64uc-p-rvc deadlock RESOLVED
+(2026-08-12, `a4300c1878`):** `sq_head += 1` only when the store is OLDER
+than the load; rvc PASS@877. **rv64uc-p-rvc regression RESOLVED
+(2026-08-08):** dispatch memory classification from rename-carried flags.
+**rv64ua-p-lrsc RESOLVED (2026-08-08):** 4-layer pre-existing deadlock chain;
+lrsc PASS@53,820 (genuine throughput, 20K-cap TIMEOUT only). Full
+random-schedule sweep (2026-08-11): 1100/1100 PASS across PERM_SEED 0-9.
+**sNaN-NV completeness for float→float fcvt (F5.3, 2026-08-14, `559a88d330`).**
+
 - 2026-08-20: **ADR 0016 end_of_bb RELEASE DISCRIMINATOR MERGED to canonical
   (commit `315855be9e`).** The ADR-0015 part-d hold is resolved with a
   positive, monotonic `end_of_bb` (OR-accumulated) discriminator carried
