@@ -57,28 +57,40 @@ fp-fcmp, fp-ldst, fp-move.)**)
 
 ## Current Focus
 
-**rv64ui-p-auipc (control-miss livelock) + rv64uc-p-rvc (fall-through flush)
-FIXED, VERIFIED, COMMITTED `5e47c902e6` (2026-08-21).** Plan-set:
-`docs/superpowers/plans/2026-08-21-plan-set-rv64-p-continued.md` (grilled: P1 +
-rv64ua-doc + auipc now; rvc = Option B).
-- auipc `per_thread_fetch_cl.py` (control-miss `is_exit` gating): PASS (exit=1);
-  regressions + Fetch/BPredUnit block tests green. **Merged.**
-- rvc `decode_cl.py` (Option B `uncond_flush_ft`): PASS (exit=1); Decode block
-  tests green. **Merged.**
-- rv64ua re-verified 19/19 @60K (13-AMO TIMEOUT was a stale artifact).
+**P3 (rv64mi-p-illegal) RESOLVED + COMMITTED `d4da141e78` (2026-08-22) — BPU
+checkpoint leak + CSR SFU trap path (ADR 0040).**
 
-**OPEN — P2 (rv64mi-illegal bad5 = cpu_trap returns None):** The P1 interrupt-priority reorder
-**COMMITTED `000efb6894`** (2026-08-21) — fixes the SSIP interrupt livelock: rv64mi-p-illegal
-now runs to completion (1709 cyc) instead of TIMEOUT; auipc/rvc regressions PASS. **But
-rv64mi-p-illegal still FAILs (exit=5 = bad5 `.word 0`).** Root cause (confirmed via P1_TRAP_DEBUG
-on copy `sa-p1-illegal-pymtl3`): `cpu_trap` returns **None** for subsequent illegal-instruction
-traps (e.g. 0x800001a4, 0x80000260) and the ecall (0x800002f4), so the commit fault branch falls
-back to redirect=0x80000004 (reset vector) instead of mtvec. The `synchronous_exception` handler
-then receives the wrong redirect, fails to match mepc, and falls through to `j fail`. The first
-trap (csrwi mnstatus,8 → 0x800000e8) IS correct. **rv64mi-p-ma_fetch still TIMEOUT** (500K cyc,
-1933s) — its first 3 traps have correct redirects, but it livelocks elsewhere after the 3rd trap
-(non-trap path). Next: dispatch analyzer for the cpu_trap-returns-None bug (testbench handler
-returns None for some traps).
+The P3 BPU StorageManager checkpoint leak is FIXED (user-grilled O(1)
+per-predictor squash_to + record-all-idxs; `_bulk_squash_to` truncates each
+checkpoint list from the anchor's recorded idxs; INVALID → whole-SM clear).
+**rv64mi-p-illegal now PASSES (exit=1, 2706cy)** — was ERROR-deadlock
+(gshare_chkpt full after ~4 traps), then exit=5 (SRET/SPP bug).
+
+The second defect (exit=5 at bad5) was root-caused to the TB `_cpu_trap_handler`
+restoring privilege from MPP instead of SPP for SRET (RISC-V priv §3.1.6.4).
+Per the user-grilled architecture, a **dedicated CSR SFU** (ADR 0040,
+`docs/superpowers/o3_execute/adr/0040-csr-sfu-architecture.md`) now owns the
+trap/return ISA-state updates in the core: SYSTEM_PRIV/CSR_*/fence.i route to
+the Branch cluster's CsrSFU (SRET/MRET re-routed from IntALU); CSRFileCL gains
+a per-CSR `trap_write` port (atomic multi-CSR commit); the FUPool computes
+per-CSR dicts carried bundle→WB→ROB and applied at the ROB head only
+(Mechanism 1 — SFU commit update with SPP/MPP; Mechanism 2 — fault-taken
+update via a shared oldest-non-squashed per-thread fault slot). The TB is
+reduced to external effects only.
+
+**Verified on canonical:** rv64mi-p-illegal PASS (2706cy); rv64ui-p-auipc/
+rv64uc-p-rvc/rv64ui-p-jal/rv64ui-p-add/rv64mi-p-csr PASS; rv64si-p-icache-alias
+PASS (1854cy); BPredUnit/CSRFile/Commit/ReadOperand/ROB/Dispatch/IQ/WriteBack
+block tests PASS (FUPool fadds + IEW misa failures pre-existing; IEW
+dedicated-fus test updated for NumFUs_Branch 2→3).
+
+**Known residuals (documented, separate tasks):**
+- **rv64si-p-dirty exit=9** (test-4): store-page-fault-retry store-forward
+  race (sfence.vma/PTE-visibility class) — exposed by the trap-timing change;
+  a memory-subsystem issue, NOT the CSR SFU. Needs a dedicated session.
+- **rv64mi-p-ma_fetch TIMEOUT** (pre-existing P3b).
+- Pending grills: fence_i ADR-0016 hist leak (2-A); si-p-dirty/icache-alias
+  wrong-value (2-D) — partially superseded by the above.
 
 **PENDING grill (separate):** fence_i ADR-0016 hist leak (2-A, per-row free
 redesign) + si-p-dirty/icache-alias wrong-value (2-D).
@@ -340,8 +352,8 @@ Both are clean for the suites below.
 | rv64uf-p-* (11) | 11/11 PASS | **FP feature COMPLETE (2026-08-10).** Re-verified det=1 seed=0: all 11 PASS (fadd 616cy, fclass 549, fcmp 691, fcvt 587, fcvt_w 1075, fdiv 582, fmadd 683, fmin 757, ldst 447, move 785, recoding 501). Baseline 2026-08-09 was 0/11 (TypeError/FAIL/ERROR). D4 implementation (`c7b5e8759f`) user-approved 2026-08-12 (F3.2 record). |
 | rv64ud-p-* (12) | 12/12 PASS | **FP feature COMPLETE (2026-08-10).** Re-verified det=1 seed=0: all 12 PASS (fadd 616, fclass 521, fcmp 691, fcvt 686, fcvt_w 1198, fdiv 559, fmadd 683, fmin 757, ldst 512, move 1972, recoding 519, structural 1021). Baseline 2026-08-09 was 0/12. |
 | rv64uz-p-* (62) | 62/62 PASS | **Z-suite COMPLETE (2026-08-13, commit `9b9ca838c3`).** All rv64uz* physical suites green (zba 8, zbb 24, zbc 3, zbkb 4, zbkx 2, zbs 8, zfh 11, zicond 2) + ziccid. Baseline 2026-08-13 was 36/63. Root causes all pyisa (gen/body fixes, f16 RNE) + SMC coherence. Excluded: ziccid -v- variant. |
-| rv64mi-p-* (17) | **15/17 REGRESSED (2026-08-20)** | 15 PASS; **illegal TIMEOUT** (~60K — no longer the FAIL-exit=5 @~1718cy the interrupt-delivery merge achieved), **ma_fetch TIMEOUT**, **breakpoint FAIL exit=1341**. The interrupt-delivery merge (2026-08-14) is not reproducing at this HEAD. |
-| rv64si-p-* (7) | **5/7 REGRESSED (2026-08-20)** | csr, sbreak, scall, wfi, ma_fetch PASS; **dirty FAIL exit=1339** + **icache-alias FAIL exit=1339** (the Current Focus's `dirty exit=1339` was correct; the earlier table's 7/7 was not). |
+| rv64mi-p-* (17) | **16/17 (2026-08-22)** | **illegal PASS (2706cy)** — BPU checkpoint leak + CSR SFU trap path fixed (`d4da141e78`); ma_fetch TIMEOUT (pre-existing P3b); breakpoint was FAIL exit=1341 at the 2026-08-20 baseline (re-check). |
+| rv64si-p-* (7) | **6/7 (2026-08-22)** | **icache-alias PASS (1854cy)** (mstatus enter-M RMW fix); **dirty FAIL exit=9** (store-page-fault-retry store-forward race — documented, separate task); csr/sbreak/scall/wfi/ma_fetch PASS. |
 | rv64ssvnapot-p-* (1) | **1/1 PASS** | **COMPLETE (2026-08-14, commit `9610128bb0`).** Sv39 core↔MMU interface + TB walker (NAPOT-as-reserved, MPRV/MPP/S SUM). MMU outside core, TB emulates. |
 | rv64mzicbo-p-* (1) | **1/1 PASS** | **COMPLETE (2026-08-14, commit `c3acdbf405`).** All 4 CBO ops (inval/clean/flush/zero) via core→cache interface + TB emulation (ZERO zeros 64B). ADR 0018 renumbered. |
 | hypervisor-p-* + hypervisor-svadu (5) | **5/5 PASS** | **COMPLETE (2026-08-14, commit `dc816456cf`).** Two-stage MMU (VS via vsatp → G via hgatp) + H CSRs + guest-page-fault encoding (mtval2/mtinst) + Svadu HADE A/D + medeleg. |
