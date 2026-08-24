@@ -84,6 +84,15 @@ class ReadOperandBaseCL(Component):
         s.direct_complete = CallerIfcCL(
             Type=object
         )  # FUCompleteBundle → WriteBack
+        # plan-set 2026-08-23 Problem 2, Route A (completion-guarantee):
+        # caller port fired at the direct_complete site for every issued
+        # in-transit entry that completes here (bypassing FUPool). Wired in
+        # IEWCL into s.iq.fu_real_complete, so a slot that would otherwise
+        # never get a FUPool/LSQ-owned fu_real_complete (whose READ is the
+        # sole IQ dealloc, ADR 0033 §9) is released exactly once. Signature:
+        # completion_done(cluster_id, iq_local_id).
+        # cl_check: allow=R28 -- tuple (cluster_id, iq_local_id), cross-component
+        s.completion_done = CallerIfcCL(Type=tuple)
         # ADR 0033 §10 Primary path: bypass_query — queries WriteBack's
         # state_completion_buf (pending-write buffer) for a phys_reg that
         # has completed at cycle N but whose rf_write won't be visible in
@@ -528,6 +537,36 @@ class ReadOperandBaseCL(Component):
                     ),
                 )
                 s.direct_complete(bundle)
+                # plan-set 2026-08-23 Problem 2, Route A (completion-guarantee):
+                # this issued in-transit entry completes via direct_complete
+                # (NoNeedFU / pre-exec fault / predicate-false) and hence bypasses
+                # FUPool, so FUPool's fu_real_complete — the SOLE IQ dealloc
+                # (ADR 0033 §9) — will never fire for it; its IQ slot would leak
+                # (e.g. a wrong-path entry dropped in ReadOperand's in-transit
+                # buffer by ic_squash before FUPool computed a bundle). Fire
+                # fu_real_complete here (via completion_done wired to
+                # s.iq.fu_real_complete in IEWCL) to release the slot exactly
+                # once. Idempotent: the IQ cluster's _fu_real_complete_method
+                # deallocs only if the slot is still valid, so a redundant fire
+                # on a reused/already-leaked slot is a no-op.
+                # Only fire if completion_done is actually connected/wire-able
+                # (it is wired via s.iq.fu_real_complete //= in IEWCL).  Follow
+                # the _stamp_trigger_metadata idiom (above): a real CallerIfcCL's
+                # inner .method is a CallerPort wrapper whose OWN .method is None
+                # when unwired -- so the naive `s.completion_done.method is not
+                # None` is ALWAYS truthy and calling an unwired port raises
+                # TypeError.  Distinguish by hasattr(.method, "method"):
+                #   - CallerPort wrapper: resolvable net lives on .method.method
+                #     (None when unwired, the callee callable when //= wired).
+                #   - plain-lambda block-test mock: fire directly.
+                _cd_m = getattr(s.completion_done, "method", None)
+                if _cd_m is not None:
+                    if (
+                        hasattr(_cd_m, "method") and _cd_m.method is not None
+                    ) or not hasattr(_cd_m, "method"):
+                        s.completion_done(
+                            wbinfo.cluster_id, wbinfo.iq_local_id
+                        )
                 # CL 5-layer: signal clear to @update_ff (preserves 1-tick latency)
                 s._pending_fromiq_clear = True
                 return

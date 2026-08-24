@@ -9,6 +9,46 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-23: **rv64si-p-dirty exit=9 + rv64mi-p-ma_fetch TIMEOUT both RESOLVED —
+  staged (not yet committed).** Two-phase analyze→grill→implement workflow.
+  - **dirty** (Option-B fence-entry initially, SUPERSEDED by the user-directed
+    fence.vma-squash): root cause = a committed store that writes a PTE, followed
+    by sfence.vma, is still inside the core's SQ when a younger instruction's
+    translation runs, so the younger translation reads the stale PTE (D-side
+    exit=9; I-side exit=11 via the ungated I-fetch walker). FIX: Decode marks
+    sfence.vma (opcode 0x73, funct3 0, funct7 0x09) `fd_inst_serialize_after=True`
+    (`decode_cl.py`), so Commit §3.8 squashAfter re-runs all younger instructions
+    after the fence's post-store-drain retirement — the re-fetch/re-translate sees
+    the new PTE. Reuses the normal redirect-squash; no walker ordering, no
+    DTLB/store gate. Option-B dispatch_SQ-entry allocation was superseded (not
+    merged). dirty PASS @1605 (was exit=9 @1458); icache-alias PASS @1838 (was
+    exit=11 @1871); 16/16 perm-seed sweep green.
+  - **ma_fetch** (Route A completion-guarantee): root cause = the ROB squash-range
+    floor is anchored at the redirect point AND the 24 wrong-path 2-mod-4 entries
+    (fetched as legal RVC while committed misa.C was 1) were already `issued=True`
+    and dropped in ReadOperand's in-transit buffer by ic_squash before FUPool, so
+    fu_real_complete (the sole IQ dealloc) never fired → Int IQ full → deadlock.
+    FIX: `read_operand_base_cl.py` gains a `completion_done` CallerIfcCL port fired
+    at the direct_complete site (releasing the slot exactly once, idempotent), wired
+    via `iew_cl.py` (`ro_*.completion_done //= s.iq.fu_real_complete`) into
+    fu_real_complete. Guard corrected after verification caught a TypeError on
+    unwired ports in ReadOperand block tests (48/48 restored). ma_fetch PASS @1168
+    (was TIMEOUT). Verdict: spec-gap (ADR 0033/0034 define no reclaim for an
+    abandoned already-issued entry) — a completion-rule ADR amendment recommended.
+  - Merged files (staged): decode_cl.py, iew_cl.py, read_operand_base_cl.py.
+    Verification: targets + 16 regressions + block tests (Decode 105/Commit
+    65/ROB 59/IQ 132/ReadOperand 48/FUPool 50) green; rv64mi-p-breakpoint is a
+    known pre-existing unrelated FAIL. Plan-set `2026-08-23-plan-set-dirty-and-
+    mafetch.md`.
+  - **Full status.md regression (204 ELF tests, canonical): 201/204 PASS.** 3
+    failures, all exit=5: `rv64mi-p-breakpoint` (known pre-existing), and two
+    hypervisor tests `*_hs` (`load_error_hs`, `store_error_hs`) — both re-run on
+    baseline HEAD at det=1 → fail IDENTICALLY (exit=5, same 1369/1493 cycles) →
+    pre-existing, unrelated to P4. No regression from the dirty/ma_fetch fixes.
+    Runner added: `run_regression_status.sh`.
+  - **Resolves:** the `[OPEN] rv64si-p-dirty exit=9` and `[OPEN]
+    rv64mi-p-ma_fetch TIMEOUT` TODOs.
+
 - 2026-08-21/22: **rv64mi-p-illegal RESOLVED — BPU checkpoint leak + CSR SFU
   trap path (commits `d4da141e78` + `6ed1a78192`, ADR 0040).** P3: the bulk
   squash-to path freed hist_buf rows but never released the gshare checkpoint

@@ -561,6 +561,20 @@ class IEWCL(Component):
         s.ro_vector.direct_complete //= s.write_back.direct_complete_vector
         s.ro_mem.direct_complete //= s.write_back.direct_complete_mem
 
+        # plan-set 2026-08-23 Problem 2, Route A (completion-guarantee): wire
+        # each ReadOperand cluster's completion_done — fired at the
+        # direct_complete site (an issued in-transit entry completing/dropping
+        # there bypasses FUPool) — into s.iq.fu_real_complete, so the entry's
+        # IQ slot is released exactly once (ADR 0033 §9 sole dealloc). This
+        # mirrors how mem ro.direct_complete is wired (per-cluster callee
+        # port → IQ). Signature matches IQ's fu_real_complete(cluster_id,
+        # iq_local_id); idempotent (IQ deallocs only if the slot is valid).
+        s.ro_int.completion_done //= s.iq.fu_real_complete
+        s.ro_float.completion_done //= s.iq.fu_real_complete
+        s.ro_branch.completion_done //= s.iq.fu_real_complete
+        s.ro_vector.completion_done //= s.iq.fu_real_complete
+        s.ro_mem.completion_done //= s.iq.fu_real_complete
+
         # ADR 0033 §10, §15: legacy wb_wake_destreg wiring REMOVED.
         # Wakeup is now driven by FU/LSQ → IQ fu_real_complete + IQ internal
         # broadcast_wakeup fanout. WriteBack's role is narrowed to:

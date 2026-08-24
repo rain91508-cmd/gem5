@@ -6,35 +6,13 @@
 
 ---
 
-Last updated: 2026-08-22 (session: P3 rv64mi-p-illegal — BPU checkpoint leak + CSR SFU, committed)
+Last updated: 2026-08-24 (session: P4 dirty + ma_fetch — RESOLVED + COMMITTED)
 
 ## Current Focus
 
-**rv64mi-p-illegal RESOLVED + COMMITTED `d4da141e78` (2026-08-22) — BPU checkpoint
-leak + CSR SFU trap path (ADR 0040).** PASS (exit=1, 2710cy) — was ERROR-deadlock
-(gshare_chkpt full after ~4 traps) then exit=5 (SRET/SPP bug).
-
-- **P3 checkpoint leak:** bulk squash-to freed hist rows but never released the
-  gshare checkpoint rows they referenced. Fixed with the user-grilled O(1)
-  per-predictor squash_to + record-all-idxs (`_bulk_squash_to` truncates each
-  checkpoint list from the anchor's recorded idxs; INVALID → whole-SM clear).
-- **CSR SFU (ADR 0040):** the SRET privilege restore used MPP instead of SPP
-  (RISC-V priv §3.1.6.4) in the TB cpu_trap handler. Trap/return ISA-state
-  updates moved into the core: SYSTEM_PRIV/CSR_*/fence.i route to a dedicated
-  Branch-cluster CsrSFU; CSRFileCL gains a per-CSR `trap_write` port (atomic
-  multi-CSR commit); the FUPool computes per-CSR dicts applied at the ROB head
-  only (SFU commit update SPP/MPP + fault-taken update via a shared
-  oldest-non-squashed per-thread fault slot); TB reduced to external effects.
-
-**Verified on canonical:** illegal PASS; auipc/rvc/add/jal/csr PASS;
-icache-alias PASS (1854cy); touched block tests PASS (FUPool fadds + IEW misa
-pre-existing; IEW dedicated-fus updated for NumFUs_Branch 2→3).
-
-**Known residuals (separate tasks):**
-- **rv64si-p-dirty exit=9** — store-page-fault-retry store-forward race
-  (sfence.vma/PTE-visibility class, memory-subsystem; NOT the CSR SFU).
-- **rv64mi-p-ma_fetch TIMEOUT** (pre-existing P3b).
-- Pending grills: fence_i ADR-0016 hist leak (2-A); mid-block-branch bpred gap.
+Ready for next task. P4 work (rv64si-p-dirty + rv64mi-p-ma_fetch) is complete,
+fully regression-tested, and committed — see `session_log.md` and
+`2026-08-23-plan-set-dirty-and-mafetch.md`.
 
 ## Test Status
 
@@ -54,11 +32,11 @@ standard; `det=0` is `id()`-based/path-dependent (Trap #19).
 | rv64uf-p-* (11) | 11/11 PASS | FP feature COMPLETE. |
 | rv64ud-p-* (12) | 12/12 PASS | FP feature COMPLETE. |
 | rv64uz-p-* (62) | 62/62 PASS | Z-suite COMPLETE (`9b9ca838c3`). |
-| rv64mi-p-* (17) | **16/17** | **illegal PASS (2710cy)** — BPU leak + CSR SFU fixed (`d4da141e78`); ma_fetch TIMEOUT (pre-existing P3b); breakpoint re-check. |
-| rv64si-p-* (7) | **6/7** | **icache-alias PASS (1854cy)**; **dirty FAIL exit=9** (store-forward race — separate task); csr/sbreak/scall/wfi/ma_fetch PASS. |
+| rv64mi-p-* (17) | **16/17** | illegal PASS (ADR 0040); **ma_fetch now PASS (completion-guarantee, Route A)**; breakpoint pre-existing unrelated FAIL. |
+| rv64si-p-* (7) | **7/7** | **dirty PASS (fence.vma-squash)** + icache-alias PASS; csr/sbreak/scall/wfi/ma_fetch PASS. |
 | rv64ssvnapot-p-* (1) | 1/1 PASS | Sv39 MMU interface + TB walker (`9610128bb0`). |
 | rv64mzicbo-p-* (1) | 1/1 PASS | CBO ops via core→cache interface (`c3acdbf405`). |
-| hypervisor-p-* + svadu (5) | 5/5 PASS | Two-stage MMU + H CSRs (`dc816456cf`). |
+| hypervisor-p-* + svadu (5) | 3/5 | Two-stage MMU + H CSRs (`dc816456cf`). The 2 `*_hs` variants (`load_error_hs`, `store_error_hs`) FAIL exit=5 on BASELINE HEAD too (pre-existing, unrelated to the P4 dirty/ma_fetch fixes). |
 
 ### Block-level unit tests (canonical, PYMTL3_SEED=0)
 
@@ -103,12 +81,11 @@ hardware-faithful. Recommend a one-line spec amendment.
 
 ## Open Issues / TODOs
 
-- **[OPEN] — rv64si-p-dirty exit=9 (2026-08-22):** store-page-fault-retry
-  store-forward race (sfence.vma/PTE-visibility class), exposed by the CSR SFU
-  trap-timing change. Memory-subsystem (LQ/SQ/walker), NOT the CSR SFU. Needs
-  a dedicated analyze→grill→implement session.
-- **[OPEN] — rv64mi-p-ma_fetch TIMEOUT (pre-existing P3b):** re-check after
-  the dirty store-forward race is understood — may share the root cause.
+- **[OPEN] — hypervisor `*_hs` tests FAIL exit=5 (pre-existing, newly
+  documented 2026-08-24):** `hypervisor-p-2-stage_translation_implicit_load_
+  error_hs` + `hypervisor-svadu-p-2-stage_translation_implicit_store_error_hs`
+  fail exit=5 at det=1 (1369/1493 cyc), identically on baseline HEAD. Pending
+  grill → not part of any current arc; separate analyze session.
 - **[OPEN] — fence_i ADR-0016 hist over-hold leak (2-A):** per-row free
   predicate = design change (spec-gap). Separate grill before implement.
 - **[OPEN] — Mid-block-branch bpred gap (2026-08-16):** mid-block branches
@@ -126,6 +103,8 @@ hardware-faithful. Recommend a one-line spec amendment.
   (not spec-compliant); FENCE `IsNonSpeculative=False`. No test failures.
 - **[LOW] — IEW test_fence_complete_clears_lq_sq_fence_entries pre-existing
   failure:** fails identically with and without recent fixes.
+- **[LOW] — rv64mi-p-breakpoint (pre-existing unrelated FAIL):** fails
+  identically on baseline; outside the dirty/ma_fetch arc.
 
 ## Reference
 

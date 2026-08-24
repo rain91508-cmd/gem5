@@ -1388,9 +1388,13 @@ class DecodeCL(Component):
             # that read the archival CSR path (csr_read(0x300) =
             # mstatus/mepc/mtvec); the squash-after chain refetches from
             # pc+4 so younger insts re-execute after the CSR retires.
-            # funct3=0 (mret/ecall/sret/wfi/sfence.vma) is EXCLUDED —
-            # those have separate trap/syscall paths and double-marking
-            # would conflict.
+            # funct3=0 (mret/ecall/sret/wfi/sfence.vma) is EXCLUDED from the
+            # CSR-write family below — mret/ecall/sret/wfi have separate trap/
+            # syscall paths and double-marking would conflict. sfence.vma
+            # (funct7==0x09) is NOT a trap: it is a TLB/PTE-ordering fence and
+            # is explicitly marked SerializeAfter (plan-set 2026-08-23, dirty
+            # fix) so Commit §3.8 squashAfter re-runs all younger instructions
+            # after the store drain, making the new PTE visible to the walker.
             _opcode = machInst & 0x7F
             _funct3 = (machInst >> 12) & 0x7
             _serialize_after_csr = _opcode == 0x73 and _funct3 in (
@@ -1401,8 +1405,15 @@ class DecodeCL(Component):
                 6,
                 7,
             )
-            inst.fd_inst_serialize_after = _serialize_after_csr or (
-                _opcode == 0x0F and _funct3 == 0x1
+            _is_sfence_vma = (
+                _opcode == 0x73
+                and _funct3 == 0
+                and ((machInst >> 25) & 0x7F) == 0x09
+            )
+            inst.fd_inst_serialize_after = (
+                _serialize_after_csr
+                or (_opcode == 0x0F and _funct3 == 0x1)
+                or _is_sfence_vma
             )
 
             # Per-field: canIssue (Spec Section 1.3)
