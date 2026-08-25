@@ -112,6 +112,22 @@ applied at the ROB head in Commit. The FUPool/CSR SFU computes the per-CSR
 update dict at execute but NEVER writes CSR state at execute time (a
 speculative/wrong-path faulted instruction must not poison mstatus/mepc).
 
+> **2026-08-24 amendment (hypervisor `_hs` arc, plan-set
+> `2026-08-24-plan-set-hypv-hs.md`):** Mechanism 2's fault-taken dict for
+> **exceptions (fc>0) is now GENERATED AT THE ROB HEAD** by Commit's head-time
+> generator (`commit_cl._build_head_trap_dict`), not computed at execute.
+> WB/FU/LSU forward only `FaultInfo` (fault_code/addr/addr2/inst) to the ROB's
+> shared fault slot; Commit builds the dict from the slot + `robhi_pc` +
+> **committed CSR state** via a new Commit→CSRFile `csr_read` port (wired
+> through IEW). This resolves the delegated-LSQ-fault gap (the WB `_bfi2`
+> builder hardcoded PRV_M with no medeleg) and the sepc gap (WB had no PC;
+> the head has `robhi_pc`). The serializing-CSR invariant (every CSR op is
+> `IsSerializeAfter`+`IsNonSpeculative`, squashes+re-fetches younger at commit)
+> makes the committed-state read equal to the Execute-time snapshot, so
+> head-time generation is architecturally correct. Returns (SRET/MRET/MNRET,
+> fc=0) keep their FUPool-computed dict (Mechanism 1). See §4 Mechanism 2
+> delegation below.
+
 - **Mechanism 1 — CSR SFU commit update:** when an SFU-routed instruction
   (sret/mret/mnret/ecall/wfi/CSR_*) COMMITS at the ROB head, its pre-computed
   per-CSR update dict is applied via `csr_file.trap_write(tid, dict)`:
@@ -129,14 +145,26 @@ speculative/wrong-path faulted instruction must not poison mstatus/mepc).
   the ROB, but **only the OLDEST NON-SQUASHED faulted instruction's fault
   info is saved — one shared per-thread fault slot**. When that instruction
   reaches the ROB head, Commit takes the fault and applies its per-CSR
-  update dict (computed at execute from fault_info + pc):
-  - **Illegal/fault** (fc>0): mcause=fc, mepc=fault_pc, mtval=fault_addr,
-    MPP=current_prv, priv=M; hypervisor fc 0x14-0x17 write mtval2/mtinst.
+  update dict. **Since 2026-08-24 the exception dict is GENERATED AT THE
+  HEAD** (`commit_cl._build_head_trap_dict` from `robhi_fault` + `robhi_pc`
+  + committed `csr_read` — see amendment above):
+  - **Illegal/fault** (fc>0), M-mode: mcause=fc, mepc=fault_pc,
+    mtval=fault_addr, MPP=current_prv, priv=M; hypervisor fc 0x14-0x17 write
+    mtval2/mtinst.
+  - **Illegal/fault (fc>0), DELEGATED S-mode** (taken from S/U and
+    `medeleg bit[fc]` set): scause=fc, sepc=fault_pc, stval=fault_addr,
+    sstatus.SPP=current_prv, **priv stays S**, hypervisor fc 0x14-0x17 write
+    htval/htinst; redirect to stvec (mode-aware vectored). This branch
+    covers ALL fault sources (FUPool-computed AND LSQ-detected translation
+    faults, direct_complete, I-fetch) — the hypervisor `_hs` tests
+    (`load_error_hs`/`store_error_hs`) delegate fc 0x15/0x17 to S-mode.
   - A younger fault never overwrites the oldest; a squashed faulted entry is
     skipped (the next-oldest non-squashed fault survives).
 - **Carry path:** `FUCompleteBundle.trap_updates` (new dict field) →
   `wb_rob_update_trap_updates` → `ROBEntry.trap_updates` (or the shared
-  per-thread fault slot for M2). Commit applies at the head only.
+  per-thread fault slot for M2). Commit applies at the head only. For
+  exceptions (fc>0) the FUPool no longer produces `trap_updates` — WB
+  forwards `fault_info` only, and the head generator builds the dict.
 - **fence.i**: flush (existing icache interface).
 
 Commit's §3.6 fault branch no longer calls `s.cpu_trap` → TB. It applies the

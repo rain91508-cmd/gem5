@@ -6,13 +6,14 @@
 
 ---
 
-Last updated: 2026-08-24 (session: P4 dirty + ma_fetch — RESOLVED + COMMITTED)
+Last updated: 2026-08-25 (session: hypervisor `_hs` — RESOLVED + STAGED, ROB-head trap-gen refactor)
 
 ## Current Focus
-
-Ready for next task. P4 work (rv64si-p-dirty + rv64mi-p-ma_fetch) is complete,
-fully regression-tested, and committed — see `session_log.md` and
-`2026-08-23-plan-set-dirty-and-mafetch.md`.
+Ready for next task. The hypervisor `*_hs` FAILs are RESOLVED via the
+ROB-head CSR-update refactor (see `session_log.md` and
+`2026-08-24-plan-set-hypv-hs.md`) — merged + verified + staged (not yet
+committed). Next arcs available: interrupt-path (6) / MCE (7) TB-owned
+trap-state TODOs, fence_i hist over-hold, mid-block-branch bpred.
 
 ## Test Status
 
@@ -32,11 +33,11 @@ standard; `det=0` is `id()`-based/path-dependent (Trap #19).
 | rv64uf-p-* (11) | 11/11 PASS | FP feature COMPLETE. |
 | rv64ud-p-* (12) | 12/12 PASS | FP feature COMPLETE. |
 | rv64uz-p-* (62) | 62/62 PASS | Z-suite COMPLETE (`9b9ca838c3`). |
-| rv64mi-p-* (17) | **16/17** | illegal PASS (ADR 0040); **ma_fetch now PASS (completion-guarantee, Route A)**; breakpoint pre-existing unrelated FAIL. |
-| rv64si-p-* (7) | **7/7** | **dirty PASS (fence.vma-squash)** + icache-alias PASS; csr/sbreak/scall/wfi/ma_fetch PASS. |
+| rv64mi-p-* (17) | **17/17 PASS** | illegal + ma_fetch PASS; **breakpoint now PASS** (verified on canonical 2026-08-25 — previously a known pre-existing FAIL, since fixed by prior commits). |
+| rv64si-p-* (7) | **7/7 PASS** | dirty PASS (fence.vma-squash) + icache-alias PASS; csr/sbreak/scall/wfi/ma_fetch PASS. |
 | rv64ssvnapot-p-* (1) | 1/1 PASS | Sv39 MMU interface + TB walker (`9610128bb0`). |
 | rv64mzicbo-p-* (1) | 1/1 PASS | CBO ops via core→cache interface (`c3acdbf405`). |
-| hypervisor-p-* + svadu (5) | 3/5 | Two-stage MMU + H CSRs (`dc816456cf`). The 2 `*_hs` variants (`load_error_hs`, `store_error_hs`) FAIL exit=5 on BASELINE HEAD too (pre-existing, unrelated to the P4 dirty/ma_fetch fixes). |
+| hypervisor-p-* + svadu (5) | **5/5 PASS** | **`*_hs` variants FIXED (ROB-head trap-gen, medeleg delegation; load_error_hs @1464, store_error_hs @1590)**. |
 
 ### Block-level unit tests (canonical, PYMTL3_SEED=0)
 
@@ -81,11 +82,15 @@ hardware-faithful. Recommend a one-line spec amendment.
 
 ## Open Issues / TODOs
 
-- **[OPEN] — hypervisor `*_hs` tests FAIL exit=5 (pre-existing, newly
-  documented 2026-08-24):** `hypervisor-p-2-stage_translation_implicit_load_
-  error_hs` + `hypervisor-svadu-p-2-stage_translation_implicit_store_error_hs`
-  fail exit=5 at det=1 (1369/1493 cyc), identically on baseline HEAD. Pending
-  grill → not part of any current arc; separate analyze session.
+- **[TODO] — Interrupt path TB-owned (fault/trap audit path 6, 2026-08-24):**
+  interrupt delivery reads committed CSRs in the TB and the TB
+  `_cpu_trap_handler` mutates CSR state directly — an ADR 0040 "core owns trap
+  state" violation (no trap-dict mechanism). Larger follow-on scope; not part of
+  the `_hs` fix. Needs a separate design/grill.
+- **[TODO] — MCE noCapableFU TB-owned (fault/trap audit path 7, 2026-08-24):**
+  Commit §3.2 step 7 MCE path calls `s.cpu_trap` directly with a hardcoded
+  sentinel (not delegable). Outside the trap-dict mechanism; acceptable as-is
+  but outside ADR 0040. Follow-on.
 - **[OPEN] — fence_i ADR-0016 hist over-hold leak (2-A):** per-row free
   predicate = design change (spec-gap). Separate grill before implement.
 - **[OPEN] — Mid-block-branch bpred gap (2026-08-16):** mid-block branches

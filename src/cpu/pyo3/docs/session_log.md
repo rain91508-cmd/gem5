@@ -9,6 +9,56 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-24/25: **hypervisor `_hs` FAILs RESOLVED — ROB-head CSR-update generation
+  refactor (staged, not yet committed).** Session `debug2`, two-phase
+  analyze→grill→implement.
+  - **Problem:** `hypervisor-p-2-stage_translation_implicit_load_error_hs` +
+    `hypervisor-svadu-p-2-stage_translation_implicit_store_error_hs` FAIL exit=5
+    at det=1 (1369/1493 cyc). The `_hs` (S-mode-delegated) guest-page-fault
+    (fc 0x15/0x17) was trapped in M-mode: the WB LSQ-fault dict
+    (`write_back_cl.py` `_bfi2` branch) hardcoded `PRV_M=3` with NO medeleg
+    delegation, so `scause` was never set and the S-mode `check_fault` handler
+    fell through to fail. The FUPool already had the correct medeleg→S-mode
+    delegation branch (`fu_pool_cl.py:1089-1128`) but it is unreachable for
+    LSQ-detected translation faults (the fault rides `bundle.fault_info`, not
+    FUPool `fault_detect`).
+  - **Grill evolution (user-driven):** the user challenged the initial
+    "completion-time CSR read is racy" rationale. Six verification rounds
+    established: (1) both fault paths share the same "record at ROB, apply at
+    ROB-head `trap_write`" mechanism (shared oldest-non-squashed fault slot);
+    (2) CSR writes are `IsSerializeAfter`+`IsNonSpeculative` (IQ hold until
+    `nonSpecInstReady` at head), so a faulted load surviving to head re-executed
+    after any CSR write it depends on — completion-time read == Execute-time
+    **by the serializing-CSR invariant** (no snapshot needed); (3) audit of ALL
+    8 fault/trap paths: paths 1/2 = CSR SFU (FUPool-implemented, BRANCH-cluster
+    method), paths 3/4/5/8 converge on the single divergent WB `_bfi2` branch,
+    paths 6/7 TB-owned. **User directed the FULL refactor:** move per-CSR
+    trap-dict GENERATION from WB+FUPool into a head-time generator in Commit at
+    the §3.6 fault-taken point; WB/FU/LSU forward only FaultInfo; the generator
+    builds the dict from `robhi_fault` + `robhi_pc` + committed CSR state (new
+    Commit→CSRFile `csr_read` port).
+  - **Fix:** `commit_cl.py` head-time generator (`_build_head_trap_dict`) —
+    M-mode dict (mcause/mepc/mtval/mtval2/mtinst + MPP/MPIE/MIE RMW) AND
+    medeleg→S-mode delegation (scause/sepc/stval/htval/htinst + SPP + PRV-S +
+    `_redirect`→stvec); **sepc@0x141 = fault PC** (the gap WB couldn't fill).
+    `write_back_cl.py`: deleted the `_bfi2` LSQ-fault dict builder (~150 lines),
+    WB forwards only `fault_info`/`trap_updates`; FUPool-fault `fault_addr` now 0
+    for exceptions (fixes rv64mi-p-illegal mtval). `fu_pool_cl.py`: deleted the
+    exception/fault dict compute (returns kept). Wired the new Commit `csr_read`
+    port through iew/o3_control/o3_core → CSRFile.read. `rob_cl.py` unchanged.
+  - **Verification (canonical):** both `_hs` targets PASS (1464/1590 cyc);
+    18/18 regression PASS (3 non-`_hs` siblings, rv64si-p-* ×7, rv64mi-p-* ×5,
+    rv64ui-p-add, rv64mzicbo); block tests Commit 65/WriteBack 89/CSRFile
+    29/ROB 59/LSQParent 265/SQStore 117/DTLBProbe 29 PASS, FUPool 50/51 (1
+    pre-existing fadds). **rv64mi-p-breakpoint now PASSES** (verified on
+    canonical — previously a known pre-existing FAIL, since fixed by prior
+    commits). Staged: 6 o3 files (250+/209-). ADR 0040 amended (§4 Mechanism 2:
+    head-time generation + delegated-S-mode variant).
+  - **Merged files (staged):** commit_cl.py, write_back_cl.py, fu_pool_cl.py,
+    iew_cl.py, o3_control_cl.py, o3_core_cl.py.
+  - **Plan-set:** `2026-08-24-plan-set-hypv-hs.md`.
+  - **Resolves:** the `[OPEN] hypervisor *_hs tests FAIL exit=5` TODO.
+
 - 2026-08-23: **rv64si-p-dirty exit=9 + rv64mi-p-ma_fetch TIMEOUT both RESOLVED —
   staged (not yet committed).** Two-phase analyze→grill→implement workflow.
   - **dirty** (Option-B fence-entry initially, SUPERSEDED by the user-directed
