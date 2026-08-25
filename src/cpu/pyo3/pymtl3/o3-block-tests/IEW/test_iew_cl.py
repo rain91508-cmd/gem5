@@ -7836,9 +7836,18 @@ class TestCSRWiringReadOperand:
         ), f"ro_int.csr_read(uninitialized) returned {val}, expected 0"
 
     def test_csr_read_returns_misa_default(self):
-        """Reading misa (0x301) returns the RV64G default after reset."""
+        """Reading misa (0x301) returns the model's reset default (C=1).
+
+        misa reset value is the model's canonical MISA_DEFAULT
+        (0x800000000014112D, C bit set per Fetch_Block_Spec §2.5 GRILL
+        DECISION 3 — RVC-always-on). Assert against the constant so a
+        future GRILL-driven misa change can't strand this test.
+        """
+        from o3.csr_file_cl import MISA_DEFAULT
+
         dut = make_iew()
         val = dut.ro_int.csr_read(tid=0, csr_num=0x301)
-        assert (
-            val == 0x8000000000141129
-        ), f"ro_int.csr_read(misa) returned {hex(val)}, expected 0x8000000000141129"
+        assert val == MISA_DEFAULT, (
+            f"ro_int.csr_read(misa) returned {hex(val)}, "
+            f"expected {hex(MISA_DEFAULT)}"
+        )

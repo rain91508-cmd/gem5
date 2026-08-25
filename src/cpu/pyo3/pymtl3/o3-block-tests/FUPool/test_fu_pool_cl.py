@@ -13,8 +13,12 @@ import sys
 # Ensure conftest is loaded for real pymtl3 + pyisa setup
 sys.path.insert(0, os.path.dirname(__file__))
 
-from conftest import make_fupool, make_add_instruction, make_float_add_instruction, make_add_operands
-
+from conftest import (
+    make_add_instruction,
+    make_add_operands,
+    make_float_add_instruction,
+    make_fupool,
+)
 
 # ---------------------------------------------------------------------------
 # Spec §3.6, §8.1 — Reset clears all pipelines
@@ -191,16 +195,24 @@ class TestCompletionTiming:
         # Spy on fu_complete to capture the fired bundle
         captured = []
         _orig = dut.fu_complete.method
+
         def _spy(bundle, _o=_orig):
             captured.append(bundle)
             _o(bundle)
+
         dut.fu_complete.method = _spy
 
         inst = make_add_instruction(rs1_val=100, rs2_val=200)
         req = FUOperandReq(
-            valid=True, inst=inst, operands_data=[100, 200, 0, 0],
-            op_class=P.OpClass_IntAlu, seqnum=1, dest_count=1,
-            fu_idx=fu_idx, squashed=False, inst_list_idx=5,
+            valid=True,
+            inst=inst,
+            operands_data=[100, 200, 0, 0],
+            op_class=P.OpClass_IntAlu,
+            seqnum=1,
+            dest_count=1,
+            fu_idx=fu_idx,
+            squashed=False,
+            inst_list_idx=5,
         )
         dut.fu_operand_int(req)
 
@@ -212,14 +224,18 @@ class TestCompletionTiming:
         dut.sim_tick()
 
         # After tick: fu_complete fired with the correct bundle.
-        assert len(captured) == 1, f"Expected 1 fu_complete, got {len(captured)}"
+        assert (
+            len(captured) == 1
+        ), f"Expected 1 fu_complete, got {len(captured)}"
         bundle = captured[0]
         assert bundle.seqnum == 1
         assert bundle.result_data[0].data == 300  # 100 + 200
         # R15: state_complete slot is NOT cleared in @update_once —
         # the clear is deferred to the next tick's @update_ff via
         # pending_complete_fired flag.
-        assert dut.state_complete_int[fu_idx].valid is True  # fired but not yet recycled
+        assert (
+            dut.state_complete_int[fu_idx].valid is True
+        )  # fired but not yet recycled
         assert dut.pending_complete_fired_int[fu_idx] is True
         # pending_compute was consumed
         assert dut.pending_compute_int[fu_idx].valid is False
@@ -242,11 +258,19 @@ class TestCompletionTiming:
         fu_idx = resp.fu_idx
         assert resp.actual_latency == 3  # IntMult is 3-cycle
 
-        inst = make_add_instruction()  # reuse ADD inst (compute works for testing)
+        inst = (
+            make_add_instruction()
+        )  # reuse ADD inst (compute works for testing)
         req = FUOperandReq(
-            valid=True, inst=inst, operands_data=[100, 200, 0, 0],
-            op_class=P.OpClass_IntMult, seqnum=1, dest_count=1,
-            fu_idx=fu_idx, squashed=False, inst_list_idx=5,
+            valid=True,
+            inst=inst,
+            operands_data=[100, 200, 0, 0],
+            op_class=P.OpClass_IntMult,
+            seqnum=1,
+            dest_count=1,
+            fu_idx=fu_idx,
+            squashed=False,
+            inst_list_idx=5,
         )
         dut.fu_operand_int(req)
         dut.sim_tick()
@@ -266,7 +290,10 @@ class TestFuCompleteBundle:
 
     def test_fu_complete_bundle_default_fields(self):
         """Spec §1.2: FUCompleteBundle defaults."""
-        from o3.interfaces.fu_complete_ifc import FUCompleteBundle, FUDestResult
+        from o3.interfaces.fu_complete_ifc import (
+            FUCompleteBundle,
+            FUDestResult,
+        )
 
         b = FUCompleteBundle()
         assert b.valid is False
@@ -385,9 +412,15 @@ class TestPyisaIntegration:
 
         inst = make_add_instruction(rs1_val=100, rs2_val=200)
         req = FUOperandReq(
-            valid=True, inst=inst, operands_data=[100, 200, 0, 0],
-            op_class=P.OpClass_IntAlu, seqnum=1, dest_count=1,
-            fu_idx=fu_idx, squashed=False, inst_list_idx=5,
+            valid=True,
+            inst=inst,
+            operands_data=[100, 200, 0, 0],
+            op_class=P.OpClass_IntAlu,
+            seqnum=1,
+            dest_count=1,
+            fu_idx=fu_idx,
+            squashed=False,
+            inst_list_idx=5,
         )
         dut.fu_operand_int(req)
 
@@ -399,11 +432,11 @@ class TestPyisaIntegration:
     def test_end_to_end_fadds_through_fupool(self):
         """D4: end-to-end FADD.S through FUPoolCL (FPU_RR category).
 
-        Currently _build_operands returns None for FPU_RR → compute(None) fails.
-        After D4 fix, this should compute correctly.
+        Computes cleanly when the Execute-time mstatus_fs stamp is present.
         """
         from o3.interfaces.fu_operand_ifc import FUOperandReq
         from o3.params import O3Params as P
+        from pyisa.riscv.fp import FPUStatus
 
         dut = make_fupool()
         resp = dut.getUnit_float(P.OpClass_FloatAdd, seqnum=1)
@@ -411,19 +444,32 @@ class TestPyisaIntegration:
 
         inst = make_float_add_instruction(rd=10, rs1=8, rs2=9)
         assert inst.category == "FPU_RR"
+        # ReadOperandBaseCL captures mstatus.FS at Execute time and stamps
+        # inst.mstatus_fs for IsFloating ops (read_operand_base_cl.py). A
+        # bare decoded Instruction handed to fu_operand_float must carry the
+        # same stamp; the getattr default 0 (OFF) would otherwise make
+        # FUPool's FS=off illegal-instruction trap fire (spec §2.4).
+        inst.mstatus_fs = FPUStatus.DIRTY
 
         req = FUOperandReq(
-            valid=True, inst=inst, operands_data=[1, 2, 0, 0],
-            op_class=P.OpClass_FloatAdd, seqnum=1, dest_count=1,
-            fu_idx=fu_idx, squashed=False, inst_list_idx=7,
+            valid=True,
+            inst=inst,
+            operands_data=[1, 2, 0, 0],
+            op_class=P.OpClass_FloatAdd,
+            seqnum=1,
+            dest_count=1,
+            fu_idx=fu_idx,
+            squashed=False,
+            inst_list_idx=7,
         )
         dut.fu_operand_float(req)
 
         # D4 GREEN: compute should succeed, not fault
         assert dut.pending_compute_float[fu_idx].valid is True
-        assert dut.pending_compute_float[fu_idx].fault_detect is False, (
-            "FPU_RR not handled by _build_operands"
-        )
+        assert (
+            dut.pending_compute_float[fu_idx].fault_detect is False
+        ), "FPU_RR not handled by _build_operands"
+        assert dut.pending_compute_float[fu_idx].fault_type == 0
 
 
 # ---------------------------------------------------------------------------

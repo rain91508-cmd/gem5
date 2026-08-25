@@ -359,6 +359,30 @@ class RenameMapCL(Component):
         s._make_ckpt_tid = _make_ckpt_tid
         s._make_ckpt_valid = _make_ckpt_valid
 
+        # ------------------------------------------------------------------
+        # Boot checkpoint (cold-start CAM guarantee, plan-set 2026-08-25).
+        # The interval-counter safety net (ADR 0005) guarantees "CAM never
+        # misses" only AFTER the first interval save (SquashCheckpointInterval
+        # instructions).  A squash of the very first instructions (before
+        # any save) therefore CAM-misses and leaves spec_map stale → the
+        # squash walk frees a phys reg that is still mapped (double-alloc).
+        # Seed slot 0 at reset as a valid boot checkpoint with seqnum 0 and
+        # the reset architectural map so the CAM always finds a floor
+        # checkpoint.  Normal saves may overwrite it (CAM picks the largest
+        # seqnum <= SQ); trap arch-restore re-seeds it alongside the map.
+        # cl_check: const_func
+        def _seed_boot_ckpt():
+            """Seed checkpoint slot 0 with the reset architectural map.
+
+            Returns (seqnum, tid, valid) metadata matching a slot-0 save
+            of the reset spec_map: ckpt_seqnum[0]=0, ckpt_tid[0]=0
+            (thread 0), ckpt_valid[0]=True.  The caller copies the freshly
+            built spec_map into ckpt_map[0].
+            """
+            return (0, 0, True)
+
+        s._seed_boot_ckpt = _seed_boot_ckpt
+
         # cl_check: const_func
         def _make_bypass_phys_reg():
             """Create bypass phys-reg array: all default PhysRegId.
@@ -492,6 +516,16 @@ class RenameMapCL(Component):
         s._state_ckpt_seqnum = _make_ckpt_seqnum()
         s._state_ckpt_tid = _make_ckpt_tid()
         s._state_ckpt_valid = _make_ckpt_valid()
+        # Boot checkpoint: seed slot 0 with the reset map (cold-start CAM
+        # guarantee, plan-set 2026-08-25).  Mirrors the reset-block seeding.
+        _boot_seqnum, _boot_tid, _boot_valid = _seed_boot_ckpt()
+        s._state_ckpt_seqnum[0] = _boot_seqnum
+        s._state_ckpt_tid[0] = _boot_tid
+        s._state_ckpt_valid[0] = _boot_valid
+        for _c in range(s._cfg_num_renameable_classes):
+            for _a in range(s._cfg_max_arch_regs):
+                if _a < s._cfg_num_arch_regs_per_class[_c]:
+                    s._state_ckpt_map[0][_c][_a] = s._state_spec_map[0][_c][_a]
         # Circular-next-free pointer for slot allocation (Spec Section 4.8 M8).
         s._state_ckpt_next_free = 0
         # Overflow pulse (Spec Section 4.8 m8): pulses when a save
@@ -1227,6 +1261,18 @@ class RenameMapCL(Component):
                 s._state_ckpt_seqnum = _make_ckpt_seqnum()
                 s._state_ckpt_tid = _make_ckpt_tid()
                 s._state_ckpt_valid = _make_ckpt_valid()
+                # Boot checkpoint: seed slot 0 with the reset map (cold-start
+                # CAM guarantee, plan-set 2026-08-25).  Mirrors construct init.
+                _boot_seqnum, _boot_tid, _boot_valid = _seed_boot_ckpt()
+                s._state_ckpt_seqnum[0] = _boot_seqnum
+                s._state_ckpt_tid[0] = _boot_tid
+                s._state_ckpt_valid[0] = _boot_valid
+                for _c in range(s._cfg_num_renameable_classes):
+                    for _a in range(s._cfg_max_arch_regs):
+                        if _a < s._cfg_num_arch_regs_per_class[_c]:
+                            s._state_ckpt_map[0][_c][_a] = s._state_spec_map[
+                                0
+                            ][_c][_a]
                 s._state_ckpt_next_free = 0
                 s._state_ckpt_overflow = False
 
@@ -1403,6 +1449,23 @@ class RenameMapCL(Component):
                             and s._state_ckpt_tid[m] == restore_tid
                         ):
                             s._state_ckpt_valid[m] = False
+                    # Re-seed the boot checkpoint (slot 0, seqnum 0, reset
+                    # map) so the cold-start CAM guarantee holds again after
+                    # the trap — the forced re-save (rename _pending_ckpt_forced)
+                    # then overwrites it on the first post-trap instruction.
+                    if restore_tid == 0:
+                        _boot_seqnum, _boot_tid, _boot_valid = (
+                            _seed_boot_ckpt()
+                        )
+                        s._state_ckpt_seqnum[0] = _boot_seqnum
+                        s._state_ckpt_tid[0] = _boot_tid
+                        s._state_ckpt_valid[0] = _boot_valid
+                        for _c in range(s._cfg_num_renameable_classes):
+                            for _a in range(s._cfg_max_arch_regs):
+                                if _a < s._cfg_num_arch_regs_per_class[_c]:
+                                    s._state_ckpt_map[0][_c][_a] = (
+                                        s._state_arch_map[restore_tid][_c][_a]
+                                    )
                     s._state_restore_done = True
                     s._pending_arch_restore = None
                     # Discard any pending bypass/setEntry (stale after restore)

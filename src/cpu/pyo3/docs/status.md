@@ -6,20 +6,23 @@
 
 ---
 
-Last updated: 2026-08-25 (session: interrupt-path (6) / MCE (7) TB-owned trap-state — RESOLVED + STAGED)
+Last updated: 2026-08-25 (session: all block-level test failures FIXED — 2284 passed / 0 failed, ISA 204/204 PASS)
 
 ## Current Focus
-Ready for next task. The interrupt-path (6) and MCE (7) TB-owned trap-state
-TODOs are RESOLVED via the ADR 0040 "core owns trap state" refactor
-(plan-set `docs/superpowers/plans/2026-08-25-plan-set-intr-mce-tb-owned.md`)
-— merged + verified + staged (not yet committed). Interrupt delivery is now
-fully core-owned (bare IRQ line on `interrupt_in`; eligibility + trap dict +
-vectored mtvec redirect computed in Commit via `csr_read`/`trap_write`; TB
-`_cpu_trap_handler` interrupt mutation deleted). MCE noCapableFU routes
-through the head-time dict (0xFF sentinel → mcause 0x13) + `trap_write` +
-`_redirect`; Commit harness mocks added. Remaining arcs: MCE producer wiring
-(IQ getUnit at issue — documented follow-on), fence_i hist over-hold,
-mid-block-branch bpred.
+ALL block-level test failures FIXED (2026-08-25). The 4 previously-failing
+tests are resolved: 3 were stale tests updated to match current ADR/plan
+behavior (FUPool `test_end_to_end_fadds_through_fupool` — stamp
+`mstatus_fs=DIRTY` per ReadOperandBaseCL; IEW `test_csr_read_returns_misa_default`
+— assert `MISA_DEFAULT` (0x...112D) per Fetch_Block_Spec §2.5 GRILL
+DECISION 3; O3Control `test_fault_sets_trap_pending` — assert the 1-cycle
+TrapPending transient per Commit_Block_Spec §3.6); 1 was a **real model
+bug** (O3Control `test_squash_walk_bridge_activated` — cold-start squash
+CAM-miss double-alloc) fixed with a **boot checkpoint** (slot 0 seeded at
+reset in `rename_map_cl.py` + `rename_cl.py` mirror, plan-set
+`2026-08-25-plan-set-block-test-stale-fixes.md`). Full validation:
+block sweep **2284 passed / 0 failed**, ISA **204/204 PASS**, no new
+pending-var violations. Remaining arcs: MCE producer wiring, fence_i hist
+over-hold, mid-block-branch bpred.
 
 ## Test Status
 
@@ -32,24 +35,38 @@ standard; `det=0` is `id()`-based/path-dependent (Trap #19).
 
 | Suite | Status | Notes |
 |-------|--------|-------|
-| rv64ui-p-* | 51/51 PASS | auipc + rvc regressions fixed (`5e47c902e6`); fence_i/ld_st re-verified. |
-| rv64um-p-* (13) | 13/13 PASS | |
-| rv64uc-p-* (1) | 1/1 PASS | rvc PASS@1141. |
-| rv64ua-p-* (19) | 19/19 PASS @60K | lrsc sole 20K-cap known-slow (PASSes @60K). |
-| rv64uf-p-* (11) | 11/11 PASS | FP feature COMPLETE. |
-| rv64ud-p-* (12) | 12/12 PASS | FP feature COMPLETE. |
-| rv64uz-p-* (62) | 62/62 PASS | Z-suite COMPLETE (`9b9ca838c3`). |
-| rv64mi-p-* (17) | **17/17 PASS** | illegal + ma_fetch PASS; **breakpoint now PASS** (verified on canonical 2026-08-25 — previously a known pre-existing FAIL, since fixed by prior commits). |
+| rv64ui-p-* (54) | **54/54 PASS** | auipc + rvc regressions fixed (`5e47c902e6`); fence_i/ld_st re-verified. |
+| rv64um-p-* (13) | **13/13 PASS** | |
+| rv64uc-p-* (1) | **1/1 PASS** | rvc PASS@1141. |
+| rv64ua-p-* (19) | **19/19 PASS @60K** | lrsc sole 20K-cap known-slow (PASSes @60K, 191s). |
+| rv64uf-p-* (11) | **11/11 PASS** | FP feature COMPLETE. |
+| rv64ud-p-* (12) | **12/12 PASS** | FP feature COMPLETE. |
+| rv64uz-p-* (63) | **63/63 PASS** | Z-suite COMPLETE (`9b9ca838c3`); zba/zbb/zbc/zbkb/zbkx/zbs/uzfh/uzicond/uziccid. |
+| rv64mi-p-* (17) | **17/17 PASS** | illegal + ma_fetch PASS; **breakpoint PASS** (verified on canonical 2026-08-25 — previously a known pre-existing FAIL, since fixed by prior commits). |
 | rv64si-p-* (7) | **7/7 PASS** | dirty PASS (fence.vma-squash) + icache-alias PASS; csr/sbreak/scall/wfi/ma_fetch PASS. |
-| rv64ssvnapot-p-* (1) | 1/1 PASS | Sv39 MMU interface + TB walker (`9610128bb0`). |
-| rv64mzicbo-p-* (1) | 1/1 PASS | CBO ops via core→cache interface (`c3acdbf405`). |
+| rv64ssvnapot-p-* (1) | **1/1 PASS** | Sv39 MMU interface + TB walker (`9610128bb0`). |
+| rv64mzicbo-p-* (1) | **1/1 PASS** | CBO ops via core→cache interface (`c3acdbf405`). |
 | hypervisor-p-* + svadu (5) | **5/5 PASS** | **`*_hs` variants FIXED (ROB-head trap-gen, medeleg delegation; load_error_hs @1464, store_error_hs @1590)**. |
+
+**Full sweep 2026-08-25 (canonical, `run_regression_status.sh`, PYMTL3_SEED=0
+PYTHONHASHSEED=0): 204/204 PASS — 0 FAIL / 0 TIMEOUT / 0 ERROR.**
 
 ### Block-level unit tests (canonical, PYMTL3_SEED=0)
 
-All PASS across 29 dirs (2026-08-11 baseline). Known pre-existing failures:
-FUPool `test_end_to_end_fadds_through_fupool`, IEW
-`test_csr_read_returns_misa_default` (misa 0x112d vs 0x1129 expectation).
+**All PASS across 30 dirs (re-verified 2026-08-25): 2284 passed, 0 failed.**
+The 4 previously-failing tests are fixed:
+- FUPool `test_end_to_end_fadds_through_fupool` — stale test updated
+  (stamp `mstatus_fs=DIRTY` per ReadOperandBaseCL Execute-time capture)
+- IEW `test_csr_read_returns_misa_default` — stale test updated
+  (assert `MISA_DEFAULT` 0x...112D per Fetch_Block_Spec §2.5 GRILL
+  DECISION 3)
+- O3Control `test_fault_sets_trap_pending` — stale test updated (assert
+  the 1-cycle TrapPending transient per Commit_Block_Spec §3.6)
+- O3Control `test_squash_walk_bridge_activated` — **real model bug**
+  (cold-start squash CAM-miss double-alloc) fixed with a boot checkpoint
+  (slot 0 seeded at reset; plan-set
+  `2026-08-25-plan-set-block-test-stale-fixes.md`)
+
 IEW `test_branch_cluster_has_dedicated_fus` updated for NumFUs_Branch 2→3
 (ADR 0040 CSR SFU).
 
@@ -110,10 +127,6 @@ hardware-faithful. Recommend a one-line spec amendment.
   only, count=0).
 - **[LOW] — FENCE / No_OpClass spec compliance:** NoOp routes through Int IQ
   (not spec-compliant); FENCE `IsNonSpeculative=False`. No test failures.
-- **[LOW] — IEW test_fence_complete_clears_lq_sq_fence_entries pre-existing
-  failure:** fails identically with and without recent fixes.
-- **[LOW] — rv64mi-p-breakpoint (pre-existing unrelated FAIL):** fails
-  identically on baseline; outside the dirty/ma_fetch arc.
 
 ## Reference
 

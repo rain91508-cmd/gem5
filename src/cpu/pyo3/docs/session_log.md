@@ -9,6 +9,57 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-25: **All block-level test failures FIXED** (plan-set
+  `2026-08-25-plan-set-block-test-stale-fixes.md`). Two-phase analyze →
+  grill → implement.
+  - **3 stale tests updated** (no model change):
+    - FUPool `test_end_to_end_fadds_through_fupool` — stamped
+      `inst.mstatus_fs = FPUStatus.DIRTY` in the test (mirrors
+      ReadOperandBaseCL Execute-time capture); the FUPool FS=off trap
+      (spec §2.4) was misreading the getattr default 0 as FS=OFF.
+    - IEW `test_csr_read_returns_misa_default` — now asserts against
+      `MISA_DEFAULT` (0x...112D, C bit set) per Fetch_Block_Spec §2.5
+      GRILL DECISION 3; was asserting the pre-change ADR-0011 value
+      0x...1129. Also amended ADR 0011 with a supersession note.
+    - O3Control `test_fault_sets_trap_pending` — asserts the 1-cycle
+      TrapPending transient in the cycle right after ROB insert (fault
+      stamped at insert since DECISION 1 2026-08-13), mirroring Commit
+      `test_trap_sets_trap_pending`.
+  - **1 real model bug fixed — cold-start squash double-alloc:**
+    O3Control `test_squash_walk_bridge_activated` failed deterministically
+    (not a shared-process artifact as first believed). A squash of the
+    first instructions (before the first interval checkpoint save at
+    instruction 16) CAM-misses; the walk frees a phys reg still mapped in
+    spec_map → double-alloc. Fixed with a **boot checkpoint**: slot 0
+    seeded at reset (`ckpt_seqnum=0`, reset arch map) in `rename_map_cl.py`
+    (construct + reset + trap arch-restore re-seed) AND in `rename_cl.py`'s
+    local checkpoint-metadata mirror (construct + reset + trap
+    invalidation re-seed) — the CAM lookup reads rename's own mirror.
+  - **Files:** `pymtl3/o3/rename_map_cl.py`, `pymtl3/o3/rename_cl.py`,
+    `pymtl3/o3-block-tests/{FUPool,IEW,O3Control}/*.py`,
+    `docs/superpowers/o3_testbench/adr/0011-add-csr-file-to-iew.md`.
+  - **Validation:** block sweep **2284 passed / 0 failed** (all 30 dirs);
+    ISA **204/204 PASS** (run_regression_status.sh); squash_walk passes
+    4× seeds; pending-var check: no new violations.
+
+- 2026-08-25: **Full regression re-run (post-`27deaea0d9` trap-state commit).**
+  Re-ran the entire status.md matrix on canonical after the interrupt/MCE
+  trap-state commit.
+  - **ISA (204 ELFs, `run_regression_status.sh`, PYMTL3_SEED=0
+    PYTHONHASHSEED=0): 204/204 PASS — 0 FAIL / 0 TIMEOUT / 0 ERROR.**
+    All suites green: ui 54, um 13, uc 1, ua 19, uf 11, ud 12, uz 63,
+    mi 17 (breakpoint PASS), si 7, ssvnapot 1, mzicbo 1, hypervisor+svadu 5
+    (incl. both `_hs`). rv64ua-p-lrsc PASS @60K (191s, sole known-slow).
+  - **Block-level (30 dirs, separate pytest processes, PYMTL3_SEED=0):
+    2280 passed, 4 failed.** The 4 are the known pre-existing fails
+    (FUPool `test_end_to_end_fadds_through_fupool`, IEW
+    `test_csr_read_returns_misa_default`, O3Control
+    `test_fault_sets_trap_pending`); O3Control
+    `test_squash_walk_bridge_activated` only fails in a shared process
+    (state-leak artifact — PASSES in isolation).
+  - status.md Test Status section updated with verified counts (ui 51→54,
+    uz 62→63, block dirs 29→30, 2280 passed).
+
 - 2026-08-25: **Interrupt-path (6) + MCE (7) TB-owned trap-state RESOLVED —
   ADR 0040 "core owns trap state" completed (staged, not yet committed).**
   Two-phase analyze→grill→implement (plan-set

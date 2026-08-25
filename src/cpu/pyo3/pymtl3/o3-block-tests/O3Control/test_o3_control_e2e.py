@@ -11,22 +11,32 @@ Observes results via:
 Spec reference: O3_Control_Spec.md Section 3.
 """
 
-from .conftest import make_o3_control_with_mocks
 from o3.params import O3Params as P
 
+from .conftest import make_o3_control_with_mocks
 
 # ======================================================================
 # Helper factories
 # ======================================================================
 
-def make_dyn_inst(seqnum=1, tid=0, num_srcs=0, num_dests=0,
-                   is_nop=False, is_non_spec=False, fault=0,
-                   serialize_before=False, serialize_after=False,
-                   can_issue=None):
+
+def make_dyn_inst(
+    seqnum=1,
+    tid=0,
+    num_srcs=0,
+    num_dests=0,
+    is_nop=False,
+    is_non_spec=False,
+    fault=0,
+    serialize_before=False,
+    serialize_after=False,
+    can_issue=None,
+):
     """Create a DynInstDecodeRename with selectable fields."""
     from o3.interfaces.decode_rename_ifc import DynInstDecodeRename
+
     if can_issue is None:
-        can_issue = (num_srcs == 0)
+        can_issue = num_srcs == 0
     inst = DynInstDecodeRename()
     inst.dr_inst_seqnum = seqnum
     inst.dr_inst_tid = tid
@@ -58,6 +68,7 @@ def make_dyn_inst(seqnum=1, tid=0, num_srcs=0, num_dests=0,
     inst.dr_inst_size = 4
     # Source/dest register IDs
     from o3.interfaces.types import RegId
+
     for i in range(num_srcs):
         inst.dr_inst_flat_src_reg[i] = RegId(reg_class=0, index=i)
     for i in range(num_dests):
@@ -68,6 +79,7 @@ def make_dyn_inst(seqnum=1, tid=0, num_srcs=0, num_dests=0,
 def make_decode_req(insts, tid=0):
     """Create a DecodeToRenameReq from a list of DynInstDecodeRename."""
     from o3.interfaces.decode_rename_ifc import DecodeToRenameReq
+
     valid = [False] * P.MaxWidth
     for i in range(min(len(insts), P.MaxWidth)):
         valid[i] = True
@@ -81,6 +93,7 @@ def make_decode_req(insts, tid=0):
 def make_wb_update_req(seqnum_list, set_completed=True, set_can_commit=True):
     """Create a WBToROBUpdate marking instructions as complete."""
     from o3.interfaces.wb_rob_ifc import WBToROBUpdate
+
     req = WBToROBUpdate()
     for i, seqnum in enumerate(seqnum_list):
         if i >= P.MaxWidth:
@@ -93,10 +106,16 @@ def make_wb_update_req(seqnum_list, set_completed=True, set_can_commit=True):
     return req
 
 
-def make_iew_squash_req(tid=0, squash_seqnum=0, include_squash_inst=False,
-                         next_pc=0, branch_taken=False):
+def make_iew_squash_req(
+    tid=0,
+    squash_seqnum=0,
+    include_squash_inst=False,
+    next_pc=0,
+    branch_taken=False,
+):
     """Create an IEWToCommitReq with a squash request."""
     from o3.interfaces.iew_commit_ifc import IEWToCommitReq
+
     req = IEWToCommitReq()
     req.ic_squash[tid] = True
     req.ic_squash_seqnum[tid] = squash_seqnum
@@ -109,6 +128,7 @@ def make_iew_squash_req(tid=0, squash_seqnum=0, include_squash_inst=False,
 def make_backward_ctrl_bus(**kwargs):
     """Create a BackwardCtrlBus with overridable fields."""
     from o3.interfaces.backward_ctrl_ifc import BackwardCtrlBus
+
     bus = BackwardCtrlBus()
     for key, val in kwargs.items():
         if hasattr(bus, key):
@@ -120,6 +140,7 @@ def make_backward_ctrl_bus(**kwargs):
 # Test: Basic Rename Pipeline
 # ======================================================================
 
+
 class TestRenamePipeline:
     """Tests that exercise the rename stage via decode_from input."""
 
@@ -130,9 +151,9 @@ class TestRenamePipeline:
         dut = wrapper.dut
         inst = make_dyn_inst(seqnum=1, tid=0, is_nop=True, can_issue=True)
         req = make_decode_req([inst])
-        dut.decode_from(req)               # Cycle N: inject decode
+        dut.decode_from(req)  # Cycle N: inject decode
         assert dut.rename._pending_decode_valid is True
-        wrapper.sim_tick()                  # Cycle N+1: rename processes
+        wrapper.sim_tick()  # Cycle N+1: rename processes
         # rename_to_iew should have been called (even if NOP is filtered,
         # the caller port was exercised)
         # Rename should have consumed the decode request
@@ -150,8 +171,8 @@ class TestRenamePipeline:
         inst = make_dyn_inst(seqnum=1, tid=0, is_nop=True, can_issue=True)
         req = make_decode_req([inst])
         dut.decode_from(req)
-        wrapper.sim_tick()   # @update_once processes decode
-        wrapper.sim_tick()   # @update_ff commits state
+        wrapper.sim_tick()  # @update_once processes decode
+        wrapper.sim_tick()  # @update_ff commits state
         status = dut.rename.get_status(0)
         assert status in (0, 1, 2), f"Unexpected rename status {status}"
 
@@ -162,7 +183,7 @@ class TestRenamePipeline:
         inst = make_dyn_inst(seqnum=42, tid=0, num_dests=1, can_issue=True)
         req = make_decode_req([inst])
         dut.decode_from(req)
-        wrapper.sim_tick()   # Cycle N+1: rename processes, calls rename_to_iew
+        wrapper.sim_tick()  # Cycle N+1: rename processes, calls rename_to_iew
         # Check that rename_to_iew was called
         assert wrapper.rename_to_iew_mock.num_calls >= 1
         last = wrapper.rename_to_iew_mock.calls[-1]
@@ -191,9 +212,10 @@ class TestRenamePipeline:
 # Test: ROB Insert (via rename.rob_insert //= connection)
 # ======================================================================
 
+
 class TestROBInsert:
     """ROB insert is activated indirectly via rename pipeline.
-    
+
     Timing: decode + 1 tick = rename processes + rob_insert called.
     Then 1 more tick = ROB @update_ff applies the insert.
     """
@@ -206,8 +228,8 @@ class TestROBInsert:
         inst = make_dyn_inst(seqnum=1, tid=0, num_dests=1, can_issue=True)
         req = make_decode_req([inst])
         dut.decode_from(req)
-        wrapper.sim_tick()   # rename processes + calls rob_insert (buffered)
-        wrapper.sim_tick()   # ROB @update_ff applies insert
+        wrapper.sim_tick()  # rename processes + calls rob_insert (buffered)
+        wrapper.sim_tick()  # ROB @update_ff applies insert
         assert dut.rob.get_count(0) == 1
 
     def test_multi_inst_insert(self):
@@ -220,14 +242,15 @@ class TestROBInsert:
         ]
         req = make_decode_req(insts)
         dut.decode_from(req)
-        wrapper.sim_tick()   # rename processes
-        wrapper.sim_tick()   # ROB applies
+        wrapper.sim_tick()  # rename processes
+        wrapper.sim_tick()  # ROB applies
         assert dut.rob.get_count(0) == 2
 
 
 # ======================================================================
 # Test: WB Update via external interface
 # ======================================================================
+
 
 class TestWBUpdate:
     """Writeback updates via rob_wb_update external interface.
@@ -242,13 +265,15 @@ class TestWBUpdate:
         # Insert instruction first (needs 2 ticks for ROB insert to apply)
         inst = make_dyn_inst(seqnum=10, tid=0, num_dests=1, can_issue=True)
         dut.decode_from(make_decode_req([inst]))
-        wrapper.sim_tick()   # rename processes
-        wrapper.sim_tick()   # ROB @update_ff applies insert
+        wrapper.sim_tick()  # rename processes
+        wrapper.sim_tick()  # ROB @update_ff applies insert
         assert dut.rob.get_count(0) == 1
         # Send WB update via external interface
-        wb_req = make_wb_update_req([10], set_completed=True, set_can_commit=True)
+        wb_req = make_wb_update_req(
+            [10], set_completed=True, set_can_commit=True
+        )
         dut.rob_wb_update(wb_req)
-        wrapper.sim_tick()   # @update_ff applies WB
+        wrapper.sim_tick()  # @update_ff applies WB
         # ROB head should have a valid entry with can_commit after WB
         assert dut.rob.get_count(0) == 1
 
@@ -256,6 +281,7 @@ class TestWBUpdate:
 # ======================================================================
 # Test: Commit Flow
 # ======================================================================
+
 
 class TestCommitFlow:
     """Full pipeline from decode → rename → ROB → commit retire.
@@ -275,8 +301,8 @@ class TestCommitFlow:
         # Stage 1: Inject instruction
         inst = make_dyn_inst(seqnum=10, tid=0, num_dests=1, can_issue=True)
         dut.decode_from(make_decode_req([inst]))
-        wrapper.sim_tick()   # rename processes, calls rob_insert
-        wrapper.sim_tick()   # ROB applies insert
+        wrapper.sim_tick()  # rename processes, calls rob_insert
+        wrapper.sim_tick()  # ROB applies insert
         assert dut.rob.get_count(0) == 1
         # WB and commit retire are validated by rename_to_iew output
         # (the instruction must first emerge from rename)
@@ -284,7 +310,7 @@ class TestCommitFlow:
 
     def test_done_seqnum_on_backward_bus(self):
         """After commit retire, done_seqnum appears on backward_ctrl_out.
-        
+
         Note: Full retire requires WB matching the exact seqnum used by
         the rename->ROB insert path. This test validates the backward bus
         mechanism is live and carries data after pipeline activity.
@@ -294,7 +320,7 @@ class TestCommitFlow:
         inst = make_dyn_inst(seqnum=10, tid=0, num_dests=1, can_issue=True)
         dut.decode_from(make_decode_req([inst]))
         wrapper.sim_tick()
-        wrapper.sim_tick()   # ROB insert applied
+        wrapper.sim_tick()  # ROB insert applied
         # backward_ctrl_out should have been exercised by pipeline activity
         if wrapper.backward_ctrl_out_mock.num_calls > 0:
             bus = wrapper.backward_ctrl_out_mock.calls[-1]
@@ -303,7 +329,7 @@ class TestCommitFlow:
 
     def test_commit_frees_phys_reg(self):
         """Commit retire triggers free list reclamation via cmt_fl_req.
-        
+
         Note: Full retire requires complete WB match. This test validates
         that the free list properly manages registers after pipeline flow.
         """
@@ -324,6 +350,7 @@ class TestCommitFlow:
 # Test: Squash via IEW
 # ======================================================================
 
+
 class TestSquashFlow:
     """IEW-originated squash flows through commit → backward bus."""
 
@@ -333,7 +360,7 @@ class TestSquashFlow:
         dut = wrapper.dut
         req = make_iew_squash_req(tid=0, squash_seqnum=0)
         dut.iew_from(req)
-        wrapper.sim_tick()   # commit processes iew_from
+        wrapper.sim_tick()  # commit processes iew_from
         # Commit may be Running(0) or ROBSquashing(1) depending on
         # whether it received ROB response in time for state transition
         assert dut.commit.get_commit_status(0) in (0, 1)
@@ -372,9 +399,10 @@ class TestSquashFlow:
         wrapper.sim_tick()
         # Verify the backward bus forwarded the squash to rename.
         buses = wrapper.backward_ctrl_out_mock.calls
-        assert any(bus.bc_rename_squash[0] for bus in buses), \
-            "no backward bus with bc_rename_squash[0]=True — squash " \
+        assert any(bus.bc_rename_squash[0] for bus in buses), (
+            "no backward bus with bc_rename_squash[0]=True — squash "
             "did not propagate from commit to rename via the bridge"
+        )
 
     def test_squash_with_instructions_in_flight(self):
         """Instructions in the pipeline — squash signals reach commit."""
@@ -391,8 +419,9 @@ class TestSquashFlow:
         wrapper.sim_tick()
         assert dut.rob.get_count(0) == 3
         # Squash signal reaches commit
-        req = make_iew_squash_req(tid=0, squash_seqnum=2,
-                                  include_squash_inst=True)
+        req = make_iew_squash_req(
+            tid=0, squash_seqnum=2, include_squash_inst=True
+        )
         dut.iew_from(req)
         wrapper.sim_tick()
         # Commit processed the squash request
@@ -406,16 +435,17 @@ class TestSquashFlow:
         # Put some instructions in the pipeline
         inst = make_dyn_inst(seqnum=5, tid=0, num_dests=1, can_issue=True)
         dut.decode_from(make_decode_req([inst]))
-        wrapper.sim_tick()   # rename processes
-        wrapper.sim_tick()   # ROB insert applied
+        wrapper.sim_tick()  # rename processes
+        wrapper.sim_tick()  # ROB insert applied
         # Squash with seqnum that covers the instruction
-        req = make_iew_squash_req(tid=0, squash_seqnum=5,
-                                  include_squash_inst=True)
+        req = make_iew_squash_req(
+            tid=0, squash_seqnum=5, include_squash_inst=True
+        )
         dut.iew_from(req)
-        wrapper.sim_tick()   # commit processes iew_from
-        wrapper.sim_tick()   # ROBSquashing + rob_squash_req driven
-        wrapper.sim_tick()   # squash walk runs, rename gets walk response
-        wrapper.sim_tick()   # state committed
+        wrapper.sim_tick()  # commit processes iew_from
+        wrapper.sim_tick()  # ROBSquashing + rob_squash_req driven
+        wrapper.sim_tick()  # squash walk runs, rename gets walk response
+        wrapper.sim_tick()  # state committed
         # After squash, rename should be Idle or Running
         assert dut.rename.get_status(0) in (0, 1)
 
@@ -423,6 +453,7 @@ class TestSquashFlow:
 # ======================================================================
 # Test: Non-Speculative Instruction
 # ======================================================================
+
 
 class TestNonSpeculative:
     """Non-speculative instruction routing and handling."""
@@ -435,14 +466,15 @@ class TestNonSpeculative:
         # Insert a normal instruction first
         inst1 = make_dyn_inst(seqnum=1, tid=0, num_dests=1, can_issue=True)
         dut.decode_from(make_decode_req([inst1]))
-        wrapper.sim_tick()   # rename processes
-        wrapper.sim_tick()   # ROB insert applied
+        wrapper.sim_tick()  # rename processes
+        wrapper.sim_tick()  # ROB insert applied
         # Insert a non-speculative instruction
-        inst2 = make_dyn_inst(seqnum=2, tid=0, num_dests=1, can_issue=True,
-                              is_non_spec=True)
+        inst2 = make_dyn_inst(
+            seqnum=2, tid=0, num_dests=1, can_issue=True, is_non_spec=True
+        )
         dut.decode_from(make_decode_req([inst2]))
-        wrapper.sim_tick()   # rename processes
-        wrapper.sim_tick()   # ROB insert applied
+        wrapper.sim_tick()  # rename processes
+        wrapper.sim_tick()  # ROB insert applied
         # After commit processes, non-spec instruction should be in ROB
         assert dut.rob.get_count(0) >= 2
 
@@ -450,8 +482,9 @@ class TestNonSpeculative:
         """Non-speculative instruction reaches commit (broadcasts via backward bus)."""
         wrapper = make_o3_control_with_mocks()
         dut = wrapper.dut
-        inst = make_dyn_inst(seqnum=5, tid=0, num_dests=1, can_issue=True,
-                             is_non_spec=True)
+        inst = make_dyn_inst(
+            seqnum=5, tid=0, num_dests=1, can_issue=True, is_non_spec=True
+        )
         dut.decode_from(make_decode_req([inst]))
         wrapper.sim_tick()
         wrapper.sim_tick()
@@ -465,35 +498,43 @@ class TestNonSpeculative:
 # Test: Fault / Trap
 # ======================================================================
 
+
 class TestFaultTrap:
     """Fault instruction triggers trap sequence in commit."""
 
     def test_fault_sets_trap_pending(self):
-        """Instruction with fault causes commit to set trap_pending."""
+        """Instruction with fault causes commit to set trap_pending.
+
+        Since DECISION 1 (2026-08-13) the decode-injected fault is stamped
+        on the ROB entry at insert (rob_cl.py), so Commit traps the head
+        the FIRST cycle it is visible — before WB completes. With
+        trapLatency=1, TrapPending is a 1-cycle transient: assert it in the
+        cycle right after ROB insert (mirrors Commit test_trap_sets_trap_pending).
+        """
+        from o3.commit_cl import CommitStatus
+
         wrapper = make_o3_control_with_mocks()
         dut = wrapper.dut
         # Inject instruction with a fault
-        inst = make_dyn_inst(seqnum=10, tid=0, num_dests=1, can_issue=True,
-                             fault=4)  # FaultCode 4
+        inst = make_dyn_inst(
+            seqnum=10, tid=0, num_dests=1, can_issue=True, fault=4
+        )  # FaultCode 4
         dut.decode_from(make_decode_req([inst]))
-        wrapper.sim_tick()   # rename processes
-        wrapper.sim_tick()   # ROB insert applied
-        # Mark completed
-        wb_req = make_wb_update_req([10], set_completed=True, set_can_commit=True)
-        dut.rob_wb_update(wb_req)
-        wrapper.sim_tick()   # WB applied
-        wrapper.sim_tick()   # commit sees ready head, retries, encounters fault
-        # After fault guard check + trap initiation, commit may enter
-        # TrapPending state
-        status = dut.commit.get_commit_status(0)
-        assert status in (0, 2)  # Running or TrapPending
+        wrapper.sim_tick()  # rename processes
+        wrapper.sim_tick()  # ROB insert applied — head visible → trap taken
+        # ADR 0040 / Commit_Block_Spec §3.6: fault at ROB head → TrapPending
+        # at the detection cycle (1-cycle transient, trapLatency=1).
+        assert dut.commit.get_trap_pending(0) is True
+        assert dut.commit.get_bc_trap_pending(0) is True
+        assert dut.commit.get_commit_status(0) == CommitStatus.TrapPending
 
     def test_trap_triggers_cpu_trap_call(self):
         """Trap event calls cpu_trap CallerIfcCL."""
         wrapper = make_o3_control_with_mocks()
         dut = wrapper.dut
-        inst = make_dyn_inst(seqnum=10, tid=0, num_dests=1, can_issue=True,
-                             fault=4)
+        inst = make_dyn_inst(
+            seqnum=10, tid=0, num_dests=1, can_issue=True, fault=4
+        )
         dut.decode_from(make_decode_req([inst]))
         wrapper.sim_tick()
         wrapper.sim_tick()
@@ -504,6 +545,7 @@ class TestFaultTrap:
 # ======================================================================
 # Test: Backward Bus
 # ======================================================================
+
 
 class TestBackwardBus:
     """Backward bus signal propagation."""
@@ -545,8 +587,8 @@ class TestBackwardBus:
         # Insert an instruction to consume a ROB entry
         inst = make_dyn_inst(seqnum=1, tid=0, num_dests=1, can_issue=True)
         dut.decode_from(make_decode_req([inst]))
-        wrapper.sim_tick()   # rename processes
-        wrapper.sim_tick()   # ROB insert applied + backward bus updated
+        wrapper.sim_tick()  # rename processes
+        wrapper.sim_tick()  # ROB insert applied + backward bus updated
         if wrapper.backward_ctrl_out_mock.num_calls > 0:
             bus = wrapper.backward_ctrl_out_mock.calls[-1]
             # With 16 ROB size and 1 entry used, free should be <= 15
@@ -556,6 +598,7 @@ class TestBackwardBus:
 # ======================================================================
 # Test: FIP Write (Freeing In Progress)
 # ======================================================================
+
 
 class TestFIPWrite:
     """FIP write from rename to commit via cmt_fip_write //= connection."""
@@ -574,6 +617,7 @@ class TestFIPWrite:
         assert dut.rename.cmt_fip_write.rdy.method is not None
         # cmt_fip_write is a CallerIfcCL; pass a RenameCommitFIPWriteReq
         from o3.interfaces.rename_commit_fip_ifc import RenameCommitFIPWriteReq
+
         req = RenameCommitFIPWriteReq()
         req.cmt_fip_write_valid[0] = True
         req.cmt_fip_write_thread = 0
@@ -586,6 +630,7 @@ class TestFIPWrite:
 # Test: Serialize / Block / Unblock
 # ======================================================================
 
+
 class TestSerializeBlock:
     """Serialize, block, and unblock flow control."""
 
@@ -593,8 +638,9 @@ class TestSerializeBlock:
         """SerializeBefore instruction causes rename to stall."""
         wrapper = make_o3_control_with_mocks()
         dut = wrapper.dut
-        inst = make_dyn_inst(seqnum=1, tid=0, num_dests=1, can_issue=True,
-                             serialize_before=True)
+        inst = make_dyn_inst(
+            seqnum=1, tid=0, num_dests=1, can_issue=True, serialize_before=True
+        )
         dut.decode_from(make_decode_req([inst]))
         wrapper.sim_tick()
         # After processing serialize-before instruction, rename should
@@ -623,6 +669,7 @@ class TestSerializeBlock:
 # Test: Multi-Thread (SMT)
 # ======================================================================
 
+
 class TestSMT:
     """Multi-thread operations (cfg_max_threads > 1)."""
 
@@ -636,13 +683,13 @@ class TestSMT:
         # Thread 0 instruction
         inst0 = make_dyn_inst(seqnum=1, tid=0, num_dests=1, can_issue=True)
         dut.decode_from(make_decode_req([inst0], tid=0))
-        wrapper.sim_tick()   # rename processes
-        wrapper.sim_tick()   # ROB insert applied
+        wrapper.sim_tick()  # rename processes
+        wrapper.sim_tick()  # ROB insert applied
         # Thread 1 instruction
         inst1 = make_dyn_inst(seqnum=1, tid=1, num_dests=1, can_issue=True)
         dut.decode_from(make_decode_req([inst1], tid=1))
-        wrapper.sim_tick()   # rename processes
-        wrapper.sim_tick()   # ROB insert applied
+        wrapper.sim_tick()  # rename processes
+        wrapper.sim_tick()  # ROB insert applied
         # Both should have ROB entries
         # (SMT arbitration determines which thread's instruction
         # gets processed first)

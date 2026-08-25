@@ -420,6 +420,12 @@ class RenameCL(Component):
         s._state_ckpt_meta_valid = [False] * s._cfg_num_checkpoints
         s._state_ckpt_meta_tid = [0] * s._cfg_num_checkpoints
         s._state_ckpt_meta_seqnum = [0] * s._cfg_num_checkpoints
+        # Boot checkpoint mirror (plan-set 2026-08-25): slot 0 is a valid
+        # cold-start checkpoint (seqnum 0, tid 0) mirroring RenameMap's
+        # seeded slot 0, so the branch-mispredict CAM lookup never misses
+        # before the first interval save.
+        s._state_ckpt_meta_valid[0] = True
+        s._state_ckpt_meta_seqnum[0] = 0
         s._state_ckpt_next_free_local = 0
 
         # Global state (Spec Section 2.2)
@@ -2324,6 +2330,11 @@ class RenameCL(Component):
                 s._state_ckpt_meta_valid = [False] * s._cfg_num_checkpoints
                 s._state_ckpt_meta_tid = [0] * s._cfg_num_checkpoints
                 s._state_ckpt_meta_seqnum = [0] * s._cfg_num_checkpoints
+                # Boot checkpoint mirror (plan-set 2026-08-25): re-seed slot 0
+                # (matches RenameMap's seeded slot 0) so the cold-start CAM
+                # guarantee holds after reset.
+                s._state_ckpt_meta_valid[0] = True
+                s._state_ckpt_meta_seqnum[0] = 0
                 s._state_ckpt_next_free_local = 0
                 s._pending_ckpt_meta_save = None
                 s._pending_ckpt_meta_inval = None
@@ -2500,6 +2511,12 @@ class RenameCL(Component):
                             and s._state_ckpt_meta_tid[m] == inval_all_tid
                         ):
                             s._state_ckpt_meta_valid[m] = False
+                    # Re-seed the boot checkpoint mirror (slot 0, seqnum 0)
+                    # so the cold-start CAM guarantee holds again after the
+                    # trap (matches rename_map_cl's arch-restore re-seed).
+                    if inval_all_tid == 0:
+                        s._state_ckpt_meta_valid[0] = True
+                        s._state_ckpt_meta_seqnum[0] = 0
                     s._pending_ckpt_meta_inval_all = None
 
         s.up_rename = up_rename

@@ -2,6 +2,12 @@
 
 > **Status:** Implemented (2026-07-15)
 > **Date:** 2026-07-15
+> **Amended (2026-08-25):** the `misa` default below changed from
+> `0x8000000000141129` (C=0) to `0x800000000014112D` (C=1) by
+> Fetch_Block_Spec §2.5 **GRILL DECISION 3** (2026-08-13, commit
+> `8ce8f595ad` — RVC-always-on, IALIGN=16). The model constant is
+> `MISA_DEFAULT` in `csr_file_cl.py`. See
+> `2026-08-13-plan-set-rv64mi-si-trap-privilege.md`.
 > **Relationship:** Prerequisite for the O3CoreCL bare-metal testbench (see `o3_testbench/CONTEXT.md`). Pairs with ADR 0010 (Scoreboard inside IEW) - both move shared arch state into IEW. Supersedes the dangling `ReadOperandCL.csr_read` CallerIfcCL.
 
 ## Context
@@ -110,7 +116,7 @@ class CSRFileCL(Component):
 - **Combinational read, registered write**: matches C++ O3 where `readMiscReg` is a synchronous lookup but `setMiscReg` happens at commit. Read happens at Execute, write happens at Commit — natural pipeline ordering.
 - **Per-thread dict (sparse) over flat array**: CSR space is 4096 entries but most are unused per program. Dict avoids 32 KiB per thread of zeroed storage. Lookup is O(1) amortized.
 - **`MaxMiscRegs` stays small for per-instruction arrays**: each instruction writes at most 1-2 CSRs. Keeping `MaxMiscRegs=2` for ROB/WriteBack bundle arrays stays compact. CSRFile's storage uses separate `MaxCSRNum=4096`.
-- **Defaults per RISC-V spec**: `mhartid=0`, `misa=0x8000000000141129` (RV64G), `mstatus=0` (M-mode, interrupts disabled). Allows most bare-metal programs to start without explicit CSR setup.
+- **Defaults per RISC-V spec**: `mhartid=0`, `misa=0x800000000014112D` (RV64G + C, per GRILL DECISION 3 — see Status note above), `mstatus=0` (M-mode, interrupts disabled). Allows most bare-metal programs to start without explicit CSR setup.
 
 ## Consequences
 
@@ -129,7 +135,7 @@ class CSRFileCL(Component):
    - **Resolution (2026-07-15, implemented)**: Option (a) chosen. `CSRFileCL.read(tid, csr_num) -> int` and `CSRFileCL.write(tid, csr_num, value)` both take `tid` as the first keyword argument. `ReadOperandBaseCL.csr_read` is `CallerIfcCL(Type=int)` (return type), called as `ro.csr_read(tid=0, csr_num=0x340)`. `WriteBackCL.wb_csr_write` call site at [write_back_cl.py:333](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/write_back_cl.py) extended from 2 args `(csr_num, value)` to 3 args `(tid, csr_num, value)`.
 
 2. **Default CSR values**: Which CSRs need non-zero defaults? `misa`, `mhartid`, `mstatus`, `mtvec`, `mie`? Or all-zero (programs must explicitly init what they need)?
-   - **Resolution (2026-07-15, implemented)**: `misa=0x8000000000141129` (RV64G, S/U/M modes) is the only non-zero default. All others return 0. Implemented in [csr_file_cl.py:39](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/csr_file_cl.py) as `MISA_DEFAULT` constant, applied during reset in `up_csr_write` @update_ff block.
+   - **Resolution (2026-07-15, implemented)**: `misa=0x800000000014112D` (RV64G + C; C bit per GRILL DECISION 3, 2026-08-13 — see Status note) is the only non-zero default. All others return 0. Implemented in [csr_file_cl.py:39](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/csr_file_cl.py) as `MISA_DEFAULT` constant, applied during reset in `up_csr_write` @update_ff block.
 
 3. **CSR read fault handling**: If a program reads a non-existent CSR (e.g., `cycle` when not implemented), should it fault or return 0?
    - **Resolution (2026-07-15, implemented)**: Return 0. `CSRFileCL.read` uses `s._state_csr[tid].get(csr_num, 0)` - absent keys return 0. Real fault handling requires the trap mechanism (future work).
