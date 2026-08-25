@@ -200,6 +200,10 @@ class O3CoreCL(Component):
         # trap/return update dict via CSRFile.trap_write — routed through
         # IEW (which owns the CSRFile instance).
         s.control.trap_write //= s.iew.trap_write
+        # Plan-set 2026-08-24 (head-time trap generator): Commit's
+        # csr_read CallerIfcCL (ROB-head committed-CSR read) routed through
+        # IEW to the CSRFile's combinational read CalleeIfcCL.
+        s.control.csr_read //= s.iew.csr_read
 
         # ------------------------------------------------------------------
         # External interfaces — I-Cache (ADR 0003: skip I-Cache, alias Fetch)

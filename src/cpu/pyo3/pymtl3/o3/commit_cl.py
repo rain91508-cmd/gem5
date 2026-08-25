@@ -22,8 +22,10 @@ _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
+from pyisa.riscv.riscv_isa import RiscvISA
 from pymtl3 import *
 
+from .csr_file_cl import MISCREG_PRV_KEY
 from .interfaces.backward_ctrl_ifc import (
     BackwardCtrlBus,
     BcMispredictInst,
@@ -456,6 +458,14 @@ class CommitCL(Component):
         s.cmt_rmap_req = CallerIfcCL(Type=CommitRenameMapResp)
         s.cmt_fl_req = CallerIfcCL()
         s.cpu_trap = CallerIfcCL()
+        # Plan-set 2026-08-24 (head-time trap generator): Commit reads
+        # committed CSR state (priv/mstatus/medeleg/mtvec/stvec) at the
+        # ROB-head fault-taken point via this new Commit→CSRFile csr_read
+        # port, to build the per-CSR trap-update dict for exceptions
+        # (Mechanism 2 fault-taken update). Wired in o3_core/o3_control
+        # through IEW to CSRFileCL's combinational read CalleeIfcCL
+        # (the same csr_file.read the 5 ReadOperand clusters use).
+        s.csr_read = CallerIfcCL(Type=None)
         # ADR 0040 FINAL DESIGN (2026-08-21): trap_write — Commit applies
         # the ROB-head trap/return per-CSR update dict (carried via
         # FUCompleteBundle.trap_updates → WB → ROB) at the §3.6 fault-taken
@@ -1352,21 +1362,38 @@ class CommitCL(Component):
                                 # never reaches this branch — its dict never
                                 # applies (the old execute-time trap_write
                                 # poisoned mepc/mstatus speculatively).
-                                _head_trap_updates = getattr(
-                                    head, "robhi_trap_updates", None
-                                )
+                                # Plan-set 2026-08-24 (head-time trap
+                                # generator): the per-CSR trap-update dict
+                                # for exceptions (fault_code>0) is built HERE
+                                # at the ROB-head fault-taken point from the
+                                # recorded FaultInfo + robhi_pc + committed
+                                # CSR state (via the new Commit→CSRFile
+                                # csr_read port). WB/FU/LSU only forwarded
+                                # FaultInfo to the ROB — the WB `_bfi2`
+                                # builder and the FUPool execute-time
+                                # exception dict are deleted. Returns
+                                # (fault_code==0, mret/sret/mnret) keep the
+                                # FUPool-computed return dict (Mechanism 1)
+                                # carried in robhi_trap_updates.
+                                _head_fc = head.robhi_fault.fault_code
+                                if _head_fc != 0:
+                                    # Exception/fault: generate at head.
+                                    _head_trap_updates = _build_head_trap_dict(
+                                        selected_tid,
+                                        head.robhi_fault,
+                                        head.robhi_pc,
+                                    )
+                                else:
+                                    # Return-from-trap: FUPool-computed dict
+                                    # (Mechanism 1) applied unchanged.
+                                    _head_trap_updates = getattr(
+                                        head, "robhi_trap_updates", None
+                                    )
                                 if _head_trap_updates:
-                                    # ADR 0040: fill mepc (0x341) from the
-                                    # faulting head PC when the dict lacks it
-                                    # (LSQ-detected store/load faults build
-                                    # their dict in WB without the PC).
-                                    if 0x341 not in _head_trap_updates:
-                                        _head_trap_updates = dict(
-                                            _head_trap_updates
-                                        )
-                                        _head_trap_updates[0x341] = (
-                                            head.robhi_pc & 0xFFFFFFFFFFFFFFFF
-                                        )
+                                    # The generator builds mepc@0x341 for
+                                    # exceptions; the return dict has no mepc
+                                    # (returns read mepc/sepc, never write
+                                    # it) — no fill needed.
                                     if (
                                         s.trap_write.rdy.method is not None
                                         and s.trap_write.rdy()
@@ -1376,11 +1403,14 @@ class CommitCL(Component):
                                         )
                                 # ADR 0040: a delegated S-mode fault carries
                                 # its redirect PC ("_redirect" special key,
-                                # computed at execute from stvec) so Commit
-                                # redirects correctly WITHOUT the TB (the TB
-                                # cannot see the just-buffered trap_write
-                                # same-cycle, and the old execute-time
-                                # trap_write is gone).
+                                # computed at head from committed stvec) so
+                                # Commit redirects correctly WITHOUT the TB
+                                # (the TB cannot see the just-buffered
+                                # trap_write same-cycle). M-mode faults carry
+                                # no `_redirect` — the cpu_trap redirect-PC
+                                # handler below returns mtvec (pure
+                                # redirect-no-mutation; the TB exception path
+                                # never mutates CSR state per ADR 0040).
                                 _dict_redirect = None
                                 if _head_trap_updates:
                                     _dict_redirect = _head_trap_updates.get(
@@ -1948,6 +1978,137 @@ class CommitCL(Component):
                 s._next_bc_trap_pending[tid] = s._next_trap_pending[tid]
 
         s.up_commit = up_commit
+
+        # ==================================================================
+        # ADR 0040 / plan-set 2026-08-24 — head-time trap generator.
+        # Per-CSR trap-update dict GENERATION for exceptions (fault_code>0)
+        # moved from WB (`_bfi2` builder) and FUPool (execute-time `*_pre`
+        # exception dict) INTO Commit, at the ROB-head fault-taken point.
+        # WB/FU/LSU only forward FaultInfo to the ROB; this generator builds
+        # the dict at head from the recorded FaultInfo + robhi_pc + COMMITTED
+        # CSR state (via the new Commit→CSRFile csr_read port). Returns
+        # (fault_code==0, mret/sret/mnret) keep their FUPool-computed dict
+        # (Mechanism 1) — the generator returns None for them.
+        #
+        # The serializing-CSR invariant (grill-verified follow-up #4) makes
+        # the committed-state read equal to Execute-time: every CSR op is
+        # IsSerializeAfter+IsNonSpeculative, holds at the ROB head, commits,
+        # then squashes+re-fetches all younger instructions — so a faulted
+        # instruction surviving to head re-executed AFTER any CSR write it
+        # depends on.
+        #
+        # The math mirrors fu_pool_cl.py:1042-1141 (the FUPool exception
+        # dict, now deleted there): M-mode dict (mcause@0x342 / mepc@0x341 /
+        # mtval@0x343 / mtval2@0x34B / mtinst@0x34A + MPP/MPIE/MIE mstatus
+        # RMW) AND the medeleg→S-mode delegation branch (scause@0x142 /
+        # sepc@0x141 / stval@0x143 / htval@0x643 / htinst@0x64A + SPP +
+        # PRV-S + `_redirect`→stvec). sepc@0x141 = fault PC (robhi_pc) —
+        # the gap the head-time generator fixes.
+        # ==================================================================
+
+        def _csr_read_value(tid, csr_num, default=0):
+            """Read a committed CSR via the Commit→CSRFile csr_read port.
+
+            Defensive default for standalone Commit block tests where the
+            csr_read port is not wired (pymtl3 CallerIfcCL .method is None).
+            Mirrors the write_back_cl `_bfi2` guard idiom (handles both the
+            connected-CallerIfcCL and the mock-CalleeIfcCL shapes).
+            """
+            _cm_r = getattr(s.csr_read, "method", None)
+            if _cm_r is not None and not hasattr(_cm_r, "method"):
+                try:
+                    _rv = s.csr_read(tid, csr_num)
+                    if _rv is not None:
+                        return _rv & 0xFFFFFFFFFFFFFFFF
+                except Exception:
+                    pass
+            elif _cm_r is not None:
+                if _cm_r.method is not None:
+                    try:
+                        _rv = _cm_r.method(tid, csr_num)
+                        if _rv is not None:
+                            return _rv & 0xFFFFFFFFFFFFFFFF
+                    except Exception:
+                        pass
+            return default
+
+        def _build_head_trap_dict(tid, fault_info, fault_pc):
+            """Build the per-CSR exception-update dict at the ROB head.
+
+            Mirrors the FUPool exception dict (fu_pool_cl.py:1042-1141):
+              - Enter-M dict: mcause@0x342, mepc@0x341 (= fault_pc),
+                mtval@0x343 (if fault_addr), mtval2@0x34B + mtinst@0x34A
+                (fc 0x14-0x17), PRV_M, mstatus RMW (MPP=current_prv,
+                MPIE=old MIE, MIE=0).
+              - medeleg→S-mode delegation: when current_prv != M and the
+                medeleg bit for the fault code is set, REPLACE with the
+                S-mode dict — scause@0x142, sepc@0x141 (= fault_pc),
+                stval@0x143, htval@0x643 + htinst@0x64A (fc 0x14-0x17),
+                sstatus.SPP=current_prv, PRV_S, `_redirect`→stvec
+                (mode-aware vectored).
+            The misaligned-fetch sentinel (FAULT_TYPE_MISALIGNED_FETCH =
+            0x100) maps to real mcause 0 (same as the FUPool branch).
+            Returns None for fault_code==0 (return-from-trap — the FUPool
+            computed return dict rides robhi_trap_updates unchanged).
+            """
+            _fc = fault_info.fault_code
+            if _fc == 0:
+                return None
+            _cur_prv = _csr_read_value(tid, MISCREG_PRV_KEY, RiscvISA.PRV_M)
+            _mst = _csr_read_value(tid, 0x300, 0)
+            _mcause = _fc
+            if _mcause == RiscvISA.FAULT_TYPE_MISALIGNED_FETCH:
+                _mcause = 0  # sentinel → real mcause 0
+            # Enter-M mstatus RMW: MPP = current_prv, MPIE = old MIE, MIE=0.
+            _new_mst = (_mst & ~(0x3 << 11)) | ((_cur_prv & 0x3) << 11)
+            _mpie = (_mst >> 3) & 0x1
+            _new_mst = (_new_mst & ~(1 << 7)) | (_mpie << 7)
+            _new_mst &= ~(1 << 3)  # MIE = 0
+            _updates = {
+                0x342: _mcause & 0xFFFFFFFFFFFFFFFF,  # mcause
+                0x341: fault_pc & 0xFFFFFFFFFFFFFFFF,  # mepc
+                MISCREG_PRV_KEY: RiscvISA.PRV_M,
+                0x300: _new_mst,
+            }
+            _medeleg = _csr_read_value(tid, 0x302, 0)
+            if _cur_prv != RiscvISA.PRV_M and (_medeleg >> _mcause) & 1:
+                # Delegated S-mode trap (mirror fu_pool_cl.py:1089-1128).
+                _updates[0x142] = _mcause  # scause
+                _updates[0x141] = (
+                    fault_pc & 0xFFFFFFFFFFFFFFFF
+                )  # sepc = fault PC
+                if fault_info.fault_addr != 0:
+                    _updates[0x143] = fault_info.fault_addr  # stval
+                if _mcause in (0x14, 0x15, 0x16, 0x17):
+                    if fault_info.fault_addr2 != 0:
+                        _updates[0x643] = fault_info.fault_addr2  # htval
+                    if fault_info.fault_inst != 0:
+                        _updates[0x64A] = fault_info.fault_inst  # htinst
+                _updates[MISCREG_PRV_KEY] = RiscvISA.PRV_S
+                _del_mst = _updates.get(0x300, _new_mst)
+                _del_mst = (_del_mst & ~(0x3 << 8)) | ((_cur_prv & 0x3) << 8)
+                _updates[0x300] = _del_mst
+                # Redirect to stvec (mode-aware vectored).
+                _svec = _csr_read_value(tid, 0x105, 0x80000004)
+                if _svec & 0x3 == 1:
+                    _updates["_redirect"] = (_svec & ~0x3) + 4 * (
+                        _mcause & 0xFFFFFFFFFFFFFFFF
+                    )
+                else:
+                    _updates["_redirect"] = _svec & ~0x3
+            else:
+                if fault_info.fault_addr != 0:
+                    _updates[0x343] = fault_info.fault_addr  # mtval
+                if _mcause in (0x14, 0x15, 0x16, 0x17):
+                    # Hypervisor two-stage faults: mtval2/mtinst.
+                    if fault_info.fault_addr2 != 0:
+                        _updates[0x34B] = fault_info.fault_addr2
+                    if fault_info.fault_inst != 0:
+                        _updates[0x34A] = fault_info.fault_inst
+                # M-mode: no `_redirect` key — Commit falls through to the
+                # cpu_trap redirect-PC handler (mtvec, pure redirect-no-
+                # mutation), exactly as before the refactor.
+            return _updates
 
         # ==================================================================
         # Layer 5: @update_ff — commit next → state / reset

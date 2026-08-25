@@ -1024,105 +1024,27 @@ class FUPoolCL(Component):
                                     0x300: _new_mst,
                                 }
                         else:
-                            # --- Exception / fault (ecall/ebreak/wfi/illegal/
-                            #     misaligned-fetch/trigger/translation) ---
-                            # Enter M-mode: mirror the old testbench handler
-                            # (fc>0 branch) — mcause=fault_code (the
-                            # misaligned-fetch sentinel 0x100 is mapped to
-                            # mcause=0 by the handler-equivalent here),
-                            # mepc=pc, mtval=fault_addr, mstatus MPP=current
-                            # prv, MPIE=old MIE, MIE=0.
-                            _cur_prv = getattr(
-                                req.inst, "priv_mode", RiscvISA.PRV_M
-                            )
-                            _fault_addr = getattr(result, "fault_addr", 0) or 0
-                            _mst = getattr(req.inst, "mstatus_pre", 0)
-                            if _mst is None:
-                                _mst = 0
-                            _mst &= 0xFFFFFFFFFFFFFFFF
-                            _mcause = _trap_fc
-                            if _mcause == RiscvISA.FAULT_TYPE_MISALIGNED_FETCH:
-                                _mcause = 0  # sentinel → real mcause 0
-                            _new_mst = (_mst & ~(0x3 << 11)) | (
-                                (_cur_prv & 0x3) << 11
-                            )
-                            _mpie = (_mst >> 3) & 0x1
-                            _new_mst = (_new_mst & ~(1 << 7)) | (_mpie << 7)
-                            _new_mst &= ~(1 << 3)  # MIE = 0
-                            _updates = {
-                                0x342: _mcause & 0xFFFFFFFFFFFFFFFF,
-                                0x341: (
-                                    getattr(req.inst, "pc", 0)
-                                    & 0xFFFFFFFFFFFFFFFF
-                                ),
-                                MISCREG_PRV_KEY: RiscvISA.PRV_M,
-                                0x300: _new_mst,
-                            }
-                            # medeleg delegation (mirrors the old TB handler,
-                            # plan-set Problem 5 facet B): if the exception is
-                            # delegable (medeleg bit for fc set — pre-read at
-                            # Execute as inst.medeleg_pre) and the trap was
-                            # taken from S/U mode (never from M), take it in
-                            # S-mode: scause=fc, sepc=fault_pc,
-                            # sstatus.SPP=current_prv, PRV stays S, redirect
-                            # to stvec. ADR 0040 Mechanism 2 carries this in
-                            # the dict; Commit applies it at the fault-taken
-                            # point. (rv64si-p-dirty runs delegated S-mode
-                            # page faults — without this it wrongly enters
-                            # M-mode.)
-                            _medeleg = getattr(req.inst, "medeleg_pre", 0) or 0
-                            if (
-                                _cur_prv != RiscvISA.PRV_M
-                                and (_medeleg >> _mcause) & 1
-                            ):
-                                _updates[0x142] = _mcause  # scause
-                                _updates[0x141] = (
-                                    getattr(req.inst, "pc", 0)
-                                    & 0xFFFFFFFFFFFFFFFF
-                                )  # sepc
-                                if _fault_addr != 0:
-                                    _updates[0x143] = _fault_addr  # stval
-                                if _mcause in (0x14, 0x15, 0x16, 0x17):
-                                    _updates[0x643] = (
-                                        getattr(result, "fault_addr2", 0) or 0
-                                    )  # htval
-                                    _updates[0x64A] = (
-                                        getattr(result, "fault_inst", 0) or 0
-                                    )  # htinst
-                                # S-mode trap: sstatus.SPP = current_prv,
-                                # PRV stays S (not M).
-                                _updates[MISCREG_PRV_KEY] = RiscvISA.PRV_S
-                                _del_mst = _updates.get(0x300, _new_mst)
-                                _del_mst = (_del_mst & ~(0x3 << 8)) | (
-                                    (_cur_prv & 0x3) << 8
-                                )
-                                _updates[0x300] = _del_mst
-                                # Redirect to stvec (mode-aware). Carried in
-                                # the dict as a special key so Commit can
-                                # redirect WITHOUT the TB (which cannot see
-                                # the just-buffered trap_write same-cycle).
-                                _svec_pre = getattr(
-                                    req.inst, "stvec_pre", 0
-                                ) or getattr(req.inst, "mtvec_pre", 0x80000004)
-                                if _svec_pre & 0x3 == 1:
-                                    _updates["_redirect"] = (
-                                        _svec_pre & ~0x3
-                                    ) + 4 * (_mcause & 0xFFFFFFFFFFFFFFFF)
-                                else:
-                                    _updates["_redirect"] = _svec_pre & ~0x3
-                            else:
-                                if _fault_addr != 0:
-                                    _updates[0x343] = _fault_addr
-                                if _trap_fc in (0x14, 0x15, 0x16, 0x17):
-                                    # Hypervisor two-stage faults: mtval2/
-                                    # mtinst.
-                                    _updates[0x34B] = (
-                                        getattr(result, "fault_addr2", 0) or 0
-                                    )
-                                    _updates[0x34A] = (
-                                        getattr(result, "fault_inst", 0) or 0
-                                    )
-                            bundle.trap_updates = _updates
+                            # --- Exception / fault ---
+                            # Plan-set 2026-08-24 (head-time trap generator):
+                            # the per-CSR exception/fault update dict is NO
+                            # LONGER computed here at Execute time. It moved
+                            # to Commit's head-time generator
+                            # (commit_cl._build_head_trap_dict), which builds
+                            # the dict at the ROB-head fault-taken point from
+                            # the recorded FaultInfo + fault PC + committed
+                            # CSR state (via the Commit→CSRFile csr_read
+                            # port) — mirroring the exact M-mode dict +
+                            # medeleg→S-mode delegation math this block used
+                            # to hold. The FaultInfo itself (fault_code/
+                            # fault_addr/fault_addr2/fault_inst) still flows
+                            # via bundle.fault_detect/fault_type → WB
+                            # wb_rob_update_fault → the ROB's shared
+                            # oldest-non-squashed fault slot, so the head
+                            # generator has everything it needs. No
+                            # bundle.trap_updates is produced for exceptions
+                            # (returns still carry their Mechanism-1 dict
+                            # above).
+                            pass
 
                     # Extract results
                     if _extract_results is not None:

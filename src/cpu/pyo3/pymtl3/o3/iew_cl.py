@@ -406,6 +406,13 @@ class IEWCL(Component):
         # owns a trap_write port — it computes bundle.trap_updates instead.
         s.trap_write = CallerIfcCL(Type=None)
         s.trap_write //= s.csr_file.trap_write
+        # Plan-set 2026-08-24 (head-time trap generator): Commit reads
+        # committed CSR state at the ROB-head fault-taken point via this
+        # CallerIfcCL (wired from O3Core: s.control.csr_read //=
+        # s.iew.csr_read). Same combinational csr_file.read the 5
+        # ReadOperand clusters and WriteBack use.
+        s.csr_read = CallerIfcCL(Type=None)
+        s.csr_read //= s.csr_file.read
         # D3: WriteBack also reads fflags for the FPU-exception OR-accrual
         # (bundle.fp_flags → fcsr.fflags). Same combinational read port.
         s.write_back.csr_read //= s.csr_file.read

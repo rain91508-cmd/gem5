@@ -204,6 +204,11 @@ class O3ControlCL(Component):
 
         # cpu_trap: aliased from Commit
         s.cpu_trap = s.commit.cpu_trap
+        # Plan-set 2026-08-24 (head-time trap generator): Commit's
+        # csr_read CallerIfcCL (ROB-head committed-CSR read for the
+        # exception dict) exposed at O3Control → wired to IEW's CSRFile
+        # in o3_core_cl.
+        s.csr_read = s.commit.csr_read
         # ADR 0040 FINAL DESIGN (2026-08-21): Commit's trap_write CallerIfcCL
         # (ROB-head per-CSR trap/return update) exposed at O3Control → wired
         # to IEW's CSRFile in o3_core_cl.
