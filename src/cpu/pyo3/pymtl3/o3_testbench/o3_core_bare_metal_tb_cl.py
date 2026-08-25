@@ -454,71 +454,22 @@ class O3CoreBareMetalTbCL(Component):
         s.up_va_probe_resp = up_va_probe_resp
 
         # ------------------------------------------------------------------
-        # @update_once: interrupt controller (plan-set 2026-08-14, Decision 1)
+        # @update_once: interrupt controller (plan-set 2026-08-25 G-A)
         #
-        # The interrupt-pending computation lives in the TESTBENCH (the
-        # bare-metal platform), NOT in Commit — Commit must not read CSRs.
-        # Standard RISC-V eligibility: eligible = (mip & mie), filtered by
-        # delegation vs current privilege:
-        #   prv == M  -> eligible &= ~mideleg; gate = mstatus.MIE
-        #   prv == S/U-> delegated bits gate on mstatus.SIE, non-delegated
-        #               on mstatus.MIE
-        # Pick the highest-priority enabled bit (standard order:
-        # MEI > MSI > MTI > SEI > SSI > STI > LCOFI) and drive the Commit
-        # interrupt latch via core.interrupt_in with fault_code =
-        # (1<<63)|cause_code (Decision 3 bit-63 sentinel).
+        # The TB's ONLY interrupt role is to present raw external interrupt-
+        # request lines through the core interface (Commit_Block_Spec §1.9
+        # int_controller_pending[MaxThreads]). The CORE computes eligibility
+        # (mip & mie & mideleg/mstatus gating) at the take point via its
+        # csr_read port, picks the cause, and decides when to take. The TB
+        # never reads CSR internals and never writes CSR state.
+        # In bare-metal the external pending line is driven 0 — the only
+        # pending source is software-set mip in the CSRFile (which the core
+        # reads directly). A real platform would drive this line from its
+        # interrupt controller (PLIC/CLINT) instead.
         # ------------------------------------------------------------------
         @update_once
         def up_interrupt_controller():
-            csr = s.core.iew.csr_file
-            tid = 0
-            prv_key = MISCREG_PRV_KEY
-            mip = csr._state_csr[tid].get(0x344, 0)
-            mie = csr._state_csr[tid].get(0x304, 0)
-            mstatus = csr._state_csr[tid].get(0x300, 0)
-            mideleg = csr._state_csr[tid].get(0x303, 0)
-            prv = csr._state_csr[tid].get(prv_key, 3)
-
-            eligible = mip & mie
-            if prv == 3:  # M-mode
-                eligible &= ~mideleg
-                if not (mstatus >> 3) & 0x1:  # mstatus.MIE
-                    eligible = 0
-            else:  # S/U: delegated bits gate on SIE, non-delegated on MIE
-                sie = (mstatus >> 1) & 0x1
-                mie_bit = (mstatus >> 3) & 0x1
-                eligible = ((eligible & mideleg) if sie else 0) | (
-                    (eligible & ~mideleg) if mie_bit else 0
-                )
-
-            if eligible:
-                # Standard RISC-V priority order (highest first): MEI(11) >
-                # MSI(3) > MTI(7) > SEI(9) > SSI(1) > STI(5) > LCOFI(12).
-                # Only SSIP (code 1) is enabled by rv64mi-p-illegal, so the
-                # order is not exercised by the tests — kept for correctness.
-                code = 0
-                if eligible & (1 << 11):
-                    code = 11
-                elif eligible & (1 << 3):
-                    code = 3
-                elif eligible & (1 << 7):
-                    code = 7
-                elif eligible & (1 << 9):
-                    code = 9
-                elif eligible & (1 << 1):
-                    code = 1
-                elif eligible & (1 << 5):
-                    code = 5
-                elif eligible & (1 << 12):
-                    code = 12
-                if code:
-                    fi = FaultInfo(
-                        fault_valid=True,
-                        fault_code=RiscvISA.FAULT_TYPE_INTERRUPT | code,
-                        fault_addr=0,
-                    )
-                    if s.core.interrupt_in.rdy():
-                        s.core.interrupt_in(fi)
+            s.core.interrupt_in([False] * s._cfg_max_threads)
 
         s.up_interrupt_controller = up_interrupt_controller
 
@@ -1243,33 +1194,28 @@ class O3CoreBareMetalTbCL(Component):
         #     not distinguish them (fc==0 covers both) and wrongly restored
         #     priv from MPP for SRET — the rv64mi-p-illegal exit=5 bug. That
         #     branch is REMOVED; Commit redirects via fault_addr (mepc/sepc).
-        #   * Exceptions (fc>0, incl. non-FUPool sources: fetch faults set
-        #     at ROB insert, LSQ translation faults, interrupts) still get
-        #     their state update HERE (enter-M logic is correct for all
-        #     exceptions; FUPool-trap_write covers the FUPool-computed
-        #     faults identically, so the two are idempotent).
+        #   * Exceptions (fc>0): the per-CSR trap-state update is OWNED by
+        #     the core (ADR 0040 head-time generator → csr_file.trap_write).
+        #     This handler only returns the redirect PC (mtvec, or stvec when
+        #     the exception was delegated) so Commit's trap redirect works.
+        #   * Interrupts (fc & bit-63): plan-set 2026-08-25 G-A/G-C — the
+        #     core owns the entire interrupt path (eligibility, dict via
+        #     trap_write, vectored mtvec `_redirect`). The TB interrupt
+        #     mutation branch is DELETED; Commit never calls cpu_trap for
+        #     interrupts.
         # The handler returns the trap redirect PC: actual mtvec for
         # exceptions (Commit falls back to 0x80000004 — the reset default,
-        # NOT the mtvec written by the test), vectored mtvec for interrupts.
+        # NOT the mtvec written by the test).
         def _cpu_trap_handler(fault_info, fault_pc=0):
             csr = s.core.iew.csr_file
             tid = 0
             fc = fault_info.fault_code
             mstatus_csr = 0x300  # standard RISC-V mstatus
-            mepc_csr = 0x341  # standard RISC-V mepc
-            mcause_csr = 0x342  # standard RISC-V mcause
-            mtval_csr = 0x343  # standard RISC-V mtval
             mtvec_csr = 0x305  # standard RISC-V mtvec
             stvec_csr = 0x105  # standard RISC-V stvec
             sepc_csr = 0x141  # standard RISC-V sepc
             scause_csr = 0x142  # standard RISC-V scause
             medeleg_csr = 0x302  # standard RISC-V medeleg
-            # Hypervisor trap CSRs (plan-set 2026-08-13 Problem HYPERVISOR):
-            # mtval2/mtinst (M-mode) and htval/htinst (delegated to HS).
-            mtval2_csr = 0x34B
-            mtinst_csr = 0x34A
-            htval_csr = 0x643
-            htinst_csr = 0x64A
             # ADR 0038 relocated MISCREG_PRV from key 1 (fflags collision) to
             # MISCREG_PRV_KEY = 0x80000001 — stale key 1 read fflags (0x001).
             prv_key = MISCREG_PRV_KEY
@@ -1279,47 +1225,16 @@ class O3CoreBareMetalTbCL(Component):
                 # MNRET use MPP). No state mutation here; Commit redirects
                 # to fault_addr (mepc/sepc).
                 return None
-            if fc & RiscvISA.FAULT_TYPE_INTERRUPT:
-                # Interrupt (plan-set 2026-08-14, Decision 3): fault_code =
-                # (1<<63) | cause_code, routed on the bit-63 sentinel.
-                # mcause = the full interrupt-encoded value (bit 63 set);
-                # mepc = fault_pc (the ROB-head next-to-execute PC at the
-                # take point — the interrupted instruction); mtval stays 0
-                # (interrupts do not write mtval). mstatus: MPIE = MIE,
-                # MIE = 0, MPP = current privilege.
-                cause_code = fc & (RiscvISA.FAULT_TYPE_INTERRUPT - 1)
-                current_prv = csr._state_csr[tid].get(prv_key, 3)
-                csr._state_csr[tid][mcause_csr] = fc
-                csr._state_csr[tid][mepc_csr] = fault_pc
-                csr._state_csr[tid][prv_key] = 3  # Enter M-mode
-                mstatus = csr._state_csr[tid].get(mstatus_csr, 0)
-                mstatus = (mstatus & ~(0x3 << 11)) | (current_prv << 11)
-                mpie = (mstatus >> 3) & 0x1  # current MIE
-                mstatus = (mstatus & ~(1 << 7)) | (mpie << 7)  # MPIE = MIE
-                mstatus &= ~(1 << 3)  # MIE = 0
-                # Same UXL/SXL WARL preservation as the exception path
-                # (direct dict write bypasses CSRFileCL._write_method).
-                mstatus = (mstatus & ~0xA00000000) | (
-                    csr._state_csr[tid].get(mstatus_csr, 0) & 0xA00000000
-                )
-                csr._state_csr[tid][mstatus_csr] = mstatus
-                # Vectored target: (mtvec & ~0x3) + 4*cause when mtvec
-                # mode==1, else mtvec & ~0x3 (direct mode).
-                _int_tvec = csr._state_csr[tid].get(mtvec_csr, 0x80000004)
-                if (_int_tvec & 0x3) == 1:
-                    return (_int_tvec & ~0x3) + 4 * cause_code
-                return _int_tvec & ~0x3
             # Exception (ecall, ebreak, illegal instruction, fetch fault,
-            # translation fault, etc.) — ADR 0040: the CSR SFU's trap_write
-            # (FUPool post-compute) OWNS the mcause/mepc/mtval/priv/mstatus
-            # update for executed-instruction faults. This TB handler no
-            # longer mutates ISA state — it only returns the redirect PC
-            # (mtvec, or stvec when the exception was delegated) so Commit's
-            # trap redirect works. The interrupt path above is taken at
-            # Commit (not an executed instruction) and stays TB-owned.
+            # translation fault, etc.) — ADR 0040: the head-time generator
+            # (commit_cl._build_head_trap_dict → csr_file.trap_write) OWNS
+            # the mcause/mepc/mtval/priv/mstatus update for ALL exceptions.
+            # This TB handler no longer mutates ISA state — it only returns
+            # the redirect PC (mtvec, or stvec when the exception was
+            # delegated) so Commit's trap redirect works.
             # Delegation check (READ-only): when the fault was taken from
             # S/U mode and medeleg bit fc is set, the trap goes to stvec
-            # (the FUPool dict already wrote scause/sepc/SPP + kept PRV=S).
+            # (the head dict already wrote scause/sepc/SPP + kept PRV=S).
             _cur_prv_r = csr._state_csr[tid].get(prv_key, 3)
             _medeleg_r = csr._state_csr[tid].get(medeleg_csr, 0)
             if _cur_prv_r != 3 and (_medeleg_r >> fc) & 1:
@@ -1329,7 +1244,7 @@ class O3CoreBareMetalTbCL(Component):
                     return (_svec & ~0x3) + 4 * _scause_r
                 return _svec & ~0x3
             _mvec = csr._state_csr[tid].get(mtvec_csr, 0x80000004)
-            _mcause_v = csr._state_csr[tid].get(mcause_csr, fc)
+            _mcause_v = csr._state_csr[tid].get(0x342, fc)
             if (_mvec & 0x3) == 1:
                 return (_mvec & ~0x3) + 4 * _mcause_v
             return _mvec & ~0x3

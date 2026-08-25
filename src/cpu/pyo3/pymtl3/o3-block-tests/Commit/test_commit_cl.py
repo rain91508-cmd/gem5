@@ -17,6 +17,7 @@ Test classes:
 """
 
 from o3.commit_cl import CommitStatus
+from o3.csr_file_cl import MISCREG_PRV_KEY
 
 from .conftest import (
     make_bc_in,
@@ -382,7 +383,12 @@ class TestFaultTrap:
         h.sim_tick()
         # Relaxed guard: trap fires even with iew_has_stores_to_wb=True
         assert c.get_trap_pending(0) == True
-        assert len(trap.captured_reqs) > 0
+        # Plan-set 2026-08-25 (ADR 0040): the per-CSR trap-state update is
+        # core-owned — the head-time generator + trap_write replaces the TB
+        # cpu_trap call for exceptions. The core no longer calls the TB
+        # handler, so assert the FSM entered TrapPending instead of the
+        # (obsolete) cpu_trap capture.
+        assert c.get_commit_status(0) == CommitStatus.TrapPending
 
     def test_fault_guard_met_triggers_trap(self):
         h, c, _, _, _, trap = make_commit()
@@ -401,7 +407,10 @@ class TestFaultTrap:
         c.rob_resp(resp)
         h.sim_tick()
         assert c.get_trap_pending(0) == True
-        assert len(trap.captured_reqs) > 0
+        # Plan-set 2026-08-25 (ADR 0040): core-owned trap state — assert the
+        # FSM entered TrapPending (the cpu_trap TB call is obsolete for
+        # exceptions; the head-time generator + trap_write owns the update).
+        assert c.get_commit_status(0) == CommitStatus.TrapPending
 
     def test_trap_sets_trap_pending(self):
         h, c, _, _, _, _ = make_commit()
@@ -1177,13 +1186,20 @@ class TestADR0005BugFixes:
         assert c.get_commit_status(0) == CommitStatus.ROBSquashing
 
     def test_no_capable_fu_mce_follows_fault_path(self):
-        """Bug Fix M3: noCapableFU (robhi_status==3) injects an MCE fault
-        and follows the §3.6 fault path (cpu_trap, noSquashFromTC,
-        TrapPending).  Verify the trap FSM is entered and cpu_trap is
-        called with an MCE-marked fault (fault_code=0xFF).
+        """Bug Fix M3 + plan-set 2026-08-25 (G-B/G-D): noCapableFU
+        (robhi_status==3) injects an MCE fault and follows the §3.6
+        head-time trap path — the per-CSR dict is built at the head
+        (_build_head_trap_dict maps the 0xFF MCE sentinel → mcause 0x13),
+        applied via trap_write, and the redirect PC is the dict's
+        `_redirect` (mtvec). The core no longer calls the TB cpu_trap for
+        exceptions (ADR 0040).  Verify the trap FSM is entered and the
+        trap_write dict is applied with mcause=0x13.
         """
         h, c, _, _, _, trap = make_commit(trap_latency=1)
         # robhi_status==3 → noCapableFU MCE path (CL-model convention).
+        # Committed CSR state: mtvec (0x305) = 0x80000004 (direct mode),
+        # PRV = M (MISCREG_PRV_KEY), mstatus (0x300) = 0xA00001800.
+        h.csr_read_mock.values[0x305] = 0x80000004
         head = make_head_inst(
             seqnum=5,
             pc=0x100,
@@ -1197,11 +1213,14 @@ class TestADR0005BugFixes:
         resp.rob_head_ready_per_thread[0] = True
         c.rob_resp(resp)
         h.sim_tick()
-        # cpu_trap should have been called with an MCE fault.
-        assert len(trap.captured_reqs) > 0
-        trap_req = trap.captured_reqs[-1]
-        assert trap_req.fault_valid == True
-        assert trap_req.fault_code == 0xFF  # MCE sentinel
+        # The core-owned trap_write dict is applied (NOT the TB cpu_trap —
+        # the obsolete cpu_trap mock capture is no longer the mechanism).
+        assert len(h.trap_write_mock.captured_updates) > 0
+        _ttid, _updates = h.trap_write_mock.captured_updates[-1]
+        # MCE sentinel 0xFF maps to mcause 13 (CAUSE_HARDWARE_ERROR_FAULT).
+        assert _updates.get(0x342) == 0x13  # mcause
+        assert _updates.get(0x341) == 0x100  # mepc = faulting PC
+        assert _updates.get(MISCREG_PRV_KEY) == 3  # PRV_M
         # Commit FSM should enter TrapPending with noSquashFromTC set.
         assert c.get_commit_status(0) == CommitStatus.TrapPending
         assert c.get_no_squash_from_tc(0) == True

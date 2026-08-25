@@ -365,6 +365,16 @@ class CSRFileCL(Component):
             # reads absent key -> 0 instead of UXL=2 (rv64si-p-csr test_18).
             if csr_num == 0x100:
                 return s._state_csr[tid].get(0x300, 0) & 0x80000003000DE122
+            # G-E (plan-set 2026-08-25): sip (0x144) is the S-mode view of
+            # mip (0x344) — reads reflect the folded view (S-mode writable
+            # subset 0x222), same idiom as the sstatus read above. No 0x144
+            # key is ever created.
+            if csr_num == 0x144:
+                return s._state_csr[tid].get(0x344, 0) & 0x222
+            # G-E: sie (0x104) is the S-mode view of mie (0x304) — reads
+            # reflect the folded view (0x222 subset).
+            if csr_num == 0x104:
+                return s._state_csr[tid].get(0x304, 0) & 0x222
             return _val
 
         s.read = CalleeIfcCL(
@@ -444,6 +454,27 @@ class CSRFileCL(Component):
                 value = (cur & ~0x3000DE122) | (value & 0x3000DE122)
                 value = (value & ~0xA00000000) | (cur & 0xA00000000)
                 csr_num = 0x300
+            elif csr_num == 0x144:
+                # G-E (plan-set 2026-08-25): sip (0x144) is the S-mode view
+                # of mip (0x344) — writes fold into mip so software-set SSIP
+                # in S-mode reaches the core's interrupt-eligibility
+                # computation (rv64si-p-wfi's `csrs sip, SIP_SSIP`). RISC-V
+                # priv §3.1.11: sip[SSIP/STIP/SEIP] are the S-mode writable
+                # subset of mip. No 0x144 key is ever created (same idiom as
+                # the 0x100 sstatus fold). The SIP write mask is the S-mode
+                # writable subset 0x222 (SSIP bit1, STIP bit5, SEIP bit9).
+                cur = s._state_csr[tid].get(0x344, 0)
+                value = (cur & ~0x222) | (value & 0x222)
+                csr_num = 0x344
+            elif csr_num == 0x104:
+                # G-E (plan-set 2026-08-25): sie (0x104) is the S-mode view
+                # of mie (0x304) — writes fold into mie so `csrs sie,
+                # SIP_SSIP` in S-mode enables the SSIP interrupt in the
+                # core's eligibility computation. SIE write mask 0x222
+                # (SSIP/STIP/SEIP, the S-mode writable subset of MIE).
+                cur = s._state_csr[tid].get(0x304, 0)
+                value = (cur & ~0x222) | (value & 0x222)
+                csr_num = 0x304
             elif csr_num == 0x300:
                 # mstatus: preserve the WARL UXL[33:32] and SXL[35:34]
                 # fields (RV64 -> both read 0b10). RISC-V unpriv §3.1.6.1

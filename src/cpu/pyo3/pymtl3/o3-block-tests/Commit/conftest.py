@@ -359,6 +359,52 @@ class MockNonSpecReady(Component):
         return "MockNonSpecReady"
 
 
+class MockTrapWrite(Component):
+    """Mock callee that captures the per-CSR trap-update dict applied via
+    csr_file.trap_write (ADR 0040 head-time mechanism, plan-set 2026-08-25).
+    """
+
+    def construct(s):
+        s.captured_updates = []
+
+        def _trap_write_method(tid=0, updates=None):
+            s.captured_updates.append((tid, dict(updates) if updates else {}))
+
+        def _trap_write_rdy():
+            return True
+
+        s.trap_write = CalleeIfcCL(
+            method=_trap_write_method,
+            rdy=_trap_write_rdy,
+        )
+
+    def line_trace(s):
+        return "MockTrapWrite"
+
+
+class MockCsrRead(Component):
+    """Mock callee for the Commit→CSRFile combinational csr_read port
+    (plan-set 2026-08-24/2026-08-25 head-time generator).  Returns
+    configurable committed CSR values."""
+
+    def construct(s):
+        s.values = {}
+
+        def _csr_read_method(tid=0, csr_num=0):
+            return s.values.get(csr_num, 0)
+
+        def _csr_read_rdy():
+            return True
+
+        s.csr_read = CalleeIfcCL(
+            method=_csr_read_method,
+            rdy=_csr_read_rdy,
+        )
+
+    def line_trace(s):
+        return "MockCsrRead"
+
+
 # ---------------------------------------------------------------------------
 # Test Harness: parent component containing Commit + mocks
 # ---------------------------------------------------------------------------
@@ -380,6 +426,10 @@ class CommitTestHarness(Component):
         s.fl_mock = MockFreeList()
         s.trap_mock = MockCpuTrap()
         s.non_spec_mock = MockNonSpecReady()
+        # Plan-set 2026-08-25: mocks for the core-owned head-time trap
+        # mechanism (ADR 0040) — trap_write dict application + csr_read.
+        s.trap_write_mock = MockTrapWrite()
+        s.csr_read_mock = MockCsrRead()
 
         # Connect CallerIfcCL → CalleeIfcCL
         # Split ROB interfaces (ADR: rob_commit split into 4 separate interfaces)
@@ -395,6 +445,9 @@ class CommitTestHarness(Component):
         # Fix 11: nonSpecInstReady replaces rob_clear_can_commit as the
         # release signal for non-speculative instructions at the ROB head.
         s.commit.nonSpecInstReady //= s.non_spec_mock.non_spec_inst_ready
+        # Plan-set 2026-08-25: wire the core-owned trap mechanism ports.
+        s.commit.trap_write //= s.trap_write_mock.trap_write
+        s.commit.csr_read //= s.csr_read_mock.csr_read
 
     def line_trace(s):
         return "CommitTestHarness"

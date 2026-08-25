@@ -6,14 +6,20 @@
 
 ---
 
-Last updated: 2026-08-25 (session: hypervisor `_hs` — RESOLVED + STAGED, ROB-head trap-gen refactor)
+Last updated: 2026-08-25 (session: interrupt-path (6) / MCE (7) TB-owned trap-state — RESOLVED + STAGED)
 
 ## Current Focus
-Ready for next task. The hypervisor `*_hs` FAILs are RESOLVED via the
-ROB-head CSR-update refactor (see `session_log.md` and
-`2026-08-24-plan-set-hypv-hs.md`) — merged + verified + staged (not yet
-committed). Next arcs available: interrupt-path (6) / MCE (7) TB-owned
-trap-state TODOs, fence_i hist over-hold, mid-block-branch bpred.
+Ready for next task. The interrupt-path (6) and MCE (7) TB-owned trap-state
+TODOs are RESOLVED via the ADR 0040 "core owns trap state" refactor
+(plan-set `docs/superpowers/plans/2026-08-25-plan-set-intr-mce-tb-owned.md`)
+— merged + verified + staged (not yet committed). Interrupt delivery is now
+fully core-owned (bare IRQ line on `interrupt_in`; eligibility + trap dict +
+vectored mtvec redirect computed in Commit via `csr_read`/`trap_write`; TB
+`_cpu_trap_handler` interrupt mutation deleted). MCE noCapableFU routes
+through the head-time dict (0xFF sentinel → mcause 0x13) + `trap_write` +
+`_redirect`; Commit harness mocks added. Remaining arcs: MCE producer wiring
+(IQ getUnit at issue — documented follow-on), fence_i hist over-hold,
+mid-block-branch bpred.
 
 ## Test Status
 
@@ -82,15 +88,13 @@ hardware-faithful. Recommend a one-line spec amendment.
 
 ## Open Issues / TODOs
 
-- **[TODO] — Interrupt path TB-owned (fault/trap audit path 6, 2026-08-24):**
-  interrupt delivery reads committed CSRs in the TB and the TB
-  `_cpu_trap_handler` mutates CSR state directly — an ADR 0040 "core owns trap
-  state" violation (no trap-dict mechanism). Larger follow-on scope; not part of
-  the `_hs` fix. Needs a separate design/grill.
-- **[TODO] — MCE noCapableFU TB-owned (fault/trap audit path 7, 2026-08-24):**
-  Commit §3.2 step 7 MCE path calls `s.cpu_trap` directly with a hardcoded
-  sentinel (not delegable). Outside the trap-dict mechanism; acceptable as-is
-  but outside ADR 0040. Follow-on.
+- **[OPEN] — MCE producer wiring (plan-set 2026-08-25, G-D follow-on):** the
+  Commit-side MCE mechanism is complete (step 7 → head-time dict → mcause
+  0x13), but the IQ-side `getUnit` at issue (to detect noCapableFU and stamp
+  `ri_inst_fault=0xFF`) hit a PyMTL3 constraint — a FUPool method/ref cannot
+  be attached to the IQ clusters without tripping `CLLineTracePass`
+  elaboration (`MetadataKey` error). Needs a real CallerIfcCL port on the IQ
+  parent wired `//=` to FUPool's getUnit. Not exercised by any ISA test.
 - **[OPEN] — fence_i ADR-0016 hist over-hold leak (2-A):** per-row free
   predicate = design change (spec-gap). Separate grill before implement.
 - **[OPEN] — Mid-block-branch bpred gap (2026-08-16):** mid-block branches

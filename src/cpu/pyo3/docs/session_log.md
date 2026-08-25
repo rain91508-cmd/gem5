@@ -9,6 +9,39 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-25: **Interrupt-path (6) + MCE (7) TB-owned trap-state RESOLVED —
+  ADR 0040 "core owns trap state" completed (staged, not yet committed).**
+  Two-phase analyze→grill→implement (plan-set
+  `2026-08-25-plan-set-intr-mce-tb-owned.md`).
+  - **P-A (interrupt):** the TB `up_interrupt_controller` read raw
+    `_state_csr` dicts and `_cpu_trap_handler` mutated CSR state directly.
+    Now the core owns everything: `interrupt_in` carries a bare per-thread
+    IRQ-request line (driven 0 in bare-metal); Commit computes eligibility
+    (`_compute_eligible_interrupt` from `csr_read`), builds the trap dict via
+    `_build_head_trap_dict` (bit-63 cause masking, mideleg delegation, M-mode
+    vectored-mtvec `_redirect`, delegated-S SPIE/SIE RMW), applies via
+    `trap_write`. TB interrupt mutation branch deleted. G-E: sip/sie↔mip/mie
+    aliasing added to CSRFile read+write.
+  - **P-B (MCE):** Commit step 7 (`robhi_status==3`) previously called
+    `s.cpu_trap` with a hardcoded 0xFF sentinel and never wrote mcause/mepc.
+    Now it builds the dict via `_build_head_trap_dict` (0xFF → mcause 0x13 =
+    CAUSE_HARDWARE_ERROR_FAULT, Spike-verified), applies via `trap_write`,
+    retires the head, redirects via `_redirect`. Commit harness gained
+    `MockTrapWrite`/`MockCsrRead`; MCE + 2 FaultTrap tests updated to assert
+    the core-owned mechanism.
+  - **Grill (user):** G-A core-side eligibility; G-B mcause 0x13 (Spike ref);
+    G-C M-mode `_redirect` for all M-mode traps; G-D MCE = decode-discovered
+    fault (close the loop — producer wiring documented as follow-on due to a
+    PyMTL3 elaboration constraint on attaching FUPool refs to IQ clusters);
+    G-E fix both delegated-S gaps now.
+  - **Files:** `pymtl3/o3/commit_cl.py`, `pymtl3/o3/csr_file_cl.py`,
+    `pymtl3/o3_testbench/o3_core_bare_metal_tb_cl.py`,
+    `pymtl3/o3-block-tests/Commit/{test_commit_cl.py,conftest.py}`.
+  - **Tests:** rv64mi-p-illegal PASS @2733 (same as baseline); all rv64mi/si
+    + `_hs` + rv64ui regressions PASS; Commit 65, CSRFile 29, O3Control 44
+    (1 pre-existing), IEW 101 (1 pre-existing), Testbench 42. No regressions.
+  - **Resolves:** interrupt-path (6) / MCE (7) TB-owned trap-state TODOs.
+
 - 2026-08-24/25: **hypervisor `_hs` FAILs RESOLVED — ROB-head CSR-update generation
   refactor (staged, not yet committed).** Session `debug2`, two-phase
   analyze→grill→implement.

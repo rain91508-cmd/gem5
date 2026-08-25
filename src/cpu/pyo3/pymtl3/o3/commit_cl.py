@@ -220,6 +220,12 @@ class CommitCL(Component):
         s._state_trap_squash = [False] * s._cfg_max_threads
         s._state_tc_squash = [False] * s._cfg_max_threads
         s._state_interrupt = _make_fault_info_list()
+        # Plan-set 2026-08-25 (G-A): the pending interrupt source is now a
+        # bare per-thread external-request bit (list of bool), not a
+        # FaultInfo. The captured interrupt latch (_state_interrupt) still
+        # holds the FaultInfo the core builds when it latches an eligible
+        # interrupt (built from csr_read at capture time).
+        s._pending_interrupt = [False] * s._cfg_max_threads
 
         # Global state (Spec Section 2.2)
         s._state_selected_thread = 0
@@ -416,18 +422,26 @@ class CommitCL(Component):
         )
 
         # ------------------------------------------------------------------
-        # interrupt_in — Plan-set 2026-08-14 (SSIP delivery, Decision 1):
-        # external interrupt controller (testbench) → Commit pending latch.
-        # The TB computes (mip & mie & delegation/privilege-gated) from the
-        # CSR file and drives a FaultInfo with fault_code = (1<<63)|cause.
-        # Commit does NOT read CSRs. Always-ready single slot: the latest
-        # pending interrupt wins; up_commit latches it only when the
-        # _next_interrupt[tid] latch is empty (Spec Section 3.11).
+        # interrupt_in — Plan-set 2026-08-25 (core-owned interrupt, G-A):
+        # external interrupt controller (testbench) → Commit bare IRQ-request
+        # line. The interface carries ONLY a per-thread pending bit (the raw
+        # "an external interrupt request exists" signal, Commit_Block_Spec
+        # §1.9 int_controller_pending[MaxThreads]). The CORE computes
+        # eligibility (mip & mie & mideleg/mstatus gating) at the take point
+        # via the csr_read port and decides when to take. The TB never reads
+        # CSR internals and never writes CSR state. Driven 0 in bare-metal
+        # (the only pending source is software-set mip in the CSRFile).
+        # Always-ready single slot: the latest pending line wins; up_commit
+        # latches it only when the _next_interrupt[tid] latch is empty
+        # (Spec Section 3.11).
         # ------------------------------------------------------------------
 
-        def _interrupt_in_method(fault_info):
-            """Buffer a pending interrupt FaultInfo from the TB controller."""
-            s._pending_interrupt[0] = fault_info
+        def _interrupt_in_method(pending):
+            """Buffer a per-thread external interrupt-request bit from the
+            interrupt controller (testbench).  `pending` is a list of
+            booleans (per thread); the core computes eligibility itself."""
+            for _tid in range(s._cfg_max_threads):
+                s._pending_interrupt[_tid] = bool(pending[_tid])
 
         s.interrupt_in = CalleeIfcCL(
             method=_interrupt_in_method,
@@ -570,17 +584,25 @@ class CommitCL(Component):
             s._next_drain_imminent = s._state_drain_imminent
 
             # Interrupt capture (Spec Section 3.11, plan-set 2026-08-14
-            # Decision 1): consume the pending interrupt driven by the
-            # external interrupt controller. Latch it into _next_interrupt
-            # ONLY when the latch is empty (one in-flight interrupt per
-            # thread). The latch feeds bc_interrupt_pending (fetch-side
+            # Decision 1 + 2026-08-25 G-A): the CORE computes interrupt
+            # eligibility itself (mip & mie & delegation/priv gating via
+            # csr_read) and latches an interrupt when an eligible cause is
+            # selected. The external request line (bare per-thread bit from
+            # the TB) is an ADDITIONAL pending source for real platforms;
+            # in bare-metal the TB drives it 0 and software-set mip in the
+            # CSRFile is the sole pending source — the core sees mip
+            # directly via csr_read. The latch holds the built FaultInfo
+            # (bit-63 sentinel); it feeds bc_interrupt_pending (fetch-side
             # TrapPending stall → ROB drain) and the take gate at the ROB
-            # head (Spec Section 3.2 step 2 / Decision 2).
+            # head (Spec Section 3.2 step 2 / Decision 2). Latch only when
+            # the _next_interrupt[tid] latch is empty (one in-flight
+            # interrupt per thread).
             for tid in range(s._cfg_max_threads):
-                if s._pending_interrupt[tid] is not None:
+                _sel_fi = _compute_eligible_interrupt(tid)
+                if _sel_fi is not None:
                     if not s._next_interrupt[tid].fault_valid:
-                        s._next_interrupt[tid] = s._pending_interrupt[tid]
-                    s._pending_interrupt[tid] = None
+                        s._next_interrupt[tid] = _sel_fi
+                s._pending_interrupt[tid] = False
 
             # Clear backward bus outputs to safe defaults.
             # After reset, the ROB is empty: all entries are free, and
@@ -1139,11 +1161,17 @@ class CommitCL(Component):
                             and not iew_has_stores[selected_tid]
                             and not s._next_committed_stores[selected_tid]
                         ):
-                            # Reuse the §3.6 fault path verbatim: cpu_trap
-                            # (TB handler routes on the bit-63 sentinel and
-                            # returns the vectored target), TrapPending,
-                            # noSquashFromTC, trap_squash (trapLatency),
-                            # _next_trap_pc = handler return.
+                            # Plan-set 2026-08-25 (core-owned interrupt,
+                            # G-A/G-C): reuse the §3.6 head-time trap path.
+                            # The per-CSR trap-state dict is generated at the
+                            # ROB head via _build_head_trap_dict (bit-63 cause
+                            # masking, mideleg delegation, M-mode vectored
+                            # mtvec _redirect) and applied via trap_write.
+                            # The dict's _redirect IS the interrupt entry PC
+                            # (vectored mtvec computed core-side from the
+                            # committed mtvec CSR). No cpu_trap, no TB
+                            # mutation. TrapPending, noSquashFromTC,
+                            # trap_squash (trapLatency) unchanged.
                             commit_trap_flag[selected_tid] = True
                             s._next_commit_status[selected_tid] = (
                                 CommitStatus.TrapPending
@@ -1151,15 +1179,21 @@ class CommitCL(Component):
                             s._next_bc_trap_pending[selected_tid] = True
                             s._next_no_squash_from_tc[selected_tid] = True
                             _int_fault = s._state_interrupt[selected_tid]
+                            _int_updates = _build_head_trap_dict(
+                                selected_tid,
+                                _int_fault,
+                                head.robhi_pc,
+                            )
+                            if _int_updates:
+                                if (
+                                    s.trap_write.rdy.method is not None
+                                    and s.trap_write.rdy()
+                                ):
+                                    s.trap_write(selected_tid, _int_updates)
                             _int_redirect_pc = None
-                            if (
-                                s.cpu_trap.rdy.method is not None
-                                and s.cpu_trap.rdy()
-                            ):
-                                # interrupted_pc = ROB-head next-to-execute
-                                # PC (Decision 4: exact mepc source).
-                                _int_redirect_pc = s.cpu_trap(
-                                    _int_fault, head.robhi_pc
+                            if _int_updates:
+                                _int_redirect_pc = _int_updates.get(
+                                    "_redirect"
                                 )
                             if _int_redirect_pc is not None:
                                 s._next_trap_pc[selected_tid] = (
@@ -1217,9 +1251,15 @@ class CommitCL(Component):
                         # step 7, Bug Fix M3).  CL-model convention:
                         # robhi_status == 3 indicates the head requires an
                         # FU not present in the FU pool (noCapableFU).
-                        # Inject MCE fault, set completed, follow §3.6
-                        # fault path (cpu_trap, noSquashFromTC critical
-                        # section, generateTrapEvent, TrapPending).  Break.
+                        # Plan-set 2026-08-25 (G-B/G-D): this is a
+                        # decode/issue-discovered fault recorded on the ROB
+                        # entry (like other faults); at the head it follows
+                        # the §3.6 head-time mechanism — build the per-CSR
+                        # dict via _build_head_trap_dict (the MCE sentinel
+                        # 0xFF maps to mcause 0x13 = CAUSE_HARDWARE_ERROR_
+                        # FAULT), apply via trap_write, redirect via the
+                        # dict's `_redirect` (mtvec). No cpu_trap, no TB
+                        # mutation.
                         elif head.robhi_status == 3:
                             mce_fault = s._pre_fault_info
                             mce_fault.fault_valid = True
@@ -1229,20 +1269,43 @@ class CommitCL(Component):
                                 rob_req.rob_retire_count == 0
                                 and not iew_has_stores[selected_tid]
                             ):
-                                # Guard met — process trap via fault path
+                                # Guard met — process trap via head-time
+                                # fault path
                                 commit_trap_flag[selected_tid] = True
                                 s._next_commit_status[selected_tid] = (
                                     CommitStatus.TrapPending
                                 )
                                 s._next_bc_trap_pending[selected_tid] = True
                                 s._next_no_squash_from_tc[selected_tid] = True
-                                if (
-                                    s.cpu_trap.rdy.method is not None
-                                    and s.cpu_trap.rdy()
-                                ):
-                                    s.cpu_trap(mce_fault, head.robhi_pc)
-                                # Retire deferred to ROBSquashing block
-                                # (after ROB accepts the squash).
+                                _mce_updates = _build_head_trap_dict(
+                                    selected_tid,
+                                    mce_fault,
+                                    head.robhi_pc,
+                                )
+                                if _mce_updates:
+                                    if (
+                                        s.trap_write.rdy.method is not None
+                                        and s.trap_write.rdy()
+                                    ):
+                                        s.trap_write(
+                                            selected_tid, _mce_updates
+                                        )
+                                _mce_redirect = None
+                                if _mce_updates:
+                                    _mce_redirect = _mce_updates.get(
+                                        "_redirect"
+                                    )
+                                if _mce_redirect is not None:
+                                    s._next_trap_pc[selected_tid] = (
+                                        _mce_redirect
+                                    )
+                                else:
+                                    s._next_trap_pc[selected_tid] = 0x80000004
+                                # Retire the faulting head so it does not
+                                # re-trigger (same rationale as §3.6).
+                                rob_req.rob_retire_req = True
+                                rob_req.rob_retire_thread = selected_tid
+                                rob_req.rob_retire_count = 1
                                 s._next_bc_done_seqnum[selected_tid] = (
                                     head.robhi_seqnum
                                 )
@@ -2032,6 +2095,59 @@ class CommitCL(Component):
                         pass
             return default
 
+        def _compute_eligible_interrupt(tid):
+            """Core-side interrupt eligibility + cause pick (plan-set
+            2026-08-25 G-A).  Reads committed CSRs via the csr_read port and
+            returns a FaultInfo with the bit-63 interrupt sentinel for the
+            highest-priority eligible cause, or None if nothing is eligible.
+            Standard RISC-V eligibility:
+              eligible = (mip & mie)
+              prv == M  -> eligible &= ~mideleg; gate = mstatus.MIE
+              prv == S/U-> delegated bits gate on mstatus.SIE, non-delegated
+                          on mstatus.MIE
+            Priority (highest first): MEI(11) > MSI(3) > MTI(7) > SEI(9) >
+            SSI(1) > STI(5) > LCOFI(12)."""
+            _mip = _csr_read_value(tid, 0x344, 0)
+            _mie = _csr_read_value(tid, 0x304, 0)
+            _mstatus = _csr_read_value(tid, 0x300, 0)
+            _mideleg = _csr_read_value(tid, 0x303, 0)
+            _prv = _csr_read_value(tid, MISCREG_PRV_KEY, RiscvISA.PRV_M)
+            eligible = _mip & _mie
+            if _prv == RiscvISA.PRV_M:
+                eligible &= ~_mideleg
+                if not (_mstatus >> 3) & 0x1:  # mstatus.MIE
+                    eligible = 0
+            else:
+                _sie = (_mstatus >> 1) & 0x1
+                _mie_bit = (_mstatus >> 3) & 0x1
+                eligible = ((eligible & _mideleg) if _sie else 0) | (
+                    (eligible & ~_mideleg) if _mie_bit else 0
+                )
+            if not eligible:
+                return None
+            code = 0
+            if eligible & (1 << 11):
+                code = 11
+            elif eligible & (1 << 3):
+                code = 3
+            elif eligible & (1 << 7):
+                code = 7
+            elif eligible & (1 << 9):
+                code = 9
+            elif eligible & (1 << 1):
+                code = 1
+            elif eligible & (1 << 5):
+                code = 5
+            elif eligible & (1 << 12):
+                code = 12
+            if not code:
+                return None
+            return FaultInfo(
+                fault_valid=True,
+                fault_code=RiscvISA.FAULT_TYPE_INTERRUPT | code,
+                fault_addr=0,
+            )
+
         def _build_head_trap_dict(tid, fault_info, fault_pc):
             """Build the per-CSR exception-update dict at the ROB head.
 
@@ -2044,8 +2160,19 @@ class CommitCL(Component):
                 medeleg bit for the fault code is set, REPLACE with the
                 S-mode dict — scause@0x142, sepc@0x141 (= fault_pc),
                 stval@0x143, htval@0x643 + htinst@0x64A (fc 0x14-0x17),
-                sstatus.SPP=current_prv, PRV_S, `_redirect`→stvec
-                (mode-aware vectored).
+                sstatus.SPP=current_prv + SPIE=SIE + SIE=0 (plan-set
+                2026-08-25 G-E), PRV_S, `_redirect`→stvec (mode-aware
+                vectored).
+            Plan-set 2026-08-25 (interrupt path, G-A/G-C): also handles the
+            bit-63 interrupt sentinel:
+              - _cause = fc & ~(1<<63) is used for the delegation bit test,
+                the hypervisor-cause membership test, and the vectored
+                offset; _mcause stays the FULL fc for the mcause/scause
+                write (correct interrupt encoding).
+              - Delegation for interrupts uses mideleg (0x303), not medeleg.
+              - M-mode interrupts emit `_redirect` = mode-aware vectored
+                mtvec (the TB mutation branch is deleted — the core owns the
+                entry-PC computation).
             The misaligned-fetch sentinel (FAULT_TYPE_MISALIGNED_FETCH =
             0x100) maps to real mcause 0 (same as the FUPool branch).
             Returns None for fault_code==0 (return-from-trap — the FUPool
@@ -2054,11 +2181,19 @@ class CommitCL(Component):
             _fc = fault_info.fault_code
             if _fc == 0:
                 return None
+            _is_int = bool(_fc & RiscvISA.FAULT_TYPE_INTERRUPT)
+            _cause = _fc & ~RiscvISA.FAULT_TYPE_INTERRUPT if _is_int else _fc
             _cur_prv = _csr_read_value(tid, MISCREG_PRV_KEY, RiscvISA.PRV_M)
             _mst = _csr_read_value(tid, 0x300, 0)
             _mcause = _fc
             if _mcause == RiscvISA.FAULT_TYPE_MISALIGNED_FETCH:
                 _mcause = 0  # sentinel → real mcause 0
+            # Plan-set 2026-08-25 (G-B): the MCE sentinel (0xFF — noCapableFU
+            # / machine-check) maps to the real RISC-V mcause 13
+            # (CAUSE_HARDWARE_ERROR_FAULT, "the machine cannot execute this").
+            # 0xFF is not a defined mcause in Spike/RISC-V (defined 0x0-0x17).
+            if _mcause == 0xFF:
+                _mcause = 0x13
             # Enter-M mstatus RMW: MPP = current_prv, MPIE = old MIE, MIE=0.
             _new_mst = (_mst & ~(0x3 << 11)) | ((_cur_prv & 0x3) << 11)
             _mpie = (_mst >> 3) & 0x1
@@ -2070,16 +2205,18 @@ class CommitCL(Component):
                 MISCREG_PRV_KEY: RiscvISA.PRV_M,
                 0x300: _new_mst,
             }
-            _medeleg = _csr_read_value(tid, 0x302, 0)
-            if _cur_prv != RiscvISA.PRV_M and (_medeleg >> _mcause) & 1:
+            # Interrupts delegate via mideleg; exceptions via medeleg.
+            _del_csr = 0x303 if _is_int else 0x302
+            _deleg = _csr_read_value(tid, _del_csr, 0)
+            if _cur_prv != RiscvISA.PRV_M and (_deleg >> _cause) & 1:
                 # Delegated S-mode trap (mirror fu_pool_cl.py:1089-1128).
                 _updates[0x142] = _mcause  # scause
                 _updates[0x141] = (
                     fault_pc & 0xFFFFFFFFFFFFFFFF
                 )  # sepc = fault PC
-                if fault_info.fault_addr != 0:
+                if not _is_int and fault_info.fault_addr != 0:
                     _updates[0x143] = fault_info.fault_addr  # stval
-                if _mcause in (0x14, 0x15, 0x16, 0x17):
+                if _cause in (0x14, 0x15, 0x16, 0x17):
                     if fault_info.fault_addr2 != 0:
                         _updates[0x643] = fault_info.fault_addr2  # htval
                     if fault_info.fault_inst != 0:
@@ -2087,27 +2224,40 @@ class CommitCL(Component):
                 _updates[MISCREG_PRV_KEY] = RiscvISA.PRV_S
                 _del_mst = _updates.get(0x300, _new_mst)
                 _del_mst = (_del_mst & ~(0x3 << 8)) | ((_cur_prv & 0x3) << 8)
+                # Plan-set 2026-08-25 G-E: full trap-to-S RMW — SPIE = old
+                # SIE, SIE = 0 (RISC-V priv §4.1.1).
+                _spie = (_mst >> 1) & 0x1  # old SIE
+                _del_mst = (_del_mst & ~(1 << 5)) | (_spie << 5)
+                _del_mst &= ~(1 << 1)  # SIE = 0
                 _updates[0x300] = _del_mst
                 # Redirect to stvec (mode-aware vectored).
                 _svec = _csr_read_value(tid, 0x105, 0x80000004)
                 if _svec & 0x3 == 1:
                     _updates["_redirect"] = (_svec & ~0x3) + 4 * (
-                        _mcause & 0xFFFFFFFFFFFFFFFF
+                        _cause & 0xFFFFFFFFFFFFFFFF
                     )
                 else:
                     _updates["_redirect"] = _svec & ~0x3
             else:
-                if fault_info.fault_addr != 0:
+                if not _is_int and fault_info.fault_addr != 0:
                     _updates[0x343] = fault_info.fault_addr  # mtval
-                if _mcause in (0x14, 0x15, 0x16, 0x17):
+                if _cause in (0x14, 0x15, 0x16, 0x17):
                     # Hypervisor two-stage faults: mtval2/mtinst.
                     if fault_info.fault_addr2 != 0:
                         _updates[0x34B] = fault_info.fault_addr2
                     if fault_info.fault_inst != 0:
                         _updates[0x34A] = fault_info.fault_inst
-                # M-mode: no `_redirect` key — Commit falls through to the
-                # cpu_trap redirect-PC handler (mtvec, pure redirect-no-
-                # mutation), exactly as before the refactor.
+                # Plan-set 2026-08-25 G-C: M-mode traps now carry `_redirect`
+                # = mode-aware vectored mtvec, computed core-side from the
+                # committed mtvec CSR. The TB cpu_trap no longer owns the
+                # entry-PC computation.
+                _mvec = _csr_read_value(tid, 0x305, 0x80000004)
+                if _mvec & 0x3 == 1:
+                    _updates["_redirect"] = (_mvec & ~0x3) + 4 * (
+                        _cause & 0xFFFFFFFFFFFFFFFF
+                    )
+                else:
+                    _updates["_redirect"] = _mvec & ~0x3
             return _updates
 
         # ==================================================================
@@ -2147,7 +2297,7 @@ class CommitCL(Component):
                 s._pending_rob_resp = None
                 s._pending_fip = None
                 s._pending_bc_in = None
-                s._pending_interrupt = [None] * s._cfg_max_threads
+                s._pending_interrupt = [False] * s._cfg_max_threads
                 # Reset next_* variables
                 s._next_commit_status = [0] * s._cfg_max_threads
                 s._next_pc = [s._cfg_initial_pc] * s._cfg_max_threads
