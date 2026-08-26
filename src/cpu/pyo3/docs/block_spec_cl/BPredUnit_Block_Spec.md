@@ -29,7 +29,7 @@ Full prediction pipeline: BTB + cPred + RAS + iPred. Returns taken/not-taken, ta
 | `bpu_predict_taken` | 1 | Branch predicted taken |
 | `bpu_predict_target` | AddrWidth | Predicted target PC |
 | `bpu_predict_bb_idx` | BasicBlockIdxWidth | History anchor index (`bb_idx`) for rollback |
-| `bpu_hist_full` | 1 | Checkpoint buffer full; BAC must not assert `bpu_predict_req_valid` |
+| `bpu_hist_full` | 1 | Checkpoint buffer full; BAC must not assert `bpu_predict_req_valid`. **2026-08-25 (Part 2, `-v-` cpred-leak fix):** the gate covers ALL BPU storage SMs — `hist_buf` full **and** the cpred/RAS/iPred checkpoint SMs full (`cpred_lookup_req.rdy` = `not chkpt.is_full()`, symmetric for RAS/iPred) — so a full checkpoint SM backpressures BAC instead of `chkpt_alloc` raising. |
 | `bpu_predict_req_ready` | 1 | BPU ready for new request. Tied `1` for single-cycle BPU; deasserted when internal pipeline occupied |
 
 **Protocol:** Valid-driven with back-pressure. BAC asserts `bpu_predict_req_valid`; BPU responds with `bpu_predict_resp_valid`. When `bpu_hist_full` or `!bpu_predict_req_ready`, BAC must not assert request valid.

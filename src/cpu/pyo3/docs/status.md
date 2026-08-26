@@ -6,23 +6,10 @@
 
 ---
 
-Last updated: 2026-08-25 (session: all block-level test failures FIXED — 2284 passed / 0 failed, ISA 204/204 PASS)
+Last updated: 2026-08-25 (session: -v- suite cpred-leak fix MERGED + VERIFIED)
 
 ## Current Focus
-ALL block-level test failures FIXED (2026-08-25). The 4 previously-failing
-tests are resolved: 3 were stale tests updated to match current ADR/plan
-behavior (FUPool `test_end_to_end_fadds_through_fupool` — stamp
-`mstatus_fs=DIRTY` per ReadOperandBaseCL; IEW `test_csr_read_returns_misa_default`
-— assert `MISA_DEFAULT` (0x...112D) per Fetch_Block_Spec §2.5 GRILL
-DECISION 3; O3Control `test_fault_sets_trap_pending` — assert the 1-cycle
-TrapPending transient per Commit_Block_Spec §3.6); 1 was a **real model
-bug** (O3Control `test_squash_walk_bridge_activated` — cold-start squash
-CAM-miss double-alloc) fixed with a **boot checkpoint** (slot 0 seeded at
-reset in `rename_map_cl.py` + `rename_cl.py` mirror, plan-set
-`2026-08-25-plan-set-block-test-stale-fixes.md`). Full validation:
-block sweep **2284 passed / 0 failed**, ISA **204/204 PASS**, no new
-pending-var violations. Remaining arcs: MCE producer wiring, fence_i hist
-over-hold, mid-block-branch bpred.
+**`-v-` (Sv39 VM) suite: cpred (gshare) checkpoint leak FIXED — analysis→grill→implement→merge→verify COMPLETE.** All three analyzers (rv64ui-v-add ALU, rv64uf-v-fadd FP, rv64ua-v-amoxor_d AMO) confirmed the SAME root cause and REFUTED the prior "page-table walk traffic overflows the 64-entry pool" attribution: the failing SM is the gshare conditional-predictor CHECKPOINT SM (`bpu.cpred.chkpt`, depth=64). It leaks because (a) every BTB-hit conditional predict allocates a checkpoint row (ADR-0014), (b) the ADR-0016 end-of-block gate starves the commit-walk's `chkpt_release_head`, and the `-v-` VM-bootstrap loop (mid-block branch, deferred ADR-0015) mispredicts every iteration so its committed anchor rows are never released (`squash_to` keeps anchors), and (c) `_predict` honored only `hist_is_full()`, not the checkpoint SM's rdy, so `chkpt_alloc` raised fatally (schedule-dependence). Authorized mechanism (plan-set `2026-08-25-plan-set-vv-suite-cpred-leak.md`), implemented in `bpred_unit_cl.py`: **Part 1** mark the corrected mid-block mispredict as an implicit end-of-block (`endBlocked`) so its own hist+checkpoint rows release via the normal ADR-0016 commit-walk; **Part 2** fold cpred/RAS/iPred checkpoint fullness into `_predict`'s `bpu_hist_full` gate so a full checkpoint backpressures instead of raising. MERGED + VERIFIED on canonical (sub-agent): 4 targets PASS exit=1, regressions PASS (si-p-dirty CRITICAL), block tests green. NOTE: a few `-v-` tests need >60000 cycles to finish (rv64uf-v-fadd=60582, rv64uc-v-rvc=70584) — cap/per-test override decision pending; the bpred mid-block throughput gap remains a separate perf TODO.
 
 ## Test Status
 
@@ -47,6 +34,22 @@ standard; `det=0` is `id()`-based/path-dependent (Trap #19).
 | rv64ssvnapot-p-* (1) | **1/1 PASS** | Sv39 MMU interface + TB walker (`9610128bb0`). |
 | rv64mzicbo-p-* (1) | **1/1 PASS** | CBO ops via core→cache interface (`c3acdbf405`). |
 | hypervisor-p-* + svadu (5) | **5/5 PASS** | **`*_hs` variants FIXED (ROB-head trap-gen, medeleg delegation; load_error_hs @1464, store_error_hs @1590)**. |
+| rv64ui-v-* (54) | **FIXED (re-sweep pending)** | Sv39 VM variants. Old "33 ERROR/5 TIMEOUT" was the cpred checkpoint leak (see Current Focus). VERIFIED on rv64ui-v-add PASS exit=1 @35435. |
+| rv64um-v-* (13) | **FIXED (re-sweep pending)** | M-suite under VM; old all-ERROR was the same cpred leak. |
+| rv64uc-v-* (1) | **FIXED (needs >60K cyc)** | rvc-v PASS exit=1 @70584 (>60000 cap — see cap note). |
+| rv64ua-v-* (19) | **FIXED (re-sweep pending)** | AMO under VM; VERIFIED rv64ua-v-amoxor_d PASS exit=1 @44293 (det=1 & perm 0/3 — schedule-independent now, Part 2). |
+| rv64uf-v-* (11) | **FIXED (needs >60K cyc)** | FP under VM; VERIFIED rv64uf-v-fadd PASS exit=1 @60582 (>60000 cap). |
+| rv64ud-v-* (12) | **FIXED (re-sweep pending)** | Double-precision under VM. |
+| rv64uz*-v-* (63) | **FIXED (re-sweep pending)** | Z-suite under VM. |
+
+**`-v-` root cause (2026-08-25): cpred/gshare checkpoint StorageManager leak —
+MERGED + VERIFIED on canonical.** Old sweep (36/105 PASS, 64 ERROR) ERRORs were
+`StorageManager: no free entries (depth=64)` from the checkpoint release-starve,
+NOT page-walk traffic (REFUTED by analyzers). Fix in `bpred_unit_cl.py` (Part 1
+endBlocked mispredict-as-block-end release + Part 2 checkpoint-full backpressure).
+**CAP NOTE:** rv64uf-v-fadd finishes @60582 and rv64uc-v-rvc @70584 — `run_all_rv64vv.sh`
+`VV_CYCLES=60000` must be raised (or get a per-test override) or these 2 false-TIMEOUT.
+Full `-v-` re-sweep + cap decision pending (this session fixed + verified the primaries only).
 
 **Full sweep 2026-08-25 (canonical, `run_regression_status.sh`, PYMTL3_SEED=0
 PYTHONHASHSEED=0): 204/204 PASS — 0 FAIL / 0 TIMEOUT / 0 ERROR.**

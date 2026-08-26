@@ -114,6 +114,14 @@ def _make_hist_entry():
         call=False,
         uncond=False,
         mispredict=False,
+        # Part 1 (-v- suite cpred leak, 2026-08-25): marks a hist entry that
+        # was CORRECTED by an (oldest) mispredict squash as an implicit
+        # end-of-block. A corrective-squash boundary (the mispredicted branch)
+        # truncates every younger entry, so it becomes the effective terminal
+        # of its own block; the _do_update_step commit-walk release path then
+        # releases its own hist + per-predictor checkpoint rows on commit even
+        # though the ADR-0016 walk-level target_end is False.
+        endBlocked=False,
         condBbIdx=-1,
         rasBbIdx=-1,
         indBbIdx=-1,
@@ -792,8 +800,15 @@ class BPredUnitCL(Component):
         pc = req.bpu_predict_pc
         tid = req.bpu_predict_tid
 
-        # Spec Section 5.2.1: Check history buffer full BEFORE any sub-predictor ops
-        if s.hist_is_full():
+        # Spec Section 5.2.1: Check the storage SMs are not full BEFORE any
+        # sub-predictor ops. Part 2 (-v- suite cpred leak, 2026-08-25): extend
+        # the hist_buf fullness gate to ALSO honor the cpred checkpoint SM's
+        # lookup_req.rdy() (= not chkpt.is_full()), symmetric with the RAS /
+        # iPred checkpoint SMs. A full checkpoint backpressures BAC (graceful
+        # bpu_hist_full fallthrough) instead of `cpred_lookup_req`'s
+        # chkpt_alloc raising `StorageManager: no free entries` — removes the
+        # hard crash and the schedule-order sensitivity.
+        if s.hist_is_full() or not s.cpred_lookup_req.rdy():
             return BPUPredictResp(
                 bpu_predict_resp_valid=False,
                 bpu_hist_full=True,
@@ -1122,7 +1137,17 @@ class BPredUnitCL(Component):
         # _next (same-cycle) target_end, consistent with how target_bb_idx is
         # read, so a block-end update commits immediately rather than one
         # cycle late.
-        if not s._next_update_fsm_target_end[tid]:
+        # Part 1 (-v- suite cpred leak, 2026-08-25): the ADR-0016 hold is for
+        # genuinely SHARED/in-flight rows (rv64si-p-dirty). A mid-block
+        # conditional that was CORRECTED by a mispredict squash is an implicit
+        # basic-block boundary — _do_squash marked it endBlocked=True (its
+        # corrective squash truncated every younger entry, so it is now the
+        # effective terminal of its own block). For that OWN row we release
+        # its own hist + per-predictor checkpoint rows on commit. Everything
+        # else holds exactly as before.
+        if not s._next_update_fsm_target_end[tid] and not entry.get(
+            "endBlocked", False
+        ):
             return False
 
         # Stop if we have passed the target boundary. Because entries are
@@ -1383,6 +1408,15 @@ class BPredUnitCL(Component):
 
             # Mark as mispredict
             entry["mispredict"] = True
+            # Part 1 (-v- suite cpred leak, 2026-08-25): mark this (oldest)
+            # mispredicted branch as an implicit END-OF-BLOCK. The corrective
+            # squash just truncated every younger entry (via _bulk_squash_to),
+            # so this mispredicted branch is now the effective terminal of its
+            # own block. Its commit-walk release (ADR-0016 gate in
+            # _do_update_step) then frees its OWN hist + per-predictor
+            # checkpoint rows (hist_release_head / chkpt_release_head,
+            # ADR-0014 1:1) instead of holding and letting them accumulate.
+            entry["endBlocked"] = True
             entry["actuallyTaken"] = req.bpu_squash_taken
             entry["target"] = req.bpu_squash_target
             # ADR-0015 (b)/(c): PROMOTE-IN-PLACE — the type-1 corrective

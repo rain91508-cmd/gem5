@@ -1,6 +1,20 @@
 # ADR 0016: end_of_bb Release Discriminator for the Shared Hist Row
 
-**Status: Accepted (2026-08-19) — grills concluded, awaiting analyzer validation**
+**Status: Accepted (2026-08-19) — VALIDATED + implemented on the checkpoint side (2026-08-25)**
+
+> **Validation/implementation note (2026-08-25, `-v-` suite cpred-leak arc):** the
+> commit-walk release-starve this ADR anticipates was confirmed and fixed for the
+> **per-predictor CHECKPOINT rows** (the gshare `cpred.chkpt`, depth=64) that the
+> decision text below targets via the ROB `end_of_bb`. As implemented (not the ROB-level
+> attribute, but the semantically-equivalent hist-entry marker), `bpred_unit_cl._do_squash`
+> stamps the corrected (oldest) mispredicted branch's hist entry `endBlocked=True` (it is
+> the effective block terminal after the corrective squash truncates younger entries), and
+> `_do_update_step`'s ADR-0016 gate releases that OWN row — its hist + per-predictor
+> checkpoint rows — on commit. This is exactly the decision's "mispredict → cond becomes
+> the effective terminal" rule, applied at the hist level. Verified: `rv64ui-v-add`,
+> `rv64uf-v-fadd`, `rv64ua-v-amoxor_d` PASS exit=1; `rv64si-p-dirty` (the shared-row
+> hold this ADR protects) stays PASS; BPredUnit/StorageManager/Fetch/Decode block tests
+> green. Do NOT regress this on a future `-v-`/bpred change.
 
 ## Context
 
