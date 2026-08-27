@@ -74,6 +74,10 @@ corrective squash by branch PC (`entry["pc"] == req.bpu_squash_pc`) not bb_idx.*
 **SPEC-GAP: neither ADR 0013/0014 specifies what bb_idx a decode-time corrective squash
 should target in a no-branch FT (bb_idx=0) — the current code aliases every such branch to
 the same history slot. Needs an ADR addendum.**
+**RESOLVED (2026-08-26): ADR-0015 addendum 2026-08-26 — no-branch FT inherits the previous
+FT's bb_idx (not 0). Each FT gets its own anchor row naturally by inheriting from its
+predecessor, so no two FTs share bb_idx and no aliasing occurs. The bb_idx=0 default is
+replaced by a live inheritance from the FTQ head.**
 **GEM5-VERIFIED (2026-08-18): proposal (a) is gem5-aligned; the CL's bb_idx=0 default is a
 CL-only deviation.** gem5's no-branch FT carries NO history anchor (`bpuHistory=nullptr`);
 the bb_idx-analog is the PER-BRANCH `PredictorHistory` (fresh per branch, unique, never

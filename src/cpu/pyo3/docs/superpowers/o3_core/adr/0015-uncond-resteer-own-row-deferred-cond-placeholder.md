@@ -1,6 +1,6 @@
 # ADR 0015: Unconditional Resteer Owns a Hist Row + Deferred Conditional Placeholder
 
-**Status: Proposed (2026-08-18) — awaiting grill review**
+**Status: Active (2026-08-19: parts a-c merged; 2026-08-26: no-branch FT inherits previous bb_idx — see addendum)**
 
 ## Context
 
@@ -321,3 +321,217 @@ only conditional branches carry a cpred `condBbIdx`), `bac_cl.py:817` (no-branch
 default), `decode_cl.py:1559` (Case 2 uncond resteer), `decode_cl.py:1658`/`:1690` (`is_btb_miss`
 gate for the `_lvb` patch), `bpred_unit_cl.py:1339-70` (type-0/1 squash reads `entry["valid"]`
 + `entry["condBbIdx"]`).
+
+---
+
+## Addendum 2026-08-26: cold-start boot hist entry + uncond promote — the full fix
+
+### Trigger
+After the promote-in-place `entry["pc"]` fix (parts a–c, merged 2026-08-19) fixed the
+`pc`/`target` aliasing, the `-v-` re-sweep on the cpred-fixed model showed add/addw TIMEOUT@80K
+under det=0 (livelock: the uncond `j` at 0x80002078, memset byte-fill loop terminator, was
+permanently mispredicted as not-taken). The test PASSes under det=1 at ~35K — the model's
+schedule-dependent bpred livelock, not a functional failure.
+
+After three implementer rounds and iterative analysis, the full root cause and fix are now
+understood. The problem has THREE layers:
+
+**Layer 1 — no hist entry on cold start.** Before any predict has run, the hist StorageManager is
+empty. The first no-branch FT defaults to `bb_idx=0` (BAC line 826), and since there is no prior
+branch FT, `_next_last_anchor_bb_idx` is -1 — the FTQ does not override. `hist_get_by_index(0)`
+returns `valid=False`. The decode-origin type-1 corrective that fires on the uncond `j`'s Case-2
+resteer reaches `_do_squash` line 1396 (`entry is None or not entry["valid"]`) and **returns
+silently**. No promote, no BTB update, no training. The j stays mispredicted forever.
+
+**Layer 2 — missing `or is_uncond` on Case-2.** Even if a valid entry existed, the decode-origin
+Corrective `BPUSquashReq` carries `bpu_squash_taken = dec_bpu_branch_taken = fd_inst_pred_taken`
+(False for the uncond j, which was not predicted). The `or is_uncond` exists only inside the
+`if is_btb_miss:` block (Case-3), not on the Case-2 uncond resteer path. So `bpu_squash_taken=False`
+→ the BTB update at `_do_squash` line 1468 (`if req.bpu_squash_taken`) never fires.
+
+**Layer 3 — type/uncond not written in promote.** The type-1 corrective promotes `pc`/`target`/
+`actuallyTaken` but not `type`/`uncond`. Even if the BTB update fired, it would read the stale
+`type=4(DirectCond)/uncond=0` from the row (inherited from the preceding `beqz` in the same
+no-branch FT's shared row), so the BTB entry would never carry `type=5(DirectUncond)/uncond=1`.
+
+### The cold-start problem
+
+On cold reset:
+- The first fetch target (0x80000000, `j handle_reset`) creates a no-branch FT — no BTB hit on
+  the cold BTB, so `branch_found=False`, `bpu_hist_valid=False`.
+- BAC sets `bb_idx=0`. FTQ `_next_last_anchor_bb_idx[tid] = -1` (no prior branch) → FTQ does NOT
+  override. The FTQ entry carries `ft_bb_idx=0`.
+- `hist_get_by_index(0)` → **INVALID** (no entry ever allocated here).
+
+When the Case-2 uncond resteer fires:
+1. BAC calls `_squash_bpu_histories(tid)` → `get_oldest_bpu_anchor()` finds the head FTQ entry
+   with `ft_bb_idx=0` → `bpu_squash_to(anchor=0)` → `_do_squash` type=0 with `bb_idx=0` →
+   `hist_get_by_index(0)` → invalid → **returns silently**. The hist/bpu state is untouched.
+2. BAC sends the type-1 Corrective with `bb_idx=0` → `_do_squash` type=1 → `hist_get_by_index(0)`
+   → invalid → **returns silently**. No promote, no BTB update, no training.
+3. BAC redirects fetch via `_squash(corrected_pc, tid)`. Fetch re-issues from the loop top.
+4. The j is re-decoded. No BTB entry, no hist state → same sequence repeats → **livelock**.
+
+### Fix
+
+**Part 0 — allocate a boot hist entry at first fetch (new).**
+BAC allocates ONE hist entry at the first fetch cycle (before any FT is created), seeded with
+`valid=True` and all predictor checkpoint indices set to -1:
+```python
+# bpred_unit_cl.py or bac_cl.py — at model reset / first fetch entry:
+boot_entry = {
+    "valid": True,
+    "condBbIdx": -1,     # no cpred checkpoint → squash_to clears the entire SM
+    "rasBbIdx": -1,      # no RAS checkpoint → squash_to clears the entire SM
+    "indBbIdx": -1,      # no iPred checkpoint → squash_to clears the entire SM
+    "type": 0,           # populates at first promote
+    "uncond": 0,
+    "pc": 0,
+    "target": 0,
+    "actuallyTaken": False,
+}
+bb_idx = s.hist_alloc(tid, data=boot_entry)
+```
+This entry is never explicitly freed; it is the implicit boot anchor. When the first uncond
+resteer fires, `_bulk_squash_to` reads `condBbIdx=-1` → clears cpred (gshare resets to initial
+state), `rasBbIdx=-1` → clears RAS, `indBbIdx=-1` → clears iPred. The entry stays valid for
+the promote to write into.
+
+The first no-branch FT now inherits a VALID `bb_idx` (the boot entry's index). The decode-origin
+type-1 corrective finds a valid entry and proceeds past line 1396.
+
+**Part 1 — decode-squash taken-flag (decode_cl.py).**
+`bpu_req.dec_bpu_branch_taken = inst.fd_inst_pred_taken or bool(getattr(inst, "fd_inst_is_uncond", False))`
+for ALL decode-origin squashes (both Case-2 uncond resteer and Case-3 btb-miss placeholder).
+Unified assignment, no `if is_btb_miss:` separation.
+
+**Part 2 — type/uncond promote (bpred_unit_cl.py + bac_cl.py).**
+(a) In `_do_squash` type-1 corrective, ALSO write:
+```python
+entry["type"] = req.bpu_squash_branch_type   # DirectUncond (5) for the j
+entry["uncond"] = req.bpu_squash_is_uncond    # True for the j
+```
+(b) Thread `bpu_squash_branch_type` and `bpu_squash_is_uncond` on the decode-origin Corrective
+`BPUSquashReq` in `bac_cl.py` (line ~646-652), reading from `tick_req.dec_bpu_branch_type` and
+`tick_req.dec_bpu_is_uncond`.
+(c) ALSO thread these fields on the **commit-origin** Corrective path (`bac_cl.py` line ~514-524).
+The commit path goes through the same `_do_squash` type-1 code and will write default values
+(`type=0/NoBranch`, `uncond=False`) if not threaded, corrupting the shared row. Add
+`bc_misp_inst_branch_type` and `bc_misp_inst_is_uncond` to `BcMispredictInst`
+(`backward_ctrl_ifc.py`), populate from the ROB head entry in `commit_cl.py`, and thread on the
+commit-origin Corrective `BPUSquashReq`.
+
+### Why this works
+
+After Parts 0+1+2:
+
+1. **Cold start**: `hist_alloc` returns the boot entry's `bb_idx=B`. The FTQ stores `ft_bb_idx=B`
+   for the first no-branch FT. `_next_last_anchor_bb_idx = B`, subsequent no-branch FTs in the
+   first cluster inherit B.
+
+2. **First uncond j resteer**: Case-2 sends a type-1 Corrective targeting `bb_idx=B`.
+   - `_squash_bpu_histories`: `get_oldest_bpu_anchor()` returns B → `bpu_squash_to(B)` → `_do_squash`
+     type=0 → `hist_get_by_index(B)` = valid → `_bulk_squash_to(B)`: reads `condBbIdx=-1` → clears
+     cpred. RAS/ind similarly. Resets all predictor speculative state to initial.
+   - Type-1 Corrective: `hist_get_by_index(B)` = valid → `_bulk_squash_to(B)` again (idempotent:
+     already truncated to anchor) → promotes `pc`/`target`/`actuallyTaken=True`/`type=DirectUncond`/
+     `uncond=True` into hist[B].
+   - BTB update at line 1468: `req.bpu_squash_taken=True` (Part 1) → `btb_update_type=entry["type"]`
+     = DirectUncond → BTB learns `{pc=j, type=DirectUncond, uncond=1, target=j_target}`.
+
+3. **Next prediction of the j**: BTB hit + `type=DirectUncond` → `_complete_prediction` forces
+   `pred_taken=True` → fetch redirects to j_target. **One mispredict, done.** No gshare training
+   for the uncond (correct — `condBbIdx=-1` gate at line 1431 skips it).
+
+4. **Commit-origin correctives**: When a conditional branch (e.g. `bnez` in `vm_boot`) resolves as
+   mispredicted, its commit-origin Corrective fires with the branch's own `type=DirectCond=4`,
+   `uncond=False` → `_do_squash` writes those into the row. A shared row is promoted correctly by
+   each branch type → no aliasing.
+
+5. **No cross-FT aliasing**: The boot entry gives bb_idx=B to the first cluster. When the j
+   terminates its FT, `predict()` allocates fresh entries for subsequent branch FTs. Those branch
+   FTs' `_next_last_anchor_bb_idx` points to the fresh bb_idx. Later no-branch FTs inherit that
+   fresh index. The boot entry B is never shared with clusters after the first branch FT.
+
+### Key design invariants
+- The boot entry's `condBbIdx/rasBbIdx/indBbIdx = -1` makes `_bulk_squash_to` clear each
+  predictor's checkpoint SRAM to initial state — exactly correct for a cold-start squash.
+- `condBbIdx >= 0` gates gshare train/commit operations. This is a **checkpoint-index** test, not
+  a branch-type test. It correctly identifies only entries that own a cpred checkpoint (conditional
+  branches). An uncond branch gets `condBbIdx=-1`, so gshare is never trained for unconds — correct
+  per hardware semantics. The ADR-0014 guardrail (only conditional branches allocate cpred
+  checkpoints) upholds this invariant.
+- The unconditional j does NOT train gshare (no `cpred_train_req`). It trains only the BTB
+  (target + type = DirectUncond). This matches hardware: an unconditional branch is always taken,
+  no predictor state needed.
+
+### Training and BTB update conditions for the uncond resteer
+
+**At resteer time (decode-origin type-1 corrective, `_do_squash` line 1467-1489):**
+```
+cPред train:  SKIP  — gated on entry["condBbIdx"] >= 0, which is -1
+BTB update:   FIRE  — gated on bpu_squash_taken AND cfg_update_btb_at_squash.
+                        bpu_squash_taken=True (Part 1, pred_taken OR is_uncond).
+                        cfg_update_btb_at_squash=True (default config).
+                        Reads entry["type"]=DirectUncond(5) and entry["uncond"]=True (Part 2).
+```
+The BTB learns `{pc=j, target=j_target, type=DirectUncond, uncond=1}`. The hardware semantics
+are correct: an unconditional branch trains only the BTB at decode/resteer, never gshare.
+
+**At commit time (commit-walk `_do_update_step`, lines 1177-1189):**
+```
+cPред train:  SKIP  — gated on entry["condBbIdx"] >= 0 AND condOwnAlloc. condBbIdx=-1 → skip.
+BTB update:   SKIP  — gated on actuallyTaken AND NOT cfg_update_btb_at_squash.
+                        cfg_update_btb_at_squash=True → NOT True = False → skip.
+```
+No commit-time work needed for the uncond. The direction is known from the instruction encoding;
+no predictor state is consumed or generated at commit.
+
+**For conditional branches promoted into the same shared row (e.g. `bnez` in `vm_boot`):**
+```
+Resteer BTB:  skipped (not an uncond, no decode-origin type-1 for a correctly-predicted cond).
+Commit-time:  cPред train fires (condBbIdx >= 0, condOwnAlloc); BTB update fires when
+              cfg_update_btb_at_squash=False (not the case) OR the commit-time path.
+              BUT: condBbIdx >= 0 is a checkpoint-index test — it works only because
+              ADR-0014's guardrail guarantees that only conditional branches allocate
+              a cpred checkpoint. This is an implicit invariant, not an explicit
+              branch-type guard.
+```
+The commit-origin Corrective (Part 2c) carries the conditional's true type=DirectCond(4) and
+uncond=False, so the shared row is re-promoted with the correct conditional attributes. No aliasing.
+
+### Training condition audit (all sites using condBbIdx as a branch-type proxy)
+
+| Site | Gate | What it gates | Proxy validity |
+|------|------|---------------|----------------|
+| `_do_squash` line 1320 | `entry["condBbIdx"] >= 0` | cpred squash_to — truncates checkpoints | Valid only because ADR-0014: only cond branches allocate cpred checkpoints |
+| `_do_squash` line 1431 | `entry["condBbIdx"] >= 0` | cpred corrective train | Same — works for cond; uncond has -1 and skips correctly |
+| `_do_update_step` line 1177 | `entry["condBbIdx"] >= 0 AND condOwnAlloc` | cpred commit train | Same — the boot entry has condBbIdx=-1, so uncond never trains through this path |
+
+**Open:** these `condBbIdx >= 0` gates should be hardened to explicit `entry["type"] == DirectCond`
+(or a `is_conditional` flag) to decouple from the ADR-0014 invariant. Not a correctness issue for
+current use because no uncond branch can receive `condBbIdx >= 0` under the current allocation
+rules, but a latent trap for future design changes. Recommend a separate cleanup pass.
+
+### Supersedes
+- ADR-0015 Decision 2 (fresh-row alloc per branch): abandoned.
+- ADR-0015 Q4 release-at-block-end hold: not needed.
+- The previous "FTQ already inherits" analysis (addendum initial draft): superseded by the
+  cold-start analysis. The FTQ inheritance is correct for post-branch clusters, but the FIRST
+  cluster (before any branch has predicted) still got bb_idx=0 with no valid hist entry.
+- The implementer's "decode-only" fix (Part 1 alone): superseded — Part 0 (boot entry) enables
+  Parts 1+2 to work correctly rather than silently no-oping.
+
+### Validation
+- Target: rv64ui-v-add / rv64ui-v-addw PASS at ~35K under det=0, det=1, perm=1 — no livelock.
+- No boot regression: no `exit=841` at cycle ~400 (commit-origin threading prevents row corruption).
+- Guard set: rv64si-p-dirty PASS, rv64uf-v-fadd PASS, rv64ua-v-amoxor_d PASS, rv64uc-v-rvc PASS.
+- Block tests: baseline.
+
+### Open / deferred
+- The mid-block-branch bpred gap (perf TODO) remains — the -v- suite's ~35-40K cycle count is
+  still gated by the deferred ADR-0015 placeholder, not by any correctness issue.
+- The `0xffffffffffe0xxxx` PC-sign-extension defect (pre-existing, separate).
+- The `condBbIdx >= 0` gate across commit-walk train/correct/commit is a checkpoint-index proxy
+  for branch type. Replace with an explicit `entry["type"] == BranchType.DirectCond` guard when
+  bpred training is revisited (separate clean-up, not a correctness issue for uncond promotes).
