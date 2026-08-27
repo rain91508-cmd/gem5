@@ -108,6 +108,8 @@ class ROBEntry:
         # for the head; Mechanism 2 (fault-taken update) copies it into the
         # shared per-thread fault slot (oldest non-squashed faulted entry).
         "trap_updates",
+        "branch_type",
+        "is_uncond",
     )
 
     def __init__(self):
@@ -141,6 +143,8 @@ class ROBEntry:
         self.dest_misc_reg_val = [0] * P.MaxMiscRegs
         self.dest_fflags_val = 0
         self.trap_updates = None
+        self.branch_type = 0
+        self.is_uncond = False
 
 
 def _make_entry():
@@ -2125,6 +2129,8 @@ class ROBCL(Component):
             head_inst.robhi_dest_misc_reg_val[m] = entry.dest_misc_reg_val[m]
         # D9: forward the renamed fflags dest value to Commit.
         head_inst.robhi_dest_fflags_val = entry.dest_fflags_val
+        head_inst.robhi_branch_type = entry.branch_type
+        head_inst.robhi_is_uncond = entry.is_uncond
 
     def _fill_entry_from_inst(
         s, entry, inst, set_can_commit, set_executed, allocated_new
@@ -2208,3 +2214,9 @@ class ROBCL(Component):
                 )
                 or entry.pc,
             )
+        entry.branch_type = inst.get(
+            "ri_inst_branch_type", inst.get("branch_type", 0)
+        )
+        entry.is_uncond = inst.get(
+            "ri_inst_is_uncond", inst.get("is_uncond", False)
+        )

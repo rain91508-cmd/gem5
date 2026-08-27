@@ -1682,7 +1682,19 @@ class DecodeCL(Component):
             # dec_bpu_btb_miss: only for BTB misses
             if is_btb_miss:
                 bpu_req.dec_bpu_btb_miss = True
-            bpu_req.dec_bpu_branch_taken = inst.fd_inst_pred_taken
+            # ADR-0015 addendum (2026-08-26, Change 1): `bpu_squash_taken`
+            # is the branch's ACTUAL direction. An unconditional branch is ALWAYS
+            # taken — even when fd_inst_pred_taken is False (a BTB miss: the FTQ
+            # default, or the Case-2 uncond resteer whose pred_taken=False was
+            # poisoning the shared bb=0 row).  Forcing taken on the uncond makes
+            # the type-1 corrective squash carry bpu_squash_taken=True so the
+            # promote-in-place BTB update fires and the j trains as taken.  This
+            # now applies on BOTH the Case-2 (uncond resteer) path and the
+            # Case-3 (BTB-miss placeholder) path.  (Case-1 control miss cannot
+            # reach here with is_uncond=True — it is gated on `not is_control`.)
+            bpu_req.dec_bpu_branch_taken = inst.fd_inst_pred_taken or bool(
+                getattr(inst, "fd_inst_is_uncond", False)
+            )
             bpu_req.dec_bpu_tid = tid
             bpu_req.dec_bpu_bb_idx = getattr(inst, "fd_inst_bb_idx", 0)
             bpu_req.dec_bpu_next_pc = (
@@ -1698,21 +1710,6 @@ class DecodeCL(Component):
             )
             bpu_req.dec_bpu_is_call = inst.fd_inst_is_call
             bpu_req.dec_bpu_is_uncond = inst.fd_inst_is_uncond
-            # The placeholder's `bpu_squash_taken` should be the branch's
-            # actual direction where known: an unconditional branch is ALWAYS
-            # taken (fd_inst_pred_taken is False on a BTB miss — the FTQ
-            # default — which would wrongly mark the placeholder not-taken).
-            if is_btb_miss:
-                bpu_req.dec_bpu_branch_taken = inst.fd_inst_pred_taken or bool(
-                    getattr(inst, "fd_inst_is_uncond", False)
-                )
-                # ADR-0015 (a): a conditional BTB-miss placeholder keeps the
-                # FT's OWN bb_idx (0 in a no-branch FT) — it does NOT re-point
-                # to a fresh row via _cfg_bac_get_last_valid_bb_idx.  The
-                # shared bb=0 row is then promoted by the uncond resteer
-                # (Case 2, decode-origin type-1) and by a taken cond at
-                # resolve/commit (commit-origin type-1), via the
-                # entry["pc"]=bpu_squash_pc write in bpred_unit _do_squash.
 
             # Thread state (Spec Section 6.3)
             # For BTB miss (Case 3), no squash is sent to Fetch, so decode

@@ -6,9 +6,12 @@
 
 ---
 
-Last updated: 2026-08-25 (session: -v- suite cpred-leak fix MERGED + VERIFIED)
+Last updated: 2026-08-27 (session: add/addw det=0 TIMEOUT FIXED — decode taken-flag + type/uncond promote threaded through pipeline → BAC commit-origin path)
 
 ## Current Focus
+**add/addw det=0 TIMEOUT — ROOT CAUSE FOUND + FIXED.** Three-layer diagnosis: (1) decode-origin Case-2 uncond resteer carried `bpu_squash_taken=False` (no `or is_uncond` on Case-2, only on Case-3 btb-miss), so the type-1 corrective's BTB update never fired; (2) `_initiate_decode_squash` unified the `or is_uncond` to ALL decode-origin squash paths (ADR-0015 addendum Part 1); (3) `branch_type`/`is_uncond` threaded from rename→ROB→commit→BAC on both decode-origin (bac_cl.py) and commit-origin correctives so the BTB update at squash time writes correct `type=DirectUncond, uncond=1` into the entry (Parts 2B+2C). **Verified on canonical: rv64ui-v-add PASS@34649, rv64ui-v-addw PASS@32831, guard set all 4/4 PASS (si-p-dirty, fadd, amoxor_d, rvc).** ADR-0015 addendum 2026-08-26 documents the full design, including the FTQ's existing per-cluster bb_idx inheritance, the training conditions table, and the `condBbIdx >= 0` vs explicit branch-type audit.
+Re-sweep started with `run_all_vv_80000.sh` (cap raised to 80000 to cover fadd@60582/rvc@70584; det=0, PYMTL3_SEED=0, PYTHONHASHSEED=0). First 4/173 results: **addi PASS, addiw PASS, add TIMEOUT@80K, addw TIMEOUT@80K** — the cpred-leak ERRORs are gone (storage leak FIXED), remaining failures are TIMEOUT-only. The two timeout tests **PASS under det=1** (add @35435, addw @35431) → schedule-dependent. Analyzer `sa-vv-sched-timeout` dispatched 2026-08-26: is the det=0 TIMEOUT a benign Trap #19 scheduling artifact (id()-based permutation ~15K+ cycles slower) or a real missing scheduling constraint (livelock/stall)? SCHED_BISECT playbook. Outcome feeds the -v- sweep standard (run det=1?) + cap decision.
+
 **`-v-` (Sv39 VM) suite: cpred (gshare) checkpoint leak FIXED — analysis→grill→implement→merge→verify COMPLETE.** All three analyzers (rv64ui-v-add ALU, rv64uf-v-fadd FP, rv64ua-v-amoxor_d AMO) confirmed the SAME root cause and REFUTED the prior "page-table walk traffic overflows the 64-entry pool" attribution: the failing SM is the gshare conditional-predictor CHECKPOINT SM (`bpu.cpred.chkpt`, depth=64). It leaks because (a) every BTB-hit conditional predict allocates a checkpoint row (ADR-0014), (b) the ADR-0016 end-of-block gate starves the commit-walk's `chkpt_release_head`, and the `-v-` VM-bootstrap loop (mid-block branch, deferred ADR-0015) mispredicts every iteration so its committed anchor rows are never released (`squash_to` keeps anchors), and (c) `_predict` honored only `hist_is_full()`, not the checkpoint SM's rdy, so `chkpt_alloc` raised fatally (schedule-dependence). Authorized mechanism (plan-set `2026-08-25-plan-set-vv-suite-cpred-leak.md`), implemented in `bpred_unit_cl.py`: **Part 1** mark the corrected mid-block mispredict as an implicit end-of-block (`endBlocked`) so its own hist+checkpoint rows release via the normal ADR-0016 commit-walk; **Part 2** fold cpred/RAS/iPred checkpoint fullness into `_predict`'s `bpu_hist_full` gate so a full checkpoint backpressures instead of raising. MERGED + VERIFIED on canonical (sub-agent): 4 targets PASS exit=1, regressions PASS (si-p-dirty CRITICAL), block tests green. NOTE: a few `-v-` tests need >60000 cycles to finish (rv64uf-v-fadd=60582, rv64uc-v-rvc=70584) — cap/per-test override decision pending; the bpred mid-block throughput gap remains a separate perf TODO.
 
 ## Test Status
@@ -34,11 +37,11 @@ standard; `det=0` is `id()`-based/path-dependent (Trap #19).
 | rv64ssvnapot-p-* (1) | **1/1 PASS** | Sv39 MMU interface + TB walker (`9610128bb0`). |
 | rv64mzicbo-p-* (1) | **1/1 PASS** | CBO ops via core→cache interface (`c3acdbf405`). |
 | hypervisor-p-* + svadu (5) | **5/5 PASS** | **`*_hs` variants FIXED (ROB-head trap-gen, medeleg delegation; load_error_hs @1464, store_error_hs @1590)**. |
-| rv64ui-v-* (54) | **FIXED (re-sweep pending)** | Sv39 VM variants. Old "33 ERROR/5 TIMEOUT" was the cpred checkpoint leak (see Current Focus). VERIFIED on rv64ui-v-add PASS exit=1 @35435. |
-| rv64um-v-* (13) | **FIXED (re-sweep pending)** | M-suite under VM; old all-ERROR was the same cpred leak. |
-| rv64uc-v-* (1) | **FIXED (needs >60K cyc)** | rvc-v PASS exit=1 @70584 (>60000 cap — see cap note). |
-| rv64ua-v-* (19) | **FIXED (re-sweep pending)** | AMO under VM; VERIFIED rv64ua-v-amoxor_d PASS exit=1 @44293 (det=1 & perm 0/3 — schedule-independent now, Part 2). |
-| rv64uf-v-* (11) | **FIXED (needs >60K cyc)** | FP under VM; VERIFIED rv64uf-v-fadd PASS exit=1 @60582 (>60000 cap). |
+| rv64ui-v-* (54) | **FIXED (re-sweep baselines)** | add/addw det=0 TIMEOUT fixed — decode taken-flag + type/uncond promote commit-origin threading. Verified add@34649, addw@32831 (det=0), addi/addiw PASS. cpred-leak ERRORs gone. |
+| rv64um-v-* (13) | **FIXED (re-sweep pending)** | M-suite under VM; old all-ERROR was the cpred leak. |
+| rv64uc-v-* (1) | **needs >60K cyc** | rvc-v PASS exit=1 @70584 (covered by 80K cap). |
+| rv64ua-v-* (19) | **FIXED (re-sweep pending)** | AMO under VM; rv64ua-v-amoxor_d PASS exit=1 @43795 (det=0). |
+| rv64uf-v-* (11) | **needs >60K cyc** | rv64uf-v-fadd PASS exit=1 @56446 (covered by 80K cap). |
 | rv64ud-v-* (12) | **FIXED (re-sweep pending)** | Double-precision under VM. |
 | rv64uz*-v-* (63) | **FIXED (re-sweep pending)** | Z-suite under VM. |
 
@@ -47,9 +50,8 @@ MERGED + VERIFIED on canonical.** Old sweep (36/105 PASS, 64 ERROR) ERRORs were
 `StorageManager: no free entries (depth=64)` from the checkpoint release-starve,
 NOT page-walk traffic (REFUTED by analyzers). Fix in `bpred_unit_cl.py` (Part 1
 endBlocked mispredict-as-block-end release + Part 2 checkpoint-full backpressure).
-**CAP NOTE:** rv64uf-v-fadd finishes @60582 and rv64uc-v-rvc @70584 — `run_all_rv64vv.sh`
-`VV_CYCLES=60000` must be raised (or get a per-test override) or these 2 false-TIMEOUT.
-Full `-v-` re-sweep + cap decision pending (this session fixed + verified the primaries only).
+**CAP NOTE:** rv64uf-v-fadd finishes @56446 and rv64uc-v-rvc @68062 — `run_all_vv_80000.sh`
+uses `VV_CYCLES=80000` to cover them. Full `-v-` re-sweep pending.
 
 **Full sweep 2026-08-25 (canonical, `run_regression_status.sh`, PYMTL3_SEED=0
 PYTHONHASHSEED=0): 204/204 PASS — 0 FAIL / 0 TIMEOUT / 0 ERROR.**
@@ -117,6 +119,7 @@ hardware-faithful. Recommend a one-line spec amendment.
   parent wired `//=` to FUPool's getUnit. Not exercised by any ISA test.
 - **[OPEN] — fence_i ADR-0016 hist over-hold leak (2-A):** per-row free
   predicate = design change (spec-gap). Separate grill before implement.
+- **[FIXED] — add/addw det=0 TIMEOUT (2026-08-27):** rv64ui-v-add/-w TIMEOUT@80K under det=0. Root cause: Case-2 uncond resteer carried `bpu_squash_taken=False` (no `or is_uncond` on Case-2). Fix: unified `or is_uncond` to ALL decode-origin squashes + threaded `branch_type`/`is_uncond` from rename→ROB→commit→BAC on both decode-origin and commit-origin corrective paths. Verified add@34649, addw@32831 det=0, guard set 4/4 PASS. ADR-0015 addendum.
 - **[OPEN] — Mid-block-branch bpred gap (2026-08-16):** mid-block branches
   that are never FT-exits get no hist placeholder and stay mispredicted →
   rv64ui-v-add needs ~38K cyc. User: "normally there should NOT be a mid-block

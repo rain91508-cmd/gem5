@@ -509,8 +509,16 @@ class BACCL(Component):
                     # re-promotes bb=0 to its own pc via the same
                     # entry["pc"]=bpu_squash_pc write in _do_squash.
                     _mpc = 0
+                    _mpc_branch_type = 0
+                    _mpc_is_uncond = False
                     if ci.mispredictInst is not None:
                         _mpc = ci.mispredictInst.bc_misp_inst_pc
+                        _mpc_branch_type = (
+                            ci.mispredictInst.bc_misp_inst_branch_type
+                        )
+                        _mpc_is_uncond = (
+                            ci.mispredictInst.bc_misp_inst_is_uncond
+                        )
                     s.bpu_squash_req(
                         BPUSquashReq(
                             bpu_squash_valid=True,
@@ -520,6 +528,8 @@ class BACCL(Component):
                             bpu_squash_pc=_mpc,
                             bpu_squash_target=corrected_pc,
                             bpu_squash_taken=ci.branchTaken,
+                            bpu_squash_branch_type=_mpc_branch_type,
+                            bpu_squash_is_uncond=_mpc_is_uncond,
                         )
                     )
                 else:
@@ -643,6 +653,8 @@ class BACCL(Component):
                             bpu_squash_pc=tick_req.dec_bpu_pc,
                             bpu_squash_target=corrected_pc,
                             bpu_squash_taken=tick_req.dec_bpu_branch_taken,
+                            bpu_squash_branch_type=tick_req.dec_bpu_branch_type,
+                            bpu_squash_is_uncond=tick_req.dec_bpu_is_uncond,
                         )
                     )
                 else:

@@ -990,6 +990,12 @@ class CommitCL(Component):
                                                 mp_inst.bc_misp_inst_pc = (
                                                     _find_resp.inst.robhi_pc
                                                 )
+                                                mp_inst.bc_misp_inst_branch_type = (
+                                                    _find_resp.inst.robhi_branch_type
+                                                )
+                                                mp_inst.bc_misp_inst_is_uncond = (
+                                                    _find_resp.inst.robhi_is_uncond
+                                                )
                                         break
                             squash_active[tid] = True
                             # ADR 0008: fire violation_ack to clear LSQ's

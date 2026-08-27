@@ -82,12 +82,16 @@ class BcMispredictInst:
     bc_misp_inst_seqnum: int = 0
     bc_misp_inst_tid: int = 0
     bc_misp_inst_pc: int = 0
+    bc_misp_inst_branch_type: int = 0
+    bc_misp_inst_is_uncond: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "bc_misp_inst_seqnum": _u48(self.bc_misp_inst_seqnum),
             "bc_misp_inst_tid": self.bc_misp_inst_tid,
             "bc_misp_inst_pc": _u64(self.bc_misp_inst_pc),
+            "bc_misp_inst_branch_type": self.bc_misp_inst_branch_type & 0x7,
+            "bc_misp_inst_is_uncond": bool(self.bc_misp_inst_is_uncond),
         }
 
     @classmethod
@@ -96,6 +100,8 @@ class BcMispredictInst:
             bc_misp_inst_seqnum=d.get("bc_misp_inst_seqnum", 0),
             bc_misp_inst_tid=d.get("bc_misp_inst_tid", 0),
             bc_misp_inst_pc=d.get("bc_misp_inst_pc", 0),
+            bc_misp_inst_branch_type=d.get("bc_misp_inst_branch_type", 0),
+            bc_misp_inst_is_uncond=d.get("bc_misp_inst_is_uncond", False),
         )
 
 

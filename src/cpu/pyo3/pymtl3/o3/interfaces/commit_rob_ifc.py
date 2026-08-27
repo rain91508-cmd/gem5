@@ -522,6 +522,8 @@ class ROBHeadInst:
     # via csr_file.trap_write(tid, dict) at the §3.6 fault-taken point.
     # None = no per-CSR update (e.g. fetch faults set at ROB insert).
     robhi_trap_updates: dict = None
+    robhi_branch_type: int = 0
+    robhi_is_uncond: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -552,6 +554,8 @@ class ROBHeadInst:
                 _u64(v) for v in self.robhi_dest_misc_reg_val
             ],
             "robhi_dest_fflags_val": _u64(self.robhi_dest_fflags_val),
+            "robhi_branch_type": self.robhi_branch_type & 0x7,
+            "robhi_is_uncond": bool(self.robhi_is_uncond),
             "robhi_trap_updates": (
                 dict(self.robhi_trap_updates)
                 if self.robhi_trap_updates
@@ -606,6 +610,8 @@ class ROBHeadInst:
                 "robhi_dest_misc_reg_val", [0] * P.MaxMiscRegs
             ),
             robhi_dest_fflags_val=d.get("robhi_dest_fflags_val", 0),
+            robhi_branch_type=d.get("robhi_branch_type", 0),
+            robhi_is_uncond=d.get("robhi_is_uncond", False),
             robhi_trap_updates=(
                 dict(d["robhi_trap_updates"])
                 if d.get("robhi_trap_updates")
