@@ -135,19 +135,16 @@ hardware-faithful. Recommend a one-line spec amendment.
 ## Working copies (sa-*-pymtl3)
 
 Per-problem copies created by `tools/make_pymtl3_copy.sh` — NOT canonical, NOT
-committed. Each holds the in-progress fix state for its problem. Canonical is
-always the source of truth; copies are reference/debug state.
+committed. Canonical is always the source of truth; copies are reference/debug
+state.
 
 | Copy | Holds | What's in it |
 |------|-------|--------------|
-| `sa-vv-cpred-leak-pymtl3` | **cpred-leak fix (merged, commit `803ea6f67e`)** + the sched-timeout (add/addw) fix (merged, commit `fed833a541` + `6e15b1ddaf`) | `bpred_unit_cl.py` endBlocked mispredict-as-block-end release + cpred/RAS/iPred checkpoint-full backpressure; `decode_cl.py` Case-2 taken-flag `or is_uncond`; `bpred_unit_cl.py` type/uncond promote; `bac_cl.py` BAC threading; `commit_cl.py`/`fetch_cl.py`/`ftq_cl.py`/ifc changes. Near-canonical for the frontend. |
-| `sa-vv-sched-timeout-pymtl3` | **sched-timeout (add/addw) fix (merged)** + a `btb_cl.py` + `storage_manager_cl.py` delta | `decode_cl.py` taken-flag + type/uncond promote (the ADR-0015 addendum fix); `btb_cl.py` + `storage_manager_cl.py` differ from committed — stale/experimental, treat as reference only. |
 | `sa-vv-lrsc-pymtl3` | **the FULL in-progress lrsc mechanism stack (NOT merged, NOT committed)** | `sq_store_cl.py` (240 diff): Plan-1 SC CAM-exclusion + SC-fail `store_complete_notify` + the SC-release/writeback gates; `lq_core_cl.py` (160): the `youngest_older_store_sq_idx` pointer-gate (LQ holds the load until the youngest older store commits); `commit_cl.py` (106): the `non_spec_store_at_wb_head` query + the SC-at-WB-head release gate. This is the deferred lrsc work — reference for the follow-on, deadlocks/fails lrsc in its current state. |
-| `sa-vv-ziccid-pymtl3` | **the committed ziccid fetch chain** (matches commit `433b2b7ad4`) **+ lrsc leftovers** | `per_thread_fetch_cl.py`/`ftq_cl.py` 0 diff vs committed (the FTQ-peek chain); `storage_manager_cl.py`/`fetch_cl.py` ~4 diff lines (cosmetic); `lq_core_cl.py`/`sq_store_cl.py` carry lrsc `LRSC_DEBUG` traces (env-gated, inert). Cleanest base for ziccid-v residual work. |
 
-**Merge discipline:** sub-agents work only in these copies; canonical is edited
-only by the main agent after a verified merge. Copies are deleted after a
-problem's fix is verified+merged (except lrsc, still pending).
+**Merge discipline:** sub-agents work only in copies; canonical is edited only
+by the main agent after a verified merge. Copies are deleted after a problem's
+fix is verified+merged.
 
 ## Open Issues / TODOs
 
