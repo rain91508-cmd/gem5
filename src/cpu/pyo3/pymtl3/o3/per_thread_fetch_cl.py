@@ -341,6 +341,11 @@ class PerThreadFetchCL(Component):
         s._pending_fault_pending_data_addr = 0
         s._pending_resteering = False
         s._pending_predicted_branch = False
+        # Plan-set 2026-08-27 (Grill decision FINAL — Bug B): per-cycle
+        # "redirected" flag set by the uniform stop-and-jump at the FT end
+        # (current_pc == ftq_end_pc and pred_target != 0).  Guards the
+        # post-loop commit from clobbering _pending_pc = pred_target.
+        s._pending_redirected = False
         # Fetch queue current-cycle state
         s._state_fetch_queue_entries = [None] * s._cfg_fetch_queue_size
         s._state_fetch_queue_valid = [False] * s._cfg_fetch_queue_size
@@ -419,6 +424,7 @@ class PerThreadFetchCL(Component):
                 s._pending_fault_pending_data_addr = 0
                 s._pending_resteering = False
                 s._pending_predicted_branch = False
+                s._pending_redirected = False
                 # R17: match construct init (whole-array assignment).
                 s._pending_fetch_queue_entries = [
                     None
@@ -619,13 +625,14 @@ class PerThreadFetchCL(Component):
             pt_new_predicted_branch=s._pending_predicted_branch,
             pt_new_num_inst=0,
             pt_new_fetch_queue_size=s._pending_fetch_queue_count,
-            pt_new_issue_pipelined_ifetch=False,
             pt_icache_req_valid=False,
             pt_icache_req_vaddr=0,
+            pt_icache_req_txn_id=0,
             pt_bac_resteer_req_valid=False,
             pt_bac_resteer_req_pc=0,
             pt_ftq_pop_req=False,
             pt_ftq_clear_head_history=False,
+            pt_ftq_peek_advance=False,
             pt_dyninsts=[],
             pt_status_change=False,
             pt_activity=False,
@@ -671,9 +678,13 @@ class PerThreadFetchCL(Component):
         if s._state_status != s._pending_status:
             resp.pt_status_change = True
 
-        # Issue pipelined I-cache accesses (Section 2.12)
+        # Plan-set 2026-08-28 round 4 (FTQ-peek-driven I-cache request):
+        # the ONLY second I-cache request source is the FTQ peek (the next
+        # FT's line), replacing the blind linear prefetch.  One request
+        # source per cycle per thread (demand XOR peek) — the single-slot
+        # _next_caller_icache_req is no longer a two-writer race.
         # Must run before s._pending_resp is cleared below.
-        s._pipeline_icache_accesses()
+        s._issue_peek_icache_request(tick_req)
 
         # Clear per-cycle temporaries
         s._pending_resp = None
@@ -908,6 +919,11 @@ class PerThreadFetchCL(Component):
         # Fall through to instruction extraction — the shadow buffer was
         # populated by _process_cache_completion in the same @update_once.
 
+        # Plan-set 2026-08-27 (Bug B): per-cycle redirected flag.  Reset at
+        # the start of each fetch; set by the uniform stop-and-jump at the FT
+        # end.  Guards the post-loop commit from clobbering _pending_pc.
+        s._pending_redirected = False
+
         # Spec change 5: Set is_branch from FTQ head entry for build_inst()
         s._pending_ftq_is_branch = tick_req.pt_ftq_is_branch
         s._pending_ftq_predicted_taken = tick_req.pt_ftq_predicted_taken
@@ -969,6 +985,10 @@ class PerThreadFetchCL(Component):
                 s._pending_resp.pt_bac_resteer_req_pc = s._pending_pc
                 s._pending_resp.pt_ftq_pop_req = True
                 s._pending_resp.pt_ftq_clear_head_history = True
+                # Plan-set 2026-08-28 round 4: pair the pop with a
+                # peek-advance so the SM can perform the same-cycle 3-action
+                # (pop + peek-advance) and never drops the pop.
+                s._pending_resp.pt_ftq_peek_advance = True
                 s._pending_status = FetchStatus.FtqWait
                 return
             # Upper-bound check: PC has exceeded FTQ entry
@@ -983,6 +1003,9 @@ class PerThreadFetchCL(Component):
             if s._pending_pc > tick_req.pt_ftq_end_pc:
                 s._pending_resp.pt_ftq_pop_req = True
                 s._pending_resp.pt_ftq_clear_head_history = True
+                # Plan-set 2026-08-28 round 4: pair the pop with a
+                # peek-advance (same-cycle 3-action).
+                s._pending_resp.pt_ftq_peek_advance = True
                 s._pending_status = FetchStatus.FtqWait
                 return
 
@@ -1112,6 +1135,29 @@ class PerThreadFetchCL(Component):
                     insts_fetched += 1
                     s._pending_resp.pt_activity = True
                     s._pending_fetch_buf_merge_valid = False
+                    # Plan-set 2026-08-27 (Grill decision FINAL — Bug A):
+                    # uniform stop-and-jump at the FT end (merge-path site).
+                    # When the fetched instruction IS the exit branch
+                    # (current_pc == ftq_end_pc) and the FT ends at a branch
+                    # (pred_target != 0), redirect the next-cycle PC to the
+                    # predicted target (the next FT's start), pop the consumed
+                    # FT head, and wait.  Applies to BOTH taken and not-taken
+                    # exits (the not-taken case's pred_target = end_pc +
+                    # inst_size; the taken case's pred_target is the branch
+                    # target — especially BACKWARD targets BEFORE end_pc, which
+                    # the linear continuation would skip).
+                    if (
+                        tick_req.pt_ftq_head_valid
+                        and current_pc == s._pending_ftq_end_pc
+                        and s._pending_ftq_pred_target != 0
+                    ):
+                        s._pending_pc = s._pending_ftq_pred_target
+                        s._pending_redirected = True
+                        s._pending_resp.pt_ftq_pop_req = True
+                        s._pending_resp.pt_ftq_clear_head_history = True
+                        s._pending_resp.pt_ftq_peek_advance = True
+                        s._pending_status = FetchStatus.FtqWait
+                        break
                     current_pc = next_pc
                     if s._pending_predicted_branch:
                         s._pending_predicted_branch = False
@@ -1160,6 +1206,30 @@ class PerThreadFetchCL(Component):
                 s._pending_resp.pt_bac_resteer_req_pc = next_pc
                 s._pending_resp.pt_ftq_pop_req = True
                 s._pending_resp.pt_ftq_clear_head_history = True
+                s._pending_resp.pt_ftq_peek_advance = True
+                s._pending_status = FetchStatus.FtqWait
+                break
+
+            # Plan-set 2026-08-27 (Grill decision FINAL — Bug A): uniform
+            # stop-and-jump at the FT end (main-path site).  When the fetched
+            # instruction IS the exit branch (current_pc == ftq_end_pc) and
+            # the FT ends at a branch (pred_target != 0), redirect the
+            # next-cycle PC to the predicted target (the next FT's start),
+            # pop the consumed FT head, and wait.  Applies to BOTH taken and
+            # not-taken exits.  Runs AFTER the pre-decode reconciliation
+            # control-miss check so mispredictions still resteer via the
+            # correction path; this only fixes the correctly-predicted
+            # redirect (fetch follows the FTQ).
+            if (
+                tick_req.pt_ftq_head_valid
+                and current_pc == s._pending_ftq_end_pc
+                and s._pending_ftq_pred_target != 0
+            ):
+                s._pending_pc = s._pending_ftq_pred_target
+                s._pending_redirected = True
+                s._pending_resp.pt_ftq_pop_req = True
+                s._pending_resp.pt_ftq_clear_head_history = True
+                s._pending_resp.pt_ftq_peek_advance = True
                 s._pending_status = FetchStatus.FtqWait
                 break
 
@@ -1175,16 +1245,14 @@ class PerThreadFetchCL(Component):
 
         # Update PC and offset for next cycle
         if insts_fetched > 0:
-            s._pending_pc = current_pc
+            # Plan-set 2026-08-27 (Bug B): guard the post-loop commit.  The
+            # normal linear-stop commit records the next-unfetched PC after a
+            # multi-instruction scan; it must NOT clobber the deliberate
+            # stop-and-jump's _pending_pc = pred_target (the _redirected
+            # flag is set by the stop-and-jump sites).
+            if not s._pending_redirected:
+                s._pending_pc = current_pc
             s._pending_fetch_offset = byte_off
-
-            # Check if we've crossed a buffer boundary --- issue pipelined
-            # prefetch for the next cache line
-            # Spec reference: Section 2.12 Pipelined I-Cache Accesses
-            active = s._pending_fetch_buf_active
-            next_buffer_pc = s._align_to_buffer(current_pc)
-            if next_buffer_pc != s._pending_fetch_buf_pc[active]:
-                s._pending_resp.pt_new_issue_pipelined_ifetch = True
 
             # Pop FTQ entry if we've consumed it (Section 2.1)
             # Spec change 3/8: clear_head_history before popHead on normal match
@@ -1196,6 +1264,9 @@ class PerThreadFetchCL(Component):
             ):
                 s._pending_resp.pt_ftq_pop_req = True
                 s._pending_resp.pt_ftq_clear_head_history = True
+                # Plan-set 2026-08-28 round 4: pair the pop with a
+                # peek-advance (same-cycle 3-action).
+                s._pending_resp.pt_ftq_peek_advance = True
                 # Go to FtqWait — the FTQ entry was consumed and pop was
                 # requested.  Stay FtqWait until a new FTQ head with a
                 # range covering the current PC is available, preventing
@@ -1256,6 +1327,13 @@ class PerThreadFetchCL(Component):
 
         # Allocate I-cache linked buffer entry
         txn_id = s._icache_buf_allocate(aligned_pc)
+        if txn_id == 0:
+            # No free entry (all slots Discarded draining, or prefetches
+            # filled the buffer).  Do NOT issue a txn_id=0 request — the TB
+            # echoes 0 back, find_by_txn_id(0) returns 0, the response is
+            # silently dropped, and the entry never frees, leaking the slot
+            # forever.  Stay in Running and retry when a slot frees.
+            return
 
         # Stay in Running; I-cache linked buffer tracks the outstanding
         # request.  When the response arrives, _process_cache_completion()
@@ -1264,8 +1342,11 @@ class PerThreadFetchCL(Component):
         s._pending_fetch_buf_valid[shadow] = False
 
         # Signal I-cache request in response
+        # Plan-set 2026-08-28 (v3): carry the allocated txn_id (the entry
+        # index) so the response matches the exact entry.
         s._pending_resp.pt_icache_req_valid = True
         s._pending_resp.pt_icache_req_vaddr = aligned_pc
+        s._pending_resp.pt_icache_req_txn_id = txn_id
 
     # ==================================================================
     # _process_cache_completion() --- Section 2.2
@@ -1296,6 +1377,16 @@ class PerThreadFetchCL(Component):
 
         idx = s._icache_buf_find_by_txn_id(txn_id)
         if idx == 0:
+            return
+
+        # Discarded-drain squash (plan-set 2026-08-28, v3.1): a stale
+        # response routed to a Discarded (old-chain draining) entry is
+        # consumed to FREE it — it must NOT deliver data to the shadow
+        # fetchBuf, must NOT create a fault DynInst, and must NOT
+        # transition the new chain.  The entry frees on its response and
+        # the draining chain advances independently of the new head.
+        if s._pending_icache_buf_state[idx] == _ICacheBufState.Discarded:
+            s._icache_free_entry(idx)
             return
 
         # Check for translation fault from I-cache
@@ -1404,36 +1495,83 @@ class PerThreadFetchCL(Component):
         # Spec reference: Section 5.1 Single-Phase FSM Update
         s._pending_status = FetchStatus.IcacheAccessComplete
 
-    def _pipeline_icache_accesses(s):
-        """Issue next I-cache request if buffer boundary crossed.
+    def _issue_peek_icache_request(s, tick_req):
+        """Issue the I-cache request for the NEXT FT's line from the FTQ peek.
 
-        Spec reference: Section 2.12 Pipelined I-Cache Accesses.
-        Suppressed if in wait states or resteering.
+        Plan-set 2026-08-28 round 4 (FTQ-peek-driven I-cache request):
+        the ONLY second I-cache request source.  The peek (the next-FT
+        entry at the SM peek cursor's position) provides the actual next
+        fetch-target line — INCLUDING non-sequential targets (branch
+        targets), which the deleted linear prefetch (_pipeline_icache_accesses
+        §3.10) got wrong.  One request source per cycle per thread (demand
+        XOR peek).
+
+        Gating: peek valid AND NOT peek read-stall AND peek line != current
+        fetch line (skip duplicate) AND no pending request for the peek line
+        AND the peek line is not behind the current fetch position.
+
+        On issue: allocate the peek line, set the request.  The peek is
+        advanced by the SAME-CYCLE 3-action at the FTQ-pop sites (each pop
+        site sets pt_ftq_peek_advance), NOT here — keeping the peek at most
+        ONE FT ahead and bounding outstanding ahead-prefetches.
 
         Reads from _next_* for same-cycle visibility.
         """
-        # Suppressed if in wait states or resteering
+        # Suppressed in wait states (no current fetch position to compare)
         if s._pending_status in (
             FetchStatus.IcacheAccessComplete,
             FetchStatus.FtqWait,
             FetchStatus.QuiescePending,
+            FetchStatus.TrapPending,
         ):
             return
         if s._pending_resteering:
             return
 
-        # Issue next I-cache request if buffer boundary crossed
-        # Spec reference: Section 2.12
-        active = s._pending_fetch_buf_active
-        if s._pending_fetch_buf_valid[active]:
-            next_line_pc = (
-                s._pending_fetch_buf_pc[active] + s._cfg_cache_blk_size
-            )
-            if s._pending_pc >= next_line_pc - s._cfg_inst_size:
-                if not s._icache_buf_has_pending(next_line_pc):
-                    s._icache_buf_allocate(next_line_pc)
-                    s._pending_resp.pt_icache_req_valid = True
-                    s._pending_resp.pt_icache_req_vaddr = next_line_pc
+        # ONE request source per cycle per thread: demand XOR peek.  If the
+        # demand path (_fetch_cache_line) already issued a request this cycle,
+        # the peek must NOT issue (the single-slot _next_caller_icache_req
+        # cannot carry two).
+        if s._pending_resp.pt_icache_req_valid:
+            return
+
+        if not tick_req.pt_ftq_peek_valid:
+            return
+        if tick_req.pt_ftq_peek_read_stall:
+            return
+
+        peek_start_pc = tick_req.pt_ftq_peek_start_pc
+        peek_line = s._align_to_buffer(peek_start_pc)
+
+        # Skip if the peek line is the current fetch line (duplicate — the
+        # demand path (_fetch_cache_line) already covers it).
+        current_line = s._align_to_buffer(s._pending_pc)
+        if peek_line == current_line:
+            return
+
+        # Skip if the current fetch position is already past the peek's line
+        # (the peek is behind — stale; do not re-issue a draining line).
+        # The peek only issues for the CURRENT chain, so on squash the FTQ
+        # clears and the peek resets to the new head.
+        if peek_line < current_line:
+            return
+
+        if s._icache_buf_has_pending(peek_line):
+            return
+
+        # BOUND the ahead-prefetch: reserve at least one linked-buffer slot
+        # for the DEMAND path so the peek can never flood the buffer and
+        # starve the current line (Discarded-drain livelock).
+        if s._pending_icache_buf_count >= s._cfg_num_icache_entries - 1:
+            return
+
+        # Allocate and issue the peek line request (v3.1 txn_id = idx).
+        txn_id = s._icache_buf_allocate(peek_line)
+        if txn_id == 0:
+            return  # No free entry
+        s._pending_resp.pt_icache_req_valid = True
+        s._pending_resp.pt_icache_req_vaddr = peek_line
+        s._pending_resp.pt_icache_req_txn_id = txn_id
 
     # ==================================================================
     # build_inst() --- Section 2.5
@@ -1739,13 +1877,15 @@ class PerThreadFetchCL(Component):
         s._pending_icache_buf_vaddr[idx] = vaddr
         s._pending_icache_buf_data[idx] = 0
         s._pending_icache_buf_fault[idx] = 0
-        # NOTE: txn_id is always 0 because FetchToICacheReq.icache_req_txn_id
-        # defaults to 0 and is never propagated through the request path.
-        # The testbench echoes back txn_id=0 for all responses.
-        s._pending_icache_buf_txn_id[idx] = 0
+        # Plan-set 2026-08-28 (v3, kept): the allocated transaction-buffer
+        # index IS the txn_id (user-directed index-as-txn_id).  Unique by
+        # construction (the index is the entry); no monotonic counter, no
+        # squash-reset concerns.  The testbench echoes req.icache_req_txn_id
+        # back on the response, so responses match the exact entry.
+        s._pending_icache_buf_txn_id[idx] = idx
         s._pending_icache_buf_next[idx] = 0  # No next entry
 
-        txn_id = 0
+        txn_id = idx
 
         # Update per-thread linked list
         if s._pending_icache_buf_count == 0:
@@ -1830,43 +1970,46 @@ class PerThreadFetchCL(Component):
         s._pending_icache_free_list_head = idx
 
     def _icache_buf_squash(s):
-        """Mark all entries as Free and reset head/tail/count."""
-        # Free all non-Free entries (walk linked list + scan for Discarded)
-        # Bounded by num_icache_entries (compile-time constant) for RTL
-        # convertibility.
+        """Mark-Discarded + fresh chain (plan-set 2026-08-28, v3.1).
+
+        Squash is O(1): walk the current linked chain (head->next) and
+        mark each Allocated entry Discarded (KEEP vaddr/txn_id/next).
+        The old chain becomes a DRAINING set — Discarded entries are NOT
+        freed and NOT added to the free list; each frees on its own
+        (out-of-order) I-cache response via _icache_buf_write_response's
+        Discarded branch (never delivers data).  New allocations start a
+        FRESH chain (new independent head) and are never blocked on the
+        old drain.  Do NOT reset _pending_next_txn_id (unused; txn_id =
+        idx now).
+
+        DataValid entries are FREED immediately: their I-cache response
+        has already been consumed (that is what made them DataValid), so
+        no future response would drain them — leaving them Discarded
+        would permanently leak the slot.  Their data is discarded along
+        with the fetch-buffer invalidation; the new fetch re-requests the
+        line.
+        """
+        # Walk the current chain.  Bounded by num_icache_entries
+        # (compile-time constant) for RTL convertibility.
         idx = s._pending_icache_buf_head
         for _ in range(s._cfg_num_icache_entries):
             if idx == 0:
                 break
             next_idx = s._pending_icache_buf_next[idx]
-            s._pending_icache_buf_state[idx] = _ICacheBufState.Free
-            s._pending_icache_buf_next[idx] = 0
-            s._pending_icache_free_list_next[idx] = (
-                s._pending_icache_free_list_head
-            )
-            s._pending_icache_free_list_head = idx
+            if s._pending_icache_buf_state[idx] == _ICacheBufState.DataValid:
+                # Response already consumed; free now (no pending drain).
+                s._icache_free_entry(idx)
+            else:
+                # Allocated (response pending) -> Discarded (drain set).
+                s._pending_icache_buf_state[idx] = _ICacheBufState.Discarded
             idx = next_idx
 
-        # Also free any Discarded entries not in the linked list
-        # Bounded by num_icache_entries (small constant)
-        for idx in range(1, s._cfg_num_icache_entries + 1):
-            if s._pending_icache_buf_state[idx] == _ICacheBufState.Discarded:
-                s._pending_icache_buf_state[idx] = _ICacheBufState.Free
-                s._pending_icache_free_list_next[idx] = (
-                    s._pending_icache_free_list_head
-                )
-                s._pending_icache_free_list_head = idx
-
-        # Reset per-thread tracking
+        # Reset per-thread tracking: new allocations start a FRESH chain.
+        # The old (draining) chain self-frees on its responses.
         s._pending_icache_buf_head = 0
         s._pending_icache_buf_tail = 0
         s._pending_icache_buf_count = 0
-        # Reset txn_id counter so that new allocations start at 0.
-        # The icache request-response path does not propagate the txn_id
-        # (FetchToICacheReq.icache_req_txn_id defaults to 0), so after
-        # squash the response always arrives with txn_id=0.  Resetting
-        # the counter ensures the new allocation's txn_id matches.
-        s._pending_next_txn_id = 0
+        # Do NOT reset _pending_next_txn_id (unused; txn_id = idx now).
 
     def _icache_buf_has_pending(s, vaddr):
         """Check if a request is already pending for this virtual address.

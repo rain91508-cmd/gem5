@@ -153,6 +153,13 @@ class FrontendCL(Component):
         # ------------------------------------------------------------------
         s.fetch.ftq_pop_head //= s.bac.ftq.pop_head
         s.fetch.ftq_clear_head_history //= s.bac.ftq.clear_head_history
+        # Plan-set 2026-08-28 round 4 (FTQ-peek-driven I-cache request):
+        # Fetch reads the FTQ peek (next-FT entry) and advances/resets it.
+        s.fetch.ftq_peek_peek //= s.bac.ftq.ftq_peek_peek
+        s.fetch.ftq_peek_advance //= s.bac.ftq.ftq_peek_advance
+        s.fetch.ftq_peek_read_stall //= s.bac.ftq.ftq_peek_read_stall
+        s.fetch.ftq_peek_valid //= s.bac.ftq.ftq_peek_valid
+        s.fetch.ftq_peek_reset //= s.bac.ftq.ftq_peek_reset
 
         # ------------------------------------------------------------------
         # Wiring: Decode -> Fetch squash (internal Frontend)

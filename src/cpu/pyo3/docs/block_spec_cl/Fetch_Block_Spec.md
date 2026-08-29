@@ -32,6 +32,11 @@ Provides the current fetch target (PC range, predicted target, branch metadata) 
 | `pop_head_resp_fail_reason` | 1 | 0: bpu_history_valid still set |
 | `ftq_clear_head_history[MaxThreads]` | MaxThreads | Clear `bb_idx` and `bpu_history_valid` on FTQ head entry. Asserted by Fetch before `popHead()` on normal match |
 | `ftq_invalidate[MaxThreads]` | MaxThreads | Invalidate FTQ for this thread. Asserted by `bacResteer()` |
+| `ftq_peek_peek[MaxThreads]` | FetchTarget struct | FTQ peek read — the next-FT entry at the SM 2nd (peek) read port's position (ADR 0017). Used by Fetch to issue the next-FT-line I-cache request |
+| `ftq_peek_valid[MaxThreads]` | MaxThreads | FTQ peek is positioned on an entry |
+| `ftq_peek_read_stall[MaxThreads]` | MaxThreads | FTQ SM 1st port is read-stalled (a pop may not advance past the peek) |
+| `ftq_peek_advance[MaxThreads]` | MaxThreads | Advance the FTQ peek one entry (routed to the SM 2nd port). Paired with every FTQ-pop (same-cycle 3-action) |
+| `ftq_peek_reset[MaxThreads]` | MaxThreads | Reset the FTQ peek to the current head + clear read-stall (on squash/reset) |
 
 ### 1.3 Fetch → Decode: `fetch_to_decode` (Registered, 1-cycle)
 
@@ -220,7 +225,7 @@ Internal Frontend signals for early mispredict from Decode. These are NOT on the
 | `globalStatus` | 1 | Active/Inactive (any thread in Running, Squashing, or IcacheAccessComplete) |
 | `fetchQueue` | StorageManager | Shared DynInst FIFO pool with per-thread linked lists (see Section 2.3) |
 | `icacheLinkedBuf` | LinkedBuffer | Shared I-cache outstanding request pool with per-thread linked lists (see Section 2.6) |
-| `nextTxnId` | TxnIdWidth | Global transaction ID counter (globally unique across all threads) |
+| `nextTxnId` | TxnIdWidth | Global transaction ID counter (globally unique across all threads) — multi-thread generalization; the single-thread CL model encodes txn_id as the allocated transaction-buffer index instead |
 
 ### 2.3 Fetch Queue (Shared StorageManager)
 
@@ -285,15 +290,15 @@ Pre-decoder for instruction size and type extraction. For RISC-V, supports both 
 
 ### 2.6 I-Cache Outstanding Request Mechanism
 
-Fetch supports multiple outstanding I-cache requests per thread with out-of-order responses, managed by a shared modified linked-buffer StorageManager. All threads share a common SRAM pool with per-thread linked lists (same soft quota pattern as FTQ). The linked buffer uses `txn_id` as the link index (globally unique across all threads) and supports two-phase allocation (request → response), bypass to shadow fetchBuf, and O(1) squash with background cleanup.
+Fetch supports multiple outstanding I-cache requests per thread with out-of-order responses, managed by a shared modified linked-buffer StorageManager. All threads share a common SRAM pool with per-thread linked lists (same soft quota pattern as FTQ). The linked buffer uses `txn_id` to match each response to its allocated entry and supports two-phase allocation (request → response), bypass to shadow fetchBuf, and O(1) squash with background cleanup.
 
 **Key properties:**
-- 1 I-cache request per cycle per thread
+- 1 I-cache request per cycle per thread — **demand XOR peek (ADR 0017)**: the demand path (`_fetch_cache_line`, current line) and the FTQ-peek path (`_issue_peek_icache_request`, next-FT line) are mutually exclusive, so the single-slot request buffer is never a two-writer race
 - Shared SRAM pool with per-thread linked lists and soft quota
-- `txn_id` is globally unique (across all threads) — I-cache response carries `txn_id` only, no `tid` needed
+- `txn_id` uniquely identifies an outstanding request entry — I-cache response carries `txn_id` only, no `tid` needed. In the single-thread CL model the `txn_id` IS the allocated transaction-buffer index (`txn_id = free_idx`); the globally-unique `nextTxnId++` counter is the multi-thread generalization
 - Responses may arrive out-of-order (matched by `txn_id`)
 - Bypass optimization: when response matches thread's head `txn_id`, write directly to shadow fetchBuf (skip buffer storage)
-- Squash: O(1) — mark all entries Discarded, allocate new head; background FSM frees entries as I-cache responses arrive
+- Squash: O(1) — mark all entries Discarded, allocate new head; Discarded entries free on their (out-of-order) response; delivery is head-ordered per chain
 
 **Linked buffer StorageManager:**
 
@@ -307,7 +312,7 @@ Based on the StorageManager design in Frontend_Block_Spec Section 2.2, with modi
 | `head[tid]` | Index of oldest entry for thread `tid` (`INVALID` if empty) |
 | `tail[tid]` | Index of newest entry for thread `tid` (`INVALID` if empty) |
 | `count[tid]` | Number of non-Free entries for thread `tid` |
-| `nextTxnId` | Global transaction ID counter (globally unique, shared across threads) |
+| `nextTxnId` | Global transaction ID counter (globally unique, shared across threads) — multi-thread generalization; single-thread CL model uses the allocated transaction-buffer index as txn_id |
 
 **Entry state encoding:**
 
@@ -336,7 +341,10 @@ allocate(tid, vaddr) -> txn_id:
     next[free_idx] = INVALID
     tail[tid] = free_idx
     count[tid]++
-    txn_id = nextTxnId++    // global counter
+    // Single-thread CL model: txn_id IS the allocated transaction-buffer
+    // index (unique by construction — the index is the entry).  The
+    // nextTxnId++ global-counter encoding is the multi-thread generalization.
+    txn_id = free_idx      // (generalization: txn_id = nextTxnId++)
     return txn_id
 
 // Phase 2: I-cache response arrives, write data to storage
@@ -394,6 +402,14 @@ popHead(tid):
 ```
 
 **Squash (O(1) with background cleanup):**
+
+> **ADR 0011 flush interaction (2026-08-28):** on a committed store
+> (`icacheFlush`), the fetch path squashes the linked buffer (mark-Discarded)
+> and fires an I-Cache flush request.  It does NOT drop a pending I-Cache
+> response: with `txn_id = idx` + the Discarded-drain, a stale response routed
+> to a Discarded entry is consumed to FREE it (never delivers data).  Dropping
+> the pending response would orphan the Discarded entry (its response never
+> arrives, the free list stays empty, fetch livelocks).
 
 ```
 onSquashOrResteer(tid, new_pc):
@@ -583,6 +599,9 @@ prepareMerge(tid):
 | Not enough data (partial line, shadow not ready) | `data_stall` |
 | FTQ exhausted (decoupled) | `ftq_stall` |
 | Interrupt pending | `intr_stall` |
+| FT end reached at a branch (`pc == ftq_end_pc` and `pred_target != 0`) | `ftq_end_stall` (uniform stop-and-jump) |
+
+> **FTQ-bounded fetch — uniform stop-and-jump at the FT end (grill 2026-08-27, FINAL — "fetch follows the FTQ"):** fetch's forward progress is bounded by the current FTQ head's range. When the extraction loop consumes the FT's EXIT instruction — i.e. `pc == ftq_end_pc` AND the FT ends at a branch (`ftq_pred_target != 0`, which BAC sets to the branch target when taken, to `end_pc + instSize` when not-taken) — the fetch STOPS and jumps: `pc[tid] = ftq_pred_target` (the next FT's start), a per-cycle `redirected` flag is set, `pt_ftq_pop_req = 1`, `pt_ftq_clear_head_history = 1`, `fetchStatus[tid] = FtqWait`, and the loop breaks. This applies at BOTH hard-stop sites (the normal main-path site and the merge-path site when the exit instruction spans a cache-line boundary), and to BOTH taken and not-taken exits (the not-taken case's `pred_target = end_pc + instSize` is the next sequential FT; the taken case's `pred_target` is the branch target — especially a BACKWARD target BEFORE `end_pc`, which the linear continuation would skip). Fetch NEVER emits an instruction whose PC is past `ftq_end_pc`; the FQ can only ever hold in-range instructions, so a taken redirect never carries stale wrong-path bytes. The post-loop commit `pc[tid] = current_pc` (the normal linear-stop commit) must NOT clobber the deliberate redirect — it is guarded by `if insts_fetched > 0 and not redirected`. The `current_pc > ftq_end_pc` post-loop pop remains for the no-branch FTs (`pred_target == 0`). Decode Case-1 control-miss and Case-2 mispredict squashes remain the correction path for prediction errors; this mechanism only fixes the correctly-predicted redirect (fetch follows the FTQ).
 
 **Thread selection (SMT):**
 ```
@@ -668,6 +687,22 @@ while numInst < fetchWidth && fetchQueue.size < fetchQueueSize
             pt_ftq_pop_req = 1
             pt_ftq_clear_head_history = 1
             break
+
+    // FTQ-bounded uniform stop-and-jump (grill 2026-08-27 FINAL — fetch
+    // follows the FTQ): when the fetched instruction IS the FT's exit branch
+    // (pc == ftq_end_pc) and the FT ends at a branch (pred_target != 0),
+    // stop, redirect pc[tid] to the predicted target (the next FT's start),
+    // pop the consumed head, and wait.  Applies at BOTH the main-path site
+    // (here) and the merge-path site (exit instruction spanning a line).
+    // Runs AFTER the pre-decode reconciliation so mispredictions still
+    // resteer via the correction path.
+    if ftq_head_valid && pc[tid] == ftq_end_pc && pred_target != 0:
+        pc[tid] = pred_target          // next FT's start
+        redirected = 1                 // per-cycle flag
+        pt_ftq_pop_req = 1
+        pt_ftq_clear_head_history = 1
+        fetchStatus[tid] = FtqWait
+        break
 
     newMacro |= pc[tid].instAddr() != next_pc.instAddr()
     set(pc[tid], next_pc)
@@ -879,22 +914,36 @@ if fault_pending_valid[tid] && fetchQueue.size < fetchQueueSize && numInst < fet
     fetchStatus[tid] = TrapPending
 ```
 
-### 3.10 Pipelined I-Cache Prefetch
+### 3.10 FTQ-Peek-Driven I-Cache Request (replaces Pipelined I-Cache Prefetch)
 
-**Description:** Issue next I-cache request on the same cycle the current buffer is exhausted.
+**Description:** Issue the (optional) second I-cache request from the **FTQ peek** — the next fetch target's `start_pc` line — so the I-cache request is ALWAYS the next FT's line, INCLUDING non-sequential targets (branch targets). This replaces the blind linear prefetch (`current_line + blkSize`), which was wrong whenever the next FT was non-sequential. **One request source per cycle per thread: demand XOR peek** — the single-slot `_next_caller_icache_req` is never a two-writer race.
 
-**Trigger:** `issuePipelinedIfetch[tid] == 1` at end of `tick()`.
+**Trigger:** end of `tick()`, after the demand path. Suppressed if the demand path already issued this cycle (XOR invariant), or in wait states / resteering.
 
-**Pre-conditions (all must be false):** `FtqWait`, `QuiescePending`, `curMacroop`, `isRomMicroPC`.
+**Pre-conditions (all must hold):** peek valid AND NOT peek read-stall AND peek line != current fetch line (skip duplicate) AND no pending request for the peek line AND the peek line is not behind the current fetch position AND the I-cache linked buffer holds fewer than `max_outstanding - 1` requests (reserve a slot for demand).
 
 **Pseudo code:**
 ```
-pipelineIcacheAccesses(tid):
-    if curMacroop: return
-    if isRomMicroPC(pc[tid].microPC()): return
-    if fetchStatus[tid] in {FtqWait, QuiescePending}: return
-    issueIcacheRequest(tid, cacheLineAlignPC(pc[tid]))
+issuePeekIcacheRequest(tid):
+    if fetchStatus[tid] in {FtqWait, QuiescePending, IcacheAccessComplete}: return
+    if resteering[tid]: return
+    if icache_req_valid (demand already issued this cycle): return
+    if !ftq_peek_valid(tid) || ftq_peek_read_stall(tid): return
+    peek_line = cacheLineAlignPC(ftq_peek_start_pc)
+    if peek_line == cacheLineAlignPC(pc[tid]): return      // duplicate of current line
+    if peek_line < cacheLineAlignPC(pc[tid]): return       // peek behind
+    if hasPendingRequest(tid, peek_line): return
+    if icacheLinkedBuf.count >= max_outstanding - 1: return // reserve demand slot
+    txn_id = allocate(tid, peek_line)
+    icache_req_valid = 1; icache_req_vaddr = peek_line; icache_req_txn_id = txn_id
+    // The peek advances via the same-cycle 3-action at the FTQ-pop sites
+    // (each pop pairs with a peek-advance), NOT here — bounding the peek at
+    // most ONE FT ahead of the head.
 ```
+
+**Read-stall coupling (StorageManager 2nd peek port):** the SM's 1st read port (`pop_front`) may not advance the head PAST the peek. When the peek is positioned on the same entry as the head and no peek-advance is pending, the SM asserts an INTERNAL read-stall and the 1st port's `rdy` DEASSERTS (head is read but not advanced). When a peek-advance IS pending the same cycle, the **same-cycle 3-action** advances BOTH heads and deasserts the stall. See Frontend_Block_Spec §2.2 and ADR 0017.
+
+**Dequeue coupling:** every FTQ-pop site (FT exhausted / control-miss) pairs the pop with a peek-advance so the SM performs the 3-action and never drops a pop.
 
 ### 3.11 SMT Fetch Policy
 
@@ -958,8 +1007,9 @@ Cycle N (tick):
   Phase 3: Fetch Execution (fetch)
     - FTQ head read / range check
     - Inner instruction extraction loop (F0–F1)
-  Phase 4: Pipeline Prefetch (pipelineIcacheAccesses)
-    - Issue next I-cache request if buffer boundary crossed
+  Phase 4: FTQ-Peek I-Cache Request (issuePeekIcacheRequest)
+    - Issue the next-FT-line I-cache request from the FTQ peek (demand XOR peek;
+      the linear prefetch pipelineIcacheAccesses was deleted by ADR 0017)
   Phase 5: Output Drain
     - Drain fetchQueue → toDecode (up to decodeWidth)
     - Round-robin across active, non-stalled threads

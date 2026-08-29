@@ -210,8 +210,6 @@ class FetchCL(Component):
         s._cfg_trace_enabled = False
         # Per-thread stall flags (Fetch Block Spec Section 2.9)
         s._state_stalls = _make_default_stall_flags()
-        # Per-thread pipelined prefetch flags (Fetch Block Spec Section 2.20 step 5)
-        s._state_issue_pipelined_ifetch = [False] * cfg_max_threads
 
         # ===================================================================
         # Shared fetchQueue StorageManager (B2)
@@ -265,7 +263,6 @@ class FetchCL(Component):
         s._next_global_status = 0
         s._next_stalls_decode = [False] * cfg_max_threads
         s._next_stalls_drain = [False] * cfg_max_threads
-        s._next_issue_pipelined_ifetch = [False] * cfg_max_threads
         s._next_thread_skip = [
             False
         ] * cfg_max_threads  # Flag-based skip for get_fetching_thread
@@ -288,6 +285,9 @@ class FetchCL(Component):
         s._pending_clear_ftq_head = [False] * cfg_max_threads
         s._pending_decode_squash = None
         s._pending_decode_squash_valid = False
+        # Plan-set 2026-08-28 round 4: buffered FTQ peek-advance requests
+        # (set by _process_per_thread_resp, dispatched in Step 7).
+        s._pending_ftq_peek_advance = [False] * cfg_max_threads
 
         # Pending icache response consumed flags (R15: avoid clearing state from @update_once)
         s._pending_icache_resp_consumed = [False] * cfg_max_threads
@@ -528,6 +528,16 @@ class FetchCL(Component):
         s.ftq_pop_head = CallerIfcCL(Type=PopHeadReq)
         # Fetch -> FTQ: clear_head_history (Fetch Block Spec Section 3.2)
         s.ftq_clear_head_history = CallerIfcCL(Type=None)
+        # Plan-set 2026-08-28 round 4 (FTQ-peek-driven I-cache request):
+        # Fetch reads the FTQ peek (next-FT entry) and advances / resets it.
+        # Wired at the Frontend to FTQ.ftq_peek_*.
+        s.ftq_peek_peek = CallerIfcCL(
+            Type=None
+        )  # Returns FTQHeadEntry or None
+        s.ftq_peek_advance = CallerIfcCL(Type=None)
+        s.ftq_peek_read_stall = CallerIfcCL(Type=None)  # Returns bool
+        s.ftq_peek_valid = CallerIfcCL(Type=None)  # Returns bool
+        s.ftq_peek_reset = CallerIfcCL(Type=None)
         # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: CSR read port for
         # misa.C (IALIGN). Wired at O3Core to IEW's CSRFile.read; left
         # unwired in Fetch/FrontEnd block tests (guarded — defaults to C set).
@@ -559,6 +569,9 @@ class FetchCL(Component):
         def _do_ftq_pop_head(req):
             s.ftq_pop_head(req)
 
+        def _do_ftq_peek_advance(tid):
+            s.ftq_peek_advance(tid)
+
         def _make_squash_req(pc_val, tid_val):
             return PerThreadFetchSquashReq(new_pc=pc_val, tid=tid_val)
 
@@ -577,6 +590,7 @@ class FetchCL(Component):
         s._do_fetch_to_decode_send = _do_fetch_to_decode_send
         s._do_ftq_clear_head_history = _do_ftq_clear_head_history
         s._do_ftq_pop_head = _do_ftq_pop_head
+        s._do_ftq_peek_advance = _do_ftq_peek_advance
         s._make_squash_req = _make_squash_req
         s._make_ctrl_req = _make_ctrl_req
         s._make_pop_head_req = _make_pop_head_req
@@ -614,12 +628,10 @@ class FetchCL(Component):
             for tid in range(s._cfg_max_threads):
                 s._next_stalls_decode[tid] = s._state_stalls[tid].decode
                 s._next_stalls_drain[tid] = s._state_stalls[tid].drain
-                s._next_issue_pipelined_ifetch[tid] = (
-                    s._state_issue_pipelined_ifetch[tid]
-                )
                 s._next_thread_skip[tid] = False
                 s._pending_ftq_clear_head_history[tid] = False
                 s._pending_ftq_pop_req[tid] = False
+                s._pending_ftq_peek_advance[tid] = False
 
             # Reset CallerIfcCL buffers for this cycle
             s._next_caller_icache_req_valid = False
@@ -681,8 +693,17 @@ class FetchCL(Component):
                     # the Step 3b processing of a buffered stale response is
                     # dropped because the flush squashed the I-Cache linked
                     # buffer (find_by_txn_id returns 0).
-                    s._pending_icache_resp[tid] = None
-                    s._pending_icache_resp_valid[tid] = False
+                    #
+                    # Plan-set 2026-08-28 (v3.1) translation fix: with
+                    # txn_id = idx (v3) and the Discarded-drain squash
+                    # (v3.1), a stale response routed to a Discarded entry is
+                    # consumed to FREE it (never delivers data).  DROPPING
+                    # the pending response here would ORPHAN the Discarded
+                    # entry (its response never arrives, free_head stays 0,
+                    # fetch livelocks).  The flush's squash already protects
+                    # against stale-data refill: the just-squashed entry is
+                    # Discarded, so its response frees it without touching
+                    # the fetch buffer.  Do NOT drop the pending response.
                     s._pending_icache_resp_consumed[tid] = True
                     if not s._next_caller_icache_flush_valid:
                         s._next_caller_icache_flush = ICacheFlushReq(  # cl_check: allow=R32  ICacheFlushReq is an external @dataclass msg constructor (ICache_Block_Spec §3.8)
@@ -780,12 +801,13 @@ class FetchCL(Component):
                 s._next_thread_skip[tid] = True
 
             # Step 5: Pipelined I-cache accesses (Fetch Block Spec Section 2.20 step 5)
-            # Parallel scan: OK for small cfg_max_threads (<=8)
-            for tid in range(s._cfg_max_threads):
-                if s._next_issue_pipelined_ifetch[tid]:
-                    tick_req = _build_tick_req(tid)
-                    resp = s._cfg_pt_tick[tid](tick_req)
-                    _process_per_thread_resp(tid, resp)
+            # Step 5 (REMOVED): Pipelined I-cache accesses
+            # (Fetch Block Spec Section 2.20 step 5) — deleted by plan-set
+            # 2026-08-28 round 4: the I-cache request source is now the FTQ
+            # peek (the next-FT line), issued inside the per-thread tick via
+            # _issue_peek_icache_request.  One request source per cycle per
+            # thread (demand XOR peek) — the single-slot
+            # _next_caller_icache_req is no longer a two-writer race.
 
             # Step 6: Drain fetch queues via _pt_drain
             # (Fetch Block Spec Section 2.7, 2.20 step 6)
@@ -847,6 +869,18 @@ class FetchCL(Component):
                 ] and s.ftq_clear_head_history.rdy(tid):
                     s._do_ftq_clear_head_history(tid)
                     s._pending_ftq_clear_head_history[tid] = False
+
+            # Plan-set 2026-08-28 round 4: dispatch FTQ peek-advance requests.
+            # Routed to the SM (via FTQ), buffered before up_ftq_sm so the SM
+            # can perform the same-cycle 3-action (pop + peek-advance).
+            for tid in range(s._cfg_max_threads):
+                if (
+                    s._pending_ftq_peek_advance[tid]
+                    and s.ftq_peek_advance.rdy.method is not None
+                    and s.ftq_peek_advance.rdy()
+                ):
+                    s._do_ftq_peek_advance(tid)
+                    s._pending_ftq_peek_advance[tid] = False
 
             # Dispatch FTQ pop_head requests (Fetch Block Spec Section 3.2)
             # Pop FTQ head entry after consuming its fetch target range
@@ -997,7 +1031,6 @@ class FetchCL(Component):
             s._state_ftq_head[tid] = None
             s._state_icache_resp_buf[tid] = None
             s._state_bac_resteer_ack_buf[tid] = None
-            s._next_issue_pipelined_ifetch[tid] = False
             s._fq_flush_all(tid)
 
         s.clear_states = clear_states
@@ -1021,7 +1054,6 @@ class FetchCL(Component):
             s._state_ftq_head = [None] * cfg_max_threads
             s._state_icache_resp_buf = [None] * cfg_max_threads
             s._state_bac_resteer_ack_buf = [None] * cfg_max_threads
-            s._next_issue_pipelined_ifetch = [False] * cfg_max_threads
             s._next_thread_skip = [False] * cfg_max_threads
             # Reset shared fetchQueue StorageManager (B2)
             s._state_fq_data = [None] * (
@@ -1106,6 +1138,33 @@ class FetchCL(Component):
 
             s._read_misa_c = _read_misa_c
 
+            # Plan-set 2026-08-28 round 4: read the FTQ peek port once per
+            # tick-req build.  Guarded for unwired (block-test) contexts.
+            _peek_wired = (
+                s.ftq_peek_peek.rdy.method is not None
+                and s.ftq_peek_peek.rdy()
+            )
+            _peek_entry = s.ftq_peek_peek(tid) if _peek_wired else None
+            _ftq_peek_valid = (
+                s.ftq_peek_valid(tid)
+                if (
+                    s.ftq_peek_valid.rdy.method is not None
+                    and s.ftq_peek_valid.rdy()
+                )
+                else (_peek_entry is not None)
+            )
+            _ftq_peek_start_pc = (
+                _peek_entry.start_pc if _peek_entry is not None else 0
+            )
+            _ftq_peek_read_stall = (
+                s.ftq_peek_read_stall(tid)
+                if (
+                    s.ftq_peek_read_stall.rdy.method is not None
+                    and s.ftq_peek_read_stall.rdy()
+                )
+                else False
+            )
+
             return PerThreadFetchTickReq(
                 pt_stalls_decode=s._next_stalls_decode[tid],
                 pt_stalls_drain=s._next_stalls_drain[tid],
@@ -1144,7 +1203,10 @@ class FetchCL(Component):
                     if s._state_ftq_head[tid] is not None
                     else 0
                 ),
-                pt_issue_pipelined_ifetch=s._next_issue_pipelined_ifetch[tid],
+                # Plan-set 2026-08-28 round 4: the FTQ peek (next-FT entry).
+                pt_ftq_peek_valid=_ftq_peek_valid,
+                pt_ftq_peek_start_pc=_ftq_peek_start_pc,
+                pt_ftq_peek_read_stall=_ftq_peek_read_stall,
                 # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: misa.C for
                 # the per-thread fetch IALIGN check. Read the committed misa
                 # (0x301) from the CSRFile each cycle; default 1 (C set) when
@@ -1177,10 +1239,6 @@ class FetchCL(Component):
                 if insts:
                     s._fq_push_tail(tid, insts[0])
 
-            # Track pipelined ifetch flag (Fetch Block Spec Section 2.20 step 5)
-            if resp.pt_new_issue_pipelined_ifetch:
-                s._next_issue_pipelined_ifetch[tid] = True
-
             # Track activity (Fetch Block Spec Section 2.20 step 7)
             if resp.pt_activity:
                 s._next_wrote_to_time_buffer = True
@@ -1207,6 +1265,7 @@ class FetchCL(Component):
                         icache_req_valid=True,
                         icache_req_vaddr=resp.pt_icache_req_vaddr,
                         icache_req_tid=tid,
+                        icache_req_txn_id=resp.pt_icache_req_txn_id,
                         icache_req_cur_priv=_vctx.cur_priv,
                         icache_req_satp=_vctx.satp,
                         icache_req_mxr=_vctx.mxr,
@@ -1223,6 +1282,7 @@ class FetchCL(Component):
                         icache_req_valid=True,
                         icache_req_vaddr=resp.pt_icache_req_vaddr,
                         icache_req_tid=tid,
+                        icache_req_txn_id=resp.pt_icache_req_txn_id,
                     )
                 s._next_caller_icache_req_valid = True
 
@@ -1243,6 +1303,12 @@ class FetchCL(Component):
             # Buffer FTQ pop_head signal (Spec Section 3.2)
             if resp.pt_ftq_pop_req:
                 s._pending_ftq_pop_req[tid] = True
+
+            # Plan-set 2026-08-28 round 4: buffer the FTQ peek-advance.
+            # Set by _issue_peek_icache_request on issue and at every
+            # FTQ-pop site (so the SM can perform the same-cycle 3-action).
+            if resp.pt_ftq_peek_advance:
+                s._pending_ftq_peek_advance[tid] = True
 
             # Update global instruction count (Fetch Block Spec Section 2.6)
             s._next_num_inst += resp.pt_new_num_inst
@@ -1515,7 +1581,6 @@ class FetchCL(Component):
                 s._state_bc_snapshot = [None] * cfg_max_threads
                 s._state_icache_resp_buf = [None] * cfg_max_threads
                 s._state_bac_resteer_ack_buf = [None] * cfg_max_threads
-                s._state_issue_pipelined_ifetch = [False] * cfg_max_threads
 
                 # Reset next-state wires
                 s._next_seq_num_counter = 1
@@ -1526,7 +1591,6 @@ class FetchCL(Component):
                 s._next_global_status = 0
                 s._next_stalls_decode = [False] * cfg_max_threads
                 s._next_stalls_drain = [False] * cfg_max_threads
-                s._next_issue_pipelined_ifetch = [False] * cfg_max_threads
                 s._next_thread_skip = [False] * cfg_max_threads
 
                 # Reset pending buffer wires
@@ -1544,6 +1608,7 @@ class FetchCL(Component):
                 s._pending_ftq_clear_head_history = [False] * cfg_max_threads
                 s._pending_ftq_pop_req = [False] * cfg_max_threads
                 s._pending_clear_ftq_head = [False] * cfg_max_threads
+                s._pending_ftq_peek_advance = [False] * cfg_max_threads
 
                 # Reset CallerIfcCL buffers
                 s._next_caller_icache_req_valid = False
@@ -1666,9 +1731,6 @@ class FetchCL(Component):
                     s._state_stalls[tid] = s._make_stall_flags(
                         s._next_stalls_decode[tid],
                         s._next_stalls_drain[tid],
-                    )
-                    s._state_issue_pipelined_ifetch[tid] = (
-                        s._next_issue_pipelined_ifetch[tid]
                     )
 
                 # --- Process pending FQ operations ---

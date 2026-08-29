@@ -41,6 +41,11 @@ Notes:
 | `ftq_entry_count` | log2(FTQSize+1) | Number of valid entries for the active thread |
 | `ftq_empty[MaxThreads]` | MaxThreads | Per-thread FTQ is empty |
 | `ftq_head_ready[MaxThreads]` | MaxThreads | Per-thread head entry is ready for consumption. Primary gating signal for Fetch |
+| `ftq_peek_entry[MaxThreads]` | FetchTarget struct | **Peek read (ADR 0017):** the next-FT entry at the SM 2nd (peek) read port's position — 0-cycle from committed SM state, on the SM RAW head (NOT the registered `_head_reg`, which has 1-cycle SRAM bubbles). Valid when `ftq_peek_valid == 1` |
+| `ftq_peek_valid[MaxThreads]` | MaxThreads | The peek port is positioned on an entry |
+| `ftq_peek_read_stall[MaxThreads]` | MaxThreads | The SM 1st port is read-stalled (a pop may not advance past the peek) |
+| `ftq_peek_advance[MaxThreads]` | MaxThreads | Advance the peek cursor one entry (routed to the SM 2nd port). Paired with every FTQ-pop (same-cycle 3-action) |
+| `ftq_peek_reset[MaxThreads]` | MaxThreads | Reset the peek to the current head + clear read-stall (on squash/reset) |
 
 ### 1.3 Fetch → FTQ: Control Signals (Combinational)
 
@@ -242,7 +247,7 @@ Per thread:
   count[tid] : log2(N)+1 bits — number of valid entries
 ```
 
-SRAM port requirements: 1 write port (BAC enqueue) + 1 read port (Fetch head read). `get_oldest_bpu_anchor()` is O(1) — reads head entry's `bb_idx` which is already available in the head register (no extra SRAM port needed).
+SRAM port requirements: 1 write port (BAC enqueue) + 1 read port (Fetch head read) + **1 peek read port (optional, ADR 0017)** — the peek port is a second read of the head entry (the next-FT entry at its cursor) with its own advance handshake, used by Fetch to issue the next-FT-line I-cache request. `get_oldest_bpu_anchor()` is O(1) — reads head entry's `bb_idx` which is already available in the head register (no extra SRAM port needed).
 
 ### 3.3 Per-Thread State
 
@@ -252,6 +257,8 @@ SRAM port requirements: 1 write port (BAC enqueue) + 1 read port (Fetch head rea
 | `ftq_head_reg[tid]` | FetchTarget struct | Registered copy of the head entry for combinational access by Fetch. Updated on: (a) `popHead()` advances head (1-cycle SRAM read bubble), (b) `insert()` into empty queue (data forwarded from `bac_to_ftq`), (c) `squash()` / `reset_state()` (cleared) |
 | `ftq_head_valid[tid]` | 1 bit | Whether `ftq_head_reg` contains valid data. Deasserted during 1-cycle SRAM read bubble after `popHead()`, and when FTQ is Invalid or empty |
 | `_pending_reset_state[tid]` | 1 bit | Pending reset_state request, processed in @update_ff |
+| `peek_head[tid]` | log2(N) bits | **Peek (2nd read) port cursor (ADR 0017):** the next-FT entry at the SM peek port's position. INVALID when not positioned. Re-tracks the head on insert-of-first-entry / clear / reset; advanced by `ftq_peek_advance` |
+| `read_stall[tid]` | 1 bit | **Internal read-stall (ADR 0017):** asserted when the 1st port's pop would advance the head PAST the peek and no peek-advance is pending this cycle; the 1st port's `rdy` deasserts. Cleared by the same-cycle 3-action (pop + peek-advance) or on squash/clear/reset |
 
 ### 3.4 FTQ Status State Machine (Summary)
 

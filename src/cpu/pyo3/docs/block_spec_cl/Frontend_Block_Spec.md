@@ -297,6 +297,32 @@ Full reset of all entries for a thread.
 3. tail[tid] = INVALID
 ```
 
+#### 2.2.2a Optional 2nd (Peek) Read Port + Internal Read-Stall (ADR 0017)
+
+An optional `cfg_enable_peek_port` adds a **second read of the head entry**
+that advances at its OWN pace via `peek_advance`:
+
+- Per-thread `peek_head[tid]` cursor (INVALID when not positioned) +
+  `read_stall[tid]`.
+- `peek_peek(tid)` reads the peek cursor's entry (same `data[peek_head]`
+  SRAM read path as `peek_front`); `peek_advance(tid)` moves the cursor one
+  entry forward; `get_read_stall(tid)` returns the stall flag; `peek_reset(tid)`
+  re-tracks the peek to the head and clears the stall (0-cycle, independent of
+  the SM clear/reset 1-cycle commit latency).
+
+**Read-stall coupling (1st port vs peek):** the 1st port's `pop_front` may not
+advance the head PAST the peek. When the peek is positioned on the SAME entry
+as the head and no peek-advance is pending this cycle, the pop asserts the
+INTERNAL read-stall and is DROPPED (the caller sees only the deasserted `rdy`;
+the popped entry stays the 1st-port head). When a peek-advance IS pending the
+same cycle, the **same-cycle 3-action** advances BOTH heads and deasserts the
+stall. On squash/clear/reset the peek re-tracks the new head and the stall is
+cleared. The read-stall is internal to the SM — callers see only `rdy`.
+
+Used by the FTQ (via `cfg_enable_peek_port=True`) to expose the next-FT entry
+to Fetch's I-cache request path (ADR 0017). BPU-mode SMs leave the port
+disabled.
+
 #### 2.2.3 Why Linked List Instead of Static Partition
 
 | Aspect | Static Partition | Linked List |

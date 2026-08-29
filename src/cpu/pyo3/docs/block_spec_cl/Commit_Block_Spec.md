@@ -159,6 +159,7 @@ During squash recovery Rename walks the ROB and pushes squashed instructions' ne
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `iew_has_stores_to_wb[MaxThreads]` | MaxThreads | IEW/LSQ has stores pending D-cache writeback. Dedicated point-to-point wire, not a backward-bus broadcast. |
+| `non_spec_store_at_wb_head[tid](seqNum)` | — | Commit → IEW → LSQ combinational query (returns bool): True when the SQ entry matching `seqNum` — a non-spec store (SC / atomic / release) — is at `state_storeWBIt[tid]`, the D-Cache **writeback head** (all older stores drained). The non-spec release barrier for §3.5, replacing the global `iew_has_stores_to_wb == 0` gate (lrsc FINAL revision, 2026-08-29). See LSQ_Block_Spec §1.13. |
 
 ### 1.8 CPU Control Interface
 
@@ -310,7 +311,7 @@ For each committed instruction:
 When the ROB head is non-executed and non-speculative (barrier, store-conditional, atomic, strictly-ordered load):
 
 ```
-if inst_num == 0 && !iew_has_stores_to_wb[tid]:
+if inst_num == 0 && non_spec_store_at_wb_head[tid](head_inst.seqNum):
     bc_non_spec_seqnum[tid] = head_inst.seqNum
     clear canCommit on ROB head
     if strictly-ordered load:
@@ -320,6 +321,23 @@ if inst_num == 0 && !iew_has_stores_to_wb[tid]:
 else:
     return false   # break and retry next cycle
 ```
+
+> **Non-spec release barrier (lrsc FINAL revision, 2026-08-29):** the release
+> condition is **`non_spec_store_at_wb_head[tid](seqNum)`**, replacing the
+> prior global `!iew_has_stores_to_wb[tid]` gate. `non_spec_store_at_wb_head`
+> is a Commit→IEW→LSQ combinational query (see LSQ_Block_Spec §1.13) that
+> returns True when the SQ entry matching `seqNum` — the non-spec store at
+> the ROB head (SC / atomic / release) — sits at `state_storeWBIt[tid]`, the
+> D-Cache **writeback head**. Because the LSQ writeback walk advances
+> `state_storeWBIt` in strict SQ-index (program) order and does NOT skip a
+> `canWB` store, the non-spec store reaching the WB head implies **all older
+> stores have been written back** — the precise ordering barrier. This is
+> scoped to stores OLDER than the non-spec store: younger stores (higher SQ
+> indices) do not block the release. The prior global `iew_has_stores_to_wb`
+> gate blocked the release on ANY pending store (including younger ones the
+> SC has no ordering dependency on), which deadlocked the SC-success loop's
+> store-producing burst. The `iew_has_stores_to_wb` signal itself is retained
+> for the fault/trap and interrupt gates (§3.6) and the all-empty drain guard.
 
 > **Non-spec scheduling signal (ADR 0002):** `bc_non_spec_seqnum[tid]` is the `scheduleNonSpec_seqnum` signal — the ONLY Commit→IQ signal for non-speculative instruction scheduling. The IQ uses it to look up `nonSpecInsts[seqnum]` and mark the entry ready to issue. Commit does NOT walk the IQ's instList to find the non-spec instruction; the lookup is keyed by seqnum inside the IQ's `nonSpecInsts` map.
 

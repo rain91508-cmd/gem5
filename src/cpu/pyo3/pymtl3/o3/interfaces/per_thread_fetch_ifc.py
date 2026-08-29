@@ -39,13 +39,20 @@ class PerThreadFetchTickReq:
     pt_ftq_is_branch: bool = False
     pt_ftq_bb_idx: int = 0
     pt_ftq_pred_target: int = 0
-    pt_issue_pipelined_ifetch: bool = False
     # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: misa.C (bit 2 of
     # misa 0x301), read from the CSRFile by FetchCL each cycle. 1 = RVC
     # enabled (IALIGN=16, 2-byte fetch legal at any even PC); 0 = IALIGN=32
     # (a fetch to a 2-mod-4 PC is the instruction-address-misaligned fault).
     # Default 1 (C set) so unwired/block-test contexts keep RVC-always-on.
     pt_misa_c: int = 1
+    # Plan-set 2026-08-28 round 4 (FTQ-peek-driven I-cache request): the
+    # FTQ peek port (the next-FT entry at the SM peek cursor's position).
+    # FetchCL reads the FTQ peek each cycle and carries it in the tick req
+    # so PerThreadFetchCL can issue the I-cache prefetch for the next FT's
+    # line (replacing the blind linear prefetch).
+    pt_ftq_peek_valid: bool = False
+    pt_ftq_peek_start_pc: int = 0
+    pt_ftq_peek_read_stall: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -60,8 +67,10 @@ class PerThreadFetchTickReq:
             "pt_ftq_is_branch": bool(self.pt_ftq_is_branch),
             "pt_ftq_bb_idx": _u8(self.pt_ftq_bb_idx),
             "pt_ftq_pred_target": _u64(self.pt_ftq_pred_target),
-            "pt_issue_pipelined_ifetch": bool(self.pt_issue_pipelined_ifetch),
             "pt_misa_c": bool(self.pt_misa_c),
+            "pt_ftq_peek_valid": bool(self.pt_ftq_peek_valid),
+            "pt_ftq_peek_start_pc": _u64(self.pt_ftq_peek_start_pc),
+            "pt_ftq_peek_read_stall": bool(self.pt_ftq_peek_read_stall),
         }
 
     @classmethod
@@ -78,10 +87,10 @@ class PerThreadFetchTickReq:
             pt_ftq_is_branch=d.get("pt_ftq_is_branch", False),
             pt_ftq_bb_idx=d.get("pt_ftq_bb_idx", 0),
             pt_ftq_pred_target=d.get("pt_ftq_pred_target", 0),
-            pt_issue_pipelined_ifetch=d.get(
-                "pt_issue_pipelined_ifetch", False
-            ),
             pt_misa_c=d.get("pt_misa_c", 1),
+            pt_ftq_peek_valid=d.get("pt_ftq_peek_valid", False),
+            pt_ftq_peek_start_pc=d.get("pt_ftq_peek_start_pc", 0),
+            pt_ftq_peek_read_stall=d.get("pt_ftq_peek_read_stall", False),
         )
 
 
@@ -133,15 +142,19 @@ class PerThreadFetchTickResp:
     pt_new_predicted_branch: bool = False
     pt_new_num_inst: int = 0
     pt_new_fetch_queue_size: int = 0
-    pt_new_issue_pipelined_ifetch: bool = False
     pt_icache_req_valid: bool = False
     pt_icache_req_vaddr: int = 0
+    pt_icache_req_txn_id: int = 0
     pt_itlb_req_valid: bool = False
     pt_itlb_req_vaddr: int = 0
     pt_bac_resteer_req_valid: bool = False
     pt_bac_resteer_req_pc: int = 0
     pt_ftq_pop_req: bool = False
     pt_ftq_clear_head_history: bool = False
+    # Plan-set 2026-08-28 round 4: advance the FTQ peek this cycle (set by
+    # _issue_peek_icache_request on issue, and at every FTQ-pop site so the
+    # SM can perform the same-cycle 3-action pop+peek-advance).
+    pt_ftq_peek_advance: bool = False
     pt_dyninsts: List[DynInstFetchDecode] = field(default_factory=list)
     pt_status_change: bool = False
     pt_activity: bool = False
@@ -167,17 +180,16 @@ class PerThreadFetchTickResp:
             "pt_new_predicted_branch": bool(self.pt_new_predicted_branch),
             "pt_new_num_inst": _u8(self.pt_new_num_inst),
             "pt_new_fetch_queue_size": _u8(self.pt_new_fetch_queue_size),
-            "pt_new_issue_pipelined_ifetch": bool(
-                self.pt_new_issue_pipelined_ifetch
-            ),
             "pt_icache_req_valid": bool(self.pt_icache_req_valid),
             "pt_icache_req_vaddr": _u48(self.pt_icache_req_vaddr),
+            "pt_icache_req_txn_id": _u16(self.pt_icache_req_txn_id),
             "pt_itlb_req_valid": bool(self.pt_itlb_req_valid),
             "pt_itlb_req_vaddr": _u64(self.pt_itlb_req_vaddr),
             "pt_bac_resteer_req_valid": bool(self.pt_bac_resteer_req_valid),
             "pt_bac_resteer_req_pc": _u64(self.pt_bac_resteer_req_pc),
             "pt_ftq_pop_req": bool(self.pt_ftq_pop_req),
             "pt_ftq_clear_head_history": bool(self.pt_ftq_clear_head_history),
+            "pt_ftq_peek_advance": bool(self.pt_ftq_peek_advance),
             "pt_dyninsts": [inst.to_dict() for inst in self.pt_dyninsts],
             "pt_status_change": bool(self.pt_status_change),
             "pt_activity": bool(self.pt_activity),
@@ -207,17 +219,16 @@ class PerThreadFetchTickResp:
             pt_new_predicted_branch=d.get("pt_new_predicted_branch", False),
             pt_new_num_inst=d.get("pt_new_num_inst", 0),
             pt_new_fetch_queue_size=d.get("pt_new_fetch_queue_size", 0),
-            pt_new_issue_pipelined_ifetch=d.get(
-                "pt_new_issue_pipelined_ifetch", False
-            ),
             pt_icache_req_valid=d.get("pt_icache_req_valid", False),
             pt_icache_req_vaddr=d.get("pt_icache_req_vaddr", 0),
+            pt_icache_req_txn_id=d.get("pt_icache_req_txn_id", 0),
             pt_bac_resteer_req_valid=d.get("pt_bac_resteer_req_valid", False),
             pt_bac_resteer_req_pc=d.get("pt_bac_resteer_req_pc", 0),
             pt_ftq_pop_req=d.get("pt_ftq_pop_req", False),
             pt_ftq_clear_head_history=d.get(
                 "pt_ftq_clear_head_history", False
             ),
+            pt_ftq_peek_advance=d.get("pt_ftq_peek_advance", False),
             pt_dyninsts=[
                 DynInstFetchDecode.from_dict(inst)
                 for inst in d.get("pt_dyninsts", [])

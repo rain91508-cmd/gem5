@@ -117,12 +117,18 @@ class FTQCL(Component):
         s._cfg_max_threads = cfg_max_threads
 
         # --- StorageManager (Section 9.6) — unified Component ---
+        # Plan-set 2026-08-28 round 4: enable the optional 2nd (peek) read
+        # port so the FTQ can expose the next-FT line to the fetch engine's
+        # I-cache prefetch (FTQ-peek-driven I-cache request).  The peek port
+        # is a second read of the head entry that advances at its own pace.
         s.sm = StorageManagerCL(  # cl_check: allow=R30
             cfg_depth=cfg_ftq_entries,
             cfg_num_threads=cfg_max_threads,
             cfg_entry_factory=lambda: FTQEntry(),
             cfg_max_write_entries_per_cycle=2,
             cfg_support_squash_at_idx=False,
+            cfg_enable_peek_port=True,
+            cfg_max_peek_advances=1,
         )
         # Note: s.sm.data is not available until after elaborate().
         # Tests that need direct entry access should use s.sm.data.
@@ -137,6 +143,10 @@ class FTQCL(Component):
         s.sm_pop_front = CallerIfcCL()
         s.sm_push_back = CallerIfcCL()
         s.sm_is_full = CallerIfcCL()
+        s.sm_peek_peek = CallerIfcCL()
+        s.sm_peek_advance = CallerIfcCL()
+        s.sm_get_read_stall = CallerIfcCL()
+        s.sm_peek_reset = CallerIfcCL()
         # Connect to SM's CalleeIfcCL interfaces
         s.sm_peek_front //= s.sm.peek_front
         s.sm_clear //= s.sm.clear
@@ -146,6 +156,10 @@ class FTQCL(Component):
         s.sm_pop_front //= s.sm.pop_front
         s.sm_push_back //= s.sm.push_back
         s.sm_is_full //= s.sm.is_full
+        s.sm_peek_peek //= s.sm.peek_peek
+        s.sm_peek_advance //= s.sm.peek_advance
+        s.sm_get_read_stall //= s.sm.get_read_stall
+        s.sm_peek_reset //= s.sm.peek_reset
 
         # --- Per-thread FTQ status ---
         s._state_ftq_status = [1] * cfg_max_threads
@@ -530,6 +544,66 @@ class FTQCL(Component):
         )
 
         # ------------------------------------------------------------------
+        # FTQ peek read interface (plan-set 2026-08-28 round 4)
+        # Routed to the SM's 2nd (peek) read port — 0-cycle from committed
+        # SM state, peek on the SM RAW head (NOT the registered _head_reg,
+        # which has 1-cycle SRAM bubbles).  The fetch engine uses the peek
+        # to issue the I-cache request for the NEXT FT's start_pc line.
+        # ------------------------------------------------------------------
+
+        def ftq_peek_peek_method(tid):
+            """Return the peek entry as an FTQHeadEntry, or None if empty.
+
+            Reads the SM's peek port (the entry at the peek cursor's
+            position).  None when the peek is not positioned (no entries).
+            """
+            entry = s.sm_peek_peek(tid)
+            if entry is None:
+                return None
+            return _entry_to_head_entry(entry)
+
+        s.ftq_peek_peek = CalleeIfcCL(
+            method=ftq_peek_peek_method, rdy=lambda: True
+        )
+
+        def ftq_peek_advance_method(tid):
+            """Advance the peek cursor one entry forward (routed to SM)."""
+            s.sm_peek_advance(tid)
+
+        s.ftq_peek_advance = CalleeIfcCL(
+            method=ftq_peek_advance_method, rdy=lambda: True
+        )
+
+        def ftq_peek_read_stall_method(tid):
+            """Return whether the 1st port is read-stalled for tid (routed)."""
+            return s.sm_get_read_stall(tid)
+
+        s.ftq_peek_read_stall = CalleeIfcCL(
+            method=ftq_peek_read_stall_method, rdy=lambda: True
+        )
+
+        def ftq_peek_valid_method(tid):
+            """Return whether the peek port is positioned on an entry."""
+            return s.sm_peek_peek(tid) is not None
+
+        s.ftq_peek_valid = CalleeIfcCL(
+            method=ftq_peek_valid_method, rdy=lambda: True
+        )
+
+        def ftq_peek_reset_method(tid):
+            """Reset the peek to the current head + clear read-stall.
+
+            Called by up_ftq_sm on squash/reset so the peek re-tracks the
+            new head immediately (0-cycle), independent of the SM's
+            clear/reset 1-cycle commit latency.
+            """
+            s.sm_peek_reset(tid)
+
+        s.ftq_peek_reset = CalleeIfcCL(
+            method=ftq_peek_reset_method, rdy=lambda: True
+        )
+
+        # ------------------------------------------------------------------
         # Lock/Invalidate interfaces (CalleeIfcCL, buffered for @update_ff)
         # ------------------------------------------------------------------
 
@@ -694,6 +768,11 @@ class FTQCL(Component):
                 if s._pending_reset_state[tid] or s._pending_squash[tid]:
                     _squash_or_reset_bits |= 1 << tid
                     s.sm_clear(tid)
+                    # Plan-set 2026-08-28 round 4: reset the FTQ peek so it
+                    # re-tracks the new head (empty) + clears the SM
+                    # read-stall immediately (0-cycle), independent of the
+                    # SM clear's 1-cycle commit latency.
+                    s.sm_peek_reset(tid)
                     s._next_ftq_count[tid] = 0
                     s._next_ftq_status[tid] = (
                         FTQCL.VALID
@@ -960,6 +1039,12 @@ class FTQCL(Component):
             M(s.bac_to_ftq.rdy) < U(up_ftq_sm),
             M(s.invalidate_ifc) < U(up_ftq_sm),
             M(s.invalidate_ifc.rdy) < U(up_ftq_sm),
+            # Plan-set 2026-08-28 round 4: the peek-advance (from Fetch's
+            # Step-7 dispatch, routed to the SM) must be buffered BEFORE
+            # up_ftq_sm consumes the same-cycle pop so the SM can perform
+            # the same-cycle 3-action (pop + peek-advance) in _compute_next.
+            M(s.ftq_peek_advance) < U(up_ftq_sm),
+            M(s.ftq_peek_reset) < U(up_ftq_sm),
             # PendingVarCheckPass: missing constraint
             # M<M: clear_head_history must run before pop_head so the
             # bpu_history_valid flag is observed as cleared by pop_head
