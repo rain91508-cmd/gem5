@@ -311,7 +311,10 @@ def main(argv=None):
                 for d in range(entry.num_dests):
                     fr = entry.flat_dest_reg[d]
                     pr = entry.phys_dest_reg[d]
-                    pval = prf.state_int[pr.flat_index] & 0xFFFFFFFFFFFFFFFF
+                    try:
+                        pval = prf.state_int[pr.flat_index] & 0xFFFFFFFFFFFFFFFF
+                    except IndexError:
+                        pval = 0
                     dests.append((fr.reg_class, fr.index, pr.flat_index, pval))
                 head_info = (entry.pc, entry.seqnum, dests)
 
