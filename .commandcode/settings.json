@@ -1,0 +1,15 @@
+{
+  "permissions": {
+    "allow": [
+      "Shell(cd /home/chenpeng/gem5/src/cpu/pyo3 && ls sa-p3-bpu-leak-pymtl3/*.md 2>/dev/null; ls sa-p3-bpu-leak-pymtl3/ANALYZER_REPORT.md 2>/dev/null; echo \"=== diff bpred_unit_cl.py ===\"; diff pymtl3/o3/bpred_unit_cl.py sa-p3-bpu-leak-pymtl3/o3/bpred_unit_cl.py | head -80)",
+      "Shell(for:*)",
+      "Shell(do:*)",
+      "Shell(ls:*)",
+      "Shell(find:*)",
+      "Shell(done:*)",
+      "Shell(grep:*)"
+    ],
+    "deny": [],
+    "defaultMode": "default"
+  }
+}
