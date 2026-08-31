@@ -1,0 +1,67 @@
+---
+# TEMPORARY: verifies that GITHUB_TOKEN (contents:write) can drive
+# publish_ci_report.sh end to end -- delete, create, upload assets. Uses a
+# throwaway tag so the real pyo3-ci-report release is never touched.
+# Delete this workflow once the answer is known.
+name: perm-probe
+
+on:
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+jobs:
+    probe:
+        runs-on: ubuntu-24.04
+        permissions:
+            contents: write
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Synthesize a tiny results set
+              run: |
+                  mkdir -p "$GITHUB_WORKSPACE/results"
+                  {
+                    echo "# suite=probe-"
+                    echo "# shard=none"
+                    printf '%-30s PASS (1s) cyc=100\n' probe-a
+                    printf '%-30s FAIL (2s): RESULT probe-b exit=3 cycles=200 status=FAIL\n' probe-b
+                  } > "$GITHUB_WORKSPACE/results/probe.txt"
+
+            - name: Build report
+              working-directory: src/cpu/pyo3
+              run: |
+                  python3 make_ci_report.py "$GITHUB_WORKSPACE/results" \
+                    --out-md "$GITHUB_WORKSPACE/pyo3-ci-report.md" \
+                    --out-md-brief "$GITHUB_WORKSPACE/report-brief.md" \
+                    --out-tsv "$GITHUB_WORKSPACE/pyo3-ci-results.tsv"
+
+            - name: Attempt publish with GITHUB_TOKEN
+              id: pub
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  bash src/cpu/pyo3/publish_ci_report.sh \
+                    "$GITHUB_WORKSPACE/report-brief.md" \
+                    "$GITHUB_WORKSPACE/pyo3-ci-report.md" \
+                    "$GITHUB_WORKSPACE/pyo3-ci-results.tsv" \
+                    perm-probe-report
+
+            - name: Verify the release exists and has both assets
+              if: always()
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  gh release view perm-probe-report \
+                      --json tagName,isPrerelease,assets --jq \
+                      '"tag=\(.tagName) prerelease=\(.isPrerelease) assets=\([.assets[].name]|join(","))"' \
+                      | tee -a "$GITHUB_STEP_SUMMARY"
+
+            - name: Delete the probe release
+              if: always()
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  gh release delete perm-probe-report --cleanup-tag --yes \
+                    || echo "nothing to delete -- publish must have failed"
