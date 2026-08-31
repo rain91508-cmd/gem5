@@ -1,11 +1,14 @@
 ---
-# This workflow runs after a pull-request has been approved by a reviewer.
+# This workflow runs the pyo3 CL-model suites after a pull-request has been
+# approved by a reviewer, and can also be run on demand from the Actions tab
+# (or `gh workflow run ci-tests.yaml --ref <branch>`).
 
 name: CI Tests
 
 on:
     pull_request:
         types: [opened, synchronize, ready_for_review]
+    workflow_dispatch:
 
 concurrency:
     group: ${{ github.workflow }}-${{ github.ref || github.run_id }}
