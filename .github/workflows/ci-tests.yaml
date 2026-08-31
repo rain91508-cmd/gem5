@@ -380,9 +380,22 @@ jobs:
             # All 204 *-p-* ELFs: rv64ui/um/uc/ua/uf/ud/uz*, mi, si,
             # ssvnapot, mzicbo and hypervisor/svadu. Exits non-zero if any
             # test FAILs, TIMEOUTs, ERRORs or is MISSING.
+            # PYO3_RESULTS_FILE makes the runner keep the per-test lines in a
+            # file the aggregated-report job can pick up; without it the runner
+            # behaves exactly as before.
             - name: Run the -p- regression
               working-directory: src/cpu/pyo3
+              env:
+                  PYO3_RESULTS_FILE: ${{ github.workspace }}/results/p-.txt
               run: ./run_regression_status.sh
+
+            - name: Upload the -p- results
+              if: always()
+              uses: actions/upload-artifact@v4
+              with:
+                  name: pyo3-results-p
+                  path: ${{ github.workspace }}/results
+                  retention-days: 14
 
     pyo3-riscv-tests-v:
         name: pyo3 / riscv-tests -v- (Sv39) shard ${{ matrix.shard }}/4
@@ -411,7 +424,16 @@ jobs:
               working-directory: src/cpu/pyo3
               env:
                   PYO3_SHARD: ${{ matrix.shard }}/4
+                  PYO3_RESULTS_FILE: ${{ github.workspace }}/results/v-${{ matrix.shard }}.txt
               run: ./run_all_vv_80000.sh
+
+            - name: Upload the -v- results
+              if: always()
+              uses: actions/upload-artifact@v4
+              with:
+                  name: pyo3-results-v-${{ matrix.shard }}
+                  path: ${{ github.workspace }}/results
+                  retention-days: 14
 
     pyo3-block-tests:
         name: pyo3 / block-level unit tests
@@ -439,23 +461,133 @@ jobs:
                   # One pytest process per suite directory: pymtl3 state leaks
                   # between tests in a shared process. 5 of the 30 dirs have no
                   # pytest.ini, so the others' addopts are passed explicitly.
+                  # Each suite writes its own junit xml, named after the suite so
+                  # the 30 files do not collide in the shared results dir.
+                  mkdir -p "$GITHUB_WORKSPACE/results"
                   rc=0
                   for d in pymtl3/o3-block-tests/*/; do
                       [ -f "$d/conftest.py" ] || continue
-                      echo "::group::$(basename "$d")"
-                      ( cd "$d" && python3 -m pytest -q -p no:pymtl3 -p no:hypothesis ) || rc=1
+                      n=$(basename "$d")
+                      echo "::group::$n"
+                      ( cd "$d" && python3 -m pytest -q -p no:pymtl3 -p no:hypothesis \
+                            --junit-xml="$GITHUB_WORKSPACE/results/block-$n.xml" ) || rc=1
                       echo "::endgroup::"
                   done
                   exit $rc
 
-    ci-tests:
+            - name: Upload the block-test results
+              if: always()
+              uses: actions/upload-artifact@v4
+              with:
+                  name: pyo3-results-block
+                  path: ${{ github.workspace }}/results
+                  retention-days: 14
+
+    # -----------------------------------------------------------------------
+    # The merge gate, and the single place the whole run's outcome is reported.
+    #
     # It is the pyo3 CL-model suites which must pass for the pull request to be
-    # merged. This job is a dummy job that depends on all of them. The upstream
-    # gem5 jobs above are disabled (if: false).
+    # merged; the upstream gem5 jobs above are disabled (if: false). This job
+    # depends on all of them, so its own status IS the verdict -- but it also
+    # aggregates the per-test result files every suite uploaded, because no
+    # individual job can see the whole picture (the -v- suite alone is split
+    # across four shards).
+    #
+    # `if: always()` is required: with the default, a failing suite would skip
+    # this job and no report would be produced for exactly the runs that need
+    # one. The gate still reports failure, via the final check step.
+    # -----------------------------------------------------------------------
+    ci-tests:
+        name: pyo3 / report and gate
         runs-on: ubuntu-24.04
+        if: always()
+        # contents:write so the report can be published to the pyo3-ci-report
+        # pre-release. Everything else in this workflow stays read-only.
+        permissions:
+            contents: write
         needs:
             - pyo3-riscv-tests-p
             - pyo3-riscv-tests-v
             - pyo3-block-tests
         steps:
-            - run: echo "This job's status is ${{ job.status }}."
+            - uses: actions/checkout@v4
+
+            # make_ci_report.py is pure stdlib, so this job needs no pymtl3, no
+            # submodules and no ISA ELFs -- just a python to run it with.
+            - uses: actions/setup-python@v5
+              with:
+                  python-version: '3.12'
+
+            # One artifact per suite/shard, all landing in results/.
+            # Tolerate "no artifacts matched": that happens when the build job
+            # died and no suite ran at all. The gate step below reports that
+            # case explicitly instead of this step's generic failure.
+            - name: Download every results artifact
+              continue-on-error: true
+              uses: actions/download-artifact@v4
+              with:
+                  pattern: pyo3-results-*
+                  path: ${{ github.workspace }}/results
+                  merge-multiple: true
+
+            - name: Build the aggregated report
+              if: always()
+              working-directory: src/cpu/pyo3
+              run: |
+                  # report.md      -- everything, incl. the full per-test table
+                  # report-brief.md -- same minus that table, for the release body
+                  python3 make_ci_report.py "$GITHUB_WORKSPACE/results" \
+                      --out-md "$GITHUB_WORKSPACE/pyo3-ci-report.md" \
+                      --out-md-brief "$GITHUB_WORKSPACE/report-brief.md" \
+                      --out-tsv "$GITHUB_WORKSPACE/pyo3-ci-results.tsv" \
+                      --github-annotations
+
+            # The job page renders this at the top of the run's summary, which is
+            # the first thing you see when you open a failed run. Deliberately the
+            # BRIEF report: with the block tests included the full per-test table
+            # is ~2700 rows / ~160 KB, unreadable here and over GitHub's 125000-char
+            # release-body cap. The full table ships as a release asset instead.
+            - name: Publish the report as the job summary
+              run: cat "$GITHUB_WORKSPACE/report-brief.md" >> "$GITHUB_STEP_SUMMARY"
+
+            - name: Publish the report to the pyo3-ci-report pre-release
+              # Publish on success and on test-failure alike -- the report is
+              # most wanted when the suites are red. Skipped only if the job
+              # died before the report was built.
+              if: always()
+              run: |
+                  if [ ! -s "$GITHUB_WORKSPACE/pyo3-ci-report.md" ] \
+                     || [ ! -s "$GITHUB_WORKSPACE/report-brief.md" ]; then
+                      echo "::warning::no report was built -- leaving the " \
+                           "pyo3-ci-release untouched rather than publishing " \
+                           "an empty one"
+                      exit 0
+                  fi
+                  bash src/cpu/pyo3/publish_ci_report.sh \
+                      "$GITHUB_WORKSPACE/report-brief.md" \
+                      "$GITHUB_WORKSPACE/pyo3-ci-report.md" \
+                      "$GITHUB_WORKSPACE/pyo3-ci-results.tsv"
+              env:
+                  GH_TOKEN: ${{ github.token }}
+
+            # Re-assert the suites' verdict: this job must go red when any of
+            # them did, so it can serve as the required check.
+            - name: Gate on the suite results
+              if: always()
+              run: |
+                  if [ ! -s "$GITHUB_WORKSPACE/pyo3-ci-results.tsv" ]; then
+                      echo "::error::no results.tsv -- the suites produced no " \
+                           "per-test results, so the run cannot be judged. Check " \
+                           "whether a job died before its runner finished."
+                      exit 1
+                  fi
+                  # Column 2 of the TSV is the status; row 1 is the header.
+                  bad=$(awk -F'\t' 'NR>1 && $2 != "PASS" {n++} END {print n+0}' \
+                      "$GITHUB_WORKSPACE/pyo3-ci-results.tsv")
+                  total=$(awk -F'\t' 'NR>1 {n++} END {print n+0}' \
+                      "$GITHUB_WORKSPACE/pyo3-ci-results.tsv")
+                  echo "non-passing: $bad of $total tests"
+                  if [ "$bad" -ne 0 ]; then
+                      echo "::error::$bad of $total pyo3 tests did not pass -- see the pyo3-ci-report release"
+                      exit 1
+                  fi

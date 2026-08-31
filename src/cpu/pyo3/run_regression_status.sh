@@ -131,4 +131,19 @@ echo "PASS: $NPASS  FAIL: $NFAIL  TIMEOUT: $NTIME  ERROR: $NERR  MISSING: $NMISS
 echo ""
 echo "FAIL/TIME/ERR: $FAIL_LIST"
 
+# CI hands the per-test lines to make_ci_report.py, which merges every job into
+# one report. Only written when PYO3_RESULTS_FILE is set, so a local run is
+# unchanged (and the TMP_RESULTS trap above still cleans up after itself).
+persist_results() {
+  [ -z "${PYO3_RESULTS_FILE:-}" ] && return 0
+  mkdir -p "$(dirname "$PYO3_RESULTS_FILE")" || return 0
+  {
+    echo "# suite=${PYO3_SUITE_NAME:-p-}"
+    echo "# shard=${PYO3_SHARD:-none}"
+    cat "$TMP_RESULTS"
+  } > "$PYO3_RESULTS_FILE"
+  echo "results written to $PYO3_RESULTS_FILE"
+}
+persist_results
+
 exit $(( NFAIL + NTIME + NERR + NMISS > 0 ? 1 : 0 ))
