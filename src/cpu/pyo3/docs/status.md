@@ -6,25 +6,28 @@
 
 ---
 
-Last updated: 2026-08-31 (session: lrsc SC violation-scan fix MERGED+VERIFIED; lrsc COMPLETE)
+Last updated: 2026-08-31 (session: full re-verification sweep of every suite in
+this file, parallel `-j 8`; CI switched over to gate on the pyo3 suites)
 
 ## Current Focus
-**lrsc fix chain COMPLETE (Revisions 6a/6b/6c/6i/6j + **Revision 7**)
-MERGED + VERIFIED + COMMITTED on canonical (2026-08-31, `c0098f384b`).**
-Revision 7 (2026-08-31): the store-on-load violation scan now fires at the
-**TLB response** (in `up_process_insert`, when `eff_addr_valid` is set) instead
-of in `up_once_store_translated` (which required `fsm=='translated'`). SCs on
-the ADR 0030 direct-EA path went `idle→executed` (via `non_spec_release`)
-without ever passing `translated`, so their violation scan NEVER ran — a
-younger speculative LR read stale D-Cache, committed, and was never squashed
-(the load-may-execute-speculatively-but-must-be-squashed backstop was
-missing). **This fixes BOTH remaining lrsc failures** — `rv64ua-p-lrsc`
-(data-value bug) AND `rv64ua-v-lrsc` (Sv39-stage stall) share the same root
-cause. Verified on canonical: `rv64ua-p-lrsc` PASS exit=1 @54572 (foo=1024);
-`rv64ua-v-lrsc` PASS exit=1 (det=0+1 @121301); AMO spot-check 3/3; add/addw
-3/3; SQStore 117 + LQCore 118 block tests PASS. **rv64ua-p/v-lrsc now both
-PASS — no lrsc follow-ups remain.** Full narrative in `session_log.md`;
-plan-set `2026-08-27-plan-set-vv-lrsc-ziccid.md`.
+**Full re-verification sweep COMPLETE (2026-08-31) — 3 regressions found, none
+diagnosed (user directed recording only, no analysis this session).** All
+suites listed in `## Test Status` were re-run on canonical `aa4c9f9a3e`
+(lrsc Revision 7 merged) with `PYMTL3_SEED=0 PYTHONHASHSEED=0`, det unset
+(`det=0`), parallel `-j 8`: **`-p-` 203/204**, **`-v-` 170/173**, **block tests
+2279/2284**. lrsc held in BOTH modes (the Revision 7 fix re-verified), but
+three previously-green tests are now red — `rv64uc-p-rvc` (FAIL, exit=1343),
+`rv64uc-v-rvc` (TIMEOUT past the 200K cap) and `rv64ui-v-ld_st` (FAIL, tohost
+holds a data value `0x0101000000000041`) — plus 5 block-test failures
+(3 LSQParent SC, 2 O3Control squash-propagation). All filed in
+`## Open Issues / TODOs`. Runner tooling
+changed this session: `run_regression_status.sh` is now parallel and both it and
+`run_all_vv_80000.sh` default to `nproc` workers, accept `PYO3_SHARD="k/n"`, and
+exit non-zero on any non-PASS (the `-v-` runner previously always exited 0).
+`.github/workflows/ci-tests.yaml` now disables all 10 upstream gem5 jobs and
+gates on `pyo3-riscv-tests-{p,v}` + `pyo3-block-tests` instead.
+Previous focus (lrsc Revision 7, COMPLETE + committed `c0098f384b`) is archived
+in `session_log.md`.
 
 ## Test Status
 
@@ -35,49 +38,80 @@ one shared process leaks state. Block tests need
 Scheduling: `det=1` (`PYMTL3_DETERMINISTIC_SCHED=1`) is the deterministic repro
 standard; `det=0` is `id()`-based/path-dependent (Trap #19).
 
-| Suite | Status | Notes |
-|-------|--------|-------|
-| rv64ui-p-* (54) | **54/54 PASS** | auipc + rvc regressions fixed (`5e47c902e6`); fence_i/ld_st re-verified. |
-| rv64um-p-* (13) | **13/13 PASS** | |
-| rv64uc-p-* (1) | **1/1 PASS** | rvc PASS@1141. |
-| rv64ua-p-* (19) | **19/19 PASS** | **lrsc PASS exit=1 @54572 (Revision 7 — SC violation scan fires at TLB response, fixing the direct-EA path). lrsc COMPLETE.** |
-| rv64uf-p-* (11) | **11/11 PASS** | FP feature COMPLETE. |
-| rv64ud-p-* (12) | **12/12 PASS** | FP feature COMPLETE. |
-| rv64uz-p-* (63) | **63/63 PASS** | Z-suite COMPLETE (`9b9ca838c3`); zba/zbb/zbc/zbkb/zbkx/zbs/uzfh/uzicond/uziccid. |
-| rv64mi-p-* (17) | **17/17 PASS** | illegal + ma_fetch PASS; **breakpoint PASS** (verified on canonical 2026-08-25 — previously a known pre-existing FAIL, since fixed by prior commits). |
-| rv64si-p-* (7) | **7/7 PASS** | dirty PASS (fence.vma-squash) + icache-alias PASS; csr/sbreak/scall/wfi/ma_fetch PASS. |
-| rv64ssvnapot-p-* (1) | **1/1 PASS** | Sv39 MMU interface + TB walker (`9610128bb0`). |
-| rv64mzicbo-p-* (1) | **1/1 PASS** | CBO ops via core→cache interface (`c3acdbf405`). |
-| hypervisor-p-* + svadu (5) | **5/5 PASS** | **`*_hs` variants FIXED (ROB-head trap-gen, medeleg delegation; load_error_hs @1464, store_error_hs @1590)**. |
-| rv64ui-v-* (54) | **53/54 PASS** | add/addw det=0 TIMEOUT fixed (decode taken-flag + type/uncond threading, ADR-0015 addendum). **ld_st TIMEOUT@120K → PASS@97129 (raised cap)** — SV39 mem-loop slow tail, not a bug. |
-| rv64um-v-* (13) | **13/13 PASS** | M-suite under VM. |
-| rv64uc-v-* (1) | **1/1 PASS** | rvc-v PASS exit=1 @70584 (needs >60K). |
-| rv64ua-v-* (19) | **19/19 PASS** | **lrsc PASS exit=1 (det=0+1 @121301, Revision 7 — the Sv39-stage stall was the same direct-EA SC violation-scan gap). lrsc COMPLETE.** amoxor_d PASS exit=1 @43795. |
-| rv64uf-v-* (11) | **11/11 PASS** | fadd@56446, **fcvt_w PASS@84876 (raised cap)**. |
-| rv64ud-v-* (12) | **12/12 PASS** | **fcvt_w PASS@85216 (raised cap)**. |
-| rv64uz*-v-* (63) | **62/63 PASS** | **uziccid-v-ziccid TIMEOUT>200K (det=0) / FAIL exit=0x0FFFFFFF (det=1 @42953)** — loops under VM. GENUINE BUG (open). uzfh-v-fcvt_w PASS@84876. |
+**All rows below were re-run on 2026-08-31** on canonical `aa4c9f9a3e`
+(= lrsc Revision 7 `c0098f384b` + script updates), `PYMTL3_SEED=0
+PYTHONHASHSEED=0`, `det` unset (=0), parallel `-j 8` on 16 cores. Cycle counts
+are only quoted where that sweep recorded them; the parallel runners printed
+wall-seconds then, and now also emit `cyc=<n>` per PASS line.
+
+| Suite | Result (2026-08-31) | Prev. | Notes |
+|-------|---------------------|-------|-------|
+| rv64ui-p-* (54) | **54/54 PASS** | 54/54 | auipc + rvc regressions fixed (`5e47c902e6`); fence_i/ld_st hold. |
+| rv64um-p-* (13) | **13/13 PASS** | 13/13 | |
+| rv64uc-p-* (1) | **0/1 FAIL** ⚠ | 1/1 | **REGRESSION: rvc FAIL, exit=1343 (`0x53F`) @1319 cycles.** Was PASS@1141. Not diagnosed. |
+| rv64ua-p-* (19) | **19/19 PASS** | 19/19 | **lrsc PASS** (222 s wall, 60K cap) — Revision 7 re-verified in machine mode. |
+| rv64uf-p-* (11) | **11/11 PASS** | 11/11 | FP feature COMPLETE. |
+| rv64ud-p-* (12) | **12/12 PASS** | 12/12 | FP feature COMPLETE. |
+| rv64uz-p-* (63) | **63/63 PASS** | 63/63 | Z-suite COMPLETE (`9b9ca838c3`); uziccid-p passes (only its `-v-` twin fails). |
+| rv64mi-p-* (17) | **17/17 PASS** | 17/17 | illegal + ma_fetch + breakpoint all PASS. |
+| rv64si-p-* (7) | **7/7 PASS** | 7/7 | dirty + icache-alias PASS. |
+| rv64ssvnapot-p-* (1) | **1/1 PASS** | 1/1 | Sv39 MMU interface + TB walker (`9610128bb0`). |
+| rv64mzicbo-p-* (1) | **1/1 PASS** | 1/1 | CBO ops via core→cache interface (`c3acdbf405`). |
+| hypervisor-p-* + svadu (5) | **5/5 PASS** | 5/5 | `*_hs` variants hold (ROB-head trap-gen, medeleg delegation). |
+| rv64ui-v-* (54) | **53/54 PASS** ⚠ | 53/54 | **REGRESSION: ld_st FAIL, tohost=`0x0101000000000041` @30531 cycles.** Was PASS@97129 at the raised cap. add/addw det=0 still PASS. |
+| rv64um-v-* (13) | **13/13 PASS** | 13/13 | M-suite under VM. |
+| rv64uc-v-* (1) | **0/1 TIMEOUT** ⚠ | 1/1 | **REGRESSION: rvc exceeds the 200K cap** (581 s wall). Was PASS@70584. Same test as the `-p-` failure above. |
+| rv64ua-v-* (19) | **19/19 PASS** | 19/19 | **lrsc PASS** (491 s wall at the 200K cap) — Revision 7 re-verified under Sv39. |
+| rv64uf-v-* (11) | **11/11 PASS** | 11/11 | fadd + fcvt_w within the 200K cap. |
+| rv64ud-v-* (12) | **12/12 PASS** | 12/12 | fcvt_w within the 200K cap. |
+| rv64uz*-v-* (63) | **62/63 PASS** | 62/63 | uziccid-v-ziccid TIMEOUT again (705 s, 200K cap) — unchanged known bug, still open. |
 
 **`-v-` root cause (2026-08-25): cpred/gshare checkpoint StorageManager leak —
 MERGED + VERIFIED on canonical.** Old sweep (36/105 PASS, 64 ERROR) ERRORs were
 `StorageManager: no free entries (depth=64)` from the checkpoint release-starve,
 NOT page-walk traffic (REFUTED by analyzers). Fix in `bpred_unit_cl.py` (Part 1
 endBlocked mispredict-as-block-end release + Part 2 checkpoint-full backpressure).
-**CAP NOTE:** rv64uf-v-fadd finishes @56446 and rv64uc-v-rvc @68062 — `run_all_vv_80000.sh`
-uses `VV_CYCLES=80000` to cover them. Full `-v-` re-sweep pending.
+**CAP NOTE:** `run_all_vv_80000.sh` runs the whole `-v-` suite at
+`VV_CYCLES=200000` (it was 80000 when the note above was written) to cover the
+slow Sv39 tail — fcvt_w, ma_data, fadd, rvc. Whether 200K is enough is exactly
+what the two `-v-` regressions above are now questioning.
 
-**Full sweep 2026-08-25 (canonical, `run_regression_status.sh`, PYMTL3_SEED=0
-PYTHONHASHSEED=0): 204/204 PASS — 0 FAIL / 0 TIMEOUT / 0 ERROR.**
-**`-p-` re-verified 2026-08-27 on current HEAD: 204/204 PASS — 0 FAIL / 0 TIMEOUT
-/ 0 ERROR / 0 MISSING.** `-v-` re-sweep 2026-08-27 (parallel runner): 171/173
-PASS; 1 FAIL (lrsc) + 1 TIMEOUT (ziccid) — both genuine VM bugs, see Current Focus.
+**Full sweep 2026-08-31 (canonical `aa4c9f9a3e`, `run_regression_status.sh` +
+`run_all_vv_80000.sh`, PYMTL3_SEED=0 PYTHONHASHSEED=0, parallel `-j 8`):
+`-p-` 203/204 (1 FAIL: uc-p-rvc) and `-v-` 170/173 (1 FAIL: ui-v-ld_st,
+2 TIMEOUT: uc-v-rvc, uziccid-v-ziccid); block tests 2279 passed / 5 failed.**
+Both lrsc tests PASS in both modes — the Revision 7 fix held under re-sweep.
+Prior sweeps for context: 2026-08-25 204/204 `-p-`; 2026-08-27 `-p-` 204/204 and
+`-v-` 171/173 (lrsc + ziccid, since fixed/known). Earlier narrative in
+`session_log.md`.
 
 ### Block-level unit tests (canonical, PYMTL3_SEED=0)
 
-**All PASS across 30 dirs (re-verified 2026-08-25): 2284 passed, 0 failed.**
-**lrsc-merge re-verify (2026-08-30):** touched blocks all green —
+**2026-08-31 re-sweep: 2279 passed / 5 failed across 30 dirs (2284 total — same
+suite size as the all-PASS 2026-08-25 run).** One pytest process per suite dir.
+The 5 new failures (not yet diagnosed):
+
+- `LSQParent/test_lsq_parent_cl.py` — 3 failed, 262 passed:
+  `TestN2DecodeInfoAtInsert::test_sc_fast_complete_path_via_parent`,
+  `TestEndToEndIntegration::test_e2e_sc_failure_fast_complete`,
+  `TestEndToEndIntegration::test_e2e_ll_sc_success` (all SC-path)
+- `O3Control/test_o3_control_cl.py` — 2 failed, 43 passed:
+  `TestBackwardBusPropagation::test_squash_reaches_rename`,
+  `TestBackwardBusPropagation::test_squash_seqnum_reaches_rename`
+
+Everything else is green, including every dir the lrsc merge touched:
 ROB 59 / Rename 84 / Commit 65 / SQStore 117 / LQCore 118 / WriteBack 89 = 532
 passed (SQStore incl. the 6b `clear_youngest_pointer` mock + Rev-6 release-only
-tests; ROB incl. the 3 walk tests).
+tests; ROB incl. the 3 walk tests). All 4 stale-test fixes listed below still
+pass — note the two O3Control ones there (`test_fault_sets_trap_pending`,
+`test_squash_walk_bridge_activated`) are DIFFERENT tests from the two
+squash-propagation failures above.
+
+**Runner note:** 5 of the 30 dirs (`Dispatch`, `IEW`, `IQ`, `ReadOperandInt`,
+`ReadOperandMem`) have **no `pytest.ini`**, so anything that filters on that file
+silently skips them (311 tests). Run per-dir with
+`python3 -m pytest -q -p no:pymtl3 -p no:hypothesis` to cover all 30 uniformly;
+that is what the `pyo3-block-tests` CI job does.
 The 4 previously-failing tests are fixed:
 - FUPool `test_end_to_end_fadds_through_fupool` — stale test updated
   (stamp `mstatus_fs=DIRTY` per ReadOperandBaseCL Execute-time capture)
@@ -152,16 +186,26 @@ fix is verified+merged.
   same-type ops at the FU→LSQ handoff. Functionally correct, but too costly and
   not HW-realizable as-is (unbounded-scan CAM per slot per cycle). Optimization
   TODO (e.g. completion-count/vector mechanism). No current test failure.
-- **[FIXED] — rv64ua-p-lrsc SC data-value bug + rv64ua-v-lrsc Sv39 stall
-  (2026-08-31, Revision 7):** both were the SAME root cause — SCs on the
-  ADR 0030 direct-EA path went `idle→executed` (via `non_spec_release`) without
-  passing `fsm=='translated'`, so their store-on-load violation scan
-  (`up_once_store_translated`, gated on `fsm=='translated'`) NEVER ran. A
-  younger speculative LR read stale D-Cache, committed, and was never squashed.
-  Fix: the violation scan now fires at the **TLB response** (in
-  `up_process_insert`, when `eff_addr_valid` is set), covering both the
-  `idle→translated` and direct-EA `idle→executed` paths. `rv64ua-p-lrsc` PASS
-  exit=1 @54572 (foo=1024); `rv64ua-v-lrsc` PASS exit=1 (det=0+1 @121301).
+- **[OPEN, REGRESSION] — rv64uc-rvc broken in BOTH modes (2026-08-31 re-sweep):**
+  `rv64uc-p-rvc` FAILs with exit=1343 (`0x53F`) at only 1319 cycles (was
+  PASS@1141 in the 2026-08-27 204/204 sweep), and `rv64uc-v-rvc` exceeds the 200K
+  `-v-` cap (was PASS@70584). Same compressed test in both modes, so likely one
+  fault. **Recorded only — not diagnosed** (the user directed that this session
+  run the suites and update results, not analyze). Observed window: last green
+  2026-08-27; HEAD since then includes the lrsc Revision 7 change
+  (`c0098f384b`), but no causal link has been established.
+- **[OPEN, REGRESSION] — rv64ui-v-ld_st FAIL (2026-08-31 re-sweep):** exit-code
+  read back as 72339069014638657 (tohost `0x0101000000000041` — a data/pointer
+  value, not a tohost write) at 30531 cycles; previously PASS@97129 at the raised
+  cap. Distinct from the rvc failures above (different value, different test),
+  though all three showed up in the same sweep. Not diagnosed.
+- **[OPEN] — 5 block-level unit tests failing (2026-08-31 re-sweep):**
+  `LSQParent`: `test_sc_fast_complete_path_via_parent`,
+  `test_e2e_sc_failure_fast_complete`, `test_e2e_ll_sc_success` — all three
+  exercise the SC fast-complete path, driven through `LSQParent` into
+  `sq_store_cl.py`, which is exactly where lrsc Revision 7 landed.
+  `O3Control`: `test_squash_reaches_rename`, `test_squash_seqnum_reaches_rename`.
+  The other 28 dirs are green (2279 tests passed). Not diagnosed.
 - **[OPEN] — rv64uziccid-v-ziccid residual TIMEOUT (2026-08-29):** after the
   fetch+icache fix chain, ziccid-v still livelocks at the Sv39 `handle_fault`
   store-loop (kernel VA `0xffffffffffe0246c`). The ADR 0011 flush fires on
@@ -198,5 +242,20 @@ fix is verified+merged.
 - Defect docs: `docs/reviews/defect_a_store_head_deadlock.md`,
   `docs/reviews/sw-trap-semantics-residual.md`.
 - Handover: `docs/handover.md`.
-- Skill: `pyo3-debug`. Runners: `run_all_rv64ui_p.sh`,
-  `tools/sched_bisect/pyo3_run_one.py`, `pymtl3/o3-block-tests/` (pytest).
+- Skill: `pyo3-debug`.
+- **Runners (parallel, default jobs = `nproc`, exit non-zero on any non-PASS,
+  optional `PYO3_SHARD="k/n"`):** `run_regression_status.sh` (all 204 `*-p-*`
+  ELFs) and `run_all_vv_80000.sh` (all 173 `*-v-*` ELFs, 200K cap).
+  Per-suite serial runners remain for targeted debugging:
+  `run_all_rv64ui_p.sh`, `run_all_rv64ua_p.sh`, `run_all_rv64vv.sh`.
+- **Block tests:** `pymtl3/o3-block-tests/` (pytest) — run one process per suite
+  dir with `-p no:pymtl3 -p no:hypothesis`; 5 of the 30 dirs have no
+  `pytest.ini`, so don't filter on that file.
+- Single-ELF driver: `tools/sched_bisect/pyo3_run_one.py`, `_run_one_test_worker.py`.
+- **CI:** `.github/workflows/ci-tests.yaml` gates on `pyo3-riscv-tests-p`,
+  `pyo3-riscv-tests-v` (4 shards) and `pyo3-block-tests`; the 10 upstream gem5
+  jobs are `if: false`. ELFs are built by `pyo3-riscv-tests-build` (they are not
+  in git) and shared as an artifact. Shared env:
+  `.github/actions/pyo3-env/action.yaml`.
+  **Note:** `run_all_vv_80000.sh` and `.github/actions/` are still untracked —
+  they must be committed before CI can run the `-v-` job.

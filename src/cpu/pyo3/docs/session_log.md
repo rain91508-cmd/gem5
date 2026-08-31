@@ -10,8 +10,8 @@ Original status.md header (at time of split):
 ## Historical Session Entries
 
 - 2026-08-31: **lrsc COMPLETE — Revision 7 (SC violation scan fires at TLB
-  response) MERGED + VERIFIED** on canonical (staged, not committed). Plan-set
-  `2026-08-27-plan-set-vv-lrsc-ziccid.md` Revision 7.
+  response) MERGED + VERIFIED + COMMITTED** on canonical (`c0098f384b`).
+  Plan-set `2026-08-27-plan-set-vv-lrsc-ziccid.md` Revision 7.
   - **Root cause (both remaining lrsc failures — p-lrsc data-value bug AND
     v-lrsc Sv39 stall were the SAME bug):** SCs on the ADR 0030 direct-EA path
     went `fsm='idle' → 'executed'` (via `non_spec_release`, sq_store_cl.py:1584)
@@ -41,6 +41,13 @@ Original status.md header (at time of split):
     TIMEOUT (ADR 0011 flush-on-store policy) still OPEN; MCE producer wiring,
     fence_i hist over-hold, mid-block-branch bpred gap, LQ squash-walk latent,
     ADR 0029 aq/rl bar-scan TODO unchanged.
+  - **Re-verified later the same day (full parallel re-sweep, `-j 8`, canonical
+    `aa4c9f9a3e`):** `rv64ua-p-lrsc` and `rv64ua-v-lrsc` both PASS — lrsc stays
+    closed. The "no regressions" claim above held only for the spot-checks run
+    that day; the full-suite sweep that followed found three unrelated tests now
+    red (`rv64uc-p-rvc`, `rv64uc-v-rvc`, `rv64ui-v-ld_st`) plus 5 block tests
+    (3 LSQParent SC-path, 2 O3Control squash-propagation). See `status.md`
+    Open Issues; none diagnosed yet.
 
 - 2026-08-30: **lrsc fix chain MERGED + VERIFIED** (Revisions 6a/6b/6c/6i/6j,
   plan-set `2026-08-27-plan-set-vv-lrsc-ziccid.md`). Resolves the lrsc
