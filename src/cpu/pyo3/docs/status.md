@@ -10,7 +10,7 @@ Last updated: 2026-08-31 (session: lrsc SC violation-scan fix MERGED+VERIFIED; l
 
 ## Current Focus
 **lrsc fix chain COMPLETE (Revisions 6a/6b/6c/6i/6j + **Revision 7**)
-MERGED + VERIFIED on canonical (2026-08-31, staged — NOT committed).**
+MERGED + VERIFIED + COMMITTED on canonical (2026-08-31, `c0098f384b`).**
 Revision 7 (2026-08-31): the store-on-load violation scan now fires at the
 **TLB response** (in `up_process_insert`, when `eff_addr_valid` is set) instead
 of in `up_once_store_translated` (which required `fsm=='translated'`). SCs on
@@ -135,7 +135,7 @@ state.
 
 | Copy | Holds | What's in it |
 |------|-------|--------------|
-| `sa-vv-lrsc-pymtl3` | **MERGED into canonical (2026-08-31, staged)** | The full lrsc mechanism stack (6a/6b/6c/6i/6j + **Revision 7**) is MERGED + VERIFIED in canonical `pymtl3/o3/`. The copy matches the merged canonical source (used for the merge; may be deleted after the commit). Full history: plan-set `2026-08-27-plan-set-vv-lrsc-ziccid.md` + `session_log.md` (2026-08-30 + 2026-08-31 entries). |
+| `sa-vv-lrsc-pymtl3` | **MERGED + COMMITTED (2026-08-31, `c0098f384b`)** | The full lrsc mechanism stack (6a/6b/6c/6i/6j + Revision 7) is MERGED + VERIFIED + COMMITTED in canonical `pymtl3/o3/`. Copy DELETED (problem complete). History: plan-set `2026-08-27-plan-set-vv-lrsc-ziccid.md` + `session_log.md`. |
 
 **Merge discipline:** sub-agents work only in copies; canonical is edited only
 by the main agent after a verified merge. Copies are deleted after a problem's
