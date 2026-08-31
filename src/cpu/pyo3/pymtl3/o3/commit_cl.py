@@ -232,6 +232,10 @@ class CommitCL(Component):
         s._state_rr_ptr = 0
         s._state_drain_pending = False
         s._state_drain_imminent = False
+        # ANALYZER-DIAG (env-gated, LRSC_DEBUG): commit-stall detector state
+        s._diag_cycle = 0
+        s._diag_last_cmt = -1
+        s._diag_stall = 0
 
         # ------------------------------------------------------------------
         # Next variables (s._next_* — written by @update_once)
@@ -778,6 +782,7 @@ class CommitCL(Component):
                         s._next_trap_count[tid] = s._state_trap_count[tid] - 1
 
             squash_active = [False] * s._cfg_max_threads
+            squash_src_txt = [""] * s._cfg_max_threads
 
             for tid in range(s._cfg_max_threads):
                 if squash_active[tid]:
@@ -785,6 +790,7 @@ class CommitCL(Component):
 
                 # trapSquash (Spec Section 3.6)
                 if s._state_trap_squash[tid]:
+                    squash_src_txt[tid] = "trap"
                     s._next_trap_squash[tid] = False
                     s._next_trap_pending[tid] = False
                     # Bug Fix M4 (ADR 0005 §1): clear all trap-related state
@@ -835,6 +841,7 @@ class CommitCL(Component):
                     s._state_commit_status[tid]
                     == CommitStatus.SquashAfterPending
                 ):
+                    squash_src_txt[tid] = "squashAfter"
                     sq_seqnum = s._state_squash_after_seqnum[tid]
                     commit_squash_seqnum[tid] = sq_seqnum
                     commit_new_status[tid] = CommitStatus.ROBSquashing
@@ -885,6 +892,7 @@ class CommitCL(Component):
                         and s._state_commit_status[tid]
                         != CommitStatus.TrapPending
                     ):
+                        squash_src_txt[tid] = "iew"
                         # Validate age against ROB-owned youngest seqnum
                         # (ADR 0001)
                         rob_youngest = (
@@ -1051,6 +1059,65 @@ class CommitCL(Component):
                     squash_rob_req = True
                     squash_rob_tid = tid
                     squash_rob_seqnum = commit_squash_seqnum[tid]
+                    if os.environ.get("DF_TRACE_P175"):
+                        s._diag_cycle = getattr(s, "_diag_cycle", 0) + 1
+                        _inc = "?"
+                        if s._pending_iew is not None:
+                            _inc = (
+                                "Y"
+                                if s._pending_iew.ic_include_squash_inst[tid]
+                                else "N"
+                            )
+                        _pcs = (
+                            f"pc=0x{s._next_bc_commit_pc[tid]:x}"
+                            if s._next_bc_commit_pc[tid] is not None
+                            else "pc=None"
+                        )
+                        _trap_sq = s._state_trap_squash[tid]
+                        _iew_sq = (
+                            s._pending_iew.ic_squash[tid]
+                            if s._pending_iew is not None
+                            else False
+                        )
+                        _iew_sn = (
+                            s._pending_iew.ic_squash_seqnum[tid]
+                            if s._pending_iew is not None
+                            else -1
+                        )
+                        _hdr_sn = (
+                            rob_resp.rob_head_inst.robhi_seqnum
+                            if rob_resp is not None and rob_resp.rob_head_valid
+                            else -1
+                        )
+                        _trap_pc = (
+                            f"0x{s._state_trap_pc[tid]:x}"
+                            if s._state_trap_pc[tid] is not None
+                            else "None"
+                        )
+                        # Capture the IEW squash details BEFORE _pending_iew is
+                        # cleared (line ~1020). The print runs after the IEW
+                        # block, so copy them now.
+                        _mis = ""
+                        if s._pending_iew is not None:
+                            _mpr = s._pending_iew.ic_mispredict_inst
+                            if _mpr:
+                                _mis = (
+                                    f"misp_sn={_mpr[0].ic_misp_inst_seqnum} "
+                                    f"misp_pc=0x{_mpr[0].ic_misp_inst_pc:x}"
+                                )
+                            else:
+                                _mis = "misp=None(MEM_VIOL?)"
+                        print(
+                            f"[CMT_SQUASH] cyc={s._diag_cycle} tid={tid} sq={commit_squash_seqnum[tid]} "
+                            f"src={squash_src_txt[tid]} inc={_inc} {_pcs} "
+                            f"trap_sq={_trap_sq} trap_pc={_trap_pc} "
+                            f"iew_sq={_iew_sq} iew_sn={_iew_sn} {_mis} "
+                            f"rob_head_sn={_hdr_sn} "
+                            f"last_cmt={s._state_last_committed_seqnum[tid]} "
+                            f"status={s._next_commit_status[tid]} "
+                            f"rob_squash_done={rob_resp.rob_squash_done[tid] if rob_resp is not None else None}",
+                            flush=True,
+                        )
                     break
 
             if not all_squashing and rob_resp is not None:
@@ -1361,6 +1428,16 @@ class CommitCL(Component):
                                 )
                             if (
                                 rob_req.rob_retire_count == 0
+                                # Revision 6 (2026-08-29, rv64ua lrsc):
+                                # canonical non-spec release gate restored —
+                                # the 08-29 barrier-query replacement
+                                # (non_spec_store_at_wb_head /
+                                # non_spec_load_older_stores_drained and its
+                                # 4-file wiring) is deleted. The non-spec
+                                # head (an un-executed SC) is released by the
+                                # canonical (A)+(B) semantics; its SQ
+                                # writeback (canWB set at the release) then
+                                # completes it at the write ack.
                                 and not iew_has_stores[selected_tid]
                             ):
                                 s._next_bc_non_spec_seqnum[selected_tid] = (
@@ -1372,6 +1449,13 @@ class CommitCL(Component):
                                     s.nonSpecInstReady.rdy.method is not None
                                     and s.nonSpecInstReady.rdy()
                                 ):
+                                    if os.environ.get("LRSC_DEBUG"):
+                                        print(
+                                            f"[CMT_NSREL] cyc={getattr(s, '_diag_cycle', 0)} "
+                                            f"seq={head.robhi_seqnum} pc=0x{head.robhi_pc:x} "
+                                            f"is_store={head.robhi_is_store}",
+                                            flush=True,
+                                        )
                                     s.nonSpecInstReady(head.robhi_seqnum)
                                 # Strictly-ordered load handling (Spec 3.5)
                                 # COMMIT-S1: use dedicated robhi_strictly_ordered
@@ -1632,6 +1716,14 @@ class CommitCL(Component):
                                                 f"[CMT_FREE] P180 commit-freed old_phys={old_phys.flat_index} new_reg={new_reg.flat_index} seqnum={head.robhi_seqnum}",
                                                 flush=True,
                                             )
+                                        if (
+                                            old_phys.flat_index == 175
+                                            and os.environ.get("DF_TRACE_P175")
+                                        ):
+                                            print(
+                                                f"[CMT_FREE] P175 commit-freed old_phys={old_phys.flat_index} new_reg={new_reg.flat_index} seqnum={head.robhi_seqnum}",
+                                                flush=True,
+                                            )
                                         if os.environ.get(
                                             "BGE_DEBUG"
                                         ) and old_phys.flat_index in (
@@ -1879,6 +1971,55 @@ class CommitCL(Component):
                             seqnum=rob_req.rob_clear_can_commit_seqnum,
                         )
                     )
+
+            # ANALYZER-DIAG (env-gated, LRSC_DEBUG): commit-stall detector.
+            # Prints ROB head + non-spec release gate results once the
+            # committed seqnum stops advancing. Diagnostic only — no state.
+            if os.environ.get("LRSC_DEBUG"):
+                s._diag_cycle = getattr(s, "_diag_cycle", 0) + 1
+                _lcs = s._state_last_committed_seqnum[0]
+                if _lcs != getattr(s, "_diag_last_cmt", -1):
+                    s._diag_last_cmt = _lcs
+                    s._diag_stall = 0
+                else:
+                    s._diag_stall = getattr(s, "_diag_stall", 0) + 1
+                if s._diag_stall > 2000 and (s._diag_cycle % 500) == 0:
+                    _tid = s._state_selected_thread
+                    _hv = (
+                        rob_resp is not None
+                        and rob_resp.rob_head_valid_per_thread[_tid]
+                    )
+                    _h = (
+                        rob_resp.rob_head_inst
+                        if rob_resp is not None
+                        else None
+                    )
+                    # Revision 6: the 08-29 barrier queries are deleted —
+                    # report the restored canonical gate instead.
+                    _gs = _gl = (
+                        rob_req.rob_retire_count == 0
+                        and not iew_has_stores[_tid]
+                    )
+                    print(
+                        f"[CMT_STALL] cyc={s._diag_cycle} last_cmt={_lcs} "
+                        f"sel={_tid} status="
+                        f"{s._next_commit_status[_tid]} "
+                        f"head_valid={_hv} iew_stores="
+                        f"{iew_has_stores[_tid]} "
+                        f"rob_free={rob_resp.rob_free_entries_per_thread[_tid] if rob_resp is not None else '?'} "
+                        f"retire_cnt={rob_req.rob_retire_count}",
+                        flush=True,
+                    )
+                    if _hv:
+                        print(
+                            f"[CMT_STALL] head seq={_h.robhi_seqnum} "
+                            f"pc=0x{_h.robhi_pc:x} exec={_h.robhi_executed} "
+                            f"st={_h.robhi_status} is_store={_h.robhi_is_store} "
+                            f"strict={getattr(_h, 'robhi_strictly_ordered', '?')} "
+                            f"fault={_h.robhi_fault.fault_valid} "
+                            f"gate_wbhead={_gs} gate_ldrained={_gl}",
+                            flush=True,
+                        )
 
             # --------------------------------------------------------------
             # 6. FIP drain to FreeList (Spec Section 3.10)

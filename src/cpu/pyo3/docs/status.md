@@ -6,34 +6,25 @@
 
 ---
 
-Last updated: 2026-08-29 (session: ziccid fix chain MERGED+VERIFIED; lrsc deferred — multi-layer LR/SC bug)
+Last updated: 2026-08-31 (session: lrsc SC violation-scan fix MERGED+VERIFIED; lrsc COMPLETE)
 
 ## Current Focus
-**`rv64uziccid-v-ziccid` fix chain MERGED + VERIFIED on canonical (2026-08-29).**
-The ziccid failure was a stack of four bugs, all fixed (plan-set
-`2026-08-27-plan-set-vv-lrsc-ziccid.md`): Bug A (fetch never redirected to a
-correctly-predicted-taken exit target) → Bug B (the `_redirected` post-loop
-commit guard) → v3/v3.1 (icache `txn_id=idx` + Discarded-drain + new-chain
-squash) → round-4 (SM 2nd peek port + FTQ-peek-driven I-cache request, deleting
-the linear prefetch). Verified on canonical: `rv64ui-v-add` PASS @37599,
-`rv64uziccid-p-ziccid` PASS @7517, `rv64ui-v-fence_i`/`rv64ui-p-fence_i`/
-`rv64ui-v-simple` PASS, branch-heavy `-p-` spot-check all PASS, SM+FTQ block
-tests 158 PASS. **RESIDUAL:** `rv64uziccid-v-ziccid` (det=0+1) still TIMEOUT —
-livelocks in the Sv39 `handle_fault` store-loop due to the ADR 0011
-flush-on-every-committed-store policy (a separate follow-on, documented below).
-
-**`rv64ua-*-lrsc` DEFERRED (2026-08-29) — a multi-layer LR/SC bug, OPEN.** After
-extensive analysis, lrsc is NOT a single forwarding race: canonical `-p-` FAIL
-exit=11 (test_5, the burst-LR stale-read under the new fetch) and `-v-` FAIL
-exit=7 (test_3, SC-after-failed-SC). The fix requires the SC to translate +
-reach `executed` (its `non_spec` FSM gate), which surfaces a latent squash-walk
-**phys-reg double-free** (the squash-walk FIP free classifies by seqnum, not the
-ROB's `is_squashed`/`squash_seq`; a FIP-full + superseding-squash race can free
-a live reg twice). Both are confirmed mechanisms; neither is fixed yet. See
-"Open Issues / TODOs" for the full diagnosis. The verified ziccid chain was
-merged and lrsc deferred to a focused follow-on.
-
-**`-v-` (Sv39 VM) suite: cpred (gshare) checkpoint leak FIXED — analysis→grill→implement→merge→verify COMPLETE.** All three analyzers (rv64ui-v-add ALU, rv64uf-v-fadd FP, rv64ua-v-amoxor_d AMO) confirmed the SAME root cause and REFUTED the prior "page-table walk traffic overflows the 64-entry pool" attribution: the failing SM is the gshare conditional-predictor CHECKPOINT SM (`bpu.cpred.chkpt`, depth=64). It leaks because (a) every BTB-hit conditional predict allocates a checkpoint row (ADR-0014), (b) the ADR-0016 end-of-block gate starves the commit-walk's `chkpt_release_head`, and the `-v-` VM-bootstrap loop (mid-block branch, deferred ADR-0015) mispredicts every iteration so its committed anchor rows are never released (`squash_to` keeps anchors), and (c) `_predict` honored only `hist_is_full()`, not the checkpoint SM's rdy, so `chkpt_alloc` raised fatally (schedule-dependence). Authorized mechanism (plan-set `2026-08-25-plan-set-vv-suite-cpred-leak.md`), implemented in `bpred_unit_cl.py`: **Part 1** mark the corrected mid-block mispredict as an implicit end-of-block (`endBlocked`) so its own hist+checkpoint rows release via the normal ADR-0016 commit-walk; **Part 2** fold cpred/RAS/iPred checkpoint fullness into `_predict`'s `bpu_hist_full` gate so a full checkpoint backpressures instead of raising. MERGED + VERIFIED on canonical (sub-agent): 4 targets PASS exit=1, regressions PASS (si-p-dirty CRITICAL), block tests green. NOTE: a few `-v-` tests need >60000 cycles to finish (rv64uf-v-fadd=60582, rv64uc-v-rvc=70584) — cap/per-test override decision pending; the bpred mid-block throughput gap remains a separate perf TODO.
+**lrsc fix chain COMPLETE (Revisions 6a/6b/6c/6i/6j + **Revision 7**)
+MERGED + VERIFIED on canonical (2026-08-31, staged — NOT committed).**
+Revision 7 (2026-08-31): the store-on-load violation scan now fires at the
+**TLB response** (in `up_process_insert`, when `eff_addr_valid` is set) instead
+of in `up_once_store_translated` (which required `fsm=='translated'`). SCs on
+the ADR 0030 direct-EA path went `idle→executed` (via `non_spec_release`)
+without ever passing `translated`, so their violation scan NEVER ran — a
+younger speculative LR read stale D-Cache, committed, and was never squashed
+(the load-may-execute-speculatively-but-must-be-squashed backstop was
+missing). **This fixes BOTH remaining lrsc failures** — `rv64ua-p-lrsc`
+(data-value bug) AND `rv64ua-v-lrsc` (Sv39-stage stall) share the same root
+cause. Verified on canonical: `rv64ua-p-lrsc` PASS exit=1 @54572 (foo=1024);
+`rv64ua-v-lrsc` PASS exit=1 (det=0+1 @121301); AMO spot-check 3/3; add/addw
+3/3; SQStore 117 + LQCore 118 block tests PASS. **rv64ua-p/v-lrsc now both
+PASS — no lrsc follow-ups remain.** Full narrative in `session_log.md`;
+plan-set `2026-08-27-plan-set-vv-lrsc-ziccid.md`.
 
 ## Test Status
 
@@ -49,7 +40,7 @@ standard; `det=0` is `id()`-based/path-dependent (Trap #19).
 | rv64ui-p-* (54) | **54/54 PASS** | auipc + rvc regressions fixed (`5e47c902e6`); fence_i/ld_st re-verified. |
 | rv64um-p-* (13) | **13/13 PASS** | |
 | rv64uc-p-* (1) | **1/1 PASS** | rvc PASS@1141. |
-| rv64ua-p-* (19) | **19/19 PASS @60K** | lrsc sole 20K-cap known-slow (PASSes @60K, 191s). |
+| rv64ua-p-* (19) | **19/19 PASS** | **lrsc PASS exit=1 @54572 (Revision 7 — SC violation scan fires at TLB response, fixing the direct-EA path). lrsc COMPLETE.** |
 | rv64uf-p-* (11) | **11/11 PASS** | FP feature COMPLETE. |
 | rv64ud-p-* (12) | **12/12 PASS** | FP feature COMPLETE. |
 | rv64uz-p-* (63) | **63/63 PASS** | Z-suite COMPLETE (`9b9ca838c3`); zba/zbb/zbc/zbkb/zbkx/zbs/uzfh/uzicond/uziccid. |
@@ -61,7 +52,7 @@ standard; `det=0` is `id()`-based/path-dependent (Trap #19).
 | rv64ui-v-* (54) | **53/54 PASS** | add/addw det=0 TIMEOUT fixed (decode taken-flag + type/uncond threading, ADR-0015 addendum). **ld_st TIMEOUT@120K → PASS@97129 (raised cap)** — SV39 mem-loop slow tail, not a bug. |
 | rv64um-v-* (13) | **13/13 PASS** | M-suite under VM. |
 | rv64uc-v-* (1) | **1/1 PASS** | rvc-v PASS exit=1 @70584 (needs >60K). |
-| rv64ua-v-* (19) | **18/19 PASS** | **lrsc FAIL exit=7 (det=0 @40860 AND det=1 @42470)** — LR/SC under VM wrong exit. GENUINE BUG (open). amoxor_d PASS exit=1 @43795. |
+| rv64ua-v-* (19) | **19/19 PASS** | **lrsc PASS exit=1 (det=0+1 @121301, Revision 7 — the Sv39-stage stall was the same direct-EA SC violation-scan gap). lrsc COMPLETE.** amoxor_d PASS exit=1 @43795. |
 | rv64uf-v-* (11) | **11/11 PASS** | fadd@56446, **fcvt_w PASS@84876 (raised cap)**. |
 | rv64ud-v-* (12) | **12/12 PASS** | **fcvt_w PASS@85216 (raised cap)**. |
 | rv64uz*-v-* (63) | **62/63 PASS** | **uziccid-v-ziccid TIMEOUT>200K (det=0) / FAIL exit=0x0FFFFFFF (det=1 @42953)** — loops under VM. GENUINE BUG (open). uzfh-v-fcvt_w PASS@84876. |
@@ -83,6 +74,10 @@ PASS; 1 FAIL (lrsc) + 1 TIMEOUT (ziccid) — both genuine VM bugs, see Current F
 ### Block-level unit tests (canonical, PYMTL3_SEED=0)
 
 **All PASS across 30 dirs (re-verified 2026-08-25): 2284 passed, 0 failed.**
+**lrsc-merge re-verify (2026-08-30):** touched blocks all green —
+ROB 59 / Rename 84 / Commit 65 / SQStore 117 / LQCore 118 / WriteBack 89 = 532
+passed (SQStore incl. the 6b `clear_youngest_pointer` mock + Rev-6 release-only
+tests; ROB incl. the 3 walk tests).
 The 4 previously-failing tests are fixed:
 - FUPool `test_end_to_end_fadds_through_fupool` — stale test updated
   (stamp `mstatus_fs=DIRTY` per ReadOperandBaseCL Execute-time capture)
@@ -140,7 +135,7 @@ state.
 
 | Copy | Holds | What's in it |
 |------|-------|--------------|
-| `sa-vv-lrsc-pymtl3` | **the FULL in-progress lrsc mechanism stack (NOT merged, NOT committed)** | `sq_store_cl.py` (240 diff): Plan-1 SC CAM-exclusion + SC-fail `store_complete_notify` + the SC-release/writeback gates; `lq_core_cl.py` (160): the `youngest_older_store_sq_idx` pointer-gate (LQ holds the load until the youngest older store commits); `commit_cl.py` (106): the `non_spec_store_at_wb_head` query + the SC-at-WB-head release gate. This is the deferred lrsc work — reference for the follow-on, deadlocks/fails lrsc in its current state. |
+| `sa-vv-lrsc-pymtl3` | **MERGED into canonical (2026-08-31, staged)** | The full lrsc mechanism stack (6a/6b/6c/6i/6j + **Revision 7**) is MERGED + VERIFIED in canonical `pymtl3/o3/`. The copy matches the merged canonical source (used for the merge; may be deleted after the commit). Full history: plan-set `2026-08-27-plan-set-vv-lrsc-ziccid.md` + `session_log.md` (2026-08-30 + 2026-08-31 entries). |
 
 **Merge discipline:** sub-agents work only in copies; canonical is edited only
 by the main agent after a verified merge. Copies are deleted after a problem's
@@ -148,17 +143,25 @@ fix is verified+merged.
 
 ## Open Issues / TODOs
 
-- **[OPEN] — rv64ua-p/v-lrsc multi-layer LR/SC bug (2026-08-29):** canonical
-  `-p-` FAIL exit=11 (test_5 atomic-counter, the burst-LR stale-read under the
-  new fetch) + `-v-` FAIL exit=7 (test_3 SC-after-failed-SC). Diagnosis: the
-  new fetch dispatches the SC-success loop's LRs in a tight burst that pass the
-  untranslated SCs (CAM skips `!eff_addr_valid`). Fix needs the SC to translate
-  + reach `executed` (its `non_spec` FSM gate is the real blocker, NOT the IQ —
-  pyisa sets IsSC not IsNonSpeculative), which surfaces a **latent squash-walk
-  phys-reg double-free** (the FIP free classifies by seqnum, not the ROB's
-  `is_squashed`/`squash_seq`; ROB-status-gated classification is the confirmed
-  hardening). Both mechanisms confirmed, neither fixed. Deferred to a focused
-  follow-on.
+- **[TODO, perf/HW-realism] — ADR 0029 aq/rl dispatch bar-scan (2026-08-29):**
+  `is_load_barred`/`is_store_barred` (lsq_parent_cl.py:1017-1057, consumed at
+  the LSQ dispatch `:1587`/`:1753`) enforce aq/rl/fence ordering by FULL-array
+  polling per pending dispatch slot (valid ∧ older-seqnum ∧ flag ∧ ¬completed),
+  and a barred op occupies the SINGLE pending insert slot
+  (`pending_insert_load`/`pending_insert_store`), backpressuring all younger
+  same-type ops at the FU→LSQ handoff. Functionally correct, but too costly and
+  not HW-realizable as-is (unbounded-scan CAM per slot per cycle). Optimization
+  TODO (e.g. completion-count/vector mechanism). No current test failure.
+- **[FIXED] — rv64ua-p-lrsc SC data-value bug + rv64ua-v-lrsc Sv39 stall
+  (2026-08-31, Revision 7):** both were the SAME root cause — SCs on the
+  ADR 0030 direct-EA path went `idle→executed` (via `non_spec_release`) without
+  passing `fsm=='translated'`, so their store-on-load violation scan
+  (`up_once_store_translated`, gated on `fsm=='translated'`) NEVER ran. A
+  younger speculative LR read stale D-Cache, committed, and was never squashed.
+  Fix: the violation scan now fires at the **TLB response** (in
+  `up_process_insert`, when `eff_addr_valid` is set), covering both the
+  `idle→translated` and direct-EA `idle→executed` paths. `rv64ua-p-lrsc` PASS
+  exit=1 @54572 (foo=1024); `rv64ua-v-lrsc` PASS exit=1 (det=0+1 @121301).
 - **[OPEN] — rv64uziccid-v-ziccid residual TIMEOUT (2026-08-29):** after the
   fetch+icache fix chain, ziccid-v still livelocks at the Sv39 `handle_fault`
   store-loop (kernel VA `0xffffffffffe0246c`). The ADR 0011 flush fires on
@@ -174,8 +177,6 @@ fix is verified+merged.
   parent wired `//=` to FUPool's getUnit. Not exercised by any ISA test.
 - **[OPEN] — fence_i ADR-0016 hist over-hold leak (2-A):** per-row free
   predicate = design change (spec-gap). Separate grill before implement.
-- **[FIXED] — add/addw det=0 TIMEOUT (2026-08-27):** rv64ui-v-add/-w TIMEOUT@80K under det=0. Root cause: Case-2 uncond resteer carried `bpu_squash_taken=False` (no `or is_uncond` on Case-2). Fix: unified `or is_uncond` to ALL decode-origin squashes + threaded `branch_type`/`is_uncond` from rename→ROB→commit→BAC on both decode-origin and commit-origin corrective paths. Verified add@34649, addw@32831 det=0, guard set 4/4 PASS. ADR-0015 addendum.
-- **[FIXED] — `-p-` full re-sweep (2026-08-27):** 204/204 PASS — 0 FAIL / 0 TIMEOUT / 0 ERROR on current HEAD (includes add/addw fix + ADR docs).
 - **[OPEN] — Mid-block-branch bpred gap (2026-08-16):** mid-block branches
   that are never FT-exits get no hist placeholder and stay mispredicted →
   rv64ui-v-add needs ~38K cyc. User: "normally there should NOT be a mid-block

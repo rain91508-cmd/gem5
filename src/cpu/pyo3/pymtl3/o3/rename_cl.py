@@ -985,6 +985,13 @@ class RenameCL(Component):
                                 f"[FIP_PUSH] P180 pushed to FIP entry_seqnum={entry_seqnum} arch_reg={arch_reg} squash_sq={squash_seqnum} ckpt_sq={ckpt_seqnum}",
                                 flush=True,
                             )
+                        if new_phys.flat_index == 175 and os.environ.get(
+                            "DF_TRACE_P175"
+                        ):
+                            print(
+                                f"[FIP_PUSH] P175 pushed to FIP entry_seqnum={entry_seqnum} arch_reg={arch_reg} squash_sq={squash_seqnum} ckpt_sq={ckpt_seqnum}",
+                                flush=True,
+                            )
                         if os.environ.get(
                             "BGE_DEBUG"
                         ) and new_phys.flat_index in (
@@ -1027,6 +1034,17 @@ class RenameCL(Component):
             # (Spec Section 1.8, ADR 0002). Phase 3 is FIP-limited;
             # Phase 2 is NOT FIP-limited (ADR 0005). Only call when
             # there are valid Phase 3 entries (allocated_new=True).
+            if os.environ.get("TRACE_D2R") and has_fip_write:
+                _fip_sns = [
+                    walk.rob_squash_walk_seqnum[si]
+                    for si in range(s._cfg_squash_width)
+                    if walk.rob_squash_walk_valid[si]
+                ]
+                print(
+                    f"[REN_FIP] squash_sq={squash_seqnum} "
+                    f"phase3_sns={_fip_sns} has_fip={has_fip_write}",
+                    flush=True,
+                )
             fip_full = False
             if (
                 has_fip_write
@@ -1399,6 +1417,18 @@ class RenameCL(Component):
             s._pending_decode_valid = False
 
             if decode_req is not None:
+                if os.environ.get("TRACE_D2R"):
+                    _dr_sns = [
+                        getattr(i, "dr_inst_seqnum", -1)
+                        for i in decode_req.dr_insts[: decode_req.dr_size]
+                        if i is not None
+                    ]
+                    print(
+                        f"[REN_DECREQ] sns={_dr_sns} "
+                        f"bc_squash={[bool(bc.bc_rename_squash[t]) for t in range(s._cfg_max_threads)] if bc is not None else 'nobc'} "
+                        f"status={[int(s._state_rename_status[t]) for t in range(s._cfg_max_threads)]}",
+                        flush=True,
+                    )
                 for i in range(s._cfg_rename_width):
                     if i >= decode_req.dr_size:
                         break
@@ -1427,6 +1457,16 @@ class RenameCL(Component):
                                 _skid_push(tid, inst)
                             else:
                                 _insts_push(tid, inst)
+                            if (
+                                os.environ.get("TRACE_D2R")
+                                and getattr(inst, "dr_inst_seqnum", 0) >= 2580
+                            ):
+                                print(
+                                    f"[REN_CAP] sn={getattr(inst, 'dr_inst_seqnum', -1)} "
+                                    f"status={int(s._state_rename_status[tid])} "
+                                    f"to_skid={s._state_rename_status[tid] in (RenameStatus.Blocked, RenameStatus.Unblocking, RenameStatus.SerializeStall)}",
+                                    flush=True,
+                                )
 
             # --------------------------------------------------------------
             # Phase 4: FSM state transitions and rename loop
@@ -1574,6 +1614,31 @@ class RenameCL(Component):
 
                 # --- Rename loop (Spec Section 3.2) ---
 
+                if (
+                    os.environ.get("TRACE_D2R")
+                    and tid == 0
+                    and status
+                    in (
+                        RenameStatus.Unblocking,
+                        RenameStatus.Running,
+                        RenameStatus.Idle,
+                    )
+                ):
+                    _inst_sns = []
+                    for _qi in range(min(_insts_count(tid), 12)):
+                        _ii = _queue_peek("insts", tid, _qi)
+                        if _ii is not None:
+                            _inst_sns.append(
+                                getattr(_ii, "dr_inst_seqnum", -1)
+                            )
+                    print(
+                        f"[REN_LOOP] status={int(status)} source={source} "
+                        f"insts={_insts_count(tid)} skid={_skid_count(tid)} "
+                        f"insts_sns={_inst_sns} "
+                        f"free_rob={free_rob[tid]} free_iq={free_iq[tid]}",
+                        flush=True,
+                    )
+
                 # M0: dispatch rdy pre-check. If dispatch (rename_to_iew)
                 # cannot accept the batch, skip the entire rename logic —
                 # do NOT call rob_insert, do NOT pop from queue. Otherwise
@@ -1650,6 +1715,7 @@ class RenameCL(Component):
 
                 # ROB / IQ capacity check (Spec Section 3.2)
                 min_free = min(free_rob[tid], free_iq[tid])
+
                 if min_free <= 0:
                     s._next_bc_rename_block[tid] = True
                     if status in (RenameStatus.Running, RenameStatus.Idle):
@@ -1684,6 +1750,21 @@ class RenameCL(Component):
                     ri_inst = _convert_to_rename_inst(inst)
 
                     # Per-instruction LQ/SQ check (Spec Section 3.2)
+                    if (
+                        os.environ.get("TRACE_D2R")
+                        and tid == 0
+                        and (
+                            (ri_inst.ri_inst_is_load and free_lq[tid] <= 0)
+                            or (ri_inst.ri_inst_is_store and free_sq[tid] <= 0)
+                        )
+                    ):
+                        print(
+                            f"[REN_LSQ_BREAK] sn={ri_inst.ri_inst_seqnum} "
+                            f"load={ri_inst.ri_inst_is_load} store={ri_inst.ri_inst_is_store} "
+                            f"free_lq={free_lq[tid]} free_sq={free_sq[tid]} "
+                            f"status={int(status)} source={source}",
+                            flush=True,
+                        )
                     if ri_inst.ri_inst_is_load and free_lq[tid] <= 0:
                         break
                     if ri_inst.ri_inst_is_store and free_sq[tid] <= 0:
@@ -1731,6 +1812,13 @@ class RenameCL(Component):
                             # mispredict, the CAM lookup would find a stale
                             # checkpoint with wrong reg mappings.
                             ckpt_save_pending_stall = True
+                            if os.environ.get("TRACE_D2R") and tid == 0:
+                                print(
+                                    f"[REN_CKPT_STALL] sn={ri_inst.ri_inst_seqnum} "
+                                    f"ckpt_save_pending={s._state_ckpt_save_pending[tid]} "
+                                    f"needs_ckpt={needs_ckpt} op={op_class}",
+                                    flush=True,
+                                )
                             break
                         # Only trigger once per cycle. Collect the trigger
                         # instruction in the SAME cycle as the checkpoint_save
@@ -1881,6 +1969,16 @@ class RenameCL(Component):
 
                 if not all_valid:
                     # FreeList empty for some class (Spec Section 3.2)
+                    if os.environ.get("TRACE_D2R") and tid == 0:
+                        _bad_sns = []
+                        for _bv_i in range(num_renamed):
+                            _bv_ri = collected[_bv_i][1]
+                            _bad_sns.append(_bv_ri.ri_inst_seqnum)
+                        print(
+                            f"[REN_FREELIST_EMPTY] sns={_bad_sns} "
+                            f"free_rob={free_rob[tid]} free_iq={free_iq[tid]}",
+                            flush=True,
+                        )
                     s._next_bc_rename_block[tid] = True
                     if status in (RenameStatus.Running, RenameStatus.Idle):
                         s._next_rename_status[tid] = RenameStatus.Blocked
@@ -2045,7 +2143,17 @@ class RenameCL(Component):
                     )
                     rob_insert_req.rob_insert_set_can_commit[inst_idx] = (
                         ri_inst.ri_inst_is_nop
-                        or ri_inst.ri_inst_is_store_conditional
+                        # Revision 6c (2026-08-29, IN-SPEC, USER-approved):
+                        # an SC's ROB completion (can_commit) is set ONLY by
+                        # its SQ writeback ack (the round-6 invariant) — NOT
+                        # at dispatch.  Removing is_store_conditional here lets
+                        # the SC reach the ROB head as an un-executed
+                        # status==0 head and enter the canonical non-spec
+                        # release path (release → SQ write → ack → can_commit).
+                        # The SC's FU-result path (6a-2: is_sc and
+                        # dest_count==0) skips can_commit; the ack path (6a-1)
+                        # sets it.  (is_store_conditional still drives
+                        # serialize_after at line ~1773 — untouched.)
                         or ri_inst.ri_inst_is_barrier
                         or ri_inst.ri_inst_is_non_speculative
                     )

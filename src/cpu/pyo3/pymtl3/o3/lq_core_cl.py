@@ -193,6 +193,17 @@ class LQCoreCL(Component):
                     # by forward_query (which was an R15 violation and created
                     # constraint Cycle C).
                     "waiting_sq_idx": -1,
+                    # Revision 6b (2026-08-29, USER-DIRECTED): SQ index of the
+                    # YOUNGEST store before this load at dispatch (the SQ tail
+                    # at dispatch), or INVALID (-1) if no older store exists.
+                    # Set at insert_load. A load may NOT commit (pop from the
+                    # LQ head) while this pointer != INVALID — the load's LQ
+                    # entry is retained until the youngest older store has
+                    # TRANSLATED (its translate-time violation scan ran), so
+                    # the scan can still find the load. Cleared to INVALID by
+                    # SQStoreCL's clear-on-translate (clear_youngest_pointer)
+                    # when the store completes translation.
+                    "youngest_older_store_sq_idx": -1,
                     # C3: TLBI stale re-translation (Spec §3.8, §3.9,
                     # LQCoreCL_SubBlock_Spec.md §1.10-§1.12, §3.8, §3.9).
                     # has_stale_translation is set by tlbi_inv @update_ff on
@@ -448,6 +459,7 @@ class LQCoreCL(Component):
         s.state_violator_load_pc = [0] * s.cfg_max_threads
 
         # Pending requests (Layer 1)
+        s._diag_cycle = 0  # ANALYZER-DIAG (env-gated cycle counter)
         s.pending_insert = False
         s.pending_insert_lq_idx = (
             0  # ADR 0024 D1: passed in from parent (dispatch-time alloc)
@@ -474,6 +486,19 @@ class LQCoreCL(Component):
         s.pending_insert_predicted_producer_sq_idx = 0  # ADR 0024 D5
         s.pending_insert_predicted_producer_seq = 0  # ADR 0024 D5
         s.pending_insert_force_virt = False  # Hypervisor: hlv/hsv
+        # Revision 6b (2026-08-29): youngest older store sq_idx carried
+        # through the insert ifc (set at dispatch by the parent, applied in
+        # up_process).  INVALID (-1) when no older store exists.
+        s.pending_insert_youngest_older_store_sq_idx = -1
+        # Revision 6b (2026-08-29): clear_youngest_pointer pending buffer.
+        # SQStoreCL fires clear_youngest_pointer(sq_idx) when a store
+        # completes TRANSLATION (eff_addr_valid=True / fsm='translated' —
+        # its violation scan has run); LQCoreCL scans the LQ and resets
+        # every load's youngest_older_store_sq_idx matching sq_idx to
+        # INVALID, releasing the load's commit gate.  Multi-slot buffer
+        # (R24): multiple stores can translate in one cycle.
+        s.pending_clear_youngest_sq_idx = [-1] * s.cfg_sq_size
+        s.pending_clear_youngest_count = 0
         # P1 class F/G: set_execute_fields — execute-load vaddr + mem-IQ
         # identity + split.  Multi-slot buffer (up to cfg_load_ports loads
         # issue per cycle).  Applied in up_process.
@@ -728,6 +753,8 @@ class LQCoreCL(Component):
                 predicted_producer_sq_idx=0,  # ADR 0024 D5 REVERSAL
                 predicted_producer_seq=0,  # ADR 0024 D5 REVERSAL
                 force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
+                # Revision 6b: youngest older store sq_idx (set at dispatch).
+                youngest_older_store_sq_idx=-1,
             ):
                 s.pending_insert = True
                 s.pending_insert_lq_idx = lq_idx  # ADR 0024 D1
@@ -753,6 +780,9 @@ class LQCoreCL(Component):
                     predicted_producer_seq
                 )
                 s.pending_insert_force_virt = force_virt  # Hypervisor
+                s.pending_insert_youngest_older_store_sq_idx = (
+                    youngest_older_store_sq_idx
+                )
                 s.pending_insert_processed = False
 
             return method
@@ -1040,6 +1070,29 @@ class LQCoreCL(Component):
             method=_store_complete_notify_method(), rdy=lambda: True
         )
 
+        # Layer 1: clear_youngest_pointer CalleeIfcCL (Revision 6b,
+        # USER-DIRECTED 2026-08-29).  Called by SQStoreCL when a store
+        # completes TRANSLATION (eff_addr_valid=True / fsm='translated' —
+        # its translate-time violation scan has run).  Buffers the
+        # translating store's sq_idx; up_process scans the LQ and resets
+        # every load's youngest_older_store_sq_idx that matches to INVALID
+        # (-1), releasing the load's commit gate (load retained until the
+        # younger-older-store translate scan can find it).
+        def _clear_youngest_pointer_method():
+            def method(sq_idx=-1):
+                if sq_idx < 0 or sq_idx >= s.cfg_sq_size:
+                    return
+                # R24: pre-allocated array + count (no .append).
+                c = s.pending_clear_youngest_count
+                s.pending_clear_youngest_sq_idx[c] = sq_idx
+                s.pending_clear_youngest_count = c + 1
+
+            return method
+
+        s.clear_youngest_pointer = CalleeIfcCL(
+            method=_clear_youngest_pointer_method(), rdy=lambda: True
+        )
+
         # Layer 1: dependents_update CalleeIfcCL (Spec §1.13, §3.6, ADR 0024 D3)
         # Called by SQStoreCL when an SQ entry reaches fsm='executed' (data +
         # PA valid). Carries (sq_idx, dependents_bv) where dependents_bv is a
@@ -1304,6 +1357,11 @@ class LQCoreCL(Component):
                     s.pending_insert_predicted_producer_seq
                 )
                 entry["force_virt"] = s.pending_insert_force_virt  # Hypervisor
+                # Revision 6b: youngest older store sq_idx set at dispatch.
+                # Entry-reuse safety: reset on every insert.
+                entry["youngest_older_store_sq_idx"] = (
+                    s.pending_insert_youngest_older_store_sq_idx
+                )
                 s.pending_insert_tail = (
                     s.state_lq_tail[tid] + 1
                 ) % s.cfg_lq_per_thread
@@ -1344,6 +1402,27 @@ class LQCoreCL(Component):
                     else:
                         entry["split"] = None
             s.pending_execute_fields_count = 0
+
+            # Revision 6b: consume clear_youngest_pointer requests — scan the
+            # LQ and reset every load's youngest_older_store_sq_idx that
+            # matches the translating store's sq_idx to INVALID (-1).  The
+            # store has completed translation (its violation scan ran), so
+            # those loads may proceed.  Scans next_lq_A (the same-cycle
+            # working copy) — must run before the commit_loads pop gate.
+            if s.pending_clear_youngest_count > 0:
+                for _cl in range(s.cfg_sq_size):
+                    if _cl >= s.pending_clear_youngest_count:
+                        break
+                    _sq_idx = s.pending_clear_youngest_sq_idx[_cl]
+                    for _lq in range(s.cfg_lq_size):
+                        _le = s.next_lq_A[_lq]
+                        if (
+                            _le.get("valid", False)
+                            and _le.get("youngest_older_store_sq_idx", -1)
+                            == _sq_idx
+                        ):
+                            _le["youngest_older_store_sq_idx"] = -1
+                s.pending_clear_youngest_count = 0
 
             # Process set_phys_addr — DTLB translation completed.  P1 class K:
             # extended to cover the split-frag / fault / fsm / eff_addr_valid
@@ -1615,6 +1694,15 @@ class LQCoreCL(Component):
                             entry["data"] = s.pending_dcache_resp_data
                             entry["completed"] = True
                             entry["fsm"] = "complete"
+                            if os.environ.get("LRSC_DEBUG") and entry.get(
+                                "is_lr"
+                            ):
+                                print(
+                                    f"[LRSC_LR_DC] cyc={getattr(s, '_diag_cycle', 0)} "
+                                    f"lq_idx={lq_idx} seq={entry['seqnum']} pc=0x{entry['pc']:x} "
+                                    f"dc_data=0x{s.pending_dcache_resp_data:x}",
+                                    flush=True,
+                                )
                             # C3: clear stale-translation flag on D-Cache response
                             # (full re-execution complete: DTLB -> D-Cache -> clear,
                             # Spec §3.11).  This is the ONLY site that clears
@@ -1987,6 +2075,18 @@ class LQCoreCL(Component):
                     s.pending_violation_detected = violation_found
                     s.pending_violation_seqnum = violator_seqnum
                     if violation_found:
+                        if os.environ.get("DF_TRACE_P175"):
+                            import os as _os_lq
+
+                            if _os_lq.environ.get("DF_TRACE_P175"):
+                                print(
+                                    f"[LQ_VIOL] store_sn={s.pending_violation_store_seq} "
+                                    f"store_pc=0x{s.pending_violation_store_pc:x} "
+                                    f"store_pa=0x{s.pending_violation_store_pa:x} "
+                                    f"violator_sn={violator_seqnum} "
+                                    f"violator_pc=0x{violator_pc:x}",
+                                    flush=True,
+                                )
                         # Stage sticky state for @update_ff commit (per-thread)
                         s.pending_violation_commit = True
                         s.pending_violation_commit_tid = vtid
@@ -2043,6 +2143,13 @@ class LQCoreCL(Component):
                         entry["stalling_store_seq"] = 0
                         entry["eff_addr_valid"] = True
                         entry["fsm"] = "translated"  # re-trigger Stage B
+                        if os.environ.get("LRSC_DEBUG"):
+                            print(
+                                f"[LRSC_UNSTALL] cyc={getattr(s, '_diag_cycle', 0)} "
+                                f"lq_idx={idx} seq={entry['seqnum']} pc=0x{entry['pc']:x} "
+                                f"notify_seq={notify_seq}",
+                                flush=True,
+                            )
                 s.pending_store_complete_notify = False
                 s.pending_store_complete_notify_seqnum = 0
 
@@ -2090,6 +2197,14 @@ class LQCoreCL(Component):
                             continue
                         if entry["pending_producers"] > 0:
                             entry["pending_producers"] -= 1
+                            if os.environ.get("LRSC_DEBUG"):
+                                print(
+                                    f"[LRSC_UNSTALDEC] cyc={getattr(s, '_diag_cycle', 0)} "
+                                    f"bcast_sq={sq_idx} lq={lq_idx} "
+                                    f"lseq={entry['seqnum']} "
+                                    f"pp_now={entry['pending_producers']}",
+                                    flush=True,
+                                )
                             if entry["pending_producers"] == 0 and entry.get(
                                 "stalled", False
                             ):
@@ -2344,6 +2459,13 @@ class LQCoreCL(Component):
                     entry["data"] = fwd_data
                     entry["completed"] = True
                     entry["fsm"] = "complete"
+                    if os.environ.get("LRSC_DEBUG") and entry.get("is_lr"):
+                        print(
+                            f"[LRSC_LR_FWD] cyc={getattr(s, '_diag_cycle', 0)} "
+                            f"lq_idx={idx} seq={seqnum} pc=0x{entry['pc']:x} "
+                            f"fwd_data=0x{fwd_data:x}",
+                            flush=True,
+                        )
                     # D4-race fix (ADR 0033 §12 Q15): cancel the completing
                     # load's L1/L2 speculation shift entry so its late pop is
                     # silent (see split-merge sites). A forward hit had an L2
@@ -2392,6 +2514,13 @@ class LQCoreCL(Component):
                     entry["stalling_store_seq"] = fwd_stalling_seq
                     entry["eff_addr_valid"] = False
                     entry["fsm"] = "stalled"
+                    if os.environ.get("LRSC_DEBUG"):
+                        print(
+                            f"[LRSC_STALL] cyc={getattr(s, '_diag_cycle', 0)} "
+                            f"lq_idx={idx} seq={seqnum} pc=0x{entry['pc']:x} "
+                            f"on_store_seq={fwd_stalling_seq} fwd_hit={fwd_hit}",
+                            flush=True,
+                        )
                 else:
                     # Stage C: no forward -> D-Cache load request
                     s.dcache_load_pa_req(  # cl_check: allow=R32  LoadToDCacheReq is an external @dataclass msg constructor (Spec §1.5)
@@ -2532,6 +2661,11 @@ class LQCoreCL(Component):
         s.add_constraints(
             U(up_process) < U(up_once_load_translated),
             M(s.commit_loads) < U(up_process),
+            # Revision 6b: clear_youngest_pointer stores before up_process
+            # consumes it (same-cycle scan of next_lq_A).  The caller side
+            # (SQStoreCL clear-on-translate) propagates U(SQ...) < U(up_process).
+            M(s.clear_youngest_pointer) < U(up_process),
+            M(s.clear_youngest_pointer.rdy) < U(up_process),
             # C1: store_complete_notify stores before un-stall block reads
             M(s.store_complete_notify) < U(up_once_unstall_partial_forward),
             # C1: un-stall runs before load_translated so un-stalled entries
@@ -2776,6 +2910,11 @@ class LQCoreCL(Component):
                 s.pending_insert_predicted_producer_sq_idx = 0
                 s.pending_insert_predicted_producer_seq = 0
                 s.pending_insert_force_virt = False  # Hypervisor
+                # Revision 6b: reset youngest older store pending + clear
+                # buffer.
+                s.pending_insert_youngest_older_store_sq_idx = -1
+                s.pending_clear_youngest_count = 0
+                s.pending_clear_youngest_sq_idx = [-1] * s.cfg_sq_size
                 s.pending_dcache_resp = False
                 s.pending_dcache_resp_idx = 0
                 s.pending_dcache_resp_is_frag1 = False
@@ -3042,6 +3181,18 @@ class LQCoreCL(Component):
                             # Case (3a): valid head but not ready to commit.
                             if entry["seqnum"] > cl_seq:
                                 break
+                            # Revision 6b (USER-DIRECTED): a load may not pop
+                            # while its youngest_older_store_sq_idx is valid
+                            # (points at an un-translated older store).  The
+                            # store's translate-time violation scan must run
+                            # while the load is still LQ-resident.  Cleared
+                            # by clear_youngest_pointer when the store
+                            # completes translation.
+                            if (
+                                entry.get("youngest_older_store_sq_idx", -1)
+                                != -1
+                            ):
+                                break
                             # Case (2): pop the entry.
                             entry["valid"] = False
                             entry["completed"] = False
@@ -3066,6 +3217,31 @@ class LQCoreCL(Component):
                         if 0 <= pp_idx < s.cfg_lq_size:
                             s.state_lq[pp_idx]["pending_producers"] = pp_count
                     s.pending_producer_updates_count = 0
+                # ANALYZER-DIAG (env-gated): cycle counter for LRSC debug traces.
+                if os.environ.get("LRSC_DEBUG"):
+                    s._diag_cycle = getattr(s, "_diag_cycle", 0) + 1
+                    if (s._diag_cycle % 500) == 0:
+                        _parts = []
+                        for _i in range(s.cfg_lq_size):
+                            _le = s.state_lq[_i]
+                            if _le.get("valid", False):
+                                _parts.append(
+                                    f"i{_i}:s{_le['seqnum']}:{_le['fsm']}"
+                                    f"{'E' if _le.get('eff_addr_valid') else 'e'}"
+                                    f"{'S' if _le.get('stalled') else ''}"
+                                    f"p{_le.get('youngest_older_store_sq_idx', -1)}"
+                                    f"pp{_le.get('pending_producers', 0)}"
+                                    f"w{_le.get('waiting_sq_idx', -1)}"
+                                    f"sss{_le.get('stalling_store_seq', 0)}"
+                                    f"{'C' if _le.get('completed') else ''}"
+                                )
+                        print(
+                            f"[LQ_DUMP] cyc={s._diag_cycle} "
+                            f"count={s.state_lq_count[0]} "
+                            f"head={s.state_lq_head[0]} tail={s.state_lq_tail[0]} "
+                            f"{' '.join(_parts[:14])}",
+                            flush=True,
+                        )
 
         s.up_clear = up_clear
 

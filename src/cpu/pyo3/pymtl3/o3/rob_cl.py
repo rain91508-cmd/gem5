@@ -110,6 +110,13 @@ class ROBEntry:
         "trap_updates",
         "branch_type",
         "is_uncond",
+        # Revision 6i (2026-08-30, USER-AUTHORIZED FINAL): per-entry reclaim
+        # bit.  Set when the continuous free-on-complete walk frees the
+        # entry's dest phys regs (via FIP); cleared at insert.  Guarantees
+        # free-once — a squashed entry whose walk fires only after WB
+        # (can_commit) is reclaimed exactly once even if it falls in
+        # multiple squash ranges.
+        "reclaimed",
     )
 
     def __init__(self):
@@ -129,6 +136,8 @@ class ROBEntry:
         self.squash_seq = 0
         self.is_executed = False
         self.can_commit = False
+        # Revision 6i: reclaim bit (see __slots__ comment).
+        self.reclaimed = False
         self.fault = FaultInfo()
         self.num_dests = 0
         self.flat_dest_reg = [RegId() for _ in range(P.MaxDestRegs)]
@@ -252,9 +261,20 @@ class ROBCL(Component):
         s._state_max_entries = _make_max_entries()
         s._state_youngest_seqnum = [0] * s._cfg_max_threads
         s._state_rob_status = [0] * s._cfg_max_threads
+        # ANALYZER-DIAG (env-gated, DF_TRACE_P175): free-walk beat cycle counter
+        s._df_cycle = 0
+        s._df_simcycle = 0
         s._state_done_squashing = [True] * s._cfg_max_threads
         s._state_squashed_seqnum = [0] * s._cfg_max_threads
         s._state_squash_it = [0] * s._cfg_max_threads
+        # Revision 6i (USER-AUTHORIZED FINAL): per-thread squash range-list.
+        # A list of (lower_bound, tail) tuples, monotonic non-overlapping,
+        # sorted by bound.  A squash is NEW-ABOVE (bound > top → append a
+        # disjoint range) or SUBSUMES (bound <= a range's bound → collapse
+        # that + all above into (bound, new_tail]; older ranges below kept).
+        # Every squashed entry belongs to exactly ONE range.
+        s._state_squash_ranges = [[] for _ in range(s._cfg_max_threads)]
+        s._state_squash_ranges_tail = [0] * s._cfg_max_threads
         s._state_replay_walk_in_progress = [False] * s._cfg_max_threads
         s._state_free_walk_in_progress = [False] * s._cfg_max_threads
         s._state_replay_walk_ptr = [0] * s._cfg_max_threads
@@ -629,6 +649,18 @@ class ROBCL(Component):
                 # accounting (last_cmt + commit_set_req -> arch_map).
                 if req.squashed_only and not entry.is_squashed:
                     break
+                # Revision 6j (USER-AUTHORIZED): gate the squashed_only drain on
+                # `reclaimed` — a squashed entry whose dests have NOT yet been
+                # reclaimed by the free-on-complete walk must stay in the ROB
+                # (else it retires before the walk's free_ptr reaches it, the
+                # dests leak, and the FreeList exhausts → pipeline stall).
+                # Squashed entries drain only after the walk reclaims them.
+                if (
+                    req.squashed_only
+                    and entry.is_squashed
+                    and not entry.reclaimed
+                ):
+                    break
                 if max_e > 0:
                     vhead = (vhead + 1) % max_e
                 vcount -= 1
@@ -913,15 +945,14 @@ class ROBCL(Component):
 
                 # Produce beats for both phases
                 replay_done = not replay_start_found
+                # Revision 6j: free_done is determined by the free-on-complete
+                # scan below (any in-range && !reclaimed entry), NOT the
+                # canonical `free_ptr entry.seqnum <= SQ` check — that check
+                # can spuriously report done when the physical free_ptr slot
+                # happens to hold an old entry (ring wrap), which strands the
+                # squashed entries and stalls the pipeline.
                 free_done = False
-
-                # Check if Phase 3 is already done (youngest <= SQ)
-                if s._state_count[tid] > 0:
-                    phys_idx = s._phys_index(tid, free_ptr)
-                    entry = s._state_rob_entries[phys_idx]
-                    if entry.seqnum <= SQ:
-                        free_done = True
-                else:
+                if s._state_count[tid] == 0:
                     free_done = True
 
                 beat_idx = 0
@@ -968,52 +999,131 @@ class ROBCL(Component):
                     else:
                         replay_ptr = 0
 
-                # Phase 3 beats (youngest->oldest, FIP-limited)
-                for i in range(s._cfg_squash_width):
-                    if free_done:
-                        break
-                    if beat_idx >= s._cfg_squash_width:
-                        break
-                    phys_idx = s._phys_index(tid, free_ptr)
-                    entry = s._state_rob_entries[phys_idx]
-                    if entry.seqnum <= SQ:
-                        free_done = True
-                        break
-                    # Stop if we've reached the ROB head (oldest entry).
-                    # The squashing instruction (seqnum=SQ) may have been
-                    # retired by a previous squash, so the seqnum<=SQ check
-                    # alone may never fire — the head check prevents an
-                    # infinite wrap-around loop.
-                    is_at_head = free_ptr == s._state_head_ptr[tid]
-                    # Skip entries squashed by a DIFFERENT squash — their
-                    # dest regs are already freed; re-freeing causes
-                    # double-free (root cause of P208 premature re-alloc).
-                    # Entries squashed by the CURRENT squash (squash_seq ==
-                    # SQ) MUST be processed to free their phys regs via FIP.
-                    if not entry.is_squashed or entry.squash_seq == SQ:
-                        resp.rob_squash_walk_valid[beat_idx] = True
-                        resp.rob_squash_walk_seqnum[beat_idx] = entry.seqnum
-                        resp.rob_squash_walk_num_dests[beat_idx] = (
-                            entry.num_dests
-                        )
-                        for d in range(s._cfg_max_dest_regs):
-                            resp.rob_squash_walk_arch_reg[beat_idx][d] = (
-                                entry.flat_dest_reg[d]
+                # Phase 3 beats (youngest->oldest, FIP-limited).  Revision 6j
+                # (USER-AUTHORIZED): apply the 6i free-on-complete logic to the
+                # NEW-walk path too — same range-membership + can_commit gate,
+                # and set `reclaimed` on every processed entry (the CONTINUE
+                # path already does; without it free_done's full-ROB scan hangs
+                # ~30 cycles per squash).
+                fip_stall = req.cmt_fip_full  # ADR 0002 (stalls Phase 3 only)
+                _ranges = s._state_squash_ranges[tid]
+                if not fip_stall:
+                    for i in range(s._cfg_squash_width):
+                        if free_done:
+                            break
+                        if beat_idx >= s._cfg_squash_width:
+                            break
+                        phys_idx = s._phys_index(tid, free_ptr)
+                        entry = s._state_rob_entries[phys_idx]
+                        # Range-list membership: entry in (bound, tail].
+                        # Revision 6j: on the NEW-walk path (req=True) the
+                        # range-list may not yet include this squash (up_rob_ff
+                        # commits the range one cycle after the request, while
+                        # O3Control fires the NEW walk same-cycle).  Treat the
+                        # current squash's coverage (seqnum > SQ) as in-range
+                        # directly; range-list handles prior + later squashes.
+                        _in_range = False
+                        if req.rob_squash_walk_req and entry.seqnum > SQ:
+                            _in_range = True
+                        else:
+                            for _rb, _rt in _ranges:
+                                if entry.seqnum > _rb and entry.seqnum <= _rt:
+                                    _in_range = True
+                                    break
+                        # Stop if we've reached the ROB head (oldest entry).
+                        is_at_head = free_ptr == s._state_head_ptr[tid]
+                        # Free-on-complete: only a WB'd (can_commit) and
+                        # not-yet-reclaimed in-range entry is processed now.
+                        if (
+                            _in_range
+                            and entry.can_commit
+                            and not entry.reclaimed
+                        ):
+                            resp.rob_squash_walk_valid[beat_idx] = True
+                            resp.rob_squash_walk_seqnum[beat_idx] = (
+                                entry.seqnum
                             )
-                            resp.rob_squash_walk_allocated_new[beat_idx][d] = (
-                                entry.allocated_new[d]
+                            resp.rob_squash_walk_num_dests[beat_idx] = (
+                                entry.num_dests
                             )
-                            resp.rob_squash_walk_new_phys_reg[beat_idx][d] = (
-                                entry.phys_dest_reg[d]
-                            )
-                        beat_idx += 1
-                    if is_at_head:
-                        free_done = True
-                        break
-                    if max_e > 0:
-                        free_ptr = (free_ptr - 1) % max_e
-                    else:
-                        free_ptr = 0
+                            for d in range(s._cfg_max_dest_regs):
+                                resp.rob_squash_walk_arch_reg[beat_idx][d] = (
+                                    entry.flat_dest_reg[d]
+                                )
+                                resp.rob_squash_walk_allocated_new[beat_idx][
+                                    d
+                                ] = entry.allocated_new[d]
+                                resp.rob_squash_walk_new_phys_reg[beat_idx][
+                                    d
+                                ] = entry.phys_dest_reg[d]
+                            # ANALYZER-DIAG (env-gated): log Phase-3 free beats
+                            # for the double-free victim phys reg.
+                            if os.environ.get("DF_TRACE_P175"):
+                                s._df_cycle = getattr(s, "_df_cycle", 0) + 1
+                                s._df_simcycle = (
+                                    getattr(s, "_df_simcycle", 0) + 1
+                                )
+                                for _d in range(s._cfg_max_dest_regs):
+                                    if _d >= entry.num_dests:
+                                        break
+                                    if (
+                                        entry.phys_dest_reg[_d].flat_index
+                                        == 175
+                                    ):
+                                        print(
+                                            f"[ROB_FWALK] cyc={s._df_simcycle} P175 beat sn={entry.seqnum} "
+                                            f"is_sq={entry.is_squashed} "
+                                            f"sq_seq={entry.squash_seq} "
+                                            f"SQ={SQ} free_ptr={free_ptr} "
+                                            f"head={s._state_head_ptr[tid]} "
+                                            f"rob_status={s._state_rob_status[tid]} "
+                                            f"done_sq={s._state_done_squashing[tid]} "
+                                            f"fw_inprog={s._state_free_walk_in_progress[tid]} "
+                                            f"abort={resp.rob_squash_walk_abort} "
+                                            f"new_req={req.rob_squash_walk_req}",
+                                            flush=True,
+                                        )
+                            # Mark reclaimed NOW (free-once across ranges).
+                            entry.reclaimed = True
+                            beat_idx += 1
+                        if is_at_head:
+                            break
+                        if max_e > 0:
+                            free_ptr = (free_ptr - 1) % max_e
+                        else:
+                            free_ptr = 0
+                    # free_done: True iff no in-range && !reclaimed entry
+                    # remains anywhere in the ROB (retirement-proof: with the
+                    # squashed_only-reclaimed gate, squashed entries can't
+                    # retire before reclaim, so the scan is correct).
+                    if not free_done:
+                        _any_pending = False
+                        _cnt = s._state_count[tid]
+                        _max_e = s._state_max_entries[tid]
+                        for _j in range(s._cfg_rob_size):
+                            if _j >= _cnt:
+                                break
+                            _lp = s._state_head_ptr[tid] + _j
+                            if _max_e > 0:
+                                _lp = _lp % _max_e
+                            _pe = s._state_rob_entries[s._phys_index(tid, _lp)]
+                            # 6j: an in-range && !reclaimed entry counts as
+                            # pending regardless of is_squashed (Phase 2 stamp
+                            # timing-independent).  NEW-walk path also counts
+                            # entries covered by the current squash (seqnum >
+                            # SQ) before the range-list commits it.
+                            if _pe.reclaimed:
+                                continue
+                            if req.rob_squash_walk_req and _pe.seqnum > SQ:
+                                _any_pending = True
+                                break
+                            for _rb, _rt in _ranges:
+                                if _pe.seqnum > _rb and _pe.seqnum <= _rt:
+                                    _any_pending = True
+                                    break
+                            if _any_pending:
+                                break
+                        free_done = not _any_pending
 
                 resp.rob_replay_walk_done = replay_done
                 resp.rob_free_walk_done = free_done
@@ -1119,7 +1229,19 @@ class ROBCL(Component):
                     else:
                         replay_ptr = 0
 
-                # Phase 3 beats (FIP-limited)
+                # Phase 3 beats (FIP-limited).  Revision 6i (USER-AUTHORIZED
+                # FINAL): continuous free-on-complete — a squashed entry is
+                # reclaimed exactly once, when it is (1) in a squash range
+                # (range-list), (2) WB'd (can_commit), and (3) not yet
+                # reclaimed.  The per-entry reclaimed bit guarantees free-once
+                # across overlapping/subsumed ranges (no re-free → no
+                # double-free); out-of-order WB is handled because the walk
+                # retries each cycle and only frees can_commit entries.
+                # free_done is True only when NO in-range, not-yet-reclaimed
+                # entry remains (whether or not it is can_commit yet) — the
+                # walk stays alive (O3Control keeps calling) until every
+                # squashed entry has been reclaimed exactly once.
+                _ranges = s._state_squash_ranges[tid]
                 if not fip_stall:
                     for i in range(s._cfg_squash_width):
                         if free_done:
@@ -1128,17 +1250,21 @@ class ROBCL(Component):
                             break
                         phys_idx = s._phys_index(tid, free_ptr)
                         entry = s._state_rob_entries[phys_idx]
-                        if entry.seqnum <= SQ:
-                            free_done = True
-                            break
+                        # Range-list membership: entry in (bound, tail].
+                        _in_range = False
+                        for _rb, _rt in _ranges:
+                            if entry.seqnum > _rb and entry.seqnum <= _rt:
+                                _in_range = True
+                                break
                         # Stop if we've reached the ROB head (oldest entry).
                         is_at_head = free_ptr == s._state_head_ptr[tid]
-                        # Skip entries squashed by a DIFFERENT squash — their
-                        # dest regs are already freed; re-freeing causes
-                        # double-free. Entries squashed by the CURRENT squash
-                        # (squash_seq == SQ) MUST be processed to free their
-                        # phys regs via FIP.
-                        if not entry.is_squashed or entry.squash_seq == SQ:
+                        # Free-on-complete: only a WB'd (can_commit) and
+                        # not-yet-reclaimed in-range entry is processed now.
+                        if (
+                            _in_range
+                            and entry.can_commit
+                            and not entry.reclaimed
+                        ):
                             resp.rob_squash_walk_valid[beat_idx] = True
                             resp.rob_squash_walk_seqnum[beat_idx] = (
                                 entry.seqnum
@@ -1156,14 +1282,41 @@ class ROBCL(Component):
                                 resp.rob_squash_walk_new_phys_reg[beat_idx][
                                     d
                                 ] = entry.phys_dest_reg[d]
+                            # Mark reclaimed NOW so a later cycle / another
+                            # range never re-frees this entry.
+                            entry.reclaimed = True
                             beat_idx += 1
                         if is_at_head:
-                            free_done = True
                             break
                         if max_e > 0:
                             free_ptr = (free_ptr - 1) % max_e
                         else:
                             free_ptr = 0
+                    # free_done: True iff no in-range && !reclaimed entry
+                    # remains anywhere in the ROB.
+                    if not free_done:
+                        _any_pending = False
+                        _cnt = s._state_count[tid]
+                        _max_e = s._state_max_entries[tid]
+                        for _j in range(s._cfg_rob_size):
+                            if _j >= _cnt:
+                                break
+                            _lp = s._state_head_ptr[tid] + _j
+                            if _max_e > 0:
+                                _lp = _lp % _max_e
+                            _pe = s._state_rob_entries[s._phys_index(tid, _lp)]
+                            # 6j: an in-range && !reclaimed entry counts as
+                            # pending regardless of is_squashed (Phase 2 stamp
+                            # timing-independent).
+                            if _pe.reclaimed:
+                                continue
+                            for _rb, _rt in _ranges:
+                                if _pe.seqnum > _rb and _pe.seqnum <= _rt:
+                                    _any_pending = True
+                                    break
+                            if _any_pending:
+                                break
+                        free_done = not _any_pending
 
                 resp.rob_replay_walk_done = replay_done
                 resp.rob_free_walk_done = free_done
@@ -1342,6 +1495,11 @@ class ROBCL(Component):
                 s._state_done_squashing = [True] * s._cfg_max_threads
                 s._state_squashed_seqnum = [0] * s._cfg_max_threads
                 s._state_squash_it = [0] * s._cfg_max_threads
+                # Revision 6i: reset squash range-list.
+                s._state_squash_ranges = [
+                    [] for _ in range(s._cfg_max_threads)
+                ]
+                s._state_squash_ranges_tail = [0] * s._cfg_max_threads
                 s._state_replay_walk_in_progress = [False] * s._cfg_max_threads
                 s._state_free_walk_in_progress = [False] * s._cfg_max_threads
                 s._state_replay_walk_ptr = [0] * s._cfg_max_threads
@@ -1515,6 +1673,72 @@ class ROBCL(Component):
                         # from processing new entries inserted after the
                         # squash (which also have seqnum > SQ).
                         s._state_walk_tail[stid] = squash_tail
+                        # Revision 6i (USER-AUTHORIZED FINAL): update the
+                        # per-thread squash range-list.  A squash is a
+                        # boundary (squash-up-to): its range is
+                        # (bound, tail] = (seqnum, tail-at-squash].  NEW-ABOVE
+                        # if bound > every existing range's bound → append a
+                        # disjoint range.  SUBSUMES if bound <= a range's
+                        # bound → collapse that range + all above into
+                        # (bound, tail] (older ranges below kept).  This makes
+                        # two same-SQ squashes collapse into one range, so the
+                        # free-on-complete walk reclaims each entry once
+                        # (no re-free → no double-free).
+                        _bound = squash_req.seqnum
+                        if os.environ.get("TRACE_D2R"):
+                            _ty_dbg = squash_tail
+                            _tm_dbg = s._state_max_entries[stid]
+                            if _tm_dbg > 0:
+                                _ty_dbg = (squash_tail - 1) % _tm_dbg
+                            _ty_phys_dbg = s._phys_index(stid, _ty_dbg)
+                            _tail_sq_dbg = s._state_rob_entries[
+                                _ty_phys_dbg
+                            ].seqnum
+                            print(
+                                f"[ROB_RANGE] cyc_sq bound={_bound} "
+                                f"count={s._state_count[stid]} "
+                                f"tail_ptr={s._state_tail_ptr[stid]} "
+                                f"squash_tail={squash_tail} "
+                                f"tail_seq={_tail_sq_dbg} "
+                                f"ranges={s._state_squash_ranges[stid]}",
+                                flush=True,
+                            )
+                        # Revision 6j (USER-AUTHORIZED): compute the range tail
+                        # from the COMMITTED ROB state at squash-commit time
+                        # (the youngest in-range seqnum = tail-1's seqnum),
+                        # NOT the stale request-time physical squash_tail.
+                        # (squash handling runs before insert in up_rob_ff, so
+                        # _state_tail_ptr is the prior cycle's committed tail.)
+                        _tail_seq = 0
+                        _tm = s._state_max_entries[stid]
+                        if s._state_count[stid] > 0:
+                            _ty = s._state_tail_ptr[stid]
+                            if _tm > 0:
+                                _ty = (s._state_tail_ptr[stid] - 1) % _tm
+                            _ty_phys = s._phys_index(stid, _ty)
+                            _tail_seq = s._state_rob_entries[_ty_phys].seqnum
+                        # Guard the empty-ROB-at-count-1 case: if the youngest
+                        # in-range seqnum equals the bound, the range
+                        # (bound, bound] is empty (no seqnum > bound in flight)
+                        # — still record it so a later SUBSUMES/NEW-ABOVE has a
+                        # stable anchor, but the walk's membership check (strict
+                        # > bound) yields nothing for it.
+                        _tail = _tail_seq
+                        _ranges = s._state_squash_ranges[stid]
+                        # Find the first range whose bound >= _bound.
+                        _sub_i = None
+                        for _i, (_rb, _rt) in enumerate(_ranges):
+                            if _rb >= _bound:
+                                _sub_i = _i
+                                break
+                        if _sub_i is None:
+                            # NEW-ABOVE (or first squash): append disjoint.
+                            _ranges.append((_bound, _tail))
+                        else:
+                            # SUBSUMES: collapse [sub_i..end] into one range.
+                            # (List slice-assign instead of `del` — pymtl3's
+                            # cl_check rejects `del` (ast.Del).)
+                            _ranges[_sub_i:] = [(_bound, _tail)]
                     # ADR 0034 §2: apply squash to SREs for this thread.
                     # Inlined from the module-level _apply_squash_to_sres
                     # (R_FV08: @update_ff may only call builtins or pure
@@ -1581,6 +1805,20 @@ class ROBCL(Component):
                         # squash_seq so the current squash's Phase 3 skips
                         # them (squash_seq != SQ).
                         _was_already_squashed = entry.is_squashed
+                        if os.environ.get("DF_TRACE_P175"):
+                            s._df_simcycle = getattr(s, "_df_simcycle", 0) + 1
+                            for _d in range(s._cfg_max_dest_regs):
+                                if _d >= entry.num_dests:
+                                    break
+                                if entry.phys_dest_reg[_d].flat_index == 175:
+                                    print(
+                                        f"[ROB_STAMP] cyc={s._df_simcycle} P175 stamp sn={entry.seqnum} "
+                                        f"was_sq={_was_already_squashed} "
+                                        f"sq_seq={entry.squash_seq} "
+                                        f"cur_sq={s._state_squashed_seqnum[tid]} "
+                                        f"done_sq={s._state_done_squashing[tid]}",
+                                        flush=True,
+                                    )
                         entry.is_squashed = True
                         if not _was_already_squashed:
                             # Stamp with the current squash's seqnum so the
@@ -1854,6 +2092,16 @@ class ROBCL(Component):
                         # cycle via the WB update (intra-@update_ff race),
                         # silently discarding them with no commit accounting.
                         if retire_req.squashed_only and not entry.is_squashed:
+                            break
+                        # Revision 6j (USER-AUTHORIZED): gate the squashed_only
+                        # drain on `reclaimed` (mirror of _rob_retire_method) —
+                        # a squashed entry stays until the free-on-complete
+                        # walk reclaims its dests.
+                        if (
+                            retire_req.squashed_only
+                            and entry.is_squashed
+                            and not entry.reclaimed
+                        ):
                             break
                         # ADR 0040 §4 (FINAL DESIGN 2026-08-21) — Mechanism 2:
                         # a retired (committed) faulted entry releases the
@@ -2191,6 +2439,10 @@ class ROBCL(Component):
         entry.squash_seq = 0
         entry.is_executed = set_executed
         entry.can_commit = set_can_commit
+        # Revision 6i: reclaimed cleared at insert (entry reuse safety — a
+        # recycled ROB slot must not inherit the previous occupant's reclaim
+        # bit).
+        entry.reclaimed = False
         entry.fault = FaultInfo()
         # ADR 0040 §4: a freshly-inserted entry has no per-CSR trap/return
         # update dict yet (WB provides it at completion). Cleared so a

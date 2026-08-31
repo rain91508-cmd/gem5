@@ -86,4 +86,9 @@ def make_sq_store(**kwargs):
     # happens at dispatch, not at fsm='executed').
     if hasattr(dut, "clear_lfst"):
         dut.clear_lfst.method = lambda *a, **k: None
+    # Revision 6b (USER-DIRECTED): clear_youngest_pointer CallerIfcCL mock —
+    # fires (sq_idx,) to LQCoreCL when a store completes TRANSLATION
+    # (eff_addr_valid=True), releasing loads retained on this store.
+    if hasattr(dut, "clear_youngest_pointer"):
+        dut.clear_youngest_pointer.method = lambda *a, **k: None
     return dut

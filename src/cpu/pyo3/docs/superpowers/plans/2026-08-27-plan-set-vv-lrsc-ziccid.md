@@ -884,3 +884,554 @@ on the ROB's `is_squashed`/`squash_seq` (payload carries it;
 marking-lags-emission cycle; keep `allocated_new`). Robust to seqnum staleness.
 Spec-gap flag: the spec's Phase-3 predicate is `seqNum > SQ` only; the ROB-
 authority gate is absent → spec amendment recommended if adopted.
+
+## Revision round 5 (2026-08-29) — sa-vv-lrsc current state: the non_spec park hang
+
+User direction: this copy is FOLLOW-UP work on the existing stack — analyze the
+failure on the copy as it stands, do not reset it. Fresh ground truth
+(det=1, seed=0, SCHEDHASH 5885471ebb60, 80K cap): the copy's current state
+**TIMEOUTs BOTH rv64ua-p-lrsc and rv64ua-v-lrsc**. The 08-28 revision PASSED
+`-p-` @54078; the 08-29 10:17–12:03 edits (the release-query stack) introduced
+the hang. Canonical baselines: `-p-` FAIL exit=11 @24721 (test_5), `-v-` FAIL
+exit=7 @42470 (test_3).
+
+### Analyzer round (2026-08-29): the hang root cause
+
+`sq_store_cl.py up_once_store_translated`'s `if entry["non_spec"]: continue`
+park deadlocks the SC-success loop: the SC's SQ entry parks at
+`fsm='translated'` forever because its `non_spec` is never cleared — Commit's
+`nonSpecInstReady` release only fires for an **un-executed** ROB head, and the
+SC arrives at the head already executed (FU dest-writeback). So the one-shot
+`translated→executed` never runs → `dependents_broadcast` never fires →
+StoreSet-predicted younger LRs (`pending_producers=1`) stall forever with the
+ROB head stuck → global TIMEOUT. Meanwhile `commit_stores` sets `canWB`
+unconditionally at retirement, so the SC commits and writes memory anyway —
+**the park gates nothing except the broadcast, whose only consumers are
+exactly the loads that then hang.**
+
+Evidence (rv64ua-p-lrsc): ROB head frozen on seq=8647 for 76K cycles
+(`[CMT_NSREL]` 3585x, only for the stuck LR); `[LQ_DUMP] i8:s8647:stalled …
+pp1` (StoreSet stall, not the pointer gate — `[LRSC_POPBLK]` fired 0 times);
+`[SQ_DUMP]` parked entries holding dependent bits (`bv1`); zero
+`[LRSC_BCAST]`/`[LRSC_TTRANS]` after cyc 650 — no SC ever transitions
+`translated→executed`.
+
+### Verdicts on the two shaky conclusions
+
+1. **Pointer-gate: structural no-op — DROP as a correctness mechanism.** It
+   computed and cleared correctly but never blocked (0 POPBLK): in-order
+   commit means the older store always retires AND writebacks before the
+   younger load's LQ pop — and even when it blocks a pop it cannot help,
+   because the load's data was captured at execute; delaying the pop commits
+   stale data anyway.
+2. **Double-free: NOT implicated by current evidence.** No FreeList anomalies
+   in any run here; the prior 0/3902 FIP refutation stands. Keep the
+   ROB-status-gated FIP classification as SEPARATE latent hardening;
+   re-instrument free counts once SCs reach `executed` again.
+
+### Proposed mechanism (functional spec, PENDING GRILL)
+
+Invariant: every store SQ entry (incl. SC) passes `fsm='executed'` exactly
+once — firing `dependents_broadcast` + `lsq_execute_resp` — regardless of
+`non_spec`; `non_spec` gates **only** the D-Cache write (canWB), whose sole
+owner is `commit_stores` at retirement.
+
+1. `up_once_store_translated`: remove the `non_spec` park; the
+   `translated→executed/waiting_data` transition runs for ALL stores.
+2. `up_once_writeback_stores`: drop the new `is_sc and non_spec` WBIt-hold.
+   KEEP: canWB-at-retirement, eff+data gate, reservation check, SC-fail path
+   (Fix A + `store_complete_notify`), SC CAM-exclusion — these carry test_3
+   and TSO order.
+3. `commit_cl`: restore canonical `rob_retire_count == 0 and not iew_has_stores`
+   (canonical commit_cl.py:1361-1362); delete `non_spec_store_at_wb_head` /
+   `non_spec_load_older_stores_drained` + their 4-file pass-through wiring
+   (dead once (1) lands).
+4. **Stale-read (test_5) airtightness — HARD DECISION:** the stuck SC retired
+   BEFORE its own translate (canWB @3843 vs translate @3844), reopening the
+   stale-read window. Either (a) a store's ROB-executed/can_commit
+   additionally requires its SQ entry translated (LSQ execute-resp becomes the
+   store's executed signal) — analyzer-recommended — or (b) a second violation
+   scan when `commit_stores` sets canWB.
+5. **Pointer-gate family — GRILL DECISION:** remove (4a subsumes it); or
+   retain belt-and-suspenders with the clear point moved from WB-ack to
+   translate-completion (then it means "older stores violation-checked").
+
+### SPEC GAP (route to grill)
+
+LSQ_Block_Spec.md: line 357 defines `non_spec` as gating "the
+`translated → executed/waiting_data` FSM transition" — but that transition
+carries the one-shot `dependents_broadcast` + `lsq_execute_resp` that §1.13-C3
+/ ADR-0024-D3 un-stall logic REQUIRES; the spec never resolves this conflict.
+Line 277-278 "no canWB until nonSpecInstReady" contradicts `commit_stores`'
+unconditional canWB (two fighting release owners). Line 277-278's "release
+barrier = SC at WB head" paragraph (added 08-29) must be deleted if the
+mechanism is dropped.
+
+## Revision round 6 (2026-08-29) — USER-AUTHORIZED: the SC completes at its SQ writeback
+
+Grill outcome: S1 (LQ drain-scan at the WB head) REJECTED as too costly; the
+aq/rl dispatch bar-scan (`is_load_barred`/`is_store_barred` full-array polling,
+single-slot dispatch backpressure) flagged functionally-correct-but-not-HW-
+realizable → TODO in status.md. Authorized mechanism (user): "use the existing
+waiting on the SC to become head of ROB, so that all previous loads are
+committed — the SC can't be executed as its writeback is after the SQ is
+executed." Broadcast timing per approval: transition fires at the release,
+broadcast rides it; value + ROB can_commit land at the write ack.
+
+### Invariant
+
+- An SC's ROB completion (`can_commit`) is set by its **SQ writeback ack**, not
+  by the FU result. The FU result for an SC sets NO can_commit and NO rd write.
+- The SC's D-Cache write is enabled ONLY by the canonical non-spec release at
+  the ROB head ((A) `not head.robhi_executed` + (B) `rob_retire_count == 0`);
+  `commit_stores` does NOT set canWB for SCs (release-only canWB).
+- At the ROB head, ALL older instructions have committed ⇒ all older loads
+  committed, all older stores released+written in SQ-index order — the LR→SC
+  ordering, with zero new scans.
+
+### Sequence
+
+1. issue: SC's FU op computes nothing architectural (no rd write, no can_commit).
+2. translate: DTLB + eff/data + translate-time violation scan (unchanged).
+3. ROB head: SC arrives `robhi_executed=False` → canonical §3.5 release path
+   now reachable BY CONSTRUCTION (the old (A)-wall) → `nonSpecInstReady` →
+   `non_spec_release` → `non_spec=False` + `canWB=True` (release handler
+   sq_store_cl.py:1571-1591 already sets SC canWB).
+4. WB walk: plain not-canWB hold until release; post-release the write
+   proceeds (reservation check / SC-fail suppress as today).
+5. write ack: `lsq_execute_resp` delivers the TRUE success value into rd (load
+   vehicle) + ROB update completed+can_commit (load-completion template) +
+   `fu_real_complete` (existing Fix-1 wiring).
+6. commit: SC retires — commit==WB restored; the SC's WB event = the ack.
+
+### Per-block changes (functional)
+
+- `write_back_cl.py`: FU-result ROB update — skip `set_can_commit` for SC
+  results (keyed on the bundle/inst's is_sc).
+- `commit_cl.py`: restore canonical release gate
+  (`rob_retire_count == 0 and not iew_has_stores`, canonical :1361-1362);
+  delete `non_spec_store_at_wb_head` / `non_spec_load_older_stores_drained`
+  and their 4-file pass-through wiring.
+- `sq_store_cl.py`: `commit_stores` does not set canWB for `is_sc`; keep the
+  `translated` park (now functional); keep the plain not-canWB WBIt hold and
+  delete the 08-29 non_spec SC special-case + diagnostics; at the write ack
+  fire the dest-writing execute_resp + ROB update + `fu_real_complete`; keep
+  CAM-exclusion, SC-fail notify + `store_complete_notify`, reservation check +
+  `clear_reservation`.
+- `lq_core_cl.py` / `lsq_parent_cl.py`: delete the pointer-gate family
+  (`youngest_older_store_sq_idx` field + gate + dispatch walk with its
+  ALREADY-COMPLETED branch + `clear_youngest_pointer`).
+
+### Implementer verification points (confirm; report if blocked)
+
+- VP1: write_back can key the can_commit skip on the SC — does the FU-result
+  bundle/ROB-update path carry is_sc (or equivalent)?
+- VP2: the SQ write-ack can fire the dest-writing `lsq_execute_resp` variant +
+  the ROB completed/can_commit update — template = the LQ load-completion path
+  (`LSQExecuteRespBundle.create_load(seq, tid, data, fault, dest_phys_reg)` +
+  `fu_real_complete` + `sb_setReg`).
+- VP3: the release handler already sets SC canWB — confirm no double-set
+  remains from `commit_stores`.
+- VP4: the mem-IQ SC/ADDR lifecycle (Fix 1 bypass wiring) still frees slots
+  when the write ack drives completion.
+
+### Spec amendments (with the merge)
+
+- LSQ_Block_Spec §1.13/line 357: `non_spec` gates the D-Cache write (canWB,
+  release-only for SCs), NOT the FSM transition; the SC's ROB completion = SQ
+  writeback ack; release = canonical (A)+(B) at the ROB head. Delete the
+  08-29 "release barrier = SC at WB head" paragraph.
+- Commit_Block_Spec §3.5: canonical non-spec release semantics restored (the
+  SC is an un-executed head until its writeback).
+
+### Validation set
+
+rv64ua-p-lrsc + rv64ua-v-lrsc (targets); rv64ua-p-* 19-test AMO sweep @60K;
+rv64ui-p-add/addw (det=0 and 1); rv64ui-v-add; rv64uziccid-p-ziccid;
+rv64ui-p-fence_i; block tests for LSQ (sq_store/lq_core), Commit, IEW,
+WriteBack; FreeList double-free watch (free-count diagnostics) once SCs reach
+`executed` again.
+
+### Revision 6a (2026-08-29, IN-SPEC — no re-grill): the release performs the transition; VP1 plumbing
+
+Implementer stop (forensic, zero edits): (i) NOTHING performs the approved
+"transition at release" — the release handler only clears `non_spec` + sets
+canWB; SCs on the ADR 0030 direct effective-address path never enter the
+translate FSM chain, so they reach canWB/pop at `fsm='idle'/'translated'`
+(`[LRSC_WBWAIT] fsm=idle canWB=True`; 63× `[LRSC_SC_WRITE]`) and the one-shot
+`dependents_broadcast` (fires only at `fsm=='executed'`, sq_store_cl.py:2003-
+2022) NEVER fires for an SC — younger LRs' `pending_producers` bits dangle on
+a popped producer (`[LRSC_SC] cyc=3846 sc_failed=False → send/ack/pop, no
+broadcast`; stuck head = the LR 8647, pp1; `[CMT_NSREL]` 28,585× = the
+canonical release firing for the LR head every cycle as a no-op). (ii) VP1
+blocked: `FUCompleteBundle` carries no `is_sc` (dropped by
+`to_fu_complete_bundle`, fu_complete_ifc.py:379-401; FUPool SC uops fire only
+`fu_complete_lsq_store`; WriteBack does no CAM, ADR 0025).
+
+Both are clarifying details of the SAME authorized mechanism — the approved
+placement ("transition fires at the release, broadcast rides it") and the
+authorized keying ("write_back skips can_commit keyed on is_sc"):
+
+- **6a-1:** the `non_spec_release` handler (sq_store_cl.py:1571-1591), for the
+  matching is_sc entry, ADDITIONALLY performs the SQ FSM transition to
+  `fsm='executed'`, so the EXISTING one-shot `up_once_dependents_broadcast`
+  fires (evidence it is state-driven and working: `[LRSC_BCAST]` fired twice,
+  bits=NONE). No new broadcast site, no new consumer. Keep the park for
+  normal-path SCs (it un-blocks post-release); the release drives direct-path
+  SCs. Ordering holds by construction under round 6: release (head) →
+  transition+broadcast → canWB → write → ack (value + can_commit) → pop, so
+  bits are always consumed before the producer pops.
+- **6a-2 (VP1 realization):** add `is_sc` to `FUCompleteBundle`
+  (`o3/interfaces/fu_complete_ifc.py`), set it at the
+  `lsq_execute_resp`→fu-complete conversion site(s) (`to_fu_complete_bundle`
+  + the bypass fire site sq_store_cl.py:1916-1922), copy through the
+  converter; `write_back_cl.py` keys its `set_can_commit` skip on it.
+  Requirement unchanged: an SC's FU-result path sets NO can_commit and NO rd
+  write.
+- **VP5 (new):** after the `commit_stores` is_sc gate, verify NO OTHER site
+  sets canWB for an is_sc entry (grep every canWB-set site; the ADR 0030
+  direct path included). Any residual set-site = plan gap.
+
+### Revision 6b (2026-08-29, USER-DIRECTED): re-add the LQ retention (general load-vs-older-store backstop)
+
+User finding: dropping the entire pointer-gate family (round 6) also dropped the
+**general** load-ordering backstop — a load's LQ entry must be retained until
+the youngest older store has TRANSLATED, so the store's translate-time
+violation scan can still find it. This is independent of the SC and applies to
+ALL loads. The analyzer's "drop" rationale was SC-focused and assumed "stores
+translate before commit" — false for NORMAL stores (their `can_commit` is set
+at FU writeback, before DTLB translate; a late-translating store's scan then
+misses an already-popped younger load → stale-value window). The retention
+closes that.
+
+Re-add (with the deadlock fix vs the old mechanism): the OLD clear point was
+writeback (ALREADY-COMPLETED deadlock). The CORRECT clear point is
+translate-completion — when the store's PA is known and its violation scan has
+run (`eff_addr_valid=True` / `fsm='translated'`):
+
+- `commit_loads` pop-gate: a load may not pop while its
+  `youngest_older_store_sq_idx` is valid (points at an un-translated store).
+- Clear-on-translate: when a store completes translation, walk younger LQ
+  entries whose pointer == this store's sq_idx and clear it to INVALID — the
+  store's scan has now run, so those loads may proceed.
+- INVALID at dispatch when no older store exists (never gated) — same as the
+  old mechanism.
+- Re-add the field (`youngest_older_store_sq_idx`) to the LQ entry, set at
+  insert_load (SQ tail at dispatch), the dispatch-time walk (with the
+  ALREADY-COMPLETED guard vs stores already translated), and the
+  clear-on-translate walk in SQStoreCL (the store-translate path), firing a
+  `clear_youngest_pointer(sq_idx)` to LQCoreCL — the old family, retargeted
+  from writeback to translate.
+- This is a GENERAL mechanism (all loads, all stores) — keep it independent of
+  the SC changes.
+
+Note (spec): the LSQ_Block_Spec.md §2.1/§1.3/§3.5 pointer-gate sections are
+STALE for the old writeback-keyed version; re-key them to translate-completion
+as part of this revision.
+
+### Revision 6c (2026-08-29, IN-SPEC — no re-grill): rename can_commit gate for SCs
+
+Implementer stop (all round 6 + 6a + 6b realized; VP1-VP5 confirmed): the ONE
+blocking gap is `rename_cl.py:2046-2051` (canonical AND copy) —
+`rob_insert_set_can_commit = is_nop or is_store_conditional or is_barrier or
+is_non_speculative` grants the SC ROB can_commit at DISPATCH. The SC therefore
+never enters the round-6 canonical non-spec release path: it reaches the ROB
+head already `robhi_status==1` (`[CMT_NORM] cyc=626 seq=1025 is_store=True`),
+commits via the normal path, and its SQ entry parks forever at
+`translated/non_spec/canWB=False`, dependent loads stuck on
+`stalling_store_seq`. Removing the gate makes the mechanism work (SC_ACK=251,
+BCAST=396, UNSTALDEC=228, SC_WRITE=251, progress ~628→~12091) — but then
+surfaces the double-free (below).
+
+**6c (USER-approved, in-spec):** the round-6 invariant — "an SC's ROB
+completion (can_commit) is set ONLY by its SQ writeback ack" — applied at its
+missing site: remove `is_store_conditional` from the
+`rob_insert_set_can_commit` predicate in `rename_cl.py` (leaving nop/barrier/
+non-spec). The SC's FU-result path (6a-2: `is_sc and dest_count==0`) already
+skips can_commit; the ack path (6a-1) sets it. Include `rename_cl.py` in the
+per-block changes. Keep 6b's LQ retention untouched (orthogonal).
+
+**Also from the stop (plan-gap triggers):**
+- The double-free is now CONFIRMED (phys reg 175 freed 31×) once SCs reach
+  `executed` → separate analyzer round (see next section).
+- 2 SQStore block tests flip (6a's `commit_stores is_sc` gate): update their
+  assertions as part of the merge.
+
+### Revision 6d (2026-08-29, NEW-MECHANISM — re-grill before implement)
+
+The confirmed FreeList double-free (phys reg 175, 31×) when the SC reaches
+`executed` via the release/ack path. Candidates (from earlier analysis):
+rename-at-dispatch can_commit + the SC's FU dest-writeback both mark the SC's
+dest phys reg live; the squash-walk FIP free classifies by seqnum
+(rename_cl.py:941-946) not the ROB's is_squashed/squash_seq; free_list_cl.py
+:602-613 guard; rob_cl.py:122-128. Analyzer round re-dispatch + re-grill the
+fix (ROB-status-gated FIP classification was the prior confirmed-but-latent
+hardening; now it is exercised).
+
+### Revision 6e (2026-08-29, RE-ROUTE): can the same SQ legitimately squash twice? (analyzer follow-up)
+
+User grill question: "how can the IEW squash same seqnum twice?" — challenging
+the FIX LAYER (a same-SQ second squash should not be possible, so the flag may
+be masking a cause-level bug). Main-agent evidence:
+
+1. `sq_seqnum = head_sn - 1` is COMPUTED at squash-time (commit_cl.py:810), not
+   a stored cause. Two traps at the same head, or at two heads one apart in
+   seqnum, both produce the SAME SQ. The two squashes in the evidence are trap
+   squashes (`_next_bc_trap_squash=True`, commit_cl.py:808-826).
+2. A trap CANNOT re-trigger the same head: after squash #1, the squash walk
+   CLEARS the head's `can_commit` (rob_cl.py:1965), so commit cannot re-fault
+   the same head until it re-executes. Therefore the two same-SQ traps are at
+   DIFFERENT heads one apart in seqnum (two distinct retry-loop branches
+   faulting back-to-back, both `SQ = head_sn - 1` = 20367).
+
+RE-ROUTE to the analyzer (this is a NEW hypothesis/evidence for the SAME
+problem — send to the 6d analyzer): given the two same-SQ squashes are two
+distinct trap-fault heads one apart (SQ = head-1, both = 20367), CONFIRM the
+two squashing entries, their head seqnums, the trap source, WHY BOTH fault,
+and whether the two squashes SHOULD both free the pre-20368 entries
+(they re-execute → re-allocate → re-free is legitimate) — versus a
+cause-level bug where the SECOND trap should not have fired (i.e. the first
+trap's re-execution head still faults because its prerequisite never landed,
+and the ROB-walk re-delivery of already-reclaimed entries is the actual
+defect). Re-verify the `reclaimed`-flag fix still holds, or propose the
+cause-level fix (which IEW/commit/ROB interaction lets two distinct heads
+fault back-to-back at the same SQ in the LR/SC loop).
+
+### Revision 6f (2026-08-29, USER-AUTHORIZED): ignore-redundant-squash at the boundary
+
+The analyzer's re-route CONFIRMED: the two same-SQ squashes are two legitimate
+DISTINCT instructions sharing the same SQ boundary (SQ=20367) — squash #1 =
+memory-violation (SC→LR RAW; the LR @20368, `SQ = 20368-1 = 20367`), squash #2
+= branch mispredict (the loop-exit `bnez` @20367, `SQ = 20367`). NOT traps.
+SQ is a boundary (squash-up-to), not a shared seqnum. The double-free is a
+ROB-walk re-delivery of an already-reclaimed entry across two same-SQ squashes.
+
+**USER-AUTHORIZED MECHANISM (option 1 — ignore-redundant-squash at the
+boundary, no per-entry bit, no generation counter):** at the squash-request
+handling in `up_rob_ff` (where the boundary is authoritative), BEFORE
+initiating a walk, compare the new squash's SQ against the committed
+`_state_squashed_seqnum[tid]`:
+- If `new SQ >= committed` → the squash is ALREADY IN RANGE → IGNORE (no-op);
+  the prior squash's walk already covers it. (Same-SQ second squash = redundant
+  → no re-walk → no re-delivery → no double-free.)
+- If `new SQ < committed` → a MORE-AGGRESSIVE superseding squash → process
+  normally (the existing `squash_seq != SQ → skip` handles the re-walk).
+
+**Same-cycle multi-squash (verified):** the squash buffer is a SINGLE slot with
+an rdy guard (`_rob_squash_method`, rob_cl.py:673-678) — only one squash
+request is ever buffered per thread; a second is backpressured at the
+interface. The boundary commits one cycle after the request (`up_rob_ff`,
+:1534). So the ignore-check always compares against the PRIOR squash's committed
+boundary, in time — the same-cycle case cannot occur, and the bug's case
+(squash #1 cyc230 → boundary cyc231 → squash #2 cyc231 → check cyc232) works.
+
+**Timing rationale (user-confirmed):** the per-entry `is_squashed`/`squash_seq`
+bits are ALSO committed in `up_rob_ff` (same 1-cycle lag) — they offer NO
+timing advantage over `_state_squashed_seqnum`, and they cannot express
+"already reclaimed" for a same-SQ second squash. The committed boundary is as
+timely AND authoritative.
+
+**Blocks:** `rob_cl.py` — the ignore-redundant-squash check in `up_rob_ff`'s
+squash-request handling (before initiating the walk). No change to rename/
+free_list/commit. Keep the existing is_squashed/squash_seq bits + range check
+for the superseding-squash case (unchanged).
+
+**Spec amendment:** ROB_Block_Spec §3.6.2 — add the "squash redundancy rule":
+a squash whose SQ is ≥ the already-committed squash boundary is a no-op
+(already in range); only a more-aggressive (lower) SQ supersedes. Document the
+single-slot squash request + 1-cycle boundary commit as the timing basis.
+
+### Revision 6g (2026-08-29, USER-DIRECTED): the walk_tail deviation + multiple squash ranges
+
+USER findings (both validated against the code/docs):
+1. **The `walk_tail` deviation is NOT in any ADR.** The model's Phase-3 walk is
+   bounded by `_state_walk_tail` (ROB tail at squash request time,
+   rob_cl.py:1601) — but NO ADR documents it. The design intent IS in
+   `docs/superpowers/o3_control/2026-06-28-o3c2-review-resolutions.md:67` —
+   "Phase 3: `SQ+1 → tail`" — but `ROB_Block_Spec.md:431` says Phase 3 walks
+   `seqNum > SQ` (UNBOUNDED). **The spec CONTRADICTS the review-resolution.**
+   This is the documentation gap at the root of the saga.
+2. **The model has MULTIPLE (sequential) squash ranges.** Each squash creates a
+   range bounded by its own (SQ, walk_tail): squash #1 = (20367, tail@#1];
+   squash #2's refetch (s20401) is OUTSIDE squash #1's range (it's beyond
+   tail@#1) → a NEW range that squash #2 must walk. So the correct model is a
+   SEQUENCE of (SQ, tail) ranges, each walked to free its new regs — and the
+   "reclaim-once" rule is what prevents a later range's walk from re-freeing an
+   entry an earlier range already reclaimed. A single boundary (6f) OR a single
+   unbounded `> SQ` (spec §3.6.2) is insufficient without reclaim-once.
+
+RE-ROUTE to the analyzer: validate the multiple-squash-ranges model, and
+deliver the REVISED mechanism — the walk must correctly free the new regs
+across ALL (sequential) squash ranges, with reclaim-once, plus the spec/
+review-resolution contradiction resolved (spec §3.6.2 amended to `SQ+1 → tail`,
+consistent with the review-resolution + the model).
+
+### Revision 6h (2026-08-29, USER-DIRECTED): non-overlapping, monotonic squash ranges
+
+USER's definitive range model (validated against the code):
+
+1. **Squash ranges never overlap; a range grows only from its LOWER bound.**
+   A squash creates a range `(SQ, tail]`. A same-SQ squash (Range #2, SQ=20367)
+   is NOT a new range — it EXTENDS Range #1 from its lower bound, adding only
+   the refetched region `(tail@#1, tail@#2]` (s20401), never re-walking
+   `(20367, tail@#1]` (20388). An OLDER squash (SQ2 < SQ1) opens a NEW lower
+   range `(SQ2, SQ1]` — the survivors between the two SQs also need their dests
+   freed. So ranges are a monotonic, non-overlapping sequence, and each is
+   walked exactly once from its SQ to the next older range's SQ.
+2. **The correct walk boundary is the previous range's SQ, not the ROB tail.**
+   The walk must start from the PREVIOUS range's boundary so it adds only the
+   new region — never re-walking already-freed entries. This is the boundary
+   the model must carry (per-thread "previous range SQ").
+3. **The 6f leftover (`rob_cl.py:1575-1579` `_sq_ignored`, same-SQ-ignore) MUST
+   be removed** — under this model Range #2 extends Range #1, not ignored.
+4. The per-entry `reclaimed` bit may be UNNECESSARY under this model — the
+   non-overlapping ranges make re-delivery structurally impossible (each range
+   walked once). The walk needs only the per-thread range-boundary state.
+
+RE-ROUTE to the analyzer: deliver the FINAL mechanism per this model — the
+per-thread monotonic range-boundary state that lets each squash extend the
+previous range (or open a new lower range), the walk logic that starts from the
+previous boundary, the 6f-ignore removal, and whether the `reclaimed` bit is
+still needed (or eliminated). Validate it resolves the same-SQ double-free, the
+s20401 refetch coverage, and the older-squash supersede, with the spec §3.6.2
+amendment (SQ+1 → tail + monotonic-ranges rule).
+
+### Revision 6i (2026-08-30, USER-AUTHORIZED FINAL): range-list + free-on-complete walk + reclaimed bit
+
+Grill outcome — the user's range-list model refined to two cases (NEW range
+above, SUBSUME below; "extend" is the degenerate subsume at the same bound),
+combined with a **continuous free-on-complete walk** and the per-entry
+`reclaimed` bit:
+
+**Range-list (per thread, monotonic non-overlapping):** a small list of
+`(lower_bound, tail)` ranges. A new squash is NEW-ABOVE (bound > top → create a
+disjoint range above) or SUBSUMES (bound ≤ a range's bound → collapse that +
+all above into `(new_bound, new_tail]`; older ranges below are kept). Every
+squashed entry belongs to exactly ONE range.
+
+**The walk (USER-AUTHORIZED):** EACH cycle the squash walk scans the ROB from
+HEAD to TAIL and processes any entry that is: (1) in a squash range, (2) WB'd
+(can commit), and (3) **not reclaimed**. Processing = free dest → FIP, release
+IQ/dependencies, invalidate the entry. The `reclaimed` bit is set when
+processed, cleared at insert. This is a CONTINUOUS free-on-complete scanner,
+not a one-shot walk — it naturally handles range changes (extension/subsumption
+just make more entries "in range"), out-of-order WB (only frees when can-
+commit), and free-once (reclaimed bit). **No re-free, no leak, no deadlock.**
+
+**Removed:** the 6f experiment (`rob_cl.py:825-852`, `:1575-1579` same-SQ-ignore)
+— falsified (deadlocks on the refetched wrong-path); it must NOT ship.
+
+**The `sc_failed` insert-reset** (`sq_store_cl.py` up_process_insert,
+`entry["sc_failed"] = False`) — pre-existing, must ship with the fix.
+
+**Spec amendments (with the merge):**
+- ROB_Block_Spec §3.6.2: change the Phase-3 range from `seqNum > SQ` to
+  `SQ+1 → tail` (matching review-resolution `2026-06-28-o3c2-review-
+  resolutions.md:67` + the model's `_state_walk_tail`), and add the range-list
+  (new-above / subsume) + the free-on-complete-walk-with-reclaimed rule.
+- LSQ_Block_Spec §2.1/§1.3/§3.5: re-key the pointer-gate sections to
+  translate-completion (Rev 6b).
+- LSQ_Block_Spec §1.13 line 357 + §277-278: non_spec gates the D-Cache write
+  (canWB, release-only for SCs), NOT the FSM transition; delete the 08-29
+  "release barrier = SC at WB head" paragraph.
+- Commit_Block_Spec §3.5: canonical non-spec release semantics restored.
+
+**Validation set:** rv64ua-p-lrsc + rv64ua-v-lrsc exit=1; the -p- AMO sweep
+(18/18); add/addw det=0+1; rv64ui-v-add; rv64uziccid-p-ziccid; fence_i; ROB
+block tests (all green) + a new same-SQ-subsumes test (second squash at the
+same bound → the range subsumes → no re-free); SQStore/LQCore/WriteBack/Commit
+block tests.
+
+### Revision 6j (2026-08-30): 6i integration gap — free-on-complete breaks fetch
+
+Implementer stop (6i realized; double-free FIXED — reclaimed bit works — but
+fetch STALLS for all tests):
+- `rv64ua-p-lrsc` TIMEOUT @80K (SC loop stalls ~2270); `rv64ui-p-add`/`addw`
+  TIMEOUT (regression from 6c PASS — the decisive bisection: canonical rob_cl
+  → add PASSes, 6i → TIMEOUT); ziccid PASS; fence_i TIMEOUT; ROB block 3 fail
+  (free-on-complete semantics vs the walk tests).
+- Stall symptoms: ROB empty, `free_done=True`, but fetch NEVER resumes (no new
+  dispatch); an ordinary inst (s2270 lrsc / s2580 add) reaches the ROB head,
+  gets released (CMT_NSREL), but NEVER executes (no WB), then the stream dies.
+- The 6i walk PROCESSES entries (FIP delivery + reclaimed) but does NOT release
+  their IQ entries and does NOT re-fire the fetch/redirect recovery; the
+  free_done full-ROB scan + tail_seq computation (empty range at count=1) are
+  likely secondary.
+
+RE-ROUTE to the analyzer: the 6i model is sound but INCOMPLETE — it needs the
+end-to-end recovery integration: (a) a squashed entry's IQ entry released
+(not just the dest), (b) the walk completion re-firing the fetch/redirect so
+the stream resumes, (c) the ROB→O3Control→Rename→IQ handshake that 6i's
+free-on-complete timing breaks. Deliver the integration spec (per block, with
+the handshake the current one-shot walk used that 6i dropped).
+
+### Revision 6j (2026-08-30, USER-AUTHORIZED): the walk-vs-retirement race + integration
+
+Analyzer root cause (validated): the 6i free-on-complete walk RACES the ROB's
+squashed-only retirement. The ROB invalidation (ADR 0034 §2) sets
+`can_commit=True` on every squashed entry, so Commit's `squashed_only` drain
+retires them from the head as fast as they become heads — BEFORE the walk's
+`free_ptr` (tail→head) reaches them. Retired entries leave the ROB, so the walk
+never frees their dests → FreeList exhausts (~26 squashes, class=0 available=0)
+→ Rename can't allocate → pipeline stalls (add last_cmt=2580, lrsc=2270).
+Evidence: walk free_ptr 123→111 while head advances 118→131 (they CROSS); 9/14
+dests freed, 5 leaked; FL_EMPTY + REN_FREELIST_EMPTY stuck. SECONDARY: the 6i
+`reclaimed`-set was only on the CONTINUE path, not the NEW path → `free_done`'s
+full-ROB scan hangs ~30 cycles per squash.
+
+**USER-AUTHORIZED 6j integration (6 parts):**
+1. **Gate the squashed_only drain on `reclaimed`** (ROB `_rob_retire_method` +
+   Commit): do NOT retire a squashed entry whose `reclaimed` is False — keeps
+   every squashed entry in the ROB until the walk frees its dest. Per
+   ROB_Block_Spec:378 (squashed entries remain + drain via normal retirement),
+   made conditional on the walk's per-entry progress. One AND-gate on the
+   retire loop; HW-realizable.
+2. **Apply the 6i free-on-complete logic uniformly to BOTH walk paths** (NEW
+   `req=True` AND CONTINUE) — set `reclaimed` on every processed entry, same
+   range-membership + can_commit gate. Makes `free_done` consistent.
+3. **Retirement-proof `free_done`** — the full-ROB scan must not report True
+   merely because a squashed entry retired (with (1) entries can't retire
+   before reclaim; the scan is then correct).
+4. **Fix `tail_seq`** — compute the range tail from the COMMITTED ROB state at
+   squash-commit time (youngest in-range seqnum), not the stale request-time
+   physical `squash_tail`; guard the empty-ROB-at-count-1 `(bound,bound]` case.
+5. **FIP ring clear defer** — on a new squash, don't discard a prior walk's
+   in-flight FIP pushes (with (1) the prior walk's entries stay until
+   reclaimed; the clear may be deferred until prior `free_done`).
+6. **ROB block tests** — the 3 failing walk tests need NO semantic change
+   (they expect immediate `free_done`, which IS the 6i behavior once NEW path
+   sets `reclaimed`).
+
+**Spec amendments (with the merge):** ROB_Block_Spec §3.6.2 — the
+`SQ+1 → tail` + range-list amendment (6i) PLUS the "retire-gated-on-reclaimed"
+rule. Document the walk-vs-retirement ordering (the current spec is silent).
+
+**Validation set:** rv64ui-p-add + addw (det=0+1), rv64ua-p-lrsc + rv64ua-v-lrsc
+(exit=1), the -p- AMO sweep (18/18), rv64ui-v-add, rv64uziccid-p-ziccid,
+fence_i, ROB block tests (all, incl. the 3 walk), SQStore/LQCore/WriteBack/
+Commit block tests. rv64ua-v-lrsc's Sv39-stage stall = out of scope (separate
+issue).
+
+### Revision 7 (2026-08-31, USER-AUTHORIZED): SC violation scan fires on TLB response (direct-EA fix)
+
+**Problem (rv64ua-p-lrsc exit=11 @49001):** test_3's LR/SC loop writes 25 duplicate values → foo=999. Root cause: SCs on the ADR 0030 direct-EA path go `fsm='idle' → 'executed'` (via `non_spec_release`, sq_store_cl.py:1584) WITHOUT passing through `fsm='translated'`. The store-on-load violation scan (`up_once_store_translated`, line 1756) requires `fsm=='translated'`, so it NEVER runs for these SCs. A younger speculative LR reads stale D-Cache (before the SC's writeback), commits, and is never squashed by the violation check — the load-may-execute-speculatively-but-must-be-squashed backstop is missing.
+
+**Grill (2026-08-31):**
+- Q1: key the violation trigger on the **TLB response of a store** (the `set_phys_addr`/`eff_addr_valid` moment), NOT on `fsm=='translated'` — no scan-and-select by fsm. → **YES**
+- Q2: keep the `non_spec_release` direct-set `fsm='executed'` (needed for 6a's dependents_broadcast); the violation scan just needs the TLB-response trigger. → **YES**
+- Q3: no interaction with 6a/6b (6b gates LQ commit-pop; the scan is separate). → **YES**
+- Q4: validation set = full lrsc chain + block tests. → **YES**
+
+**Mechanism (functional spec):** move the violation push from `up_once_store_translated` to `up_process_insert`, firing it directly when a store's TLB response sets `eff_addr_valid=True` (the `set_phys_addr` application). This covers BOTH:
+- the `idle→translated` path (normal stores, SCs that reach translated before release), AND
+- the ADR 0030 direct-EA path (`idle→executed`, never `translated`).
+
+**Per-block changes (functional):**
+1. `sq_store_cl.py up_process_insert`: in the `set_phys_addr` application (non-split success branch ~line 1529-1536 and split-success ~1503-1511), after setting `eff_addr_valid=True`, buffer the violation_check args into `pending_violation_push_*` (the existing buffer) — mirroring what `up_once_store_translated` currently does at lines 1773-1808. Covers the SC direct-EA case (fsm may be `idle` or already `executed`).
+2. `sq_store_cl.py up_once_store_translated`: REMOVE the violation-push buffering (lines 1773-1808, the `if entry["eff_addr_valid"] and not entry["cache_maintenance"]` block). Keep the fsm transitions (translated → waiting_data/executed). The block no longer touches `pending_violation_push_*`.
+3. `sq_store_cl.py` constraints: `up_process_insert < up_once_violation_push` must hold (currently `up_once_store_translated < up_once_violation_push`). Update the constraint chain: `U(up_process_insert) < U(up_once_violation_push)`. Check the `cache_maintenance` skip is preserved (CBO stores don't fire the scan).
+4. `lq_core_cl.py up_once_violation_process`: NO change (already scans full LQ, catches `eff_addr_valid` loads, squashes).
+
+**Why sound:** the violation scan is the architectural backstop — "a load may execute speculatively and write the RF, but must be squashed if an older store's violation check flags it." Keying it on the TLB response (PA known) rather than fsm restores it for the direct-EA SC path. HW-realistic: the scan is a PA-overlap comparison over the LQ, no fsm dependency. No new interfaces.
+
+**Validation set:** `rv64ua-p-lrsc` (exit=1, foo=1024), `rv64ua-v-lrsc`, `rv64ua-p-amoxor_d` + AMO sweep (18/18), `rv64ui-v-add`, block tests (SQStore/LQCore/WriteBack/Commit/ROB), plus a focused block test that an SC on the direct-EA path fires its violation scan and squashes a younger overlapping load.

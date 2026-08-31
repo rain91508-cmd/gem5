@@ -1045,6 +1045,14 @@ class IEWCL(Component):
             # ic_mispredict_inst stays empty (not a branch mispredict).
             if s.pending_mem_violation is not None:
                 tid, load_seq, load_pc = s.pending_mem_violation
+                import os as _os_mv
+
+                if _os_mv.environ.get("DF_TRACE_P175"):
+                    print(
+                        f"[IEW_MEMVIOL] load_seq={load_seq} "
+                        f"load_pc=0x{load_pc:x}",
+                        flush=True,
+                    )
                 req = _make_iew_to_commit_req()
                 req.ic_squash[tid] = True
                 req.ic_squash_seqnum[tid] = load_seq
@@ -1067,7 +1075,9 @@ class IEWCL(Component):
                 seqnum, tid, actual_target, branch_taken = s.pending_mispredict
                 import os as _os_mp
 
-                if _os_mp.environ.get("BGE_DEBUG"):
+                if _os_mp.environ.get("BGE_DEBUG") or _os_mp.environ.get(
+                    "DF_TRACE_P175"
+                ):
                     print(
                         f"[IEW_MISPRED] sn={seqnum} target=0x{actual_target:x} "
                         f"taken={branch_taken}",

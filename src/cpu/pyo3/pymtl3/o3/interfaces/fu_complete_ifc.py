@@ -191,6 +191,13 @@ class FUCompleteBundle:
     # translate_result fault descriptor; FUPool leaves it empty and WriteBack
     # falls back to fault_type/actual_target for non-memory faults.
     fault_info: "FaultInfo" = field(default_factory=FaultInfo)
+    # Revision 6a-2 (2026-08-29): store-conditional marker carried from
+    # LSQExecuteRespBundle (set by to_fu_complete_bundle and the SQ bypass
+    # fire site) so WriteBack can key its can_commit skip on it — an SC's
+    # FU-result path (the executed-time store bypass, dest_count=0) sets NO
+    # can_commit; the SC's ROB completion comes from its SQ writeback ack
+    # (the dest-writing load vehicle, dest_count=1).
+    is_sc: bool = False
     # ADR 0040: the CSR SFU's trap/return redirect PC. For exceptions
     # (ECALL/EBREAK/illegal) this is the mode-aware trap vector target
     # (mtvec/stvec base + 4*cause for vectored mode); for return-from-trap
@@ -245,6 +252,7 @@ class FUCompleteBundle:
             "sq_idx": int(self.sq_idx),
             "wbinfo": self.wbinfo.to_dict(),
             "fp_flags": int(self.fp_flags),
+            "is_sc": bool(self.is_sc),
             "fault_info": self.fault_info.to_dict(),
             "trap_updates": (
                 dict(self.trap_updates) if self.trap_updates else None
@@ -276,6 +284,7 @@ class FUCompleteBundle:
             sq_idx=d.get("sq_idx", -1),
             wbinfo=WBInfo.from_dict(d.get("wbinfo", {})),
             fp_flags=d.get("fp_flags", 0),
+            is_sc=bool(d.get("is_sc", False)),
             fault_info=FaultInfo.from_dict(d.get("fault_info", {})),
             trap_updates=(
                 dict(d["trap_updates"]) if d.get("trap_updates") else None
@@ -389,6 +398,11 @@ class LSQExecuteRespBundle:
             fault_info=self.fault_info,
             wbinfo=self.wbinfo,
             decr_wb_outstanding=False,  # LSQ always sets 0 per spec
+            # Revision 6a-2 (2026-08-29): carry the SC marker through the
+            # conversion so WriteBack can key its can_commit skip on it
+            # (an SC's FU-result path sets NO can_commit — the SC completes
+            # at its SQ writeback ack).
+            is_sc=self.is_sc,
         )
         # ADR 0033 §10: forward cluster_id + iq_local_id to wbinfo so
         # WriteBack (narrowed role) can route fu_real_complete if needed.

@@ -236,8 +236,15 @@ class TestSCLR:
             write_calls.append(req.phys_addr)
 
         dut.dcache_store_pa_req.method = capture_write
-        dut.commit_stores(tid=0, youngest_seqnum=1)
-        dut.sim_tick()  # commit → canWB=True; writeback engine: SC fast-complete
+        # Revision 6 (2026-08-29, rv64ua lrsc): an SC's canWB is RELEASE-ONLY
+        # — commit_stores does NOT set it (the SC's D-Cache write must wait
+        # for the canonical non-spec release at the ROB head).  Drive the
+        # release explicitly via non_spec_release (the round-6 authorized
+        # path): it clears non_spec, sets canWB, AND transitions the SC to
+        # fsm='executed' (6a-1) so the WB walk can run the reservation check.
+        dut.non_spec_release(seqnum=1)
+        dut.sim_tick()  # release → canWB=True + fsm='executed'
+        dut.sim_tick()  # WB walk: SC reservation check → fast-complete
         assert dut.state_sq[0]["completed"] is True
         assert dut.state_sq[0]["committed"] is True
         assert len(write_calls) == 0  # SC failure: no D-Cache write
@@ -973,7 +980,12 @@ class TestFenceOrdering:
         # Fix B gate (eff_addr_valid && data_valid) otherwise keeps B from
         # ever reaching the SC reservation check.
         dut.state_sq[1]["data_valid"] = True
+        # Revision 6 (2026-08-29, rv64ua lrsc): an SC's canWB is RELEASE-ONLY
+        # — commit_stores does NOT set it (it still sets A's, a normal store).
         dut.commit_stores(youngest_seqnum=2)
+        # Release B explicitly (the round-6 authorized path): clears non_spec,
+        # sets B's canWB, and transitions B to fsm='executed' (6a-1).
+        dut.non_spec_release(seqnum=2)
         dut.sim_tick()
         dut.sim_tick()  # A fires
         # Set up capture BEFORE store_complete triggers batch-pop

@@ -141,6 +141,10 @@ class LSQParentCL(Component):
         # (SQ CallerIfcCL -> LQ CalleeIfcCL).  LQ un-stalls loads waiting
         # on a partial-forwarding store that has now completed (Spec §3.6).
         s.sq_store.store_complete_notify //= s.lq_core.store_complete_notify
+        # Revision 6b (USER-DIRECTED): SQStoreCL fires clear_youngest_pointer
+        # (sq_idx) when a store completes TRANSLATION; LQCoreCL resets the
+        # gated loads' youngest_older_store_sq_idx to INVALID.
+        s.sq_store.clear_youngest_pointer //= s.lq_core.clear_youngest_pointer
         # C3: SQ broadcasts dependents bit vector to LQ when a store reaches
         # fsm='executed' (SQ CallerIfcCL -> LQ CalleeIfcCL).  LQ decrements
         # pending_producers on matching entries and un-stalls when 0
@@ -501,6 +505,11 @@ class LSQParentCL(Component):
         s.pending_insert_load_producer_seq = (
             0  # seqnum tag (set in up_process)
         )
+        # Revision 6b (2026-08-29, USER-DIRECTED): youngest older store
+        # sq_idx for the load, computed at dispatch (up_process) from the SQ
+        # tail + count.  INVALID (-1) when no older store exists.  The load's
+        # LQ entry is retained until this store TRANSLATES.
+        s.pending_insert_load_youngest_older_store_sq_idx = -1
         # C3: Two-phase dependents setup (Spec §1.13, ADR 0024 D3).  In
         # Cycle N, up_process forwards insert to LQCoreCL, snapshots the
         # producer seqnum from sq[producer_sq_idx].seqnum, and buffers the
@@ -1311,6 +1320,51 @@ class LSQParentCL(Component):
                     < s.pending_insert_load_seqnum
                 ):
                     sq_head += 1
+                # Revision 6b (USER-DIRECTED): record the SQ index of the
+                # YOUNGEST store before this load (the SQ tail at dispatch),
+                # or INVALID (-1) if no older store exists.  `sq_head` (after
+                # the same-cycle adjustment) is the next SQ slot to allocate —
+                # the youngest older store is sq_head-1.  The ALREADY-
+                # COMPLETED guard (vs the old writeback-keyed mechanism): do
+                # NOT point at a store that has already TRANSLATED
+                # (eff_addr_valid=True — its violation scan already ran, so
+                # the load need not be retained for it).  Only retain for
+                # stores still un-translated.  Walk the window (sq_head-1 down
+                # to store_head) and pick the youngest un-translated store; if
+                # all older stores are translated, INVALID.
+                _base_young = tid * s.cfg_sq_per_thread
+                _local_head = s.sq_store.state_store_head[tid]
+                _youngest_sq_idx = -1
+                # Same-cycle older pending store (sq_head was adjusted +1):
+                # not yet in state_sq, but it IS an older store and is by
+                # definition not yet translated — it is the youngest.
+                _same_cycle_older = (
+                    s.pending_insert_store
+                    and s.pending_insert_store_tid == tid
+                    and not s.pending_insert_store_processed
+                    and s.pending_insert_store_seqnum
+                    < s.pending_insert_load_seqnum
+                )
+                if _same_cycle_older:
+                    _youngest_sq_idx = _base_young + (
+                        (sq_head - _base_young - 1) % s.cfg_sq_per_thread
+                    )
+                else:
+                    for _off in range(s.cfg_sq_per_thread):
+                        _li = (sq_head - _base_young - 1 - _off) % (
+                            s.cfg_sq_per_thread
+                        )
+                        if _li == (_local_head - 1) % s.cfg_sq_per_thread:
+                            break
+                        _se = s.sq_store.state_sq[_base_young + _li]
+                        if not _se.get("valid", False):
+                            continue
+                        if not _se.get("eff_addr_valid", False):
+                            _youngest_sq_idx = _base_young + _li
+                            break
+                s.pending_insert_load_youngest_older_store_sq_idx = (
+                    _youngest_sq_idx
+                )
                 # C2 + ADR 0024 D5 REVERSAL: snapshot the StoreSet predicted
                 # producer seqnum from sq[producer_sq_idx].seqnum — at
                 # dispatch the producer is guaranteed alive (LFST valid ⟺ not
@@ -1352,6 +1406,9 @@ class LSQParentCL(Component):
                     predicted_producer_sq_idx=producer_sq_idx,  # ADR 0024 D5
                     predicted_producer_seq=producer_seqnum,  # ADR 0024 D5
                     force_virt=s.pending_insert_load_force_virt,  # Hypervisor
+                    youngest_older_store_sq_idx=(
+                        s.pending_insert_load_youngest_older_store_sq_idx
+                    ),
                 )
                 # C3: Buffer dependents setup for Cycle N+1 (two-phase
                 # pattern).  LQCoreCL's insert handler resets
@@ -2095,6 +2152,8 @@ class LSQParentCL(Component):
                 # fields (siblings *_producer_seq / *_lq_idx reset above).
                 s.pending_insert_load_producer_sq_idx = 0
                 s.pending_insert_load_dependents_producer_sq_idx = 0
+                # Revision 6b: reset youngest older store pending.
+                s.pending_insert_load_youngest_older_store_sq_idx = -1
                 # C3: reset two-phase dependents setup pending state
                 s.pending_insert_load_dependents_setup = False
                 s.pending_insert_load_dependents_lq_idx = 0

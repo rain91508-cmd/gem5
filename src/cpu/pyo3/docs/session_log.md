@@ -9,6 +9,77 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-31: **lrsc COMPLETE — Revision 7 (SC violation scan fires at TLB
+  response) MERGED + VERIFIED** on canonical (staged, not committed). Plan-set
+  `2026-08-27-plan-set-vv-lrsc-ziccid.md` Revision 7.
+  - **Root cause (both remaining lrsc failures — p-lrsc data-value bug AND
+    v-lrsc Sv39 stall were the SAME bug):** SCs on the ADR 0030 direct-EA path
+    went `fsm='idle' → 'executed'` (via `non_spec_release`, sq_store_cl.py:1584)
+    WITHOUT passing through `fsm='translated'`. The store-on-load violation scan
+    (`up_once_store_translated`, gated on `fsm=='translated'`) NEVER ran for
+    them. A younger speculative LR read stale D-Cache (the SC's writeback hadn't
+    landed), committed, and was never squashed — the load-may-execute-
+    speculatively-but-must-be-squashed backstop was missing. Cycle-level
+    evidence: LR 4364 read `foo=0x11` at cyc=1939, SC 4360's writeback (`0x12`)
+    fired at cyc=1947; SC 4360's violation scan never fired (no `SC_VIOL_PUSH`
+    for seq=4360); the first squash was for the NEXT iteration (violator_sn=4370,
+    too late).
+  - **Fix:** the violation scan now fires at the **TLB response** — in
+    `up_process_insert`, when `set_phys_addr` sets `eff_addr_valid=True` (the
+    3 buffering sites: split-frag1, split-frag0, non-split). Moved out of
+    `up_once_store_translated` (which only does the fsm transitions now).
+    Constraint: `U(up_process_insert) < U(up_once_violation_push)` (was
+    `up_once_store_translated < ...`). CBO/cache-maintenance stores still skip
+    the scan (ADR 0018).
+  - **Verified on canonical:** `rv64ua-p-lrsc` PASS exit=1 @54572 (foo=1024);
+    `rv64ua-v-lrsc` PASS exit=1 (det=0+1 @121301); AMO spot-check 3/3
+    (amoxor_d/amoadd_d/amoswap_d); add/addw 3/3 (det=0+1); SQStore 117 + LQCore
+    118 block tests PASS. No regressions. **rv64ua-p-* 19/19, rv64ua-v-* 19/19.**
+  - **Files:** `pymtl3/o3/sq_store_cl.py` (the 3 buffering sites + the
+    `up_once_store_translated` removal + the constraint + comments).
+  - **Follow-ups:** none remain for lrsc. `rv64uziccid-v-ziccid` residual
+    TIMEOUT (ADR 0011 flush-on-store policy) still OPEN; MCE producer wiring,
+    fence_i hist over-hold, mid-block-branch bpred gap, LQ squash-walk latent,
+    ADR 0029 aq/rl bar-scan TODO unchanged.
+
+- 2026-08-30: **lrsc fix chain MERGED + VERIFIED** (Revisions 6a/6b/6c/6i/6j,
+  plan-set `2026-08-27-plan-set-vv-lrsc-ziccid.md`). Resolves the lrsc
+  double-free + walk/retirement deadlock; the SC-completes-at-writeback +
+  range-list/reclaimed + squashed_only-reclaimed-gate chain.
+  - **Root cause (multi-round):** (1) the SC's ROB `can_commit` was set by its
+    FU rd-writeback, so it reached the head already-executed and skipped the
+    canonical non-spec release → the SC never reached `executed` → the
+    `dependents_broadcast` never fired → StoreSet-predicted younger LRs
+    deadlocked. (2) Two legitimate same-boundary squashes (SC→LR mem-viol +
+    loop-branch mispredict, both SQ=20367) made the Phase-3 walk re-deliver an
+    already-reclaimed entry → **FreeList double-free** (phys reg 175, 31×).
+    (3) The free-on-complete walk raced the ROB's squashed-only retirement →
+    dests leaked → FreeList exhausted → pipeline stall.
+  - **Fix:** (6) SC executes at its SQ writeback ack (FU result sets no
+    can_commit/rd; the ack delivers the true success value + ROB
+    completion + broadcast). (6a) release performs the `fsm='executed'`
+    transition; `is_sc` plumbed through `FUCompleteBundle`. (6b) re-added the
+    LQ retention backstop (load stays LQ-resident until the youngest older
+    store translates) — clear-on-translate, translate-keyed. (6c) removed
+    `is_store_conditional` from rename's `rob_insert_set_can_commit`. (6i)
+    range-list (monotonic non-overlapping `(lower_bound, tail)`; new-above /
+    subsumes) + per-entry `reclaimed` bit + free-on-complete walk. (6j)
+    `squashed_only` drain gated on `reclaimed`, uniform `reclaimed` on both
+    walk paths, retirement-proof `free_done`, `tail_seq` from committed tail,
+    FIP-clear defer. Plus the `sc_failed` insert-reset.
+  - **Files:** `pymtl3/o3/{rob_cl,sq_store_cl,commit_cl,lq_core_cl,lsq_parent_cl,
+    iew_cl,o3_control_cl,rename_cl,write_back_cl}.py`,
+    `pymtl3/o3/interfaces/fu_complete_ifc.py`,
+    `pymtl3/o3-block-tests/SQStore/{conftest,test_sq_store_cl}.py`.
+  - **Verified on canonical:** add/addw det=0+1 PASS, fence_i/ziccid/v-add PASS,
+    `-p-` AMO sweep 18/18 PASS, block tests ROB 59/Rename 84/Commit 65/SQStore
+    117/LQCore 118/WriteBack 89 = 532 PASS. `rv64ua-p-lrsc` walk/retirement
+    deadlock fixed (advances ~24710→49001) — **but FAIL exit=11 @49001** on the
+    KNOWN pre-existing SC data-value bug (a2 dependency; separate follow-up).
+    No double-free, no FreeList exhaustion.
+  - **Follow-ups (OPEN):** (1) `rv64ua-p-lrsc` SC data-value bug (a2 dep),
+    (2) `rv64ua-v-lrsc` Sv39-stage stall. Merged files staged (not committed).
+
 - 2026-08-25: **All block-level test failures FIXED** (plan-set
   `2026-08-25-plan-set-block-test-stale-fixes.md`). Two-phase analyze →
   grill → implement.

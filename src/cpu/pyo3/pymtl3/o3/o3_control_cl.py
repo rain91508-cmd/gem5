@@ -509,6 +509,7 @@ class O3ControlCL(Component):
             for tid in range(s._cfg_max_threads):
                 squash = s.commit._next_bc_rename_squash[tid]
                 rob_squashing = s.commit._next_bc_rename_rob_squashing[tid]
+
                 # Also continue walking while Rename is in Squashing and
                 # hasn't seen both done flags — Commit may exit
                 # ROBSquashing (internal walk done) before Rename's

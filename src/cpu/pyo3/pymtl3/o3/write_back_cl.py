@@ -785,10 +785,29 @@ class WriteBackCL(Component):
                     #   misc_reg_val. Other fields (dest_reg, result,
                     #   branch_*, effective_addr) are populated for
                     #   completeness but not currently consumed by ROB.
-                    _rob_update.wb_rob_update_valid[_wb_slot] = True
-                    _rob_update.wb_rob_update_seqnum[_wb_slot] = bundle.seqnum
-                    _rob_update.wb_rob_update_set_completed[_wb_slot] = True
-                    _rob_update.wb_rob_update_set_can_commit[_wb_slot] = True
+                    # Revision 6a-2 (2026-08-29, rv64ua lrsc): an SC's
+                    # FU-result path sets NO can_commit. The executed-time
+                    # store bypass for an SC (is_sc=True, dest_count=0) is
+                    # exactly that FU-result path — the ROB slot stays
+                    # invalid so the entry keeps robhi_executed=False and
+                    # the canonical non-spec release gate (A) at the head
+                    # stays reachable. The SC's ROB completion comes from
+                    # its SQ writeback ack (the dest-writing load vehicle,
+                    # is_sc=True, dest_count=1), which passes this guard.
+                    # Bundle processing (processed flags / in-flight
+                    # counters) continues unchanged — only the ROB marking
+                    # is suppressed.
+                    if not (bundle.is_sc and bundle.dest_count == 0):
+                        _rob_update.wb_rob_update_valid[_wb_slot] = True
+                        _rob_update.wb_rob_update_seqnum[_wb_slot] = (
+                            bundle.seqnum
+                        )
+                        _rob_update.wb_rob_update_set_completed[_wb_slot] = (
+                            True
+                        )
+                        _rob_update.wb_rob_update_set_can_commit[_wb_slot] = (
+                            True
+                        )
                     if bundle.fault_detect:
                         # cl_check: allow=R32
                         # DECISION 1 (F3): memory translation faults carry a
