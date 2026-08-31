@@ -55,7 +55,7 @@ Called by the IQ when a memory instruction is issued (all register dependencies 
 | Method | Args | `rdy()` | Buffered to | Action site |
 |--------|------|---------|-------------|-------------|
 | `execute_load` | `(inst, tid, lq_idx, eff_vaddr, size, flags)` | entry FSM == `Idle` && `!stalled[lq_idx]` && **any** `pending_exec_load[p] is None` | `pending_exec_load[LoadPorts]` (per-port slot) | `@update_once`: DTLB req → (on paddr) SQ CAM forward → D-Cache req or forward hit |
-| `execute_store` | `(inst, tid, sq_idx, eff_vaddr, size, store_data, flags)` | entry FSM == `Idle` && **any** `pending_exec_store[p] is None` | `pending_exec_store[StorePorts]` (per-port slot) | `@update_once`: DTLB req → (on paddr) write `state_sq_data`/`state_sq_eff_addr` at edge; run violation scan; AMO/SC set `canWB` |
+| `execute_store` | `(inst, tid, sq_idx, eff_vaddr, size, store_data, flags)` | entry FSM == `Idle` && **any** `pending_exec_store[p] is None` | `pending_exec_store[StorePorts]` (per-port slot) | `@update_once`: DTLB req → (on paddr) write `state_sq_data`/`state_sq_eff_addr` at edge; run violation scan; AMO sets `canWB` at execute. An SC's `canWB` is **RELEASE-ONLY** (lrsc Revision 6) — set by `nonSpecInstReady`→`non_spec_release` at the ROB head, never here and never by `commit_stores` (§3.5). |
 
 `lq_idx`/`sq_idx` are the dispatch-allocated entry indices (echoed back from the DynInst). `eff_vaddr` is the Phase-B effective (virtual) address. The LSQ does **not** compute the EA.
 
@@ -82,7 +82,7 @@ Called by the IQ when a memory instruction is issued (all register dependencies 
 | Method | Args | `rdy()` | Buffered to | Committed by |
 |--------|------|---------|-------------|--------------|
 | `commit_loads` | `(tid, youngest_seqnum)` | always | `pending_commit_load[tid]` | `@update_ff`: pop LQ head entries with `seqNum ≤ youngest_seqnum` (frees LQ entries) |
-| `commit_stores` | `(tid, youngest_seqnum)` | always | `pending_commit_store[tid]` | `@update_ff`: walk SQ forward, set `state_sq_canWB = 1` for entries with `seqNum ≤ youngest_seqnum`; increment `state_storesToWB` |
+| `commit_stores` | `(tid, youngest_seqnum)` | always | `pending_commit_store[tid]` | `@update_ff`: walk SQ forward, set `state_sq_canWB = 1` for entries with `seqNum ≤ youngest_seqnum`; increment `state_storesToWB`. **SC entries (`is_sc`) are EXCLUDED** — an SC's `canWB` is RELEASE-ONLY, set only by `nonSpecInstReady`→`non_spec_release` at the ROB head (lrsc Revision 6). |
 | `nonSpecInstReady` | `(seqnum)` | always | `pending_non_spec_ready` | `@update_ff`: clears the `non_spec` stall on the SQ entry matching `seqnum` (atomics / load-acquire / store-release). Replaces the prior IQ→MDU `nonSpecInstReady` path — Commit now signals the LSQ directly (ADR 0020 decision 4). See §1.13. |
 | `fence_complete` | `(seqnum)` | always | `pending_fence_complete` | `@update_ff`: removes `seqnum` from `loadBarrierSNs`/`storeBarrierSNs` (§1.13), unblocking younger memory ops of matching type. FENCE does NOT allocate an LQ/SQ entry; it is tracked only in the barrier SN sets (moved from MDU per ADR 0020 decision 4). |
 | `ic_squash` | `(tid, squashed_seqnum)` | always | `pending_squash[tid]` | `@update_ff`: walk LQ tail→head invalidating entries with `seqNum > squashed_seqnum`; walk SQ tail→head invalidating uncommitted (`canWB==0`) entries, **stop** at first `canWB==1` (committed stores survive). Walks `SquashWidth` entries/cycle. (Renamed from `squash` per ADR 0007; source is IEW Control.) |
@@ -275,7 +275,7 @@ Sent AFTER the memory access completes (load, store, AMO, LR/SC): combinational 
 - The LSQ does **NOT** execute the atomic/acquire/release until Commit sends `nonSpecInstReady(seqnum)` (§1.3) — a new Commit→LSQ direct CalleeIfcCL that replaces the prior IQ→MDU `nonSpecInstReady` path.
 - Once `nonSpecInstReady` is received, the SQ entry's `non_spec` stall is cleared and the normal execute/writeback path proceeds.
 - **`non_spec` gates EXECUTION, NOT translation (lrsc FINAL mechanism, 2026-08-28):** the `non_spec` flag gates only the store's execution transition (the `translated → executed/waiting_data` FSM step that leads to `canWB` + D-Cache writeback). Translation is **not** gated: every store — including a `non_spec` store-conditional (SC) — runs its DTLB translation + `set_phys_addr` (→ `eff_addr_valid=True`) + its **store-on-load violation scan** at translate-time. The SC's violation scan at translate squashes any younger load that read stale D-Cache before the SC's physical address was known, closing the stale-read race at its source. The SC must NOT set `canWB` or write D-Cache until `nonSpecInstReady` clears `non_spec`.
-- **Non-spec release barrier = "SC at D-Cache writeback head" (lrsc FINAL revision, 2026-08-29):** Commit gates `nonSpecInstReady` on the **combinational query `non_spec_store_at_wb_head(tid, seqnum)`** (Commit→IEW→LSQ), which returns True when the SQ entry matching `seqnum` — the non-spec store at the ROB head (SC / atomic / release) — sits at `state_storeWBIt[tid]`, the D-Cache writeback head. The LSQ provides this query by scanning `state_sq` for the matching `seqnum` and returning True iff its SQ index == `state_storeWBIt[tid]`. Because the writeback walk advances `state_storeWBIt` in strict SQ-index (program) order and does NOT skip a `canWB` store, the non-spec store reaching the WB head implies **all older stores have been written back** — the precise ordering barrier. This replaces the prior global `iew_has_stores_to_wb == 0` gate (which blocked the SC on younger stores it has no ordering dependency on — the deadlock behind the SC-success loop's store-producing burst). The matching entry's own `canWB` is intentionally NOT required: it is still `False` at this point (set only by the `nonSpecInstReady`→`non_spec_release` this query gates). Spec-aligned with §3.5's existing "SC at SQ head before its packet may send (`state_storeWBIt != state_sq_head → break`)".
+- **Non-spec release = canonical ROB-head gate; SC `canWB` is RELEASE-ONLY (lrsc Revision 6, 2026-08-29):** Commit releases a non-spec store with the **canonical** non-spec release gate — `rob_retire_count == 0` **and** `not iew_has_stores_to_wb` (i.e. the ROB head is un-executed and no store is pending writeback) — the `nonSpecInstReady(seqnum)` path of §1.3/§3.5. The SC's SQ `canWB` is set **only** by this release (`non_spec_release`), never by `commit_stores` and never at execute — so the SC's D-Cache write cannot proceed before the canonical release fires. (The 2026-08-29 `non_spec_store_at_wb_head` "SC at WB head" release-barrier mechanism was **superseded and removed** — see Commit_Block_Spec §3.5.)
 
 **Strictly-ordered loads (MMIO) — unchanged:**
 - LQ entry `strictly_ordered` flag, reschedules until at commit head (§3.10). Not affected by ADR 0020.
@@ -344,7 +344,7 @@ Downstream consumers (forwarding CAM §2.4, violation CAM §2.5, snoop scan §1.
 | `size` | SizeWidth | Access size in bytes |
 | `flags` | FlagsWidth | LLSC/strictly-ordered/release/masked/... (mirrors LQ §2.1; required so store execute can save `flags` across DTLB translation — issues 1.2/2.1) |
 | `data` | MaxDataBytes×8 | Store data payload (written at execute edge) |
-| `canWB` | 1 | Eligible for D-Cache writeback (set at commit for regular stores; at execute for AMO/SC). Once set, entry is **squash-immune**. |
+| `canWB` | 1 | Eligible for D-Cache writeback (set at commit for regular stores; at execute for AMO; **RELEASE-ONLY for SC** — set by `nonSpecInstReady`→`non_spec_release` at the ROB head, never by `commit_stores`, per lrsc Revision 6). Once set, entry is **squash-immune**. |
 | `committed` | 1 | Packet has been sent to D-Cache |
 | `completed` | 1 | D-Cache acknowledged the store (frees entry on head pop) |
 | `is_atomic` / `is_sc` | 1+1 | Atomic / store-conditional (set at insert) |
@@ -890,7 +890,7 @@ def up_once_store_translated():
 
 > **Update (ADR o3_execute 0020, 2026-07-23):** The store commit/writeback flow described in this subsection is owned entirely by the LSQ (no MemDepUnit involvement). Per [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) (Accepted), MemDepUnit is eliminated; the LSQ owns memory-instruction re-execution. The 5 LSQ→IQ feedback paths (reschedule/replay/retry/block/defer) and the `mdu_wakeup_valid` signal are removed. Store-to-load dependent wakeup is handled by the LSQ-internal `dependents` bit vector (§1.12) and StoreSetCL sub-block (§1.11). The description below is retained as the pre-0020 model (the core store writeback mechanics are unchanged; only the MemDepUnit-driven dependent-load wakeup path is eliminated).
 
-**Description:** `commit_stores` marks SQ entries `canWB=1`. The `writeback_stores` `@update_once` block then sends `canWB` stores to the D-Cache in strict SQ program order, serialized by `storeInFlight` under TSO. Stores are freed (head pop) only after the D-Cache acknowledges completion.
+**Description:** `commit_stores` marks SQ entries `canWB=1` for committed regular stores — **SC entries (`is_sc`) are EXCLUDED: their `canWB` is RELEASE-ONLY, set by `nonSpecInstReady`→`non_spec_release` at the ROB head (lrsc Revision 6), never here.** The `writeback_stores` `@update_once` block then sends `canWB` stores to the D-Cache in strict SQ program order, serialized by `storeInFlight` under TSO. Stores are freed (head pop) only after the D-Cache acknowledges completion.
 
 **Pseudo-code:**
 ```
@@ -907,7 +907,7 @@ def up_ff_commit_stores():
             se = state_sq[idx]
             if not se.valid: break                       # defensive
             if se.seqnum > youngest: break               # C++ lsq_unit.cc:786-788
-            if not se.canWB:
+            if not se.canWB and not se.is_sc:            # SC: canWB is RELEASE-ONLY (lrsc Rev 6)
                 next_sq_canWB[idx] = 1                   # staged; committed by this @update_ff
                 next_storesToWB[tid] = state_storesToWB[tid] + 1   # staged
             idx = (idx + 1) & (SQSize-1)

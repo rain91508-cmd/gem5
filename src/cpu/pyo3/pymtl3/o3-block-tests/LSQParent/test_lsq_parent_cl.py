@@ -3406,8 +3406,11 @@ class TestN2DecodeInfoAtInsert:
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)
         dut.sim_tick()
         dut.sim_tick()  # set_phys_addr → fsm='executed'
-        # 3. Commit the store → canWB=True
-        dut.commit_stores(tid=0, youngest_seqnum=1)
+        # 3. Release the store → canWB=True (rv64ua lrsc Revision 6: an SC's
+        #    canWB is RELEASE-ONLY — commit_stores does NOT set it; only the
+        #    non-spec release at the ROB head does).  Drive the parent-level
+        #    release interface nonSpecInstReady (seqnum of the SC).
+        dut.nonSpecInstReady(seqnum=1)
         dut.sim_tick()
         dut.sim_tick()
         # 4. Writeback: SC reservation check — no reservation → SC fails fast
@@ -3804,11 +3807,11 @@ class TestEndToEndIntegration:
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)
         dut.sim_tick()
         dut.sim_tick()  # set_phys_addr -> fsm='executed'
-        dut.commit_stores(tid=0, youngest_seqnum=SC_SEQNUM)
-        dut.sim_tick()
-        dut.sim_tick()  # process commit + canWB=True
+        dut.nonSpecInstReady(seqnum=SC_SEQNUM)
+        dut.sim_tick()  # release → canWB=True + fsm='executed' (storesToWB buffered)
         dut.sim_tick()  # up_once_writeback_stores: SC no reservation -> fast-complete
-        dut.sim_tick()  # scan fires
+        dut.sim_tick()  # store_complete_notify fires
+        dut.sim_tick()  # batch-pop retires the failed SC (valid=False)
         assert len(store_fired) == 0, (
             f"dcache_store_pa_req should NOT fire for SC failure "
             f"(store_fired={store_fired})"
@@ -4126,10 +4129,10 @@ class TestEndToEndIntegration:
         dut.translate_result(sq_tag, PA, 0, False, 0)
         dut.sim_tick()
         dut.sim_tick()  # fsm='executed'
-        dut.commit_stores(tid=0, youngest_seqnum=SC_SEQ)
-        dut.sim_tick()
-        dut.sim_tick()  # commit + canWB
+        dut.nonSpecInstReady(seqnum=SC_SEQ)
+        dut.sim_tick()  # release → canWB=True + fsm='executed' (storesToWB buffered)
         dut.sim_tick()  # writeback: reservation valid → D-Cache write
+        dut.sim_tick()  # (settle)
         assert (
             len(store_fired) >= 1
         ), f"SC success should issue D-Cache write (store_fired={store_fired})"

@@ -9,6 +9,44 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-31: **5 block-test failures diagnosed + fixed as STALE TESTS —
+  MERGED + VERIFIED on canonical.** Plan-set
+  `2026-08-31-plan-set-block-test-stale-fix-sc-squash.md`; staged (not committed).
+  - **Problem A — 3 LSQParent SC-path tests** (`test_sc_fast_complete_path_via_parent`,
+    `test_e2e_sc_failure_fast_complete`, `test_e2e_ll_sc_success`): STALE. They drove
+    `commit_stores` and expected SC writeback, but lrsc Revision 6 (committed
+    `c0098f384b`) made an SC's SQ `canWB` **RELEASE-ONLY** (`commit_stores` skips
+    `is_sc`; only `non_spec_release` at the ROB head sets it). Verified: driving
+    `nonSpecInstReady(seqnum=...)` (the parent-level release interface) makes all 3
+    pass with the same final assertions. The SQStore-dir twins were already fixed
+    this exact way in the lrsc merge; the LSQParent tests were the missed flip.
+    **Fix:** replaced `commit_stores(...)` with `nonSpecInstReady(seqnum=...)` +
+    re-timed the writeback/pop ticks in the 3 tests (test-only).
+  - **Problem B — 2 O3Control squash-propagation tests** (`test_squash_reaches_rename`,
+    `test_squash_seqnum_reaches_rename`): STALE/oversensitive. They asserted transient
+    rename `Squashing` status after one tick, but rename enters AND exits Squashing
+    within that tick (the ROB squash walk completes in one beat — spec-correct per
+    Rename_Block_Spec §6.2 / ADR 0005). `commit.get_bc_rename_squash_seqnum(0)==5`
+    already passed; not a `c0098f384b` regression. **Fix:** assert the backward-bus
+    signal `dut.commit.get_bc_rename_squash(0) is True` instead of transient rename
+    status (mirrors the passing `test_iew_squash_sets_commit_squash`).
+  - **Spec amendments applied** (ordered by lrsc Revision 6, never applied until now):
+    LSQ_Block_Spec.md (§1.2 execute_store canWB, §1.3 commit_stores, §1.13 release
+    barrier → canonical (A)+(B), §2.2 canWB field, §3.5 commit_stores pseudo-code),
+    SQStoreCL_SubBlock_Spec.md §3.6, Commit_Block_Spec.md §1.7 + §3.5 (removed the
+    deleted `non_spec_store_at_wb_head` mechanism; restored canonical
+    `rob_retire_count==0 && !iew_has_stores_to_wb` release gate).
+  - **Verified on canonical** (one pytest process per suite dir, PYMTL3_SEED=0
+    PYTHONHASHSEED=0): LSQParent 265, O3Control 45, SQStore 117, LQCore 118, Commit 65,
+    ROB 59, Rename 84 — all PASS, 0 failed. **Block tests now 2284/2284.**
+  - **Files (staged):** `pymtl3/o3-block-tests/LSQParent/test_lsq_parent_cl.py`,
+    `pymtl3/o3-block-tests/O3Control/test_o3_control_cl.py` (test-only fixes);
+    `docs/block_spec_cl/{LSQ_Block_Spec,SQStoreCL_SubBlock_Spec,Commit_Block_Spec}.md`
+    (spec amendments); `docs/superpowers/plans/2026-08-31-plan-set-block-test-stale-fix-sc-squash.md`
+    (plan-set doc).
+  - **Resolves:** status.md Open Issue "[OPEN] — 5 block-level unit tests failing
+    (2026-08-31 re-sweep)".
+
 - 2026-08-31: **lrsc COMPLETE — Revision 7 (SC violation scan fires at TLB
   response) MERGED + VERIFIED + COMMITTED** on canonical (`c0098f384b`).
   Plan-set `2026-08-27-plan-set-vv-lrsc-ziccid.md` Revision 7.

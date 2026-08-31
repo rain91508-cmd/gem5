@@ -6,28 +6,26 @@
 
 ---
 
-Last updated: 2026-08-31 (session: full re-verification sweep of every suite in
-this file, parallel `-j 8`; CI switched over to gate on the pyo3 suites)
+Last updated: 2026-08-31 (session: 5 block-test failures fixed as STALE TESTS — LSQParent SC path + O3Control squash-prop, merged + verified)
 
 ## Current Focus
-**Full re-verification sweep COMPLETE (2026-08-31) — 3 regressions found, none
-diagnosed (user directed recording only, no analysis this session).** All
-suites listed in `## Test Status` were re-run on canonical `aa4c9f9a3e`
-(lrsc Revision 7 merged) with `PYMTL3_SEED=0 PYTHONHASHSEED=0`, det unset
-(`det=0`), parallel `-j 8`: **`-p-` 203/204**, **`-v-` 170/173**, **block tests
-2279/2284**. lrsc held in BOTH modes (the Revision 7 fix re-verified), but
-three previously-green tests are now red — `rv64uc-p-rvc` (FAIL, exit=1343),
-`rv64uc-v-rvc` (TIMEOUT past the 200K cap) and `rv64ui-v-ld_st` (FAIL, tohost
-holds a data value `0x0101000000000041`) — plus 5 block-test failures
-(3 LSQParent SC, 2 O3Control squash-propagation). All filed in
-`## Open Issues / TODOs`. Runner tooling
-changed this session: `run_regression_status.sh` is now parallel and both it and
-`run_all_vv_80000.sh` default to `nproc` workers, accept `PYO3_SHARD="k/n"`, and
-exit non-zero on any non-PASS (the `-v-` runner previously always exited 0).
-`.github/workflows/ci-tests.yaml` now disables all 10 upstream gem5 jobs and
-gates on `pyo3-riscv-tests-{p,v}` + `pyo3-block-tests` instead.
-Previous focus (lrsc Revision 7, COMPLETE + committed `c0098f384b`) is archived
-in `session_log.md`.
+**Block-test stale-fix session COMPLETE (2026-08-31): the 5 failing block tests
+are now 2284/2284 PASS.** Two analyzer agents confirmed all 5 are STALE TESTS (model
+is correct), driven by the lrsc Revision 6/7 plan/ADR changes: (A) the 3 LSQParent
+SC-path tests drove `commit_stores` but an SC's SQ `canWB` is now RELEASE-ONLY
+(set only by `non_spec_release` at the ROB head) — updated to drive
+`nonSpecInstReady(seqnum=...)`; (B) the 2 O3Control squash-prop tests asserted
+transient rename `Squashing` status that exits within one tick (walk completes in
+one beat, spec-correct) — updated to assert the backward-bus signal
+`commit.get_bc_rename_squash(0) is True`. Applied the pending lrsc Revision 6 spec
+amendments (LSQ/SQStoreCL/Commit block specs — removed the deleted
+`non_spec_store_at_wb_head` mechanism, restored canonical non-spec release).
+Verified on canonical (one pytest process per suite dir): LSQParent 265, O3Control
+45, SQStore 117, LQCore 118, Commit 65, ROB 59, Rename 84 — all PASS. Changes
+staged (not committed). Plan-set
+`2026-08-31-plan-set-block-test-stale-fix-sc-squash.md`; narrative in
+`session_log.md`. Previous focus (2026-08-31 full re-verification sweep, 3
+`-p-`/`-v-` regressions recorded not diagnosed) is archived in `session_log.md`.
 
 ## Test Status
 
@@ -87,17 +85,25 @@ Prior sweeps for context: 2026-08-25 204/204 `-p-`; 2026-08-27 `-p-` 204/204 and
 
 ### Block-level unit tests (canonical, PYMTL3_SEED=0)
 
-**2026-08-31 re-sweep: 2279 passed / 5 failed across 30 dirs (2284 total — same
-suite size as the all-PASS 2026-08-25 run).** One pytest process per suite dir.
-The 5 new failures (not yet diagnosed):
+**2026-08-31 re-sweep: 2279 passed / 5 failed** — all 5 diagnosed as STALE TESTS and
+fixed (merged + verified on canonical): **now 2284/2284 PASS.** The 5 were:
 
-- `LSQParent/test_lsq_parent_cl.py` — 3 failed, 262 passed:
-  `TestN2DecodeInfoAtInsert::test_sc_fast_complete_path_via_parent`,
+- `LSQParent/test_lsq_parent_cl.py` — 3 SC-path tests
+  (`TestN2DecodeInfoAtInsert::test_sc_fast_complete_path_via_parent`,
   `TestEndToEndIntegration::test_e2e_sc_failure_fast_complete`,
-  `TestEndToEndIntegration::test_e2e_ll_sc_success` (all SC-path)
-- `O3Control/test_o3_control_cl.py` — 2 failed, 43 passed:
-  `TestBackwardBusPropagation::test_squash_reaches_rename`,
-  `TestBackwardBusPropagation::test_squash_seqnum_reaches_rename`
+  `TestEndToEndIntegration::test_e2e_ll_sc_success`): stale — drove `commit_stores`
+  but lrsc Revision 6 made SC SQ `canWB` RELEASE-ONLY (set only by
+  `non_spec_release`). Updated to drive `nonSpecInstReady(seqnum=...)`.
+- `O3Control/test_o3_control_cl.py` — 2 squash-propagation tests
+  (`TestBackwardBusPropagation::test_squash_reaches_rename`,
+  `test_squash_seqnum_reaches_rename`): oversensitive — asserted transient rename
+  Squashing status that exits within one tick (walk completes in one beat).
+  Updated to assert `commit.get_bc_rename_squash(0) is True` (bus signal).
+
+Post-fix canonical verification (one pytest process per suite dir): LSQParent 265 /
+O3Control 45 / SQStore 117 / LQCore 118 / Commit 65 / ROB 59 / Rename 84 — all PASS.
+Details in plan-set `2026-08-31-plan-set-block-test-stale-fix-sc-squash.md` +
+`session_log.md`.
 
 Everything else is green, including every dir the lrsc merge touched:
 ROB 59 / Rename 84 / Commit 65 / SQStore 117 / LQCore 118 / WriteBack 89 = 532
@@ -199,13 +205,6 @@ fix is verified+merged.
   value, not a tohost write) at 30531 cycles; previously PASS@97129 at the raised
   cap. Distinct from the rvc failures above (different value, different test),
   though all three showed up in the same sweep. Not diagnosed.
-- **[OPEN] — 5 block-level unit tests failing (2026-08-31 re-sweep):**
-  `LSQParent`: `test_sc_fast_complete_path_via_parent`,
-  `test_e2e_sc_failure_fast_complete`, `test_e2e_ll_sc_success` — all three
-  exercise the SC fast-complete path, driven through `LSQParent` into
-  `sq_store_cl.py`, which is exactly where lrsc Revision 7 landed.
-  `O3Control`: `test_squash_reaches_rename`, `test_squash_seqnum_reaches_rename`.
-  The other 28 dirs are green (2279 tests passed). Not diagnosed.
 - **[OPEN] — rv64uziccid-v-ziccid residual TIMEOUT (2026-08-29):** after the
   fetch+icache fix chain, ziccid-v still livelocks at the Sv39 `handle_fault`
   store-loop (kernel VA `0xffffffffffe0246c`). The ADR 0011 flush fires on

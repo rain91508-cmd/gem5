@@ -248,7 +248,7 @@ The SQStoreCL is a sub-block of the LSQ responsible for store queue management, 
 
 ### 3.6 `commit_stores(youngest_seqnum)` — Commit Stores
 
-1. Walk SQ head→tail, set `canWB=True` for entries with `seqnum <= youngest_seqnum`
+1. Walk SQ head→tail, set `canWB=True` for entries with `seqnum <= youngest_seqnum` — **SC entries (`is_sc`) are EXCLUDED**: an SC's `canWB` is RELEASE-ONLY, set only by `nonSpecInstReady`→`non_spec_release` at the ROB head (lrsc Revision 6; see LSQ_Block_Spec §1.13/§3.5).
 2. Update `state_storeInFlight`, `state_storesToWB`, `state_storeWBIt`
 
 > **ADR 0021 callout (C6 — parent wiring, 2026-07-06):** as noted in §3.5, the parent wires `parent_sq_commit //= sq_store.commit_stores`. `commit_stores` is the canonical entry point for the two-stage commit-writeback pipeline; it does NOT touch `state_storeWBIt` (that iterator is owned by `up_once_writeback_stores` — see LSQ_Block_Spec.md §2.3 invariant). Conflating the two would cause committed stores to be skipped for writeback.
