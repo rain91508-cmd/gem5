@@ -15,7 +15,7 @@ jobs:
     pre-commit:
     # runs on github hosted runner
         runs-on: ubuntu-24.04
-        if: github.event.pull_request.draft == false
+        if: false  # DISABLED 2026-08-31 -- upstream gem5 job, turned off in favour of the pyo3 suites. (was: `github.event.pull_request.draft == false`)
         steps:
             - uses: actions/checkout@v4
             - uses: actions/setup-python@v5
@@ -28,7 +28,7 @@ jobs:
     # clang-format to make sure that nothing changes.
     clang-format-check:
         runs-on: ubuntu-24.04
-        if: github.event.pull_request.draft == false
+        if: false  # DISABLED 2026-08-31 -- upstream gem5 job, turned off in favour of the pyo3 suites. (was: `github.event.pull_request.draft == false`)
         steps:
             - name: Checkout code
               uses: actions/checkout@v4
@@ -57,6 +57,7 @@ jobs:
                   fi
 
     get-date:
+        if: false  # DISABLED 2026-08-31 -- upstream gem5 job, turned off in favour of the pyo3 suites. (had no condition)
     # We use the date to label caches. A cache is a a "hit" if the date is the
     # request binary and date are the same as what is stored in the cache.
     # This essentially means the first job to run on a given day for a given
@@ -79,7 +80,7 @@ jobs:
             matrix:
                 type: [fast, opt]
         runs-on: [self-hosted, linux, x64]
-        if: github.event.pull_request.draft == false
+        if: false  # DISABLED 2026-08-31 -- upstream gem5 job, turned off in favour of the pyo3 suites. (was: `github.event.pull_request.draft == false`)
         container: ghcr.io/gem5/ubuntu-24.04_all-dependencies:latest
         needs: [pre-commit] # only runs if pre-commit passes.
         timeout-minutes: 60
@@ -92,7 +93,7 @@ jobs:
 
     testlib-quick-matrix:
         runs-on: ubuntu-24.04
-        if: github.event.pull_request.draft == false
+        if: false  # DISABLED 2026-08-31 -- upstream gem5 job, turned off in favour of the pyo3 suites. (was: `github.event.pull_request.draft == false`)
     # In order to make sure the environment is exactly the same, we run in
     # the same container we use to build gem5 and run the testlib tests. This
         container: ghcr.io/gem5/ubuntu-24.04_all-dependencies:latest
@@ -137,7 +138,7 @@ jobs:
         # with Clang. It compiles build/ALL/gem5.fast to maximize the change
         # for compilation error to be exposed.
         runs-on: [self-hosted, linux, x64]
-        if: github.event.pull_request.draft == false
+        if: false  # DISABLED 2026-08-31 -- upstream gem5 job, turned off in favour of the pyo3 suites. (was: `github.event.pull_request.draft == false`)
         container: ghcr.io/gem5/clang-version-19:latest
         needs: [pre-commit]
         timeout-minutes: 90
@@ -149,7 +150,7 @@ jobs:
 
     macos-compilation:
         runs-on: macos-26
-        if: github.event.pull_request.draft == false
+        if: false  # DISABLED 2026-08-31 -- upstream gem5 job, turned off in favour of the pyo3 suites. (was: `github.event.pull_request.draft == false`)
         needs: [pre-commit, get-date]
 
         strategy:
@@ -188,7 +189,7 @@ jobs:
 
     testlib-quick-gem5-builds:
         runs-on: [self-hosted, linux, x64]
-        if: github.event.pull_request.draft == false
+        if: false  # DISABLED 2026-08-31 -- upstream gem5 job, turned off in favour of the pyo3 suites. (was: `github.event.pull_request.draft == false`)
         container: ghcr.io/gem5/ubuntu-24.04_all-dependencies:latest
         needs: [pre-commit, testlib-quick-matrix, get-date]
         strategy:
@@ -233,7 +234,7 @@ jobs:
     testlib-quick-execution:
         name: quick-tests
         runs-on: [self-hosted, linux, x64]
-        if: github.event.pull_request.draft == false
+        if: false  # DISABLED 2026-08-31 -- upstream gem5 job, turned off in favour of the pyo3 suites. (was: `github.event.pull_request.draft == false`)
         container: ghcr.io/gem5/ubuntu-24.04_all-dependencies:latest
         needs: [pre-commit, testlib-quick-matrix, testlib-quick-gem5-builds]
         timeout-minutes: 360 # 6 hours
@@ -280,6 +281,7 @@ jobs:
                   retention-days: 30
 
     gpu-tests:
+        if: false  # DISABLED 2026-08-31 -- upstream gem5 job, turned off in favour of the pyo3 suites. (had no condition)
         runs-on: [self-hosted, linux, x64]
         container: ghcr.io/gem5/gcn-gpu:latest
         timeout-minutes: 180
@@ -310,16 +312,147 @@ jobs:
                   name: ci-tests-run-${{ github.run_number }}-attempt-${{ github.run_attempt }}-gpu-status-${{ steps.run-tests.outcome }}-output
                   path: tests/testing-results
 
+    # -----------------------------------------------------------------------
+    # PyO3 out-of-order CL model (src/cpu/pyo3).
+    #
+    # The ISA ELFs are not in git: src/cpu/pyo3/riscv-tests is a submodule and
+    # its isa/ build outputs are gitignored there, so one job compiles them
+    # (build_riscv_tests.sh fetches a prebuilt riscv64-unknown-elf toolchain)
+    # and hands them to the three consumer jobs as an artifact.
+    #
+    # Parallelism: both runner scripts default to one worker process per core
+    # (`nproc`), so no -j is passed. The -v- suite is additionally split across
+    # runners with PYO3_SHARD, because 200K-cycle Sv39 runs are the long pole.
+    # -----------------------------------------------------------------------
+    pyo3-riscv-tests-build:
+        name: pyo3 / build riscv-tests ELFs
+        runs-on: ubuntu-24.04
+        timeout-minutes: 60
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Set up the pyo3 environment
+              uses: ./.github/actions/pyo3-env
+
+            - name: Build riscv-tests
+              working-directory: src/cpu/pyo3
+              env:
+                  GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  BUILD_MT: '0'     # mt tests are not part of the pyo3 suites
+                  SKIP_DUMP: '1'    # no disassembly needed
+              run: ./build_riscv_tests.sh
+
+            - name: Collect the ISA ELFs
+              run: |
+                  mkdir -p "$RUNNER_TEMP/isa"
+                  find src/cpu/pyo3/riscv-tests/isa -maxdepth 1 -type f \
+                       \( -name '*-p-*' -o -name '*-v-*' \) \
+                       ! -name '*.dump' ! -name '*.unstripped' ! -name '*.hex' \
+                       -exec cp -t "$RUNNER_TEMP/isa" {} +
+                  echo "collected $(ls -1 "$RUNNER_TEMP/isa" | wc -l) ELFs (expect 377: 204 -p- + 173 -v-)"
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: pyo3-riscv-tests-isa
+                  path: ${{ runner.temp }}/isa
+                  retention-days: 7
+                  if-no-files-found: error
+
+    pyo3-riscv-tests-p:
+        name: pyo3 / riscv-tests -p- (machine mode)
+        runs-on: ubuntu-24.04
+        timeout-minutes: 120
+        needs: [pyo3-riscv-tests-build]
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Set up the pyo3 environment
+              uses: ./.github/actions/pyo3-env
+
+            - uses: actions/download-artifact@v4
+              with:
+                  name: pyo3-riscv-tests-isa
+                  path: src/cpu/pyo3/riscv-tests/isa
+
+            # All 204 *-p-* ELFs: rv64ui/um/uc/ua/uf/ud/uz*, mi, si,
+            # ssvnapot, mzicbo and hypervisor/svadu. Exits non-zero if any
+            # test FAILs, TIMEOUTs, ERRORs or is MISSING.
+            - name: Run the -p- regression
+              working-directory: src/cpu/pyo3
+              run: ./run_regression_status.sh
+
+    pyo3-riscv-tests-v:
+        name: pyo3 / riscv-tests -v- (Sv39) shard ${{ matrix.shard }}/4
+        runs-on: ubuntu-24.04
+        timeout-minutes: 240
+        needs: [pyo3-riscv-tests-build]
+        strategy:
+            fail-fast: false
+            # 4 shards x 4 cores. The shard count below must match the /4 in
+            # PYO3_SHARD and in the job name.
+            matrix:
+                shard: [1, 2, 3, 4]
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Set up the pyo3 environment
+              uses: ./.github/actions/pyo3-env
+
+            - uses: actions/download-artifact@v4
+              with:
+                  name: pyo3-riscv-tests-isa
+                  path: src/cpu/pyo3/riscv-tests/isa
+
+            # Every 4th of the 173 *-v-* ELFs at the 200K-cycle cap.
+            - name: Run the -v- regression (this shard)
+              working-directory: src/cpu/pyo3
+              env:
+                  PYO3_SHARD: ${{ matrix.shard }}/4
+              run: ./run_all_vv_80000.sh
+
+    pyo3-block-tests:
+        name: pyo3 / block-level unit tests
+        runs-on: ubuntu-24.04
+        timeout-minutes: 120
+        # The Testbench suite replays ISA ELFs through pytest, so it needs the
+        # built tests too.
+        needs: [pyo3-riscv-tests-build]
+        steps:
+            - uses: actions/checkout@v4
+
+            - name: Set up the pyo3 environment
+              uses: ./.github/actions/pyo3-env
+
+            - uses: actions/download-artifact@v4
+              with:
+                  name: pyo3-riscv-tests-isa
+                  path: src/cpu/pyo3/riscv-tests/isa
+
+            - name: Run every o3-block-tests suite
+              working-directory: src/cpu/pyo3
+              env:
+                  PYTHONPATH: ${{ github.workspace }}/src/cpu/pyo3/pymtl3:${{ github.workspace }}/src/cpu/pyo3/pymtl3/pyisa/out
+              run: |
+                  # One pytest process per suite directory: pymtl3 state leaks
+                  # between tests in a shared process. 5 of the 30 dirs have no
+                  # pytest.ini, so the others' addopts are passed explicitly.
+                  rc=0
+                  for d in pymtl3/o3-block-tests/*/; do
+                      [ -f "$d/conftest.py" ] || continue
+                      echo "::group::$(basename "$d")"
+                      ( cd "$d" && python3 -m pytest -q -p no:pymtl3 -p no:hypothesis ) || rc=1
+                      echo "::endgroup::"
+                  done
+                  exit $rc
+
     ci-tests:
-    # It is 'testlib-quick' which needs to pass for the pull request to be
-    # merged. This job is a dummy job that depends on all the other jobs.
+    # It is the pyo3 CL-model suites which must pass for the pull request to be
+    # merged. This job is a dummy job that depends on all of them. The upstream
+    # gem5 jobs above are disabled (if: false).
         runs-on: ubuntu-24.04
         needs:
-            - testlib-quick-execution
-            - clang-fast-compilation
-            - unittests-all-fast-opt
-            - macos-compilation
-            - pre-commit
-            - gpu-tests
+            - pyo3-riscv-tests-p
+            - pyo3-riscv-tests-v
+            - pyo3-block-tests
         steps:
             - run: echo "This job's status is ${{ job.status }}."

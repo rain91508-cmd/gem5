@@ -1,0 +1,60 @@
+---
+# Shared setup for the pyo3 CL-model CI jobs: the model lives in
+# src/cpu/pyo3/pymtl3 (tracked), but it imports pymtl3 itself from the
+# pymtl3_submodule submodule and reads ISA ELFs from the
+# src/cpu/pyo3/riscv-tests submodule. Both have to be present.
+name: pyo3 CL-model test environment
+description: >
+    Initialise the pyo3 submodules and install the Python packages the pymtl3
+    out-of-order model needs (pymtl3, pytest, ply, pyelftools).
+
+runs:
+    using: composite
+    steps:
+        - name: Allow public https access to ssh-pinned submodules
+          shell: bash
+          run: |
+              # .gitmodules pins pymtl3_submodule as git@github.com:..., which a
+              # hosted runner has no key for. The repository is public, so
+              # rewrite ssh URLs to https for this job.
+              git config --global url."https://github.com/".insteadOf "git@github.com:"
+
+        - name: Initialise submodules
+          shell: bash
+          run: |
+              # --recursive pulls riscv-tests' own `env` submodule, which ships
+              # riscv_test.h and the link scripts the ISA tests need.
+              git submodule update --init --recursive -- \
+                  src/cpu/pyo3/riscv-tests pymtl3_submodule
+              # The model does NOT import pymtl3 from site-packages: the shim at
+              # src/cpu/pyo3/pymtl3/__init__.py loads it from
+              # <repo>/pymtl3_submodule/pymtl3 by absolute path (it computes the
+              # repo root as four levels up), so an uninitialised submodule breaks
+              # every ISA run. Fail here with a clear message instead.
+              test -f pymtl3_submodule/pymtl3/__init__.py || {
+                  echo "::error::pymtl3_submodule is not initialised -- the model "\
+                       "loads pymtl3 from <repo>/pymtl3_submodule/pymtl3 by path."
+                  exit 1; }
+              test -f src/cpu/pyo3/riscv-tests/env/p/riscv_test.h || \
+                  echo "::warning::riscv-tests 'env' submodule looks missing; "\
+                       "the ISA build will fail on riscv_test.h"
+              echo "riscv-tests   @ $(git -C src/cpu/pyo3/riscv-tests rev-parse --short HEAD)"
+              echo "pymtl3        @ $(git -C pymtl3_submodule rev-parse --short HEAD)"
+
+        - uses: actions/setup-python@v5
+          with:
+              python-version: '3.12'
+
+        - name: Install pymtl3 and the test dependencies
+          shell: bash
+          run: |
+              python -m pip install --upgrade pip
+              # The editable-style path load above covers the ISA runs; installing
+              # the package is what makes `import pymtl3` work for the block tests
+              # (their conftest imports the library before any path manipulation)
+              # and pulls pymtl3's own deps (pytest, cffi, greenlet, py).
+              # ply       <- pyisa decoder grammar
+              # pyelftools <- o3_testbench ELF loader
+              pip install ./pymtl3_submodule pytest ply pyelftools
+              python -c 'import pymtl3, pytest, ply, elftools; \
+                         print("pyo3 python deps OK:", pymtl3.__file__)'
