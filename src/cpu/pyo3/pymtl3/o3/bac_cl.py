@@ -530,6 +530,13 @@ class BACCL(Component):
                             bpu_squash_taken=ci.branchTaken,
                             bpu_squash_branch_type=_mpc_branch_type,
                             bpu_squash_is_uncond=_mpc_is_uncond,
+                            # Plan-set 2026-08-31 R2 (Q3 training fix): carry
+                            # the true committed inst_size so the corrective
+                            # BTB update trains a compressed 2-byte branch as
+                            # inst_size=0 (not the stale predict-time default).
+                            bpu_squash_inst_size=(
+                                ci.mispredictInst.bc_misp_inst_size
+                            ),
                         )
                     )
                 else:
@@ -655,6 +662,11 @@ class BACCL(Component):
                             bpu_squash_taken=tick_req.dec_bpu_branch_taken,
                             bpu_squash_branch_type=tick_req.dec_bpu_branch_type,
                             bpu_squash_is_uncond=tick_req.dec_bpu_is_uncond,
+                            # Plan-set 2026-08-31 R2 (Q3 training fix): carry
+                            # the true decode-known inst_size (0=2-byte RVC,
+                            # 1=4-byte) so the corrective BTB update trains a
+                            # compressed branch with its real width.
+                            bpu_squash_inst_size=tick_req.dec_bpu_inst_size,
                         )
                     )
                 else:

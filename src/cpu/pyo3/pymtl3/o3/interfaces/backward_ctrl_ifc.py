@@ -84,6 +84,12 @@ class BcMispredictInst:
     bc_misp_inst_pc: int = 0
     bc_misp_inst_branch_type: int = 0
     bc_misp_inst_is_uncond: bool = False
+    # Plan-set 2026-08-31 R2 (Q3 training fix): true instruction size
+    # (bytes: 2 for a compressed c.j / c.beqz, 4 for base) of the
+    # mispredicted branch, so the commit-origin corrective BTB update can
+    # train a 2-byte branch with the BTB's 0=2-byte inst_size encoding
+    # instead of the stale predict-time default (1=4-byte).
+    bc_misp_inst_size: int = 4
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -92,6 +98,7 @@ class BcMispredictInst:
             "bc_misp_inst_pc": _u64(self.bc_misp_inst_pc),
             "bc_misp_inst_branch_type": self.bc_misp_inst_branch_type & 0x7,
             "bc_misp_inst_is_uncond": bool(self.bc_misp_inst_is_uncond),
+            "bc_misp_inst_size": _u8(self.bc_misp_inst_size),
         }
 
     @classmethod
@@ -102,6 +109,7 @@ class BcMispredictInst:
             bc_misp_inst_pc=d.get("bc_misp_inst_pc", 0),
             bc_misp_inst_branch_type=d.get("bc_misp_inst_branch_type", 0),
             bc_misp_inst_is_uncond=d.get("bc_misp_inst_is_uncond", False),
+            bc_misp_inst_size=d.get("bc_misp_inst_size", 4),
         )
 
 

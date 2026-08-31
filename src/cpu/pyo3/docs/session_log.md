@@ -9,6 +9,77 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-31: **rv64uc-p-rvc regression FIXED + VERIFIED on canonical — predictor
+  indexing granularity (two-phase analyze→implement).** Plan-set
+  `2026-08-31-plan-set-rvc-machinst-width.md`; MERGED + staged (not committed).
+  - **Symptom:** rv64uc-p-rvc FAIL exit=1343 (0x53F) @~1319 cyc (was PASS@1141);
+    `-v-` twin TIMEOUT. Regression window 2026-08-27 → 08-31 sweep.
+  - **R1 (disproven):** analyzer proposed masking machInst to inst_size width in
+    fetch build_inst. Implementer proved it a NO-OP — every RVC field decoder
+    (`_extract_c_j_imm`, decode_opClass, decode_branch_flag, decode_inst) reads
+    only the low 16 bits of machInst, so masking changes nothing; the c.j's
+    resolved correctly in the FU (`at=0x800021ce, mispredict=False`). The real
+    bug was a fetch-side *redirect target* issue, not the machInst width.
+  - **R2 (root cause):** the frontend predictors index/tag at 4-byte granularity
+    (`cfg_inst_shift=2`), so a dead-code wrong-path `c.j` at 0x800021cc trained
+    `BTB[set3/tag0x0087]` and the live 2-byte `c.nop` at 0x800021ce aliased onto
+    the same set+tag (both `>>2`). BAC emitted a false branch FT
+    `{start=0x800021ce, end=0x800021ce, pred_target=0x800021d2}` (not-taken
+    fallthrough `end_pc+4` because the trained entry had inst_size=1), and fetch
+    faithfully followed the FTQ stop-and-jump into the middle of the 4-byte `li`
+    at 0x800021d0 → reserved `C_addi4spn` → IllegalInstFault → trap → exit 0x53F.
+  - **Fix (grill adopted, user skipped interactive — recommended consensus):**
+    (1) `cfg_inst_shift = 1` (2-byte granularity) — misa.C-aware value; all model
+    ISA configs have misa.C=1, so `1` is correct and the C=0 "else 2" branch is
+    dead; shared by BTB + cPred(gshare/bimodal/tage) + iPred. (2) Record TRUE
+    inst_size/branch_type/is_uncond at corrective BTB training — new
+    `bc_misp_inst_size` field on `BcMispredictInst` (backward_ctrl_ifc.py),
+    set from ROB `robhi_inst_size` in commit_cl.py, carried into both
+    corrective `BPUSquashReq`s in bac_cl.py, and used to overwrite the stale
+    predict-time `entry["inst_size"/"type"/"uncond"]` in bpred_unit_cl.py's
+    `_do_squash`. (3) Test-infra: BPredUnit gshare index hardcoded `>>2` →
+    `>> bpu.cpred._cfg_inst_shift`.
+  - **Files changed (canonical):** `o3/bpred_unit_cl.py`, `o3/bac_cl.py`,
+    `o3/commit_cl.py`, `o3/interfaces/backward_ctrl_ifc.py`,
+    `o3-block-tests/BPredUnit/test_bpred_unit_cl.py`.
+  - **Verification (independent sub-agent on canonical):** rv64uc-p-rvc exit=1
+    cyc=1227 (2 runs); rv64ui-p-add exit=1 cyc=1817; rv64ui-p-lui exit=1 cyc=993;
+    BPredUnit 93 / BAC 96 / Fetch 186 block tests PASS. RVC_DEBUG confirmed the
+    false-FT at 0x800021ce is gone (BTB miss) and the dead-code c.j trains
+    `type=5 uncond=True isz=0`.
+  - **Resolves:** the rv64uc-p-rvc FAIL half of the OPEN rvc regression. **Not
+    resolved:** rv64uc-v-rvc still deterministic no-commit stall at seq=22804,
+    kernel VA 0xffffffffffe00150 — same Sv39 kernel-address store-loop livelock
+    class as uziccid-v-ziccid (separate root cause; stays OPEN).
+
+- 2026-08-31: **lrsc StoreSet 预测有效性调查 — 完成(纯调查,无代码改动)。** 用户
+  要求运行 riscv-tests 的 lrsc 测试并调查 LSQ StoreSet 预测是否真正有效(是否预测
+  「SC → 下一轮 LR」跨迭代依赖)。副本 `sa-lrsc-storeset-pymtl3` + env-gated 计数
+  (`_ss_instrument.py`:PYO3_SS_STATS=1;PYO3_DISABLE_STORESET=1 对照组),跑了
+  rv64ua-p-lrsc(54572 cyc)/ rv64ua-v-lrsc(121290 cyc,均 PASS)+ rv64ui-p-sw 参照。
+  - **结论 1 — 机制正确:** 1007(-p-)/1008(v)次 violation 训练对精确为
+    (SC_PC=0x80000204, LR_PC=0x800001fc);LR dispatch 99%+ 得到活跃预测
+    (LFST valid),set_dependent 一旦执行 100% True(producer 仍在 SQ 未翻译)。
+  - **结论 2 — 零净效果:** det=1 干净 A/B(消除 Trap #19 调度噪声)下,预测开/关的
+    cycles 与 violations 逐位一致(-p-:54572/1007 = 54572/1007;v:121301/963 ≈
+    121290/963,11-cycle 噪声;sw:2394/1 = 2394/1)。预测没有阻止任何一次错误读;
+    正确性由 violation→squash→重执行(lrsc)与 SQ forward_query(sw,fq_forwarded=32)
+    承担。注意 det=0 下 v 开/关差异(124900/1008 vs 121290/963)经 det=1 复测为纯调度噪声。
+  - **发现 — 两个偏差:** (a) clear_lfst 从未触发 —— sq_store_cl.py:1529/1598/1645
+    全部被 `if entry["fsm"]=="idle"` 门控,本负载 store 在 DTLB 完成时已越过 idle,
+    LFST 从不因翻译清空(ADR 0035「翻译即清」偏差);(b) lrsc 的 load 从不走 SQ 转发
+    (fq_forwarded=0、fq_waiting_data=0),load 完成走直接 D-Cache 路径,SC 写回对内存
+    可见前的读窗口由 violation 检测兜底 —— 这是预测无效的机制根因线索。
+  - 报告:`docs/reviews/review_2026-08-31-lrsc-storeset-effectiveness.md`;
+    status.md Current Focus 已更新。副本 `sa-lrsc-storeset-pymtl3` 与日志
+    `logs/ss_lrsc_investigation/` 保留待清理。
+  - **独立复核(2026-08-31 晚,主代理):** wsl.exe 黑名单解除后,主代理在 WSL 串行复跑
+    det=1 A/B 全套(`run_ss_verify.sh`,日志 `logs/ss_lrsc_investigation/verify/`),
+    6 项结果与上表**逐位一致**:-p- 开/关 54572/1007/1051 = 54572/1007/1051;
+    v 开 121301/963/3567、关 121290/963/3567;sw 开/关 2394/1 + fq_forwarded=32。
+    结论「机制正确、零净效果」复核成立。代码级再确认 F4/F5(sq_store_cl.py 三处
+    clear_lfst 均在 `fsm=="idle"` 分支;lq_core load 完成走 dcache_load_pa_req)。
+
 - 2026-08-31: **5 block-test failures diagnosed + fixed as STALE TESTS —
   MERGED + VERIFIED on canonical.** Plan-set
   `2026-08-31-plan-set-block-test-stale-fix-sc-squash.md`; staged (not committed).

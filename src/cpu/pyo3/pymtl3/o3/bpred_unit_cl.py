@@ -218,7 +218,15 @@ class BPredUnitCL(Component):
         s.cfg_speculative_hist_update = cfg_speculativeHistUpdate
         s.cfg_num_threads = cfg_num_threads
         s.cfg_max_hist_depth = cfg_max_hist_depth
-        s.cfg_inst_shift = 2  # RISC-V
+        # Plan-set 2026-08-31 R2 (machInst-width, GRILL DECISIONS Q1/Q2):
+        # predictor indexing granularity must be instruction-size-aware.
+        # All model ISA configs have misa.C=1 (MISA_DEFAULT bit 2 set), so
+        # this is the misa.C-aware value (1) — the C=0 "else 2" branch is
+        # dead in this model. cfg_inst_shift=1 indexes BTB + cPred + iPred
+        # at 2-byte granularity, so two distinct 2-byte-aligned instruction
+        # PCs never alias solely because they share a 4-byte word (the
+        # rv64uc-p-rvc dead-code c.j -> live c.nop BTB aliasing bug).
+        s.cfg_inst_shift = 1  # RVC: 2-byte instruction granularity
 
         if cfg_max_hist_depth & (cfg_max_hist_depth - 1) != 0:
             raise ValueError(
@@ -1464,6 +1472,19 @@ class BPredUnitCL(Component):
             # RAS correction (gated internally on the anchor's own RAS alloc)
             s._ras_correct(entry, req, tid)
 
+            # Plan-set 2026-08-31 R2 (Q3 training fix): record the TRUE
+            # decode/commit-known inst_size / branch_type / is_uncond for
+            # the branch at corrective training.  The hist entry's fields
+            # were set at predict time from the BTB access response, which
+            # on a BTB miss (or a 4-byte-aliased hit) defaults a 2-byte
+            # compressed c.j to inst_size=1 / DirectCond / uncond=False.
+            # Overwrite them with the request's true values so BOTH the
+            # BTB update below and the later commit-time walk (_do_update_step)
+            # train the branch with its real width and classification.
+            entry["inst_size"] = req.bpu_squash_inst_size
+            entry["type"] = req.bpu_squash_branch_type
+            entry["uncond"] = req.bpu_squash_is_uncond
+
             # BTB update at corrective squash (Spec 2.5.2 step 7)
             if req.bpu_squash_taken and s.cfg_update_btb_at_squash:
                 s.btb_update_req(
@@ -1472,21 +1493,21 @@ class BPredUnitCL(Component):
                         btb_update_pc=entry["pc"],
                         btb_update_tid=tid,
                         btb_update_target=req.bpu_squash_target,
-                        btb_update_type=entry["type"],
+                        btb_update_type=req.bpu_squash_branch_type,
                         btb_update_is_call=entry["call"],
                         btb_update_is_return=(
-                            entry["type"] == BranchType.Return
+                            req.bpu_squash_branch_type == BranchType.Return
                         ),
                         btb_update_is_indirect=(
-                            entry["type"]
+                            req.bpu_squash_branch_type
                             in (
                                 BranchType.IndirectCond,
                                 BranchType.IndirectUncond,
                                 BranchType.CallIndirect,
                             )
                         ),
-                        btb_update_is_uncond=entry["uncond"],
-                        btb_update_inst_size=entry["inst_size"],
+                        btb_update_is_uncond=req.bpu_squash_is_uncond,
+                        btb_update_inst_size=req.bpu_squash_inst_size,
                     )
                 )
 

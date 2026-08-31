@@ -179,8 +179,8 @@ class TestBasicPrediction:
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
         # Set the gshare counter to taken (>=2)
-        # Index = ((pc >> 2) ^ ghr) % num_counters; ghr=0 initially
-        idx = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
+        # Index = ((pc >> inst_shift) ^ ghr) % num_counters; ghr=0 initially
+        idx = (0x1000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx] = 2  # weakly taken
 
         req = BPUPredictReq(
@@ -217,7 +217,7 @@ class TestRAS:
             is_call=True,
         )
         # Set counter to taken
-        idx = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
+        idx = (0x1000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx] = 2
 
         req = BPUPredictReq(
@@ -250,7 +250,7 @@ class TestRAS:
             br_type=BranchType.CallDirect,
             is_call=True,
         )
-        idx = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
+        idx = (0x1000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx] = 2
         call_req = BPUPredictReq(
             bpu_predict_req_valid=True,
@@ -267,7 +267,7 @@ class TestRAS:
             br_type=BranchType.Return,
             is_return=True,
         )
-        idx2 = (0x2000 >> 2) % bpu.cpred._cfg_num_counters
+        idx2 = (0x2000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx2] = 2
         ret_req = BPUPredictReq(
             bpu_predict_req_valid=True,
@@ -305,7 +305,7 @@ class TestTargetPriority:
             br_type=BranchType.CallDirect,
             is_call=True,
         )
-        idx = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
+        idx = (0x1000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx] = 2
         bpu.predict_req(
             BPUPredictReq(
@@ -323,7 +323,7 @@ class TestTargetPriority:
             br_type=BranchType.Return,
             is_return=True,
         )
-        idx2 = (0x2000 >> 2) % bpu.cpred._cfg_num_counters
+        idx2 = (0x2000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx2] = 2
         resp = bpu.predict_req(
             BPUPredictReq(
@@ -372,7 +372,7 @@ class TestSquash:
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
+        idx1 = (0x1000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx1] = 2
         resp1 = bpu.predict_req(
             BPUPredictReq(
@@ -386,7 +386,7 @@ class TestSquash:
         install_btb_entry(
             bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond
         )
-        idx2 = (0x2000 >> 2) % bpu.cpred._cfg_num_counters
+        idx2 = (0x2000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx2] = 2
         bpu.predict_req(
             BPUPredictReq(
@@ -426,7 +426,7 @@ class TestSquash:
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
+        idx1 = (0x1000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx1] = 2
         resp = bpu.predict_req(
             BPUPredictReq(
@@ -476,7 +476,7 @@ class TestUpdate:
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
+        idx1 = (0x1000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx1] = 2
         resp1 = bpu.predict_req(
             BPUPredictReq(
@@ -489,7 +489,7 @@ class TestUpdate:
         install_btb_entry(
             bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond
         )
-        idx2 = (0x2000 >> 2) % bpu.cpred._cfg_num_counters
+        idx2 = (0x2000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx2] = 2
         resp2 = bpu.predict_req(
             BPUPredictReq(
@@ -587,7 +587,7 @@ class TestBTBUpdateAtSquash:
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
+        idx1 = (0x1000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx1] = 2
 
         resp = bpu.predict_req(
@@ -768,7 +768,7 @@ class TestDrainComplete:
             br_type=BranchType.IndirectCond,
             is_indirect=True,
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
+        idx1 = (0x1000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx1] = 2
         bpu.predict_req(
             BPUPredictReq(
@@ -875,7 +875,7 @@ class TestHistFullBackPressure:
             br_type=BranchType.CallDirect,
             is_call=True,
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
+        idx1 = (0x1000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx1] = 2
         bpu.predict_req(
             BPUPredictReq(
@@ -946,7 +946,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
             br_type=BranchType.CallDirect,
             is_call=True,
         )
-        idx_call = (0x500 >> 2) % bpu.cpred._cfg_num_counters
+        idx_call = (0x500 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx_call] = 2
         resp1 = bpu.predict_req(
             BPUPredictReq(
@@ -977,7 +977,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
             br_type=BranchType.Return,
             is_return=True,
         )
-        idx_ret = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
+        idx_ret = (0x1000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx_ret] = 2
         resp2 = bpu.predict_req(
             BPUPredictReq(
@@ -1006,7 +1006,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
         install_btb_entry(
             bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond
         )
-        idx3 = (0x2000 >> 2) % bpu.cpred._cfg_num_counters
+        idx3 = (0x2000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx3] = 2
         resp3 = bpu.predict_req(
             BPUPredictReq(
@@ -1037,7 +1037,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
             br_type=BranchType.IndirectCond,
             is_indirect=True,
         )
-        idx4 = (0x3000 >> 2) % bpu.cpred._cfg_num_counters
+        idx4 = (0x3000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx4] = 2
         resp4 = bpu.predict_req(
             BPUPredictReq(
@@ -1308,7 +1308,7 @@ class TestPlaceholderAllocation:
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
+        idx1 = (0x1000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx1] = 2
         resp1 = bpu.predict_req(
             BPUPredictReq(
@@ -1323,7 +1323,7 @@ class TestPlaceholderAllocation:
         install_btb_entry(
             bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond
         )
-        idx2 = (0x2000 >> 2) % bpu.cpred._cfg_num_counters
+        idx2 = (0x2000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx2] = 2
         resp2 = bpu.predict_req(
             BPUPredictReq(
@@ -1390,7 +1390,7 @@ class TestPlaceholderAllocation:
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
+        idx1 = (0x1000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx1] = 2
         resp1 = bpu.predict_req(
             BPUPredictReq(
@@ -1502,7 +1502,7 @@ class TestPlaceholderAllocation:
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
+        idx1 = (0x1000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx1] = 2
         resp1 = bpu.predict_req(
             BPUPredictReq(
@@ -1514,7 +1514,7 @@ class TestPlaceholderAllocation:
         install_btb_entry(
             bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond
         )
-        idx2 = (0x2000 >> 2) % bpu.cpred._cfg_num_counters
+        idx2 = (0x2000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx2] = 2
         bpu.predict_req(
             BPUPredictReq(
@@ -1562,7 +1562,7 @@ class TestPlaceholderAllocation:
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
+        idx1 = (0x1000 >> bpu.cpred._cfg_inst_shift) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx1] = 2
         resp1 = bpu.predict_req(
             BPUPredictReq(

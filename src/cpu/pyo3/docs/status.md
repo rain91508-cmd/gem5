@@ -1,31 +1,32 @@
 # PyO3 CL Model - Project Status
 
-> **History moved to [session_log.md](session_log.md).** This file is a live
+> **History moved to** **[session\_log.md](session_log.md).** This file is a live
 > status board: Current Focus + Test Status + Open Issues + active
 > Diverge-from-Spec entries only.
 
----
+***
 
-Last updated: 2026-08-31 (session: 5 block-test failures fixed as STALE TESTS — LSQParent SC path + O3Control squash-prop, merged + verified)
+Last updated: 2026-08-31 (session: rvc regression FIXED — predictor indexing granularity, merged + verified on canonical)
 
 ## Current Focus
-**Block-test stale-fix session COMPLETE (2026-08-31): the 5 failing block tests
-are now 2284/2284 PASS.** Two analyzer agents confirmed all 5 are STALE TESTS (model
-is correct), driven by the lrsc Revision 6/7 plan/ADR changes: (A) the 3 LSQParent
-SC-path tests drove `commit_stores` but an SC's SQ `canWB` is now RELEASE-ONLY
-(set only by `non_spec_release` at the ROB head) — updated to drive
-`nonSpecInstReady(seqnum=...)`; (B) the 2 O3Control squash-prop tests asserted
-transient rename `Squashing` status that exits within one tick (walk completes in
-one beat, spec-correct) — updated to assert the backward-bus signal
-`commit.get_bc_rename_squash(0) is True`. Applied the pending lrsc Revision 6 spec
-amendments (LSQ/SQStoreCL/Commit block specs — removed the deleted
-`non_spec_store_at_wb_head` mechanism, restored canonical non-spec release).
-Verified on canonical (one pytest process per suite dir): LSQParent 265, O3Control
-45, SQStore 117, LQCore 118, Commit 65, ROB 59, Rename 84 — all PASS. Changes
-staged (not committed). Plan-set
-`2026-08-31-plan-set-block-test-stale-fix-sc-squash.md`; narrative in
-`session_log.md`. Previous focus (2026-08-31 full re-verification sweep, 3
-`-p-`/`-v-` regressions recorded not diagnosed) is archived in `session_log.md`.
+
+**rv64uc-p-rvc regression FIXED + VERIFIED on canonical (2026-08-31).** Root cause
+was upstream of fetch: the predictors index/tag at 4-byte granularity
+(`cfg_inst_shift=2`), so a dead-code wrong-path `c.j` at 0x800021cc trained
+`BTB[set3/tag0x0087]` and the live 2-byte `c.nop` at 0x800021ce aliased onto it →
+false branch FT `{end=0x800021ce, pred_target=0x800021d2}` → fetch stop-and-jump
+into the middle of the 4-byte `li` at 0x800021d0 → IllegalInstFault → exit 0x53F.
+Fix (two-phase analyzer→implement workflow; plan-set
+`2026-08-31-plan-set-rvc-machinst-width.md`): (1) `cfg_inst_shift = 1` (2-byte
+granularity; misa.C=1 everywhere in this model) shared by BTB+cPred+iPred; (2)
+true inst_size/branch_type recorded at corrective BTB training (threaded
+`bc_misp_inst_size` through backward_ctrl_ifc/bac/commit). Verified on canonical:
+rv64uc-p-rvc exit=1 (cyc=1227, 2 runs), rv64ui-p-add/lui PASS, BPredUnit 93 /
+BAC 96 / Fetch 186 block tests PASS. Merged + staged (not committed). **`-v-`
+twin rv64uc-v-rvc still deterministically stalls** (seq=22804, kernel VA
+0xffffffffffe00150) — matches the known `-v-` Sv39 livelock class (same family as
+uziccid-v-ziccid, already OPEN), separate from the BTB aliasing. Previous focus
+(lrsc StoreSet 调查, COMPLETE) archived in session_log.md.
 
 ## Test Status
 
@@ -42,48 +43,49 @@ PYTHONHASHSEED=0`, `det` unset (=0), parallel `-j 8` on 16 cores. Cycle counts
 are only quoted where that sweep recorded them; the parallel runners printed
 wall-seconds then, and now also emit `cyc=<n>` per PASS line.
 
-| Suite | Result (2026-08-31) | Prev. | Notes |
-|-------|---------------------|-------|-------|
-| rv64ui-p-* (54) | **54/54 PASS** | 54/54 | auipc + rvc regressions fixed (`5e47c902e6`); fence_i/ld_st hold. |
-| rv64um-p-* (13) | **13/13 PASS** | 13/13 | |
-| rv64uc-p-* (1) | **0/1 FAIL** ⚠ | 1/1 | **REGRESSION: rvc FAIL, exit=1343 (`0x53F`) @1319 cycles.** Was PASS@1141. Not diagnosed. |
-| rv64ua-p-* (19) | **19/19 PASS** | 19/19 | **lrsc PASS** (222 s wall, 60K cap) — Revision 7 re-verified in machine mode. |
-| rv64uf-p-* (11) | **11/11 PASS** | 11/11 | FP feature COMPLETE. |
-| rv64ud-p-* (12) | **12/12 PASS** | 12/12 | FP feature COMPLETE. |
-| rv64uz-p-* (63) | **63/63 PASS** | 63/63 | Z-suite COMPLETE (`9b9ca838c3`); uziccid-p passes (only its `-v-` twin fails). |
-| rv64mi-p-* (17) | **17/17 PASS** | 17/17 | illegal + ma_fetch + breakpoint all PASS. |
-| rv64si-p-* (7) | **7/7 PASS** | 7/7 | dirty + icache-alias PASS. |
-| rv64ssvnapot-p-* (1) | **1/1 PASS** | 1/1 | Sv39 MMU interface + TB walker (`9610128bb0`). |
-| rv64mzicbo-p-* (1) | **1/1 PASS** | 1/1 | CBO ops via core→cache interface (`c3acdbf405`). |
-| hypervisor-p-* + svadu (5) | **5/5 PASS** | 5/5 | `*_hs` variants hold (ROB-head trap-gen, medeleg delegation). |
-| rv64ui-v-* (54) | **53/54 PASS** ⚠ | 53/54 | **REGRESSION: ld_st FAIL, tohost=`0x0101000000000041` @30531 cycles.** Was PASS@97129 at the raised cap. add/addw det=0 still PASS. |
-| rv64um-v-* (13) | **13/13 PASS** | 13/13 | M-suite under VM. |
-| rv64uc-v-* (1) | **0/1 TIMEOUT** ⚠ | 1/1 | **REGRESSION: rvc exceeds the 200K cap** (581 s wall). Was PASS@70584. Same test as the `-p-` failure above. |
-| rv64ua-v-* (19) | **19/19 PASS** | 19/19 | **lrsc PASS** (491 s wall at the 200K cap) — Revision 7 re-verified under Sv39. |
-| rv64uf-v-* (11) | **11/11 PASS** | 11/11 | fadd + fcvt_w within the 200K cap. |
-| rv64ud-v-* (12) | **12/12 PASS** | 12/12 | fcvt_w within the 200K cap. |
-| rv64uz*-v-* (63) | **62/63 PASS** | 62/63 | uziccid-v-ziccid TIMEOUT again (705 s, 200K cap) — unchanged known bug, still open. |
+| Suite                       | Result (2026-08-31) | Prev. | Notes                                                                                                                                     |
+| --------------------------- | ------------------- | ----- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| rv64ui-p-\* (54)            | **54/54 PASS**      | 54/54 | auipc + rvc regressions fixed (`5e47c902e6`); fence\_i/ld\_st hold.                                                                       |
+| rv64um-p-\* (13)            | **13/13 PASS**      | 13/13 | <br />                                                                                                                                    |
+| rv64uc-p-\* (1)             | **1/1 PASS**        | 1/1   | **rvc FIXED (2026-08-31): predictor indexing granularity (cfg_inst_shift=1) + true-width BTB training. exit=1 @1227 cyc, 2 runs.** Was FAIL\@1319 exit=1343. |
+| rv64ua-p-\* (19)            | **19/19 PASS**      | 19/19 | **lrsc PASS** (222 s wall, 60K cap) — Revision 7 re-verified in machine mode.                                                             |
+| rv64uf-p-\* (11)            | **11/11 PASS**      | 11/11 | FP feature COMPLETE.                                                                                                                      |
+| rv64ud-p-\* (12)            | **12/12 PASS**      | 12/12 | FP feature COMPLETE.                                                                                                                      |
+| rv64uz-p-\* (63)            | **63/63 PASS**      | 63/63 | Z-suite COMPLETE (`9b9ca838c3`); uziccid-p passes (only its `-v-` twin fails).                                                            |
+| rv64mi-p-\* (17)            | **17/17 PASS**      | 17/17 | illegal + ma\_fetch + breakpoint all PASS.                                                                                                |
+| rv64si-p-\* (7)             | **7/7 PASS**        | 7/7   | dirty + icache-alias PASS.                                                                                                                |
+| rv64ssvnapot-p-\* (1)       | **1/1 PASS**        | 1/1   | Sv39 MMU interface + TB walker (`9610128bb0`).                                                                                            |
+| rv64mzicbo-p-\* (1)         | **1/1 PASS**        | 1/1   | CBO ops via core→cache interface (`c3acdbf405`).                                                                                          |
+| hypervisor-p-\* + svadu (5) | **5/5 PASS**        | 5/5   | `*_hs` variants hold (ROB-head trap-gen, medeleg delegation).                                                                             |
+| rv64ui-v-\* (54)            | **53/54 PASS** ⚠    | 53/54 | **REGRESSION: ld\_st FAIL, tohost=`0x0101000000000041`** **@30531 cycles.** Was PASS\@97129 at the raised cap. add/addw det=0 still PASS. |
+| rv64um-v-\* (13)            | **13/13 PASS**      | 13/13 | M-suite under VM.                                                                                                                         |
+| rv64uc-v-\* (1)             | **0/1 TIMEOUT** ⚠   | 1/1   | **v-rvc still stalls (2026-08-31): deterministic no-commit stall at seq=22804, kernel VA 0xffffffffffe00150 — known `-v-` Sv39 livelock class (see ziccid-v), separate from the fixed `-p-` BTB aliasing.** Was PASS\@70584. |
+| rv64ua-v-\* (19)            | **19/19 PASS**      | 19/19 | **lrsc PASS** (491 s wall at the 200K cap) — Revision 7 re-verified under Sv39.                                                           |
+| rv64uf-v-\* (11)            | **11/11 PASS**      | 11/11 | fadd + fcvt\_w within the 200K cap.                                                                                                       |
+| rv64ud-v-\* (12)            | **12/12 PASS**      | 12/12 | fcvt\_w within the 200K cap.                                                                                                              |
+| rv64uz\*-v-\* (63)          | **62/63 PASS**      | 62/63 | uziccid-v-ziccid TIMEOUT again (705 s, 200K cap) — unchanged known bug, still open.                                                       |
 
-**`-v-` root cause (2026-08-25): cpred/gshare checkpoint StorageManager leak —
+**`-v-`** **root cause (2026-08-25): cpred/gshare checkpoint StorageManager leak —
 MERGED + VERIFIED on canonical.** Old sweep (36/105 PASS, 64 ERROR) ERRORs were
 `StorageManager: no free entries (depth=64)` from the checkpoint release-starve,
 NOT page-walk traffic (REFUTED by analyzers). Fix in `bpred_unit_cl.py` (Part 1
 endBlocked mispredict-as-block-end release + Part 2 checkpoint-full backpressure).
 **CAP NOTE:** `run_all_vv_80000.sh` runs the whole `-v-` suite at
 `VV_CYCLES=200000` (it was 80000 when the note above was written) to cover the
-slow Sv39 tail — fcvt_w, ma_data, fadd, rvc. Whether 200K is enough is exactly
+slow Sv39 tail — fcvt\_w, ma\_data, fadd, rvc. Whether 200K is enough is exactly
 what the two `-v-` regressions above are now questioning.
 
-**Full sweep 2026-08-31 (canonical `aa4c9f9a3e`, `run_regression_status.sh` +
-`run_all_vv_80000.sh`, PYMTL3_SEED=0 PYTHONHASHSEED=0, parallel `-j 8`):
-`-p-` 203/204 (1 FAIL: uc-p-rvc) and `-v-` 170/173 (1 FAIL: ui-v-ld_st,
-2 TIMEOUT: uc-v-rvc, uziccid-v-ziccid); block tests 2279 passed / 5 failed.**
+**Full sweep 2026-08-31 (canonical** **`aa4c9f9a3e`,** **`run_regression_status.sh`** **+
+`run_all_vv_80000.sh`, PYMTL3\_SEED=0 PYTHONHASHSEED=0, parallel** **`-j 8`):
+`-p-`** **203/204 (1 FAIL: uc-p-rvc — now FIXED, see above) and** **`-v-`** **170/173
+(1 FAIL: ui-v-ld\_st, 2 TIMEOUT: uc-v-rvc, uziccid-v-ziccid); block tests 2279
+passed / 5 failed.**
 Both lrsc tests PASS in both modes — the Revision 7 fix held under re-sweep.
 Prior sweeps for context: 2026-08-25 204/204 `-p-`; 2026-08-27 `-p-` 204/204 and
 `-v-` 171/173 (lrsc + ziccid, since fixed/known). Earlier narrative in
 `session_log.md`.
 
-### Block-level unit tests (canonical, PYMTL3_SEED=0)
+### Block-level unit tests (canonical, PYMTL3\_SEED=0)
 
 **2026-08-31 re-sweep: 2279 passed / 5 failed** — all 5 diagnosed as STALE TESTS and
 fixed (merged + verified on canonical): **now 2284/2284 PASS.** The 5 were:
@@ -94,6 +96,7 @@ fixed (merged + verified on canonical): **now 2284/2284 PASS.** The 5 were:
   `TestEndToEndIntegration::test_e2e_ll_sc_success`): stale — drove `commit_stores`
   but lrsc Revision 6 made SC SQ `canWB` RELEASE-ONLY (set only by
   `non_spec_release`). Updated to drive `nonSpecInstReady(seqnum=...)`.
+
 - `O3Control/test_o3_control_cl.py` — 2 squash-propagation tests
   (`TestBackwardBusPropagation::test_squash_reaches_rename`,
   `test_squash_seqnum_reaches_rename`): oversensitive — asserted transient rename
@@ -114,24 +117,28 @@ pass — note the two O3Control ones there (`test_fault_sets_trap_pending`,
 squash-propagation failures above.
 
 **Runner note:** 5 of the 30 dirs (`Dispatch`, `IEW`, `IQ`, `ReadOperandInt`,
-`ReadOperandMem`) have **no `pytest.ini`**, so anything that filters on that file
+`ReadOperandMem`) have **no** **`pytest.ini`**, so anything that filters on that file
 silently skips them (311 tests). Run per-dir with
 `python3 -m pytest -q -p no:pymtl3 -p no:hypothesis` to cover all 30 uniformly;
 that is what the `pyo3-block-tests` CI job does.
 The 4 previously-failing tests are fixed:
+
 - FUPool `test_end_to_end_fadds_through_fupool` — stale test updated
   (stamp `mstatus_fs=DIRTY` per ReadOperandBaseCL Execute-time capture)
+
 - IEW `test_csr_read_returns_misa_default` — stale test updated
-  (assert `MISA_DEFAULT` 0x...112D per Fetch_Block_Spec §2.5 GRILL
+  (assert `MISA_DEFAULT` 0x...112D per Fetch\_Block\_Spec §2.5 GRILL
   DECISION 3)
+
 - O3Control `test_fault_sets_trap_pending` — stale test updated (assert
-  the 1-cycle TrapPending transient per Commit_Block_Spec §3.6)
+  the 1-cycle TrapPending transient per Commit\_Block\_Spec §3.6)
+
 - O3Control `test_squash_walk_bridge_activated` — **real model bug**
   (cold-start squash CAM-miss double-alloc) fixed with a boot checkpoint
   (slot 0 seeded at reset; plan-set
   `2026-08-25-plan-set-block-test-stale-fixes.md`)
 
-IEW `test_branch_cluster_has_dedicated_fus` updated for NumFUs_Branch 2→3
+IEW `test_branch_cluster_has_dedicated_fus` updated for NumFUs\_Branch 2→3
 (ADR 0040 CSR SFU).
 
 ## Diverge from Spec
@@ -142,7 +149,7 @@ Code changes that DIVERGE from the block specs or ADRs.
 
 `producer_mask` (active filter) + `producer_seqnums` (assertion checker) in
 `int_iq_cl.py` / `mem_iq_cl.py`. Verified 2026-07-29: disabling the filter
-still yields 8/8 PASS + zero SEQNUM_MISMATCH.
+still yields 8/8 PASS + zero SEQNUM\_MISMATCH.
 
 ### LSQ spec §3.10 - strictly-ordered load (D2)
 
@@ -154,28 +161,28 @@ clear+reissue. Keeps `eff_addr_valid=True` (visible to CAMs).
 `sq_store_cl.py:1037-1100` caps broadcasts to `cfg_load_ports` per cycle.
 Spec iterates unbounded. Hardware-realistic; semantics unchanged.
 
-### LQCore spec §3.3/§3.4 - violation_check full-range scan (D4)
+### LQCore spec §3.3/§3.4 - violation\_check full-range scan (D4)
 
 `lq_core_cl.py` `up_once_violation_process` scans the FULL per-thread LQ
 range with `valid`/`tid` guards instead of the spec's `[head, tail)` bounded
 walk. Defensive hardening; per-entry overlap/seqnum/TSO logic unchanged.
 
-### ADR 0040 - CSR SFU vs Commit_Block_Spec §3.6
+### ADR 0040 - CSR SFU vs Commit\_Block\_Spec §3.6
 
 The spec says Commit calls `do_ecall()/do_mret()/do_sret()/do_wfi()` directly;
 the model places the trap semantics in the CSR SFU's compute (the instruction
 executes there, Commit retires the fault) — functionally equivalent,
 hardware-faithful. Recommend a one-line spec amendment.
 
-## Working copies (sa-*-pymtl3)
+## Working copies (sa-\*-pymtl3)
 
 Per-problem copies created by `tools/make_pymtl3_copy.sh` — NOT canonical, NOT
 committed. Canonical is always the source of truth; copies are reference/debug
 state.
 
-| Copy | Holds | What's in it |
-|------|-------|--------------|
-| `sa-vv-lrsc-pymtl3` | **MERGED + COMMITTED (2026-08-31, `c0098f384b`)** | The full lrsc mechanism stack (6a/6b/6c/6i/6j + Revision 7) is MERGED + VERIFIED + COMMITTED in canonical `pymtl3/o3/`. Copy DELETED (problem complete). History: plan-set `2026-08-27-plan-set-vv-lrsc-ziccid.md` + `session_log.md`. |
+| Copy                | Holds                                                 | What's in it                                                                                                                                                                                                                           |
+| ------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sa-vv-lrsc-pymtl3` | **MERGED + COMMITTED (2026-08-31,** **`c0098f384b`)** | The full lrsc mechanism stack (6a/6b/6c/6i/6j + Revision 7) is MERGED + VERIFIED + COMMITTED in canonical `pymtl3/o3/`. Copy DELETED (problem complete). History: plan-set `2026-08-27-plan-set-vv-lrsc-ziccid.md` + `session_log.md`. |
 
 **Merge discipline:** sub-agents work only in copies; canonical is edited only
 by the main agent after a verified merge. Copies are deleted after a problem's
@@ -183,8 +190,8 @@ fix is verified+merged.
 
 ## Open Issues / TODOs
 
-- **[TODO, perf/HW-realism] — ADR 0029 aq/rl dispatch bar-scan (2026-08-29):**
-  `is_load_barred`/`is_store_barred` (lsq_parent_cl.py:1017-1057, consumed at
+- **\[TODO, perf/HW-realism] — ADR 0029 aq/rl dispatch bar-scan (2026-08-29):**
+  `is_load_barred`/`is_store_barred` (lsq\_parent\_cl.py:1017-1057, consumed at
   the LSQ dispatch `:1587`/`:1753`) enforce aq/rl/fence ordering by FULL-array
   polling per pending dispatch slot (valid ∧ older-seqnum ∧ flag ∧ ¬completed),
   and a barred op occupies the SINGLE pending insert slot
@@ -192,65 +199,81 @@ fix is verified+merged.
   same-type ops at the FU→LSQ handoff. Functionally correct, but too costly and
   not HW-realizable as-is (unbounded-scan CAM per slot per cycle). Optimization
   TODO (e.g. completion-count/vector mechanism). No current test failure.
-- **[OPEN, REGRESSION] — rv64uc-rvc broken in BOTH modes (2026-08-31 re-sweep):**
-  `rv64uc-p-rvc` FAILs with exit=1343 (`0x53F`) at only 1319 cycles (was
-  PASS@1141 in the 2026-08-27 204/204 sweep), and `rv64uc-v-rvc` exceeds the 200K
-  `-v-` cap (was PASS@70584). Same compressed test in both modes, so likely one
-  fault. **Recorded only — not diagnosed** (the user directed that this session
-  run the suites and update results, not analyze). Observed window: last green
-  2026-08-27; HEAD since then includes the lrsc Revision 7 change
-  (`c0098f384b`), but no causal link has been established.
-- **[OPEN, REGRESSION] — rv64ui-v-ld_st FAIL (2026-08-31 re-sweep):** exit-code
+
+- **\[OPEN, REGRESSION — `-v-` only] — rv64uc-v-rvc TIMEOUT (2026-08-31):** the
+  `-p-` twin is FIXED (predictor indexing granularity, see Current Focus). The
+  `-v-` variant still has a deterministic no-commit stall at seq=22804, kernel VA
+  `0xffffffffffe00150` (was PASS\@70584). Same kernel-address store-loop stall
+  class as uziccid-v-ziccid below — a fetch/flush-policy interaction in
+  store-heavy loops under Sv39, NOT the BTB aliasing fixed for `-p-`. Not
+  diagnosed beyond the stall point; likely shares the ziccid-v root cause.
+
+- **\[OPEN, REGRESSION] — rv64ui-v-ld\_st FAIL (2026-08-31 re-sweep):** exit-code
   read back as 72339069014638657 (tohost `0x0101000000000041` — a data/pointer
-  value, not a tohost write) at 30531 cycles; previously PASS@97129 at the raised
+  value, not a tohost write) at 30531 cycles; previously PASS\@97129 at the raised
   cap. Distinct from the rvc failures above (different value, different test),
   though all three showed up in the same sweep. Not diagnosed.
-- **[OPEN] — rv64uziccid-v-ziccid residual TIMEOUT (2026-08-29):** after the
+
+- **\[OPEN] — rv64uziccid-v-ziccid residual TIMEOUT (2026-08-29):** after the
   fetch+icache fix chain, ziccid-v still livelocks at the Sv39 `handle_fault`
   store-loop (kernel VA `0xffffffffffe0246c`). The ADR 0011 flush fires on
   EVERY committed store (`commit_cl.py:1718`), invalidating the fetch buffers
-  + `_icache_buf_squash` each iteration; the loop-carried reg never advances.
-  A fetch/flush-policy interaction in store-heavy loops. Follow-on.
-- **[OPEN] — MCE producer wiring (plan-set 2026-08-25, G-D follow-on):** the
+
+  - `_icache_buf_squash` each iteration; the loop-carried reg never advances.
+    A fetch/flush-policy interaction in store-heavy loops. Follow-on.
+
+- **\[OPEN] — MCE producer wiring (plan-set 2026-08-25, G-D follow-on):** the
   Commit-side MCE mechanism is complete (step 7 → head-time dict → mcause
   0x13), but the IQ-side `getUnit` at issue (to detect noCapableFU and stamp
   `ri_inst_fault=0xFF`) hit a PyMTL3 constraint — a FUPool method/ref cannot
   be attached to the IQ clusters without tripping `CLLineTracePass`
   elaboration (`MetadataKey` error). Needs a real CallerIfcCL port on the IQ
   parent wired `//=` to FUPool's getUnit. Not exercised by any ISA test.
-- **[OPEN] — fence_i ADR-0016 hist over-hold leak (2-A):** per-row free
+
+- **\[OPEN] — fence\_i ADR-0016 hist over-hold leak (2-A):** per-row free
   predicate = design change (spec-gap). Separate grill before implement.
-- **[OPEN] — Mid-block-branch bpred gap (2026-08-16):** mid-block branches
+
+- **\[OPEN] — Mid-block-branch bpred gap (2026-08-16):** mid-block branches
   that are never FT-exits get no hist placeholder and stay mispredicted →
-  rv64ui-v-add needs ~38K cyc. User: "normally there should NOT be a mid-block
+  rv64ui-v-add needs \~38K cyc. User: "normally there should NOT be a mid-block
   branch — fetch/decode SHOULD insert a placeholder." Pure-perf; -v- passes
   at a raised cap.
-- **[OPEN] — LQ squash-walk latent (2026-08-14):** the LQ squash walk in
+
+- **\[OPEN] — LQ squash-walk latent (2026-08-14):** the LQ squash walk in
   `lsq_parent_cl.py` uses the same break-on-head pattern as the fixed SQ walk.
   Latent same-class issue for loads; not exercised by current tests.
-- **[LOW] — PendingVarCheckPass host filtering bug:** pymtl3 submodule
+
+- **\[LOW] — PendingVarCheckPass host filtering bug:** pymtl3 submodule
   `23ec3ea5` misattributes reader host for some same-host violations (text
   only, count=0).
-- **[LOW] — FENCE / No_OpClass spec compliance:** NoOp routes through Int IQ
+
+- **\[LOW] — FENCE / No\_OpClass spec compliance:** NoOp routes through Int IQ
   (not spec-compliant); FENCE `IsNonSpeculative=False`. No test failures.
 
 ## Reference
 
-- Historical session-by-session log: [session_log.md](session_log.md)
+- Historical session-by-session log: [session\_log.md](session_log.md)
   (reverse chronological).
+
 - Defect docs: `docs/reviews/defect_a_store_head_deadlock.md`,
   `docs/reviews/sw-trap-semantics-residual.md`.
+
 - Handover: `docs/handover.md`.
+
 - Skill: `pyo3-debug`.
-- **Runners (parallel, default jobs = `nproc`, exit non-zero on any non-PASS,
-  optional `PYO3_SHARD="k/n"`):** `run_regression_status.sh` (all 204 `*-p-*`
+
+- **Runners (parallel, default jobs =** **`nproc`, exit non-zero on any non-PASS,
+  optional** **`PYO3_SHARD="k/n"`):** `run_regression_status.sh` (all 204 `*-p-*`
   ELFs) and `run_all_vv_80000.sh` (all 173 `*-v-*` ELFs, 200K cap).
   Per-suite serial runners remain for targeted debugging:
   `run_all_rv64ui_p.sh`, `run_all_rv64ua_p.sh`, `run_all_rv64vv.sh`.
+
 - **Block tests:** `pymtl3/o3-block-tests/` (pytest) — run one process per suite
   dir with `-p no:pymtl3 -p no:hypothesis`; 5 of the 30 dirs have no
   `pytest.ini`, so don't filter on that file.
+
 - Single-ELF driver: `tools/sched_bisect/pyo3_run_one.py`, `_run_one_test_worker.py`.
+
 - **CI:** `.github/workflows/ci-tests.yaml` gates on `pyo3-riscv-tests-p`,
   `pyo3-riscv-tests-v` (4 shards) and `pyo3-block-tests`; the 10 upstream gem5
   jobs are `if: false`. ELFs are built by `pyo3-riscv-tests-build` (they are not
@@ -258,3 +281,4 @@ fix is verified+merged.
   `.github/actions/pyo3-env/action.yaml`.
   **Note:** `run_all_vv_80000.sh` and `.github/actions/` are still untracked —
   they must be committed before CI can run the `-v-` job.
+

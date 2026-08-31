@@ -1004,6 +1004,18 @@ class CommitCL(Component):
                                                 mp_inst.bc_misp_inst_is_uncond = (
                                                     _find_resp.inst.robhi_is_uncond
                                                 )
+                                                # Plan-set 2026-08-31 R2 (Q3
+                                                # training fix): carry the true
+                                                # instruction size (2 for a
+                                                # compressed c.j, 4 for base)
+                                                # so the commit-origin
+                                                # corrective BTB update trains
+                                                # the compressed branch with
+                                                # inst_size=0 (2-byte), not the
+                                                # stale predict-time default.
+                                                mp_inst.bc_misp_inst_size = (
+                                                    _find_resp.inst.robhi_inst_size
+                                                )
                                         break
                             squash_active[tid] = True
                             # ADR 0008: fire violation_ack to clear LSQ's
