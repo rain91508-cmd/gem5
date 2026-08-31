@@ -1,13 +1,43 @@
 #!/bin/bash
 # Run the full regression set described in status.md against canonical.
-# Usage: ./run_regression_status.sh [timeout_per_test] [max_cycles_default]
+#
+# Parallelism: tests run in separate processes (per-test isolation, so no
+# pymtl3 state leaks between tests) fanned out with `xargs -P`. Default jobs =
+# all available cores; override with -j N or REGRESSION_MAX_JOBS, or pass -j 1
+# for a serial run. Each worker prints exactly ONE result line < PIPE_BUF, so
+# concurrent writes to the pipe stay atomic and the log greps like the serial
+# form.
+#
+# Sharding: set PYO3_SHARD="k/n" to run only every n-th test (1-based k), which
+# lets several machines split one suite deterministically (the split depends on
+# the test list only, never on timing).
+#
+# Usage: ./run_regression_status.sh [timeout_per_test] [max_cycles_default] [-j N]
 cd "$(dirname "$0")"
 PYO3="$(pwd)"
 ISA_DIR="$PYO3/riscv-tests/isa"
 [ -n "${PYO3_PYMTL3_COPY:-}" ] && export PYO3_PYMTL3_COPY
 WORKER="$PYO3/_run_one_test_worker.py"
-TIMEOUT=${1:-1800}
-MAX_CYCLES=${2:-20000}
+
+# Parse: -j N / -jN flags; first two positionals = timeout, max_cycles
+# (kept compatible with the serial runners' argument order).
+TIMEOUT=1800
+MAX_CYCLES=20000
+JOBS=""
+POSITIONALS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -j)
+      if [ -n "${2:-}" ] && [[ "$2" =~ ^[0-9]+$ ]]; then JOBS="$2"; shift 2; else shift; fi
+      ;;
+    -j*) JOBS="${1#-j}"; shift ;;
+    *) POSITIONALS+=("$1"); shift ;;
+  esac
+done
+[ ${#POSITIONALS[@]} -ge 1 ] && TIMEOUT="${POSITIONALS[0]}"
+[ ${#POSITIONALS[@]} -ge 2 ] && MAX_CYCLES="${POSITIONALS[1]}"
+[ -z "$JOBS" ] && JOBS="${REGRESSION_MAX_JOBS:-$(nproc 2>/dev/null || echo 1)}"
+[ "$JOBS" -lt 1 ] && JOBS=1
 
 # Per-test cycle-cap overrides (from the per-suite runners / known behavior).
 FENCE_I_CYCLES=8000   # rv64ui-p-fence_i @6467
@@ -25,17 +55,27 @@ mapfile -t TESTS < <(
   grep -vE '\.unstripped$'
 )
 
-NPASS=0; NFAIL=0; NTIME=0; NERR=0; NMISS=0
-PASS_LIST=(); FAIL_LIST=(); TIME_LIST=(); ERR_LIST=()
+# Optional deterministic shard: PYO3_SHARD="k/n" keeps every n-th test (k is
+# 1-based). Used by CI to split one suite across several runners.
+if [ -n "${PYO3_SHARD:-}" ]; then
+  SH_K="${PYO3_SHARD%%/*}"; SH_N="${PYO3_SHARD##*/}"
+  if ! [[ "$SH_K" =~ ^[0-9]+$ ]] || ! [[ "$SH_N" =~ ^[0-9]+$ ]] \
+     || [ "$SH_K" -lt 1 ] || [ "$SH_N" -lt 1 ] || [ "$SH_K" -gt "$SH_N" ]; then
+    echo "Invalid PYO3_SHARD='$PYO3_SHARD' (expected k/n with 1 <= k <= n)" >&2
+    exit 2
+  fi
+  SH_OUT=()
+  for (( i = 0; SH_N * i + SH_K - 1 < ${#TESTS[@]}; i++ )); do
+    SH_OUT+=("${TESTS[$(( SH_N * i + SH_K - 1 ))]}")
+  done
+  TESTS=("${SH_OUT[@]}")
+fi
 
-echo "=== FULL STATUS.MD REGRESSION (canonical, PYMTL3_SEED=0 PYTHONHASHSEED=0, PYO3_PYMTL3_COPY=${PYO3_PYMTL3_COPY:-<unset/canonical>}) ==="
-echo "tests=$((${#TESTS[@]}+0)) timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES}"
-echo ""
-
-for name in "${TESTS[@]}"; do
-  elf="$ISA_DIR/$name"
-  if [ ! -f "$elf" ]; then printf "%-30s MISSING\n" "$name"; NMISS=$((NMISS+1)); continue; fi
-  cap="$MAX_CYCLES"
+run_one() {
+  local name="$1"
+  local elf="$ISA_DIR/$name"
+  if [ ! -f "$elf" ]; then printf "%-30s MISSING\n" "$name"; return 0; fi
+  local cap="$MAX_CYCLES"
   case "$name" in
     rv64ui-p-fence_i) cap="$FENCE_I_CYCLES" ;;
     rv64ui-p-ma_data) cap="$MA_DATA_CYCLES" ;;
@@ -43,27 +83,52 @@ for name in "${TESTS[@]}"; do
     rv64uzfp-p-*)     cap="$VV_CYCLES" ;;
     rv64uz-p-f*)      cap="$VV_CYCLES" ;;
   esac
+  local t0 t1 el out rc cyc
   t0=$(date +%s)
   out=$(timeout "$TIMEOUT" python3 "$WORKER" "$name" --max-cycles "$cap" 2>&1 | tail -1)
   rc=$?
   t1=$(date +%s); el=$((t1-t0))
+  cyc=$(echo "$out" | grep -oE "cycles=[0-9]+" | cut -d= -f2)
   if [ "$rc" -eq 124 ]; then
-    printf "%-30s TIMEOUT-ERR (%ds)\n" "$name" "$el"; NTIME=$((NTIME+1)); TIME_LIST+=("$name")
+    printf "%-30s TIMEOUT-ERR (%ds)\n" "$name" "$el"
   elif echo "$out" | grep -q "status=PASS"; then
-    printf "%-30s PASS (%ds)\n" "$name" "$el"; NPASS=$((NPASS+1)); PASS_LIST+=("$name")
+    printf "%-30s PASS (%ds) cyc=%s\n" "$name" "$el" "$cyc"
   elif echo "$out" | grep -q "status=TIMEOUT"; then
-    printf "%-30s TIMEOUT (%ds)\n" "$name" "$el"; NTIME=$((NTIME+1)); TIME_LIST+=("$name")
+    printf "%-30s TIMEOUT (%ds)\n" "$name" "$el"
   elif echo "$out" | grep -q "status=ERROR"; then
-    printf "%-30s ERROR (%ds): %s\n" "$name" "$el" "$out"; NERR=$((NERR+1)); ERR_LIST+=("$name")
+    printf "%-30s ERROR (%ds): %s\n" "$name" "$el" "$out"
   else
-    printf "%-30s %s (%ds)\n" "$name" "$out" "$el"; NFAIL=$((NFAIL+1)); FAIL_LIST+=("$name")
+    printf "%-30s FAIL (%ds): %s\n" "$name" "$el" "$out"
   fi
-done
+}
+export -f run_one
+export WORKER ISA_DIR MAX_CYCLES TIMEOUT FENCE_I_CYCLES MA_DATA_CYCLES \
+       LRSC_CYCLES VV_CYCLES PYMTL3_SEED PYTHONHASHSEED PYO3_PYMTL3_COPY
+
+echo "=== FULL STATUS.MD REGRESSION (canonical, PYMTL3_SEED=0 PYTHONHASHSEED=0, PYO3_PYMTL3_COPY=${PYO3_PYMTL3_COPY:-<unset/canonical>}) ==="
+echo "tests=$((${#TESTS[@]}+0)) timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES} jobs=${JOBS} shard=${PYO3_SHARD:-<none>}"
+echo ""
+
+TMP_RESULTS="$(mktemp "$PYO3/.regression_results.XXXXXX")"
+trap 'rm -f "$TMP_RESULTS"' EXIT
+
+printf "%s\n" "${TESTS[@]}" \
+  | xargs -P "$JOBS" -n 1 bash -c 'run_one "$1"' _ 2>&1 | tee "$TMP_RESULTS"
 
 echo ""
 echo "=== SUMMARY ==="
+
+NPASS=$(grep -c "PASS (" "$TMP_RESULTS")
+NTIME=$(grep -cE "TIMEOUT(-ERR)? \(" "$TMP_RESULTS")
+NERR=$(grep -c "ERROR (" "$TMP_RESULTS")
+NMISS=$(grep -c "MISSING" "$TMP_RESULTS")
+NFAIL=$(( $((${#TESTS[@]}+0)) - NPASS - NTIME - NERR - NMISS ))
+[ "$NFAIL" -lt 0 ] && NFAIL=0
+
+FAIL_LIST=$(grep -vE " PASS \(|MISSING" "$TMP_RESULTS" | awk '{printf "%s ", $1}')
+
 echo "PASS: $NPASS  FAIL: $NFAIL  TIMEOUT: $NTIME  ERROR: $NERR  MISSING: $NMISS  (total=$((${#TESTS[@]}+0)))"
 echo ""
-echo "FAIL: ${FAIL_LIST[*]}"
-echo "TIME: ${TIME_LIST[*]}"
-echo "ERR : ${ERR_LIST[*]}"
+echo "FAIL/TIME/ERR: $FAIL_LIST"
+
+exit $(( NFAIL + NTIME + NERR + NMISS > 0 ? 1 : 0 ))
