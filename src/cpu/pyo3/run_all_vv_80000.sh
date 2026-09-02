@@ -202,6 +202,16 @@ echo ""
 [ -n "$FAIL_LIST" ] && echo "FAIL: $FAIL_LIST"
 [ -n "$TIME_LIST" ] && echo "TIME: $TIME_LIST"
 
+# CI hands the per-test lines to make_ci_report.py (see the -p- runner). Only
+# written when PYO3_RESULTS_FILE is set, so local runs are unchanged.
+if [ -n "${PYO3_RESULTS_FILE:-}" ]; then
+  mkdir -p "$(dirname "$PYO3_RESULTS_FILE")" && {
+    echo "# suite=${PYO3_SUITE_NAME:-v-}"
+    echo "# shard=${PYO3_SHARD:-none}"
+    cat "$TMP_RESULTS"
+  } > "$PYO3_RESULTS_FILE" && echo "results written to $PYO3_RESULTS_FILE"
+fi
+
 rm -f "$TMP_RESULTS"
 
 # Non-zero exit when anything did not PASS, so CI can gate on this suite.
