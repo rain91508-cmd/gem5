@@ -759,11 +759,10 @@ class StorageManagerCL(Component):
                         if peek_active and not peek_adv_pending:
                             if s._next_head[tid] == s._next_peek_head[tid]:
                                 # Head would pass the peek → read-stall.
-                                assert not s._next_read_stall[tid], (
-                                    f"StorageManager: pop_front tid={tid} with "
-                                    f"read-stall set and no peek-advance "
-                                    f"pending (protocol violation)"
-                                )
+                                # ADR0018: the peek is advanced by the I-cache
+                                # prefetch (not pop), so a persistent stall is
+                                # legal and resolves once a prefetch advance
+                                # fires — no assert.
                                 s._next_read_stall[tid] = True
                                 continue
                         if peek_adv_pending:
@@ -811,6 +810,10 @@ class StorageManagerCL(Component):
                             s._next_peek_head[tid] = s._next_nxt_ptr[
                                 s._next_peek_head[tid]
                             ]
+                        # ADR0018: a peek-advance (now sourced from the I-cache
+                        # prefetch, not pop) moves the peek off the head and
+                        # clears any read-stall.
+                        s._next_read_stall[tid] = False
                 s._pending_pp2_count = 0
 
             # --- Step 5c: Execute pending peek-resets (_next_*) ---

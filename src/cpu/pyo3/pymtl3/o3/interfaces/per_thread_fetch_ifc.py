@@ -52,6 +52,11 @@ class PerThreadFetchTickReq:
     # line (replacing the blind linear prefetch).
     pt_ftq_peek_valid: bool = False
     pt_ftq_peek_start_pc: int = 0
+    # ADR 0018 (FT true-end driven peek): the peek FT's end_pc.  The peek
+    # I-cache request is driven from the peek FT's END so the straddle-trail
+    # line (the line covering the last byte of the peek FT) is prefetched,
+    # which the start-line probe (addr 0017) skips as a same-line duplicate.
+    pt_ftq_peek_end_pc: int = 0
     pt_ftq_peek_read_stall: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
@@ -70,6 +75,7 @@ class PerThreadFetchTickReq:
             "pt_misa_c": bool(self.pt_misa_c),
             "pt_ftq_peek_valid": bool(self.pt_ftq_peek_valid),
             "pt_ftq_peek_start_pc": _u64(self.pt_ftq_peek_start_pc),
+            "pt_ftq_peek_end_pc": _u64(self.pt_ftq_peek_end_pc),
             "pt_ftq_peek_read_stall": bool(self.pt_ftq_peek_read_stall),
         }
 
@@ -90,6 +96,7 @@ class PerThreadFetchTickReq:
             pt_misa_c=d.get("pt_misa_c", 1),
             pt_ftq_peek_valid=d.get("pt_ftq_peek_valid", False),
             pt_ftq_peek_start_pc=d.get("pt_ftq_peek_start_pc", 0),
+            pt_ftq_peek_end_pc=d.get("pt_ftq_peek_end_pc", 0),
             pt_ftq_peek_read_stall=d.get("pt_ftq_peek_read_stall", False),
         )
 

@@ -1156,6 +1156,12 @@ class FetchCL(Component):
             _ftq_peek_start_pc = (
                 _peek_entry.start_pc if _peek_entry is not None else 0
             )
+            # ADR 0018 (FT true-end driven peek): carry the peek FT's end_pc
+            # so the peek I-cache request can be issued from the peek FT's END
+            # (covers the straddle-trail line a half-line FT reaches).
+            _ftq_peek_end_pc = (
+                _peek_entry.end_pc if _peek_entry is not None else 0
+            )
             _ftq_peek_read_stall = (
                 s.ftq_peek_read_stall(tid)
                 if (
@@ -1206,6 +1212,7 @@ class FetchCL(Component):
                 # Plan-set 2026-08-28 round 4: the FTQ peek (next-FT entry).
                 pt_ftq_peek_valid=_ftq_peek_valid,
                 pt_ftq_peek_start_pc=_ftq_peek_start_pc,
+                pt_ftq_peek_end_pc=_ftq_peek_end_pc,
                 pt_ftq_peek_read_stall=_ftq_peek_read_stall,
                 # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: misa.C for
                 # the per-thread fetch IALIGN check. Read the committed misa

@@ -265,6 +265,7 @@ class PerThreadFetchCL(Component):
         s._pending_icache_buf_vaddr = [0] * s._cfg_num_icache_buf_slots
         s._pending_icache_buf_data = [0] * s._cfg_num_icache_buf_slots
         s._pending_icache_buf_fault = [0] * s._cfg_num_icache_buf_slots
+        s._pending_icache_buf_fault_addr = [0] * s._cfg_num_icache_buf_slots
         s._pending_icache_buf_state = [0] * s._cfg_num_icache_buf_slots
         s._pending_icache_buf_next = [
             0
@@ -331,6 +332,8 @@ class PerThreadFetchCL(Component):
         s._pending_fetch_buf = [0, 0]
         s._pending_fetch_buf_pc = [0, 0]
         s._pending_fetch_buf_valid = [False, False]
+        s._pending_fetch_buf_fault = [0, 0]
+        s._pending_fetch_buf_fault_addr = [0, 0]
         s._pending_fetch_buf_active = 0
         s._pending_fetch_buf_merge = 0
         s._pending_fetch_buf_merge_valid = False
@@ -859,6 +862,8 @@ class PerThreadFetchCL(Component):
         s._pending_delayed_commit = True
         s._pending_resteering = False
         s._pending_fetch_buf_valid = [False, False]
+        s._pending_fetch_buf_fault = [0, 0]
+        s._pending_fetch_buf_fault_addr = [0, 0]
         s._pending_fetch_buf_merge_valid = False
         s._pending_fault_pending_valid = False
         s._pending_fault_pending_data = 0
@@ -890,6 +895,8 @@ class PerThreadFetchCL(Component):
         @update_ff commits to _* at cycle end.
         """
         s._pending_fetch_buf_valid = [False, False]
+        s._pending_fetch_buf_fault = [0, 0]
+        s._pending_fetch_buf_fault_addr = [0, 0]
         s._pending_fetch_buf_merge_valid = False
         # Cancel in-flight I-Cache linked-buffer entries (same rationale as
         # do_squash: a stale response must not repopulate the buffers).
@@ -985,10 +992,7 @@ class PerThreadFetchCL(Component):
                 s._pending_resp.pt_bac_resteer_req_pc = s._pending_pc
                 s._pending_resp.pt_ftq_pop_req = True
                 s._pending_resp.pt_ftq_clear_head_history = True
-                # Plan-set 2026-08-28 round 4: pair the pop with a
-                # peek-advance so the SM can perform the same-cycle 3-action
-                # (pop + peek-advance) and never drops the pop.
-                s._pending_resp.pt_ftq_peek_advance = True
+                # ADR0018: the peek is advanced by the I-cache prefetch, not pop.
                 s._pending_status = FetchStatus.FtqWait
                 return
             # Upper-bound check: PC has exceeded FTQ entry
@@ -1003,9 +1007,6 @@ class PerThreadFetchCL(Component):
             if s._pending_pc > tick_req.pt_ftq_end_pc:
                 s._pending_resp.pt_ftq_pop_req = True
                 s._pending_resp.pt_ftq_clear_head_history = True
-                # Plan-set 2026-08-28 round 4: pair the pop with a
-                # peek-advance (same-cycle 3-action).
-                s._pending_resp.pt_ftq_peek_advance = True
                 s._pending_status = FetchStatus.FtqWait
                 return
 
@@ -1121,9 +1122,23 @@ class PerThreadFetchCL(Component):
                     # Use merge register data as machInst
                     next_pc = current_pc + inst_size
                     merge_machInst = s._pending_fetch_buf_merge & 0xFFFFFFFF
+                    # ADR0018 (line-attributed fetch fault): this instruction
+                    # is the one that straddles from the current line into the
+                    # NEXT (shadow) line.  If that next line carries a fetch
+                    # fault, the fault belongs to THIS instruction only (the
+                    # "last instruction at the end of the line that crosses
+                    # into the faulted line") — not to every instruction in
+                    # the current line.
+                    _merge_shadow = 1 - s._pending_fetch_buf_active
+                    _merge_fault = s._pending_fetch_buf_fault[_merge_shadow]
+                    _merge_fault_addr = s._pending_fetch_buf_fault_addr[
+                        _merge_shadow
+                    ]
                     inst = s.build_inst(
                         pc=current_pc,
                         next_pc=next_pc,
+                        fault=_merge_fault,
+                        fault_addr=_merge_fault_addr if _merge_fault else 0,
                         ftq_is_branch=s._pending_ftq_is_branch,
                         ftq_predicted_taken=s._pending_ftq_predicted_taken,
                         ftq_pred_target=s._pending_ftq_pred_target,
@@ -1155,7 +1170,6 @@ class PerThreadFetchCL(Component):
                         s._pending_redirected = True
                         s._pending_resp.pt_ftq_pop_req = True
                         s._pending_resp.pt_ftq_clear_head_history = True
-                        s._pending_resp.pt_ftq_peek_advance = True
                         s._pending_status = FetchStatus.FtqWait
                         break
                     current_pc = next_pc
@@ -1206,7 +1220,6 @@ class PerThreadFetchCL(Component):
                 s._pending_resp.pt_bac_resteer_req_pc = next_pc
                 s._pending_resp.pt_ftq_pop_req = True
                 s._pending_resp.pt_ftq_clear_head_history = True
-                s._pending_resp.pt_ftq_peek_advance = True
                 s._pending_status = FetchStatus.FtqWait
                 break
 
@@ -1229,7 +1242,6 @@ class PerThreadFetchCL(Component):
                 s._pending_redirected = True
                 s._pending_resp.pt_ftq_pop_req = True
                 s._pending_resp.pt_ftq_clear_head_history = True
-                s._pending_resp.pt_ftq_peek_advance = True
                 s._pending_status = FetchStatus.FtqWait
                 break
 
@@ -1264,9 +1276,7 @@ class PerThreadFetchCL(Component):
             ):
                 s._pending_resp.pt_ftq_pop_req = True
                 s._pending_resp.pt_ftq_clear_head_history = True
-                # Plan-set 2026-08-28 round 4: pair the pop with a
-                # peek-advance (same-cycle 3-action).
-                s._pending_resp.pt_ftq_peek_advance = True
+                # ADR0018: the peek is advanced by the I-cache prefetch, not pop.
                 # Go to FtqWait — the FTQ entry was consumed and pop was
                 # requested.  Stay FtqWait until a new FTQ head with a
                 # range covering the current PC is available, preventing
@@ -1399,66 +1409,25 @@ class PerThreadFetchCL(Component):
         if hasattr(icache_resp, "icache_resp_fault_addr"):
             _fault_addr = icache_resp.icache_resp_fault_addr or 0
         if _fault_addr == 0:
-            _fault_addr = s._pending_pc
+            # ADR0018 / Spike parity (Spike translates each insn parcel): the
+            # faulting address is the REQUESTED line's VA (e.g. the straddle
+            # tail 0x5000), NOT the fetch PC — the trap handler must map THE
+            # page containing this line.  Fall back to _pending_pc only when
+            # the entry has no vaddr (defensive).
+            _fault_addr = s._pending_icache_buf_vaddr[idx] or s._pending_pc
 
         if resp_fault != 0:
-            # Translation fault from I-cache
-            # Defer if fetchQueue full OR delayedCommit
-            # Spec reference: Section 2.3 Fault Deferral
-            if (
-                s._pending_fetch_queue_count >= s._cfg_fetch_queue_size
-                or s._pending_delayed_commit
-            ):
-                # Defer fault via fault_pending registers
-                s._pending_fault_pending_valid = True
-                s._pending_fault_pending_data = resp_fault
-                # DECISION 1 (F3): carry the faulting VA alongside.
-                s._pending_fault_pending_data_addr = _fault_addr
-            else:
-                # Create fault DynInst immediately
-                # Spec reference: Section 2.5 DynInst Creation
-                # NOTE: Do NOT transition to TrapPending here.  The faulting
-                # instruction flows through the pipeline and is handled by
-                # Commit.  TrapPending would block the SMT arbiter from
-                # ticking this thread, preventing already-fetched instructions
-                # (e.g., ECALL in the same cache line) from draining into
-                # Decode and reaching Commit.
-                s.build_inst(
-                    pc=s._pending_pc,
-                    next_pc=s._pending_pc + s._cfg_inst_size,
-                    fault=resp_fault,
-                    fault_addr=_fault_addr,
-                    ftq_is_branch=s._pending_ftq_is_branch,
-                    ftq_predicted_taken=s._pending_ftq_predicted_taken,
-                    ftq_pred_target=s._pending_ftq_pred_target,
-                    ftq_bb_idx=s._pending_ftq_bb_idx,
-                    ftq_end_pc=s._pending_ftq_end_pc,
-                )
-
-            # Discard the linked buffer entry.
-            # Note: _icache_buf_pop_head only handles DataValid state, but
-            # a fault response arrives while the entry is still Allocated
-            # (no data was written). Inline the head/tail/count management
-            # here to release the entry regardless of its state.
-            if s._pending_icache_buf_head == idx:
-                next_idx = s._pending_icache_buf_next[idx]
-                s._pending_icache_buf_head = next_idx if next_idx != 0 else 0
-                if next_idx == 0:
-                    s._pending_icache_buf_tail = 0
-                s._pending_icache_buf_count -= 1
-                s._icache_free_entry(idx)
-            else:
-                # Non-head entry: find predecessor and unlink it.
-                pred = s._pending_icache_buf_head
-                while pred != 0 and s._pending_icache_buf_next[pred] != idx:
-                    pred = s._pending_icache_buf_next[pred]
-                if pred != 0:
-                    next_idx = s._pending_icache_buf_next[idx]
-                    s._pending_icache_buf_next[pred] = next_idx
-                    if next_idx == 0:
-                        s._pending_icache_buf_tail = pred
-                    s._pending_icache_buf_count -= 1
-                s._icache_free_entry(idx)
+            # ADR0018 (line-attributed fetch fault): the fault belongs to the
+            # LINE, not the current fetch PC.  Deliver the line (all-zero;
+            # fetch data is don't-care since the fetch-fault has priority over
+            # any decode error) and carry the fault on the buffer entry.  The
+            # fetch loop surfaces it only when an instruction actually CROSSES
+            # into this faulted line (the last instruction at the end of the
+            # previous line that straddles into it).  This stops a speculative
+            # peek over-fetch past the end of loaded code from faulting the
+            # CURRENT (valid) instruction.
+            s._pending_icache_buf_fault_addr[idx] = _fault_addr
+            s._icache_buf_write_response(idx, 0, resp_fault)
             return
 
         # No fault --- normal cache line data
@@ -1517,7 +1486,31 @@ class PerThreadFetchCL(Component):
 
         Reads from _next_* for same-cycle visibility.
         """
-        # Suppressed in wait states (no current fetch position to compare)
+        # ADR0018 decoupled: the peek advance is driven by the I-cache prefetch, NOT
+        # by pop, and is NOT gated by wait states.  The prefetch keeps the peek
+        # running ahead of the head, so a pop never read-stalls and the SM
+        # read-stall self-frees.  Only the line REQUEST needs a fetch position,
+        # so it is wait-state/remainder-gated below; the ADVANCE always fires.
+        # (The SM read-stall is the intended "pop may not pass the peek"
+        #  back-pressure; it is not a bug — the always-advance keeps it clear.)
+
+        # 1. Seed the peek when it is not yet positioned but a head FT exists.
+        if not tick_req.pt_ftq_peek_valid:
+            if tick_req.pt_ftq_head_valid:
+                s._pending_resp.pt_ftq_peek_advance = True
+            return
+
+        # 2. Read-stall: the pop is holding on the peek head.  Move the peek
+        #    off the head to free the stall (decoupled — the prefetch resolves
+        #    it, not the pop).
+        if tick_req.pt_ftq_peek_read_stall:
+            s._pending_resp.pt_ftq_peek_advance = True
+            return
+
+        # 3. Peek valid and not stalled: ALWAYS advance to keep the peek ahead.
+        s._pending_resp.pt_ftq_peek_advance = True
+
+        # --- Line REQUEST (gated: no fetch position in wait states) ---
         if s._pending_status in (
             FetchStatus.IcacheAccessComplete,
             FetchStatus.FtqWait,
@@ -1527,51 +1520,39 @@ class PerThreadFetchCL(Component):
             return
         if s._pending_resteering:
             return
-
         # ONE request source per cycle per thread: demand XOR peek.  If the
-        # demand path (_fetch_cache_line) already issued a request this cycle,
-        # the peek must NOT issue (the single-slot _next_caller_icache_req
-        # cannot carry two).
+        # demand path used the single request slot, skip the peek's request.
         if s._pending_resp.pt_icache_req_valid:
             return
 
-        if not tick_req.pt_ftq_peek_valid:
-            return
-        if tick_req.pt_ftq_peek_read_stall:
-            return
+        # Prefetch line = the line covering the peeked FT's END, so a
+        # straddling trailing instruction's tail line is covered (which
+        # align(peek_start_pc) skipped as a same-line duplicate).
+        peek_ref = tick_req.pt_ftq_peek_end_pc or tick_req.pt_ftq_peek_start_pc
+        peek_line = s._align_to_buffer(peek_ref)
 
-        peek_start_pc = tick_req.pt_ftq_peek_start_pc
-        peek_line = s._align_to_buffer(peek_start_pc)
-
-        # Skip if the peek line is the current fetch line (duplicate — the
-        # demand path (_fetch_cache_line) already covers it).
-        current_line = s._align_to_buffer(s._pending_pc)
-        if peek_line == current_line:
-            return
-
-        # Skip if the current fetch position is already past the peek's line
-        # (the peek is behind — stale; do not re-issue a draining line).
-        # The peek only issues for the CURRENT chain, so on squash the FTQ
-        # clears and the peek resets to the new head.
-        if peek_line < current_line:
-            return
-
+        # Dedup ONLY by prefetch state (fully decoupled from the decode line):
+        # skip if the line is already in-flight or already present in a fetch
+        # buffer.  The decode line is NOT special here — if its data is not yet
+        # present, the fetch must be able to request it through this path too
+        # (the demand may not have claimed it).  This is what unblocks the
+        # line-boundary case where the decode line == the peeked line but its
+        # data is absent.
         if s._icache_buf_has_pending(peek_line):
             return
-
-        # BOUND the ahead-prefetch: reserve at least one linked-buffer slot
-        # for the DEMAND path so the peek can never flood the buffer and
-        # starve the current line (Discarded-drain livelock).
+        for _bi in (0, 1):
+            if (
+                s._pending_fetch_buf_valid[_bi]
+                and s._pending_fetch_buf_pc[_bi] == peek_line
+            ):
+                return
         if s._pending_icache_buf_count >= s._cfg_num_icache_entries - 1:
             return
-
-        # Allocate and issue the peek line request (v3.1 txn_id = idx).
         txn_id = s._icache_buf_allocate(peek_line)
-        if txn_id == 0:
-            return  # No free entry
-        s._pending_resp.pt_icache_req_valid = True
-        s._pending_resp.pt_icache_req_vaddr = peek_line
-        s._pending_resp.pt_icache_req_txn_id = txn_id
+        if txn_id != 0:
+            s._pending_resp.pt_icache_req_valid = True
+            s._pending_resp.pt_icache_req_vaddr = peek_line
+            s._pending_resp.pt_icache_req_txn_id = txn_id
 
     # ==================================================================
     # build_inst() --- Section 2.5
@@ -1877,6 +1858,7 @@ class PerThreadFetchCL(Component):
         s._pending_icache_buf_vaddr[idx] = vaddr
         s._pending_icache_buf_data[idx] = 0
         s._pending_icache_buf_fault[idx] = 0
+        s._pending_icache_buf_fault_addr[idx] = 0
         # Plan-set 2026-08-28 (v3, kept): the allocated transaction-buffer
         # index IS the txn_id (user-directed index-as-txn_id).  Unique by
         # construction (the index is the entry); no monotonic counter, no
@@ -1936,15 +1918,24 @@ class PerThreadFetchCL(Component):
         if s._pending_icache_buf_state[head_idx] != _ICacheBufState.DataValid:
             return
 
-        # Write to shadow fetch buffer (next-state only)
+        # Write to shadow fetch buffer (next-state only).  The DataValid
+        # state above is the handshake gate for this pop — data content is
+        # NEVER a gate.  A legitimately all-zero cache line must still be
+        # delivered (e.g. a zero-filled page), otherwise the fetch would
+        # never fill the shadow and would re-request forever.
         shadow = 1 - s._pending_fetch_buf_active
         data = s._pending_icache_buf_data[head_idx]
-        if data != 0:
-            s._pending_fetch_buf[shadow] = data
-            s._pending_fetch_buf_pc[shadow] = s._cache_line_alignPC(
-                s._pending_icache_buf_vaddr[head_idx]
-            )
-            s._pending_fetch_buf_valid[shadow] = True
+        s._pending_fetch_buf[shadow] = data
+        s._pending_fetch_buf_pc[shadow] = s._cache_line_alignPC(
+            s._pending_icache_buf_vaddr[head_idx]
+        )
+        s._pending_fetch_buf_fault[shadow] = s._pending_icache_buf_fault[
+            head_idx
+        ]
+        s._pending_fetch_buf_fault_addr[shadow] = s._pending_icache_buf_fault_addr[
+            head_idx
+        ]
+        s._pending_fetch_buf_valid[shadow] = True
 
         # Advance head
         next_idx = s._pending_icache_buf_next[head_idx]
@@ -2194,6 +2185,8 @@ class PerThreadFetchCL(Component):
         s._pending_fetch_buf = [0, 0]
         s._pending_fetch_buf_pc = [0, 0]
         s._pending_fetch_buf_valid = [False, False]
+        s._pending_fetch_buf_fault = [0, 0]
+        s._pending_fetch_buf_fault_addr = [0, 0]
         s._pending_fetch_buf_active = 0
         s._pending_fetch_buf_merge = 0
         s._pending_fetch_buf_merge_valid = False
@@ -2214,6 +2207,7 @@ class PerThreadFetchCL(Component):
             s._pending_icache_buf_vaddr[i] = 0
             s._pending_icache_buf_data[i] = 0
             s._pending_icache_buf_fault[i] = 0
+            s._pending_icache_buf_fault_addr[i] = 0
             s._pending_icache_buf_state[i] = _ICacheBufState.Free
             s._pending_icache_buf_next[i] = 0
             s._pending_icache_buf_txn_id[i] = 0
@@ -2244,6 +2238,8 @@ class PerThreadFetchCL(Component):
         """
         s._pending_fetch_buf_pc = [0, 0]
         s._pending_fetch_buf_valid = [False, False]
+        s._pending_fetch_buf_fault = [0, 0]
+        s._pending_fetch_buf_fault_addr = [0, 0]
         s._pending_fetch_buf_active = 0
         s._pending_fetch_offset = 0
         s._pending_fetch_buf = [0, 0]

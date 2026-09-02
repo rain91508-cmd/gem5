@@ -6,27 +6,44 @@
 
 ***
 
-Last updated: 2026-08-31 (session: rvc regression FIXED — predictor indexing granularity, merged + verified on canonical)
+Last updated: 2026-09-01 (session: ADR0018 解耦 icache 预取合入 canonical,master amomax_d PASS)
 
 ## Current Focus
 
-**rv64uc-p-rvc regression FIXED + VERIFIED on canonical (2026-08-31).** Root cause
-was upstream of fetch: the predictors index/tag at 4-byte granularity
-(`cfg_inst_shift=2`), so a dead-code wrong-path `c.j` at 0x800021cc trained
-`BTB[set3/tag0x0087]` and the live 2-byte `c.nop` at 0x800021ce aliased onto it →
-false branch FT `{end=0x800021ce, pred_target=0x800021d2}` → fetch stop-and-jump
-into the middle of the 4-byte `li` at 0x800021d0 → IllegalInstFault → exit 0x53F.
-Fix (two-phase analyzer→implement workflow; plan-set
-`2026-08-31-plan-set-rvc-machinst-width.md`): (1) `cfg_inst_shift = 1` (2-byte
-granularity; misa.C=1 everywhere in this model) shared by BTB+cPred+iPred; (2)
-true inst_size/branch_type recorded at corrective BTB training (threaded
-`bc_misp_inst_size` through backward_ctrl_ifc/bac/commit). Verified on canonical:
-rv64uc-p-rvc exit=1 (cyc=1227, 2 runs), rv64ui-p-add/lui PASS, BPredUnit 93 /
-BAC 96 / Fetch 186 block tests PASS. Merged + staged (not committed). **`-v-`
-twin rv64uc-v-rvc still deterministically stalls** (seq=22804, kernel VA
-0xffffffffffe00150) — matches the known `-v-` Sv39 livelock class (same family as
-uziccid-v-ziccid, already OPEN), separate from the BTB aliasing. Previous focus
-(lrsc StoreSet 调查, COMPLETE) archived in session_log.md.
+**ADR0018 — 解耦 icache 预取(line-attributed fault + end-pc 驱动 peek)合入 canonical master(2026-09-01)。**
+从 `sa-adr0018dec` 副本挑选**功能改动**(剔除 STRAD_DEBUG/CL_TRACE 调试探针)以 master 为基座 3-way 合入
+4 文件:`per_thread_fetch_ifc.py`(新增 `pt_ftq_peek_end_pc`)、`fetch_cl.py`(携带 peek end_pc)、
+`per_thread_fetch_cl.py`(解耦 always-advance peek + 行标注 fetch fault + 状态门控 pop_head)、
+`storage_manager_cl.py`(移除 pop read-stall assert + peek-advance 清 read-stall)。master 现有 v-ziccid/auipc
+fetch 修复(118 行)与 M1 storeset `sq_store_cl`(HEAD `1d1c067722`)保留不动。master 复测:
+`rv64ua-p-amomax_d` PASS @1079 cyc(perm-seed + deterministic 双跑),AMO 邻居 7 项全 PASS。**已知遗留**:
+调度非确定(Trap #13/#2,`run_o3_trace` 无 seed 随机挂、正式 pytest 稳定 PASS)按 direction 2 接受,交未来 agent
+按 SCHED_BISECT 流程根治。*
+
+**M1 — StoreSet 依赖释放门控修复,已合入 canonical(STAGED,2026-09-01)。**
+`sq_store_cl.py` 广播门控追加 `eff_addr_valid and data_valid`(恢复 SQStoreCL §3.8
+条件)。副本验证 p-lrsc violation 1007→57(↓94%)、cycles 54572→28844、ON/OFF 显著
+不同、sw 零回归;canonical 合并后块测试 StoreSet 19/SQStore 117/LSQParent 265/
+LQCore 118 全绿。用户裁决:只合 storeset,fetch 侧由并行会话负责。**已知耦合**:
+M1 单独存在时 p/v lrsc 会 TIMEOUT(触发既有潜伏 fetch/decode bug:数据字节误解码 →
+毒化 redirect → fault 被 discarded-drain 吞掉),待并行会话 fetch 修复合入 master 后
+由用户触发复测。plan-set: `docs/superpowers/plans/2026-08-31-plan-set-storeset-squash-reduction.md`。
+
+**rv64uc-p-rvc FIXED + committed (`f270ad69df`).** **`-v-`** **Sv39 livelock class
+DIAGNOSED but implementation BLOCKED by grill-timeout (2026-08-31).** Two-phase
+workflow round 1 (commit-side wrong-path guard) PROVEN WRONG; round 2 root cause:
+0x4ffe is an architecturally **correct** redirect (Spike also retires `addi
+a1,a1,1` at `0x4ffe`, gold line 12488) — the real bug is an **Sv39 instruction-TLB
+fault-RECOVERY failure**: after `handle_fault` maps page 0x4fc0 and `sret`
+returns to `0x4ffe`, the ITLB holds a stale negative/fault entry, so the refetch
+never translates → livelock (`scause=0xc`, `stval=0x4fc0`). Proposed mechanism:
+sfence.vma/fence.i must invalidate the ITLB entry + ICache re-probe must yield an
+`itlb_resp_valid` completion. This is a NEW mechanism with a **spec-gap** (ITLB
+re-map recovery contract unspecified); per user instruction "stop if the grill
+gate times out", implementation is **halted awaiting user direction**. No
+canonical code change. Plan-set
+`2026-08-31-plan-set-vv-sv39-fetch-fault-livelock.md`. Previous focus (rvc -p-)
+in session\_log.md.
 
 ## Test Status
 
@@ -43,27 +60,27 @@ PYTHONHASHSEED=0`, `det` unset (=0), parallel `-j 8` on 16 cores. Cycle counts
 are only quoted where that sweep recorded them; the parallel runners printed
 wall-seconds then, and now also emit `cyc=<n>` per PASS line.
 
-| Suite                       | Result (2026-08-31) | Prev. | Notes                                                                                                                                     |
-| --------------------------- | ------------------- | ----- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| rv64ui-p-\* (54)            | **54/54 PASS**      | 54/54 | auipc + rvc regressions fixed (`5e47c902e6`); fence\_i/ld\_st hold.                                                                       |
-| rv64um-p-\* (13)            | **13/13 PASS**      | 13/13 | <br />                                                                                                                                    |
-| rv64uc-p-\* (1)             | **1/1 PASS**        | 1/1   | **rvc FIXED (2026-08-31): predictor indexing granularity (cfg_inst_shift=1) + true-width BTB training. exit=1 @1227 cyc, 2 runs.** Was FAIL\@1319 exit=1343. |
-| rv64ua-p-\* (19)            | **19/19 PASS**      | 19/19 | **lrsc PASS** (222 s wall, 60K cap) — Revision 7 re-verified in machine mode.                                                             |
-| rv64uf-p-\* (11)            | **11/11 PASS**      | 11/11 | FP feature COMPLETE.                                                                                                                      |
-| rv64ud-p-\* (12)            | **12/12 PASS**      | 12/12 | FP feature COMPLETE.                                                                                                                      |
-| rv64uz-p-\* (63)            | **63/63 PASS**      | 63/63 | Z-suite COMPLETE (`9b9ca838c3`); uziccid-p passes (only its `-v-` twin fails).                                                            |
-| rv64mi-p-\* (17)            | **17/17 PASS**      | 17/17 | illegal + ma\_fetch + breakpoint all PASS.                                                                                                |
-| rv64si-p-\* (7)             | **7/7 PASS**        | 7/7   | dirty + icache-alias PASS.                                                                                                                |
-| rv64ssvnapot-p-\* (1)       | **1/1 PASS**        | 1/1   | Sv39 MMU interface + TB walker (`9610128bb0`).                                                                                            |
-| rv64mzicbo-p-\* (1)         | **1/1 PASS**        | 1/1   | CBO ops via core→cache interface (`c3acdbf405`).                                                                                          |
-| hypervisor-p-\* + svadu (5) | **5/5 PASS**        | 5/5   | `*_hs` variants hold (ROB-head trap-gen, medeleg delegation).                                                                             |
-| rv64ui-v-\* (54)            | **53/54 PASS** ⚠    | 53/54 | **REGRESSION: ld\_st FAIL, tohost=`0x0101000000000041`** **@30531 cycles.** Was PASS\@97129 at the raised cap. add/addw det=0 still PASS. |
-| rv64um-v-\* (13)            | **13/13 PASS**      | 13/13 | M-suite under VM.                                                                                                                         |
-| rv64uc-v-\* (1)             | **0/1 TIMEOUT** ⚠   | 1/1   | **v-rvc still stalls (2026-08-31): deterministic no-commit stall at seq=22804, kernel VA 0xffffffffffe00150 — known `-v-` Sv39 livelock class (see ziccid-v), separate from the fixed `-p-` BTB aliasing.** Was PASS\@70584. |
-| rv64ua-v-\* (19)            | **19/19 PASS**      | 19/19 | **lrsc PASS** (491 s wall at the 200K cap) — Revision 7 re-verified under Sv39.                                                           |
-| rv64uf-v-\* (11)            | **11/11 PASS**      | 11/11 | fadd + fcvt\_w within the 200K cap.                                                                                                       |
-| rv64ud-v-\* (12)            | **12/12 PASS**      | 12/12 | fcvt\_w within the 200K cap.                                                                                                              |
-| rv64uz\*-v-\* (63)          | **62/63 PASS**      | 62/63 | uziccid-v-ziccid TIMEOUT again (705 s, 200K cap) — unchanged known bug, still open.                                                       |
+| Suite                       | Result (2026-08-31) | Prev. | Notes                                                                                                                                                                                                                                        |
+| --------------------------- | ------------------- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| rv64ui-p-\* (54)            | **54/54 PASS**      | 54/54 | auipc + rvc regressions fixed (`5e47c902e6`); fence\_i/ld\_st hold.                                                                                                                                                                          |
+| rv64um-p-\* (13)            | **13/13 PASS**      | 13/13 | <br />                                                                                                                                                                                                                                       |
+| rv64uc-p-\* (1)             | **1/1 PASS**        | 1/1   | **rvc FIXED (2026-08-31): predictor indexing granularity (cfg\_inst\_shift=1) + true-width BTB training. exit=1 @1227 cyc, 2 runs.** Was FAIL\@1319 exit=1343.                                                                               |
+| rv64ua-p-\* (19)            | **19/19 PASS**      | 19/19 | **lrsc PASS** (222 s wall, 60K cap) — Revision 7 re-verified in machine mode.                                                                                                                                                                |
+| rv64uf-p-\* (11)            | **11/11 PASS**      | 11/11 | FP feature COMPLETE.                                                                                                                                                                                                                         |
+| rv64ud-p-\* (12)            | **12/12 PASS**      | 12/12 | FP feature COMPLETE.                                                                                                                                                                                                                         |
+| rv64uz-p-\* (63)            | **63/63 PASS**      | 63/63 | Z-suite COMPLETE (`9b9ca838c3`); uziccid-p passes (only its `-v-` twin fails).                                                                                                                                                               |
+| rv64mi-p-\* (17)            | **17/17 PASS**      | 17/17 | illegal + ma\_fetch + breakpoint all PASS.                                                                                                                                                                                                   |
+| rv64si-p-\* (7)             | **7/7 PASS**        | 7/7   | dirty + icache-alias PASS.                                                                                                                                                                                                                   |
+| rv64ssvnapot-p-\* (1)       | **1/1 PASS**        | 1/1   | Sv39 MMU interface + TB walker (`9610128bb0`).                                                                                                                                                                                               |
+| rv64mzicbo-p-\* (1)         | **1/1 PASS**        | 1/1   | CBO ops via core→cache interface (`c3acdbf405`).                                                                                                                                                                                             |
+| hypervisor-p-\* + svadu (5) | **5/5 PASS**        | 5/5   | `*_hs` variants hold (ROB-head trap-gen, medeleg delegation).                                                                                                                                                                                |
+| rv64ui-v-\* (54)            | **53/54 PASS** ⚠    | 53/54 | **REGRESSION: ld\_st FAIL, tohost=`0x0101000000000041`** **@30531 cycles.** Was PASS\@97129 at the raised cap. add/addw det=0 still PASS.                                                                                                    |
+| rv64um-v-\* (13)            | **13/13 PASS**      | 13/13 | M-suite under VM.                                                                                                                                                                                                                            |
+| rv64uc-v-\* (1)             | **0/1 TIMEOUT** ⚠   | 1/1   | **v-rvc still stalls (2026-08-31): deterministic no-commit stall at seq=22804, kernel VA 0xffffffffffe00150 — known** **`-v-`** **Sv39 livelock class (see ziccid-v), separate from the fixed** **`-p-`** **BTB aliasing.** Was PASS\@70584. |
+| rv64ua-v-\* (19)            | **19/19 PASS**      | 19/19 | **lrsc PASS** (491 s wall at the 200K cap) — Revision 7 re-verified under Sv39.                                                                                                                                                              |
+| rv64uf-v-\* (11)            | **11/11 PASS**      | 11/11 | fadd + fcvt\_w within the 200K cap.                                                                                                                                                                                                          |
+| rv64ud-v-\* (12)            | **12/12 PASS**      | 12/12 | fcvt\_w within the 200K cap.                                                                                                                                                                                                                 |
+| rv64uz\*-v-\* (63)          | **62/63 PASS**      | 62/63 | uziccid-v-ziccid TIMEOUT again (705 s, 200K cap) — unchanged known bug, still open.                                                                                                                                                          |
 
 **`-v-`** **root cause (2026-08-25): cpred/gshare checkpoint StorageManager leak —
 MERGED + VERIFIED on canonical.** Old sweep (36/105 PASS, 64 ERROR) ERRORs were
@@ -200,27 +217,32 @@ fix is verified+merged.
   not HW-realizable as-is (unbounded-scan CAM per slot per cycle). Optimization
   TODO (e.g. completion-count/vector mechanism). No current test failure.
 
-- **\[OPEN, REGRESSION — `-v-` only] — rv64uc-v-rvc TIMEOUT (2026-08-31):** the
-  `-p-` twin is FIXED (predictor indexing granularity, see Current Focus). The
-  `-v-` variant still has a deterministic no-commit stall at seq=22804, kernel VA
-  `0xffffffffffe00150` (was PASS\@70584). Same kernel-address store-loop stall
-  class as uziccid-v-ziccid below — a fetch/flush-policy interaction in
-  store-heavy loops under Sv39, NOT the BTB aliasing fixed for `-p-`. Not
-  diagnosed beyond the stall point; likely shares the ziccid-v root cause.
+- **\[OPEN,** **`-v-`** **only, BLOCKED on grill] — Sv39 DATA-path demand-paging
+  recovery (2026-08-31):** `rv64uc-v-rvc` and `rv64uziccid-v-ziccid` livelock
+  (`scause=0xc`, `stval=0x4fc0`). Four analysis rounds converged to R5:
+  R1 commit-guard (wrong), R2 ITLB-invalidate (no TB object), R3 HADE writeback
+  (HADE=0 correct), R4 PTE store-visibility (disproven — walker DOES see the
+  store and fetch recovers correctly, delivering `addi x11,x0,0` at 0x4ffe).
+  **R5 (live): the core stalls on the DATA access of the recovered code** — a
+  DATA-path demand-paging / store-page-fault-recovery gap (`_sv39_walk` D-branch,
+  dcache store-response / ROB single-slot), matching Spike's continued execution.
+  The earlier DTLB "clean" (no negative cache, ADR 0039) did NOT cover this
+  data-side demand-paging. Plan-set
+  `2026-08-31-plan-set-vv-sv39-fetch-fault-livelock.md`; copy
+  `sa-vv-storeloop-pymtl3` (COH/PTEV diagnostics) kept for R5 analysis.
 
 - **\[OPEN, REGRESSION] — rv64ui-v-ld\_st FAIL (2026-08-31 re-sweep):** exit-code
   read back as 72339069014638657 (tohost `0x0101000000000041` — a data/pointer
   value, not a tohost write) at 30531 cycles; previously PASS\@97129 at the raised
-  cap. Distinct from the rvc failures above (different value, different test),
+  cap. Distinct from the rvc/ITLB failures (different value, different test),
   though all three showed up in the same sweep. Not diagnosed.
 
-- **\[OPEN] — rv64uziccid-v-ziccid residual TIMEOUT (2026-08-29):** after the
-  fetch+icache fix chain, ziccid-v still livelocks at the Sv39 `handle_fault`
-  store-loop (kernel VA `0xffffffffffe0246c`). The ADR 0011 flush fires on
-  EVERY committed store (`commit_cl.py:1718`), invalidating the fetch buffers
-
-  - `_icache_buf_squash` each iteration; the loop-carried reg never advances.
-    A fetch/flush-policy interaction in store-heavy loops. Follow-on.
+- **\[SUPERSEDED — see ITLB above] — rv64uziccid-v-ziccid residual TIMEOUT
+  (2026-08-29 hypothesis):** the older ADR 0011 store-flush hypothesis
+  (`handle_fault` store-loop; flush invalidating fetch buffers each iteration)
+  was **REFUTED** by the 2026-08-31 two-phase analysis (flush ON/OFF reproduce
+  the identical stall). ziccid-v is now tracked under the combined Sv39 ITLB
+  fault-recovery livelock entry above.
 
 - **\[OPEN] — MCE producer wiring (plan-set 2026-08-25, G-D follow-on):** the
   Commit-side MCE mechanism is complete (step 7 → head-time dict → mcause
