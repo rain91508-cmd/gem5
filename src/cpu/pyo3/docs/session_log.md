@@ -9,6 +9,21 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-09-02: **O3 可扩展性能计数器 + CI 采集,2 commits (`2a369990b8` + `446f6f7ac6`)。**
+  - **模型侧 (`2a369990b8`)**: registry-driven perf counters。每个 owning block 加 `_state_perf_*`,
+    testbench (O3CoreBareMetalTbCL) 通过 `pymtl3/o3/perf_counters.py`(13 counters)在 halt 打印
+    `PERF_COUNTERS` block。counters: cpred/ras/indirect predicted+mispredict、fetch resteers to BAC、
+    load/LR/store/SC committed、store-violation-check squashes、all squashes。owners: bpred_unit_cl、
+    fetch_cl、rob_cl、lq_core_cl、commit_cl。LR 由 ROB 携带的 raw machInst 判别。VERIFIED on canonical:
+    lrsc PASS @51346 (LR 1039/SC 1042/squashes 819/store-violations 37)、add PASS @2453、BPredUnit 93/93、
+    FrontEnd 72/72、Testbench 100/100。store-violation 计数改名 `state_perf_store_violation`→
+    `_state_perf_store_violation` 对齐 TB source map(修 always-0 bug)。
+  - **CI 采集 (`446f6f7ac6`)**: worker 在 RESULT 后发 `PERF <k=v,...>`;两 runner 全量捕获 stdout、
+    抽 RESULT+PERF、每测试单行附加 `perf=` token(保 atomic);`make_ci_report.py` 写独立
+    `pyo3-perf-counters.tsv`(每 counter 一列,O3 ISA 行,registry-driven)+ MD "Performance counters"
+    section;主 TSV 8 列不变;ci-tests.yaml/publish_ci_report.sh 挂 4th asset。本地 synthetic 结果集
+    端到端验证。
+
 - 2026-09-02: **2026-09-02 CI 复测回归 3 项全修 (P1+P2+P3), all MERGED + STAGED (未 commit)。**
   plan-set `2026-09-02-plan-set-lrsc-vv-frontend-regression.md`。触发:HEAD `277d631e1d`
   (ADR0018 解耦 icache 预取 + M1 storeset 合入后)首次全量复测 — `rv64ua-p-lrsc` TIMEOUT +

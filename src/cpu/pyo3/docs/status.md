@@ -6,22 +6,21 @@
 
 ***
 
-Last updated: 2026-09-02 (session: pyo3-debug — 2026-09-02 CI 复测回归)
+Last updated: 2026-09-02 (session: pyo3-debug — O3 perf counters + CI collection)
 
 ## Current Focus
 
-**2026-09-02 CI 复测回归 3 项 — 全部 COMPLETE + MERGED + VERIFIED (STAGED, 未 commit)。**
-HEAD `277d631e1d`(ADR0018 解耦 icache 预取 + M1 storeset 合入后)首次全量复测: `rv64ua-p-lrsc`
-TIMEOUT + 系统性 `-v-` FAIL(exit=841)+ 3 FrontEnd 块测试 FAIL。two-phase 流程 + grill gate PASSED
-(用户共识)。合并顺序 P2→P3→P1,全部 STAGED 为一个 verified checkpoint。完整根因/机制/验证见
-plan-set `2026-09-02-plan-set-lrsc-vv-frontend-regression.md` 与 session_log 2026-09-02 条目。
-- **P2 系统性 `-v-` FAIL exit=841**: ADR0018 line-attributed fetch fault 丢弃 within-line 情形 →
-  恢复 Fetch_Block_Spec §3.9 within-line surfacing(per_thread_fetch_cl.py)。VERIFIED。
-- **P3 3 FrontEnd 块测试 FAIL**: STALE TEST — test-only 修复(conftest.py spy + 3 用例)。VERIFIED(72/72)。
-- **P1 rv64ua-p-lrsc TIMEOUT**: loop-exit `bnez a1`(0x210)mis-predict storm,根因 0x208(mostly-not-
-  taken)speculative 0-shift 毒化共享 GHR。用户权威机制: mostly-not-taken 分支不装 BTB + BTB/gshare
-  训练用 last-2-byte 地址(bpred_unit_cl.py + gshare_cl.py)。VERIFIED(canonical): lrsc PASS @51346 cyc、
-  rv64ua-p-\* 18/18、BPredUnit 35/35、rv64ui-p 零回归。
+**O3 可扩展性能计数器 + CI 采集 — COMPLETE (2 commits: `2a369990b8`, `446f6f7ac6`)。**
+1. **模型侧 (task #2, `2a369990b8`)**: 在每个 owning block 加 `_state_perf_*` 计数器,testbench
+   (O3CoreBareMetalTbCL) 通过 registry (`pymtl3/o3/perf_counters.py`,13 counters) 在 halt 时打印
+   `PERF_COUNTERS` block。VERIFIED on canonical: lrsc PASS @51346 cyc (LR 1039/SC 1042/squashes 819/
+   store-violations 37),add PASS @2453; BPredUnit 93/93,FrontEnd 72/72,Testbench 100/100。
+   store-violation 计数修名 `state_perf_store_violation` → `_state_perf_store_violation`(TB 读对齐)。
+2. **CI 采集 (task #3, `446f6f7ac6`)**: worker 在 RESULT 行后发一行 `PERF <k=v,...>`;两个 runner
+   捕获完整 stdout、抽出 RESULT+PERF、每测试单行附加 `perf=` token(保持 atomic one-line-per-test);
+   `make_ci_report.py` 新增 `--out-perf-tsv` 写**独立** `pyo3-perf-counters.tsv`(每 counter 一列,
+   O3 ISA 测试一行,registry-driven);主 `pyo3-ci-results.tsv` 8 列不变(CI gate awk $2 不受影响);
+   MD 报告加 "Performance counters" section;ci-tests.yaml + publish_ci_report.sh 挂 4th release asset。
 
 Ready for next task.
 
