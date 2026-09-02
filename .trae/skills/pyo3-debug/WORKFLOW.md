@@ -310,22 +310,39 @@ the minimal necessary set. The scripts are checked in under
 
 ## Running Tests
 
-### Single ELF test
+> **Environment (2026-08-31+):** the canonical test environment is **WSL**
+> (project at `/home/cp/gem5`; system `python3` 3.10, pymtl3 imported from the
+> repo — no pip install needed). Run riscv-tests ELF tests with the per-test
+> worker `src/cpu/pyo3/_run_one_test_worker.py` (or the suite runners
+> `run_all_rv64ui_p.sh` / `run_all_rv64ua_p.sh` / `run_all_vv_80000.sh` /
+> `run_regression_status.sh`). The old Windows-Python-3.12 pytest path below is
+> historical; block tests still use pytest but from inside WSL.
+
+### Single ELF test (WSL)
 
 ```
-C:\Users\chenpeng\AppData\Local\Programs\Python\Python312\python.exe -m pytest ^
-  "src\cpu\pyo3\pymtl3\o3-block-tests\Testbench\test_riscv_tests_isa.py::test_rv64ui_p[rv64ui-p-bne:branch not equal]" ^
+cd /home/cp/gem5/src/cpu/pyo3
+PYMTL3_SEED=0 PYTHONHASHSEED=0 python3 _run_one_test_worker.py rv64ui-p-bne --max-cycles 20000
+# lrsc needs a raised cap: rv64ua-p-lrsc --max-cycles 60000, rv64ua-v-lrsc --max-cycles 200000
+# use the copy for instrumentation: export PYO3_PYMTL3_COPY=<sa-*-pymtl3 path>
+```
+
+### Single block test (WSL, pytest)
+
+```
+cd /home/cp/gem5
+PYTHONPATH="src/cpu/pyo3/pymtl3:src/cpu/pyo3/pymtl3/pyisa/out" python3 -m pytest \
+  "src/cpu/pyo3/pymtl3/o3-block-tests/Testbench/test_riscv_tests_isa.py::test_rv64ui_p[rv64ui-p-bne:branch not equal]" \
   -v --no-header
 ```
 
-Python 3.12 has pymtl3 installed at
-`C:\Users\chenpeng\Documents\PyMTL3\pymtl3`. The default `python`
-(Python 3.10) does NOT have it — always use the full Python 3.12 path.
+Run block tests in SEPARATE Python processes (or `reset_pymtl3_test_state`
+fixture) — one shared process leaks state across suites.
 
 ### Smoke test (fast)
 
 ```
-test_riscv_tests_smoke_add  # rv64ui-p-add only
+PYMTL3_SEED=0 PYTHONHASHSEED=0 python3 _run_one_test_worker.py rv64ui-p-add --max-cycles 20000
 ```
 
 ### Stability check (5x runs)

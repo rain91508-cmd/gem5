@@ -9,6 +9,41 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-09-01: **M1(storeset 依赖释放门控)合入 canonical(STAGED,未 commit)。**
+  plan-set `2026-08-31-plan-set-storeset-squash-reduction.md`。改动:sq_store_cl.py
+  `up_once_dependents_broadcast` 门控追加 `eff_addr_valid and data_valid`(恢复
+  SQStoreCL §3.8 广播条件)。副本验证:p-lrsc violation 1007→57、cycles 54572→28844、
+  ON/OFF 显著不同、sw 零回归;canonical 合并后 4 个相关块测试套件全绿
+  (StoreSet 19/SQStore 117/LSQParent 265/LQCore 118)。用户裁决:只合 storeset,
+  fetch 侧交由并行会话。已知:M1 与 fetch 侧 fault 处理耦合,单独合入后 p/v lrsc
+  将 TIMEOUT(触发既有潜伏 fetch/decode bug),待并行会话 fetch 修复落地后复测。
+
+- 2026-08-31: **`-v-` Sv39 ITLB fault-recovery livelock — DIAGNOSED, impl BLOCKED
+  on grill.** rv64uc-p-rvc FIXED + committed (`f270ad69df`); the `-v-` twin
+  (rvc-v, ziccid-v) pursued next. Two-phase workflow, 2 rounds. NO canonical
+  change for round 2 (nothing merged).
+  - **R1 (wrong, reverted):** analyzers/implements chased a fetch-fault
+    wrong-path trap-dict poison; a commit-side ROB-head guard (2 variants)
+    removed the 0x4ffe writes but DID NOT fix it — because 0x4ffe is
+    architecturally correct. Commit trap-take is NOT the bug.
+  - **R2 (root cause):** 0x4ffe is a legitimately-computed PC-relative target
+    (`j 80004ffe`, `0x3020+0x1fde=0x4ffe`); Spike also retires `addi a1,a1,1`
+    there (gold line 12488). The livelock is an **Sv39 instruction-TLB
+    fault-RECOVERY failure**: after S-mode `handle_fault` maps page 0x4fc0 and
+    `sret` returns to 0x4ffe, the ITLB holds a stale negative/fault entry for
+    VA 0x4fc0, so the refetch never yields a current translation
+    (`scause=0xc`, `stval=0x4fc0`, stalls with `icache_buf_count==0`).
+  - **Proposed mechanism (NEW + spec-gap, NOT implemented):** sfence.vma /
+    fence.i must invalidate the ITLB entry for the affected VA + ICache re-probe
+    must guarantee an `itlb_resp_valid` completion. ITLB re-map recovery
+    contract is unspecified in the spec (spec-gap). Affected: icache_cl.py,
+    per_thread_fetch_cl.py, fetch_cl.py.
+  - **HALTED:** user instructed "stop if the grill gate times out"; the R2 grill
+    (new mechanism + spec-gap) was skipped → NO implementation. Copy
+    `sa-vv-storeloop-pymtl3` (analyzer diagnostics LIVELOCK_DEBUG/BGE_DEBUG)
+    kept for resume. Plan-set
+    `2026-08-31-plan-set-vv-sv39-fetch-fault-livelock.md`.
+
 - 2026-08-31: **rv64uc-p-rvc regression FIXED + VERIFIED on canonical — predictor
   indexing granularity (two-phase analyze→implement).** Plan-set
   `2026-08-31-plan-set-rvc-machinst-width.md`; MERGED + staged (not committed).

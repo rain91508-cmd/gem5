@@ -6,19 +6,19 @@
 
 ***
 
-Last updated: 2026-09-01 (session: ADR0018 解耦 icache 预取合入 canonical,master amomax_d PASS)
+Last updated: 2026-09-01 (session: ADR0018 解耦 icache 预取合入 canonical,master amomax\_d PASS)
 
 ## Current Focus
 
 **ADR0018 — 解耦 icache 预取(line-attributed fault + end-pc 驱动 peek)合入 canonical master(2026-09-01)。**
-从 `sa-adr0018dec` 副本挑选**功能改动**(剔除 STRAD_DEBUG/CL_TRACE 调试探针)以 master 为基座 3-way 合入
-4 文件:`per_thread_fetch_ifc.py`(新增 `pt_ftq_peek_end_pc`)、`fetch_cl.py`(携带 peek end_pc)、
-`per_thread_fetch_cl.py`(解耦 always-advance peek + 行标注 fetch fault + 状态门控 pop_head)、
+从 `sa-adr0018dec` 副本挑选**功能改动**(剔除 STRAD\_DEBUG/CL\_TRACE 调试探针)以 master 为基座 3-way 合入
+4 文件:`per_thread_fetch_ifc.py`(新增 `pt_ftq_peek_end_pc`)、`fetch_cl.py`(携带 peek end\_pc)、
+`per_thread_fetch_cl.py`(解耦 always-advance peek + 行标注 fetch fault + 状态门控 pop\_head)、
 `storage_manager_cl.py`(移除 pop read-stall assert + peek-advance 清 read-stall)。master 现有 v-ziccid/auipc
 fetch 修复(118 行)与 M1 storeset `sq_store_cl`(HEAD `1d1c067722`)保留不动。master 复测:
 `rv64ua-p-amomax_d` PASS @1079 cyc(perm-seed + deterministic 双跑),AMO 邻居 7 项全 PASS。**已知遗留**:
 调度非确定(Trap #13/#2,`run_o3_trace` 无 seed 随机挂、正式 pytest 稳定 PASS)按 direction 2 接受,交未来 agent
-按 SCHED_BISECT 流程根治。*
+按 SCHED\_BISECT 流程根治。\*
 
 **M1 — StoreSet 依赖释放门控修复,已合入 canonical(STAGED,2026-09-01)。**
 `sq_store_cl.py` 广播门控追加 `eff_addr_valid and data_valid`(恢复 SQStoreCL §3.8
