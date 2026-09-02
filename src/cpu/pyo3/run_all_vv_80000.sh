@@ -157,22 +157,35 @@ run_one() {
     return 0
   fi
   local cap="$VV_CYCLES"
-  local t0 t1 el out rc cyc
+  local t0 t1 el out rc cyc res perf ext
   t0=$(date +%s)
-  out=$(timeout "$TIMEOUT" python3 "$WORKER" "$name" --max-cycles "$cap" 2>&1 | tail -1)
+  # Capture the WHOLE worker stdout (not just the tail): the worker emits the
+  # RESULT line last, preceded by a machine-readable `PERF <k=v,...>` group
+  # line on a halted (PASS/FAIL) run. We reduce it to ONE atomic line per test
+  # below, appending the perf keys as a `perf=` tail token.
+  out=$(timeout "$TIMEOUT" python3 "$WORKER" "$name" --max-cycles "$cap" 2>&1)
   rc=$?
   t1=$(date +%s)
   el=$((t1-t0))
-  cyc=$(echo "$out" | grep -oE "cycles=[0-9]+" | cut -d= -f2)
+  # Last RESULT / PERF lines (a mid-stream ERROR traceback is on stderr, so the
+  # final RESULT is authoritative when present).
+  res=$(printf '%s\n' "$out" | grep '^RESULT ' | tail -1)
+  perf=$(printf '%s\n' "$out" | grep '^PERF ' | tail -1)
+  ext=""
+  if [ -n "$perf" ]; then ext=" perf=${perf#PERF }"; fi
+  cyc=$(printf '%s\n' "$res" | grep -oE "cycles=[0-9]+" | cut -d= -f2)
   if [ "$rc" -eq 124 ]; then
     printf "%-30s TIMEOUT (%ds)\n" "$name" "$el"
-  elif echo "$out" | grep -q "status=PASS"; then
-    printf "%-30s PASS (%ds) cyc=%s\n" "$name" "$el" "$cyc"
-  elif echo "$out" | grep -q "status=TIMEOUT"; then
+  elif printf '%s\n' "$res" | grep -q "status=PASS"; then
+    printf "%-30s PASS (%ds) cyc=%s%s\n" "$name" "$el" "$cyc" "$ext"
+  elif printf '%s\n' "$res" | grep -q "status=TIMEOUT"; then
     printf "%-30s TIMEOUT (%ds)\n" "$name" "$el"
-  elif echo "$out" | grep -q "status=ERROR"; then
-    printf "%-30s ERROR (%ds): %s\n" "$name" "$el" "$out"
+  elif printf '%s\n' "$res" | grep -q "status=ERROR"; then
+    printf "%-30s ERROR (%ds): %s\n" "$name" "$el" "$res"
+  elif [ -n "$res" ]; then
+    printf "%-30s FAIL (%ds): %s%s\n" "$name" "$el" "$res" "$ext"
   else
+    # No RESULT (worker died / malformed): keep the raw output for the tail.
     printf "%-30s FAIL (%ds): %s\n" "$name" "$el" "$out"
   fi
 }

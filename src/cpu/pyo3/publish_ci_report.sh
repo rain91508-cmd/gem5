@@ -2,22 +2,25 @@
 # Publish the pyo3 CI report to the rolling `pyo3-ci-report` pre-release.
 #
 # Exactly one release exists, tagged `pyo3-ci-report`, and every CI run replaces
-# it wholesale: the body is the summary + failures table, and the two assets are
-# the full markdown report and the TSV of every test result. Overwriting is done
-# by delete-then-create rather than editing in place, which is what guarantees
-# the tag ends up on THIS run's commit and that no stale assets survive.
+# it wholesale: the body is the summary + failures table, and the three assets
+# are the full markdown report, the TSV of every test result, and the dedicated
+# perf-counters TSV (one counter per column for the O3 core tests). Overwriting
+# is done by delete-then-create rather than editing in place, which is what
+# guarantees the tag ends up on THIS run's commit and that no stale assets
+# survive.
 #
 # The release ID changes every run, so link the tag instead -- it is stable:
 #     https://github.com/<owner>/<repo>/releases/tag/pyo3-ci-report
 #
-# Usage: publish_ci_report.sh BODY_MD FULL_MD TSV [TAG]
+# Usage: publish_ci_report.sh BODY_MD FULL_MD TSV PERF_TSV [TAG]
 # Needs GH_TOKEN (or `gh auth login`) and contents:write on the repository.
 set -euo pipefail
 
-BODY=${1:?usage: publish_ci_report.sh BODY_MD FULL_MD TSV [TAG]}
-FULL=${2:?usage: publish_ci_report.sh BODY_MD FULL_MD TSV [TAG]}
-TSV=${3:?usage: publish_ci_report.sh BODY_MD FULL_MD TSV [TAG]}
-TAG=${4:-pyo3-ci-report}
+BODY=${1:?usage: publish_ci_report.sh BODY_MD FULL_MD TSV PERF_TSV [TAG]}
+FULL=${2:?usage: publish_ci_report.sh BODY_MD FULL_MD TSV PERF_TSV [TAG]}
+TSV=${3:?usage: publish_ci_report.sh BODY_MD FULL_MD TSV PERF_TSV [TAG]}
+PERF_TSV=${4:?usage: publish_ci_report.sh BODY_MD FULL_MD TSV PERF_TSV [TAG]}
+TAG=${5:-pyo3-ci-report}
 TITLE="pyo3 CI report"
 
 # GitHub rejects a release body longer than this.
@@ -43,7 +46,7 @@ fi
 # DEFAULT branch, which for a local run would be `stable` rather than the commit
 # the report describes.
 TARGET=${GITHUB_SHA:-$(git rev-parse HEAD)}
-gh release create "$TAG" "$FULL" "$TSV" \
+gh release create "$TAG" "$FULL" "$TSV" "$PERF_TSV" \
     --repo "$REPO" \
     --title "$TITLE" \
     --notes-file "$BODY" \

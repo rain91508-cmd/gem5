@@ -14,11 +14,13 @@ release asset -- and a TSV of every result for machine consumption.
 
 Usage:
     make_ci_report.py RESULTS_DIR [--out-md R.md] [--out-tsv R.tsv]
+                                  [--out-perf-tsv P.tsv]
                                   [--github-annotations]
 """
 
 import argparse
 import datetime
+import json
 import os
 import re
 import sys
@@ -43,6 +45,22 @@ def grab(pattern, text):
     return m.group(1) if m else ""
 
 
+# The runner re-emits the worker's `PERF k=v,...` group line as a `perf=` tail
+# token on a PASS/FAIL result line: e.g. `... status=PASS perf=cpred_predicted=2306,cpred_mispred_squash=697`.
+PERF_KEYVAL = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(-?\d+)")
+
+
+def perf_to_map(text):
+    """Return {counter_key: int} from a trailing `perf=` token, else None."""
+    m = re.search(r"\bperf=([^\s]+)", text)
+    if not m:
+        return None
+    vals = {}
+    for key, val in PERF_KEYVAL.findall(m.group(1)):
+        vals[key] = int(val)
+    return vals or None
+
+
 def parse_file(path):
     """Return (metadata, [row dict]) for one runner result file."""
     meta = {"suite": os.path.basename(path), "shard": "none"}
@@ -58,6 +76,9 @@ def parse_file(path):
             if not m:
                 continue
             rest = m.group("rest")
+            perf = perf_to_map(rest)
+            # Drop the trailing `perf=` token so it never leaks into detail.
+            rest_clean = re.sub(r"\s*perf=\S+", "", rest)
             rows.append(
                 {
                     "test": m.group("name"),
@@ -68,7 +89,8 @@ def parse_file(path):
                     "cycles": grab(r"cyc=(\d+)", rest)
                     or grab(r"cycles=(\d+)", rest),
                     "exit": grab(r"exit=(-?\d+)", rest),
-                    "detail": clean_isa_detail(rest),
+                    "detail": clean_isa_detail(rest_clean),
+                    "perf": perf,
                 }
             )
     return meta, rows
@@ -133,6 +155,7 @@ def parse_junit(path):
                 "cycles": "",
                 "exit": "",
                 "detail": detail.strip().replace("\n", " ")[:400],
+                "perf": None,
             }
         )
     return meta, rows
@@ -304,12 +327,88 @@ def build_tsv(rows):
         "\n".join(
             ["\t".join(cols)]
             + [
-                "\t".join(str(r[c]).replace("\t", " ") for c in cols)
+                "\t".join(
+                    ("" if r[c] is None else str(r[c])).replace("\t", " ")
+                    for c in cols
+                )
                 for r in sorted(rows, key=lambda r: (r["suite"], r["test"]))
             ]
         )
         + "\n"
     )
+
+
+def perf_names(rows):
+    """Ordered union of perf-counter keys across all rows that carry perf."""
+    names = []
+    for r in rows:
+        if r.get("perf"):
+            for k in r["perf"]:
+                if k not in names:
+                    names.append(k)
+    return names
+
+
+def perf_rows(rows):
+    """The rows that actually carried perf data (non-empty perf dict)."""
+    return [r for r in rows if r.get("perf")]
+
+
+def build_perf_tsv(rows):
+    """Write a dedicated perf TSV: one counter per column, only O3-core rows.
+
+    The main result TSV keeps its fixed 8 columns; this is a separate,
+    registry-driven table (new counters appear as new columns automatically).
+    """
+    names = perf_names(rows)
+    base = ["test", "suite", "shard", "cycles"]
+    cols = base + names
+    body = []
+    for r in sorted(perf_rows(rows), key=lambda r: (r["suite"], r["test"])):
+        p = r["perf"] or {}
+        cells = [
+            r["test"],
+            r["suite"],
+            r["shard"],
+            r["cycles"] or "",
+        ] + [(str(p[k]) if k in p else "") for k in names]
+        body.append("\t".join(c.replace("\t", " ") for c in cells))
+    return ("\n".join(["\t".join(cols)] + body) + "\n") if body else ""
+
+
+def build_markdown_perf(rows):
+    """Render a 'Performance counters' section for the detailed MD report.
+
+    One counter per column, only the O3-core rows that carried perf data.
+    """
+    names = perf_names(rows)
+    pr = perf_rows(rows)
+    if not names or not pr:
+        return ""
+    header = ["Test", "Suite", "Shard", "cycles"] + list(names)
+    L = ["", "## Performance counters", ""]
+    L += md_table(
+        header,
+        [
+            [
+                f"`{r['test']}`",
+                r["suite"],
+                r["shard"],
+                r["cycles"] or "-",
+            ]
+            + [
+                (
+                    str((r["perf"] or {}).get(k))
+                    if k in (r["perf"] or {})
+                    else "-"
+                )
+                for k in names
+            ]
+            for r in sorted(pr, key=lambda r: (r["suite"], r["test"]))
+        ],
+    )
+    L += [""]
+    return "\n".join(L)
 
 
 def main():
@@ -320,6 +419,12 @@ def main():
     ap.add_argument("results_dir")
     ap.add_argument("--out-md", default="pyo3-ci-report.md")
     ap.add_argument("--out-tsv", default="pyo3-ci-results.tsv")
+    ap.add_argument(
+        "--out-perf-tsv",
+        default="pyo3-perf-counters.tsv",
+        help="write a dedicated TSV of the O3 core-test perf counters, one "
+        "counter per column (only rows that carried perf data)",
+    )
     ap.add_argument(
         "--out-md-brief",
         default="",
@@ -397,16 +502,26 @@ def main():
 
     with open(args.out_md, "w") as fh:
         fh.write(build_markdown(rows, meta, appendix=True))
+        fh.write(build_markdown_perf(rows))
     if args.out_md_brief:
         with open(args.out_md_brief, "w") as fh:
             fh.write(build_markdown(rows, meta, appendix=False))
     with open(args.out_tsv, "w") as fh:
         fh.write(build_tsv(rows))
+    if args.out_perf_tsv:
+        with open(args.out_perf_tsv, "w") as fh:
+            fh.write(build_perf_tsv(rows))
 
     total = counts(rows)
     print(
         f"report: {args.out_md}  ({len(rows)} tests from {len(paths)} file(s))"
     )
+    if args.out_perf_tsv and perf_rows(rows):
+        print(
+            f"perf TSV: {args.out_perf_tsv}  "
+            f"({len(perf_rows(rows))} O3 rows x "
+            f"{len(perf_names(rows))} counters)"
+        )
     print(
         f"PASS: {total['PASS']}  FAIL: {total['FAIL']}  "
         f"TIMEOUT: {total['TIMEOUT']}+{total['TIMEOUT-ERR']}  "

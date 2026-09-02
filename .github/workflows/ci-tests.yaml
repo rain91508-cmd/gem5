@@ -540,6 +540,7 @@ jobs:
                       --out-md "$GITHUB_WORKSPACE/pyo3-ci-report.md" \
                       --out-md-brief "$GITHUB_WORKSPACE/report-brief.md" \
                       --out-tsv "$GITHUB_WORKSPACE/pyo3-ci-results.tsv" \
+                      --out-perf-tsv "$GITHUB_WORKSPACE/pyo3-perf-counters.tsv" \
                       --github-annotations
 
             # The job page renders this at the top of the run's summary, which is
@@ -566,7 +567,8 @@ jobs:
                   bash src/cpu/pyo3/publish_ci_report.sh \
                       "$GITHUB_WORKSPACE/report-brief.md" \
                       "$GITHUB_WORKSPACE/pyo3-ci-report.md" \
-                      "$GITHUB_WORKSPACE/pyo3-ci-results.tsv"
+                      "$GITHUB_WORKSPACE/pyo3-ci-results.tsv" \
+                      "$GITHUB_WORKSPACE/pyo3-perf-counters.tsv"
               env:
                   GH_TOKEN: ${{ github.token }}
 

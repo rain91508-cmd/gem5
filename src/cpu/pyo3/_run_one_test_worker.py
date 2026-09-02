@@ -66,6 +66,7 @@ def main():
     exit_code = None
     cycles = -1
     status = "ERROR"
+    perf_vals = None
     try:
         entry = read_elf_entry(elf)
         dut = O3CoreBareMetalTbCL(
@@ -84,6 +85,11 @@ def main():
             if dut.halted:
                 exit_code = dut.exit_code
                 cycles = cycle
+                # Perf counters are meaningful only when the run halted
+                # (PASS/FAIL); a TIMEOUT/ERROR has no end-of-run state.
+                getter = getattr(dut, "get_perf_counters", None)
+                if getter is not None:
+                    perf_vals = getter()
                 break
             dut.sim_tick()
         else:
@@ -102,6 +108,16 @@ def main():
         f"RESULT {os.path.basename(elf)} seed={seed} hashseed={hashseed} "
         f"det={det or '0'} exit={exit_code} cycles={cycles} status={status}"
     )
+
+    # Machine-readable perf-counter group line, emitted only on a halted
+    # (PASS/FAIL) run. The runners capture this and re-emit it as a single
+    # `perf=` tail token per test so the block never crosses the results
+    # pipe raw. Keys are the stable registry names (no spaces), so this is
+    # one space-free line; values are ints.
+    if perf_vals:
+        print(
+            "PERF " + ",".join(f"{k}={int(v)}" for k, v in perf_vals.items())
+        )
 
 
 if __name__ == "__main__":
