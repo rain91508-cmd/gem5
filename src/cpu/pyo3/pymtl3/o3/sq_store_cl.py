@@ -2066,10 +2066,26 @@ class SQStoreCL(Component):
                 # C10: no `any(entry["dependents"])` check — broadcast fires
                 # for all executed entries so dynamic dependencies (tracked
                 # on LQ via waiting_sq_idx) get un-stalled.
+                # M1 (2026-08-31 plan-set storeset-squash-reduction): release
+                # dependents only when the producer store has BOTH a valid PA
+                # (eff_addr_valid) AND data (data_valid).  The old gate fired at
+                # fsm='executed' alone, which for SC/AMO is set by
+                # non_spec_release at the ROB head BEFORE the PA is valid
+                # (STD-before-STA); a released load's forward_query rescan then
+                # SKIPS the PA-less producer (line ~810) and reads a stale value
+                # from D-Cache (memory-ordering violation).  This restores
+                # SQStoreCL spec §3.8's broadcast condition for ALL stores.
+                # The scan-limit/cursor (cfg_load_ports per cycle, round-robin)
+                # still guarantees every entry is eventually visited while it
+                # remains eligible; a store leaving 'executed' in the same cycle
+                # it becomes eligible is covered because this block runs BEFORE
+                # up_once_writeback_stores (constraint below).
                 if (
                     entry["valid"]
                     and entry["fsm"] == "executed"
                     and not entry["dependents_broadcast"]
+                    and entry["eff_addr_valid"]
+                    and entry["data_valid"]
                 ):
                     if os.environ.get("LRSC_DEBUG"):
                         _bits = [
