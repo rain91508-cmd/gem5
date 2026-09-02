@@ -457,6 +457,12 @@ class LQCoreCL(Component):
         s.state_violator_store_pc = [0] * s.cfg_max_threads
         s.state_violator_load_seq = [0] * s.cfg_max_threads
         s.state_violator_load_pc = [0] * s.cfg_max_threads
+        # Perf counter: LQ_VIOL-class store-violation-check squashes
+        # (extensible perf facility, plan-set 2026-09-02).  Incremented in
+        # up_clear (@update_ff) when a detected violation is committed to the
+        # sticky per-thread state (pending_violation_commit).  The perf table
+        # "store-violation-check squashes" row is this count.
+        s._state_perf_store_violation = 0
 
         # Pending requests (Layer 1)
         s._diag_cycle = 0  # ANALYZER-DIAG (env-gated cycle counter)
@@ -2896,6 +2902,7 @@ class LQCoreCL(Component):
                 s.state_violator_store_pc = [0] * s.cfg_max_threads
                 s.state_violator_load_seq = [0] * s.cfg_max_threads
                 s.state_violator_load_pc = [0] * s.cfg_max_threads
+                s._state_perf_store_violation = 0
                 s.pending_insert_pc = 0
                 s.pending_insert_strictly_ordered = False
                 s.pending_insert_vaddr = 0  # C3: reset vaddr
@@ -3052,6 +3059,9 @@ class LQCoreCL(Component):
                     s.pending_violation_detected = False
                 if s.pending_violation_commit:
                     vtid = s.pending_violation_commit_tid
+                    # Perf counter: one store-violation detected and committed
+                    # (LQ_VIOL-class).  This fires once per violation event.
+                    s._state_perf_store_violation += 1
                     s.state_violation_valid[vtid] = True
                     s.state_violator_store_seq[vtid] = (
                         s.pending_violation_commit_store_seq

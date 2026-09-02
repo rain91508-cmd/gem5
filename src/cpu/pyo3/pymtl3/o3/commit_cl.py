@@ -236,6 +236,19 @@ class CommitCL(Component):
         s._diag_cycle = 0
         s._diag_last_cmt = -1
         s._diag_stall = 0
+        # Perf counters: architecturally-executed loads/stores/LR/SC
+        # (extensible perf facility, plan-set 2026-09-02).  An instruction is
+        # architecturally executed when it commits; up_commit (@update_once)
+        # increments the _next_ accumulators, up_commit_ff (@update_ff)
+        # commits them to the _state_ values read by the TB.
+        s._state_perf_loads = 0
+        s._state_perf_lr = 0
+        s._state_perf_stores = 0
+        s._state_perf_sc = 0
+        s._next_perf_loads = 0
+        s._next_perf_lr = 0
+        s._next_perf_stores = 0
+        s._next_perf_sc = 0
 
         # ------------------------------------------------------------------
         # Next variables (s._next_* — written by @update_once)
@@ -586,6 +599,13 @@ class CommitCL(Component):
             s._next_rr_ptr = s._state_rr_ptr
             s._next_drain_pending = s._state_drain_pending
             s._next_drain_imminent = s._state_drain_imminent
+            # Reset per-cycle perf-counter accumulators (architecturally-
+            # executed loads/stores/LR/SC).  Incremented below at each normal
+            # commit; committed by up_commit_ff.
+            s._next_perf_loads = 0
+            s._next_perf_lr = 0
+            s._next_perf_stores = 0
+            s._next_perf_sc = 0
 
             # Interrupt capture (Spec Section 3.11, plan-set 2026-08-14
             # Decision 1 + 2026-08-25 G-A): the CORE computes interrupt
@@ -1785,6 +1805,28 @@ class CommitCL(Component):
                             rob_req.rob_retire_thread = selected_tid
                             rob_req.rob_retire_count = 1
 
+                            # Perf counters: architecturally-executed
+                            # loads/LR/stores/SC.  Classification (mirrors the
+                            # decode _extract_mem_flags mapping):
+                            #   LR   -> robhi_is_lr (opcode 0x2f funct5=2)
+                            #   SC   -> robhi_is_store_conditional (funct5=3)
+                            #   AMO  -> robhi_is_atomic (load+store RMW)
+                            #   load -> robhi_is_load and not LR and not AMO
+                            #   store-> robhi_is_store and not SC and not AMO
+                            if head.robhi_is_lr:
+                                s._next_perf_lr += 1
+                            if head.robhi_is_store_conditional:
+                                s._next_perf_sc += 1
+                            if head.robhi_is_load and not (
+                                head.robhi_is_lr or head.robhi_is_atomic
+                            ):
+                                s._next_perf_loads += 1
+                            if head.robhi_is_store and not (
+                                head.robhi_is_store_conditional
+                                or head.robhi_is_atomic
+                            ):
+                                s._next_perf_stores += 1
+
                             # Broadcast done_seqnum
                             s._next_bc_done_seqnum[selected_tid] = (
                                 head.robhi_seqnum
@@ -2469,6 +2511,14 @@ class CommitCL(Component):
                 s._next_trap_pc = [0] * s._cfg_max_threads
                 s._state_trap_retire_sent = [False] * s._cfg_max_threads
                 s._next_trap_retire_sent = [False] * s._cfg_max_threads
+                s._state_perf_loads = 0
+                s._state_perf_lr = 0
+                s._state_perf_stores = 0
+                s._state_perf_sc = 0
+                s._next_perf_loads = 0
+                s._next_perf_lr = 0
+                s._next_perf_stores = 0
+                s._next_perf_sc = 0
                 s._next_committed_stores = [False] * s._cfg_max_threads
                 s._next_check_empty_rob = [False] * s._cfg_max_threads
                 s._next_has_stores_to_wb_prev = [False] * s._cfg_max_threads
@@ -2565,6 +2615,13 @@ class CommitCL(Component):
                 s._state_rr_ptr = s._next_rr_ptr
                 s._state_drain_pending = s._next_drain_pending
                 s._state_drain_imminent = s._next_drain_imminent
+                # Flush perf counters (architecturally-executed
+                # loads/stores/LR/SC).  _next_* accumulators are reset at the
+                # top of up_commit (@update_once) each cycle.
+                s._state_perf_loads += s._next_perf_loads
+                s._state_perf_lr += s._next_perf_lr
+                s._state_perf_stores += s._next_perf_stores
+                s._state_perf_sc += s._next_perf_sc
 
         s.up_commit_ff = up_commit_ff
 

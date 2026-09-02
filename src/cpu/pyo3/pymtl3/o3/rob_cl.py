@@ -93,6 +93,17 @@ class ROBEntry:
         "phys_dest_reg",
         "allocated_new",
         "is_store",
+        # Perf-counter classification (extensible perf facility, plan-set
+        # 2026-09-02): carried from Rename so Commit can count architecturally
+        # executed loads/LR/stores/SC without re-decoding.  Raw machInst
+        # (ri_inst_static_opcode) is the source; is_load/is_atomic/
+        # is_store_conditional come straight from Rename's dict, and is_lr is
+        # derived at fill time from the raw word (LR == AMO-opcode funct5=2).
+        "is_load",
+        "is_atomic",
+        "is_lr",
+        "is_store_conditional",
+        "inst_word",
         "strictly_ordered",
         "serialize_after",
         "num_misc_dests",
@@ -144,6 +155,12 @@ class ROBEntry:
         self.phys_dest_reg = [PhysRegId() for _ in range(P.MaxDestRegs)]
         self.allocated_new = [False] * P.MaxDestRegs
         self.is_store = False
+        # Perf-counter classification fields (see __slots__ comment).
+        self.is_load = False
+        self.is_atomic = False
+        self.is_lr = False
+        self.is_store_conditional = False
+        self.inst_word = 0
         # COMMIT-S1/S3: dedicated flags (not is_store proxy)
         self.strictly_ordered = False
         self.serialize_after = False
@@ -395,6 +412,12 @@ class ROBCL(Component):
         s._pending_clear_can_commit_req = None
         s._pending_wb_update = None
         s._pending_set_end_of_bb = None
+        # Perf counter: total squash events the ROB handles (extensible perf
+        # facility, plan-set 2026-09-02).  Every rob_squash command that the
+        # ROB buffers (in _rob_squash_method) counts as ONE squash event;
+        # committed to _state_ by @update_ff.  "ALL squashes" in the perf
+        # table is the sum of every squash the ROB processes.
+        s._state_perf_squashes = 0
         # Each entry: [req, walk_ptr, in_progress, done, abort]
         s._pending_replay_walk = None
         s._pending_free_walk = None
@@ -1560,6 +1583,7 @@ class ROBCL(Component):
                 s._pending_free_walk = None
                 s._pending_ckpt_save_req = None
                 s._pending_ckpt_restore_req = None
+                s._state_perf_squashes = 0
                 return
 
             # Clear entries_changed pulse (spec Section 1.6)
@@ -1650,6 +1674,9 @@ class ROBCL(Component):
 
             # 3. Initiate squash (spec Section 3.5)
             if squash_req is not None:
+                # Perf counter: every rob_squash command the ROB processes is
+                # one squash event ("ALL squashes" in the perf table).
+                s._state_perf_squashes += 1
                 stid = squash_req.tid
                 if stid < s._cfg_max_threads:
                     s._state_youngest_seqnum[stid] = squash_req.seqnum
@@ -2368,6 +2395,11 @@ class ROBCL(Component):
         else:
             head_inst.robhi_trap_updates = entry.trap_updates
         head_inst.robhi_is_store = entry.is_store
+        # Perf-counter classification fields (plan-set 2026-09-02).
+        head_inst.robhi_is_load = entry.is_load
+        head_inst.robhi_is_atomic = entry.is_atomic
+        head_inst.robhi_is_lr = entry.is_lr
+        head_inst.robhi_is_store_conditional = entry.is_store_conditional
         # COMMIT-S1/S3: copy dedicated flags to ROBHeadInst
         head_inst.robhi_strictly_ordered = entry.strictly_ordered
         head_inst.robhi_serialize_after = entry.serialize_after
@@ -2426,6 +2458,33 @@ class ROBCL(Component):
         entry.is_store = inst.get(
             "ri_inst_is_store", inst.get("is_store", False)
         )
+        # Perf-counter classification fields (plan-set 2026-09-02).  Carried
+        # from Rename's inst dict; is_lr is derived from the raw machInst when
+        # not already present (LR == opcode 0x2f funct5=2).
+        entry.is_load = inst.get("ri_inst_is_load", inst.get("is_load", False))
+        entry.is_atomic = inst.get(
+            "ri_inst_is_atomic", inst.get("is_atomic", False)
+        )
+        entry.is_store_conditional = inst.get(
+            "ri_inst_is_store_conditional",
+            inst.get("is_store_conditional", False),
+        )
+        entry.inst_word = inst.get(
+            "ri_inst_static_opcode", inst.get("static_opcode", 0)
+        )
+        _is_lr = inst.get("ri_inst_is_lr", inst.get("is_lr", None))
+        if _is_lr is None:
+            # Derive LR from the raw word: opcode 0x2f (AMO/LR/SC) funct5=0x2.
+            _word = entry.inst_word
+            if (
+                _word is not None
+                and (_word & 0x7F) == 0x2F
+                and ((_word >> 27) & 0x1F) == 0x2
+            ):
+                _is_lr = True
+            else:
+                _is_lr = False
+        entry.is_lr = bool(_is_lr)
         entry.strictly_ordered = inst.get("strictly_ordered", False)
         entry.serialize_after = inst.get(
             "ri_inst_serialize_after", inst.get("serialize_after", False)

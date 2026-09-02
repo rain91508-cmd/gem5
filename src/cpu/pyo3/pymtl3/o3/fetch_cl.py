@@ -211,6 +211,16 @@ class FetchCL(Component):
         # Per-thread stall flags (Fetch Block Spec Section 2.9)
         s._state_stalls = _make_default_stall_flags()
 
+        # ------------------------------------------------------------------
+        # Perf counter: total fetch resteers sent to BAC (extensible perf
+        # facility, plan-set 2026-09-02).  Counted in up_dispatch when the
+        # buffered FetchToBACResteerReq is actually dispatched (rdy() accepted)
+        # through _do_bac_resteer_send.  Committed by @update_ff from the
+        # _pending_ accumulator like the other perf counters.
+        # ------------------------------------------------------------------
+        s._state_perf_resteer_to_bac = 0
+        s._pending_perf_resteer_to_bac = 0
+
         # ===================================================================
         # Shared fetchQueue StorageManager (B2)
         # Per-thread linked lists in a shared pool for CL model
@@ -853,6 +863,8 @@ class FetchCL(Component):
             ):
                 s._do_bac_resteer_send(s._next_caller_bac_resteer_req)
                 s._next_caller_bac_resteer_req_valid = False
+                # Perf counter: one fetch->BAC resteer actually dispatched.
+                s._pending_perf_resteer_to_bac += 1
 
             if (
                 s._next_caller_fetch_to_decode_valid
@@ -1588,6 +1600,8 @@ class FetchCL(Component):
                 s._state_bc_snapshot = [None] * cfg_max_threads
                 s._state_icache_resp_buf = [None] * cfg_max_threads
                 s._state_bac_resteer_ack_buf = [None] * cfg_max_threads
+                s._state_perf_resteer_to_bac = 0
+                s._pending_perf_resteer_to_bac = 0
 
                 # Reset next-state wires
                 s._next_seq_num_counter = 1
@@ -1813,6 +1827,13 @@ class FetchCL(Component):
                             s._state_fq_count[tid] += 1
                         s._pending_fq_push_valid[tid] = False
                         s._pending_fq_push_insts[tid] = []
+
+                # Flush perf counter: total fetch resteers dispatched to BAC.
+                # _pending_perf_resteer_to_bac is incremented in up_dispatch
+                # (Layer 4, @update_once); commit it here (@update_ff) so the
+                # TB reads a stable _state_ value at end of run.
+                s._state_perf_resteer_to_bac += s._pending_perf_resteer_to_bac
+                s._pending_perf_resteer_to_bac = 0
 
                 # Per-thread state is committed by PerThreadFetchCL's own
                 # @update_ff up_per_thread_fetch, which is automatically

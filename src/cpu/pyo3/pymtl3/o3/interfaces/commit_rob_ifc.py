@@ -501,6 +501,12 @@ class ROBHeadInst:
         default_factory=lambda: [False] * P.MaxDestRegs
     )
     robhi_is_store: bool = False
+    # Perf-counter classification fields (plan-set 2026-09-02): commit counts
+    # architecturally-executed loads/LR/stores/SC from these flags.
+    robhi_is_load: bool = False
+    robhi_is_atomic: bool = False
+    robhi_is_lr: bool = False
+    robhi_is_store_conditional: bool = False
     # COMMIT-S1/S3: dedicated flags replacing the robhi_is_store proxy.
     robhi_strictly_ordered: bool = False
     robhi_serialize_after: bool = False
@@ -546,6 +552,12 @@ class ROBHeadInst:
             ],
             "robhi_allocated_new": [bool(v) for v in self.robhi_allocated_new],
             "robhi_is_store": bool(self.robhi_is_store),
+            "robhi_is_load": bool(self.robhi_is_load),
+            "robhi_is_atomic": bool(self.robhi_is_atomic),
+            "robhi_is_lr": bool(self.robhi_is_lr),
+            "robhi_is_store_conditional": bool(
+                self.robhi_is_store_conditional
+            ),
             "robhi_strictly_ordered": bool(self.robhi_strictly_ordered),
             "robhi_serialize_after": bool(self.robhi_serialize_after),
             "robhi_num_misc_dests": self.robhi_num_misc_dests,
@@ -600,6 +612,12 @@ class ROBHeadInst:
                 )
             ],
             robhi_is_store=d.get("robhi_is_store", False),
+            robhi_is_load=d.get("robhi_is_load", False),
+            robhi_is_atomic=d.get("robhi_is_atomic", False),
+            robhi_is_lr=d.get("robhi_is_lr", False),
+            robhi_is_store_conditional=d.get(
+                "robhi_is_store_conditional", False
+            ),
             robhi_strictly_ordered=d.get("robhi_strictly_ordered", False),
             robhi_serialize_after=d.get("robhi_serialize_after", False),
             robhi_num_misc_dests=d.get("robhi_num_misc_dests", 0),

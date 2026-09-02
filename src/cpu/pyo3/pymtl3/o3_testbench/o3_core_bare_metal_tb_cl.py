@@ -81,6 +81,12 @@ class O3CoreBareMetalTbCL(Component):
         s.exit_code = None
         s.elf_entry = 0
         s._dbg_cycle = 0  # debug cycle counter (incremented in up_tb)
+        # End-of-run perf-counter print guard (extensible perf facility,
+        # plan-set 2026-09-02): the table prints ONCE when the magic exit
+        # store halts the TB.  The worker's run loop returns as soon as
+        # halted is observed, so printing here places the block immediately
+        # before the worker's RESULT line.
+        s._perf_printed = False
 
         # ------------------------------------------------------------------
         # TLB agent — functional Sv39 3-level walker (DECISION 1, 2026-08-13)
@@ -318,6 +324,11 @@ class O3CoreBareMetalTbCL(Component):
                 if _is_exit:
                     s.exit_code = req.data
                     s.halted = True
+                    # Perf-counter standard block: print once right after the
+                    # simulation finishes (before the worker's RESULT line).
+                    if not s._perf_printed:
+                        s._perf_printed = True
+                        s.print_perf_counters()
                 elif req.cbo_type == 4:
                     # CBO.ZERO (plan-set DECISION 2, 2026-08-13): zero the
                     # full 64-byte cache block.  The TB does the block
@@ -482,6 +493,7 @@ class O3CoreBareMetalTbCL(Component):
                 s.halted = False
                 s.exit_code = None
                 s._dbg_cycle = 0
+                s._perf_printed = False
                 s._tlb_pending.clear()
                 s._icache_pending.clear()
                 s._dcache_load_pending.clear()
@@ -1273,6 +1285,83 @@ class O3CoreBareMetalTbCL(Component):
 
     def line_trace(s):
         return f"TB[halted={s.halted} exit={s.exit_code}]"
+
+    # ------------------------------------------------------------------
+    # Extensible perf-counter facility (plan-set 2026-09-02)
+    # ------------------------------------------------------------------
+    # Each contributing O3 block owns a counter (see o3/perf_counters.py —
+    # the registry).  The TB aggregates the counters from the sub-component
+    # hierarchy and prints a labeled table.  A future counter is one new
+    # registry row + one increment site in the owning block.
+
+    # Component-path getters per registry name.  A counter's value is read as
+    # `_state_<name>` (the @update_ff-committed value) on the owning block.
+    _PERF_COUNTER_SOURCES = {
+        # name -> (component_path, attr_base)
+        "cpred_predicted": (
+            "core.frontend.bac.bpu",
+            "_state_perf_cpred_predicted",
+        ),
+        "cpred_mispred_squash": (
+            "core.frontend.bac.bpu",
+            "_state_perf_cpred_mispred",
+        ),
+        "ras_predicted": (
+            "core.frontend.bac.bpu",
+            "_state_perf_ras_predicted",
+        ),
+        "ras_mispred": ("core.frontend.bac.bpu", "_state_perf_ras_mispred"),
+        "indirect_predicted": (
+            "core.frontend.bac.bpu",
+            "_state_perf_indirect_predicted",
+        ),
+        "indirect_mispred": (
+            "core.frontend.bac.bpu",
+            "_state_perf_indirect_mispred",
+        ),
+        "fetch_resteer_to_bac": (
+            "core.frontend.fetch",
+            "_state_perf_resteer_to_bac",
+        ),
+        "load_committed": ("core.control.commit", "_state_perf_loads"),
+        "lr_committed": ("core.control.commit", "_state_perf_lr"),
+        "store_committed": ("core.control.commit", "_state_perf_stores"),
+        "sc_committed": ("core.control.commit", "_state_perf_sc"),
+        "store_violation_squash": (
+            "core.iew.lsq.lq_core",
+            "_state_perf_store_violation",
+        ),
+        "all_squashes": ("core.control.rob", "_state_perf_squashes"),
+    }
+
+    def _perf_counter_value(s, name):
+        """Resolve one perf counter's value from the O3CoreCL hierarchy."""
+        path, attr = s._PERF_COUNTER_SOURCES[name]
+        comp = s
+        for part in path.split("."):
+            comp = getattr(comp, part)
+        val = getattr(comp, attr, None)
+        return val if val is not None else 0
+
+    def get_perf_counters(s):
+        """Return {counter_name: value} for every registered counter."""
+        from o3.perf_counters import REGISTRY
+
+        return {name: s._perf_counter_value(name) for name in REGISTRY}
+
+    def print_perf_counters(s, label=""):
+        """Print the labeled perf-counter table (end-of-run standard block).
+
+        Label header (e.g. the test name) is prepended when provided; the
+        table is always printed to stdout as a stable, parseable block.
+        """
+        from o3.perf_counters import REGISTRY
+
+        header = f"PERF_COUNTERS {label}".strip()
+        print(header)
+        for name, meta in REGISTRY.items():
+            print(f"  {meta['label']:<32} {s._perf_counter_value(name):>10d}")
+        print("END_PERF_COUNTERS")
 
 
 def run_elf(

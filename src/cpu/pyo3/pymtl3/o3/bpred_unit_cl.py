@@ -352,6 +352,30 @@ class BPredUnitCL(Component):
         s._next_perf_mispredicts = (
             0  # buffered mispredicts committed by @update_ff
         )
+        # Extensible perf-counter facility (ADR 0018-ish, plan-set 2026-09-02):
+        # per-branch-class breakdown of the existing perf counters.  Each
+        # _state_perf_*_<class> is committed by @update_ff from a _next_* /
+        # _pending_* accumulator, mirroring _state_perf_branches/
+        # _state_perf_mispredicts.  The testbench reads the _state_* values.
+        #   predicted   : counted at predict time (all BPU predictions)
+        #   mispredicts : counted at corrective-squash commit time
+        #                 (the entry's branch_type identifies the class).
+        # Class split (BTB entry type, bpred_unit_cl.BranchType):
+        #   cpred     -> DirectCond (conditional branch predicted by cPred)
+        #   ras       -> Return (return address stack)
+        #   indirect  -> IndirectCond / IndirectUncond / CallIndirect
+        s._state_perf_cpred_predicted = 0
+        s._state_perf_cpred_mispred = 0
+        s._state_perf_ras_predicted = 0
+        s._state_perf_ras_mispred = 0
+        s._state_perf_indirect_predicted = 0
+        s._state_perf_indirect_mispred = 0
+        s._pending_perf_cpred_predicted = 0
+        s._pending_perf_ras_predicted = 0
+        s._pending_perf_indirect_predicted = 0
+        s._next_perf_cpred_mispred = 0
+        s._next_perf_ras_mispred = 0
+        s._next_perf_indirect_mispred = 0
 
         # --- 2-cycle pipeline registers ---
         # _reg_* is only written by @update_ff (registered state).
@@ -647,6 +671,19 @@ class BPredUnitCL(Component):
                 s._state_perf_mispredicts = 0
                 s._pending_perf_branches = 0
                 s._next_perf_mispredicts = 0
+                # Reset per-class perf counters
+                s._state_perf_cpred_predicted = 0
+                s._state_perf_cpred_mispred = 0
+                s._state_perf_ras_predicted = 0
+                s._state_perf_ras_mispred = 0
+                s._state_perf_indirect_predicted = 0
+                s._state_perf_indirect_mispred = 0
+                s._pending_perf_cpred_predicted = 0
+                s._pending_perf_ras_predicted = 0
+                s._pending_perf_indirect_predicted = 0
+                s._next_perf_cpred_mispred = 0
+                s._next_perf_ras_mispred = 0
+                s._next_perf_indirect_mispred = 0
 
                 # Reset pipeline registers (both _reg_ and _next_)
                 s._state_reg_pipe_occupied = False
@@ -680,6 +717,20 @@ class BPredUnitCL(Component):
                 s._state_perf_branches += s._pending_perf_branches
                 s._pending_perf_branches = 0
                 s._state_perf_mispredicts += s._next_perf_mispredicts
+                # Flush per-class perf counters
+                s._state_perf_cpred_predicted += (
+                    s._pending_perf_cpred_predicted
+                )
+                s._pending_perf_cpred_predicted = 0
+                s._state_perf_ras_predicted += s._pending_perf_ras_predicted
+                s._pending_perf_ras_predicted = 0
+                s._state_perf_indirect_predicted += (
+                    s._pending_perf_indirect_predicted
+                )
+                s._pending_perf_indirect_predicted = 0
+                s._state_perf_cpred_mispred += s._next_perf_cpred_mispred
+                s._state_perf_ras_mispred += s._next_perf_ras_mispred
+                s._state_perf_indirect_mispred += s._next_perf_indirect_mispred
 
         s.up_bpu = up_bpu
 
@@ -698,6 +749,9 @@ class BPredUnitCL(Component):
 
             # Reset next-state accumulators
             s._next_perf_mispredicts = 0
+            s._next_perf_cpred_mispred = 0
+            s._next_perf_ras_mispred = 0
+            s._next_perf_indirect_mispred = 0
 
             # Default next-state pipeline response (updated only in 2-cycle mode)
             s._next_pipe_resp = _bpu_empty_resp()
@@ -878,6 +932,24 @@ class BPredUnitCL(Component):
         is_indirect = btb_resp.btb_access_is_indirect
         is_uncond = btb_resp.btb_access_is_uncond
         btb_inst_size = btb_resp.btb_access_inst_size
+
+        # Per-class predicted counters (extensible perf facility).  The BTB
+        # entry type classifies each prediction once; the counters accumulate
+        # into _pending_* and are committed by @update_ff alongside the total
+        # _pending_perf_branches.  In 2-cycle mode _predict runs for Stage 1
+        # (the same BTB access) and _complete_prediction runs for Stage 2, so
+        # the class count must be attributed here (predict time) exactly once
+        # per prediction.
+        if branch_type == BranchType.Return:
+            s._pending_perf_ras_predicted += 1
+        elif branch_type in (
+            BranchType.IndirectCond,
+            BranchType.IndirectUncond,
+            BranchType.CallIndirect,
+        ):
+            s._pending_perf_indirect_predicted += 1
+        elif branch_type == BranchType.DirectCond:
+            s._pending_perf_cpred_predicted += 1
 
         # Step 2: Conditional predictor lookup (parallel).
         # P1 mechanism #2 (ADR0018): the direction predictor is keyed on the
@@ -1338,6 +1410,25 @@ class BPredUnitCL(Component):
 
         # Spec Section 3.6: Increment mispredict counter on commit
         mispredict = entry["mispredict"]
+        # Per-class mispredict counters (extensible perf facility).  The
+        # committing head's branch type identifies the class; the cpred
+        # counter covers conditional branches (DirectCond), RAS covers
+        # Return, indirect covers IndirectCond/IndirectUncond/CallIndirect.
+        # Written into _next_* accumulators (committed by @update_ff),
+        # consistent with the R14b single-writer rule (this helper is only
+        # called from up_bpu_comb).
+        if mispredict:
+            _m_bt = entry.get("type", BranchType.NoBranch)
+            if _m_bt == BranchType.Return:
+                s._next_perf_ras_mispred += 1
+            elif _m_bt in (
+                BranchType.IndirectCond,
+                BranchType.IndirectUncond,
+                BranchType.CallIndirect,
+            ):
+                s._next_perf_indirect_mispred += 1
+            elif _m_bt == BranchType.DirectCond:
+                s._next_perf_cpred_mispred += 1
 
         # Release history entry (buffered through StorageManager interface).
         # The ADR 0016 train+free gate at the top has already held non-block-end
