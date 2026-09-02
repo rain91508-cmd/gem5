@@ -10,7 +10,7 @@ Spec reference: BPredUnit Block Spec Sections 2.3–2.5
 Three phases - combined into one test to avoid Pitfall 5 (global state
 leakage between tests sharing PyMTL3's GenDAG/random scheduler state):
 
-  Phase 1: Bootstrap — train counter[4095] from 0 to 2 (taken threshold)
+  Phase 1: Bootstrap — train counter[4094] from 0 to 2 (taken threshold)
   Phase 2: Clean commit — predict taken, commit without squash
   Phase 3: Reversal — squash(not-taken) + update, verify counter decrement
 
@@ -135,6 +135,22 @@ class TestBPUTrainPipeline:
         bpu = make_bpu()
         target_pc = 0x1000
 
+        # P1 mechanism #1 (install gate): a predominantly-NOT-taken branch is
+        # NOT installed in the BTB — the install decision accounts for the
+        # OBSERVED direction (gshare counter >= 2 = taken).  Pre-train the
+        # direction counter at this branch's last-2-byte key so the taken
+        # branch is admitted (a fresh, never-trained counter stays out until
+        # the direction is learned).  The branch is pc=0 with 4-byte width →
+        # key = (0 + 4 - 1) & ~1 = 2.
+        idx0 = (
+            ((0 + 3) & ~1) >> bpu.cpred._cfg_inst_shift
+        ) % bpu.cpred._cfg_num_counters
+        # The gate reads the COMMITTED counter, which the next @update_ff
+        # overwrites from _next_counters — set both so the direct write
+        # survives to the gate read.
+        bpu.cpred._state_counters[idx0] = 2
+        bpu.cpred._next_counters[idx0] = 2
+
         # --- Phase 1: Bootstrap to taken ---
         for i in range(self.NUM_BOOTSTRAP):
             resp = train_taken_cycle(bpu, pc=0, tid=0, target_pc=target_pc)
@@ -185,9 +201,14 @@ class TestBPUTrainPipeline:
         bpu.sim_tick()
         bpu.sim_tick()
 
+        # P1 mechanism #2: the direction counter is keyed on the branch's
+        # last-2-byte address.  pc=0, 4-byte → key = (0+3)&~1 = 2, so the
+        # stable counter index (at the final trained GHR 0x3fff) is
+        # (2>>1) ^ 0x3fff = 0x3ffe % 4096 = 4094 (was 4095 under the old
+        # branch-start key).
         assert (
-            bpu.cpred._state_counters[4095] == 3
-        ), f"expected counter[4095]=3, got {bpu.cpred._state_counters[4095]}"
+            bpu.cpred._state_counters[4094] == 3
+        ), f"expected counter[4094]=3, got {bpu.cpred._state_counters[4094]}"
 
         next_resp = bpu.predict_req(
             BPUPredictReq(

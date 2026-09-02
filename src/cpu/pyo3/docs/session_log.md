@@ -9,6 +9,31 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-09-02: **2026-09-02 CI 复测回归 3 项全修 (P1+P2+P3), all MERGED + STAGED (未 commit)。**
+  plan-set `2026-09-02-plan-set-lrsc-vv-frontend-regression.md`。触发:HEAD `277d631e1d`
+  (ADR0018 解耦 icache 预取 + M1 storeset 合入后)首次全量复测 — `rv64ua-p-lrsc` TIMEOUT +
+  系统性 `-v-` FAIL(exit=841)+ 3 FrontEnd 块测试 FAIL。two-phase 流程,grill gate PASSED。
+  - **P2 系统性 `-v-` FAIL exit=841 (173 项):** ADR0018 line-attributed fetch fault 丢弃了
+    within-line 情形(fault 只跨 line 时 surfacing),fall-in-faulted-line 时 fault 永不发出 →
+    零填充行 decode 为 machInst=0 → mcause 2(illegal)而非 12。修复:per_thread_fetch_cl.py
+    恢复 Fetch_Block_Spec §3.9 within-line surfacing(首个消费 faulted line 的指令上单次 fault,
+    保留 straddle 情形)。**VERIFIED**: rv64ua-v-lrsc PASS(136162)、rv64uf-v-fadd PASS(110284)、
+    rv64uc-v-rvc PASS(113454)、rv64uf-p-fadd 零回归。
+  - **P3 3 FrontEnd 块测试 FAIL:** STALE TEST — 驱动 ADR0017/18 前单请求 icache 接口,模型现发
+    demand+peek 双请求。修复:test-only(conftest.py 加 `_pending_demand_icache_req` spy,test
+    frontend 更新 3 用例)。**VERIFIED**: 72 passed, 0 failed。
+  - **P1 rv64ua-p-lrsc TIMEOUT(HEAD 功能正确 exit=1@60698 超 60K cap ~700 cyc):** loop-exit
+    `bnez a1`(0x210)持续 branch-mispredict storm;根因 0x208(SC-success mostly-not-taken)speculative
+    0-shift 毒化共享 GHR,破坏 0xfffff 定点。用户权威机制:(1) mostly-not-taken 分支不装 BTB →
+    对 cpred 不可见 → 无 0-shift 进 BHR(从源头除毒);(2) BTB+gshare 训练用 last-2-byte 地址
+    `(pc+inst_size-1)&~1`,与 BAC 预测端 end-address key 一致(关闭 ADR0018 documented-but-
+    never-implemented 缺口)。修复:bpred_unit_cl.py(install gating `cpred_counter_at>=2` +
+    last2byte key + BTB-miss placeholder 触发 cPred train)+ gshare_cl.py(cpred accessors)。
+    **VERIFIED (canonical)**: rv64ua-p-lrsc PASS @51346 cyc、rv64ua-p-\* 18/18 PASS、
+    BPredUnit 35/35 PASS、rv64ui-p-add/sw 零回归。
+  - 合并顺序 P2→P3→P1,全部 STAGED 为一个 verified checkpoint。Resolves: 2026-09-02 CI
+    复测回归 3 项。
+
 - 2026-09-01: **M1(storeset 依赖释放门控)合入 canonical(STAGED,未 commit)。**
   plan-set `2026-08-31-plan-set-storeset-squash-reduction.md`。改动:sq_store_cl.py
   `up_once_dependents_broadcast` 门控追加 `eff_addr_valid and data_valid`(恢复

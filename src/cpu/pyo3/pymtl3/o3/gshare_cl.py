@@ -156,6 +156,18 @@ class GshareCL(Component):
         s.chkpt_is_empty = CallerIfcCL(Type=None)
         s.chkpt_is_empty //= s.chkpt.is_empty
 
+        # P1 mechanism accessors (BPredUnitCL reads them for the BTB-install
+        # gating decision): direction counter read + checkpoint GHR read.
+        s.counter_at = CalleeIfcCL(
+            method=s._counter_at, rdy=lambda: True, Type=None
+        )
+        s.chkpt_ghr_at = CalleeIfcCL(
+            method=s._chkpt_ghr_at, rdy=lambda: True, Type=None
+        )
+        s.curr_ghr = CalleeIfcCL(
+            method=s._curr_ghr, rdy=lambda: True, Type=None
+        )
+
         # --- Per-type pending buffers (R14a: one writer per type) ---
 
         # update_hist (written only by _update_hist_req_method)
@@ -457,10 +469,46 @@ class GshareCL(Component):
     # Index computation
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def last2byte_key(pc, inst_size):
+        """ADR0018 last-2-byte training key: I = (pc + inst_size - 1) & ~1.
+
+        inst_size: accepts BOTH the BTB 0/1 convention (1 = 32-bit/4 bytes,
+        0 = 16-bit/2 bytes) AND the raw byte size (4 or 2).
+        """
+        if inst_size == 1:
+            sz = 4
+        elif inst_size == 0:
+            sz = 2
+        else:
+            sz = inst_size
+        return (pc + sz - 1) & ~1
+
     def _compute_index(s, pc, ghr):
         """index = ((pc >> cfg_inst_shift) ^ ghr) % cfg_num_counters"""
         shifted_pc = pc >> s._cfg_inst_shift
         return (shifted_pc ^ ghr) % s._cfg_num_counters
+
+    def _compute_index_keyed(s, pc, inst_size, ghr):
+        """Index keyed on the branch's last-2-byte address (ADR0018)."""
+        return s._compute_index(s.last2byte_key(pc, inst_size), ghr)
+
+    def _counter_at(s, pc, inst_size, ghr):
+        """Read the 2-bit direction counter at (pc, inst_size, ghr) key."""
+        idx = s._compute_index_keyed(pc, inst_size, ghr)
+        return s._state_counters[idx]
+
+    def _chkpt_ghr_at(s, tid, bb_idx):
+        """Return the checkpoint GHR snapshot at bb_idx, or None if invalid."""
+        if 0 <= bb_idx < s.chkpt_depth():
+            _centry = s.chkpt_get_by_index(bb_idx)
+            if _centry is not None and _centry.valid:
+                return _centry.ghr
+        return None
+
+    def _curr_ghr(s, tid):
+        """Current committed GHR for a thread (combinational read)."""
+        return s._state_ghr[tid]
 
     # ------------------------------------------------------------------
     # @update_once implementations (write to _next_*)

@@ -6,19 +6,26 @@
 
 ***
 
-Last updated: 2026-09-01 (session: ADR0018 解耦 icache 预取合入 canonical,master amomax\_d PASS)
+Last updated: 2026-09-02 (session: pyo3-debug — 2026-09-02 CI 复测回归)
 
 ## Current Focus
 
-**ADR0018 — 解耦 icache 预取(line-attributed fault + end-pc 驱动 peek)合入 canonical master(2026-09-01)。**
-从 `sa-adr0018dec` 副本挑选**功能改动**(剔除 STRAD\_DEBUG/CL\_TRACE 调试探针)以 master 为基座 3-way 合入
-4 文件:`per_thread_fetch_ifc.py`(新增 `pt_ftq_peek_end_pc`)、`fetch_cl.py`(携带 peek end\_pc)、
-`per_thread_fetch_cl.py`(解耦 always-advance peek + 行标注 fetch fault + 状态门控 pop\_head)、
-`storage_manager_cl.py`(移除 pop read-stall assert + peek-advance 清 read-stall)。master 现有 v-ziccid/auipc
-fetch 修复(118 行)与 M1 storeset `sq_store_cl`(HEAD `1d1c067722`)保留不动。master 复测:
-`rv64ua-p-amomax_d` PASS @1079 cyc(perm-seed + deterministic 双跑),AMO 邻居 7 项全 PASS。**已知遗留**:
-调度非确定(Trap #13/#2,`run_o3_trace` 无 seed 随机挂、正式 pytest 稳定 PASS)按 direction 2 接受,交未来 agent
-按 SCHED\_BISECT 流程根治。\*
+**2026-09-02 CI 复测回归 3 项 — 全部 COMPLETE + MERGED + VERIFIED (STAGED, 未 commit)。**
+HEAD `277d631e1d`(ADR0018 解耦 icache 预取 + M1 storeset 合入后)首次全量复测: `rv64ua-p-lrsc`
+TIMEOUT + 系统性 `-v-` FAIL(exit=841)+ 3 FrontEnd 块测试 FAIL。two-phase 流程 + grill gate PASSED
+(用户共识)。合并顺序 P2→P3→P1,全部 STAGED 为一个 verified checkpoint。完整根因/机制/验证见
+plan-set `2026-09-02-plan-set-lrsc-vv-frontend-regression.md` 与 session_log 2026-09-02 条目。
+- **P2 系统性 `-v-` FAIL exit=841**: ADR0018 line-attributed fetch fault 丢弃 within-line 情形 →
+  恢复 Fetch_Block_Spec §3.9 within-line surfacing(per_thread_fetch_cl.py)。VERIFIED。
+- **P3 3 FrontEnd 块测试 FAIL**: STALE TEST — test-only 修复(conftest.py spy + 3 用例)。VERIFIED(72/72)。
+- **P1 rv64ua-p-lrsc TIMEOUT**: loop-exit `bnez a1`(0x210)mis-predict storm,根因 0x208(mostly-not-
+  taken)speculative 0-shift 毒化共享 GHR。用户权威机制: mostly-not-taken 分支不装 BTB + BTB/gshare
+  训练用 last-2-byte 地址(bpred_unit_cl.py + gshare_cl.py)。VERIFIED(canonical): lrsc PASS @51346 cyc、
+  rv64ua-p-\* 18/18、BPredUnit 35/35、rv64ui-p 零回归。
+
+Ready for next task.
+
+## Test Status
 
 **M1 — StoreSet 依赖释放门控修复,已合入 canonical(STAGED,2026-09-01)。**
 `sq_store_cl.py` 广播门控追加 `eff_addr_valid and data_valid`(恢复 SQStoreCL §3.8
@@ -45,8 +52,6 @@ canonical code change. Plan-set
 `2026-08-31-plan-set-vv-sv39-fetch-fault-livelock.md`. Previous focus (rvc -p-)
 in session\_log.md.
 
-## Test Status
-
 Run tests in SEPARATE Python processes (or `reset_pymtl3_test_state` fixture) —
 one shared process leaks state. Block tests need
 `PYTHONPATH="src/cpu/pyo3/pymtl3:src/cpu/pyo3/pymtl3/pyisa/out"`.
@@ -59,6 +64,14 @@ standard; `det=0` is `id()`-based/path-dependent (Trap #19).
 PYTHONHASHSEED=0`, `det` unset (=0), parallel `-j 8` on 16 cores. Cycle counts
 are only quoted where that sweep recorded them; the parallel runners printed
 wall-seconds then, and now also emit `cyc=<n>` per PASS line.
+
+**2026-09-02 CI 复测 (HEAD `277d631e1d` 之后,ADR0018+M1 合入后) — 3 项回归全修 + VERIFIED on canonical (STAGED, 未 commit):**
+- **rv64ua-p-\* (19):** 19/19 PASS — **lrsc FIXED** (was TIMEOUT@60K, now PASS @51346 cyc)。P1(bpred/gshare)。
+- **`-v-` 系统性 exit=841:** FIXED — P2 within-line fetch-fault surfacing (per_thread_fetch_cl.py)。
+  VERIFIED: rv64ua-v-lrsc PASS(136162)、rv64uf-v-fadd PASS(110284)、rv64uc-v-rvc PASS(113454)。
+- **FrontEnd 块测试:** FIXED — P3 stale-test (test-only), 72 passed / 0 failed。
+- 回归: rv64ui-p-add/sw PASS (零回归)。
+- 行数 2026-08-31 表为上一状态;本会话新增验证如上。
 
 | Suite                       | Result (2026-08-31) | Prev. | Notes                                                                                                                                                                                                                                        |
 | --------------------------- | ------------------- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -303,4 +316,3 @@ fix is verified+merged.
   `.github/actions/pyo3-env/action.yaml`.
   **Note:** `run_all_vv_80000.sh` and `.github/actions/` are still untracked —
   they must be committed before CI can run the `-v-` job.
-

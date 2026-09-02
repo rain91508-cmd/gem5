@@ -132,6 +132,12 @@ def make_frontend(**kwargs):
     fe._pending_decode_to_rename_count = 0
     fe._pending_last_icache_req = None
     fe._pending_last_decode_to_rename_req = None
+    # ADR0017/0018 dual-request interface (demand + FTQ-peek): per-thread
+    # fetch issues the DEMAND request for its current line FIRST, then (on
+    # later cycles) FTQ-peek prefetch requests for NEXT-FT lines.  Track the
+    # demand request separately so tests can drive the response for the line
+    # fetch actually extracts from, instead of the last-issued (peek) request.
+    fe._pending_demand_icache_req = None
 
     # CallerIfcCL.method is a MethodPort; .method.method is the actual callable
     # (None when the CallerIfcCL is not wired to a CalleeIfcCL partner).
@@ -141,6 +147,19 @@ def make_frontend(**kwargs):
     def _icache_spy(req):
         fe._pending_icache_req_count += 1
         fe._pending_last_icache_req = req
+        # Capture the DEMAND request: the request whose vaddr equals the
+        # fetch's current (aligned) line.  The FTQ-peek prefetch requests
+        # for NEXT-FT lines carry vaddrs ahead of the current line, so they
+        # never match and must not overwrite the demand.  Guarded so an
+        # unwired/incomplete fetch model cannot crash the spy.
+        try:
+            pt = fe.fetch._cfg_per_thread[req.icache_req_tid]
+            blk = fe.fetch._cfg_cache_blk_size
+            demand_line = pt.get_pc() & ~(blk - 1)
+        except Exception:
+            demand_line = None
+        if demand_line is not None and req.icache_req_vaddr == demand_line:
+            fe._pending_demand_icache_req = req
         if _orig_icache_callable is not None:
             return _orig_icache_callable(req)
 

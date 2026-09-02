@@ -88,6 +88,24 @@ class _AttrDict(dict):
         self[name] = value
 
 
+def _last2byte_key(pc, inst_size):
+    """ADR0018 last-2-byte training key: I = (pc + inst_size - 1) & ~1.
+
+    inst_size: accepts BOTH the BTB 0/1 convention (1 = 32-bit/4 bytes,
+    0 = 16-bit/2 bytes) AND the raw byte size (4 or 2).  The gshare
+    direction predictor is indexed/trained at this key (P1 mechanism #2);
+    predict-time (BAC scan, BTB install/lookup, end_pc/exit detection) stays
+    at the branch start.
+    """
+    if inst_size == 1:
+        sz = 4
+    elif inst_size == 0:
+        sz = 2
+    else:
+        sz = inst_size  # raw byte size
+    return (pc + sz - 1) & ~1
+
+
 def _make_hist_entry():
     """Factory for a default PredictorHistory entry.
 
@@ -519,6 +537,18 @@ class BPredUnitCL(Component):
         s.cpred_checkpoint_empty_req = CallerIfcCL(Type=None)
         s.cpred_checkpoint_empty_req //= s.cpred.checkpoint_empty_req
 
+        # P1 mechanism: gshare direction-counter + checkpoint-GHR reads for
+        # the BTB-install gating decision (do not install a predominantly
+        # not-taken branch).
+        s.cpred_counter_at = CallerIfcCL(Type=None)
+        s.cpred_counter_at //= s.cpred.counter_at
+
+        s.cpred_chkpt_ghr = CallerIfcCL(Type=None)
+        s.cpred_chkpt_ghr //= s.cpred.chkpt_ghr_at
+
+        s.cpred_curr_ghr = CallerIfcCL(Type=None)
+        s.cpred_curr_ghr //= s.cpred.curr_ghr
+
         s.ipred_lookup_req = CallerIfcCL(Type=IPredLookupReq)
         s.ipred_lookup_req //= s.ipred.lookup_req
 
@@ -849,10 +879,16 @@ class BPredUnitCL(Component):
         is_uncond = btb_resp.btb_access_is_uncond
         btb_inst_size = btb_resp.btb_access_inst_size
 
-        # Step 2: Conditional predictor lookup (parallel)
+        # Step 2: Conditional predictor lookup (parallel).
+        # P1 mechanism #2 (ADR0018): the direction predictor is keyed on the
+        # branch's last-2-byte address I = (pc + inst_size - 1) & ~1, for BOTH
+        # lookup here and training (see _do_update_step / _do_squash).  The
+        # predict-time PC (btb_access at the branch start) is unchanged; only
+        # the gshare index key uses I.  On a BTB hit btb_inst_size is the true
+        # width; the composed CPU only reaches _predict on a BTB hit.
         cpred_req = CPredLookupReq(
             cPred_lookup_req_valid=True,
-            cPred_lookup_pc=pc,
+            cPred_lookup_pc=_last2byte_key(pc, btb_inst_size),
             cPred_lookup_tid=tid,
         )
         cpred_resp = s.cpred_lookup_req(cpred_req)
@@ -1182,14 +1218,36 @@ class BPredUnitCL(Component):
         # BTB-hit predict allocated that checkpoint) may fire it; inherited
         # idxs must NOT double-release (each row freed exactly once: by its
         # allocating branch's commit or by squash truncation).
+        # P1 mechanism #2: cPred is trained at the branch's last-2-byte key.
+        _train_pc = _last2byte_key(entry["pc"], entry.get("inst_size", 1))
+        # P1 mechanism #1 (train half): a BTB-miss PLACEHOLDER (condBbIdx=-1,
+        # condOwnAlloc=False) must still train the direction counter at commit
+        # — otherwise the counter never records the observed direction and a
+        # never-installed branch can never be admitted (spec §3.5.3 amendment,
+        # commit-walk half: train with the current GHR, no checkpoint release).
+        # update_ghr stays False for mispredicted entries (the corrective
+        # squash already replayed the correct direction into the GHR).
         if entry["condBbIdx"] >= 0 and entry.get("condOwnAlloc", True):
             s.cpred_train_req(
                 CPredTrainReq(
                     cPred_train_valid=True,
-                    cPred_train_pc=entry["pc"],
+                    cPred_train_pc=_train_pc,
                     cPred_train_tid=tid,
                     cPred_train_taken=entry["actuallyTaken"],
                     cPred_train_bb_idx=entry["condBbIdx"],
+                    cPred_train_squashed=False,
+                    cPred_train_target=entry["target"],
+                    cPred_train_update_ghr=not entry["mispredict"],
+                )
+            )
+        elif entry["condBbIdx"] < 0:
+            s.cpred_train_req(
+                CPredTrainReq(
+                    cPred_train_valid=True,
+                    cPred_train_pc=_train_pc,
+                    cPred_train_tid=tid,
+                    cPred_train_taken=entry["actuallyTaken"],
+                    cPred_train_bb_idx=-1,
                     cPred_train_squashed=False,
                     cPred_train_target=entry["target"],
                     cPred_train_update_ghr=not entry["mispredict"],
@@ -1228,7 +1286,13 @@ class BPredUnitCL(Component):
         # BTB update (if actually taken and not updateBTBAtSquash)
         # Spec Section 2.11: Skip BTB update for returns when
         # !requiresBTBHit, and for indirects when ipred is available
-        if entry["actuallyTaken"] and not s.cfg_update_btb_at_squash:
+        # P1 mechanism #1: also gate on observed direction (do not install a
+        # predominantly-not-taken branch).
+        if (
+            entry["actuallyTaken"]
+            and not s.cfg_update_btb_at_squash
+            and s._btb_install_allowed(entry, tid)
+        ):
             skip_btb_update = False
             if (
                 not s.cfg_requires_btb_hit
@@ -1436,18 +1500,26 @@ class BPredUnitCL(Component):
             entry["pc"] = req.bpu_squash_pc
 
             # cPred train with squash=True
-            if entry["condBbIdx"] >= 0:
-                s.cpred_train_req(
-                    CPredTrainReq(
-                        cPred_train_valid=True,
-                        cPred_train_pc=entry["pc"],
-                        cPred_train_tid=tid,
-                        cPred_train_taken=req.bpu_squash_taken,
-                        cPred_train_bb_idx=entry["condBbIdx"],
-                        cPred_train_squashed=True,
-                        cPred_train_target=req.bpu_squash_target,
-                    )
+            # P1 mechanism #2: keyed on the branch's last-2-byte address.
+            _train_pc = _last2byte_key(entry["pc"], req.bpu_squash_inst_size)
+            # P1 mechanism #1 (train half): a BTB-miss PLACEHOLDER (condBbIdx
+            # = -1) must STILL fire the squashed cPred train — the spec §3.5.3
+            # amendment trains the direction counter for an invalid checkpoint,
+            # so the counter records the observed direction and a
+            # predominantly-taken branch can be admitted to the BTB (and a
+            # predominantly-not-taken one stays out).  Before, condBbIdx=-1
+            # gated this train OFF entirely (the P1 root cause).
+            s.cpred_train_req(
+                CPredTrainReq(
+                    cPred_train_valid=True,
+                    cPred_train_pc=_train_pc,
+                    cPred_train_tid=tid,
+                    cPred_train_taken=req.bpu_squash_taken,
+                    cPred_train_bb_idx=entry["condBbIdx"],
+                    cPred_train_squashed=True,
+                    cPred_train_target=req.bpu_squash_target,
                 )
+            )
 
             # iPred correct — P3: only for the entry that allocated its OWN
             # iPred checkpoint; an inherited idx is a shared row owned by an
@@ -1486,7 +1558,17 @@ class BPredUnitCL(Component):
             entry["uncond"] = req.bpu_squash_is_uncond
 
             # BTB update at corrective squash (Spec 2.5.2 step 7)
-            if req.bpu_squash_taken and s.cfg_update_btb_at_squash:
+            # P1 mechanism #1 (install half): do NOT install a predominantly
+            # NOT-taken branch.  The observed direction is the gshare counter
+            # at the branch's last-2-byte key: install only when it predicts
+            # taken (counter >= 2).  Unconditional branches are always taken
+            # and are installed unconditionally.
+            _install_ok = s._btb_install_allowed(entry, tid)
+            if (
+                req.bpu_squash_taken
+                and s.cfg_update_btb_at_squash
+                and _install_ok
+            ):
                 s.btb_update_req(
                     BTBUpdateReq(
                         btb_update_valid=True,
@@ -1510,6 +1592,39 @@ class BPredUnitCL(Component):
                         btb_update_inst_size=req.bpu_squash_inst_size,
                     )
                 )
+
+    def _btb_install_allowed(s, entry, tid):
+        """P1 mechanism #1: the BTB install decision must account for the
+        branch's OBSERVED direction — do NOT install a predominantly
+        NOT-taken branch (e.g. the SC-success check at 0x208), so it stays
+        invisible to the cpred and its correct not-taken 0-shift never enters
+        the shared BHR.
+
+        Unconditional branches are always taken → always installed.
+        Conditional branches: install only when the gshare direction counter
+        (at the branch's last-2-byte key, against the GHR the training uses —
+        the entry's own checkpoint snapshot if valid, else the current GHR)
+        predicts TAKEN (>= 2).  A BTB-miss placeholder is trained via the
+        §3.5.3 amendment (see _do_squash), so a genuinely always-taken branch
+        admits itself after its counter saturates; a mostly-not-taken one
+        never does.
+        """
+        if entry.get("uncond", False) or entry.get("call", False):
+            return True
+        br_type = entry.get("type", BranchType.NoBranch)
+        if br_type in (
+            BranchType.Return,
+            BranchType.CallIndirect,
+            BranchType.IndirectCond,
+            BranchType.IndirectUncond,
+            BranchType.DirectUncond,
+        ):
+            return True
+        _inst_size = entry.get("inst_size", 1)
+        _ghr = s.cpred_chkpt_ghr(tid, entry.get("condBbIdx", -1))
+        if _ghr is None:
+            _ghr = s.cpred_curr_ghr(tid)
+        return s.cpred_counter_at(entry["pc"], _inst_size, _ghr) >= 2
 
     def _do_placeholder_alloc(s, req, anchor_entry):
         """BPredUnit Block Spec Section 3.6: Placeholder allocation.
@@ -1591,7 +1706,21 @@ class BPredUnitCL(Component):
         # branch on the next fetch, redirecting to the fail label on a
         # wrong-path storm.  The taken branches are trained by the corrective
         # squash (Part B) and the commit-time walk.
+        # P1 mechanism #1 (install half): additionally, do NOT install a
+        # predominantly-not-taken branch (observed direction = gshare counter).
         if req.bpu_squash_taken and s.cfg_update_btb_at_squash:
+            _ph_entry = {
+                "pc": req.bpu_squash_pc,
+                "inst_size": req.bpu_squash_inst_size,
+                "type": req.bpu_squash_branch_type,
+                "uncond": req.bpu_squash_is_uncond,
+                "call": req.bpu_squash_is_call,
+                "condBbIdx": placeholder_data.get("condBbIdx", -1),
+            }
+            _install_ok = s._btb_install_allowed(_ph_entry, tid)
+        else:
+            _install_ok = False
+        if req.bpu_squash_taken and s.cfg_update_btb_at_squash and _install_ok:
             s.btb_update_req(
                 BTBUpdateReq(
                     btb_update_valid=True,

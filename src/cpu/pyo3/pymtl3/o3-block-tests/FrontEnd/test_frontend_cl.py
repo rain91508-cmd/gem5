@@ -2262,11 +2262,14 @@ class TestInternalInterfaces:
         #   Issues icache_req for PC=0
         _tick_frontend(fe, tick_req=make_tick_req())
 
-        # Get the txn_id from the issued icache request
+        # Get the txn_id from the issued DEMAND icache request
+        # (ADR0017/0018 dual-request interface: the per-thread fetch also
+        # issues FTQ-peek prefetch requests for NEXT-FT lines after the
+        # demand; drive the response for the current-line demand txn).
         assert (
-            fe._pending_last_icache_req is not None
-        ), "Expected icache_req to be issued"
-        icache_req = fe._pending_last_icache_req
+            fe._pending_demand_icache_req is not None
+        ), "Expected a DEMAND icache_req to be issued"
+        icache_req = fe._pending_demand_icache_req
         txn_id = icache_req.icache_req_txn_id
 
         # Cycle 4: Provide I-cache response with 8 NOPs (fills 32 bytes)
@@ -2338,8 +2341,14 @@ class TestInternalInterfaces:
         self._activate_all_blocks(fe)
 
         # Cycle 3: Per-thread fetch issues icache_req
+        # Use the DEMAND (current-line) request, not the last-issued one:
+        # the FTQ-peek prefetch requests for NEXT-FT lines follow the demand
+        # (ADR0017/0018 dual-request interface).
         _tick_frontend(fe, tick_req=make_tick_req())
-        icache_req = fe._pending_last_icache_req
+        assert (
+            fe._pending_demand_icache_req is not None
+        ), "Expected a DEMAND icache_req to be issued"
+        icache_req = fe._pending_demand_icache_req
         txn_id = icache_req.icache_req_txn_id
 
         # Cycle 4: Provide icache response with 8 NOPs
@@ -2404,8 +2413,14 @@ class TestInternalInterfaces:
         self._activate_all_blocks(fe)
 
         # Cycle 3: Issue icache_req
+        # Use the DEMAND (current-line) request, not the last-issued one:
+        # the FTQ-peek prefetch requests for NEXT-FT lines follow the demand
+        # (ADR0017/0018 dual-request interface).
         _tick_frontend(fe, tick_req=make_tick_req())
-        icache_req = fe._pending_last_icache_req
+        assert (
+            fe._pending_demand_icache_req is not None
+        ), "Expected a DEMAND icache_req to be issued"
+        icache_req = fe._pending_demand_icache_req
         txn_id = icache_req.icache_req_txn_id
 
         # Cycle 4: Provide icache response with 8 NOPs

@@ -1096,6 +1096,24 @@ class PerThreadFetchCL(Component):
                 break
             hw = (s._pending_fetch_buf[active] >> (byte_off * 8)) & 0xFFFF
             inst_size = 2 if (hw & 0x3) != 0x3 else 4
+
+            # P2 (within-line fetch-fault surfacing, Fetch_Block_Spec §3.9):
+            # the ACTIVE fetch line carries a translation fault (ADR0018
+            # line attribution).  Surface it on the FIRST instruction fetched
+            # from this line, then stop the fetch loop for the line — one
+            # fault DynInst per faulted-line encounter, NOT one per
+            # instruction.  fault_addr (mtval) is the line VA
+            # (_pending_fetch_buf_fault_addr[active]) so handle_fault maps the
+            # right page.  ADR0018's straddle-surfacing (_merge_fault below)
+            # is kept for the mapped-line-last-instruction case.
+            _f = s._surface_faulted_line(current_pc, inst_size, active)
+            if _f:
+                if _f == "surfaced":
+                    insts_fetched += 1
+                    s._pending_resp.pt_activity = True
+                    s._pending_status = FetchStatus.TrapPending
+                break
+
             remaining = s._cfg_cache_blk_size - byte_off
 
             # Line boundary handling: prepare merge if near end of line
@@ -1110,6 +1128,17 @@ class PerThreadFetchCL(Component):
                 byte_off = current_pc - s._pending_fetch_buf_pc[active]
                 hw = (s._pending_fetch_buf[active] >> (byte_off * 8)) & 0xFFFF
                 inst_size = 2 if (hw & 0x3) != 0x3 else 4
+                # P2: _prepare_merge() may have swapped us INTO a faulted next
+                # line (the mapped line's last instruction ended exactly at
+                # the boundary — no straddle).  Surface that line's fault on
+                # its first instruction, like the within-line site above.
+                _f = s._surface_faulted_line(current_pc, inst_size, active)
+                if _f:
+                    if _f == "surfaced":
+                        insts_fetched += 1
+                        s._pending_resp.pt_activity = True
+                        s._pending_status = FetchStatus.TrapPending
+                    break
             elif inst_size == 4 and remaining < 4:
                 # A 32-bit instruction can span a 64-byte cache line (e.g.
                 # when a 16-bit RVC instruction leaves it at byte offset 62).
@@ -1718,6 +1747,89 @@ class PerThreadFetchCL(Component):
         return inst
 
     # ==================================================================
+    # _surface_faulted_line() --- P2 within-line fetch-fault surfacing
+    # ==================================================================
+
+    def _surface_faulted_line(s, current_pc, inst_size, active):
+        """P2: surface the ACTIVE fetch line's translation fault (§3.9).
+
+        ADR0018 attributes a translation fault to a cache LINE and surfaces it
+        only when an instruction STRADDLES into the faulted line (the merge
+        path).  The normal -v- demand-paging case — fetch lands INSIDE a
+        faulted line — was dropped, so the zero-filled line decoded as
+        machInst=0 (pyisa unknown) and raised mcause 2 (illegal) instead of
+        mcause 12 (instruction page fault).  This helper restores the
+        within-line surfacing: emit the fault on the FIRST instruction fetched
+        from this line, then stop the fetch loop for the line (one fault
+        DynInst per faulted-line encounter, NOT one per instruction).
+
+        When the fetch queue is full or a micro-op sequence is in progress
+        (delayedCommit), the fault is parked in the §3.9 deferral registers
+        (_pending_fault_pending_*) and emitted by the deferred-fault check at
+        the top of _fetch() once the queue drains / delayedCommit clears.
+
+        Reads from _next_* for same-cycle visibility (the fetch loop writes
+        only to _next_*); writes only to _next_*.
+
+        Args:
+            current_pc: PC of the first instruction fetched from this line.
+            inst_size:  Instruction size already computed for current_pc.
+            active:     The active fetch-buffer index holding the line.
+
+        Returns:
+            None       -- active line carries no fault; normal extraction.
+            "surfaced" -- fault DynInst built; caller increments
+                          insts_fetched, sets pt_activity / TrapPending,
+                          and breaks the fetch loop for this line.
+            "deferred" -- fault parked in _pending_fault_pending_*; caller
+                          breaks the fetch loop without building an inst.
+        """
+        if s._pending_fetch_buf_fault[active] == 0:
+            return None
+        if (
+            s._pending_fetch_queue_count >= s._cfg_fetch_queue_size
+            or s._pending_delayed_commit
+        ):
+            # §3.9 deferral: full fetch queue (no room for the fault NOP) or
+            # micro-op sequence in progress — the fault must wait.  The
+            # deferred-fault check at the top of _fetch() emits it once the
+            # conditions clear.  The faulted line is dropped here too (see the
+            # surfaced path below) so fetch does not re-consume it while the
+            # fault is parked.
+            s._pending_fault_pending_valid = True
+            s._pending_fault_pending_data = s._pending_fetch_buf_fault[active]
+            s._pending_fault_pending_data_addr = (
+                s._pending_fetch_buf_fault_addr[active]
+            )
+            s._pending_fetch_buf_valid = [False, False]
+            s._pending_fetch_buf_fault = [0, 0]
+            s._pending_fetch_buf_fault_addr = [0, 0]
+            s._pending_fetch_buf_merge_valid = False
+            return "deferred"
+        s.build_inst(
+            pc=current_pc,
+            next_pc=current_pc + inst_size,
+            fault=s._pending_fetch_buf_fault[active],
+            fault_addr=s._pending_fetch_buf_fault_addr[active],
+            ftq_is_branch=s._pending_ftq_is_branch,
+            ftq_predicted_taken=s._pending_ftq_predicted_taken,
+            ftq_pred_target=s._pending_ftq_pred_target,
+            ftq_bb_idx=s._pending_ftq_bb_idx,
+            ftq_end_pc=s._pending_ftq_end_pc,
+            inst_size=inst_size,
+        )
+        # Pre-ADR0018 semantics: a faulted line is never kept in the fetch
+        # buffer — the fault NOP carries it, and the line is dropped so the
+        # next fetch RE-REQUESTS it (getting a fresh MMU result).  Keeping the
+        # faulted line would let fetch re-consume it after the trap handler
+        # maps the page and srets, re-surfacing the stale fault forever.
+        s._pending_fetch_buf_valid = [False, False]
+        s._pending_fetch_buf_fault = [0, 0]
+        s._pending_fetch_buf_fault_addr = [0, 0]
+        s._pending_fetch_buf_merge_valid = False
+        return "surfaced"
+
+    # ==================================================================
     # _prepare_merge() --- Line boundary handling
     # ==================================================================
 
@@ -1932,9 +2044,9 @@ class PerThreadFetchCL(Component):
         s._pending_fetch_buf_fault[shadow] = s._pending_icache_buf_fault[
             head_idx
         ]
-        s._pending_fetch_buf_fault_addr[shadow] = s._pending_icache_buf_fault_addr[
-            head_idx
-        ]
+        s._pending_fetch_buf_fault_addr[shadow] = (
+            s._pending_icache_buf_fault_addr[head_idx]
+        )
         s._pending_fetch_buf_valid[shadow] = True
 
         # Advance head
