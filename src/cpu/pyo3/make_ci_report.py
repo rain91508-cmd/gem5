@@ -3,9 +3,10 @@
 
 Every runner writes one line per test, plus an optional `# suite=` header:
 
-    rv64ui-p-add                   PASS (12s) cyc=1234
-    rv64uc-p-rvc                   FAIL (10s): RESULT ... exit=1343 cycles=1319
-    rv64uc-v-rvc                   TIMEOUT (1035s)
+    rv64ui-p-add                   PASS (12s) cyc=1234 perm=998271341
+    rv64uc-p-rvc                   FAIL (10s): RESULT ... exit=1343 cycles=1319 perm=...
+    rv64uc-v-rvc                   TIMEOUT (1035s) perm=...
+    rv64uc-v-rvc                   TIMEOUT-ERR (1800s) perm=...   # WALL-kill, not a cycle-cap deadlock
     hypervisor-p-2-stage_translation MISSING
 
 Point this at a directory of such files (one per job/shard) and it merges them
@@ -36,7 +37,9 @@ LINE = re.compile(
     r"(?P<status>TIMEOUT-ERR|TIMEOUT|PASS|FAIL|ERROR|MISSING)\b"
     r"(?P<rest>.*)$"
 )
-HEADER = re.compile(r"^#\s*(?P<key>suite|shard|tests)\s*=\s*(?P<val>.*?)\s*$")
+HEADER = re.compile(
+    r"^#\s*(?P<key>suite|shard|tests|base_seed)\s*=\s*(?P<val>.*?)\s*$"
+)
 STATUSES = ("PASS", "FAIL", "TIMEOUT", "TIMEOUT-ERR", "ERROR", "MISSING")
 
 
@@ -77,8 +80,10 @@ def parse_file(path):
                 continue
             rest = m.group("rest")
             perf = perf_to_map(rest)
-            # Drop the trailing `perf=` token so it never leaks into detail.
-            rest_clean = re.sub(r"\s*perf=\S+", "", rest)
+            # Drop the trailing `perf=`/`perm=` tokens so they never leak into
+            # detail. \bperm= (not bare perm=) so the model's `itlb_resp_perm=`
+            # signal token is not stripped/matched.
+            rest_clean = re.sub(r"\s*\b(?:perf|perm)=\S+", "", rest)
             rows.append(
                 {
                     "test": m.group("name"),
@@ -89,6 +94,7 @@ def parse_file(path):
                     "cycles": grab(r"cyc=(\d+)", rest)
                     or grab(r"cycles=(\d+)", rest),
                     "exit": grab(r"exit=(-?\d+)", rest),
+                    "perm": grab(r"\bperm=(\d+)", rest),
                     "detail": clean_isa_detail(rest_clean),
                     "perf": perf,
                 }
@@ -98,7 +104,7 @@ def parse_file(path):
 
 ISA_BOILERPLATE = re.compile(
     r"^\s*(?:\(\d+s\)\s*:?)?\s*RESULT\s+\S+"
-    r"(?:\s+seed=\S+\s+hashseed=\S+\s+det=\S+)?\s*"
+    r"(?:\s+(?:seed|hashseed|det|perm)=\S+)*\s*"
 )
 
 
@@ -154,6 +160,7 @@ def parse_junit(path):
                 "wall_s": wall,
                 "cycles": "",
                 "exit": "",
+                "perm": "",
                 "detail": detail.strip().replace("\n", " ")[:400],
                 "perf": None,
             }
@@ -198,6 +205,7 @@ def build_markdown(rows, meta, appendix=True):
             ["Run", meta["run_link"]],
             ["Commit", meta["commit"]],
             ["Triggered by", meta["actor"]],
+            ["Base seed", meta["base_seed"]],
             ["Generated", meta["generated"]],
         ],
     )
@@ -215,7 +223,7 @@ def build_markdown(rows, meta, appendix=True):
                 shard,
                 c["PASS"],
                 c["FAIL"],
-                c["TIMEOUT"],
+                f"{c['TIMEOUT']}+{c['TIMEOUT-ERR']}",
                 c["ERROR"],
                 c["MISSING"],
                 c["TOTAL"],
@@ -228,7 +236,7 @@ def build_markdown(rows, meta, appendix=True):
             "",
             total["PASS"],
             total["FAIL"],
-            total["TIMEOUT"],
+            f"{total['TIMEOUT']}+{total['TIMEOUT-ERR']}",
             total["ERROR"],
             total["MISSING"],
             total["TOTAL"],
@@ -256,7 +264,16 @@ def build_markdown(rows, meta, appendix=True):
         L.append("None.")
     else:
         L += md_table(
-            ["Test", "Suite", "Status", "exit", "cycles", "wall", "detail"],
+            [
+                "Test",
+                "Suite",
+                "Status",
+                "exit",
+                "cycles",
+                "wall",
+                "perm",
+                "detail",
+            ],
             [
                 [
                     f"`{r['test']}`",
@@ -265,6 +282,7 @@ def build_markdown(rows, meta, appendix=True):
                     r["exit"] or "-",
                     r["cycles"] or "-",
                     f"{r['wall_s']}s" if r["wall_s"] else "-",
+                    r["perm"] or "-",
                     (
                         (r["detail"][:120] + "...")
                         if len(r["detail"]) > 120
@@ -321,6 +339,7 @@ def build_tsv(rows):
         "exit",
         "cycles",
         "wall_s",
+        "perm",
         "detail",
     ]
     return (
@@ -486,6 +505,9 @@ def main():
     run_id = os.environ.get("GITHUB_RUN_ID", "-")
     repo = os.environ.get("GITHUB_REPOSITORY", "-")
     server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+    # base_seed: from the per-file `# base_seed=` headers (union across suites),
+    # falling back to the report job's own env when no header was present.
+    _file_bases = sorted({m["base_seed"] for m in metas if m.get("base_seed")})
     meta = {
         "run_link": (
             f"[{repo}#{run_id}]({server}/{repo}/actions/runs/{run_id})"
@@ -495,6 +517,9 @@ def main():
         "commit": f"`{os.environ.get('GITHUB_SHA', '-')[:10]}` "
         f"({os.environ.get('GITHUB_REF_NAME', '-')})",
         "actor": os.environ.get("GITHUB_ACTOR", "-"),
+        "base_seed": ", ".join(_file_bases)
+        or os.environ.get("PYO3_BASE_SEED")
+        or "-",
         "generated": datetime.datetime.now(datetime.timezone.utc).strftime(
             "%Y-%m-%d %H:%M UTC"
         ),
@@ -539,6 +564,7 @@ def main():
                 f"exit={r['exit']}" if r["exit"] else "",
                 f"cycles={r['cycles']}" if r["cycles"] else "",
                 f"wall={r['wall_s']}s" if r["wall_s"] else "",
+                f"perm={r['perm']}" if r["perm"] else "",
             ]
             print(
                 f"::error title=pyo3 {r['status']} ({r['suite']}),"

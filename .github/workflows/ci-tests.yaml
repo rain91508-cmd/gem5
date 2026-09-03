@@ -14,6 +14,12 @@ concurrency:
     group: ${{ github.workflow }}-${{ github.ref || github.run_id }}
     cancel-in-progress: true
 
+# Per-run schedule-permutation base seed. run_id changes on every run AND on
+# every re-run, so each CI pass explores fresh update-block orderings while every
+# per-test perm stays reproducible from the recorded `perm=` in the report.
+env:
+    PYO3_BASE_SEED: ${{ github.run_id }}
+
 jobs:
     pre-commit:
     # runs on github hosted runner

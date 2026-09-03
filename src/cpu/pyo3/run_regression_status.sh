@@ -48,6 +48,21 @@ VV_CYCLES=60000       # rv64uzfp/-v- style long loops (used if any appear)
 export PYMTL3_SEED=0
 export PYTHONHASHSEED=0
 
+# Per-run base seed for the schedule-permutation seed: CI injects
+# PYO3_BASE_SEED=${{ github.run_id }}; local runs vary by wall-clock so
+# consecutive local runs explore different schedules. PYO3_SCHED_PERM=0
+# disables the per-test permutation (det-only, the kill switch).
+BASE_SEED="${PYO3_BASE_SEED:-$(date +%s)}"
+perm_seed() {
+  # perm = pure function of (BASE_SEED, test name): parallel-safe (no shared
+  # counter / $RANDOM), shard-invariant, and re-runnable via
+  # PYMTL3_SCHED_PERM_SEED=<perm> to reproduce a given test's schedule.
+  local n="$1" crc
+  crc=$(printf '%s' "$n" | cksum | cut -d' ' -f1)
+  printf '%s\n' $(( (BASE_SEED * 1000003 + crc + ${#n}) % 1000000007 ))
+}
+
+
 # Discover every *-p-* ELF in the isa dir (excludes dump/dis/unstripped).
 mapfile -t TESTS < <(
   ls "$ISA_DIR" | grep -E '(^|-)p-' | \
@@ -83,13 +98,24 @@ run_one() {
     rv64uzfp-p-*)     cap="$VV_CYCLES" ;;
     rv64uz-p-f*)      cap="$VV_CYCLES" ;;
   esac
-  local t0 t1 el out rc cyc res perf ext
+  local t0 t1 el out rc cyc res perf ext ptok perm permargs
   t0=$(date +%s)
+  # Per-test schedule-permutation seed (det=1 always). PYO3_SCHED_PERM=0
+  # disables the permutation (det-only). The recorded perm reproduces this
+  # test's schedule via PYMTL3_SCHED_PERM_SEED=<perm>.
+  perm=""
+  permargs=(PYMTL3_DETERMINISTIC_SCHED=1)
+  if [ "${PYO3_SCHED_PERM:-1}" != "0" ]; then
+    perm="$(perm_seed "$name")"
+    permargs+=("PYMTL3_SCHED_PERM_SEED=$perm")
+  fi
+  ptok=""
+  [ -n "$perm" ] && ptok=" perm=$perm"
   # Capture the WHOLE worker stdout (not just the tail): the worker emits the
   # RESULT line last, preceded by a machine-readable `PERF <k=v,...>` group
   # line on a halted (PASS/FAIL) run. We reduce it to ONE atomic line per test
   # below, appending the perf keys as a `perf=` tail token.
-  out=$(timeout "$TIMEOUT" python3 "$WORKER" "$name" --max-cycles "$cap" 2>&1)
+  out=$(env "${permargs[@]}" timeout "$TIMEOUT" python3 "$WORKER" "$name" --max-cycles "$cap" 2>&1)
   rc=$?
   t1=$(date +%s); el=$((t1-t0))
   # Last RESULT / PERF lines (a mid-stream ERROR traceback is on stderr, so the
@@ -100,26 +126,28 @@ run_one() {
   if [ -n "$perf" ]; then ext=" perf=${perf#PERF }"; fi
   cyc=$(printf '%s\n' "$res" | grep -oE "cycles=[0-9]+" | cut -d= -f2)
   if [ "$rc" -eq 124 ]; then
-    printf "%-30s TIMEOUT-ERR (%ds)\n" "$name" "$el"
+    printf "%-30s TIMEOUT-ERR (%ds)%s\n" "$name" "$el" "$ptok"
   elif printf '%s\n' "$res" | grep -q "status=PASS"; then
-    printf "%-30s PASS (%ds) cyc=%s%s\n" "$name" "$el" "$cyc" "$ext"
+    printf "%-30s PASS (%ds) cyc=%s%s%s\n" "$name" "$el" "$cyc" "$ptok" "$ext"
   elif printf '%s\n' "$res" | grep -q "status=TIMEOUT"; then
-    printf "%-30s TIMEOUT (%ds)\n" "$name" "$el"
+    printf "%-30s TIMEOUT (%ds)%s\n" "$name" "$el" "$ptok"
   elif printf '%s\n' "$res" | grep -q "status=ERROR"; then
-    printf "%-30s ERROR (%ds): %s\n" "$name" "$el" "$res"
+    printf "%-30s ERROR (%ds): %s%s\n" "$name" "$el" "$res" "$ptok"
   elif [ -n "$res" ]; then
-    printf "%-30s FAIL (%ds): %s%s\n" "$name" "$el" "$res" "$ext"
+    printf "%-30s FAIL (%ds): %s%s%s\n" "$name" "$el" "$res" "$ptok" "$ext"
   else
     # No RESULT (worker died / malformed): keep the raw output for the tail.
-    printf "%-30s FAIL (%ds): %s\n" "$name" "$el" "$out"
+    printf "%-30s FAIL (%ds): %s%s\n" "$name" "$el" "$out" "$ptok"
   fi
 }
 export -f run_one
+export -f perm_seed
 export WORKER ISA_DIR MAX_CYCLES TIMEOUT FENCE_I_CYCLES MA_DATA_CYCLES \
-       LRSC_CYCLES VV_CYCLES PYMTL3_SEED PYTHONHASHSEED PYO3_PYMTL3_COPY
+       LRSC_CYCLES VV_CYCLES PYMTL3_SEED PYTHONHASHSEED PYO3_PYMTL3_COPY \
+       BASE_SEED PYO3_SCHED_PERM
 
 echo "=== FULL STATUS.MD REGRESSION (canonical, PYMTL3_SEED=0 PYTHONHASHSEED=0, PYO3_PYMTL3_COPY=${PYO3_PYMTL3_COPY:-<unset/canonical>}) ==="
-echo "tests=$((${#TESTS[@]}+0)) timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES} jobs=${JOBS} shard=${PYO3_SHARD:-<none>}"
+echo "tests=$((${#TESTS[@]}+0)) timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES} jobs=${JOBS} shard=${PYO3_SHARD:-<none>} perm_base=${BASE_SEED} det=1"
 echo ""
 
 TMP_RESULTS="$(mktemp "$PYO3/.regression_results.XXXXXX")"
@@ -133,6 +161,7 @@ echo "=== SUMMARY ==="
 
 NPASS=$(grep -c "PASS (" "$TMP_RESULTS")
 NTIME=$(grep -cE "TIMEOUT(-ERR)? \(" "$TMP_RESULTS")
+NTE=$(grep -c "TIMEOUT-ERR (" "$TMP_RESULTS")
 NERR=$(grep -c "ERROR (" "$TMP_RESULTS")
 NMISS=$(grep -c "MISSING" "$TMP_RESULTS")
 NFAIL=$(( $((${#TESTS[@]}+0)) - NPASS - NTIME - NERR - NMISS ))
@@ -140,7 +169,7 @@ NFAIL=$(( $((${#TESTS[@]}+0)) - NPASS - NTIME - NERR - NMISS ))
 
 FAIL_LIST=$(grep -vE " PASS \(|MISSING" "$TMP_RESULTS" | awk '{printf "%s ", $1}')
 
-echo "PASS: $NPASS  FAIL: $NFAIL  TIMEOUT: $NTIME  ERROR: $NERR  MISSING: $NMISS  (total=$((${#TESTS[@]}+0)))"
+echo "PASS: $NPASS  FAIL: $NFAIL  TIMEOUT: $((NTIME-NTE)) cycle + $NTE wall (TIMEOUT-ERR)  ERROR: $NERR  MISSING: $NMISS  (total=$((${#TESTS[@]}+0)))"
 echo ""
 echo "FAIL/TIME/ERR: $FAIL_LIST"
 
@@ -153,6 +182,7 @@ persist_results() {
   {
     echo "# suite=${PYO3_SUITE_NAME:-p-}"
     echo "# shard=${PYO3_SHARD:-none}"
+    echo "# base_seed=${BASE_SEED}"
     cat "$TMP_RESULTS"
   } > "$PYO3_RESULTS_FILE"
   echo "results written to $PYO3_RESULTS_FILE"

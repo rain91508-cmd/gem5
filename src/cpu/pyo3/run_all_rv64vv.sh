@@ -79,16 +79,31 @@ done
 NPASS=0
 NFAIL=0
 NTIME=0
+NTE=0
 NERR=0
 NMISS=0
 PASS_LIST=()
 FAIL_LIST=()
 TIME_LIST=()
+WALL_LIST=()
 
 export PYMTL3_SEED=0
 export PYTHONHASHSEED=0
 
-echo "=== rv64*-v-* regression (deterministic, PYMTL3_SEED=0 PYTHONHASHSEED=0) ==="
+# Per-run base seed for the schedule-permutation seed: CI injects
+# PYO3_BASE_SEED=${{ github.run_id }}; local runs vary by wall-clock so
+# consecutive local runs explore different schedules. PYO3_SCHED_PERM=0
+# disables the per-test permutation (det-only, the kill switch).
+BASE_SEED="${PYO3_BASE_SEED:-$(date +%s)}"
+perm_seed() {
+  # perm = pure function of (BASE_SEED, test name): no shared state, and
+  # re-runnable via PYMTL3_SCHED_PERM_SEED=<perm> to reproduce the schedule.
+  local n="$1" crc
+  crc=$(printf '%s' "$n" | cksum | cut -d' ' -f1)
+  printf '%s\n' $(( (BASE_SEED * 1000003 + crc + ${#n}) % 1000000007 ))
+}
+
+echo "=== rv64*-v-* regression (PYMTL3_SEED=0 PYTHONHASHSEED=0, det=1, perm_base=${BASE_SEED}) ==="
 echo "timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES} (vv=${VV_CYCLES})"
 echo "tests: ${#TESTS[@]}"
 
@@ -100,29 +115,57 @@ for name in "${TESTS[@]}"; do
     continue
   fi
   cap="$VV_CYCLES"
+  # Per-test schedule-permutation seed (det=1 always). PYO3_SCHED_PERM=0
+  # disables the permutation (det-only). The recorded perm reproduces this
+  # test's schedule via PYMTL3_SCHED_PERM_SEED=<perm>.
+  perm=""
+  permargs=(PYMTL3_DETERMINISTIC_SCHED=1)
+  if [ "${PYO3_SCHED_PERM:-1}" != "0" ]; then
+    perm="$(perm_seed "$name")"
+    permargs+=("PYMTL3_SCHED_PERM_SEED=$perm")
+  fi
+  ptok=""
+  [ -n "$perm" ] && ptok=" perm=$perm"
   t0=$(date +%s)
-  out=$(timeout "$TIMEOUT" python3 "$WORKER" "$name" --max-cycles "$cap" 2>&1 | tail -1)
+  # Capture the WHOLE worker stdout (not just the tail): the worker emits the
+  # RESULT line last, preceded by a machine-readable `PERF <k=v,...>` group
+  # line on a halted (PASS/FAIL) run. A `tail -1` would grab the PERF line and
+  # misclassify every PASS as FAIL. Match the fixed runner
+  # (run_regression_status.sh / run_all_vv_80000.sh) pattern.
+  out=$(env "${permargs[@]}" timeout "$TIMEOUT" python3 "$WORKER" "$name" --max-cycles "$cap" 2>&1)
   rc=$?
   t1=$(date +%s)
   el=$((t1-t0))
+  # Last RESULT / PERF lines (a mid-stream ERROR traceback is on stderr, so the
+  # final RESULT is authoritative when present).
+  res=$(printf '%s\n' "$out" | grep '^RESULT ' | tail -1)
+  perf=$(printf '%s\n' "$out" | grep '^PERF ' | tail -1)
+  ext=""
+  if [ -n "$perf" ]; then ext=" perf=${perf#PERF }"; fi
   if [ "$rc" -eq 124 ]; then
-    printf "%-25s TIMEOUT (%ds)\n" "$name" "$el"
-    NTIME=$((NTIME+1))
-    TIME_LIST+=("$name")
-  elif echo "$out" | grep -q "status=PASS"; then
-    printf "%-25s PASS (%ds)\n" "$name" "$el"
+    # Wall-clock kill by `timeout` (CI contention), NOT a cycle-cap deadlock.
+    printf "%-25s TIMEOUT-ERR (%ds)%s\n" "$name" "$el" "$ptok"
+    NTE=$((NTE+1))
+    WALL_LIST+=("$name")
+  elif printf '%s\n' "$res" | grep -q "status=PASS"; then
+    printf "%-25s PASS (%ds)%s%s\n" "$name" "$el" "$ptok" "$ext"
     NPASS=$((NPASS+1))
     PASS_LIST+=("$name")
-  elif echo "$out" | grep -q "status=TIMEOUT"; then
-    printf "%-25s TIMEOUT (%ds)\n" "$name" "$el"
+  elif printf '%s\n' "$res" | grep -q "status=TIMEOUT"; then
+    printf "%-25s TIMEOUT (%ds)%s\n" "$name" "$el" "$ptok"
     NTIME=$((NTIME+1))
     TIME_LIST+=("$name")
-  elif echo "$out" | grep -q "status=ERROR"; then
-    printf "%-25s ERROR (%ds): %s\n" "$name" "$el" "$out"
+  elif printf '%s\n' "$res" | grep -q "status=ERROR"; then
+    printf "%-25s ERROR (%ds): %s%s\n" "$name" "$el" "$res" "$ptok"
     NERR=$((NERR+1))
     FAIL_LIST+=("$name (error)")
+  elif [ -n "$res" ]; then
+    printf "%-25s FAIL (%ds): %s%s%s\n" "$name" "$el" "$res" "$ptok" "$ext"
+    NFAIL=$((NFAIL+1))
+    FAIL_LIST+=("$name")
   else
-    printf "%-25s %s (%ds)\n" "$name" "$out" "$el"
+    # No RESULT (worker died / malformed): keep the raw output for the tail.
+    printf "%-25s FAIL (%ds): %s%s\n" "$name" "$el" "$out" "$ptok"
     NFAIL=$((NFAIL+1))
     FAIL_LIST+=("$name")
   fi
@@ -130,7 +173,9 @@ done
 
 echo ""
 echo "=== SUMMARY ==="
-echo "PASS: $NPASS  FAIL: $NFAIL  TIMEOUT: $NTIME  ERROR: $NERR  MISSING: $NMISS"
+echo "PASS: $NPASS  FAIL: $NFAIL  TIMEOUT: $NTIME cycle + $NTE wall (TIMEOUT-ERR)  ERROR: $NERR  MISSING: $NMISS"
 echo ""
 echo "FAIL: ${FAIL_LIST[*]}"
 echo "TIME: ${TIME_LIST[*]}"
+echo "WALL: ${WALL_LIST[*]}"
+exit $(( NFAIL + NTIME + NTE + NERR + NMISS > 0 ? 1 : 0 ))

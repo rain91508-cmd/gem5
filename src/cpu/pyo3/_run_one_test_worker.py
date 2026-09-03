@@ -4,7 +4,7 @@
 Runs a single rv64ui-p-* test to completion in its own process and prints one
 RESULT line, matching the format of tools/sched_bisect/pyo3_run_one.py:
 
-    RESULT <test> seed=<s> hashseed=<h> det=<d> exit=<code> cycles=<n> status=<...>
+    RESULT <test> seed=<s> hashseed=<h> det=<d> perm=<p> exit=<code> cycles=<n> status=<...>
 
 It honours PYO3_PYMTL3_COPY so the whole regression suite can run against an
 isolated copy of the model (see tools/make_pymtl3_copy.sh).
@@ -53,6 +53,7 @@ def main():
     seed = os.environ.get("PYMTL3_SEED", "42")
     hashseed = os.environ.get("PYTHONHASHSEED", "<unset>")
     det = os.environ.get("PYMTL3_DETERMINISTIC_SCHED", "")
+    perm = os.environ.get("PYMTL3_SCHED_PERM_SEED", "")
 
     elf = (
         args.test
@@ -106,7 +107,8 @@ def main():
 
     print(
         f"RESULT {os.path.basename(elf)} seed={seed} hashseed={hashseed} "
-        f"det={det or '0'} exit={exit_code} cycles={cycles} status={status}"
+        f"det={det or '0'} perm={perm or '0'} exit={exit_code} "
+        f"cycles={cycles} status={status}"
     )
 
     # Machine-readable perf-counter group line, emitted only on a halted
