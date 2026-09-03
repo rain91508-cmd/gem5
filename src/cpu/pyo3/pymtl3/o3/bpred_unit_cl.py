@@ -50,6 +50,7 @@ from .interfaces.bpu_squash_ifc import (
     BPUSquashResp,
 )
 from .interfaces.bpu_update_ifc import BPUUpdateReq
+from .interfaces.types import _u64
 from .ras_cl import RASCL
 from .storage_manager_cl import StorageManager
 from .tage_cl import TAGECL
@@ -151,6 +152,14 @@ def _make_hist_entry():
         # commit walk released it positionally); predict sets it explicitly.
         condOwnAlloc=True,
         indOwnAlloc=False,
+        # M1 (plan-set 2026-09-03 residual #2): set True on a type-1 corrective
+        # squash when the corrected conditional had NO predict-time cpred lookup
+        # (BTB-miss placeholder / ADR-0015 promote-in-place).  The corrective
+        # squash then owns the direction-counter update (gshare updates the
+        # counter on the squashed train); this marker persists so the commit-walk
+        # train skips the counter (<=1 counter update per occurrence).  Default
+        # False = the commit half owns the counter (a real BTB-hit conditional).
+        cpredSquashTrained=False,
         # Training data (needed by _do_update)
         pc=0,
         target=0,
@@ -1299,32 +1308,44 @@ class BPredUnitCL(Component):
         # commit-walk half: train with the current GHR, no checkpoint release).
         # update_ghr stays False for mispredicted entries (the corrective
         # squash already replayed the correct direction into the GHR).
+        #
+        # M2 (plan-set 2026-09-03 residual #2): the placeholder-with-INHERITED-
+        # idx case (condBbIdx >= 0 AND condOwnAlloc == False) was silently
+        # dropped by the old two-arm gate (which required condOwnAlloc for the
+        # bb_idx>=0 arm and condBbIdx<0 for the other).  With P3 record-all-idxs
+        # a placeholder INHERITS the anchor's live idx (condBbIdx>=0, own=False),
+        # so it fell into neither arm and its counter was never trained — the
+        # "P1 train half" the comment above promises.  Route it through the
+        # current-GHR, no-release train (bb_idx=-1) like the condBbIdx=-1 case.
+        #
+        # <=1 counter update per occurrence (M1 discipline): a conditional whose
+        # corrective squash ALREADY trained the counter (entry.cpredSquashTrained,
+        # i.e. it had no predict-time cpred lookup) skips the counter HERE — the
+        # gshare squashed train owns it.  A real BTB-hit conditional never sets
+        # that flag, so its counter is trained exactly once at commit.
+        _commit_no_lookup = entry.get("cpredSquashTrained", False)
         if entry["condBbIdx"] >= 0 and entry.get("condOwnAlloc", True):
-            s.cpred_train_req(
-                CPredTrainReq(
-                    cPred_train_valid=True,
-                    cPred_train_pc=_train_pc,
-                    cPred_train_tid=tid,
-                    cPred_train_taken=entry["actuallyTaken"],
-                    cPred_train_bb_idx=entry["condBbIdx"],
-                    cPred_train_squashed=False,
-                    cPred_train_target=entry["target"],
-                    cPred_train_update_ghr=not entry["mispredict"],
-                )
+            # Owns its cPred checkpoint row: train at the predict-time checkpoint
+            # GHR and release the row (gshare _train_req_method releases it).
+            _cpred_train_bb_idx = entry["condBbIdx"]
+        else:
+            # Placeholder: no owned checkpoint row to consume, so train at the
+            # current-GHR index with NO release (bb_idx=-1).  Covers both the
+            # condBbIdx=-1 case and the M2 inherited-idx (own=False) case.
+            _cpred_train_bb_idx = -1
+        s.cpred_train_req(
+            CPredTrainReq(
+                cPred_train_valid=True,
+                cPred_train_pc=_train_pc,
+                cPred_train_tid=tid,
+                cPred_train_taken=entry["actuallyTaken"],
+                cPred_train_bb_idx=_cpred_train_bb_idx,
+                cPred_train_squashed=False,
+                cPred_train_target=entry["target"],
+                cPred_train_update_ghr=not entry["mispredict"],
+                cPred_train_no_lookup=_commit_no_lookup,
             )
-        elif entry["condBbIdx"] < 0:
-            s.cpred_train_req(
-                CPredTrainReq(
-                    cPred_train_valid=True,
-                    cPred_train_pc=_train_pc,
-                    cPred_train_tid=tid,
-                    cPred_train_taken=entry["actuallyTaken"],
-                    cPred_train_bb_idx=-1,
-                    cPred_train_squashed=False,
-                    cPred_train_target=entry["target"],
-                    cPred_train_update_ghr=not entry["mispredict"],
-                )
-            )
+        )
 
         # Commit indirect predictor — P3 release-once: only the OWNING entry
         # (the branch that allocated its own iPred checkpoint) releases the
@@ -1582,6 +1603,14 @@ class BPredUnitCL(Component):
             entry["endBlocked"] = True
             entry["actuallyTaken"] = req.bpu_squash_taken
             entry["target"] = req.bpu_squash_target
+            # M1 (plan-set 2026-09-03 residual #2): capture the PREDICT-TIME
+            # owner pc before the ADR-0015 promote-in-place below overwrites
+            # entry["pc"].  If the squashing branch's pc differs from this row's
+            # predict-time owner, the squashing branch was never cpred-looked-up
+            # at predict time (promote-in-place of a foreign row).  Combined with
+            # the type-2 placeholder provenance (condOwnAlloc==False), this is the
+            # explicit "no predict-time lookup" identity carried to gshare.
+            _pred_owner_pc = entry["pc"]
             # ADR-0015 (b)/(c): PROMOTE-IN-PLACE — the type-1 corrective
             # overwrites the shared row's PC with the promoter branch's own
             # pc (the jal's pc on the decode-origin path, the taken cond's
@@ -1589,6 +1618,23 @@ class BPredUnitCL(Component):
             # the shared bb=0 row, so the jal can never leave its target in
             # a cond's row (the 0x2138→0x2160 poison).
             entry["pc"] = req.bpu_squash_pc
+
+            # M1: no-lookup identity from hist-row provenance.  A row whose
+            # cPred checkpoint was NOT allocated by its own predict (placeholder,
+            # condOwnAlloc==False), OR a row promoted in-place by a branch whose
+            # pc != its predict-time owner, had no predict-time cpred lookup.
+            # Both are _u64-masked so the CL's unsigned PC representation matches
+            # the squash request's, and a real BTB-hit conditional's own squash
+            # (same pc, own row) is never mis-classified as no-lookup.
+            _cond_own = entry.get("condOwnAlloc", True)
+            _cpred_no_lookup = (not _cond_own) or (
+                _u64(req.bpu_squash_pc) != _u64(_pred_owner_pc)
+            )
+            # The corrective squash owns this branch's counter update (gshare
+            # trains the counter on the squashed train); record it so the commit
+            # walk skips the counter (<=1 per occurrence).
+            if _cpred_no_lookup:
+                entry["cpredSquashTrained"] = True
 
             # cPred train with squash=True
             # P1 mechanism #2: keyed on the branch's last-2-byte address.
@@ -1609,6 +1655,7 @@ class BPredUnitCL(Component):
                     cPred_train_bb_idx=entry["condBbIdx"],
                     cPred_train_squashed=True,
                     cPred_train_target=req.bpu_squash_target,
+                    cPred_train_no_lookup=_cpred_no_lookup,
                 )
             )
 

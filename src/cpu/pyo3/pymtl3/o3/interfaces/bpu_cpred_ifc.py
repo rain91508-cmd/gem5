@@ -114,6 +114,23 @@ class CPredTrainReq:
     # replayed.  Used by BPredUnitCL for commit-time update of an entry that
     # was already corrected by a squash in a previous cycle.
     cPred_train_update_ghr: bool = True
+    # M1 (plan-set 2026-09-03 residual #2): the corrected conditional branch had
+    # NO predict-time cpred lookup (a BTB-miss conditional — type-2 placeholder
+    # or ADR-0015 promote-in-place).  This flag makes the placeholder/no-lookup
+    # identity cross the BPU->gshare boundary EXPLICITLY, replacing gshare's
+    # "checkpoint row invalid" proxy (dead since P3 record-all-idxs / ADR-0015
+    # promote-in-place, which leave a live inherited row -> chkpt_valid=True).
+    # It carries one consistent meaning — "the corrective-squash half owns this
+    # branch's direction-counter update" — giving <=1 counter update per
+    # occurrence across the squash and commit halves:
+    #   * on a squashed train (squashed=True): the counter is updated iff True
+    #     (the spec 3.5.3 placeholder counter-train, now reachable);
+    #   * on a commit train (squashed=False): the counter is skipped iff True
+    #     (the squash already trained it), released/GHR replay still happen.
+    # A real BTB-hit conditional always has this False (its commit half owns the
+    # counter), so the P1 lrsc-vv amendment path is unchanged.  Set by BPredUnit
+    # from hist-row provenance (condOwnAlloc==False, or promoted-pc != owner-pc).
+    cPred_train_no_lookup: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -125,6 +142,7 @@ class CPredTrainReq:
             "cPred_train_squashed": bool(self.cPred_train_squashed),
             "cPred_train_target": _u64(self.cPred_train_target),
             "cPred_train_update_ghr": bool(self.cPred_train_update_ghr),
+            "cPred_train_no_lookup": bool(self.cPred_train_no_lookup),
         }
 
     @classmethod
@@ -138,6 +156,7 @@ class CPredTrainReq:
             cPred_train_squashed=d.get("cPred_train_squashed", False),
             cPred_train_target=d.get("cPred_train_target", 0),
             cPred_train_update_ghr=d.get("cPred_train_update_ghr", True),
+            cPred_train_no_lookup=d.get("cPred_train_no_lookup", False),
         )
 
 
@@ -148,7 +167,9 @@ class CPredSquashToReq:
     cPred_squash_to_valid: bool = False  # squash_to valid
     cPred_squash_to_tid: int = 0  # thread ID
     cPred_squash_to_bb_idx: int = -1  # basic block index anchor
-    cPred_squash_to_clone: bool = False  # Clone mode: read checkpoint at bb_idx, insert copy after it
+    cPred_squash_to_clone: bool = (
+        False  # Clone mode: read checkpoint at bb_idx, insert copy after it
+    )
 
     def to_dict(self) -> Dict[str, Any]:
         return {

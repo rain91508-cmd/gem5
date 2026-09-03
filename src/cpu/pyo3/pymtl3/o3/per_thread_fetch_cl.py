@@ -741,13 +741,44 @@ class PerThreadFetchCL(Component):
 
         # Priority 3: trap pending -> set TrapPending, return
         # Spec reference: Section 2.11 Priority 3
+        #
+        # R1-EXT (2026-09-03, plan-set fencei-v-fetch-p3-trap-squash-ordering,
+        # grill-authorized): defer P3 while an in-flight commit-squash
+        # transient awaits Priority 6.  Commit delivers a taken trap (incl.
+        # return-from-trap / sret) as TWO backward-bus phases: cycle N the
+        # trap_pending notification (STEP3 -> set_trap), cycle N+1 the
+        # trap-latency squash (GAP-01 -> do_squash sets _pending_status =
+        # Squashing + _pending_delayed_commit = True).  P3 firing on the
+        # still-held (level) trap_pending in cycle N+1 overwrites the
+        # Squashing transient -> TrapPending; Priority 6 (the only
+        # delayed_commit consumer, Fetch_Block_Spec Section 3.8 P6 /
+        # Section 6.3) then never fires and delayed_commit is stranded
+        # forever -- the exact failure class the R1 guard below protects
+        # on the P3a side (same-cycle commit squash), hit here from the
+        # P3 side (one-cycle-stale trap_pending vs. this cycle's squash).
+        # Symptom: rv64ui-v-fence_i (Sv39) livelock at the sret to
+        # userstart 0x2a14: the legitimate demand-mapping instruction
+        # page fault behind the stranded delayed_commit never surfaces
+        # (_surface_faulted_line defers on delayed_commit; Section 3.9
+        # "Faults are deferred ... if delayedCommit[tid] is set"), fetch
+        # re-requests the faulted line forever.  Defer: do NOT overwrite
+        # the status and do NOT consume trap_pending; it fires once P6
+        # has resolved the transient.
         if s._state_trap_pending or s._pending_trap_pending:
-            s._pending_status = FetchStatus.TrapPending
-            # CL discipline: callee method writes pending_, @update_ff
-            # commits the clear to _state_ next cycle. Same-cycle readers
-            # of _pending_trap_pending will see False after this clear.
-            s._pending_trap_pending = False
-            return True
+            if not (
+                s._pending_status == FetchStatus.Squashing
+                and s._pending_delayed_commit
+            ):
+                s._pending_status = FetchStatus.TrapPending
+                # CL discipline: callee method writes pending_, @update_ff
+                # commits the clear to _state_ next cycle. Same-cycle
+                # readers of _pending_trap_pending will see False after
+                # this clear.
+                s._pending_trap_pending = False
+                return True
+            # P3 DEFERRED (R1-EXT): fall through to P3a..P8; the Squashing
+            # transient resolves via P6 next cycle; trap_pending remains
+            # asserted (level-held by Commit) so P3 re-fires after it.
 
         # Priority 3a: TrapPending -> Running/FtqWait (when trap_pending cleared)
         # Spec gap fix (Problem 7a, 2026-08-07): Fetch Block Spec Section 3.8

@@ -1309,9 +1309,8 @@ class FUPoolCL(Component):
                         ) and not bundle.fault_detect:
                             pred_target = getattr(req.inst, "pred_target", 0)
                             bundle.branch_mispredict = (
-                                extracted.actual_target
-                                != (pred_target & ((1 << 64) - 1))
-                            )
+                                extracted.actual_target & ((1 << 64) - 1)
+                            ) != (pred_target & ((1 << 64) - 1))
                             # DEBUG: trace branch resolution for BGE test
                             import os as _os
 
