@@ -392,19 +392,21 @@ fix is verified+merged.
 
 ## Open Issues / TODOs
 
-- **\[OPEN, Task 2] — wrong-path counter pollution → schedule nondeterminism (2026-09-05):**
-  gshare `_state_counters` are never rolled back on squash (`_do_squash_to`/`_do_update_step`
-  restore only GHR + checkpoints). Wrong-path mispredicts that resolve before the redirect lands
-  permanently increment counters; how many such resolves happen is schedule-dependent → the
-  COMMITTED counter table diverges on the same retired stream (purity test: 1,045 vs 1,118 nonzero
-  counters; bgeu 0x212c commit-walk-trains 26 vs 0 across PERM_SEEDs). Task-1 (pure ordering)
-  PROVED no legitimate fix — the minimal `up_rename < up_dispatch` edge is a reverse-of-flow
-  tie-break pin over a registered buffer, not a real RAW; every method-buffer path is already
-  constrained. **Schedule-divergence seeds (ziccid-v, install-on-first-taken ON): PERM_SEED
-  {0,5} → coherent 124,300 cyc; {1,2,3,4} → storm 135,926 cyc** (the +81% rvc / +65% p-ziccid
-  churn is this same bimodality). Fix direction: commit-gated / squash-restorable counter
-  training (checkpoint the counters like the GHR/checkpoints, OR train only on committed
-  resolutions) — evaluate HW cost (user: checkpointing ALL counters may be too expensive).
+- **\[OPEN, Task 2] — wrong-path counter pollution (2026-09-05, root cause of the old schedule
+  nondeterminism + the 124300→169863 throughput gap):** gshare `_state_counters` are never rolled
+  back on squash (`_do_squash_to`/`_do_update_step` restore only GHR + checkpoints). Wrong-path
+  mispredicts that resolve before the redirect lands permanently increment counters; how many
+  resolve is schedule-dependent → the COMMITTED counter table diverges on the same retired stream
+  (purity test: 1,045 vs 1,118 nonzero counters; bgeu 0x212c commit-walk-trains 26 vs 0 across
+  PERM_SEEDs). **The schedule nondeterminism itself is FIXED** (committed `d82b861905`): the
+  genuine same-cycle RAW `U(decode.up_dispatch) < U(rename.up_rename)` (decode writes
+  `_pending_decode_req` via `decode_to_rename`; rename reads it same-cycle; the old
+  `M(decode_from) < U(up_rename)` pinned only the method node, not the @update_once blocks).
+  Deterministic baseline = **169,863** (the faster 124,300 was the reverse-order stale-read
+  artifact — a 1-cycle bubble that happened to reduce speculation). Remaining: recover the
+  throughput Task-2 hides via commit-gated / squash-restorable counter training (checkpoint the
+  counters like GHR/checkpoints, OR train only on committed resolutions) — evaluate HW cost
+  (user: checkpointing ALL counters may be too expensive).
 
 - **\[OPEN, residual-#4 admission] — install-on-first-taken churn vs M5 GHR-coherence (2026-09-05):**
   install-on-first-taken (committed `3e545373eb`, ON by default) makes ziccid-v PASS but inflates
