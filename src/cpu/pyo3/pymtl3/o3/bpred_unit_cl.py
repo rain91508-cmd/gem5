@@ -231,7 +231,29 @@ class BPredUnitCL(Component):
         cfg_requiresBTBHit=True,
         cfg_updateBTBAtSquash=True,
         cfg_speculativeHistUpdate=True,
+        cfg_cpred_train_mode="squash",
     ):
+        # Task-2 grill decision (2026-09-05): cpred counter-training mode —
+        # "squash" (DEFAULT) trains the gshare direction counter ONLY in the
+        # corrective-squash arm; "commit" trains it ONLY in the commit walk
+        # (squash replays GHR only).  One uniform mode, no per-branch split
+        # (replaces the M1 cPred_train_no_lookup split routing).  Formalizes
+        # the designer prototype env PYO3_COMMIT_ONLY_TRAIN: the env
+        # PYO3_CPRED_TRAIN_MODE (="squash"|"commit") maps onto this param so
+        # full-core runs can select a mode without threading BAC's
+        # instantiation (BAC passes only cfg_num_threads; cf. the
+        # PYO3_INSTALL_ON_FIRST_TAKEN env precedent below).
+        import os as _os
+
+        _train_mode_env = _os.environ.get("PYO3_CPRED_TRAIN_MODE")
+        if _train_mode_env:
+            cfg_cpred_train_mode = _train_mode_env
+        if cfg_cpred_train_mode not in ("squash", "commit"):
+            raise ValueError(
+                f"BPredUnitCL: cfg_cpred_train_mode must be 'squash' or "
+                f"'commit', got {cfg_cpred_train_mode!r}"
+            )
+        s.cfg_cpred_train_mode = cfg_cpred_train_mode
         s.cfg_cpred_type = cfg_cpred_type
         s.cfg_ipred_type = cfg_ipred_type
         # Bool flag derived from the string config (R33: avoid comparing
@@ -283,6 +305,7 @@ class BPredUnitCL(Component):
                 cfg_inst_shift=s.cfg_inst_shift,
                 cfg_num_threads=cfg_num_threads,
                 cfg_hist_depth=cfg_max_hist_depth,
+                cfg_train_mode=cfg_cpred_train_mode,
             )
         elif cfg_cpred_type == "bimodal":
             s.cpred = BimodalCL(
@@ -1323,6 +1346,9 @@ class BPredUnitCL(Component):
         # i.e. it had no predict-time cpred lookup) skips the counter HERE — the
         # gshare squashed train owns it.  A real BTB-hit conditional never sets
         # that flag, so its counter is trained exactly once at commit.
+        # NOTE (2026-09-05 grill decision): under the cfg_cpred_train_mode knob
+        # (default "squash") gshare routes counter training by MODE, not by this
+        # flag — the flag is retained as bookkeeping only and is harmless.
         _commit_no_lookup = entry.get("cpredSquashTrained", False)
         if entry["condBbIdx"] >= 0 and entry.get("condOwnAlloc", True):
             # Owns its cPred checkpoint row: train at the predict-time checkpoint
