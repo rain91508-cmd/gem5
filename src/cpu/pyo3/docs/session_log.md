@@ -9,6 +9,31 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-09-02: **rv64ua-p-amoadd_d "FAIL" — test-harness regression, no model
+  change (runner classification fixed).**
+  - **Symptom:** `rv64ua-p-amoadd_d` (and the whole 19-test rv64ua-p suite via
+    `run_all_rv64ua_p.sh`) reported FAIL. On canonical the test actually PASSes
+    exit=1 @1079 cyc across ~180 direct runs (PYMTL3_SEED 0-60, PYTHONHASHSEED
+    0-45, det 0/1, cap 20000/200000, sched-perm) — no model bug.
+  - **Root cause:** the 2026-09-02 perf-counters commit made the worker emit a
+    trailing `PERF <k=v,…>` line AFTER the `RESULT` line, but three serial
+    runners (`run_all_rv64ua_p.sh`, `run_all_rv64ui_p.sh`, `run_all_rv64vv.sh`)
+    still did `out=$(... | tail -1)` then `echo "$out" | grep status=PASS` — the
+    `tail -1` grabbed the PERF line, so every test classified FAIL. The CI
+    runners (`run_regression_status.sh`, `run_all_vv_80000.sh`) had already been
+    fixed to capture whole stdout + `grep '^RESULT '`.
+  - **Fix (trivial test-infra, mechanical):** applied the fixed pattern to the
+    three stale runners — capture whole stdout, extract `res=$(... grep '^RESULT '
+    | tail -1)` and `perf=$(... grep '^PERF ' | tail -1)`, append a `perf=` tail
+    token, and classify off `$res`. No model/semantic change.
+  - **Verified:** `run_all_rv64ua_p.sh` re-run → **PASS: 19 FAIL: 0 TIMEOUT: 0**
+    (was PASS:0 FAIL:19), incl. `rv64ua-p-lrsc` PASS (LR 1040/SC 1043) and
+    `rv64ua-p-amoadd_d` PASS.
+  - Resolves: `[OPEN]` amoadd_d test failure (never a real model defect).
+  - Files: `run_all_rv64ua_p.sh`, `run_all_rv64ui_p.sh`, `run_all_rv64vv.sh`.
+  - Follow-up: `rv64uziccid-v-ziccid` remains OPEN (Sv39, two-phase debug in
+    progress — see status.md Current Focus).
+
 - 2026-09-02: **O3 可扩展性能计数器 + CI 采集,2 commits (`2a369990b8` + `446f6f7ac6`)。**
   - **模型侧 (`2a369990b8`)**: registry-driven perf counters。每个 owning block 加 `_state_perf_*`,
     testbench (O3CoreBareMetalTbCL) 通过 `pymtl3/o3/perf_counters.py`(13 counters)在 halt 打印

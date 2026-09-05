@@ -6,9 +6,182 @@
 
 ***
 
-Last updated: 2026-09-02 (session: pyo3-debug — O3 perf counters + CI collection)
+Last updated: 2026-09-05 (session: pyo3-debug — amoadd_d + ziccid-v + fence_i + harness + CL-discipline + bpred nondeterminism)
 
 ## Current Focus
+
+**2026-09-05 COMMITTED `3e545373eb`: install-on-first-taken + M4 u64-PC + icache double-buffer.**
+Three model changes merged + committed for the ziccid-v residual-#4 work:
+1. **Install-on-first-taken** (bpred_unit_cl.py `_btb_install_allowed`): cond branch installs on its
+   FIRST actually-taken resolution (replaces the `cpred_counter_at>=2` wait). **ON by default**;
+   `PYO3_INSTALL_ON_FIRST_TAKEN=0` disables (back to >=2 gate). Makes genuinely-taken short
+   S-handler loop-backs self-admit (ziccid-v TIMEOUT→PASS under the pinned schedule).
+2. **M4 u64-PC normalize** (fu_pool_cl.py `_fu_operand`): resolved redirect target normalized to
+   u64 at the CL boundary (fixes the pyisa sign split; rvc-v 85K→~34K).
+3. **I-Cache double-buffer** (per_thread_fetch_cl.py): `_pending_icache_buf_*` → proper
+   `_next_`/`_state_` double-buffer (pure CL-discipline fix, behaviorally identical).
+User is launching full remote-server-farm regression on this baseline.
+
+**TWO PENDING TASKS (see Open Issues below):**
+- **Task 2 — wrong-path counter pollution** (the genuine root of the schedule nondeterminism): the
+  gshare counter table is never rolled back on squash, so the COMMITTED counter state diverges on
+  the same retired stream (1,045 vs 1,118 nonzero counters; bgeu commit-trains 26 vs 0 across
+  schedules). Ordering cannot fix it (Task 1 proved only a reverse-of-flow tie-break pin exists);
+  the fix is commit-gated / restorable counter training. **Schedule-divergence seeds: ziccid-v
+  PERM_SEED {0,5}→coherent 124,300 / {1,2,3,4}→storm 135,926 (under install-on-first-taken); the
+  +81% rvc / +65% p-ziccid churn is the same schedule-bimodality.**
+- **Residual-#4 / M5** (admission coherence): whether install-on-first-taken's churn is acceptable
+  or needs the GHR-coherence variant (train no-lookup discovery at the lookup GHR) + the lrsc
+  det=1 regression attribution (task #23).
+
+**2026-09-04 icache double-buffer IMPLEMENTED + VERIFIED (ready to merge).** Re-seed double-buffer
+realized in `sa-icache-dblbuf-pymtl3/o3/per_thread_fetch_cl.py`: 95-site rename to `_next_icache_buf_*`,
+NEW `_state_icache_buf_*`, `@update_ff` commit + re-seed. Behavioral equivalence verified via
+pristine-counterfactual protocol (canonical is bimodal under id()/layout — p-fence_i 2189↔2197 even
+unmodified): p-add/p-fence_i/p-sw/v-fence_i/uc-v-rvc all byte-identical; PERM 0-9 identical; block
+Fetch+FrontEnd+ICache 311 passed. FLAG: cl_checker R_VAR vocabulary clash (not CI-gated).
+**2026-09-04 M4 + icache double-buffer MERGED into canonical, consolidated verification running.**
+M4 (fu_pool_cl.py `_fu_operand`: u64-normalize the resolved redirect — sign split eliminated, beq
+predict 0.4%→~100%, rvc-v 85K→34K) and the double-buffer (per_thread_fetch_cl.py: `_next_`/`_state_`
+icache buffer) both merged. Verification sub-agent running (rvc-v @~34K = M4 discriminator).
+**RESIDUAL #4 ROOT CAUSE FOUND (round-5 analyzer).** ~1073 mispredicts = never-predicted short
+trap-reentered S-handler loops (0x2770 99%, memset 97%, 24c4 94%): gshare counter M1-trained at the
+placeholder's transient anchor GHR but looked-up/gated at the 0xfffff fixed point → never installed.
+**det=0 NONDETERMINISTIC** (0x2770 misp 127↔5 across 3 SCHEDHASHes). M4 class CLOSED (probe-hit
+~97%). **M5 proposed**: no-lookup squash-train must land at the lookup GHR. **FLAGS**: (1) spec-gap
+— no ADR defines the no-lookup train GHR, reopens M1+M2 bounds → grill; (2) must validate under the
+pinned schedule (836a18a10e); (3) honest — fixing #4 is necessary-but-INSUFFICIENT for ziccid-v to
+pass (still mid demand-paging @360K, no retirement) → separate throughput diagnosis needed.
+**2026-09-04 lrsc REGRESSION under analysis.** M4 + double-buffer merged to canonical (unstaged)
+→ verification found `rv64ua-v-lrsc` TIMEOUTs @200K under BOTH det=0 AND det=1 (deterministic
+livelock, NOT the benign det-0 flake; PASSed @69-121K at baseline 4c1fb54d73). M4 verified (rvc-v
+@33637) + double-buffer clean on other tests. **lrsc-regression analyzer dispatched** on
+`sa-lrsc-m4-pymtl3` to attribute which change causes it (revert-one-at-a-time) + find the mechanism.
+M4/dblbuf merge HELD (not committed) pending the lrsc resolution.
+
+**2026-09-04 icache double-buffer (pymtl3 CL-discipline fix) — re-seed design AUTHORIZED,
+implementer dispatched.** The per-thread I-Cache linked buffer in `per_thread_fetch_cl.py`
+violates the CL discipline (file's own header admits it): `_pending_icache_buf_*` mutated in-place
+by unscheduled producers, never committed to `_state_*` via `@update_ff`. Analyzer designed the
+fix mirroring the file's `_fetch_buf`/`_state_fetch_buf` convention: NEW `_state_icache_buf_*`,
+rename `_pending_icache_buf_*`→`_next_icache_buf_*`, `@update_ff` commits + re-seeds. **User
+authorized re-seed** (2026-09-04). Implementer on `sa-icache-dblbuf-pymtl3`, verifying behavioral
+equivalence (byte-identical exit+cycles). Prior context: model fix `4c1fb54d73` + harness fix
+`836a18a10e` both committed. Plan-set `2026-09-03-plan-set-icache-dblbuf-cl-discipline.md`.
+
+## Current Focus
+
+**`rv64ua-p-amoadd_d` RESOLVED (harness, no model change) — see session_log.
+Now: `rv64uziccid-v-ziccid` two-phase debug.** Problem A turned out to be a
+test-infra regression: the 2026-09-02 perf-counters commit made workers emit a
+trailing `PERF <k=v,…>` line after `RESULT`, but three serial runners still did
+`| tail -1` + `grep status=PASS` → every PASS misclassified as FAIL. Fixed
+`run_all_rv64ua_p.sh`/`run_all_rv64ui_p.sh`/`run_all_rv64vv.sh` to the
+whole-stdout + `grep '^RESULT '` pattern (matching the fixed CI runners),
+appending `perf=` tokens. VERIFIED: rv64ua-p suite now PASS:19 FAIL:0 (was
+PASS:0 FAIL:19). Problem B (ziccid-v) is a genuinely-open Sv39 issue; its
+history is tangled across R5/R6/ADR0017/ADR0018 (ADR 0018 itself is
+`Status: Proposed`). **Baseline CONFIRMED TIMEOUT on canonical**: `rv64uziccid-v-ziccid`
+`status=TIMEOUT cycles=200000 exit=None wall=731.7s` (PYMTL3_SEED=0
+PYTHONHASHSEED=0 det=0) — genuinely open. **Phase-1 analyzer COMPLETE (report in)** on copy
+`sa-ziccid-v-pymtl3` (gold-trace-first vs `spike-traces/rv64uziccid-v-ziccid.trace`).
+**Root cause:** ziccid-v retires architecturally identically to Spike (89,364 inst,
+no divergence) but TIMEOUTs at 200K because Sv39 IPC collapses (0.26→0.075) in the
+final `handle_trap` memcmp re-validation phase — a branch-mispredict squash storm.
+gshare direction counter for memcmp's `beq` (0x2138, taken 511/512) is STUCK at 0
+(measured cyc 145K/150K/155K) while the structurally-identical handle_fault loop
+branch (0x2494) saturates at 3 → every memcmp iteration mispredicts. Affected:
+`bpred_unit_cl.py` + `gshare_cl.py` training path for BTB-miss-origin / mid-FT
+branches (mirror case of the 2026-09-02 P1 LRSC fix, on the TAKEN side). Fetch/PTE
+path exonerated (R5/R6/ADR0017/18 not the cause).
+**FLAGS → grill:** (a) even with the fix the analyzer projects ~352K cycles needed >
+200K cap (cap/IPC hard decision); (b) spec-gap: BPredUnit_Block_Spec §3.5.3 does not
+cover convergence for conditional branches that are never FT-exits.
+Next: plan-set doc + grill gate.
+
+**2026-09-02 UPDATE (grill round 1):** User requested detail; round-1 analyzer's
+follow-up REFINED the root cause — the memcmp counter is NOT untrained, it is
+saturated at 3 but at short GHRs (0x163/0x169); the predict lookup reads committed
+GHR 0xfffff (counter 0) → **GHR train/lookup mismatch**, not an untrained counter.
+User then gave a NEW hypothesis to analyze: "cpred/BTB trained at branch end 2-byte
+address is correct; suspect the issue is with cpred PREDICT-TIME LOOKUP." **Round-2
+analyzer COMPLETE — REDIRECTED the root cause** (supersedes round-1 GHR story):
+memcmp branches ARE never cpred-looked-up (BAC only predicts on BTB hit; mid-FT
+never-FT-exit branches get no predict_req — per-spec ADR-0014, NOT a lookup-key bug).
+**Real squash driver = signed/unsigned PC compare at branch RESOLUTION**: pyisa
+`compute()` `branch_taken = NPC != npc_val` with `rvSext` flips high-VA (bit63)
+not-taken `npc_val` to negative → spuriously taken; FUPool compare
+(`fu_pool_cl.py:1311-13`) compares negative `actual_target` vs masked-positive
+`pred_target` → false mispredict EVERY memcmp bgeu iteration (not-taken 616/617).
+Low-VA `-p-` never flips → passes. Fix: sign-consistent unsigned compare at the
+pyisa↔CL boundary (mask both sides), pyisa `out/` is GENERATED (Trap #1 → `.isa`
+source + regen). **FLAG A (cap ~352K > 200K) still open** → grill.
+
+**2026-09-03 GRILL GATE PASSED — Phase 2 authorized.** User decisions: (1) **Fix in
+FUPool compare (CL-only)** — mask `fu_pool_cl.py:1311-13` to unsigned on BOTH sides
+(`actual_target & ((1<<64)-1)` == `pred_target & ((1<<64)-1)`); NO pyisa regen. (2)
+**Raise ziccid-v cap to ~360K** (lrsc 60K precedent) so it can PASS + be verified.
+Plan-set `2026-09-02-plan-set-ziccid-v-memcmp-bpred.md`. Implementer dispatched on
+`sa-ziccid-v-pymtl3`.
+
+**2026-09-03 FIX #1 MERGED + VERIFIED + STAGED.** Fix #1 (FUPool unsigned compare) merged
+into canonical `fu_pool_cl.py:1311`, verified by sub-agent on canonical (regressions all
+PASS: ziccid-p 14012, ui-p-add 2453, ui-p-sw 2418, uc-v-rvc 86408; FUPool block 51/51),
+STAGED as the verified checkpoint. **Residual #2 analyzer DISPATCHED** (round-3, on a fresh
+`sa-ziccid-v-pymtl3` copy that includes Fix #1): investigate the taken-side memcmp `beq
+0x2138` convergence / BTB-admission / predict-lookup-reachability under ADR-0014 as a NEW
+mechanism, plus an honest cycle-cost projection (is ziccid-v genuinely throughput-limited?).
+**2026-09-03 ziccid-v RESIDUAL #2 — M1+M2 lrsc "regression" RESOLVED (no missing constraint).**
+SCHED_BISECT FINAL: 14 distinct legal lrsc schedules under M1+M2 (perm 0-8, 10-14) → 14 PASS,
+0 FAIL. The perm knob genuinely diverges orders (10 seeds → 10 distinct HQHASHes, flipping ~400-600
+of 4,140 block-pairs) yet every perturbed order retires correctly (only benign 2-regime timing
+variance: 89125 vs 114976). LSQ suspects already constrained. **NO missing M<U/U<U constraint or
+update_once split exists.** The canonical TIMEOUT@200K is most consistent with a wall-clock/CI-
+contention artifact or a one-off det=0 id-layout (the runner's wall-vs-cycle TIMEOUT conflation),
+NOT a code/schedule defect. **M1+M2 is safe to re-merge** (it's a genuine fix; the "regression" was
+harness). Awaiting decision on re-merge (Fix #1 already staged; M1+M2 + P3-guard both verified in
+copies).
+
+**2026-09-03 ziccid-v RESIDUAL #2 — M1+M2 MERGED into canonical (diagnostics stripped),
+verification sub-agent dispatched.** M1+M2 was regression-free in the copy (BPredUnit 93/93,
+ziccid-p 8332, ui-p-add 2414, uc-v-rvc 81739, ua-v-lrsc 76849) but the target still TIMEOUTs
+@360K (plan gap #2 — residual moved downstream to BAC/FT-exit predict reachability: only ~16
+predict_reqs / 8,713 iters once BTB-admitted). Per user decision, M1+M2 merged on its merits +
+analyze #3 (the BAC/FT-exit residual) next. Awaiting canonical verification of M1+M2.
+
+**2026-09-03 ziccid-v RESIDUAL #2 — M1+M2 AUTHORIZED + IMPLEMENTER DISPATCHED.** Round-3
+analyzer root cause: taken-side memcmp `beq` counter NEVER updated — placeholder counter-train
+gated on always-False `chkpt_valid` proxy (P3 record-all-idxs + ADR-0015 promote-in-place make
+the placeholder inherit a LIVE row) → never BTB-installed → never predicted → ~50.8 cyc/iter,
+100% mispredict on 8,713 iters. **User authorized M1+M2**: (M1) type-1 corrective cPred train
+updates the counter when the branch had NO predict-time lookup (explicit `cPred_train_no_lookup`
+flag replaces the proxy); (M2) `_do_update_step` placeholder-with-inherited-idx trains the
+counter. Must not regress P1 lrsc. Projected ziccid-v PASS ~185-225K @360K (NOT throughput-limited).
+Implementer dispatched on `sa-ziccid-v-pymtl3`.
+
+**2026-09-03 NEW PROBLEM — `rv64ui-v-fence_i` TIMEOUT @200K (user-requested). ANALYZER COMPLETE.
+TRUE deterministic (det=1) frontend livelock, NOT throughput-limited (completes @55556 on good
+schedules ≪200K). Root cause: per-thread I-Cache linked buffer mutated in-place during the
+combinational phase (CL-discipline violation) by multiple producers (demand, FTQ-peek, flush
+re-request) whose allocation isn't kept in step with the per-cycle dispatch slot → entries
+Allocated-but-never-dispatched → `_icache_buf_has_pending()` blocks re-fetch of the just-
+invalidated SMC (fence.i body) line → fetch stalls. det=0 is flaky (CI flake source); det=1
+repros 100%. Affected: `per_thread_fetch_cl.py` + `fetch_cl.py` + ordering constraints. Mechanism
+options (A) scheduling constraints [SCHED_BISECT] / (B) finish double-buffering / (C) widen
+request handoff. Spec-gap: §2.6/ADR-0011 no allocate-vs-dispatch contract. Plan-set
+`2026-09-03-plan-set-fencei-v-icache-alloc-dispatch.md`.
+**fence_i GRILL SEQUENCE (2026-09-03): Option (B) double-buffer AUTHORIZED → implementer REFUTED
+it (root cause is NOT the icache buffer — every entry IS dispatched; the freeze is a Fetch-FSM
+issue).** Causal source CONFIRMED: the trap + squash are ONE `sret` commit event (sepc=0x2a14)
+split across two dispatch cycles — P3 (trap_pending) self-inflictedly clobbers the same sret's
+Squashing transient → `delayed_commit` stranded → the legit 0x2a14 insn-page-fault never surfaces
+→ fetch spin. **GRILL: Defer P3 while Squashing (R1-style) AUTHORIZED. Implementer dispatched** on
+`sa-fencei-v-pymtl3` (P3 must not overwrite Squashing-with-delayed_commit). P3-guard applied,
+verification in flight.
+**DOUBLE-BUFFER (separate, on its own merits): VERIFIED as a real CL-discipline violation**
+(`_pending_icache_buf_*` mutated in-place by @update_once producers, NEVER committed to `_state_*`
+via @update_ff despite the file header's own discipline statement at :21-24). User: apply it on its
+own merits, **SEQUENCED AFTER the P3-guard lands** (same file). Dedicated implementer to follow.
 
 **O3 可扩展性能计数器 + CI 采集 — COMPLETE (2 commits: `2a369990b8`, `446f6f7ac6`)。**
 1. **模型侧 (task #2, `2a369990b8`)**: 在每个 owning block 加 `_state_perf_*` 计数器,testbench
@@ -218,6 +391,29 @@ by the main agent after a verified merge. Copies are deleted after a problem's
 fix is verified+merged.
 
 ## Open Issues / TODOs
+
+- **\[OPEN, Task 2] — wrong-path counter pollution → schedule nondeterminism (2026-09-05):**
+  gshare `_state_counters` are never rolled back on squash (`_do_squash_to`/`_do_update_step`
+  restore only GHR + checkpoints). Wrong-path mispredicts that resolve before the redirect lands
+  permanently increment counters; how many such resolves happen is schedule-dependent → the
+  COMMITTED counter table diverges on the same retired stream (purity test: 1,045 vs 1,118 nonzero
+  counters; bgeu 0x212c commit-walk-trains 26 vs 0 across PERM_SEEDs). Task-1 (pure ordering)
+  PROVED no legitimate fix — the minimal `up_rename < up_dispatch` edge is a reverse-of-flow
+  tie-break pin over a registered buffer, not a real RAW; every method-buffer path is already
+  constrained. **Schedule-divergence seeds (ziccid-v, install-on-first-taken ON): PERM_SEED
+  {0,5} → coherent 124,300 cyc; {1,2,3,4} → storm 135,926 cyc** (the +81% rvc / +65% p-ziccid
+  churn is this same bimodality). Fix direction: commit-gated / squash-restorable counter
+  training (checkpoint the counters like the GHR/checkpoints, OR train only on committed
+  resolutions) — evaluate HW cost (user: checkpointing ALL counters may be too expensive).
+
+- **\[OPEN, residual-#4 admission] — install-on-first-taken churn vs M5 GHR-coherence (2026-09-05):**
+  install-on-first-taken (committed `3e545373eb`, ON by default) makes ziccid-v PASS but inflates
+  rvc-v +81% / p-ziccid +65% (measured, schedule-bimodality). Root analysis: the stable loop-back
+  beq is coherent (trains/predicts at 0xfffff); the +81% is force-installing inherently-
+  unpredictable trip-count exits (bgeu 0x212c, 1-in-1674) + final-phase handler churn. Candidate:
+  M5 (align the no-lookup discovery squash-train to the committed/lookup GHR) + do NOT broadly
+  install short-period exits. ALSO the lrsc det=1 regression attribution (task #23) — does the
+  merged M4/dblbuf/proto regress rv64ua-v-lrsc?
 
 - **\[TODO, perf/HW-realism] — ADR 0029 aq/rl dispatch bar-scan (2026-08-29):**
   `is_load_barred`/`is_store_barred` (lsq\_parent\_cl.py:1017-1057, consumed at
