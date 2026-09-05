@@ -1049,6 +1049,30 @@ class FUPoolCL(Component):
                     # Extract results
                     if _extract_results is not None:
                         extracted = _extract_results(category, result)
+                        # M4 (plan-set 2026-09-02 Problem B, RESIDUAL #3 round-4,
+                        # grill-authorized 2026-09-04): PC-representation
+                        # invariant — normalize the resolved branch redirect
+                        # target (Result.new_npc) to UNSIGNED 64-bit where it
+                        # ENTERS the CL pipeline. pyisa's generated compute()
+                        # sign-flips high-VA (bit-63 set) NPCs via rvSext (Sv39
+                        # S-mode handlers at 0xffffffffffe...); unmasked, the
+                        # negative Python int flows bundle.actual_target → WB →
+                        # IEW ic_next_pc → commit bc_commit_pc → BAC and poisons
+                        # bacPC, while BTB entries are installed under positive
+                        # tags — BTBCL._tag(pc)=(pc>>1)>>10 carries the sign, so
+                        # every negative probe misses (beq predict coverage
+                        # 0.4%). The spec ALREADY declares this field unsigned
+                        # (FUPool_Block_Spec §2.5 completionActualTarget:
+                        # unsigned<PCWidth>); this mask restores the documented
+                        # representation at its producing boundary. One site
+                        # covers the mispredict redirect AND the mret/sepc
+                        # fault_addr consumer (WB forwards the same bundle
+                        # field). Fix #1's compare mask below is now an identity
+                        # but stays as defense for pred_target's sign.
+                        if extracted is not None:
+                            extracted.actual_target = (
+                                extracted.actual_target & ((1 << 64) - 1)
+                            )
                     else:
                         extracted = None
 

@@ -1759,6 +1759,14 @@ class BPredUnitCL(Component):
         ):
             return True
         _inst_size = entry.get("inst_size", 1)
+        # Install-on-first-taken (residual-#4 Q1/Q3, user-merged 2026-09-05):
+        # install a conditional branch on its FIRST actually-taken resolution
+        # instead of waiting for cpred_counter_at >= 2. ON by default;
+        # PYO3_INSTALL_ON_FIRST_TAKEN=0 disables it (back to the >=2 gate).
+        import os as _os
+
+        if _os.environ.get("PYO3_INSTALL_ON_FIRST_TAKEN", "1") != "0":
+            return True
         _ghr = s.cpred_chkpt_ghr(tid, entry.get("condBbIdx", -1))
         if _ghr is None:
             _ghr = s.cpred_curr_ghr(tid)
