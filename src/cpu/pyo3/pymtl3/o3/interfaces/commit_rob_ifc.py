@@ -254,17 +254,31 @@ class ROBRetireReq:
 
 @dataclass
 class ROBFindReq:
-    """Find ROB entry by seqnum (combinational, no state mutation)."""
+    """Find ROB entry (combinational, no state mutation).
+
+    P1 (plan-set 2026-09-05): the identity match key is rob_idx (the ROB
+    slot index assigned at insert); seqnum stays populated as a
+    diagnostic/trace payload only.
+    """
 
     tid: int = 0
     seqnum: int = 0
+    rob_idx: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"tid": self.tid, "seqnum": _u48(self.seqnum)}
+        return {
+            "tid": self.tid,
+            "seqnum": _u48(self.seqnum),
+            "rob_idx": int(self.rob_idx),
+        }
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "ROBFindReq":
-        return cls(tid=d.get("tid", 0), seqnum=d.get("seqnum", 0))
+        return cls(
+            tid=d.get("tid", 0),
+            seqnum=d.get("seqnum", 0),
+            rob_idx=d.get("rob_idx", 0),
+        )
 
 
 @dataclass

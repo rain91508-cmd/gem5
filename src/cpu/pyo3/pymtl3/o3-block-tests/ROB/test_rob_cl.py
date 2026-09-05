@@ -263,7 +263,7 @@ class TestWBUpdate:
         rob.rob_insert(req)
         rob.sim_tick()
         wb_req = make_wb_update(
-            [True], [1], set_completed=[True]
+            [True], [1], set_completed=[True], rob_idx_list=[0]
         )
         rob.rob_wb_update(wb_req)
         rob.sim_tick()
@@ -278,7 +278,7 @@ class TestWBUpdate:
         rob.rob_insert(req)
         rob.sim_tick()
         wb_req = make_wb_update(
-            [True], [1], set_can_commit=[True]
+            [True], [1], set_can_commit=[True], rob_idx_list=[0]
         )
         rob.rob_wb_update(wb_req)
         rob.sim_tick()
@@ -294,7 +294,8 @@ class TestWBUpdate:
         rob.sim_tick()
         fault = FaultInfo(fault_valid=True, fault_code=5, fault_addr=0x2000)
         wb_req = make_wb_update(
-            [True], [1], set_completed=[True], fault_list=[fault]
+            [True], [1], set_completed=[True], fault_list=[fault],
+            rob_idx_list=[0],
         )
         rob.rob_wb_update(wb_req)
         rob.sim_tick()
@@ -313,7 +314,7 @@ class TestWBUpdate:
         rob.sim_tick()
         # Try WB update — should be discarded
         wb_req = make_wb_update(
-            [True], [1], set_completed=[True]
+            [True], [1], set_completed=[True], rob_idx_list=[0]
         )
         rob.rob_wb_update(wb_req)
         rob.sim_tick()
@@ -357,7 +358,7 @@ class TestClearCanCommit:
         assert not rob.get_entry(0).can_commit
         # WB re-asserts
         wb_req = make_wb_update(
-            [True], [1], set_completed=[True]
+            [True], [1], set_completed=[True], rob_idx_list=[0]
         )
         rob.rob_wb_update(wb_req)
         rob.sim_tick()
@@ -1040,7 +1041,8 @@ class TestFindBySeqNum:
         rob.rob_insert(req)
         rob.sim_tick()
         from o3.interfaces.commit_rob_ifc import ROBFindReq
-        resp = rob.rob_find(ROBFindReq(tid=0, seqnum=2))
+        # P1: rob_idx is the match key — seqnum 2 was inserted into slot 1.
+        resp = rob.rob_find(ROBFindReq(tid=0, seqnum=2, rob_idx=1))
         assert resp.found
         assert resp.inst.robhi_seqnum == 2
 
@@ -1054,7 +1056,8 @@ class TestFindBySeqNum:
         rob.rob_insert(req)
         rob.sim_tick()
         from o3.interfaces.commit_rob_ifc import ROBFindReq
-        resp = rob.rob_find(ROBFindReq(tid=0, seqnum=99))
+        # P1: rob_idx 99 matches no live slot (0 and 1 are occupied).
+        resp = rob.rob_find(ROBFindReq(tid=0, seqnum=99, rob_idx=99))
         assert not resp.found
         assert resp.inst.robhi_seqnum == 0
 

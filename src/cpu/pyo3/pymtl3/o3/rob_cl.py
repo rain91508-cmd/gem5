@@ -78,6 +78,10 @@ class ROBEntry:
 
     __slots__ = (
         "seqnum",
+        # P1 (plan-set 2026-09-05): the per-thread ROB slot index this entry
+        # occupies (tail_ptr % max_entries at allocation). Identity key for
+        # all completion/recovery matching; seqnum stays as trace payload.
+        "rob_idx",
         "tid",
         "pc",
         "bb_idx",
@@ -132,6 +136,7 @@ class ROBEntry:
 
     def __init__(self):
         self.seqnum = 0
+        self.rob_idx = 0
         self.tid = 0
         self.pc = 0
         self.bb_idx = 0
@@ -457,6 +462,7 @@ class ROBCL(Component):
             for i in range(s._cfg_insert_width):
                 resp.rob_insert_ack[i] = False
                 resp.sre_id[i] = 0
+                resp.rob_idx[i] = 0
             resp.rob_is_full_per_thread = [False] * s._cfg_max_threads
             resp.rob_is_empty_per_thread = [False] * s._cfg_max_threads
             resp.rob_free_entries = 0
@@ -472,6 +478,15 @@ class ROBCL(Component):
             # inserts in the same cycle share the same DISPATCHING SRE
             # (or allocate a new one for the first inst).
             work_disp_sre = list(s._state_dispatching_sre_id)
+            # P1 (plan-set 2026-09-05): working copy of the tail pointer so
+            # each ack'd slot's rob_idx (tail_ptr % max_entries at allocation)
+            # is returned combinationally. up_rob_ff inserts at the same
+            # state tail (no other pending op moves it), so the computed
+            # rob_idx equals the slot the entry actually occupies.
+            work_tail = s._state_tail_ptr[tid] if tid < s._cfg_max_threads else 0
+            work_max_e = (
+                s._state_max_entries[tid] if tid < s._cfg_max_threads else 0
+            )
 
             for i in range(s._cfg_insert_width):
                 if req.rob_insert_req_valid[i]:
@@ -514,6 +529,10 @@ class ROBCL(Component):
                     resp.rob_insert_ack[i] = True
                     virtual_counts[tid] += 1
                     resp.sre_id[i] = sre_id
+                    # P1: assign the slot index this insert will occupy.
+                    if work_max_e > 0:
+                        resp.rob_idx[i] = work_tail % work_max_e
+                    work_tail += 1
                     s._pending_sre_updates[s._pending_sre_count] = (
                         tid,
                         sre_id,
@@ -613,7 +632,9 @@ class ROBCL(Component):
             # cl_check: allow=R32
             resp = ROBFindResp()
             tid = req.tid
-            target = req.seqnum
+            # P1 (plan-set 2026-09-05): identity match on the ROB slot index
+            # (req.rob_idx); req.seqnum stays a diagnostic payload.
+            target = req.rob_idx
             if tid < s._cfg_max_threads:
                 cnt = s._state_count[tid]
                 for i in range(s._cfg_rob_size):
@@ -625,7 +646,7 @@ class ROBCL(Component):
                         lp = lp % max_e
                     phys_idx = s._phys_index(tid, lp)
                     entry = s._state_rob_entries[phys_idx]
-                    if entry.seqnum == target:
+                    if entry.rob_idx == target:
                         s._fill_head_inst(resp.inst, entry)
                         resp.found = True
                         break
@@ -809,13 +830,15 @@ class ROBCL(Component):
             Type=None,
         )
 
-        # rob_set_end_of_bb — ADR 0016 site (c): buffered by-seqnum write of a
-        # ROB entry's end_of_bb bit. Uses the same buffered-request +
-        # @update_ff by-seqnum mutation pattern as rob_wb_update, but is
-        # scoped to only the end_of_bb flag (no can_commit/result side
-        # effects). A taken BTB-missed cond marks itself block-end here.
-        def _rob_set_end_of_bb_method(seqnum):
-            s._pending_set_end_of_bb = (seqnum, True)
+        # rob_set_end_of_bb — ADR 0016 site (c): buffered write of a ROB
+        # entry's end_of_bb bit. Uses the same buffered-request +
+        # @update_ff mutation pattern as rob_wb_update, but is scoped to
+        # only the end_of_bb flag (no can_commit/result side effects).
+        # A taken BTB-missed cond marks itself block-end here.
+        # P1 (plan-set 2026-09-05): keyed by (tid, rob_idx) — the ROB slot
+        # index assigned at insert — instead of by seqnum.
+        def _rob_set_end_of_bb_method(tid, rob_idx):
+            s._pending_set_end_of_bb = (tid, rob_idx, True)
 
         def _rob_set_end_of_bb_rdy():
             return s._pending_set_end_of_bb is None
@@ -1538,7 +1561,12 @@ class ROBCL(Component):
                 s._state_entries_changed = [False] * s._cfg_max_threads
                 # ADR 0040 §4: reset the shared per-thread fault slot.
                 s._state_fault_info = [
-                    {"seqnum": 0, "fault": FaultInfo(), "trap_updates": None}
+                    {
+                        "seqnum": 0,
+                        "rob_idx": 0,
+                        "fault": FaultInfo(),
+                        "trap_updates": None,
+                    }
                     for _ in range(s._cfg_max_threads)
                 ]
                 # ADR 0034 §2: reset SRE state.
@@ -1861,8 +1889,10 @@ class ROBCL(Component):
                         # the slot when its WB update lands, or the head read
                         # sees no fault (its dict never applies — wrong path).
                         _slot = s._state_fault_info[tid]
-                        if _slot["seqnum"] == entry.seqnum:
+                        # P1: release match keyed on rob_idx (slot identity).
+                        if _slot["rob_idx"] == entry.rob_idx:
                             _slot["seqnum"] = 0
+                            _slot["rob_idx"] = 0
                             _slot["fault"] = FaultInfo()
                             _slot["trap_updates"] = None
                         # ADR 0034 §2: mark squashed entries can_commit=True
@@ -1891,11 +1921,26 @@ class ROBCL(Component):
                 wb = s._pending_wb_update
                 for i in range(s._cfg_max_width):
                     if wb.wb_rob_update_valid[i]:
-                        target_seq = wb.wb_rob_update_seqnum[i]
+                        # P1 (plan-set 2026-09-05): identity match on the
+                        # message's (tid, rob_idx) — the ROB slot index
+                        # assigned at insert. wb_rob_update_seqnum stays a
+                        # diagnostic payload.
+                        target_idx = (
+                            wb.wb_rob_update_rob_idx[i]
+                            if i < len(wb.wb_rob_update_rob_idx)
+                            else 0
+                        )
+                        target_tid = (
+                            wb.wb_rob_update_tid[i]
+                            if i < len(wb.wb_rob_update_tid)
+                            else 0
+                        )
                         found = False
                         for tid in range(s._cfg_max_threads):
                             if found:
                                 break
+                            if tid != target_tid:
+                                continue
                             cnt = s._state_count[tid]
                             for j in range(s._cfg_rob_size):
                                 if j >= cnt:
@@ -1906,7 +1951,7 @@ class ROBCL(Component):
                                     lp = lp % max_e
                                 phys_idx = s._phys_index(tid, lp)
                                 entry = s._state_rob_entries[phys_idx]
-                                if entry.seqnum == target_seq:
+                                if entry.rob_idx == target_idx:
                                     # ADR 0034 §2: Squashed entries have
                                     # can_commit=True from the squash walk,
                                     # so WB updates only apply to non-squashed
@@ -1957,11 +2002,20 @@ class ROBCL(Component):
                                             # entry is NOT squashed here (the
                                             # outer guard) — squashed entries
                                             # never reach this point.
+                                            # (The age comparison stays
+                                            # seqnum-keyed — out of P1 scope;
+                                            # the slot also records rob_idx so
+                                            # the release/head matches below
+                                            # are rob_idx-keyed.)
                                             if (
                                                 not _slot_fault.fault_valid
-                                                or target_seq < _slot_seq
+                                                or wb.wb_rob_update_seqnum[i]
+                                                < _slot_seq
                                             ):
-                                                _slot["seqnum"] = target_seq
+                                                _slot["seqnum"] = (
+                                                    wb.wb_rob_update_seqnum[i]
+                                                )
+                                                _slot["rob_idx"] = target_idx
                                                 _slot["fault"] = FaultInfo(
                                                     fault_valid=True,
                                                     fault_code=_fi.fault_code,
@@ -1991,31 +2045,30 @@ class ROBCL(Component):
                                     break
                 s._pending_wb_update = None
 
-            # ADR 0016 site (c): apply a buffered by-seqnum end_of_bb write.
+            # ADR 0016 site (c): apply a buffered end_of_bb write.
             # Marks a taken BTB-missed cond as its block's terminal so the
             # commit-walk free can gate off it (monotonic OR-accumulated).
+            # P1: keyed by (tid, rob_idx) instead of by seqnum.
             if s._pending_set_end_of_bb is not None:
                 seg = s._pending_set_end_of_bb
                 s._pending_set_end_of_bb = None
-                set_seq = seg[0]
-                set_val = seg[1]
-                for tid in range(s._cfg_max_threads):
-                    cnt = s._state_count[tid]
+                set_tid = seg[0]
+                set_idx = seg[1]
+                set_val = seg[2]
+                if set_tid < s._cfg_max_threads:
+                    cnt = s._state_count[set_tid]
                     for j in range(s._cfg_rob_size):
                         if j >= cnt:
                             break
-                        max_e = s._state_max_entries[tid]
-                        lp = s._state_head_ptr[tid] + j
+                        max_e = s._state_max_entries[set_tid]
+                        lp = s._state_head_ptr[set_tid] + j
                         if max_e > 0:
                             lp = lp % max_e
-                        phys_idx = s._phys_index(tid, lp)
+                        phys_idx = s._phys_index(set_tid, lp)
                         entry = s._state_rob_entries[phys_idx]
-                        if entry.seqnum == set_seq:
+                        if entry.rob_idx == set_idx:
                             entry.end_of_bb = set_val
                             break
-                    else:
-                        continue
-                    break
 
             # 6. Process insert (spec Section 3.1, ADR 0005: allocated_new)
             if s._pending_insert_req is not None:
@@ -2051,6 +2104,10 @@ class ROBCL(Component):
                                 ireq.rob_insert_set_executed[i],
                                 ireq.rob_insert_allocated_new[i],
                             )
+                            # P1: the entry's identity is the slot index it
+                            # occupies (matches resp.rob_idx[i] computed by
+                            # _rob_insert_method for this ack'd slot).
+                            entry.rob_idx = logical_ptr
                             vcounts[itid] += 1
                             if max_e > 0:
                                 vtail = (vtail + 1) % max_e
@@ -2137,8 +2194,10 @@ class ROBCL(Component):
                         # already-retired seqnum forever, re-trapping the
                         # retired head.
                         _slot = s._state_fault_info[rtid]
-                        if _slot["seqnum"] == entry.seqnum:
+                        # P1: release match keyed on rob_idx (slot identity).
+                        if _slot["rob_idx"] == entry.rob_idx:
                             _slot["seqnum"] = 0
+                            _slot["rob_idx"] = 0
                             _slot["fault"] = FaultInfo()
                             _slot["trap_updates"] = None
                         if max_e > 0:
@@ -2386,7 +2445,8 @@ class ROBCL(Component):
         # mret/sret/ecall/wfi) — the slot's fault belongs to a younger
         # instruction and must not be taken yet.
         _slot = s._state_fault_info[entry.tid]
-        if _slot["fault"].fault_valid and _slot["seqnum"] == entry.seqnum:
+        # P1: head-vs-slot match keyed on rob_idx (slot identity).
+        if _slot["fault"].fault_valid and _slot["rob_idx"] == entry.rob_idx:
             head_inst.robhi_fault = _slot["fault"]
             head_inst.robhi_trap_updates = _slot["trap_updates"]
         else:

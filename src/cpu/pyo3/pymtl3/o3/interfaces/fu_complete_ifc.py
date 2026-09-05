@@ -171,6 +171,10 @@ class FUCompleteBundle:
     valid: bool = False
     seqnum: int = 0
     tid: int = 0
+    # P1 (plan-set 2026-09-05): ROB slot index of the completing instruction.
+    # Identity key for the ROB wb_rob_update match (replaces seqnum equality);
+    # seqnum stays populated as a diagnostic/trace payload.
+    rob_idx: int = 0
     squashed: bool = False
     result_data: List[FUDestResult] = field(
         default_factory=lambda: [
@@ -234,6 +238,7 @@ class FUCompleteBundle:
             "valid": bool(self.valid),
             "seqnum": int(self.seqnum),
             "tid": int(self.tid),
+            "rob_idx": int(self.rob_idx),
             "squashed": bool(self.squashed),
             "result_data": [r.to_dict() for r in self.result_data],
             "dest_count": int(self.dest_count),
@@ -265,6 +270,7 @@ class FUCompleteBundle:
             valid=d.get("valid", False),
             seqnum=d.get("seqnum", 0),
             tid=d.get("tid", 0),
+            rob_idx=d.get("rob_idx", 0),
             squashed=d.get("squashed", False),
             result_data=[
                 FUDestResult.from_dict(r)
@@ -331,6 +337,10 @@ class LSQExecuteRespBundle:
     valid: bool = False
     seqnum: int = 0
     tid: int = 0
+    # P1 (plan-set 2026-09-05): ROB slot index of the completing memory
+    # instruction (carried from the LQ/SQ entry) so WriteBack's ROB update
+    # can key the match on rob_idx.
+    rob_idx: int = 0
     result: int = 0
     fault: int = 0
     # DECISION 1 (2026-08-13): full fault descriptor (mcause/mtval/...)
@@ -355,6 +365,7 @@ class LSQExecuteRespBundle:
             "valid": bool(self.valid),
             "seqnum": int(self.seqnum),
             "tid": int(self.tid),
+            "rob_idx": int(self.rob_idx),
             "result": int(self.result),
             "fault": int(self.fault),
             "fault_info": self.fault_info.to_dict(),
@@ -373,6 +384,7 @@ class LSQExecuteRespBundle:
             valid=d.get("valid", False),
             seqnum=d.get("seqnum", 0),
             tid=d.get("tid", 0),
+            rob_idx=d.get("rob_idx", 0),
             result=d.get("result", 0),
             fault=d.get("fault", 0),
             fault_info=FaultInfo.from_dict(d.get("fault_info", {})),
@@ -391,6 +403,7 @@ class LSQExecuteRespBundle:
             valid=self.valid,
             seqnum=self.seqnum,
             tid=self.tid,
+            rob_idx=self.rob_idx,
             squashed=self.squashed,
             dest_count=self.dest_count,
             fault_detect=(self.fault != 0),
@@ -435,6 +448,7 @@ class LSQExecuteRespBundle:
         cluster_id=0,
         iq_local_id=0,
         fault_info=None,
+        rob_idx=0,
     ):
         """Factory for load/AMO execute responses (dest_count=1).
 
@@ -470,6 +484,7 @@ class LSQExecuteRespBundle:
             valid=True,
             seqnum=seqnum,
             tid=tid,
+            rob_idx=rob_idx,
             result=result,
             fault=fault,
             fault_info=fault_info if fault_info is not None else FaultInfo(),
@@ -483,7 +498,7 @@ class LSQExecuteRespBundle:
         )
 
     @classmethod
-    def create_store_bypass(cls, seqnum, tid, squashed=True):
+    def create_store_bypass(cls, seqnum, tid, squashed=True, rob_idx=0):
         """Factory for store execute responses (dest_count=0).
 
         Stores do not write a physical register (dest_count=0).  Used for
@@ -495,13 +510,14 @@ class LSQExecuteRespBundle:
             valid=True,
             seqnum=seqnum,
             tid=tid,
+            rob_idx=rob_idx,
             squashed=squashed,
             dest_count=0,
             wbinfo=WBInfo(),
         )
 
     @classmethod
-    def create_store_fault(cls, seqnum, tid, fault_info):
+    def create_store_fault(cls, seqnum, tid, fault_info, rob_idx=0):
         """Factory for store translation-fault responses (dest_count=0).
 
         DECISION 1 F2 (2026-08-13): store translation faults were silently
@@ -515,6 +531,7 @@ class LSQExecuteRespBundle:
             valid=True,
             seqnum=seqnum,
             tid=tid,
+            rob_idx=rob_idx,
             fault=fault_info.fault_code,
             fault_info=fault_info,
             is_sc=False,

@@ -137,6 +137,8 @@ class SQStoreCL(Component):
                 result[i] = {
                     "valid": False,
                     "seqnum": 0,
+                    # P1 (plan-set 2026-09-05): ROB slot index (identity key).
+                    "rob_idx": 0,
                     "phys_addr": 0,
                     "size": 0,
                     "store_data": 0,
@@ -376,6 +378,7 @@ class SQStoreCL(Component):
             0  # ADR 0024 D1: passed in from parent (dispatch-time alloc)
         )
         s.pending_insert_seqnum = 0
+        s.pending_insert_rob_idx = 0  # P1
         s.pending_insert_size = 0
         s.pending_insert_data = 0
         s.pending_insert_sq_head = 0
@@ -607,10 +610,13 @@ class SQStoreCL(Component):
                 predicted_producer_seq=0,  # P1 class E: ADR 0024 D5 REVERSAL
                 predicted_producer_sq_idx=0,  # P1 class E: ADR 0024 D5 REVERSAL
                 force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
+                # P1 (plan-set 2026-09-05): ROB slot index (identity key).
+                rob_idx=0,
             ):
                 s.pending_insert = True
                 s.pending_insert_sq_idx = sq_idx  # ADR 0024 D1
                 s.pending_insert_seqnum = seqnum
+                s.pending_insert_rob_idx = rob_idx  # P1
                 s.pending_insert_size = size
                 s.pending_insert_data = 0
                 s.pending_insert_sq_head = sq_head
@@ -1343,6 +1349,7 @@ class SQStoreCL(Component):
                 entry = s.next_sq_A[idx]
                 entry["valid"] = True
                 entry["seqnum"] = s.pending_insert_seqnum
+                entry["rob_idx"] = s.pending_insert_rob_idx  # P1
                 entry["phys_addr"] = 0
                 # ADR 0024 D1: size/vaddr are EXECUTE-time fields owned by
                 # execute_store (written directly to the entry by parent's
@@ -1983,6 +1990,7 @@ class SQStoreCL(Component):
                         entry["seqnum"],
                         entry["tid"],
                         squashed=False,
+                        rob_idx=entry["rob_idx"],
                     )
                     _byp.is_sc = entry["is_sc"]
                     s.lsq_execute_resp(_byp)
@@ -2008,6 +2016,7 @@ class SQStoreCL(Component):
                             entry["seqnum"],
                             entry["tid"],
                             fi,
+                            rob_idx=entry["rob_idx"],
                         )
                     )
                     entry["execute_resp_notified"] = True
@@ -2300,6 +2309,7 @@ class SQStoreCL(Component):
                                 0,
                                 entry["dest_phys_reg"],
                                 is_sc=True,
+                                rob_idx=entry["rob_idx"],
                             )
                         )
                         s.fu_real_complete(
@@ -2520,6 +2530,7 @@ class SQStoreCL(Component):
                             0,
                             _sc_entry["dest_phys_reg"],
                             is_sc=True,
+                            rob_idx=_sc_entry["rob_idx"],
                         )
                     )
                     s.fu_real_complete(
@@ -2743,6 +2754,7 @@ class SQStoreCL(Component):
                 s.pending_insert_sq_head = 0
                 s.pending_insert_is_atomic = False
                 s.pending_insert_tid = 0
+                s.pending_insert_rob_idx = 0  # P1
                 s.pending_set_phys_addr = False
                 s.pending_set_phys_addr_idx = 0
                 s.pending_set_phys_addr_paddr = 0

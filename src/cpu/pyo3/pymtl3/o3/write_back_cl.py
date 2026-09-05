@@ -95,8 +95,10 @@ class WriteBackCL(Component):
 
         # R32: Local wrapper for the external handler callable.
         # Undecorated helpers in construct() are not checked by R32.
+        # P1: carries the completing branch's rob_idx (ROB slot identity)
+        # so Commit's mispredict recovery keys rob_find/set_end_of_bb on it.
         def _invoke_mispredict_handler(
-            seqnum, tid, actual_target, branch_taken
+            seqnum, tid, actual_target, branch_taken, rob_idx=0
         ):
             if s._cfg_wb_mispredict_handler is not None:
                 s._cfg_wb_mispredict_handler(
@@ -104,6 +106,7 @@ class WriteBackCL(Component):
                     tid,
                     actual_target,
                     branch_taken,
+                    rob_idx,
                 )
 
         # -------------------------------------------------------------------
@@ -773,6 +776,10 @@ class WriteBackCL(Component):
                             bundle.tid,
                             bundle.actual_target,
                             bundle.branch_taken,
+                            # P1: ROB slot identity for commit recovery.
+                            bundle.rob_idx
+                            if hasattr(bundle, "rob_idx")
+                            else 0,
                         )
                     if bundle.fault_detect:
                         s.wb_fault(
@@ -802,6 +809,15 @@ class WriteBackCL(Component):
                         _rob_update.wb_rob_update_seqnum[_wb_slot] = (
                             bundle.seqnum
                         )
+                        # P1 (plan-set 2026-09-05): the ROB matches this
+                        # update on (tid, rob_idx); seqnum stays populated
+                        # for traces.
+                        _rob_update.wb_rob_update_rob_idx[_wb_slot] = (
+                            bundle.rob_idx
+                            if hasattr(bundle, "rob_idx")
+                            else 0
+                        )
+                        _rob_update.wb_rob_update_tid[_wb_slot] = bundle.tid
                         _rob_update.wb_rob_update_set_completed[_wb_slot] = (
                             True
                         )

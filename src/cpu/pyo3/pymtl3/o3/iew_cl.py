@@ -161,8 +161,18 @@ class IEWCL(Component):
         # fires iew_to_commit with the squash target.
         s.pending_mem_violation = None  # (tid, load_seq, load_pc) or None
 
-        def _wb_mispredict_handler(seqnum, tid, actual_target, branch_taken):
-            s.pending_mispredict = (seqnum, tid, actual_target, branch_taken)
+        # P1: the handler also buffers the branch's rob_idx (ROB slot
+        # identity) so the commit-side recovery matches on rob_idx.
+        def _wb_mispredict_handler(
+            seqnum, tid, actual_target, branch_taken, rob_idx=0
+        ):
+            s.pending_mispredict = (
+                seqnum,
+                tid,
+                actual_target,
+                branch_taken,
+                rob_idx,
+            )
 
         s.lsq = LSQParentCL(
             cfg_max_threads=cfg_max_threads
@@ -985,13 +995,17 @@ class IEWCL(Component):
             return IEWToCommitReq(max_threads=s.cfg_max_threads)
 
         # cl_check: const_func
-        def _make_iew_commit_mispredict_inst(seqnum, tid, pc, pred_pc):
-            return IEWCommitMispredictInst(
+        def _make_iew_commit_mispredict_inst(
+            seqnum, tid, pc, pred_pc, rob_idx=0
+        ):
+            mp = IEWCommitMispredictInst(
                 ic_misp_inst_seqnum=seqnum,
                 ic_misp_inst_tid=tid,
                 ic_misp_inst_pc=pc,
                 ic_misp_inst_pred_pc=pred_pc,
+                ic_misp_rob_idx=rob_idx,
             )
+            return mp
 
         # ================================================================
         # @update_once: memory violation → pending_mem_violation buffer
@@ -1072,7 +1086,9 @@ class IEWCL(Component):
             # The mispredicted branch itself has already executed, so
             # ic_include_squash_inst=False (keep branch, squash younger only).
             elif s.pending_mispredict is not None:
-                seqnum, tid, actual_target, branch_taken = s.pending_mispredict
+                seqnum, tid, actual_target, branch_taken, rob_idx = (
+                    s.pending_mispredict
+                )
                 import os as _os_mp
 
                 if _os_mp.environ.get("BGE_DEBUG") or _os_mp.environ.get(
@@ -1095,6 +1111,7 @@ class IEWCL(Component):
                         tid,
                         0,
                         0,
+                        rob_idx,
                     )
                 ]
                 s.iew_to_commit(req)

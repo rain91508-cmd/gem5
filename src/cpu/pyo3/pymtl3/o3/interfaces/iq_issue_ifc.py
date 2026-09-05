@@ -37,12 +37,17 @@ class IQIssueReq:
     uop_type: Optional[MemUopType] = None  # MemIQ STA/STD/LDA (ADR 0027)
     lq_idx: int = -1   # for LDA/STA: write eff_addr to LQ
     sq_idx: int = -1   # for STA/STD: write eff_addr/data to SQ
+    # P1 (plan-set 2026-09-05): ROB slot index of the issuing instruction,
+    # stored on the IQ entry at install and carried on the issue bundle so
+    # downstream completion bundles can key ROB updates on rob_idx.
+    rob_idx: int = 0
 
     def to_dict(self) -> Dict:
         return {
             "inst": None,  # Python object reference, not serializable
             "fu_idx": int(self.fu_idx),
             "squashed": bool(self.squashed),
+            "rob_idx": int(self.rob_idx),
         }
 
     @classmethod

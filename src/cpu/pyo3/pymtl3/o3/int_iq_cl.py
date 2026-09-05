@@ -108,6 +108,9 @@ class IntIQCL(Component):
                 "all_srcs_ready": False,
                 "is_non_spec": False,  # Non-speculative: wait for commit head
                 "seqnum": 0,  # For scheduleNonSpec CAM lookup
+                # P1 (plan-set 2026-09-05): ROB slot index (identity key for
+                # completion/recovery matching downstream).
+                "rob_idx": 0,
                 # ADR 0033 fields (§3, §4, §9, §12)
                 "consumer_mask": 0,  # 64-bit bit-vector: bit k = consumer global ID k depends on this
                 "pending_src_count": 0,  # Counter: distinct producers this entry depends on
@@ -250,11 +253,12 @@ class IntIQCL(Component):
 
         # R32: Local helper wrapping external constructor.
         # cl_check: const_func
-        def _make_iq_issue_req(inst, fu_idx, squashed):
+        def _make_iq_issue_req(inst, fu_idx, squashed, rob_idx=0):
             return IQIssueReq(
                 inst=inst,
                 fu_idx=fu_idx,
                 squashed=squashed,
+                rob_idx=rob_idx,
             )
 
         # -------------------------------------------------------------------
@@ -1011,6 +1015,7 @@ class IntIQCL(Component):
                         inst=entry["inst"],
                         fu_idx=0,  # FU allocation deferred
                         squashed=squashed,
+                        rob_idx=entry.get("rob_idx", 0),
                     )
                 )
                 # ADR 0033 §9: Buffer "mark issued" op for @update_ff.
@@ -1179,6 +1184,10 @@ class IntIQCL(Component):
                     entry["inst"] = req.inst
                     entry["tid"] = req.inst.tid if req.inst else 0
                     entry["seqnum"] = req.inst.seqnum if req.inst else 0
+                    # P1: store the ROB slot index at install.
+                    entry["rob_idx"] = (
+                        getattr(req.inst, "rob_idx", 0) if req.inst else 0
+                    )
                     # Non-speculative: set flag, mark all srcs ready
                     # (no real data dependencies), block issue until
                     # scheduleNonSpec from Commit.

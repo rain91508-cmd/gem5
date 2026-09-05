@@ -983,6 +983,12 @@ class CommitCL(Component):
                                                     seqnum=(
                                                         mp.ic_misp_inst_seqnum
                                                     ),
+                                                    # P1: rob_idx is the
+                                                    # identity match key;
+                                                    # seqnum stays a payload.
+                                                    rob_idx=(
+                                                        mp.ic_misp_rob_idx
+                                                    ),
                                                 )
                                             )
                                             if (
@@ -1004,8 +1010,11 @@ class CommitCL(Component):
                                                     _find_resp.inst.robhi_bb_idx
                                                     >= 0
                                                 ):
+                                                    # P1: end_of_bb write is
+                                                    # keyed by (tid, rob_idx).
                                                     s.rob_set_end_of_bb(
-                                                        mp.ic_misp_inst_seqnum
+                                                        tid,
+                                                        mp.ic_misp_rob_idx,
                                                     )
                                                 # ADR-0015 (c): carry the
                                                 # mispredicted branch's ACTUAL

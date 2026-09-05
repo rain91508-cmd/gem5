@@ -188,7 +188,7 @@ class TestInFlightCounter:
         state_* visibility (Pitfall 2).
         """
         dut = make_write_back()
-        dut.ro_inst_issued(seqnum=10, tid=0)
+        dut.ro_inst_issued(tid=0)
         dut.sim_tick()  # @update_once sees pending, @update_ff commits
         dut.sim_tick()  # state_* now visible
         assert dut.state_in_flight_count[0] == 1
@@ -199,8 +199,8 @@ class TestInFlightCounter:
         Setup: issue 2 instructions (counter=2), then complete 1 (counter=1).
         """
         dut = make_write_back()
-        dut.ro_inst_issued(seqnum=10, tid=0)
-        dut.ro_inst_issued(seqnum=11, tid=0)
+        dut.ro_inst_issued(tid=0)
+        dut.ro_inst_issued(tid=0)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_in_flight_count[0] == 2  # both issued
@@ -223,7 +223,7 @@ class TestInFlightCounter:
         (in real pipeline, squash only occurs when in-flight instrs exist).
         """
         dut = make_write_back()
-        dut.ro_inst_issued(seqnum=10, tid=0)  # in-flight → prevents auto-clear
+        dut.ro_inst_issued(tid=0)  # in-flight → prevents auto-clear
         dut.ic_squash(tid=0, seqnum=100, max_seqnum=10000)
         dut.sim_tick()
         dut.sim_tick()
@@ -349,7 +349,7 @@ class TestSquashAtCompletion:
 
         # WB-NEW-4: issue instruction first so in_flight_count > 0,
         # preventing auto-clear from clearing the boundary.
-        dut.ro_inst_issued(seqnum=60, tid=0)
+        dut.ro_inst_issued(tid=0)
         # Set squash boundary to 50
         dut.ic_squash(tid=0, seqnum=50, max_seqnum=10000)
         dut.sim_tick()
@@ -433,7 +433,9 @@ class TestBranchForwarding:
         dut.sim_tick()
 
         assert len(calls) == 1
-        assert calls[0] == (42, 0, 0x2000, True)
+        # P1 (plan-set 2026-09-05): the handler also carries rob_idx
+        # (ROB slot identity) as a 5th arg.
+        assert calls[0] == (42, 0, 0x2000, True, 0)
 
     def test_no_mispredict_no_call(self):
         calls = []
@@ -650,9 +652,9 @@ class TestPendingWBQueue:
         rf_calls = capture_rf_write(dut)
         # WB-NEW-4: issue instructions first so in_flight_count > 0,
         # preventing auto-clear from clearing the boundary.
-        dut.ro_inst_issued(seqnum=10, tid=0)
-        dut.ro_inst_issued(seqnum=20, tid=0)
-        dut.ro_inst_issued(seqnum=30, tid=0)
+        dut.ro_inst_issued(tid=0)
+        dut.ro_inst_issued(tid=0)
+        dut.ro_inst_issued(tid=0)
         dut.ic_squash(tid=0, seqnum=15, max_seqnum=10000)
         dut.sim_tick()
         dut.sim_tick()
@@ -889,7 +891,7 @@ class TestDirectComplete:
     def test_direct_complete_decrements_counter(self):
         """direct_complete decrements state_in_flight_count[tid]."""
         dut = make_write_back()
-        dut.ro_inst_issued(seqnum=10, tid=0)
+        dut.ro_inst_issued(tid=0)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_in_flight_count[0] == 1
@@ -1075,7 +1077,7 @@ class TestSquashBoundaryAutoClear:
         """
         dut = make_write_back()
         # Issue instruction (counter → 1)
-        dut.ro_inst_issued(seqnum=10, tid=0)
+        dut.ro_inst_issued(tid=0)
         # Squash (boundary → 5)
         dut.ic_squash(tid=0, seqnum=5, max_seqnum=10000)
         dut.sim_tick()  # commit issued + boundary
@@ -1104,8 +1106,8 @@ class TestSquashBoundaryAutoClear:
         """
         dut = make_write_back()
         # Issue 2 instructions (counter → 2)
-        dut.ro_inst_issued(seqnum=10, tid=0)
-        dut.ro_inst_issued(seqnum=11, tid=0)
+        dut.ro_inst_issued(tid=0)
+        dut.ro_inst_issued(tid=0)
         dut.ic_squash(tid=0, seqnum=5, max_seqnum=10000)
         dut.sim_tick()
         assert dut.state_in_flight_count[0] == 2
@@ -1127,7 +1129,7 @@ class TestSquashBoundaryAutoClear:
         that completion still needs the squash check at pop time.
         """
         dut = make_write_back()
-        dut.ro_inst_issued(seqnum=10, tid=0)
+        dut.ro_inst_issued(tid=0)
         dut.ic_squash(tid=0, seqnum=5, max_seqnum=10000)
         dut.sim_tick()
         # Complete (counter → 0) but don't tick to process yet
@@ -1276,10 +1278,12 @@ class TestIndividualParams:
         )
 
     def test_wb_mispredict_called_with_four_individual_args(self):
-        """cfg_wb_mispredict_handler(seqnum, tid, target, taken) — 4 individual args.
+        """cfg_wb_mispredict_handler(seqnum, tid, target, taken, rob_idx) — 5 individual args.
 
         R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL was REMOVED;
         mispredict now flows via the G5 cfg_wb_mispredict_handler callable.
+        P1 (plan-set 2026-09-05): rob_idx (ROB slot identity) added as the
+        5th arg so Commit keys rob_find/set_end_of_bb on it.
         """
         arg_counts = []
         dut = make_write_back(
@@ -1295,8 +1299,8 @@ class TestIndividualParams:
         dut.fu_complete(b)
         dut.sim_tick()
 
-        assert arg_counts == [4], (
-            f"WB-NEW-2: cfg_wb_mispredict_handler should pass 4 args, got {arg_counts}"
+        assert arg_counts == [5], (
+            f"WB-NEW-2 + P1: cfg_wb_mispredict_handler should pass 5 args (incl rob_idx), got {arg_counts}"
         )
 
     def test_wb_fault_called_with_three_individual_args(self):

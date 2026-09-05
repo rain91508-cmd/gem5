@@ -474,6 +474,14 @@ class ReadOperandBaseCL(Component):
             # Notify WriteBack
             s.ro_inst_issued(inst.tid)
 
+            # P1 (plan-set 2026-09-05): ROB slot index carried from the IQ
+            # issue bundle (fallback: dispatch-stamped inst attribute, then 0
+            # for older test mocks). Copied onto the FU operand / direct
+            # complete bundles so the ROB update matches on rob_idx.
+            _rob_idx = getattr(
+                req, "rob_idx", getattr(inst, "rob_idx", 0) if inst else 0
+            )
+
             # direct_complete: short-circuit for NoNeedFU / pre-exec fault /
             # predicate-false (bypasses FUPool compute).
             # NOT for squashed instructions (those go through FUPool with
@@ -499,6 +507,7 @@ class ReadOperandBaseCL(Component):
                     valid=True,
                     seqnum=inst.seqnum if inst else 0,
                     tid=inst.tid if inst else 0,
+                    rob_idx=_rob_idx,
                     dest_count=inst.numDestRegs if inst else 0,
                     wbinfo=wbinfo,
                     fault_detect=(fault is not None),
@@ -566,6 +575,7 @@ class ReadOperandBaseCL(Component):
                     uop_type=req.uop_type,  # ADR 0030
                     lq_idx=req.lq_idx,  # ADR 0030
                     sq_idx=req.sq_idx,  # ADR 0030
+                    rob_idx=_rob_idx,  # P1: ROB slot identity
                     wbinfo=wbinfo,
                 )
                 s.fu_operand(fu_req)

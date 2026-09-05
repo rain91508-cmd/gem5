@@ -2163,6 +2163,11 @@ class RenameCL(Component):
                     # the IQDispatchReq. The ROB populates resp.sre_id[i]
                     # at insert time (DISPATCHING SRE allocation).
                     ri_inst.ri_inst_sre_id = rob_insert_resp.sre_id[inst_idx]
+                    # P1 (plan-set 2026-09-05): thread the ROB-assigned slot
+                    # index through the rename bundle so Dispatch stamps it on
+                    # the inst and every downstream completion/recovery message
+                    # can carry rob_idx as the ROB identity key.
+                    ri_inst.ri_inst_rob_idx = rob_insert_resp.rob_idx[inst_idx]
                     s._pre_rename_to_iew_req.ri_valid[
                         to_iew_index + inst_idx
                     ] = True

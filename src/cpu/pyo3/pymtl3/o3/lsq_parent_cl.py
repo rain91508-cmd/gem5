@@ -471,6 +471,7 @@ class LSQParentCL(Component):
         # state_* — the write still happens in @update_ff.
         s.pending_insert_load = False
         s.pending_insert_load_seqnum = 0
+        s.pending_insert_load_rob_idx = 0  # P1
         s.pending_insert_load_tid = 0
         s.pending_insert_load_pc = 0
         s.pending_insert_load_strictly_ordered = False
@@ -529,6 +530,7 @@ class LSQParentCL(Component):
 
         s.pending_insert_store = False
         s.pending_insert_store_seqnum = 0
+        s.pending_insert_store_rob_idx = 0  # P1
         s.pending_insert_store_tid = 0
         s.pending_insert_store_pc = 0
         s.pending_insert_store_is_atomic = False
@@ -727,6 +729,7 @@ class LSQParentCL(Component):
                 is_acquire=False,  # rv64ua: aq acquire barrier (Tier-2)
                 sq_idx=-1,  # rv64ua: paired AMO SQ entry (for set_amo_data)
                 force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
+                rob_idx=0,  # P1: ROB slot index (identity key for WB/ROB)
             ):
                 lq_idx = tid * s.cfg_lq_per_thread + s.state_lq_alloc[tid]
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
@@ -763,6 +766,7 @@ class LSQParentCL(Component):
                 s.pending_insert_load_dest_phys_reg = dest_phys_reg  # Bug 5
                 s.pending_insert_load_is_acquire = is_acquire  # rv64ua
                 s.pending_insert_load_sq_idx = sq_idx  # rv64ua
+                s.pending_insert_load_rob_idx = rob_idx  # P1
                 s.pending_insert_load_lq_idx = lq_idx
                 s.pending_insert_load_processed = False
                 return lq_idx
@@ -803,6 +807,7 @@ class LSQParentCL(Component):
                 dest_phys_reg=0,  # rv64ua: SC result dest (0/1) writeback
                 amo_op="",  # rv64ua: AMO op (from mnemonic at dispatch)
                 force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
+                rob_idx=0,  # P1: ROB slot index (identity key for WB/ROB)
             ):
                 sq_idx = tid * s.cfg_sq_per_thread + s.state_sq_alloc[tid]
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
@@ -844,6 +849,7 @@ class LSQParentCL(Component):
                     is_fence_store  # ADR 0029
                 )
                 s.pending_insert_store_force_virt = force_virt  # Hypervisor
+                s.pending_insert_store_rob_idx = rob_idx  # P1
                 s.pending_insert_store_sq_idx = sq_idx
                 s.pending_insert_store_processed = False
                 # rv64ua (D2): PLAIN atomics are SPECULATIVE — drop the blanket
@@ -1385,6 +1391,7 @@ class LSQParentCL(Component):
                 s.parent_lq_insert(
                     s.pending_insert_load_lq_idx,
                     s.pending_insert_load_seqnum,
+                    rob_idx=s.pending_insert_load_rob_idx,  # P1
                     tid=tid,
                     pc=s.pending_insert_load_pc,
                     strictly_ordered=s.pending_insert_load_strictly_ordered,
@@ -1440,6 +1447,7 @@ class LSQParentCL(Component):
                 s.parent_sq_insert(
                     s.pending_insert_store_sq_idx,
                     s.pending_insert_store_seqnum,
+                    rob_idx=s.pending_insert_store_rob_idx,  # P1
                     tid=tid,
                     pc=s.pending_insert_store_pc,
                     is_atomic=s.pending_insert_store_is_atomic,
@@ -1526,6 +1534,7 @@ class LSQParentCL(Component):
                             s.lq_core.state_lq[lq_idx]["dest_phys_reg"],
                             squashed=True,
                             is_async=False,
+                            rob_idx=s.lq_core.state_lq[lq_idx]["rob_idx"],
                         )
                     )
                     # ADR 0033 §9 Q13: squashed LDA fast path — fire
@@ -1558,6 +1567,7 @@ class LSQParentCL(Component):
                             0,
                             s.lq_core.state_lq[lq_idx]["dest_phys_reg"],
                             is_async=False,
+                            rob_idx=s.lq_core.state_lq[lq_idx]["rob_idx"],
                         )
                     )
                     # A1+B1 fix: use force_complete (same reason as squashed path)
@@ -1706,6 +1716,7 @@ class LSQParentCL(Component):
                             store_seqnum,
                             slot["tid"],
                             squashed=True,
+                            rob_idx=s.sq_store.state_sq[sq_idx]["rob_idx"],
                         )
                     )
                     # P1 class H: completed=True routed through the child's
@@ -1905,6 +1916,7 @@ class LSQParentCL(Component):
                                 entry["dest_phys_reg"],
                                 is_async=False,
                                 fault_info=_fi,
+                                rob_idx=entry["rob_idx"],
                             )
                         )
                         # ADR 0033 §9: Translation fault LDA completion — fire

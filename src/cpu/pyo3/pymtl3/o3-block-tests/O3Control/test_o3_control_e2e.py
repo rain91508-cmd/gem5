@@ -90,8 +90,17 @@ def make_decode_req(insts, tid=0):
     )
 
 
-def make_wb_update_req(seqnum_list, set_completed=True, set_can_commit=True):
-    """Create a WBToROBUpdate marking instructions as complete."""
+def make_wb_update_req(
+    seqnum_list,
+    set_completed=True,
+    set_can_commit=True,
+    rob_idx_list=None,
+):
+    """Create a WBToROBUpdate marking instructions as complete.
+
+    P1 (plan-set 2026-09-05): the ROB matches WB updates on (tid, rob_idx);
+    tests pass rob_idx_list (slot 0 for a single fresh insert).
+    """
     from o3.interfaces.wb_rob_ifc import WBToROBUpdate
 
     req = WBToROBUpdate()
@@ -100,6 +109,8 @@ def make_wb_update_req(seqnum_list, set_completed=True, set_can_commit=True):
             break
         req.wb_rob_update_valid[i] = True
         req.wb_rob_update_seqnum[i] = seqnum
+        if rob_idx_list is not None and i < len(rob_idx_list):
+            req.wb_rob_update_rob_idx[i] = rob_idx_list[i]
         req.wb_rob_update_set_completed[i] = set_completed
         req.wb_rob_update_set_can_commit[i] = set_can_commit
     req.wb_rob_update_size = min(len(seqnum_list), P.MaxWidth)
@@ -270,7 +281,7 @@ class TestWBUpdate:
         assert dut.rob.get_count(0) == 1
         # Send WB update via external interface
         wb_req = make_wb_update_req(
-            [10], set_completed=True, set_can_commit=True
+            [10], set_completed=True, set_can_commit=True, rob_idx_list=[0]
         )
         dut.rob_wb_update(wb_req)
         wrapper.sim_tick()  # @update_ff applies WB

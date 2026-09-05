@@ -117,6 +117,11 @@ class RenameROBInsertResp:
     # which speculation epoch (SRE) this instruction belongs to. Threaded
     # through Rename → Dispatch → IQ for the issue-time squash check.
     sre_id: List[int] = field(default_factory=lambda: [0] * P.MaxWidth)
+    # P1 (plan-set 2026-09-05): per-slot ROB slot index assigned by the ROB at
+    # insert time (slot = tail_ptr % max_entries at allocation). Threaded
+    # through Rename → Dispatch → IQ → Execute/FU → WB so every completion /
+    # recovery message carries rob_idx as the identity key for ROB matching.
+    rob_idx: List[int] = field(default_factory=lambda: [0] * P.MaxWidth)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -127,6 +132,7 @@ class RenameROBInsertResp:
             "rob_is_full_per_thread": list(self.rob_is_full_per_thread),
             "rob_is_empty_per_thread": list(self.rob_is_empty_per_thread),
             "sre_id": list(self.sre_id),
+            "rob_idx": list(self.rob_idx),
         }
 
     @classmethod
@@ -143,6 +149,7 @@ class RenameROBInsertResp:
                 "rob_is_empty_per_thread", [False] * P.MaxThreads
             ),
             sre_id=d.get("sre_id", [0] * P.MaxWidth),
+            rob_idx=d.get("rob_idx", [0] * P.MaxWidth),
         )
 
 

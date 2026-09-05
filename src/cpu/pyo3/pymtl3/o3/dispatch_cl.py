@@ -407,6 +407,12 @@ class DispatchCL(Component):
             # SRE id; the shadow's IDLE state means no squash).
             sre_id = inst_dict.get("ri_inst_sre_id", 0)
 
+            # --- P1 (plan-set 2026-09-05): ROB slot index (from ROB insert
+            # via Rename bundle). Stamped on the inst so IQ entries, issue
+            # bundles and FU/LSQ completion bundles carry rob_idx as the ROB
+            # identity key for WB/commit matching.
+            rob_idx = inst_dict.get("ri_inst_rob_idx", 0)
+
             # --- Machine instruction word (for re-decoding) ---
             # Priority: ri_inst_static_opcode (real Rename) →
             # dr_inst_static_opcode (test harness using Decode format) →
@@ -468,6 +474,8 @@ class DispatchCL(Component):
             if real_inst is not None:
                 real_inst.seqnum = seqnum
                 real_inst.tid = tid
+                # P1: ROB slot index stamped on the inst (identity key).
+                real_inst.rob_idx = rob_idx
                 real_inst.op_class = op_class_str
                 real_inst.phys_src_reg = phys_src
                 real_inst.phys_dest_reg = phys_dest
@@ -490,6 +498,7 @@ class DispatchCL(Component):
                 inst = types.SimpleNamespace(
                     seqnum=seqnum,
                     tid=tid,
+                    rob_idx=rob_idx,
                     op_class=op_class_str,
                     phys_src_reg=phys_src,
                     phys_dest_reg=phys_dest,
@@ -823,6 +832,14 @@ class DispatchCL(Component):
                     head_seqnum = head_inst.get(
                         "ri_inst_seqnum", head_inst.get("seqnum", 0)
                     )
+                    # P1: ROB slot index for the LSQ entry (identity key so
+                    # load/store completion bundles carry rob_idx back to WB).
+                    head_rob_idx = (
+                        iq_req.inst.rob_idx
+                        if iq_req.inst is not None
+                        and hasattr(iq_req.inst, "rob_idx")
+                        else head_inst.get("ri_inst_rob_idx", 0)
+                    )
                     head_pc = head_inst.get(
                         "ri_inst_pc", head_inst.get("pc", 0)
                     )
@@ -972,6 +989,7 @@ class DispatchCL(Component):
                             head_seqnum,
                             tid,
                             head_pc,
+                            rob_idx=head_rob_idx,
                             is_atomic=_is_atomic,
                             mem_size=head_mem_size,
                             is_sc=_is_sc,
@@ -1001,6 +1019,7 @@ class DispatchCL(Component):
                             head_seqnum,
                             tid,
                             head_pc,
+                            rob_idx=head_rob_idx,
                             mem_size=head_mem_size,
                             is_lr=_is_lr,
                             is_atomic=_is_atomic,

@@ -12,6 +12,10 @@ class IEWCommitMispredictInst:
     ic_misp_inst_tid: int = 0
     ic_misp_inst_pc: int = 0
     ic_misp_inst_pred_pc: int = 0
+    # P1 (plan-set 2026-09-05): ROB slot index of the mispredicted branch.
+    # Commit keys its rob_find / rob_set_end_of_bb recovery on rob_idx;
+    # seqnum stays as a diagnostic payload.
+    ic_misp_rob_idx: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -19,6 +23,7 @@ class IEWCommitMispredictInst:
             "ic_misp_inst_tid": self.ic_misp_inst_tid,
             "ic_misp_inst_pc": _u64(self.ic_misp_inst_pc),
             "ic_misp_inst_pred_pc": _u64(self.ic_misp_inst_pred_pc),
+            "ic_misp_rob_idx": int(self.ic_misp_rob_idx),
         }
 
     @classmethod
@@ -28,6 +33,7 @@ class IEWCommitMispredictInst:
             ic_misp_inst_tid=d.get("ic_misp_inst_tid", 0),
             ic_misp_inst_pc=d.get("ic_misp_inst_pc", 0),
             ic_misp_inst_pred_pc=d.get("ic_misp_inst_pred_pc", 0),
+            ic_misp_rob_idx=d.get("ic_misp_rob_idx", 0),
         )
 
 

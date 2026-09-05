@@ -28,6 +28,15 @@ class WBToROBUpdate:
     wb_rob_update_seqnum: List[int] = field(
         default_factory=lambda: [0] * P.MaxWidth
     )
+    # P1 (plan-set 2026-09-05): ROB slot index + thread id per slot. The ROB
+    # matches WB updates on (tid, rob_idx) equality; seqnum stays populated
+    # as a diagnostic/trace payload.
+    wb_rob_update_rob_idx: List[int] = field(
+        default_factory=lambda: [0] * P.MaxWidth
+    )
+    wb_rob_update_tid: List[int] = field(
+        default_factory=lambda: [0] * P.MaxWidth
+    )
     wb_rob_update_dest_reg: List[List[PhysRegId]] = field(
         default_factory=lambda: [
             [PhysRegId()] * P.MaxDestRegs for _ in range(P.MaxWidth)
@@ -85,6 +94,10 @@ class WBToROBUpdate:
             "wb_rob_update_seqnum": [
                 _u48(v) for v in self.wb_rob_update_seqnum
             ],
+            "wb_rob_update_rob_idx": [
+                int(v) for v in self.wb_rob_update_rob_idx
+            ],
+            "wb_rob_update_tid": [int(v) for v in self.wb_rob_update_tid],
             "wb_rob_update_dest_reg": [
                 [r.to_dict() for r in regs]
                 for regs in self.wb_rob_update_dest_reg
@@ -133,6 +146,10 @@ class WBToROBUpdate:
             wb_rob_update_seqnum=d.get(
                 "wb_rob_update_seqnum", [0] * P.MaxWidth
             ),
+            wb_rob_update_rob_idx=d.get(
+                "wb_rob_update_rob_idx", [0] * P.MaxWidth
+            ),
+            wb_rob_update_tid=d.get("wb_rob_update_tid", [0] * P.MaxWidth),
             wb_rob_update_dest_reg=[
                 [PhysRegId.from_dict(r) for r in regs]
                 for regs in d.get(

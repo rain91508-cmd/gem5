@@ -394,6 +394,8 @@ def make_wb_update(
     set_completed=None,
     set_can_commit=None,
     fault_list=None,
+    rob_idx_list=None,
+    tid_list=None,
 ):
     """Create a WBToROBUpdate.
 
@@ -417,6 +419,12 @@ def make_wb_update(
         req.wb_rob_update_valid[i] = valid_list[i]
         if i < len(seqnum_list):
             req.wb_rob_update_seqnum[i] = seqnum_list[i]
+        # P1 (plan-set 2026-09-05): the ROB matches WB updates on
+        # (tid, rob_idx); seqnum is diagnostic only.
+        if rob_idx_list is not None and i < len(rob_idx_list):
+            req.wb_rob_update_rob_idx[i] = rob_idx_list[i]
+        if tid_list is not None and i < len(tid_list):
+            req.wb_rob_update_tid[i] = tid_list[i]
 
     if set_completed is not None:
         for i in range(min(len(set_completed), N)):

@@ -104,6 +104,11 @@ class DynInstRename:
     # ADR 0034 §4: SRE ID assigned by the ROB at insert time. Threaded
     # through Rename → Dispatch → IQ for the issue-time squash check.
     ri_inst_sre_id: int = 0
+    # P1 (plan-set 2026-09-05): ROB slot index assigned by the ROB at insert
+    # time, returned in RenameROBInsertResp.rob_idx and threaded through
+    # Dispatch → IQ → Execute/FU → WB so completion/recovery messages carry
+    # rob_idx as the ROB identity key.
+    ri_inst_rob_idx: int = 0
     ri_inst_branch_type: int = 0
     ri_inst_is_uncond: bool = False
 
@@ -164,6 +169,7 @@ class DynInstRename:
             "ri_inst_fault": self.ri_inst_fault,
             "ri_inst_fault_addr": _u64(self.ri_inst_fault_addr),
             "ri_inst_sre_id": self.ri_inst_sre_id,
+            "ri_inst_rob_idx": self.ri_inst_rob_idx,
             "ri_inst_branch_type": self.ri_inst_branch_type & 0x7,
             "ri_inst_is_uncond": bool(self.ri_inst_is_uncond),
         }
@@ -242,6 +248,7 @@ class DynInstRename:
             ri_inst_fault=d.get("ri_inst_fault", 0),
             ri_inst_fault_addr=d.get("ri_inst_fault_addr", 0),
             ri_inst_sre_id=d.get("ri_inst_sre_id", 0),
+            ri_inst_rob_idx=d.get("ri_inst_rob_idx", 0),
             ri_inst_branch_type=d.get("ri_inst_branch_type", 0),
             ri_inst_is_uncond=d.get("ri_inst_is_uncond", False),
         )

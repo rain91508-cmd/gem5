@@ -76,6 +76,10 @@ class FUOperandReq:
     uop_type: "MemUopType" = None  # MemUopType.NONE/STA/STD/LDA
     lq_idx: int = -1               # for LDA: load queue index
     sq_idx: int = -1               # for STA: store queue index
+    # P1 (plan-set 2026-09-05): ROB slot index of the instruction, carried
+    # from the IQ issue bundle so the completion bundle can key the ROB
+    # update on rob_idx (identity match replaces seqnum equality).
+    rob_idx: int = 0
     # ADR 0025 - WBInfo sub-bundle populated by ReadOperand at dispatch time.
     # Forwarded through FUPool to WriteBack on the completion bundle.
     wbinfo: "WBInfo" = None  # set by ReadOperand at dispatch (lazy import below)
@@ -101,5 +105,6 @@ class FUOperandReq:
             "uop_type": str(self.uop_type) if self.uop_type is not None else None,
             "lq_idx": int(self.lq_idx),
             "sq_idx": int(self.sq_idx),
+            "rob_idx": int(self.rob_idx),
             "wbinfo": self.wbinfo.to_dict() if self.wbinfo is not None else {},
         }

@@ -125,6 +125,9 @@ class MemIQCL(Component):
                 "all_srcs_ready": False,
                 "is_non_spec": False,
                 "seqnum": 0,
+                # P1 (plan-set 2026-09-05): ROB slot index (identity key for
+                # completion/recovery matching downstream).
+                "rob_idx": 0,
                 "lq_idx": -1,
                 "sq_idx": -1,
                 # ADR 0033 fields (§3, §4, §9, §12)
@@ -248,7 +251,7 @@ class MemIQCL(Component):
         # R32: Local helper wrapping external constructor.
         # cl_check: const_func
         def _make_iq_issue_req(
-            inst, fu_idx, squashed, uop_type, lq_idx, sq_idx
+            inst, fu_idx, squashed, uop_type, lq_idx, sq_idx, rob_idx=0
         ):
             return IQIssueReq(
                 inst=inst,
@@ -257,6 +260,7 @@ class MemIQCL(Component):
                 uop_type=uop_type,
                 lq_idx=lq_idx,
                 sq_idx=sq_idx,
+                rob_idx=rob_idx,
             )
 
         # -------------------------------------------------------------------
@@ -280,6 +284,10 @@ class MemIQCL(Component):
             entry["tid"] = tid
             entry["uop_type"] = uop_type
             entry["seqnum"] = seqnum
+            # P1: store the ROB slot index at install.
+            entry["rob_idx"] = (
+                getattr(req.inst, "rob_idx", 0) if req.inst else 0
+            )
             entry["lq_idx"] = req.lq_idx
             entry["sq_idx"] = req.sq_idx
             entry["is_non_spec"] = getattr(req, "is_non_speculative", False)
@@ -1006,6 +1014,7 @@ class MemIQCL(Component):
                         uop_type=uop,
                         lq_idx=entry.get("lq_idx", -1),
                         sq_idx=entry.get("sq_idx", -1),
+                        rob_idx=entry.get("rob_idx", 0),
                     )
                 )
                 # Buffer issue op for @update_ff section 1.

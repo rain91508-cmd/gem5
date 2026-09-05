@@ -127,6 +127,8 @@ class LQCoreCL(Component):
                 result[i] = {
                     "valid": False,
                     "seqnum": 0,
+                    # P1 (plan-set 2026-09-05): ROB slot index (identity key).
+                    "rob_idx": 0,
                     "phys_addr": 0,
                     "size": 0,
                     "is_signed": False,  # sign-extend load data (lb/lh/lw)
@@ -471,6 +473,7 @@ class LQCoreCL(Component):
             0  # ADR 0024 D1: passed in from parent (dispatch-time alloc)
         )
         s.pending_insert_seqnum = 0
+        s.pending_insert_rob_idx = 0  # P1
         s.pending_insert_size = 0
         s.pending_insert_is_signed = False  # sign-extend for lb/lh/lw
         s.pending_insert_sq_head = 0
@@ -761,10 +764,13 @@ class LQCoreCL(Component):
                 force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
                 # Revision 6b: youngest older store sq_idx (set at dispatch).
                 youngest_older_store_sq_idx=-1,
+                # P1 (plan-set 2026-09-05): ROB slot index (identity key).
+                rob_idx=0,
             ):
                 s.pending_insert = True
                 s.pending_insert_lq_idx = lq_idx  # ADR 0024 D1
                 s.pending_insert_seqnum = seqnum
+                s.pending_insert_rob_idx = rob_idx  # P1
                 s.pending_insert_size = size
                 s.pending_insert_is_signed = is_signed
                 s.pending_insert_sq_head = sq_head
@@ -1297,6 +1303,7 @@ class LQCoreCL(Component):
                 entry = s.next_lq_A[idx]
                 entry["valid"] = True
                 entry["seqnum"] = s.pending_insert_seqnum
+                entry["rob_idx"] = s.pending_insert_rob_idx  # P1
                 entry["phys_addr"] = 0
                 # ADR 0024 D1: size/vaddr/is_lr are EXECUTE-time fields owned
                 # by execute_load (written directly to the entry by parent's
@@ -1581,6 +1588,7 @@ class LQCoreCL(Component):
                                     ),
                                     merged_fault,
                                     entry["dest_phys_reg"],
+                                    rob_idx=entry["rob_idx"],
                                 )
                             )
                             # ADR 0033 §9: LDA completion — fire fu_real_complete
@@ -1663,6 +1671,7 @@ class LQCoreCL(Component):
                                     ),
                                     merged_fault,
                                     entry["dest_phys_reg"],
+                                    rob_idx=entry["rob_idx"],
                                 )
                             )
                             # ADR 0033 §9: LDA completion — fire fu_real_complete
@@ -1740,6 +1749,7 @@ class LQCoreCL(Component):
                                     ),
                                     s.pending_dcache_resp_fault,
                                     entry["dest_phys_reg"],
+                                    rob_idx=entry["rob_idx"],
                                 )
                             )
                             # ADR 0033 §9: LDA completion — fire fu_real_complete
@@ -2497,6 +2507,7 @@ class LQCoreCL(Component):
                             0,
                             entry["dest_phys_reg"],
                             is_async=False,
+                            rob_idx=entry["rob_idx"],
                         )
                     )
                     # ADR 0033 §9: LDA completion — fire fu_real_complete
@@ -2848,6 +2859,7 @@ class LQCoreCL(Component):
                 s.pending_insert = False
                 s.pending_insert_lq_idx = 0  # ADR 0024 D1
                 s.pending_insert_seqnum = 0
+                s.pending_insert_rob_idx = 0  # P1
                 s.pending_insert_size = 0
                 s.pending_insert_is_signed = False
                 s.pending_insert_sq_head = 0

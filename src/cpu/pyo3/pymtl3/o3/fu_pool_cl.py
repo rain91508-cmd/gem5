@@ -720,6 +720,8 @@ class FUPoolCL(Component):
                     # Squashed bypass: skip compute, set squashed=True
                     bundle.valid = True
                     bundle.seqnum = req.seqnum
+                    # P1: carry the ROB slot identity on the completion.
+                    bundle.rob_idx = req.rob_idx
                     bundle.tid = getattr(req.inst, "tid", 0) if req.inst else 0
                     bundle.squashed = True
                     bundle.inst_list_idx = req.inst_list_idx
@@ -1155,6 +1157,8 @@ class FUPoolCL(Component):
                     # Populate bundle
                     bundle.valid = True
                     bundle.seqnum = req.seqnum
+                    # P1: carry the ROB slot identity on the completion.
+                    bundle.rob_idx = req.rob_idx
                     bundle.tid = getattr(req.inst, "tid", 0)
                     bundle.squashed = False
                     bundle.inst_list_idx = req.inst_list_idx
@@ -1390,6 +1394,8 @@ class FUPoolCL(Component):
                     )
                     bundle.valid = True
                     bundle.seqnum = req.seqnum
+                    # P1: carry the ROB slot identity on the completion.
+                    bundle.rob_idx = req.rob_idx
                     bundle.tid = getattr(req.inst, "tid", 0) if req.inst else 0
                     bundle.squashed = False
                     bundle.dest_count = req.dest_count
