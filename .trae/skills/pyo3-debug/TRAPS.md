@@ -506,3 +506,21 @@ in markdown docs, never in any `.py` file. The doc claim "read at
    `PYO3_SCHED_SEED` is a legacy/harness name that was never wired up.
 3. **Default schedule (det=0) is PATH-DEPENDENT.** Always use det=1 or
    `PYMTL3_SCHED_PERM_SEED` for reliable A/B comparison.
+
+### 20. M(m) edges are silently dead when m is called only through construct-local helpers
+
+pymtl3's GenDAGPass propagates `U(a) < M(m)` edges only through method calls visible in
+each block's OWN AST (`all_upblk_calls`). If the callee method `m` is invoked only inside
+construct-local helper functions (e.g. `_do_squash`, `_do_update_step`), the call is
+NEVER recorded, so the M-edge generates NO ordering — silently, with no warning.
+Symptom: an "expressed" constraint has no effect; a same-cycle buffering order you
+believe you pinned (e.g. BTB install via `U(up_bpu_comb) < M(s.btb_update_req)`,
+bpred_unit_cl.py, found 2026-09-06) simply does not exist in the derived schedule.
+Fix: express the ordering as an explicit U<U edge on the callee's dispatch block instead
+(`U(up_bpu_comb) < U(s.btb.up_process)`), which enters `top._dag.all_constraints`
+directly. Audit technique: dump the derived schedule (tools/sched_bisect/dump_sched_hq.py)
+and check the pair you meant to order is actually in the order you need.
+Found during the BTB install->visibility fix (session_log 2026-09-06); candidate fix for
+the four equally-dead M-form edges (`cpred.update_hist_req`, `cpred.train_req`,
+`cpred.squash_to_req`, `btb_update_req`) is deferred pending a PendingVarCheckPass
+baseline decision.

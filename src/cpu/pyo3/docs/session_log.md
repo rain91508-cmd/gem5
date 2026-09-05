@@ -9,6 +9,81 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-09-06: **BTB install→visibility 1-cycle fix MERGED + VERIFIED (two-round arc; resolves the
+  2026-09-05 analysis + plan gap).**
+  - **Arc:** Phase-1 analysis (2026-09-05) measured 2-cycle install→visibility (intended 1;
+    N+1 post-redirect re-scan misses 36/36) and proposed the missing same-cycle edge. User
+    authorized ("add the missing constraints and test"); plan-set
+    `docs/superpowers/plans/2026-09-05-plan-set-btb-visibility.md`. First merge + verification
+    reported "mechanism effect absent on canonical" (layout-fragile) → reverted as a plan gap.
+    Analyzer round 2 re-rooted BOTH phenomena.
+  - **Root cause 1 (the bug):** the pre-existing M-form edge `U(up_bpu_comb) < M(s.btb_update_req)`
+    is DEAD scheduling code — pymtl3 GenDAGPass records method calls from each block's own AST
+    only, and `s.btb_update_req` is called only inside construct-local helpers
+    (`_do_update_step`/`_do_squash`/`_do_placeholder_alloc`), so no ordering ever existed; btb
+    `up_process` drained before `up_bpu_comb` buffered in every layout → installs visible only at
+    N+2. Now TRAPS.md Trap #20.
+  - **Root cause 2 (the false alarm):** bge cycles and `cpred mispred squash` are polluted by the
+    det=0 id() coin-flip (byte-identical code: canonical 2680/22 vs copy 2330/45 — path-dependent)
+    and a commit/backward-bus cadence race (fast vs slow regime). The first merge was probably
+    effective all along; its "regression" verdict used the polluted proxy.
+  - **Fix (merged, staged):** explicit `U(up_bpu_comb) < U(s.btb.up_process)` in BPredUnitCL
+    (`bpred_unit_cl.py:888`, sibling of cpred :879 / ras :880) + 7-line comment naming the
+    GenDAGPass blindspot. Diagnostics (`PYO3_BTB_VIS_DEBUG` in btb_cl.py) stayed in the copy,
+    never merged.
+  - **Validation (copy `sa-btb-vis2-pymtl3`, baseline `4ba814d650`):** BAD control 38 installs /
+    38 delayed / 18 race misses; with edge: delayed_apply=0 + access_hit_false=0 across det=0 AND
+    PYMTL3_SCHED_PERM_SEED 0-9 (11/11 regimes); rv64ui-p spread 8/8 PASS; BPredUnit 96; loop-ELF
+    self-loop first-hit 6→1 cyc; schedule dump shows btb::up_process after up_bpu_comb.
+  - **Canonical verification:** edge live in derived schedule (up_bpu_comb:60 →
+    bpu.btb::up_process:63, HQHASH 8c48dda004e9); spread 8/8 PASS (cycles within ±7 of copy);
+    BPredUnit 96; no diagnostics in canonical tree. VERIFIED → STAGED.
+  - **Acceptance metric rule (new):** BTB/bpred scheduling changes are gated on BTBVIS
+    delayed/miss counters across schedule regimes, NEVER on cycles or cpred-mispred-squash.
+  - **Files changed:** canonical `bpred_unit_cl.py` (+8 lines, staged). Copies
+    `sa-btb-vis2-pymtl3`/`sa-btb-vis-latency-pymtl3`/`sa-btb-vis-ctrl-pymtl3` deleted post-merge.
+  - **Resolves:** "BTB install→visibility 2-cycle latency" Open Issue (2026-09-05). Deferred:
+    spec §3.6 gap, cadence race, dead M-form edge cleanup, block-suite copy contamination
+    (all re-listed in status.md Open Issues).
+
+- 2026-09-05: **BTB install→visibility latency analysis (Phase 1, analysis-only;
+  no fix authorized).** User asked to quantify/characterize how long a BTB entry
+  installed at branch resolution takes to become visible to fetch-time prediction.
+  Analyzer ran on copy `sa-btb-vis-latency-pymtl3` (env-gated diagnostics
+  `PYO3_BTB_VIS_DEBUG`, default OFF; verified cycle-identical when off: CYCLES=605).
+  - **Finding:** install→visibility latency is **2 cycles, min=typ=max (54/54
+    events, deterministic across seeds)**; intended design is 1. Cycle N:
+    resolve-taken → IEW pending-mispredict → commit IEW-squash path → BAC
+    Priority-1 `BPUSquashReq` → `up_bpu_comb` → `_do_squash` corrective install
+    → `btb_update_req` → `BTBCL._buffer_update` sets `_pending_update`, but BTB's
+    `up_process` (@update_once) already ran this tick → +1 scheduling gap. N+1:
+    pending applied → `_next_entries`; the N+1 fetch-time `_access` (reads only
+    `_state_entries`) **misses — systematic race, 36/36 post-redirect re-scans**.
+    N+2: `up_btb` (@update_ff) commits `_state_entries` → visible.
+  - **Root cause (exact):** `bpred_unit_cl.py:856/857/875` give cpred/RAS/ipred the
+    same-cycle edge `U(up_bpu_comb) < U(s.<sub>.up_process)`; **BTB is the only
+    sub-predictor with no such edge** (method-level `U(up_bpu_comb) < M(s.btb_update_req)`
+    at :848 does not compose across btb_cl's internal `M(s.update_req) < U(up_process)`).
+  - **Measured end-to-end:** tight self-loop `j` first BTB hit 6 cyc after install;
+    2-inst `blt` loop-back 39 cyc (next wrap); straight-line bge: 38 installs, ZERO
+    fetch-time BTB hits in the whole test (no PC re-fetched).
+  - **Policy interaction:** `PYO3_INSTALL_ON_FIRST_TAKEN` changes *when* install
+    happens (blt t=57 first-taken vs t=361 under >=2 gate), NOT visibility timing.
+  - **Proposed mechanism (pending grill):** add `U(up_bpu_comb) < U(s.btb.up_process)`
+    (mirror :856) → 1-cycle visibility, race gone. Hard decision: possible
+    UpblkCyclicError at elaboration (BAC's direct `s.bpu.btb.access_req` scan shares
+    `up_process`); fallback = same-cycle read-your-install forward in `_access`
+    (store-to-load-forward analog; right primitive for the L1/L2-BTB design).
+  - **Flags:** (1) SPEC GAP — BPredUnit_Block_Spec §4.2-4.4 never states install→visibility
+    timing; §3.6 "BTB is updated immediately so subsequent predictions hit" disagrees
+    with the observed N+1 miss. (2) Config hazard — `cfg_updateBTBAtSquash=True`
+    construct default (:232) overrides `params.py:119 UpdateBTBAtSquash=False`;
+    live config is resolve-time install, no BTB squash_to → wrong-path taken-resolves
+    can pollute BTB. (3) Corollary — on straight-line branchy code no branch is ever
+    BTB-visible → GHR never shifts (BTB-visible-branch policy makes GHR data-free there).
+  - **Resolves:** 2026-09-05 status.md Current Focus task (analysis). Next: grill gate
+    on the mechanism if the user wants the fix; copy retained for Phase 2.
+
 - 2026-09-02: **rv64ua-p-amoadd_d "FAIL" — test-harness regression, no model
   change (runner classification fixed).**
   - **Symptom:** `rv64ua-p-amoadd_d` (and the whole 19-test rv64ua-p suite via

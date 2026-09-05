@@ -44,22 +44,17 @@ session (below) runs in parallel on its own copy; Phase 0 merge touched none of 
 
 ## Current Focus
 
-**2026-09-05 BTB visibility fix: PLAN GAP — merged constraint is layout-fragile; canonical reverted; analyzer round 2 dispatched.**
-User authorized the mechanism (plan-set `2026-09-05-plan-set-btb-visibility.md`). The one-line edge
-`U(up_bpu_comb) < U(s.btb.up_process)` was realized in copy `sa-btb-vis-latency-pymtl3` and VALIDATED
-there: 1-cycle visibility (APPLY_NEXT same cycle as BUF_UPDATE, N+1 race miss 36/36→0, self-loop
-first-hit 6→1 cyc), rv64ui-p spread 8/8 PASS, BPredUnit 93/93, Fetch/FrontEnd/ICache per-suite all
-pass (combined-run 75-fail from any fresh copy is PRE-EXISTING, identical on pristine control copy
-`sa-btb-vis-ctrl-pymtl3`, absent on canonical tree — flagged separately). Merged to canonical →
-verification sub-agent found: all functional tests PASS (8/8 spread, 404/404 block) but the
-MECHANISM EFFECT IS ABSENT on canonical — bge 2331 cyc/51 cpred mispred (pre-fix 2331/45; copy
-2731/24), each side internally deterministic across PYTHONHASHSEED, tree diff = 4 comment lines +
-inert diagnostics. pymtl3 derived-schedule tie-breaking is layout-sensitive; the edge lands in a
-different overall schedule post-merge. Canonical REVERTED to clean (git restore). Analyzer round 2
-dispatched on the shared copy: root-cause the layout sensitivity (SCHED_BISECT playbook) and propose
-a LAYOUT-ROBUST mechanism (robust constraint formulation vs `_access` read-your-install forward).
-
-
+**2026-09-06 BTB install→visibility 1-cycle fix MERGED + VERIFIED on canonical (staged, uncommitted).**
+Root cause (round-2 analyzer): the M-form edge `U(up_bpu_comb) < M(s.btb_update_req)` was dead
+scheduling code (GenDAGPass never sees helper-transitive calls — Trap #20), so BTB installs took 2
+cycles to become visible and the N+1 post-redirect re-scan missed 36/36. Fix: explicit
+`U(up_bpu_comb) < U(s.btb.up_process)` (bpred_unit_cl.py:888, sibling of cpred/ras). Validated in
+copy `sa-btb-vis2-pymtl3`: BTBVIS delayed_apply=0 / access_hit_false=0 across det=0 AND all 10
+PERM seeds; rv64ui-p spread 8/8 PASS; BPredUnit 96; loop self-loop first-hit 6→1 cyc. Canonical
+verification: edge live in derived schedule (up_bpu_comb:60 → btb::up_process:63), spread 8/8
+PASS (cycles within ±7 of copy), BPredUnit 96. STAGED (git add; commit pending user). Acceptance
+metric for BTB changes = BTBVIS counters, NEVER cycles/cpred-mispred-squash (det=0 id() coin-flip
++ cadence race — see Open Issues). Deferred items in Open Issues.
 ## Current Focus
 
 **`rv64ua-p-amoadd_d` RESOLVED (harness, no model change) — see session_log.
@@ -382,14 +377,26 @@ by the main agent after a verified merge. Copies are deleted after a problem's
 fix is verified+merged.
 
 ## Open Issues / TODOs
-- **[OPEN, grill pending] — BTB install→visibility 2-cycle latency (2026-09-05):**
-  install lands in `_pending_update` after BTB `up_process` already ran (missing
-  `U(up_bpu_comb) < U(s.btb.up_process)` edge) → N+1 fetch-time re-scan races and misses
-  (36/36), self-admission costs an extra mispredict round. Proposed fix: add the edge
-  (1-cycle visibility) with `_access` read-your-install forward as fallback; verify no
-  UpblkCyclicError. SPEC GAP: BPredUnit_Block_Spec §3.6/§4.x never specify install→visibility
-  timing. Adjacent: `cfg_updateBTBAtSquash=True` construct default overrides `params.py:119 False`.
-  Detail: session_log.md 2026-09-05 entry.
+- **[OPEN, spec-gap] — BPredUnit_Block_Spec §3.6 install→visibility timing (2026-09-06):**
+  §3.6 "BTB is updated immediately so subsequent predictions for this PC hit" is unqualified —
+  should state the invariant (install@N visible to access@N+1, guaranteed by the explicit
+  U<U edge; M-form edges are dead for helper-called methods, Trap #20). Also document
+  `cfg_updateBTBAtSquash=True` construct default vs `params.py:119 UpdateBTBAtSquash=False`.
+- **[OPEN, perf-analysis] — commit/backward-bus cadence race → det=0 bimodality (2026-09-06):**
+  fast regime (commit every cycle: 9,10,11,12..) vs slow regime (every OTHER cycle: 9,0,10,0..)
+  coin-flips on id()/path tie-breaks of unconstrained pairs (write_back/chkpt/dtlb_probe vs BPU
+  dispatch group; branch_iq::up_process vs fu_pool::up_fire_completions). Makes cycles and
+  cpred-mispred-squash unusable as regression gates; pollutes Task-2-style schedule-divergence
+  analysis. Future analyzer round (Task-2 adjacent).
+- **[LOW, cleanup] — four dead M-form edges (2026-09-06):** `U(up_bpu_comb) < M(...)` on
+  `cpred.update_hist_req`/`cpred.train_req`/`cpred.squash_to_req`/`btb_update_req` generate no
+  ordering (helper-only calls, Trap #20); cpred/ras behavior is covered by the explicit U<U edges.
+  Annotate or remove — needs PendingVarCheckPass baseline check (grill: annotate vs delete).
+- **[LOW, test-infra] — combined block-suite runs fail on fresh copies (2026-09-06):** running
+  `pytest Fetch FrontEnd ICache` in one process on ANY fresh sa-* copy fails 75/311 identically
+  (`FetchCL` missing `fetch_to_decode` at frontend_cl.py:131); per-suite runs are clean and the
+  canonical tree passes combined. First seen on the BTB-visibility copies; pre-existing, not
+  caused by any model change.
 
 - **\[RESOLVED, Task 2] — cpred counter-training mode config (2026-09-05, committed `64e2065b45`):**
   the schedule nondeterminism root (wrong-path counter pollution — counters never rolled back on

@@ -878,6 +878,14 @@ class BPredUnitCL(Component):
             # process them in the same cycle.
             U(up_bpu_comb) < U(s.cpred.up_process),
             U(up_bpu_comb) < U(s.ras.up_process),
+            # BTB: same-cycle ordering as cpred/RAS above. Without this edge the
+            # install is NOT ordered at all: the M-form edge on s.btb_update_req
+            # is dead scheduling code (GenDAGPass never sees the helper-transitive
+            # call from _do_update_step/_do_squash/_do_placeholder_alloc), so btb
+            # up_process drained before up_bpu_comb buffered it -> the entry only
+            # reached _state_entries at N+2 and the N+1 post-redirect _access
+            # raced and missed (2-cycle visibility instead of 1).
+            U(up_bpu_comb) < U(s.btb.up_process),
         )
 
         # PendingVarCheckPass: missing constraint
