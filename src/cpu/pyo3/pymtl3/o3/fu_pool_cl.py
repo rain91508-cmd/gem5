@@ -548,7 +548,7 @@ class FUPoolCL(Component):
         def _make_getunit_method(
             cluster_name, cluster_opclasses, cluster_latencies
         ):
-            def method(op_class, seqnum):
+            def method(op_class):
                 # Get per-cluster state directly from s (avoids stale closure)
                 if cluster_name == Cluster.INT:
                     in_flight = s.state_in_flight_int

@@ -38,11 +38,11 @@ def _make_fu_operand_req(dut, seqnum=42, squashed=False,
     pass uop_type=MemUopType.LDA and use the Mem cluster.
     """
     if uop_type == MemUopType.LDA:
-        resp = dut.getUnit_mem(P.OpClass_MemRead, seqnum=seqnum)
+        resp = dut.getUnit_mem(P.OpClass_MemRead)
         fu_idx = resp.fu_idx
         cluster_id = 4  # Mem cluster
     else:
-        resp = dut.getUnit_int(P.OpClass_IntAlu, seqnum=seqnum)
+        resp = dut.getUnit_int(P.OpClass_IntAlu)
         fu_idx = resp.fu_idx
         cluster_id = cluster_id if cluster_id != 0 else 0
 

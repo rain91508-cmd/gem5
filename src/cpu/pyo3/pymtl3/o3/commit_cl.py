@@ -758,7 +758,6 @@ class CommitCL(Component):
             commit_squash_triggered = [False] * s._cfg_max_threads
             commit_squash_seqnum = [None] * s._cfg_max_threads
             commit_committed_stores_flag = [False] * s._cfg_max_threads
-            commit_last_committed_sn = [0] * s._cfg_max_threads
             commit_trap_flag = [False] * s._cfg_max_threads
             commit_trap_in_flight_flag = [False] * s._cfg_max_threads
             commit_trap_count_val = [0] * s._cfg_max_threads
@@ -2182,10 +2181,6 @@ class CommitCL(Component):
                     s._next_commit_status[tid] = commit_new_status[tid]
                 if commit_committed_stores_flag[tid]:
                     s._next_committed_stores[tid] = True
-                if commit_last_committed_sn[tid] > 0:
-                    s._next_last_committed_seqnum[tid] = (
-                        commit_last_committed_sn[tid]
-                    )
                 if commit_trap_flag[tid]:
                     s._next_trap_pending[tid] = True
                 if commit_trap_in_flight_flag[tid]:

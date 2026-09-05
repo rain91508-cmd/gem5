@@ -71,7 +71,7 @@ class TestNormalCompletionFiresFuRealComplete:
         from o3.params import O3Params as P
 
         dut = make_fupool()
-        resp = dut.getUnit_int(P.OpClass_IntAlu, seqnum=1)
+        resp = dut.getUnit_int(P.OpClass_IntAlu)
         fu_idx = resp.fu_idx
 
         # Spy on fu_real_complete
@@ -117,7 +117,7 @@ class TestNormalCompletionFiresFuRealComplete:
         from o3.params import O3Params as P
 
         dut = make_fupool()
-        resp = dut.getUnit_float(P.OpClass_FloatAdd, seqnum=2)
+        resp = dut.getUnit_float(P.OpClass_FloatAdd)
         fu_idx = resp.fu_idx
 
         fc_calls = []
@@ -170,7 +170,7 @@ class TestSquashedFastPathQ12:
         from o3.params import O3Params as P
 
         dut = make_fupool()
-        resp = dut.getUnit_int(P.OpClass_IntAlu, seqnum=10)
+        resp = dut.getUnit_int(P.OpClass_IntAlu)
         fu_idx = resp.fu_idx
 
         fc_calls = []
@@ -217,7 +217,7 @@ class TestSquashedFastPathQ12:
         from o3.params import O3Params as P
 
         dut = make_fupool()
-        resp = dut.getUnit_float(P.OpClass_FloatAdd, seqnum=20)
+        resp = dut.getUnit_float(P.OpClass_FloatAdd)
         fu_idx = resp.fu_idx
 
         fc_calls = []
@@ -278,7 +278,7 @@ class TestLDACompletionNoFuRealComplete:
             args
         )
 
-        resp = dut.getUnit_mem(P.OpClass_MemRead, seqnum=30)
+        resp = dut.getUnit_mem(P.OpClass_MemRead)
         fu_idx = resp.fu_idx
 
         fc_calls = []
@@ -343,7 +343,7 @@ class TestSTA_STDDecallocAtIssue:
         # STA hands off eff_addr to LSQ via fu_complete_lsq_store
         dut.fu_complete_lsq_store.method = lambda *args: None
 
-        resp = dut.getUnit_mem(P.OpClass_MemWrite, seqnum=40)
+        resp = dut.getUnit_mem(P.OpClass_MemWrite)
         fu_idx = resp.fu_idx
 
         fc_calls = []
@@ -389,7 +389,7 @@ class TestSTA_STDDecallocAtIssue:
         dut = make_fupool()
         dut.fu_complete_lsq_store.method = lambda *args: None
 
-        resp = dut.getUnit_mem(P.OpClass_MemWrite, seqnum=41)
+        resp = dut.getUnit_mem(P.OpClass_MemWrite)
         fu_idx = resp.fu_idx
 
         fc_calls = []

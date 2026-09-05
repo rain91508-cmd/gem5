@@ -72,7 +72,7 @@ class TestSquashForceEarlyCompleteADR0033:
         dut.fu_early_complete.method = lambda *a, **k: fired_acks.append(a)
 
         # Issue a non-squashed IntAlu instruction with seqnum=42
-        resp = dut.getUnit_int(P.OpClass_IntAlu, seqnum=42)
+        resp = dut.getUnit_int(P.OpClass_IntAlu)
         req = FUOperandReq(
             valid=True,
             inst=make_add_instruction(),

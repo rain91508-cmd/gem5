@@ -1131,21 +1131,8 @@ class DispatchCL(Component):
                             s.iq_set_dependency(
                                 producer_gid, my_global_id, s_idx
                             )
-                            if os.environ.get("BGE_DEBUG") and src_flat == 214:
-                                print(
-                                    f"[DSP_SHADOW] src=P{src_flat} producer_gid={producer_gid} "
-                                    f"seq~{iq_req.inst.seqnum if hasattr(iq_req.inst, 'seqnum') else '?'}",
-                                    flush=True,
-                                )
                         else:
                             ready, producer_gid = s.sb_get_producer(src_flat)
-                            if os.environ.get("BGE_DEBUG") and src_flat == 214:
-                                print(
-                                    f"[DSP_GETPRD] src=P{src_flat} ready={ready} "
-                                    f"producer_gid={producer_gid} "
-                                    f"seq~{iq_req.inst.seqnum if hasattr(iq_req.inst, 'seqnum') else '?'}",
-                                    flush=True,
-                                )
                             if ready:
                                 # Src is ready — no producer to wait for.
                                 # The producer committed+completed before

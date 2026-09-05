@@ -69,7 +69,7 @@ class TestNormalCompletionFiresSbSetReg:
         from o3.params import O3Params as P
 
         dut = make_fupool()
-        resp = dut.getUnit_int(P.OpClass_IntAlu, seqnum=1)
+        resp = dut.getUnit_int(P.OpClass_IntAlu)
         fu_idx = resp.fu_idx
 
         # Spy on sb_setReg
@@ -107,7 +107,7 @@ class TestNormalCompletionFiresSbSetReg:
         from o3.params import O3Params as P
 
         dut = make_fupool()
-        resp = dut.getUnit_int(P.OpClass_IntAlu, seqnum=1)
+        resp = dut.getUnit_int(P.OpClass_IntAlu)
         fu_idx = resp.fu_idx
 
         sb_calls = []
@@ -157,7 +157,7 @@ class TestSquashedCompletionSuppressesSbSetReg:
         from o3.params import O3Params as P
 
         dut = make_fupool()
-        resp = dut.getUnit_int(P.OpClass_IntAlu, seqnum=1)
+        resp = dut.getUnit_int(P.OpClass_IntAlu)
         fu_idx = resp.fu_idx
 
         sb_calls = []

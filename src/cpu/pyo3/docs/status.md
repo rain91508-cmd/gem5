@@ -6,68 +6,40 @@
 
 ***
 
-Last updated: 2026-09-05 (session: pyo3-debug — amoadd_d + ziccid-v + fence_i + harness + CL-discipline + bpred nondeterminism)
+Last updated: 2026-09-05 (session: pyo3-debug — seqnum-removal Phase 0 executed)
 
 ## Current Focus
 
-**2026-09-05 COMMITTED `3e545373eb`: install-on-first-taken + M4 u64-PC + icache double-buffer.**
-Three model changes merged + committed for the ziccid-v residual-#4 work:
-1. **Install-on-first-taken** (bpred_unit_cl.py `_btb_install_allowed`): cond branch installs on its
-   FIRST actually-taken resolution (replaces the `cpred_counter_at>=2` wait). **ON by default**;
-   `PYO3_INSTALL_ON_FIRST_TAKEN=0` disables (back to >=2 gate). Makes genuinely-taken short
-   S-handler loop-backs self-admit (ziccid-v TIMEOUT→PASS under the pinned schedule).
-2. **M4 u64-PC normalize** (fu_pool_cl.py `_fu_operand`): resolved redirect target normalized to
-   u64 at the CL boundary (fixes the pyisa sign split; rvc-v 85K→~34K).
-3. **I-Cache double-buffer** (per_thread_fetch_cl.py): `_pending_icache_buf_*` → proper
-   `_next_`/`_state_` double-buffer (pure CL-discipline fix, behaviorally identical).
-User is launching full remote-server-farm regression on this baseline.
+**2026-09-05 seqnum-removal Phase 0 (baseline cleanup) DONE and VERIFIED.** Plan-set
+`docs/superpowers/plans/2026-09-05-plan-set-seqnum-removal.md` (goal: all functional seqnum uses
+replaced by hardware-friendly mechanisms; ADR 0041 written for fence/AQ/RL). Phase 0 implemented via
+implementer sub-agent on copy `sa-phase0-cleanup-pymtl3`, merged to canonical, verification sub-agent
+VERIFIED-PASS (FUPool 51, IEW+Commit 177, rv64ui-p add/bne/jal/lw/sd/fence_i 6/6, amoadd_w via
+run_elf). Staged (git index = last known good): dead code (`_ins_seq`, `commit_last_committed_sn`),
+unused `seqnum` params (fu_pool getUnit end-to-end, ro_inst_issued end-to-end), stale
+literal-gated debug prints (rename _dbg_*, REN_CAP 2580, dispatch src_flat==214, read_operand
+literal tuples) — 12 files, −130/+28, zero behavior change. Physreg-literal trace family
+(P175/P180/...) deliberately KEPT (re-triggerable, not stale). Copy deleted. NEXT: Phase 1 — 1a
+P1 rob_idx identity tags + 1b P3 IQ epoch tags (parallel, disjoint files). Note: BTB plan-gap
+session (below) runs in parallel on its own copy; Phase 0 merge touched none of its files.
 
-**TWO PENDING TASKS (see Open Issues below):**
-- **Task 2 — wrong-path counter pollution** (the genuine root of the schedule nondeterminism): the
-  gshare counter table is never rolled back on squash, so the COMMITTED counter state diverges on
-  the same retired stream (1,045 vs 1,118 nonzero counters; bgeu commit-trains 26 vs 0 across
-  schedules). Ordering cannot fix it (Task 1 proved only a reverse-of-flow tie-break pin exists);
-  the fix is commit-gated / restorable counter training. **Schedule-divergence seeds: ziccid-v
-  PERM_SEED {0,5}→coherent 124,300 / {1,2,3,4}→storm 135,926 (under install-on-first-taken); the
-  +81% rvc / +65% p-ziccid churn is the same schedule-bimodality.**
-- **Residual-#4 / M5** (admission coherence): whether install-on-first-taken's churn is acceptable
-  or needs the GHR-coherence variant (train no-lookup discovery at the lookup GHR) + the lrsc
-  det=1 regression attribution (task #23).
+## Current Focus
 
-**2026-09-04 icache double-buffer IMPLEMENTED + VERIFIED (ready to merge).** Re-seed double-buffer
-realized in `sa-icache-dblbuf-pymtl3/o3/per_thread_fetch_cl.py`: 95-site rename to `_next_icache_buf_*`,
-NEW `_state_icache_buf_*`, `@update_ff` commit + re-seed. Behavioral equivalence verified via
-pristine-counterfactual protocol (canonical is bimodal under id()/layout — p-fence_i 2189↔2197 even
-unmodified): p-add/p-fence_i/p-sw/v-fence_i/uc-v-rvc all byte-identical; PERM 0-9 identical; block
-Fetch+FrontEnd+ICache 311 passed. FLAG: cl_checker R_VAR vocabulary clash (not CI-gated).
-**2026-09-04 M4 + icache double-buffer MERGED into canonical, consolidated verification running.**
-M4 (fu_pool_cl.py `_fu_operand`: u64-normalize the resolved redirect — sign split eliminated, beq
-predict 0.4%→~100%, rvc-v 85K→34K) and the double-buffer (per_thread_fetch_cl.py: `_next_`/`_state_`
-icache buffer) both merged. Verification sub-agent running (rvc-v @~34K = M4 discriminator).
-**RESIDUAL #4 ROOT CAUSE FOUND (round-5 analyzer).** ~1073 mispredicts = never-predicted short
-trap-reentered S-handler loops (0x2770 99%, memset 97%, 24c4 94%): gshare counter M1-trained at the
-placeholder's transient anchor GHR but looked-up/gated at the 0xfffff fixed point → never installed.
-**det=0 NONDETERMINISTIC** (0x2770 misp 127↔5 across 3 SCHEDHASHes). M4 class CLOSED (probe-hit
-~97%). **M5 proposed**: no-lookup squash-train must land at the lookup GHR. **FLAGS**: (1) spec-gap
-— no ADR defines the no-lookup train GHR, reopens M1+M2 bounds → grill; (2) must validate under the
-pinned schedule (836a18a10e); (3) honest — fixing #4 is necessary-but-INSUFFICIENT for ziccid-v to
-pass (still mid demand-paging @360K, no retirement) → separate throughput diagnosis needed.
-**2026-09-04 lrsc REGRESSION under analysis.** M4 + double-buffer merged to canonical (unstaged)
-→ verification found `rv64ua-v-lrsc` TIMEOUTs @200K under BOTH det=0 AND det=1 (deterministic
-livelock, NOT the benign det-0 flake; PASSed @69-121K at baseline 4c1fb54d73). M4 verified (rvc-v
-@33637) + double-buffer clean on other tests. **lrsc-regression analyzer dispatched** on
-`sa-lrsc-m4-pymtl3` to attribute which change causes it (revert-one-at-a-time) + find the mechanism.
-M4/dblbuf merge HELD (not committed) pending the lrsc resolution.
+**2026-09-05 BTB visibility fix: PLAN GAP — merged constraint is layout-fragile; canonical reverted; analyzer round 2 dispatched.**
+User authorized the mechanism (plan-set `2026-09-05-plan-set-btb-visibility.md`). The one-line edge
+`U(up_bpu_comb) < U(s.btb.up_process)` was realized in copy `sa-btb-vis-latency-pymtl3` and VALIDATED
+there: 1-cycle visibility (APPLY_NEXT same cycle as BUF_UPDATE, N+1 race miss 36/36→0, self-loop
+first-hit 6→1 cyc), rv64ui-p spread 8/8 PASS, BPredUnit 93/93, Fetch/FrontEnd/ICache per-suite all
+pass (combined-run 75-fail from any fresh copy is PRE-EXISTING, identical on pristine control copy
+`sa-btb-vis-ctrl-pymtl3`, absent on canonical tree — flagged separately). Merged to canonical →
+verification sub-agent found: all functional tests PASS (8/8 spread, 404/404 block) but the
+MECHANISM EFFECT IS ABSENT on canonical — bge 2331 cyc/51 cpred mispred (pre-fix 2331/45; copy
+2731/24), each side internally deterministic across PYTHONHASHSEED, tree diff = 4 comment lines +
+inert diagnostics. pymtl3 derived-schedule tie-breaking is layout-sensitive; the edge lands in a
+different overall schedule post-merge. Canonical REVERTED to clean (git restore). Analyzer round 2
+dispatched on the shared copy: root-cause the layout sensitivity (SCHED_BISECT playbook) and propose
+a LAYOUT-ROBUST mechanism (robust constraint formulation vs `_access` read-your-install forward).
 
-**2026-09-04 icache double-buffer (pymtl3 CL-discipline fix) — re-seed design AUTHORIZED,
-implementer dispatched.** The per-thread I-Cache linked buffer in `per_thread_fetch_cl.py`
-violates the CL discipline (file's own header admits it): `_pending_icache_buf_*` mutated in-place
-by unscheduled producers, never committed to `_state_*` via `@update_ff`. Analyzer designed the
-fix mirroring the file's `_fetch_buf`/`_state_fetch_buf` convention: NEW `_state_icache_buf_*`,
-rename `_pending_icache_buf_*`→`_next_icache_buf_*`, `@update_ff` commits + re-seeds. **User
-authorized re-seed** (2026-09-04). Implementer on `sa-icache-dblbuf-pymtl3`, verifying behavioral
-equivalence (byte-identical exit+cycles). Prior context: model fix `4c1fb54d73` + harness fix
-`836a18a10e` both committed. Plan-set `2026-09-03-plan-set-icache-dblbuf-cl-discipline.md`.
 
 ## Current Focus
 
@@ -391,6 +363,14 @@ by the main agent after a verified merge. Copies are deleted after a problem's
 fix is verified+merged.
 
 ## Open Issues / TODOs
+- **[OPEN, grill pending] — BTB install→visibility 2-cycle latency (2026-09-05):**
+  install lands in `_pending_update` after BTB `up_process` already ran (missing
+  `U(up_bpu_comb) < U(s.btb.up_process)` edge) → N+1 fetch-time re-scan races and misses
+  (36/36), self-admission costs an extra mispredict round. Proposed fix: add the edge
+  (1-cycle visibility) with `_access` read-your-install forward as fallback; verify no
+  UpblkCyclicError. SPEC GAP: BPredUnit_Block_Spec §3.6/§4.x never specify install→visibility
+  timing. Adjacent: `cfg_updateBTBAtSquash=True` construct default overrides `params.py:119 False`.
+  Detail: session_log.md 2026-09-05 entry.
 
 - **\[OPEN, Task 2] — wrong-path counter pollution → schedule nondeterminism (2026-09-05):**
   gshare `_state_counters` are never rolled back on squash (`_do_squash_to`/`_do_update_step`

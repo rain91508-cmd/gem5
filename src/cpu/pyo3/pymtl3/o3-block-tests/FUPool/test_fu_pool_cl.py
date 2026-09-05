@@ -61,7 +61,7 @@ class TestGetUnit:
         from o3.params import O3Params as P
 
         dut = make_fupool()
-        resp = dut.getUnit_int(P.OpClass_IntAlu, seqnum=1)
+        resp = dut.getUnit_int(P.OpClass_IntAlu)
         assert resp.valid is True
         assert resp.no_capable is False
         assert resp.busy is False
@@ -71,7 +71,7 @@ class TestGetUnit:
     def test_getunit_returns_no_capable_for_unsupported_opclass(self):
         """Spec §1.4: getUnit returns no_capable=True for unknown opClass."""
         dut = make_fupool()
-        resp = dut.getUnit_int("UnknownOpClass", seqnum=1)
+        resp = dut.getUnit_int("UnknownOpClass")
         assert resp.valid is True
         assert resp.no_capable is True
 
@@ -80,7 +80,7 @@ class TestGetUnit:
         from o3.params import O3Params as P
 
         dut = make_fupool()
-        resp = dut.getUnit_int(P.OpClass_IntAlu, seqnum=1)
+        resp = dut.getUnit_int(P.OpClass_IntAlu)
         # IntALU has latency 1
         assert resp.actual_latency == 1
 
@@ -89,7 +89,7 @@ class TestGetUnit:
         from o3.params import O3Params as P
 
         dut = make_fupool()
-        resp = dut.getUnit_float(P.OpClass_FloatAdd, seqnum=1)
+        resp = dut.getUnit_float(P.OpClass_FloatAdd)
         assert resp.valid is True
         assert resp.no_capable is False
         assert resp.actual_latency >= 1
@@ -99,7 +99,7 @@ class TestGetUnit:
         from o3.params import O3Params as P
 
         dut = make_fupool()
-        resp = dut.getUnit_mem(P.OpClass_MemRead, seqnum=1)
+        resp = dut.getUnit_mem(P.OpClass_MemRead)
         assert resp.valid is True
         assert resp.no_capable is False
 
@@ -119,7 +119,7 @@ class TestFuOperand:
 
         dut = make_fupool()
         # Allocate FU first
-        resp = dut.getUnit_int(P.OpClass_IntAlu, seqnum=1)
+        resp = dut.getUnit_int(P.OpClass_IntAlu)
         fu_idx = resp.fu_idx
 
         # Create real ADD instruction
@@ -151,7 +151,7 @@ class TestFuOperand:
         from o3.params import O3Params as P
 
         dut = make_fupool()
-        resp = dut.getUnit_int(P.OpClass_IntAlu, seqnum=1)
+        resp = dut.getUnit_int(P.OpClass_IntAlu)
         fu_idx = resp.fu_idx
 
         # Send squashed request (no inst needed)
@@ -188,7 +188,7 @@ class TestCompletionTiming:
         from o3.params import O3Params as P
 
         dut = make_fupool()
-        resp = dut.getUnit_int(P.OpClass_IntAlu, seqnum=1)
+        resp = dut.getUnit_int(P.OpClass_IntAlu)
         fu_idx = resp.fu_idx
         assert resp.actual_latency == 1  # IntALU is 1-cycle
 
@@ -254,7 +254,7 @@ class TestCompletionTiming:
 
         dut = make_fupool()
         # Use IntMult (lat=3) so the op stays in pipeline
-        resp = dut.getUnit_int(P.OpClass_IntMult, seqnum=1)
+        resp = dut.getUnit_int(P.OpClass_IntMult)
         fu_idx = resp.fu_idx
         assert resp.actual_latency == 3  # IntMult is 3-cycle
 
@@ -407,7 +407,7 @@ class TestPyisaIntegration:
         from o3.params import O3Params as P
 
         dut = make_fupool()
-        resp = dut.getUnit_int(P.OpClass_IntAlu, seqnum=1)
+        resp = dut.getUnit_int(P.OpClass_IntAlu)
         fu_idx = resp.fu_idx
 
         inst = make_add_instruction(rs1_val=100, rs2_val=200)
@@ -439,7 +439,7 @@ class TestPyisaIntegration:
         from pyisa.riscv.fp import FPUStatus
 
         dut = make_fupool()
-        resp = dut.getUnit_float(P.OpClass_FloatAdd, seqnum=1)
+        resp = dut.getUnit_float(P.OpClass_FloatAdd)
         fu_idx = resp.fu_idx
 
         inst = make_float_add_instruction(rd=10, rs1=8, rs2=9)

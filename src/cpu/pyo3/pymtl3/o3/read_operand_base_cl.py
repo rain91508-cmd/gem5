@@ -80,7 +80,7 @@ class ReadOperandBaseCL(Component):
         s.rf_read = CallerIfcCL(Type=object)  # returns int value
         s.fu_operand = CallerIfcCL(Type=object)  # FUOperandReq
         # cl_check: allow=R28
-        s.ro_inst_issued = CallerIfcCL(Type=tuple)  # (seqnum, tid) → WriteBack
+        s.ro_inst_issued = CallerIfcCL(Type=tuple)  # (tid) → WriteBack
         s.direct_complete = CallerIfcCL(
             Type=object
         )  # FUCompleteBundle → WriteBack
@@ -282,19 +282,6 @@ class ReadOperandBaseCL(Component):
             # R24: pre-allocate to max size (no dynamic append).
             operands = [None] * s.cfg_max_src_regs
             num_src = inst.numSrcRegs if inst else 0
-            if (
-                os.environ.get("BGE_DEBUG")
-                and getattr(inst, "category", "") == "CSR"
-            ):
-                _seq_d = getattr(inst, "seqnum", -1)
-                if _seq_d in (577, 663):
-                    print(
-                        f"[RO_CSR] seq={_seq_d} pc=0x{getattr(inst,'pc',0):x} "
-                        f"nsrc={num_src} "
-                        f"phys_src=[{','.join(f'P{p.flat_index}rc{p.reg_class}i{p.index}' for p in inst.phys_src_reg[:num_src])}] "
-                        f"phys_dst=[{','.join(f'P{p.flat_index}rc{p.reg_class}i{p.index}' for p in inst.phys_dest_reg[:getattr(inst,'numDestRegs',0)])}]",
-                        flush=True,
-                    )
             for s_idx in range(s.cfg_max_src_regs):
                 if s_idx >= num_src:
                     break
@@ -310,16 +297,6 @@ class ReadOperandBaseCL(Component):
                     operands[s_idx] = s.fflags_read(src_flat)
                 else:
                     operands[s_idx] = s.rf_read(src_phys_reg)
-                if os.environ.get("BGE_DEBUG"):
-                    _seq = getattr(inst, "seqnum", -1)
-                    _pc = getattr(inst, "pc", 0)
-                    _val = operands[s_idx]
-                    if _seq in (540, 541, 536, 537, 1113, 733, 734, 533, 523):
-                        print(
-                            f"[READ_OP] seq={_seq} pc=0x{_pc:x} s_idx={s_idx} "
-                            f"P{src_flat} bq_hit={bq_hit} val=0x{_val & 0xFFFFFFFFFFFFFFFF:x}",
-                            flush=True,
-                        )
 
             # plan-set Problem 1 (GRILL DECISION 1): stamp the current
             # privilege and the full MCONTROL trigger snapshot on EVERY
@@ -495,7 +472,7 @@ class ReadOperandBaseCL(Component):
                 wbinfo.iq_local_id = getattr(inst, "iq_local_id", 0)
 
             # Notify WriteBack
-            s.ro_inst_issued(inst.seqnum, inst.tid)
+            s.ro_inst_issued(inst.tid)
 
             # direct_complete: short-circuit for NoNeedFU / pre-exec fault /
             # predicate-false (bypasses FUPool compute).

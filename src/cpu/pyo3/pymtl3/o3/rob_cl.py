@@ -2051,9 +2051,6 @@ class ROBCL(Component):
                                 ireq.rob_insert_set_executed[i],
                                 ireq.rob_insert_allocated_new[i],
                             )
-                            _ins_seq = inst.get(
-                                "ri_inst_seqnum", inst.get("seqnum", 0)
-                            )
                             vcounts[itid] += 1
                             if max_e > 0:
                                 vtail = (vtail + 1) % max_e

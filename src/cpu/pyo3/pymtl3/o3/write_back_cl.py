@@ -224,7 +224,7 @@ class WriteBackCL(Component):
         def _make_ro_issued_method():
             # WB-NEW-7: cluster arg accepted but unused — all ports are
             # identical counters; the name exists only for IEWCL wiring.
-            def method(seqnum, tid):
+            def method(tid):
                 s.pending_issued[tid] += 1
 
             return method

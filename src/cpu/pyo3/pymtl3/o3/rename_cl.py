@@ -147,23 +147,6 @@ _status_name = {
 # ---------------------------------------------------------------------------
 
 
-def _dbg_rename_recv(req):
-    """Debug-only: print received DecodeToRenameReq (BGE_DEBUG)."""
-    for _r_i in range(req.dr_size if hasattr(req, "dr_size") else 0):
-        _r_inst = req.dr_insts[_r_i]
-        if _r_inst is not None and getattr(_r_inst, "dr_inst_seqnum", 0) in (
-            663,
-            567,
-        ):
-            print(
-                f"[REN_RECV] sn={_r_inst.dr_inst_seqnum} "
-                f"pc=0x{_r_inst.dr_inst_pc:x} "
-                f"srcs={[(x.reg_class,x.index) for x in _r_inst.dr_inst_flat_src_reg[:_r_inst.dr_inst_num_srcs]]} "
-                f"dests={[(x.reg_class,x.index) for x in _r_inst.dr_inst_flat_dest_reg[:_r_inst.dr_inst_num_dests]]}",
-                flush=True,
-            )
-
-
 def _dbg_ckpt_cam_miss(
     squash_sq, tid, meta_valid, meta_seq, meta_tid, num_cp, next_free_local
 ):
@@ -176,31 +159,6 @@ def _dbg_ckpt_cam_miss(
         f"next_free_local={next_free_local}",
         flush=True,
     )
-
-
-def _dbg_dump_arch(num_renamed, collected):
-    """Debug-only: print renamed arch dump (BGE_DEBUG)."""
-    for _ri in range(num_renamed):
-        _, _ri_inst = collected[_ri]
-        if _ri_inst.ri_inst_seqnum in (577, 663, 567):
-            _sregs = [
-                f"({r.reg_class},{r.index})"
-                for r in _ri_inst.ri_inst_flat_src_reg[
-                    : _ri_inst.ri_inst_num_srcs
-                ]
-            ]
-            _dregs = [
-                f"({r.reg_class},{r.index})"
-                for r in _ri_inst.ri_inst_flat_dest_reg[
-                    : _ri_inst.ri_inst_num_dests
-                ]
-            ]
-            print(
-                f"[REN_ARCH] sn={_ri_inst.ri_inst_seqnum} "
-                f"pc=0x{_ri_inst.ri_inst_pc:x} opc={_ri_inst.ri_inst_op_class} "
-                f"srcs={_sregs} dests={_dregs}",
-                flush=True,
-            )
 
 
 # ---------------------------------------------------------------------------
@@ -567,9 +525,6 @@ class RenameCL(Component):
             """
             if req is None:
                 return
-            if os.environ.get("BGE_DEBUG"):
-                # cl_check: allow=R32
-                _dbg_rename_recv(req)
             s._pending_decode_req = req
             s._pending_decode_valid = True
 
@@ -1457,16 +1412,6 @@ class RenameCL(Component):
                                 _skid_push(tid, inst)
                             else:
                                 _insts_push(tid, inst)
-                            if (
-                                os.environ.get("TRACE_D2R")
-                                and getattr(inst, "dr_inst_seqnum", 0) >= 2580
-                            ):
-                                print(
-                                    f"[REN_CAP] sn={getattr(inst, 'dr_inst_seqnum', -1)} "
-                                    f"status={int(s._state_rename_status[tid])} "
-                                    f"to_skid={s._state_rename_status[tid] in (RenameStatus.Blocked, RenameStatus.Unblocking, RenameStatus.SerializeStall)}",
-                                    flush=True,
-                                )
 
             # --------------------------------------------------------------
             # Phase 4: FSM state transitions and rename loop
@@ -1944,9 +1889,6 @@ class RenameCL(Component):
                             )
 
                 # Call rename_map.rename_bundle (Spec Section 3.3, 3.4)
-                if os.environ.get("BGE_DEBUG"):
-                    # cl_check: allow=R32
-                    _dbg_dump_arch(num_renamed, collected)
                 lookup_resp, rename_resp = s.call_rename_map_bundle(
                     lookup_req, rename_req, tid
                 )
