@@ -453,17 +453,21 @@ squash(tid, bb_idx, pc, actually_taken, target):
 
     // Step 3: Correct cPred — replay correct direction into GHR
     cPred.train(pc, actually_taken, entry.condHistIdx, squashed=True)
-    // Does NOT update counter tables
-    //
-    // §3.5.3 AMENDMENT (2026-08-16, rv64vv arc): when the mispredicted entry is a
-    // BTB-miss PLACEHOLDER (type=2, allocated at decode-time), the corrective squash's
-    // cPred train ALSO updates the counter table at (pc, GHR) — so an always-taken
-    // conditional loop branch that commits-with-squash (BAC P1 preempts P2) still learns
-    // its taken DIRECTION. Without this, such a branch never updates its counter (its
-    // commit always carries a squash) and stays mispredicted. For non-placeholder
-    // entries the "does not update counter tables" behavior is unchanged (the commit
-    // walk's non-squashed train handles those). This complements the placeholder BTB
-    // target install (bpred_unit_cl.py, cfg_update_btb_at_squash).
+    // Counter-table update is routed UNIFORMLY by the cfg_train_mode knob
+    // (2026-09-05 grill decision — no per-branch split):
+    //   * cfg_train_mode="squash" (DEFAULT): this squashed arm ALWAYS updates
+    //     the counter at (pc, restored-checkpoint GHR). The commit walk's
+    //     non-squashed arm never updates the counter (GHR-replay only).
+    //   * cfg_train_mode="commit": this squashed arm does NOT update the
+    //     counter (GHR-replay only); the commit walk's non-squashed arm ALWAYS
+    //     updates it.
+    // The GHR replay of the correct direction runs in both arms in both modes.
+    // This supersedes the older §3.5.3 SPLIT (2026-08-16, rv64vv arc), which
+    // trained a BTB-miss PLACEHOLDER (type=2) entry here at squash time but a
+    // looked-up (non-placeholder) entry only at its commit walk. Under the
+    // uniform mode the cPred_train_no_lookup flag is hist-row bookkeeping only
+    // and no longer steers the counter update. Install-on-first-taken
+    // (bpred_unit_cl.py) handles BTB admission independently of the counter.
 
     // Step 4: Correct iPred — install correct target
     if iPred: iPred.correct(tid, bb_idx, pc, actually_taken, target, entry.type)

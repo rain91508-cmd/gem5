@@ -383,6 +383,21 @@ class O3CoreCL(Component):
             M(s.icache_resp) < U(s.frontend.fetch.up_dispatch),
             # scheduler-cycle-break: data crosses register boundary
             M(s.icache_resp) < U(s.frontend.decode.up_dispatch),
+            # ------------------------------------------------------------------
+            # Decode -> Rename same-cycle RAW (2026-09-05, bisection-verified):
+            # decode::up_dispatch invokes CallerIfcCL decode_to_rename ->
+            # rename::decode_from which WRITES _pending_decode_req; rename::
+            # up_rename READS that field in the SAME cycle. The existing
+            # M(decode_from) < U(up_rename) pins only the callee method node,
+            # not the enclosing @update_once blocks, so their relative order
+            # fell to a scheduler tie-break -> schedule-bimodality in the
+            # branch predictor (ziccid-v PERM_SEED {0,5} -> 124300 stale-read
+            # vs {1,2,3,4} -> 135926). The correct data-flow order is
+            # dispatch < rename (rename consumes THIS cycle's decode output);
+            # the reverse lets rename read a stale/None buffer (a 1-cycle
+            # bubble). Enforce the natural order for determinism.
+            # ------------------------------------------------------------------
+            U(s.frontend.decode.up_dispatch) < U(s.control.rename.up_rename),
         )
 
     def line_trace(s):

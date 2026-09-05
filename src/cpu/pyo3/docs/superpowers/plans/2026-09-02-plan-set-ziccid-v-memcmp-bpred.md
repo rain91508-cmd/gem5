@@ -181,6 +181,31 @@ dict keys carry the Python sign, so a mixed-sign PC representation silently spli
 space. (`rvSext`-negated values may exist only INSIDE pyisa `compute()`; the FUPool extraction
 boundary normalizes before the value enters the CL pipeline.)*
 
+## TASK 2 GRILL DECISION (2026-09-05): config option — squash-time OR commit-time (no split)
+
+**User decision:** squash-time training with counter pollution on the speculative path is
+ACCEPTABLE. Add a config option selecting between squash-time vs commit-time training, where
+**ALL** cpred counter training happens at EITHER squash-time OR commit-time — NO SPLIT (a branch's
+counter update must not be half-at-squash, half-at-commit).
+- **Default = SQUASH-TIME** (all counter training in the squash arm; commit-walk does not train) —
+  preserves the M1 fast-feedback throughput (ziccid-v @169,863), pollution accepted.
+- **Config = COMMIT-TIME** (Candidate A: all counter training in the commit-walk; squash only
+  replays GHR) — deterministic/pure (committed table = fn of retired stream), ziccid-v ~185K.
+- The CURRENT code is the rejected SPLIT (installed/nlk=0 → commit trains; never-installed/nlk=1 →
+  squash trains). The config forces one uniform mode.
+
+**IMPLEMENTATION (authorized):** a `cfg_train_mode` knob (default `"squash"`, option `"commit"`)
+on BPredUnitCL → passed to GshareCL. In gshare `_do_train`:
+- SQUASH mode: the squashed arm ALWAYS trains the counter (drop the `if cPred_train_no_lookup`
+  guard); the commit arm does NOT train (only GHR-replays).
+- COMMIT mode: the squashed arm does NOT train (only GHR-replays); the commit arm ALWAYS trains
+  (drop the `if not cPred_train_no_lookup` guard).
+The `no_lookup`/`cpredSquashTrained` bookkeeping becomes moot for the routing (the mode decides),
+but the M1 §3.5.3 comment should note the squash-mode behavior is the default. Thread the cfg:
+BPredUnitCL construct param `cfg_cpred_train_mode` → GshareCL `cfg_train_mode`. (Designer's
+prototype in `sa-task2-counter-pymtl3` used an env-gated `PYO3_COMMIT_ONLY_TRAIN` for the commit
+side; the config formalizes it.)
+
 ## GRILL GATE (2026-09-03) — on the lrsc-regression diagnosis / M1+M2 re-merge
 IN PROGRESS (grill-with-docs). Questions being resolved one at a time with recommendations:
 re-merge M1+M2? pin the schedule? fix runner TIMEOUT conflation? F2/F3 M1+M2 edges?

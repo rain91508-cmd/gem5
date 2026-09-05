@@ -1,18 +1,23 @@
 """Tests for BPredUnitCL update_req / train_req end-to-end flow.
 
 Exercises the commit-time update path through the full predict → squash →
-update cycle using only external interfaces. Verifies that the conditional
-predictor counter table is correctly trained through the update_req →
-cpred.train_req(squashed=False) path.
+update cycle using only external interfaces. Which arm trains the conditional
+predictor counter table is set by cfg_cpred_train_mode (2026-09-05 grill
+decision): "squash" (DEFAULT) — only the corrective-squash arm trains and the
+update_req → cpred.train_req(squashed=False) commit walk never touches the
+counter; "commit" — mirrored (commit walk trains, squash only replays GHR).
 
 Spec reference: BPredUnit Block Spec Sections 2.3–2.5
 
 Three phases - combined into one test to avoid Pitfall 5 (global state
 leakage between tests sharing PyMTL3's GenDAG/random scheduler state):
 
-  Phase 1: Bootstrap — train counter[4094] from 0 to 2 (taken threshold)
+  Phase 1: Bootstrap — drive the counter to the taken threshold (>= 2)
   Phase 2: Clean commit — predict taken, commit without squash
+           (squash mode: counter stays at its trained value — the commit
+            walk does NOT reinforce it; commit mode: counter reinforced to 3)
   Phase 3: Reversal — squash(not-taken) + update, verify counter decrement
+           lands via the mode's owning arm
 
 Timing note (VERIFIED by trace):
   The @update_ff blocks fire in order: up_gshare → up_btb → up_bpu.
@@ -53,8 +58,15 @@ def make_bpu(
     cfg_requiresBTBHit=True,
     cfg_updateBTBAtSquash=True,
     cfg_speculativeHistUpdate=False,
+    cfg_cpred_train_mode="squash",
 ):
-    """Create a BPredUnitCL DUT with real pymtl3 simulation setup."""
+    """Create a BPredUnitCL DUT with real pymtl3 simulation setup.
+
+    cfg_cpred_train_mode: "squash" (DEFAULT) or "commit" — see module
+    docstring.  NB: BPredUnitCL lets the PYO3_CPRED_TRAIN_MODE env override
+    this param; _run_pipeline shields construction from an ambient env so
+    both mode variants are deterministic regardless of how the suite runs.
+    """
     dut = BPredUnitCL(
         cfg_cpred_type=cfg_cpred_type,
         cfg_ipred_type=cfg_ipred_type,
@@ -72,6 +84,7 @@ def make_bpu(
         cfg_requiresBTBHit=cfg_requiresBTBHit,
         cfg_updateBTBAtSquash=cfg_updateBTBAtSquash,
         cfg_speculativeHistUpdate=cfg_speculativeHistUpdate,
+        cfg_cpred_train_mode=cfg_cpred_train_mode,
     )
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
@@ -131,8 +144,32 @@ class TestBPUTrainPipeline:
     NUM_BOOTSTRAP = 14
 
     def test_combined_training_pipeline(self):
+        """SQUASH mode (DEFAULT): full pipeline — bootstrap (squash arm
+        trains) → clean commit (commit walk trains NOTHING: counter stays
+        at its squash-trained value) → reversal (squash arm decrements)."""
+        self._run_pipeline(train_mode="squash", phase2_expected=2)
+
+    def test_combined_training_pipeline_commit_mode(self):
+        """COMMIT mode: mirrored routing — bootstrap learns through the
+        commit walk, the clean commit REINFORCES the counter, the squash
+        arm only replays GHR."""
+        self._run_pipeline(train_mode="commit", phase2_expected=3)
+
+    def _run_pipeline(self, train_mode, phase2_expected):
         """Full training pipeline: bootstrap → clean commit → reversal."""
-        bpu = make_bpu()
+        # Pin the mode via the construct param: BPredUnitCL gives the
+        # PYO3_CPRED_TRAIN_MODE env precedence over the param, so shield the
+        # DUT construction from an ambient env to keep this test deterministic
+        # under either setting (the env itself is exercised by the full-core
+        # regressions, not the block suite).
+        import os
+
+        _saved_env = os.environ.pop("PYO3_CPRED_TRAIN_MODE", None)
+        try:
+            bpu = make_bpu(cfg_cpred_train_mode=train_mode)
+        finally:
+            if _saved_env is not None:
+                os.environ["PYO3_CPRED_TRAIN_MODE"] = _saved_env
         target_pc = 0x1000
 
         # P1 mechanism #1 (install gate): a predominantly-NOT-taken branch is
@@ -206,9 +243,14 @@ class TestBPUTrainPipeline:
         # stable counter index (at the final trained GHR 0x3fff) is
         # (2>>1) ^ 0x3fff = 0x3ffe % 4096 = 4094 (was 4095 under the old
         # branch-start key).
+        # cfg_train_mode (2026-09-05 grill): this clean commit trains the
+        # counter ONLY in COMMIT mode (3 = squash-trained 2 reinforced by
+        # the commit +1).  In SQUASH mode (default) the commit walk does NOT
+        # touch the counter — it stays at the value the squash arm learned
+        # (2), and the prediction is unchanged (threshold is >= 2).
         assert (
-            bpu.cpred._state_counters[4094] == 3
-        ), f"expected counter[4094]=3, got {bpu.cpred._state_counters[4094]}"
+            bpu.cpred._state_counters[4094] == phase2_expected
+        ), f"expected counter[4094]={phase2_expected}, got {bpu.cpred._state_counters[4094]}"
 
         next_resp = bpu.predict_req(
             BPUPredictReq(
@@ -262,7 +304,8 @@ class TestBPUTrainPipeline:
                 bpu_predict_tid=0,
             )
         )
-        # The predictor may still predict taken if decrement hit a different index
-        # (the corrective squash path restores checkpoint GHR which may differ
-        # from current GHR). This is a product of the double-train (corrective +
-        # update) on each cycle with type=1 squash.
+        # The predictor may still predict taken if decrement hit a different
+        # index (the corrective squash path restores checkpoint GHR which may
+        # differ from current GHR). Exactly ONE counter update per occurrence
+        # fires — in SQUASH mode from the corrective-squash arm, in COMMIT
+        # mode from the update-walk arm (cfg_train_mode routing).

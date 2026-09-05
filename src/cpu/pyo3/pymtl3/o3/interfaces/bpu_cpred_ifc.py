@@ -130,6 +130,11 @@ class CPredTrainReq:
     # A real BTB-hit conditional always has this False (its commit half owns the
     # counter), so the P1 lrsc-vv amendment path is unchanged.  Set by BPredUnit
     # from hist-row provenance (condOwnAlloc==False, or promoted-pc != owner-pc).
+    # NOTE (2026-09-05 grill decision): gshare's counter training is now routed
+    # UNIFORMLY by GshareCL cfg_train_mode ("squash" default = the squash arm
+    # always trains, the commit arm never; "commit" = mirrored).  The
+    # iff/skipped routing described above is superseded; this flag is retained
+    # as hist-row bookkeeping only and no longer steers the counter update.
     cPred_train_no_lookup: bool = False
 
     def to_dict(self) -> Dict[str, Any]:

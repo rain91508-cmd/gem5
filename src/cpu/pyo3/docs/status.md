@@ -10,6 +10,25 @@ Last updated: 2026-09-05 (session: pyo3-debug — seqnum-removal Phase 0 execute
 
 ## Current Focus
 
+**2026-09-05 Task-2 config COMMITTED `64e2065b45` (cfg_train_mode knob) + RAW edge `d82b861905` + baseline `3e545373eb`.** (merged from origin/pycpu)
+- **`d82b861905`**: the genuine decode→rename same-cycle RAW edge (`U(decode.up_dispatch) < U(rename.up_rename)`) — the schedule nondeterminism is FIXED (deterministic; 6/6 PERM_SEEDs converge to the correct-data-flow baseline 169,863; the faster 124,300 was a stale-read artifact).
+- **`64e2065b45`**: the Task-2 cpred `cfg_train_mode` knob — **uniform-squash default** (squash arm always trains the counter; commit arm never) OR **commit option** (env `PYO3_CPRED_TRAIN_MODE=commit`; commit arm always trains; squash only GHR-replays). No per-branch split. User accepted squash-time pollution; new baselines: ziccid-v 279,975 (squash) / 185,369 (commit), rvc-v 34,149 (squash) / 60,643 (commit). Block tests updated to the uniform contract (BPredUnit 96). Spec `BPredUnit_Block_Spec` §3.4/§3.5.3 updated.
+- **`3e545373eb`**: install-on-first-taken (ON by default) + M4 u64-PC + icache double-buffer.
+
+**TWO OPEN follow-ups (remote regression will exercise the committed baseline):**
+- commit-mode verification on the remote farm + full-suite sweep.
+- The lrsc det=1 attribution (task #23) + any residual-#4 admission tuning.
+Three model changes merged + committed for the ziccid-v residual-#4 work:
+1. **Install-on-first-taken** (bpred_unit_cl.py `_btb_install_allowed`): cond branch installs on its
+   FIRST actually-taken resolution (replaces the `cpred_counter_at>=2` wait). **ON by default**;
+   `PYO3_INSTALL_ON_FIRST_TAKEN=0` disables (back to >=2 gate). Makes genuinely-taken short
+   S-handler loop-backs self-admit (ziccid-v TIMEOUT→PASS under the pinned schedule).
+2. **M4 u64-PC normalize** (fu_pool_cl.py `_fu_operand`): resolved redirect target normalized to
+   u64 at the CL boundary (fixes the pyisa sign split; rvc-v 85K→~34K).
+3. **I-Cache double-buffer** (per_thread_fetch_cl.py): `_pending_icache_buf_*` → proper
+   `_next_`/`_state_` double-buffer (pure CL-discipline fix, behaviorally identical).
+User is launching full remote-server-farm regression on this baseline.
+
 **2026-09-05 seqnum-removal Phase 0 (baseline cleanup) DONE and VERIFIED.** Plan-set
 `docs/superpowers/plans/2026-09-05-plan-set-seqnum-removal.md` (goal: all functional seqnum uses
 replaced by hardware-friendly mechanisms; ADR 0041 written for fence/AQ/RL). Phase 0 implemented via
@@ -372,19 +391,18 @@ fix is verified+merged.
   timing. Adjacent: `cfg_updateBTBAtSquash=True` construct default overrides `params.py:119 False`.
   Detail: session_log.md 2026-09-05 entry.
 
-- **\[OPEN, Task 2] — wrong-path counter pollution → schedule nondeterminism (2026-09-05):**
-  gshare `_state_counters` are never rolled back on squash (`_do_squash_to`/`_do_update_step`
-  restore only GHR + checkpoints). Wrong-path mispredicts that resolve before the redirect lands
-  permanently increment counters; how many such resolves happen is schedule-dependent → the
-  COMMITTED counter table diverges on the same retired stream (purity test: 1,045 vs 1,118 nonzero
-  counters; bgeu 0x212c commit-walk-trains 26 vs 0 across PERM_SEEDs). Task-1 (pure ordering)
-  PROVED no legitimate fix — the minimal `up_rename < up_dispatch` edge is a reverse-of-flow
-  tie-break pin over a registered buffer, not a real RAW; every method-buffer path is already
-  constrained. **Schedule-divergence seeds (ziccid-v, install-on-first-taken ON): PERM_SEED
-  {0,5} → coherent 124,300 cyc; {1,2,3,4} → storm 135,926 cyc** (the +81% rvc / +65% p-ziccid
-  churn is this same bimodality). Fix direction: commit-gated / squash-restorable counter
-  training (checkpoint the counters like the GHR/checkpoints, OR train only on committed
-  resolutions) — evaluate HW cost (user: checkpointing ALL counters may be too expensive).
+- **\[RESOLVED, Task 2] — cpred counter-training mode config (2026-09-05, committed `64e2065b45`):**
+  the schedule nondeterminism root (wrong-path counter pollution — counters never rolled back on
+  squash, so the committed table diverged on the same retired stream) is addressed by a
+  `cfg_train_mode` knob on GshareCL/BPredUnitCL: **uniform-squash default** (squash arm always
+  trains; commit arm never) OR **commit option** (env `PYO3_CPRED_TRAIN_MODE=commit`). No per-branch
+  split. User ACCEPTED squash-time pollution; the commit mode is the deterministic/pure alternative
+  (committed table = fn of retired stream). New baselines (canonical): ziccid-v 279,975 (squash) /
+  185,369 (commit); rvc-v 34,149 (squash) / 60,643 (commit); block tests updated to the uniform
+  contract (BPredUnit 96). The decode→rename RAW edge (`d82b861905`) separately fixed the schedule
+  bimodality (deterministic at the correct-data-flow baseline 169,863 under the prior split). Spec
+  `BPredUnit_Block_Spec` §3.4/§3.5.3 updated. **Remaining:** full-suite + commit-mode verification
+  on the remote regression farm.
 
 - **\[OPEN, residual-#4 admission] — install-on-first-taken churn vs M5 GHR-coherence (2026-09-05):**
   install-on-first-taken (committed `3e545373eb`, ON by default) makes ziccid-v PASS but inflates

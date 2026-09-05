@@ -67,6 +67,12 @@ class GshareCL(Component):
         Number of hardware threads.
     cfg_hist_depth : int
         Depth of the checkpoint SRAM.
+    cfg_train_mode : str
+        Counter-training mode knob (2026-09-05 grill decision): "squash"
+        (default) trains the direction counter ONLY in the corrective-squash
+        arm; "commit" trains it ONLY in the commit (non-squashed) arm.  The
+        mode is the single routing decision (no per-branch split); the GHR
+        replay runs in both arms in both modes.
 
     Interface Contract
     ------------------
@@ -90,7 +96,13 @@ class GshareCL(Component):
         cfg_num_threads=1,
         cfg_hist_depth=64,
         cfg_max_pending_updates=None,
+        cfg_train_mode="squash",
     ):
+        if cfg_train_mode not in ("squash", "commit"):
+            raise ValueError(
+                f"GshareCL: cfg_train_mode must be 'squash' or 'commit', "
+                f"got {cfg_train_mode!r}"
+            )
         s._cfg_ghr_width = cfg_ghr_width
         s._cfg_num_counters = cfg_num_counters
         if cfg_num_counters & (cfg_num_counters - 1) != 0:
@@ -100,6 +112,12 @@ class GshareCL(Component):
         s._cfg_inst_shift = cfg_inst_shift
         s._cfg_num_threads = cfg_num_threads
         s._cfg_hist_depth = cfg_hist_depth
+        # 2026-09-05 grill decision (plan-set 2026-09-02 Task 2): single
+        # routing knob for cpred counter training — "squash" (default) or
+        # "commit".  Replaces the M1 no_lookup SPLIT (which trained
+        # never-looked-up branches at squash time and looked-up branches at
+        # commit time); cPred_train_no_lookup stays as bookkeeping only.
+        s._cfg_train_mode = cfg_train_mode
 
         if cfg_max_pending_updates is None:
             cfg_max_pending_updates = cfg_hist_depth + 4
@@ -551,22 +569,17 @@ class GshareCL(Component):
             # Step 1: Restore GHR from saved checkpoint data
             if 0 <= bb_idx < s.chkpt_depth():
                 s._next_ghr[tid] = s._pending_train_saved_ghr[slot_idx]
-            # Step 1.5: §3.5.3 amendment (M1, plan-set 2026-09-03 residual #2) —
-            # a squashed corrective train ALSO updates the counter table when the
-            # corrected branch had NO predict-time cpred lookup (a BTB-miss
-            # conditional — type-2 placeholder or ADR-0015 promote-in-place).
-            # The corrective then records the observed direction at
-            # (last-2-byte key, restored checkpoint GHR), so a never-installed
-            # loop branch can learn its direction through the squash and self-
-            # admit to the BTB.  This replaces the old "checkpoint row INVALID"
-            # proxy: under P3 record-all-idxs + ADR-0015 promote-in-place the
-            # placeholder inherits a LIVE anchor row, so chkpt_valid was True on
-            # every squashed train and the counter update never fired (the bug).
-            # For a real BTB-hit conditional (cPred_train_no_lookup=False) its
-            # checkpoint was looked up at predict time, so the commit-time walk
-            # (below) trains the counter and the squashed train only replays the
-            # GHR — exactly one counter update per occurrence.
-            if req.cPred_train_no_lookup:
+            # Step 1.5: §3.5.3 amendment (M1, plan-set 2026-09-03 residual #2),
+            # re-scoped by the 2026-09-05 grill decision into the cfg_train_mode
+            # knob: in SQUASH mode (the DEFAULT) this arm ALWAYS updates the
+            # direction counter at (last-2-byte key, restored checkpoint GHR),
+            # regardless of cPred_train_no_lookup — the old M1 split routing
+            # (no_lookup=True trains here, no_lookup=False trains at commit)
+            # is replaced by the uniform mode.  In COMMIT mode this arm does
+            # NOT touch the counter table (Step 1 restore + Step 2 GHR replay
+            # below still run).  Exactly one counter update per occurrence in
+            # both modes: the commit arm is the complementary gate below.
+            if s._cfg_train_mode == "squash":
                 idx = s._compute_index(req.cPred_train_pc, s._next_ghr[tid])
                 counter = s._next_counters[idx]
                 if req.cPred_train_taken:
@@ -584,14 +597,15 @@ class GshareCL(Component):
             if 0 <= bb_idx < s.chkpt_depth():
                 chkpt_ghr = s._pending_train_saved_ghr[slot_idx]
 
-            # Step 2: Train counter with predict-time GHR.  Skipped when this
-            # branch's corrective-squash half ALREADY updated the counter
-            # (cPred_train_no_lookup=True): a BTB-miss conditional's direction
-            # is recorded by the squashed train above, so the commit walk must
-            # not double-train it (<=1 counter update per occurrence).  The
-            # checkpoint release (in _train_req_method) and the GHR replay
-            # below still run for the own=True promote-in-place case.
-            if not req.cPred_train_no_lookup:
+            # Step 2: Train counter with predict-time GHR.  cfg_train_mode
+            # (2026-09-05 grill decision): in COMMIT mode this arm ALWAYS
+            # updates the counter — the M1 no_lookup guard is dropped, the
+            # mode is the single routing decision (the squashed arm above
+            # becomes GHR-restore/replay only, so still <=1 counter update
+            # per occurrence).  In SQUASH mode this arm does NOT train; only
+            # the checkpoint release (in _train_req_method) and the GHR
+            # replay (Step 3) run here.
+            if s._cfg_train_mode == "commit":
                 idx = s._compute_index(req.cPred_train_pc, chkpt_ghr)
                 counter = s._next_counters[idx]
                 if req.cPred_train_taken:
@@ -602,7 +616,7 @@ class GshareCL(Component):
             # Step 3: Replay actual outcome into GHR only when requested.
             # For entries already corrected by a squash, BPredUnitCL sets
             # cPred_train_update_ghr=False so the squash-corrected GHR is
-            # preserved while the counter is still trained at commit time.
+            # preserved (the counter trains here only in COMMIT mode).
             if req.cPred_train_update_ghr:
                 s._next_ghr[tid] = (
                     (chkpt_ghr << 1) | (1 if req.cPred_train_taken else 0)
