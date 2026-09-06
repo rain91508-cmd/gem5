@@ -6,7 +6,48 @@
 
 ***
 
-Last updated: 2026-09-05 (session: pyo3-debug — seqnum-removal Phase 0 executed)
+Last updated: 2026-09-06 (session: pyo3-debug — seqnum-removal Phase 1: P1 + P3 round-4 merged)
+
+## Current Focus
+
+**2026-09-06 P3 round-4 (drain invariant) MERGED + VERIFIED + staged.** The user-directed root fix for
+the wakeup stale-delivery bug: Q16 force-ack FIRE deleted (liveness proven — acceleration only),
+shift-register-clear half retained/narrowed to in-flight loads; Q13 squash walk gated on
+`lda_issued and not completed`; Q12-for-LDA (squashed loads fire fu_real_complete at NOP-issue);
+round-2 dispatch-time LQ identity deleted; early-complete seqnum receiver check deleted; mem_iq
+§3d/§3g seqnum asserts demoted to flag+skip. Canonical VERIFIED-PASS (verification sub-agent): the
+prior rv64ui-p-lw failure fixed, 8/8 ISA, 9 block suites (Dispatch back to 47), AMO/LRSC tohost=1,
+zero MISMATCH/EAC_STALE/seqnum_mismatch_error/[LQ_FORCE_ACK]. ADR 0033 round-4 amendment appended
+(drain invariant + §1 outcome + H2 deferred). Copy `sa-iq-assert-pymtl3` preserved (fix merged;
+diagnostics kept in copy, not canonical). Staged. NEXT: commit, then Phase 2 (P2 LSQ identity →
+P4 fence placeholder ADR 0041 → P5 store-set positional).
+
+**2026-09-06 P1 rob_idx identity MERGED + VERIFIED + COMMITTED `b1be8cf9e6`.** ROB slot index is now
+the instruction identity for all completion/recovery EQUALITY matches (rob_find, wb_rob_update+tid,
+end_of_bb, fault-slots); rob_idx plumbed ROB alloc→rename→dispatch→IQ→issue/FU→LSQ→WB; seqnum kept
+everywhere as diagnostic payload; age/arbitration/squash/checkpoint seqnums untouched (P6/P7/P8).
+Verified on canonical: ROB 59, Commit 65, FUPool 51, Rename 84, Dispatch 47, O3Control 45, LQCore
+118, SQStore 117, LSQParent 265, IEW 112, WriteBack 89, rv64ui-p ×6, amoadd_w tohost=1.
+
+**Phase 0 regression FOUND & FIXED in the same round:** Phase 0's ro_inst_issued seqnum-param
+removal missed 13 test call sites in test_write_back_cl.py → WriteBack 9F/80P since `d6411e6aaf`
+(Phase 0's verification gate omitted the WriteBack suite). Worktree test at `d6411e6aaf^` confirmed
+89P pre-Phase-0. Fixed (kwarg dropped), 89P. LESSON: verification gate must include every suite
+whose files a change touches (test call sites included).
+
+**P3 IQ assertion-demotion: PLAN GAP — premise falsified by experiment; analyzer round 2 done;
+A/B grill PENDING user decision.** The early-complete seqnum check fires ~72×/6-test spread on
+unmodified canonical: the fires come from the ADR 0033 §12 Q16 squash force-ack walk
+(`force_ack_squashed_speculation`), NOT shift-register pops — never-executed loads carry (0,0)
+default LQ identity (→ "dozens vs int slot 0"), completed loads carry already-freed IQ slots
+(→ payload-older-than-occupant). The check is FUNCTIONAL on this path (suppressing variant-2
+prevents acked-bit corruption on recycled slots → hang). Analyzer mechanism options:
+(A) minimal — dispatch-time LQ identity + fire-gate completed loads + keep seqnum payload
+(functional exception), or (B) IQ-local squash-drain ack (delete LQ walk; recommended — HW-clean,
+P7 builds on it). Copy `sa-iq-assert-pymtl3` holds the analyzer diagnostics; implementer's faithful
+P3 edits are there but NOT merged. Also: in-copy pytest mechanics — PYO3_PYMTL3_COPY is NOT
+honored by pytest conftest; in-copy validation requires running pytest with test paths under the
+copy dir (both P1/P3 implementers independently hit this).
 
 ## Current Focus
 

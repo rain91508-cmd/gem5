@@ -134,6 +134,13 @@ class LQCoreCL(Component):
                     "is_signed": False,  # sign-extend load data (lb/lh/lw)
                     "eff_addr_valid": False,
                     "completed": False,
+                    # P3 (plan-set 2026-09-05 round 4): LDA-issued flag —
+                    # True once set_execute_fields applied (execute_load
+                    # processed: vaddr written, DTLB triggered, L1/L2 spec
+                    # slots pushed). Reset on every insert. Gates the Q13
+                    # narrowed squash walk (only in-flight loads) and the
+                    # retained Q16 shift-register-clear half.
+                    "lda_issued": False,
                     "sq_head": 0,
                     "data": 0,
                     "pc": 0,
@@ -1187,14 +1194,22 @@ class LQCoreCL(Component):
 
         # ADR 0033 §12 Q16: Force-early-complete on squash. Called from
         # LSQParent's ic_squash handler. Walks LQ entries for tid with
-        # seqnum > squashed_num; for each squashed entry, fires
-        # fu_early_complete IMMEDIATELY (bypass the L1/L2 shift register
-        # natural pop timing — lazy-squash principle requires the squashed
-        # producer to ack so dependents' pending_src_count decrements).
-        # The (cluster_id, iq_local_id) key is appended to
-        # pending_force_ack_keys; @update_once up_once_force_ack_clear
-        # consumes the list and clears the matching shift reg slots so
-        # the natural pop is silent (no redundant re-fire).
+        # seqnum > squashed_num.
+        #
+        # P3 round 4 (plan-set 2026-09-05, user-directed): the Q16
+        # fu_early_complete FIRE is DELETED. Liveness proof: all consumers
+        # of a squashed producer are themselves squashed, and the oldest
+        # squashed op has only non-squashed producers, so the drain cascade
+        # terminates — force-ack was an O(depth) acceleration, not liveness.
+        # The walk's SHIFT-REGISTER-CLEAR half is RETAINED, narrowed to the
+        # in-flight class (`lda_issued and not completed`): only those loads
+        # pushed (cluster_id, iq_local_id) into the L1/L2 speculation shift
+        # registers (push happens at set_execute_fields/execute processing),
+        # so only they need up_once_force_ack_clear to cancel their slots.
+        # Un-issued loads (lda_issued=False) never entered a shift register;
+        # completed loads' slots already popped naturally (the pop fires
+        # fu_early_complete). The IQ-slot free for the in-flight class is
+        # owned by the Q13 narrowed walk in lsq_parent (fu_real_complete).
         def _force_ack_squashed_speculation_method():
             def method(tid, squashed_num):
                 # Layer-1 callee: reads the committed snapshot (state_lq) for a
@@ -1206,26 +1221,52 @@ class LQCoreCL(Component):
                         and e["tid"] == tid
                         and e["seqnum"] > squashed_num
                     ):
-                        target_cluster = e["cluster_id"]
-                        target_iq_id = e["iq_local_id"]
-                        # Fire force-ack immediately (synchronous CallerIfcCL).
-                        # D4-race fix: carry the producer seqnum so the IQ can
-                        # suppress the broadcast if this local index has been
-                        # recycled to a younger load (defense-in-depth, same
-                        # as the shift-register pop fires).
-                        s.fu_early_complete(
-                            target_cluster, target_iq_id, e["seqnum"]
-                        )
-                        # Queue the key for shift reg clear (pending_*
-                        # write — R19 compliant). R24: pre-allocated array
-                        # + count replaces dynamic .append.
-                        s.pending_force_ack_keys_cluster[
-                            s.pending_force_ack_keys_count
-                        ] = target_cluster
-                        s.pending_force_ack_keys_iq_id[
-                            s.pending_force_ack_keys_count
-                        ] = target_iq_id
-                        s.pending_force_ack_keys_count += 1
+                        if e["lda_issued"] and not e["completed"]:
+                            # Retained shift-register-clear half: queue the
+                            # key so up_once_force_ack_clear cancels the
+                            # load's L1/L2 speculation slots (pending_*
+                            # write — R19 compliant). R24: pre-allocated
+                            # array + count replaces dynamic .append.
+                            if os.environ.get("BGE_DEBUG") or os.environ.get(
+                                "BGE_EAC_DEBUG"
+                            ):
+                                print(
+                                    f"[LQ_FORCE_ACK_SKIP] seq={e['seqnum']} "
+                                    f"cluster={e['cluster_id']} "
+                                    f"iq={e['iq_local_id']} "
+                                    f"issued={e['lda_issued']} "
+                                    f"completed={e['completed']} "
+                                    f"shift_clear=queued",
+                                    flush=True,
+                                )
+                            s.pending_force_ack_keys_cluster[
+                                s.pending_force_ack_keys_count
+                            ] = e["cluster_id"]
+                            s.pending_force_ack_keys_iq_id[
+                                s.pending_force_ack_keys_count
+                            ] = e["iq_local_id"]
+                            s.pending_force_ack_keys_count += 1
+                        elif e["lda_issued"]:
+                            # P3 diagnostic: a completed squashed load is
+                            # skipped — its IQ slot was already freed by the
+                            # real/squash completion which acked its
+                            # dependents, and its shift-reg slots popped
+                            # naturally.
+                            if os.environ.get("BGE_DEBUG") or os.environ.get(
+                                "BGE_EAC_DEBUG"
+                            ):
+                                print(
+                                    f"[LQ_FORCE_ACK_SKIP] seq={e['seqnum']} "
+                                    f"cluster={e['cluster_id']} "
+                                    f"iq={e['iq_local_id']} "
+                                    f"issued={e['lda_issued']} "
+                                    f"completed={e['completed']} "
+                                    f"shift_clear=none",
+                                    flush=True,
+                                )
+                        # else: un-issued load (lda_issued=False) — never
+                        # entered a shift register; its IQ slot is freed by
+                        # the Q12-for-LDA fast path at NOP-issue. Silent.
 
             return method
 
@@ -1328,6 +1369,12 @@ class LQCoreCL(Component):
                 entry["sq_idx"] = s.pending_insert_sq_idx  # rv64ua
                 entry["eff_addr_valid"] = False
                 entry["completed"] = False
+                # P3 (plan-set 2026-09-05 round 4): reset the LDA-issued
+                # flag on EVERY insert (entry reuse safety — a re-allocated
+                # entry must not inherit the previous occupant's issued
+                # state). Set True by set_execute_fields (execute_load
+                # processing).
+                entry["lda_issued"] = False
                 # Fix 4 (rv64ua lrsc): reset the execute-time mem-IQ identity on
                 # insert (entry reuse safety). cluster_id/iq_local_id are written
                 # ONLY by execute processing (lsq_parent_cl.py ~1626), so a
@@ -1410,6 +1457,12 @@ class LQCoreCL(Component):
                     entry["iq_local_id"] = (
                         s.pending_execute_fields_iq_local_id[_c]
                     )
+                    # P3 (plan-set 2026-09-05 round 4): mark the load as
+                    # LDA-issued (execute_load processed: vaddr written,
+                    # DTLB triggered, L1/L2 spec slots pushed). Gates the
+                    # Q13 narrowed squash walk and the retained Q16
+                    # shift-register-clear half.
+                    entry["lda_issued"] = True
                     if s.pending_execute_fields_split[_c] is not None:
                         entry["split"] = s.pending_execute_fields_split[_c]
                     else:

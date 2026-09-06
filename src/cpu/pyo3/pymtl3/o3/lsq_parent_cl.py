@@ -622,6 +622,14 @@ class LSQParentCL(Component):
                             "predicated": predicated,  # GAP-R3-1
                             "cluster_id": cluster_id,  # ADR 0033 §10
                             "iq_local_id": iq_local_id,  # ADR 0033 §10
+                            # P3 H3 guard (plan-set 2026-09-05 round 4):
+                            # capture the LQ entry's seqnum at call time —
+                            # the load owns the entry now. If the entry is
+                            # already invalid at processing time, the #6
+                            # fire only proceeds when the entry's seqnum
+                            # still matches (a recycled entry would carry a
+                            # different seqnum).
+                            "seqnum": s.lq_core.state_lq[lq_idx]["seqnum"],
                             "processed": False,
                         }
                         return
@@ -1159,17 +1167,21 @@ class LSQParentCL(Component):
                     idx = lq_base + local_idx
                     lq_entry = s.lq_core.state_lq[idx]
                     if lq_entry["valid"] and lq_entry["seqnum"] > squashed_num:
-                        # Refined Fix 2 (rv64ua lrsc): fire fu_real_complete at squash
-                        # time for LDA-lifecycle entries that will never complete
-                        # normally. Guard on the executed proxy cluster_id != 0
-                        # (written only by execute processing; fsm stays "idle"
-                        # between issue and translation, so it is NOT a proxy) AND
-                        # not completed (a completed entry already freed its slot at
-                        # the completion site; re-firing could deallocate a
-                        # re-occupied slot).
+                        # Q13 narrowed (P3 plan-set 2026-09-05 round 4): fire
+                        # fu_real_complete at squash time ONLY for IN-FLIGHT
+                        # loads — `lda_issued` (set by set_execute_fields at
+                        # execute_load processing; the load owns a DTLB/PA/
+                        # D-Cache transaction) AND `not completed` (single-
+                        # fire: a completed entry already freed its IQ slot
+                        # at the completion site; re-firing could deallocate
+                        # a re-occupied slot). Un-issued squashed loads are
+                        # NOT fired here — their IQ slot is freed by the
+                        # Q12-for-LDA fast path at NOP-issue (drain
+                        # invariant: an IQ slot is freed only by a
+                        # fu_real_complete for an ISSUED entry).
                         if lq_entry.get(
-                            "cluster_id", 0
-                        ) != 0 and not lq_entry.get("completed", False):
+                            "lda_issued", False
+                        ) and not lq_entry.get("completed", False):
                             s.fu_real_complete(
                                 lq_entry["cluster_id"], lq_entry["iq_local_id"]
                             )
@@ -1596,10 +1608,17 @@ class LSQParentCL(Component):
                     # the target LQ entry is already invalid (squashed) when
                     # execute processing arrives, fire fu_real_complete from the
                     # slot identity and skip the DTLB request.
+                    # P3 H3 guard (plan-set 2026-09-05 round 4): fire ONLY if
+                    # the entry's seqnum equals the seqnum carried in the
+                    # execute slot (captured at execute_load call time). A
+                    # recycled entry carries a different seqnum — its slot
+                    # identity is not ours, so firing would deallocate an
+                    # unrelated live IQ entry.
                     if not entry["valid"]:
-                        s.fu_real_complete(
-                            slot["cluster_id"], slot["iq_local_id"]
-                        )
+                        if entry["seqnum"] == slot["seqnum"]:
+                            s.fu_real_complete(
+                                slot["cluster_id"], slot["iq_local_id"]
+                            )
                         slot["processed"] = True
                         continue  # skip DTLB translate_req for the squashed load
                     size = entry[

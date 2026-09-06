@@ -212,6 +212,13 @@ class MemIQCL(Component):
         # ADR 0033 §9, §10: pending fu_real_complete ops (wakeup_mask, local_idx)
         s.pending_fu_real_completes = [None] * s.cfg_max_pending_completions
         s.pending_fu_real_completes_count = 0
+        # P3 (plan-set 2026-09-05, user decision 2026-09-06): the seqnum
+        # mismatch asserts (§3d wakeup / §3g nack) are demoted to this state
+        # flag (mirrors int_iq). R_FV08: @update_ff may not call
+        # AssertionError(); a state write is the diagnostic surface. The
+        # producer_mask filter + seqnum compare remain the correctness
+        # mechanism; the flag surfaces a stale delivery for debuggers.
+        s.state_seqnum_mismatch_error = False
         # ADR 0033 §10: pending _wb_wakeup masks (broadcast from other clusters)
         s.pending_wakeups = [None] * s.cfg_max_pending_wakeups
         s.pending_wakeups_count = 0
@@ -704,18 +711,13 @@ class MemIQCL(Component):
             if 0 <= producer_local_idx < s.cfg_iq_size:
                 entry = s.state_entries[producer_local_idx]
                 if entry["valid"]:
-                    if (
-                        producer_seqnum is not None
-                        and entry["seqnum"] != producer_seqnum
-                    ):
-                        if os.environ.get("BGE_DEBUG"):
-                            print(
-                                f"[MEMIQ_EAC_STALE] local={producer_local_idx} "
-                                f"entry_seq={entry['seqnum']} "
-                                f"payload_seq={producer_seqnum}",
-                                flush=True,
-                            )
-                        return
+                    # P3 (plan-set 2026-09-05, user decision 2026-09-06): the
+                    # seqnum-mismatch suppression branch was PROVEN DEAD and
+                    # DELETED (same as int_iq_cl.py).  Sender-side fixes (Q16
+                    # force-ack fire deleted; Q13 narrowed to in-flight loads)
+                    # make a fire arrive only for a load whose IQ slot is
+                    # still live and owned by it. `producer_seqnum` kept as a
+                    # diagnostic payload parameter (unused).
                     wakeup_mask = entry["consumer_mask"]
                     # Same-cycle add_consumer race fix (see int_iq_cl.py)
                     for aci in range(s.cfg_max_pending_add_consumers):
@@ -1125,6 +1127,7 @@ class MemIQCL(Component):
                 s.pending_fu_real_completes_count = 0
                 s.pending_wakeups = [None] * s.cfg_max_pending_wakeups
                 s.pending_wakeups_count = 0
+                s.state_seqnum_mismatch_error = False
                 s.pending_fu_early_completes = [
                     None
                 ] * s.cfg_max_pending_completions
@@ -1359,16 +1362,15 @@ class MemIQCL(Component):
                             expected_seq = entry["producer_seqnums"].get(
                                 p_gid, -1
                             )
-                            assert expected_seq == p_seq, (
-                                f"[MEMIQ_WB_WAKEUP_SEQNUM_MISMATCH] "
-                                f"entry idx={i} gid={my_global_id} "
-                                f"seq={entry['seqnum']} p_gid={p_gid} "
-                                f"p_seq={p_seq} expected_seq={expected_seq} "
-                                f"psc={entry['pending_src_count']} "
-                                f"producer_mask=0x{entry['producer_mask']:x} "
-                                f"— stale wakeup from recycled producer slot "
-                                f"(spec gap: ADR 0033 §1)"
-                            )
+                            # P3 (plan-set 2026-09-05, user decision): the
+                            # seqnum-mismatch assert is demoted to a state
+                            # flag + skip (R_FV08; mirrors int_iq). The
+                            # producer_mask filter + seqnum compare remain
+                            # the correctness mechanism; the flag surfaces
+                            # the stale-delivery event for debuggers.
+                            if expected_seq != p_seq:
+                                s.state_seqnum_mismatch_error = True
+                                continue
                             if entry["pending_src_count"] > 0:
                                 entry["pending_src_count"] -= 1
                                 if entry["pending_src_count"] == 0:
@@ -1434,15 +1436,13 @@ class MemIQCL(Component):
                             expected_seq = entry["producer_seqnums"].get(
                                 p_gid, -1
                             )
-                            assert expected_seq == p_seq, (
-                                f"[MEMIQ_WB_NACK_SEQNUM_MISMATCH] "
-                                f"entry idx={i} gid={my_global_id} "
-                                f"seq={entry['seqnum']} p_gid={p_gid} "
-                                f"p_seq={p_seq} expected_seq={expected_seq} "
-                                f"psc={entry['pending_src_count']} "
-                                f"— stale nack from recycled producer slot "
-                                f"(spec gap: ADR 0033 §1)"
-                            )
+                            # P3 (plan-set 2026-09-05, user decision): the
+                            # seqnum-mismatch assert is demoted to a state
+                            # flag + skip (R_FV08; mirrors int_iq; mirrors
+                            # the §3d wakeup demotion above).
+                            if expected_seq != p_seq:
+                                s.state_seqnum_mismatch_error = True
+                                continue
                             entry["pending_src_count"] += 1
                             if entry["all_srcs_ready"] and not entry["issued"]:
                                 entry["all_srcs_ready"] = False

@@ -564,3 +564,85 @@ ADR 0033 §14 ("NACKed Entry Pinning") relies on the lazy-squash invariant: **sq
 4. Auto-clear `state_squash_boundary[tid]` only when the IQ is empty for that tid (matching the WriteBack pattern for its boundary), NOT by scanning entries.
 
 Without these prerequisite changes, ADR 0033's §14 deadlock-avoidance argument is unsound.
+
+---
+
+## P3 Round-4 Amendment (2026-09-06) — Drain Invariant: Issue-Time Release for Squashed Loads
+
+> **Status:** Supersedes the Q13/Q16 subsections above as implemented in commit
+> `cpu: P3 round-4` (plan-set `2026-09-05-plan-set-seqnum-removal.md` P3). This
+> amendment records the user-directed root fix for the wakeup stale-delivery
+> defect found by verification (MEMIQ_WB_WAKEUP_SEQNUM_MISMATCH on rv64ui-p-lw).
+
+### Problem (verified)
+
+A squashed, never-issued load was EAGERLY squash-drained by the LSQ at squash
+time (Q13 "LDA-specific squashed path": `force_complete` → `completed=True` +
+`fu_real_complete` at squash time). Its IQ slot freed while its registration bit
+still sat in an older squashed producer's `consumer_mask`. When that producer
+later NOP-drained, it broadcast a mask whose only bits were dead registrations →
+delivered to a recycled slot → assert. Root cause of the canonical failure:
+round-2's dispatch-time LQ identity (`set_lq_identity`) silently broke the
+squash walk's `cluster_id != 0` "issued proxy", so it fired for un-issued loads.
+
+### Decision — Drain Invariant
+
+**An IQ slot may be freed only by a `fu_real_complete` for an entry that has
+ISSUED** (squashed entries as NOPs, dependency-ordered via `all_srcs_ready`).
+free ⟹ issued ⟹ pending_src_count reached 0 ⟹ every registered producer's
+wakeup already applied to this slot ⟹ no stale delivery.
+
+1. **Q12-for-LDA (FUPool):** squashed LDAs join the Q12 fast path — FUPool
+   fires `fu_real_complete(cluster_id, iq_local_id)` at the issue cycle (same
+   `pending_fast_path_completes` buffer), with NO `fu_complete_lsq_load`, no
+   `sb_setReg`, no WB bundle, no LQ/mem-pipeline interaction. (Feasibility: a
+   squashed LDA's select needs only `all_srcs_ready`; eff-addr is never
+   computed.)
+2. **Q13 narrowed (LSQParent squash walk):** the eager squash-time fire gates on
+   `lda_issued and not completed` (explicit `lda_issued` LQ flag set in
+   `set_execute_fields`, reset at insert). LSQ ownership retains ONLY in-flight
+   loads (issued, dcache transaction pending). Un-issued squashed loads are
+   freed by their own NOP-issue (Q12-for-LDA). H3 guard: the squashed-bypass
+   path fires `force_complete` only if the LQ entry's seqnum matches the
+   execute-slot-carried seqnum.
+3. **Q16 force-ack FIRE DELETED** (`force_ack_squashed_speculation`):
+   liveness proven (all consumers of a squashed producer are squashed; oldest
+   squashed op has only non-squashed producers → drain cascade terminates);
+   force-ack was O(depth) acceleration, not liveness. The walk's
+   SHIFT-REGISTER-CLEAR half is RETAINED, narrowed to the in-flight class
+   (`lda_issued and not completed`): only those pushed into L1/L2 speculation
+   shift registers need their slots cancelled. Un-issued loads never entered a
+   shift register; completed loads' slots already popped naturally.
+4. **Round-2 dispatch-time LQ identity DELETED** (set_lq_identity plumbing +
+   `lsqii_cluster_id`/`lsqii_iq_local_id` fields): zero remaining readers after
+   Q16 deletion. LQ identity (`cluster_id`/`iq_local_id`) is written only by
+   `set_execute_fields` at execute processing, read by completion/cancel sites.
+5. **Early-complete receiver seqnum check DELETED** in both
+   `_fu_early_complete_method`s (proven dead: zero mismatches across the full
+   validation set + schedule seeds). `producer_seqnum` kept as diagnostic
+   payload.
+6. **mem_iq §3d wakeup / §3g nack seqnum asserts DEMOTED** to int_iq-style
+   `state_seqnum_mismatch_error` flag + skip (R_FV08; @update_ff may not call
+   AssertionError). The `producer_mask` filter + seqnum compare remain the
+   correctness mechanism; the flag surfaces stale delivery as diagnosis.
+
+### ADR 0033 §1 mask-hygiene outcome
+
+§1's "consumer_mask cleared at deallocation → no stale references" held ONLY
+under the implicit precondition "a consumer's slot cannot free before consuming
+all producer wakeups". The eager squash-time release paths (Q13 eager fire)
+violated that precondition. Round-4 restores the precondition; no §1 text
+change needed. The receiver-side `producer_mask` filter + seqnum compare are
+documented as part of the design (HW-translatable backstop).
+
+### Known deferred items (instrumented, separate grill)
+
+- **H2 same-tick walk-vs-completion double broadcast** (pre-existing): a dcache
+  completion landing the same tick as the squash walk can double-fire
+  `fu_real_complete` for one registration; `pending_src_count > 0` guard absorbs
+  single-producer cases; a 2-producer consumer can underflow to premature issue
+  (silent). Measured: 9 events on lrsc (idx=0 fires=2, regular cadence), 0 on
+  the ISA spread. Per-tick dedupe vs deliver-once mask clear = future grill.
+- Latent leaks noted (not fixed): predicated-false load path fires no
+  `fu_real_complete` (#8, currently unreachable); squashed+fault_detect LDA
+  fired nothing (#9 — closed by Q12-for-LDA).

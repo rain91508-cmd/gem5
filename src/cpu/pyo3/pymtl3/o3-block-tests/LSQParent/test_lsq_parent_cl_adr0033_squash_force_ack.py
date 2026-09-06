@@ -1,17 +1,18 @@
-"""ADR 0033 §12 Q16: Force-early-complete on squash (LSQ side).
+"""ADR 0033 §12 Q16: Squash speculation cleanup (LSQ side), P3-revised.
 
-When a squash event arrives at LSQParentCL, any pending speculation
-entries in the L1 and L2 shift registers for the squashed LQ entries
-must be force-completed IMMEDIATELY (bypass the natural shift register
-timing). This is the lazy-squash interaction (pyisa ADR 0002): a
-squashed producer must still ack so its dependents' pending_src_count
-can decrement — otherwise younger non-squashed dependents deadlock.
+P3 (plan-set 2026-09-05 round 4, user-directed): the Q16 fu_early_complete
+FIRE is DELETED. Liveness proof: all consumers of a squashed producer are
+themselves squashed, and the oldest squashed op has only non-squashed
+producers, so the drain cascade terminates — force-ack was an O(depth)
+acceleration, not liveness.
 
-The force-ack fires fu_early_complete(cluster_id, iq_local_id) for
-each pending shift register entry whose key matches a squashed LQ
-entry. The shift register slot is cleared (valid=False) so the
-natural pop cycle is silent (no double-fire — IQ's acked_mask state
-machine is idempotent anyway, but we avoid the redundant call).
+The walk's SHIFT-REGISTER-CLEAR half is RETAINED, narrowed to the
+in-flight class (`lda_issued and not completed`): those loads queued
+(cluster_id, iq_local_id) into pending_force_ack_keys so
+up_once_force_ack_clear cancels their L1/L2 speculation slots, making the
+natural pop silent. The IQ-slot free for the in-flight class is owned by
+the Q13 narrowed walk in lsq_parent (fu_real_complete); un-issued
+squashed loads are freed by the Q12-for-LDA fast path at NOP-issue.
 
 Timing note: The LQ entry's `valid`/`seqnum` are set by LQCoreCL.up_process
 ONE CYCLE AFTER LSQParent.up_process calls parent_lq_insert (because
@@ -24,12 +25,12 @@ T_issue+2 (the third sim_tick), giving a window between T_issue+1
 (LQ entry populated) and T_issue+2 (natural pop) for ic_squash.
 
 Tests cover:
-  1. L1 shift register has pending entry → squash fires fu_early_complete.
-  2. After force-ack, the L1 slot is cleared (natural pop is silent).
-  3. L2 shift register has pending entry → squash fires fu_early_complete.
-  4. After force-ack, the L2 slot is cleared (natural pop is silent).
+  1. L1 shift register has pending entry → squash fires NOTHING; slot cleared.
+  2. After squash, the L1 slot is cleared (natural pop is silent).
+  3. L2 shift register has pending entry → squash fires NOTHING; slot cleared.
+  4. After squash, the L2 slot is cleared (natural pop is silent).
   5. Empty shift registers → squash does not fire fu_early_complete.
-  6. Only LQ entries with seqnum > squashed_num trigger force-ack.
+  6. Only LQ entries with seqnum > squashed_num get their slot cleared.
 """
 
 import os
@@ -40,15 +41,28 @@ from conftest import make_lsq_parent
 
 
 class TestLSQParentSquashForceAckL1:
-    """Squash fires fu_early_complete for L1 shift register pending entry."""
+    """Squash does NOT fire fu_early_complete; shift-reg slot is cleared.
 
-    def test_squash_fires_fu_early_complete_for_l1_pending(self):
-        """L1 shift reg has pending entry → ic_squash fires fu_early_complete.
+    P3 (plan-set 2026-09-05 round 4, user-directed): the Q16
+    fu_early_complete FIRE is DELETED (liveness proven: all consumers of a
+    squashed producer are themselves squashed, so the drain cascade
+    terminates). The walk's SHIFT-REGISTER-CLEAR half is RETAINED, narrowed
+    to the in-flight class (`lda_issued and not completed`): those loads
+    queued (cluster_id, iq_local_id) into pending_force_ack_keys so
+    up_once_force_ack_clear cancels their L1/L2 speculation slots, making
+    the natural pop silent. The IQ-slot free for the in-flight class is
+    owned by the Q13 narrowed walk in lsq_parent (fu_real_complete).
+    """
+
+    def test_squash_does_not_fire_and_clears_l1_slot(self):
+        """L1 shift reg has pending entry → ic_squash fires NOTHING and
+        clears the slot.
 
         Flow: insert_load(seqnum=1) → execute_load(cluster_id=4,
-        iq_local_id=7) → 2 ticks (LQ entry populated, L1 entry at slot[0])
-        → ic_squash(squashed_num=0) → force-ack fires
-        fu_early_complete(4, 7) immediately.
+        iq_local_id=7) → 2 ticks (LQ entry populated, L1 entry in flight)
+        → ic_squash(squashed_num=0) → NO fu_early_complete fire (deleted);
+        the matching L1 shift-reg slot is cleared so the natural pop is
+        silent.
 
         With L1_HIT_LAT=4, ISS_LAT=1: depth=3. Natural pop would fire at
         T_issue+3 (4th tick). We squash at T_issue+2 (after 2 ticks),
@@ -64,9 +78,6 @@ class TestLSQParentSquashForceAckL1:
         dut.execute_load(
             lq_idx, vaddr=0x1000, tid=0, cluster_id=4, iq_local_id=7
         )
-        # Tick 1 (T_issue): L1 push + shift; LQ pending_insert set.
-        # Tick 2 (T_issue+1): LQCoreCL processes pending_insert →
-        # LQ entry valid=True, seqnum=1. L1 shift: entry at slot[0].
         dut.sim_tick()
         dut.sim_tick()
         fired_acks.clear()
@@ -74,18 +85,32 @@ class TestLSQParentSquashForceAckL1:
         # Squash seqnum > 0 — the load (seqnum=1) is squashed.
         dut.ic_squash(squashed_num=0, tid=0)
 
-        assert (4, 7, 1) in fired_acks, (
-            f"ic_squash with pending L1 shift reg entry must fire "
-            f"fu_early_complete(4, 7, 1) (D4 3-tuple); got {fired_acks}"
+        # P3: fire DELETED — no fu_early_complete at squash time.
+        assert fired_acks == [], (
+            f"P3 Q16 fire deleted: ic_squash must NOT fire "
+            f"fu_early_complete; got {fired_acks}"
         )
+        fired_acks.clear()
+
+        # Retained half: the in-flight load's L1 slot is cleared (natural
+        # pop at the next tick is silent — no redundant fire).
+        dut.sim_tick()
+        assert fired_acks == [], (
+            f"After squash cleared the L1 slot, natural pop must be "
+            f"silent (no fire); got {fired_acks}"
+        )
+        for s in dut.lq_core.state_l1_spec_shift_reg:
+            assert not (s["valid"] and s["cluster_id"] == 4 and s["iq_local_id"] == 7), (
+                f"L1 slot holding (4,7) must be cleared after squash; "
+                f"got {s}"
+            )
 
     def test_squash_clears_l1_shift_reg_slot_silent_pop(self):
-        """After force-ack, the L1 slot is cleared — natural pop is silent.
+        """After squash, the L1 slot is cleared — natural pop is silent.
 
         Without this clearing, the natural pop at T_issue+3 would fire
-        fu_early_complete a second time. While IQ's acked_mask is
-        idempotent (Q6.2), the redundant call is wasteful and the ADR
-        §Q16 specifies "pop is silent (no second fire)".
+        fu_early_complete. P3 deletes the immediate fire; the clear half is
+        retained so the pop stays silent (no redundant call).
         """
         dut = make_lsq_parent(cfg_L1_HIT_LAT=4, cfg_ISS_LAT=1)  # depth=3
 
@@ -97,42 +122,42 @@ class TestLSQParentSquashForceAckL1:
             lq_idx, vaddr=0x1000, tid=0, cluster_id=4, iq_local_id=7
         )
         dut.sim_tick()
-        dut.sim_tick()  # entry at slot[0]
+        dut.sim_tick()  # entry in flight
         fired_acks.clear()
 
         dut.ic_squash(squashed_num=0, tid=0)
-        # Force-ack fires once immediately.
-        assert (
-            len(fired_acks) == 1
-        ), f"Force-ack must fire exactly once; got {fired_acks}"
+        # P3: no immediate fire.
+        assert fired_acks == [], (
+            f"P3 Q16 fire deleted — got {fired_acks}"
+        )
         fired_acks.clear()
 
         # Advance one more tick — natural pop would have fired here,
-        # but slot was cleared by force-ack, so it must be silent.
+        # but slot was cleared by the retained shift-clear half, so it
+        # must be silent.
         dut.sim_tick()
         assert len(fired_acks) == 0, (
-            f"After force-ack cleared the L1 slot, natural pop must be "
+            f"After squash cleared the L1 slot, natural pop must be "
             f"silent (no second fire); got {fired_acks}"
         )
 
-        # Verify slot[0] is cleared.
-        slot0 = dut.lq_core.state_l1_spec_shift_reg[0]
-        assert not slot0["valid"], (
-            f"L1 slot[0] must be cleared (valid=False) after force-ack; "
-            f"got {slot0}"
-        )
+        # Verify the slot that held (4,7) is cleared.
+        for s in dut.lq_core.state_l1_spec_shift_reg:
+            assert not (s["valid"] and s["cluster_id"] == 4 and s["iq_local_id"] == 7), (
+                f"L1 slot holding (4,7) must be cleared after squash; got {s}"
+            )
 
 
 class TestLSQParentSquashForceAckL2:
-    """Squash fires fu_early_complete for L2 shift register pending entry."""
+    """Squash does NOT fire fu_early_complete; L2 shift-reg slot is cleared."""
 
-    def test_squash_fires_fu_early_complete_for_l2_pending(self):
-        """L2 shift reg has pending entry → ic_squash fires fu_early_complete.
+    def test_squash_does_not_fire_and_clears_l2_slot(self):
+        """L2 shift reg has pending entry → ic_squash fires NOTHING and
+        clears the slot.
 
         Flow: insert_load(seqnum=1) → execute_load → 2 ticks →
-        translate_result(l1_hit=False) → 1 tick (L2 push + shift,
-        L1 NACK fires) → ic_squash → force-ack fires fu_early_complete
-        for the L2 entry.
+        translate_result(l1_hit=False) → 1 tick (L2 entry in flight) →
+        ic_squash → NO fu_early_complete fire; L2 slot cleared.
         """
         # L1_HIT_LAT=1 (no L1 speculation); L2_HIT_LAT=3 (L2 depth=2).
         dut = make_lsq_parent(
@@ -154,20 +179,33 @@ class TestLSQParentSquashForceAckL2:
         dut.translate_result(
             tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=False, l1_data=0
         )
-        dut.sim_tick()  # T_tlb+1: L2 push + shift; entry at slot[0]
+        dut.sim_tick()  # T_tlb+1: L2 push + shift; entry in flight
         fired_acks.clear()
         fired_nacks.clear()
 
         # Squash seqnum > 0 — the load is squashed.
         dut.ic_squash(squashed_num=0, tid=0)
 
-        assert (4, 7, 1) in fired_acks, (
-            f"ic_squash with pending L2 shift reg entry must fire "
-            f"fu_early_complete(4, 7, 1) (D4 3-tuple); got {fired_acks}"
+        # P3: fire DELETED — no fu_early_complete at squash time.
+        assert fired_acks == [], (
+            f"P3 Q16 fire deleted: ic_squash must NOT fire "
+            f"fu_early_complete; got {fired_acks}"
         )
+        fired_acks.clear()
+
+        # Retained half: L2 slot cleared → natural pop silent.
+        dut.sim_tick()
+        assert fired_acks == [], (
+            f"After squash cleared the L2 slot, natural pop must be "
+            f"silent; got {fired_acks}"
+        )
+        for s in dut.lq_core.state_l2_spec_shift_reg:
+            assert not (s["valid"] and s["cluster_id"] == 4 and s["iq_local_id"] == 7), (
+                f"L2 slot holding (4,7) must be cleared after squash; got {s}"
+            )
 
     def test_squash_clears_l2_shift_reg_slot_silent_pop(self):
-        """After force-ack, the L2 slot is cleared — natural pop is silent."""
+        """After squash, the L2 slot is cleared — natural pop is silent."""
         dut = make_lsq_parent(
             cfg_L1_HIT_LAT=1, cfg_L2_HIT_LAT=3, cfg_ISS_LAT=1
         )  # L2 depth=2
@@ -183,31 +221,31 @@ class TestLSQParentSquashForceAckL2:
         dut.translate_result(
             tag=lq_idx, paddr=0xABCD, fault=0, l1_hit=False, l1_data=0
         )
-        dut.sim_tick()  # L2 entry at slot[0]
+        dut.sim_tick()  # L2 entry in flight
         fired_acks.clear()
 
         dut.ic_squash(squashed_num=0, tid=0)
-        # Force-ack fires once immediately.
-        assert (
-            len(fired_acks) == 1
-        ), f"Force-ack must fire exactly once; got {fired_acks}"
+        # P3: no immediate fire.
+        assert fired_acks == [], (
+            f"P3 Q16 fire deleted — got {fired_acks}"
+        )
         fired_acks.clear()
 
         # Advance one more tick — natural pop would have fired here.
         dut.sim_tick()
         assert len(fired_acks) == 0, (
-            f"After force-ack cleared the L2 slot, natural pop must be "
+            f"After squash cleared the L2 slot, natural pop must be "
             f"silent; got {fired_acks}"
         )
 
-        slot0 = dut.lq_core.state_l2_spec_shift_reg[0]
-        assert not slot0[
-            "valid"
-        ], f"L2 slot[0] must be cleared after force-ack; got {slot0}"
+        for s in dut.lq_core.state_l2_spec_shift_reg:
+            assert not (s["valid"] and s["cluster_id"] == 4 and s["iq_local_id"] == 7), (
+                f"L2 slot holding (4,7) must be cleared after squash; got {s}"
+            )
 
 
 class TestLSQParentSquashForceAckNegativeCases:
-    """Squash with no matching pending entries does not fire force-ack."""
+    """Squash with no matching in-flight entries clears nothing / fires nothing."""
 
     def test_squash_with_empty_shift_regs_does_not_fire(self):
         """No pending entries → ic_squash does not fire fu_early_complete."""
@@ -228,11 +266,12 @@ class TestLSQParentSquashForceAckNegativeCases:
         )
 
     def test_squash_walks_only_matching_seqnum(self):
-        """Only LQ entries with seqnum > squashed_num trigger force-ack.
+        """Only LQ entries with seqnum > squashed_num get their shift-reg
+        slot cleared; no fu_early_complete fires (P3 fire deleted).
 
         Two loads issued (seqnum=1 and seqnum=10). ic_squash(squashed_num=5)
-        squashes only seqnum=10. Verify only (cluster_id, iq_local_id) of
-        seqnum=10 fires fu_early_complete.
+        squashes only seqnum=10. The (cluster_id, iq_local_id) of seqnum=10
+        gets its L1 slot cleared; seqnum=1's slot is untouched.
         """
         # Use depth=3 to give enough time for both LQ entries to be
         # fully populated before ic_squash.
@@ -255,27 +294,30 @@ class TestLSQParentSquashForceAckNegativeCases:
         dut.execute_load(
             lq_idx_b, vaddr=0x2000, tid=0, cluster_id=4, iq_local_id=20
         )
-        dut.sim_tick()  # Tick 2: Load A LQ entry populated (valid=True, seqnum=1).
-        # Load B LQ pending_insert set in this tick (processed in tick 3).
-        # L1 shift: Load A at slot[0], Load B at slot[1] (after shift).
-        dut.sim_tick()  # Tick 3: Load B LQ entry populated (valid=True, seqnum=10).
-        # L1 shift: Load A natural pop fires fu_early_complete(4,10);
-        # Load B at slot[0].
-        fired_acks.clear()  # Clear Load A's natural pop fire.
+        dut.sim_tick()
+        dut.sim_tick()
+        fired_acks.clear()
 
         # Squash only Load B (seqnum=10 > squashed_num=5).
         dut.ic_squash(squashed_num=5, tid=0)
 
-        # Only Load B's (cluster_id=4, iq_local_id=20, seqnum=10) should fire
-        # (D4 3-tuple carries each load's seqnum).
-        assert (
-            4,
-            20,
-            10,
-        ) in fired_acks, (
-            f"Force-ack must fire for Load B (seqnum=10 > 5); got {fired_acks}"
+        # P3: fire DELETED — no fu_early_complete for either load.
+        assert fired_acks == [], (
+            f"P3 Q16 fire deleted: ic_squash must NOT fire "
+            f"fu_early_complete; got {fired_acks}"
         )
-        assert (4, 10, 1) not in fired_acks, (
-            f"Force-ack must NOT fire for Load A (seqnum=1 <= 5); "
-            f"got {fired_acks}"
+        fired_acks.clear()
+
+        # Retained clear: Load B's L1 slot (in-flight at squash time) is
+        # cleared. (Load A's slot is irrelevant here — its natural pop
+        # already fired at tick 3 before the squash, per the original
+        # test's own timing comment.)
+        dut.sim_tick()
+        b_cleared = True
+        for s in dut.lq_core.state_l1_spec_shift_reg:
+            if s["valid"] and s["cluster_id"] == 4 and s["iq_local_id"] == 20:
+                b_cleared = False
+        assert b_cleared, (
+            f"Force-ack walk must clear Load B's (4,20) L1 slot; "
+            f"got {[ (s['valid'], s['cluster_id'], s['iq_local_id']) for s in dut.lq_core.state_l1_spec_shift_reg ]}"
         )

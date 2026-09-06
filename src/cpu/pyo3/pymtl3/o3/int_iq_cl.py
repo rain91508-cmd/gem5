@@ -558,18 +558,15 @@ class IntIQCL(Component):
             if 0 <= producer_local_idx < s.cfg_iq_size:
                 entry = s.state_entries[producer_local_idx]
                 if entry["valid"]:
-                    if (
-                        producer_seqnum is not None
-                        and entry["seqnum"] != producer_seqnum
-                    ):
-                        if os.environ.get("BGE_DEBUG"):
-                            print(
-                                f"[INTIQ_EAC_STALE] local={producer_local_idx} "
-                                f"entry_seq={entry['seqnum']} "
-                                f"payload_seq={producer_seqnum}",
-                                flush=True,
-                            )
-                        return
+                    # P3 (plan-set 2026-09-05, user decision 2026-09-06): the
+                    # seqnum-mismatch suppression branch was PROVEN DEAD and
+                    # DELETED.  It observed ZERO mismatches across the full
+                    # validation set after the sender-side fixes (Q16 force-ack
+                    # fire deleted; Q13 narrowed to in-flight loads). A fire
+                    # only arrives for a load whose IQ slot is still live and
+                    # owned by it, so the ack is unconditional on a valid
+                    # entry.  `producer_seqnum` is kept as a diagnostic payload
+                    # parameter (unused).
                     # Capture ack mask = current consumer_mask (ADR 0033 §12)
                     wakeup_mask = entry["consumer_mask"]
                     # Same-cycle add_consumer race fix (see fu_real_complete)

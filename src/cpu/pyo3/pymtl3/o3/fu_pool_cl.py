@@ -731,18 +731,25 @@ class FUPoolCL(Component):
                     bundle.uop_type = req.uop_type
                     bundle.lq_idx = req.lq_idx
                     bundle.sq_idx = req.sq_idx
-                    # ADR 0033 §9 Q12: squashed non-LDA fast path -
+                    # ADR 0033 §9 Q12: squashed fast path -
                     # pending_fast_path_completes buffers (cluster_id,
                     # iq_local_id) for up_fire_completions to fire
                     # fu_real_complete at issue cycle.
-                    # Squashed LDA is owned by LSQ (Q13).
+                    # P3 (plan-set 2026-09-05 round 4): LDA is INCLUDED in
+                    # the Q12 fast path (drain invariant: an IQ slot may be
+                    # freed only by a fu_real_complete for an ISSUED entry;
+                    # a squashed LDA NOP-issues here dependency-ordered, so
+                    # firing at issue is legal — closes trigger #9). The
+                    # squashed LDA bundle NEVER calls fu_complete_lsq_load
+                    # (up_fire_completions gates the LDA branch on
+                    # `not bundle.squashed`): no LSQ/LQ/mem-pipeline
+                    # interaction (squashed reqs never computed eff-addr).
                     # Fix B: STA/STD are deallocated at issue (@update_ff
                     # section 1), so fu_real_complete is always a no-op for
                     # them. If the IQ slot is reused before the stale
                     # fu_real_complete fires (1-2 cycles later), the new
                     # entry would be incorrectly deallocated. Exclude STA/STD.
                     if req.uop_type not in (
-                        MemUopType.LDA,
                         MemUopType.STA,
                         MemUopType.STD,
                         MemUopType.AMO,
@@ -1907,7 +1914,11 @@ class FUPoolCL(Component):
                             # pending_fast_path_completes buffers
                             # (cluster_id, iq_local_id) for up_fire_completions
                             # to fire fu_real_complete (fast-path dealloc).
-                            # LDA is excluded (LSQ owns fu_real_complete).
+                            # P3 (plan-set 2026-09-05 round 4): LDA is
+                            # INCLUDED (Q12-for-LDA) — an in-flight squashed
+                            # LDA's IQ slot is freed by the fast path; the
+                            # bundle's up_fire_completions LDA branch skips
+                            # fu_complete_lsq_load when squashed.
                             # Fix B: STA/STD excluded (deallocated at issue,
                             # stale fu_real_complete corrupts reused slots).
                             if _dbg:
@@ -1918,7 +1929,6 @@ class FUPoolCL(Component):
                                 )
                             b.squashed = True
                             if b.uop_type not in (
-                                MemUopType.LDA,
                                 MemUopType.STA,
                                 MemUopType.STD,
                                 MemUopType.AMO,
@@ -1989,7 +1999,6 @@ class FUPoolCL(Component):
                                     )
                                 b.squashed = True
                                 if b.uop_type not in (
-                                    MemUopType.LDA,
                                     MemUopType.STA,
                                     MemUopType.STD,
                                     MemUopType.AMO,
@@ -2027,10 +2036,11 @@ class FUPoolCL(Component):
         # -------------------------------------------------------------------
         # ADR 0033 §9 Q12 + STA/STD dealloc-at-issue fast path buffer.
         # Layer 1 (fu_operand_method) appends (cluster_id, iq_local_id) when:
-        #   - squashed==True AND uop_type != LDA  (Q12: skip op_lat)
+        #   - squashed==True AND uop_type != STA/STD/AMO/SC
+        #     (Q12: skip op_lat; P3 round 4: LDA included — Q12-for-LDA)
         #   - uop_type in (STA, STD)              (no consumers can depend)
         # ic_squash also appends for in-flight bundles with seqnum > boundary
-        #   and uop_type != LDA (lazy-squash fast-path dealloc).
+        #   and uop_type != STA/STD/AMO/SC (lazy-squash fast-path dealloc).
         # Registered: fu_operand/ic_squash append to pending_fast_path_completes,
         # @update_ff commits to state_fast_path_completes, up_fire_completions
         # reads state_fast_path_completes. This breaks the same-cycle dependency
@@ -2062,7 +2072,9 @@ class FUPoolCL(Component):
             # ADR 0033 §10: also fire fu_real_complete(cluster_id, iq_local_id)
             # for normal (non-squashed, non-LDA, non-STA, non-STD) completions.
             # - Squashed: already fired at issue via Q12 fast path
-            # - LDA: LSQ owns fu_real_complete (Layer 4d)
+            #   (P3 round 4: Q12 fast path INCLUDES LDA — Q12-for-LDA; the
+            #   squashed LDA bundle below skips fu_complete_lsq_load)
+            # - LDA (non-squashed): LSQ owns fu_real_complete (Layer 4d)
             # - STA/STD: already fired at issue (dealloc-at-issue)
             _mem_skip = (
                 MemUopType.LDA,
@@ -2176,7 +2188,21 @@ class FUPoolCL(Component):
                     # needed (store address). Only fire fu_complete for
                     # non-LDA/STA uops (e.g. Zcmp push/pop that update sp).
                     if bundle.uop_type == MemUopType.LDA:
-                        if bundle.fault_detect:
+                        if bundle.squashed:
+                            # P3 (plan-set 2026-09-05 round 4, Q12-for-LDA):
+                            # a squashed LDA bundle fires NO LSQ/WB/sb
+                            # interaction here. Its fu_real_complete was
+                            # already buffered via the Q12 fast path
+                            # (fu_operand squashed bypass or ic_squash —
+                            # both now include LDA) and fires from
+                            # state_fast_path_completes in this same
+                            # up_fire_completions pass. Drain invariant: the
+                            # IQ slot is freed by that fire; the load never
+                            # reaches the LSQ (no execute_load, no
+                            # lsq_execute_resp, no LQ/mem-pipeline state —
+                            # squashed reqs never computed eff-addr).
+                            pass
+                        elif bundle.fault_detect:
                             # plan-set Problem 1 (GRILL DECISION 1): route
                             # a FAULTED load to WB instead of the LSQ — the
                             # MCONTROL load trigger fires BEFORE the memory
