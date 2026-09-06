@@ -1,6 +1,73 @@
 # ADR 0013: Taken-Only FDP GHR for All Conditional Predictors
 
-**Status: Accepted (2026-08-17)**
+**Status: Revised (2026-09-05).** The 2026-08-17 decision below was **never
+implemented**, and its shift mechanism is **defective as specified**. The
+policy of record is now **all-branch GHR over BTB-visible branches** — see the
+Revision section. The original text is preserved below as the historical
+record.
+
+## Revision (2026-09-05) — All-branch GHR over BTB-visible branches
+
+**What actually happened.** Decision items §1–3 (flip `TakenOnlyHistory`,
+thread `cfg_taken_only_history` into `GshareCL`/`TAGECL`, gate the shift on
+direction) were never implemented: `cfg_taken_only_history` exists only in
+this document, `params.py:123 TakenOnlyHistory` has been `False` since its
+introduction (`61a816b285`), and `_do_update_hist` in both `GshareCL` and
+`TAGECL` still shifts `(_next_ghr << 1) | (1 if taken else 0)`. The
+Consequences actions (params flip, test rewrites, spec-section updates) were
+likewise not carried out.
+
+**Why the un-implemented mechanism is defective.** "Skip the shift when
+not-taken" means the GHR only ever receives 1s. After `GHR-width` taken
+branches the register saturates to all-1s and never changes again, so the
+gshare/TAGE index hash degenerates to PC-only — bimodal-equivalent. Found
+2026-09-05 during the L1/L2-BTB design review. Do **not** implement the flip
+as written.
+
+**Policy of record (what is implemented and intended): all-branch GHR over
+BTB-visible branches.**
+
+- The speculative shift fires only for BTB-hit branches:
+  `branch_detected = not (btb_miss and requiresBTBHit)` gates the
+  `cpred_update_hist_req` issue (`bpred_unit_cl.py` `branch_detected`, ~:1037,
+  shift issue at ~:1117). Branches invisible to the BTB hierarchy
+  (never-taken, BTB-miss) contribute no bit and no shift — in either
+  predictor.
+- Visible branches — taken **or not-taken** — shift their direction bit (0/1).
+  A BTB-resident branch predicted not-taken is still predicted every time it
+  is fetched, and still shifts a 0.
+- This preserves the original ADR's actual goal: a never-taken
+  (BTB-invisible) predecessor injects no spurious bit, so a decode-time
+  placeholder's pre-branch GHR equals the running GHR. The round-13 coherence
+  argument survives via the BTB-hit gating plus ADR-0015's
+  no-clone/deferred-placeholder mechanism — not via a shift-direction gate.
+
+**Terminology correction.** "Taken-only" governs **BTB installation** (§4 —
+true then and now: both BTB-update sites gate on the observed taken
+direction). It does not govern the GHR shift policy.
+
+**Known residual approximation (accepted).** An invisible branch's
+commit-time corrective train restores the GHR to the anchor row's pre-branch
+image, which drops the 0-bits of any intervening visible predicted-not-taken
+branches (those bits exist in no checkpoint row). The corrective train
+therefore indexes with a slightly stale GHR; it self-corrects once the branch
+is taken, installed, and retrained from real lookups. Optional future fix:
+replay intervening hist rows' final bits during the corrective train.
+
+**Related corrections.** ADR-0015's premise "Under ADR-0013 taken-only GHR,
+the placeholder's pre-branch GHR == the current running GHR" holds via the
+BTB-hit gating, not via a taken-only shift policy; its conclusion (placeholder
+trains from the running GHR, no clone) stands unchanged. The "must not revert
+to all-branch" warning below is re-scoped: the operative invariant is
+**BTB-invisible branches must not shift the GHR**; the all-branch bit policy
+over visible branches is correct and intended.
+
+**Forward pointer.** The L1/L2-BTB design (in progress, 2026-09) retains this
+policy and adds a two-view organization: a **front GHR** shifted at prediction
+finalization (the GHR of record — checkpoints, `squash_to`, commit walk) and a
+**lookahead GHR** shifted at L1 lookup and restored from the front on retry
+(the shadow of in-flight provisional predictions). To be recorded in the
+L1/L2 ADR.
 
 **Context:** The branch-predictor Global History Register (GHR) drives the index
 hash for the conditional predictors (gshare, TAGE). Historically the model used
