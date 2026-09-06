@@ -6,11 +6,25 @@
 
 ***
 
-Last updated: 2026-09-06 (session: pyo3-debug — seqnum-removal Phase 1: P1 + P3 round-4 merged)
+Last updated: 2026-09-07 (session: pyo3-debug — seqnum-removal Phase 1: P1 + P3 round-4 + round-5 merged)
 
 ## Current Focus
 
-**2026-09-06 P3 round-4 (drain invariant) MERGED + VERIFIED + staged.** The user-directed root fix for
+**2026-09-07 P3 round-5 (H2 single-fire) MERGED + VERIFIED + staged.** The user grilled the
+MEMIQ_SINGLEFIRE finding to a sender-side root fix (single-owner release): G1a — squash walk
+relocated to its own `@update_once` block constrained after `lq_core.up_process`, LQ gate reads
+live `next_lq_A` completed (same-tick D-Cache completion wins, walk backs off); G2a — explicit
+per-SQ `wb_done` marker set at SC-fail/SC-ack/AMO-completion release sites (reset at insert), SQ
+walk gates on `not wb_done` (AMO slot freed at LQ-completion but SQ `completed` set later at
+store-ack was the stale-identity mis-fire); G3 — single-fire duplication is now an unconditional
+`assert` in mem_iq/int_iq §3c, MERGED TO CANONICAL. Canonical VERIFIED-PASS: the assert NEVER fires
+on lrsc (was 13 double-fires), 8/8 ISA, AMO/LRSC tohost=1, 923/923 block tests (LSQParent 265,
+LQCore 118, SQStore 117, FUPool 51, ROB 59, Commit 65, IEW 112, WriteBack 89, Dispatch 47), 3
+schedule seeds. ADR 0033 round-4 amendment's H2 bullet updated to RESOLVED. Copy
+`sa-iq-assert-pymtl3` deleted. NEXT: Phase 2 — P2 (sq_idx/lq_idx LSQ identity) → P4 (fence
+placeholder ADR 0041) → P5 (store-set positional); full regression → remote farm.
+
+**2026-09-06 P3 round-4 (drain invariant) MERGED + VERIFIED + COMMITTED `9d684b1726`.** The user-directed root fix for
 the wakeup stale-delivery bug: Q16 force-ack FIRE deleted (liveness proven — acceleration only),
 shift-register-clear half retained/narrowed to in-flight loads; Q13 squash walk gated on
 `lda_issued and not completed`; Q12-for-LDA (squashed loads fire fu_real_complete at NOP-issue);

@@ -219,6 +219,10 @@ class MemIQCL(Component):
         # producer_mask filter + seqnum compare remain the correctness
         # mechanism; the flag surfaces a stale delivery for debuggers.
         s.state_seqnum_mismatch_error = False
+        # DIAGNOSTIC-ONLY (P3 round-5): cycle counter for the §3c single-fire
+        # assert message. Declared here (DSL requires construct() declaration);
+        # incremented in @update_ff. Never read by functional logic.
+        s._diag_cycle = 0
         # ADR 0033 §10: pending _wb_wakeup masks (broadcast from other clusters)
         s.pending_wakeups = [None] * s.cfg_max_pending_wakeups
         s.pending_wakeups_count = 0
@@ -1140,7 +1144,12 @@ class MemIQCL(Component):
                 # drain detection via committed_seqnum, no counter needed).
                 s.pending_sre_shadow = [None] * s.cfg_max_threads
                 s.state_sre_shadow = [None] * s.cfg_max_threads
+                # DIAGNOSTIC-ONLY (P3 round-5): cycle counter for the §3c
+                # single-fire assert message. Never read by functional logic.
+                s._diag_cycle = 0
             else:
+                # DIAGNOSTIC-ONLY: increment cycle counter (once per tick).
+                s._diag_cycle += 1
                 # --- 1. STA/STD dealloc-at-issue; LDA mark issued=True ---
                 # ADR 0020 narrowed: STA/STD deallocate at first-issue (no
                 # phys-reg dest, bypass WriteBack, no consumers — safe).
@@ -1305,11 +1314,26 @@ class MemIQCL(Component):
                 # deallocating (BUGFIX: was previously cleared in
                 # up_fu_complete @update_once, but pymtl3 runs @update_once
                 # BEFORE @update_ff, so section 3c never saw any entries).
+                #
+                # P3 round-5 (G3): single-fire ASSERTION. A local_idx must
+                # receive at most one fu_real_complete per tick. A second
+                # fire for the same idx in one tick is the H2 double-broadcast
+                # window (walk-vs-completion / stale-identity). The sender
+                # gates (G1a LQ live-completed read, G2a SQ wb_done) make
+                # this structurally impossible; this assert is the proof it
+                # never fires across validation. R_FV08: `assert` statement
+                # (not raise AssertionError) — allowed in @update_ff.
+                _seen_fire_this_tick = set()
                 for fci in range(s.cfg_max_pending_completions):
                     if fci >= s.pending_fu_real_completes_count:
                         break
                     _wakeup_mask, p_idx = s.pending_fu_real_completes[fci]
                     if 0 <= p_idx < s.cfg_iq_size:
+                        assert p_idx not in _seen_fire_this_tick, (
+                            f"[MEMIQ_SINGLEFIRE] cyc={s._diag_cycle} "
+                            f"idx={p_idx} double fu_real_complete in one tick"
+                        )
+                        _seen_fire_this_tick.add(p_idx)
                         entry = s.state_entries[p_idx]
                         if entry["valid"]:
                             # ADR 0034 §2: LDA dealloc no longer notifies

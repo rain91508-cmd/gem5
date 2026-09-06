@@ -186,6 +186,16 @@ class SQStoreCL(Component):
                     # the TB two-stage walker translates this access.
                     "force_virt": False,
                     "completed": False,
+                    # P3 round-5 (G2a): explicit "mem-IQ slot released" flag
+                    # for SC/AMO (LDA-lifecycle) entries. Set True at every
+                    # SC/AMO fu_real_complete release site (SC-fail, SC-ack,
+                    # AMO LQ-completion) in the same tick the release fires.
+                    # The SQ squash walk gates on `not wb_done` instead of the
+                    # unreliable `cluster_id != 0 && !completed` proxy — an
+                    # AMO's mem-IQ slot is freed at LQ-completion but its SQ
+                    # `completed` is set later at store-ack, so `!completed`
+                    # mis-fires the walk on a recycled slot (Flavor B).
+                    "wb_done": False,
                     "split": None,
                     "fsm": "idle",
                     "tid": 0,
@@ -1375,6 +1385,8 @@ class SQStoreCL(Component):
                     False  # IALIAS: clear sticky squash marker on reuse
                 )
                 entry["completed"] = False
+                # P3 round-5 (G2a): reset wb_done on insert (reuse safety).
+                entry["wb_done"] = False
                 entry["fsm"] = "idle"
                 # Revision 6i (USER-AUTHORIZED FINAL): reset sc_failed on insert
                 # (entry reuse safety — a recycled SQ slot must not inherit the
@@ -2317,6 +2329,9 @@ class SQStoreCL(Component):
                         )
                         s.sb_setReg(entry["dest_phys_reg"])
                     entry["completed"] = True
+                    # P3 round-5 (G2a): SC-fail releases the mem-IQ slot —
+                    # mark wb_done so the SQ squash walk skips this entry.
+                    entry["wb_done"] = True
                     entry["committed"] = True
                     entry["fsm"] = "committed"
                     # Fix A (rv64ua lrsc): a FAILed SC issues no D-Cache store, so
@@ -2537,6 +2552,9 @@ class SQStoreCL(Component):
                         _sc_entry["cluster_id"], _sc_entry["iq_local_id"]
                     )
                     s.sb_setReg(_sc_entry["dest_phys_reg"])
+                    # P3 round-5 (G2a): SC-ack releases the mem-IQ slot —
+                    # mark wb_done so the SQ squash walk skips this entry.
+                    _sc_entry["wb_done"] = True
                 s.pending_sc_ack_sq_idx = -1
 
         s.up_once_store_complete_notify = up_once_store_complete_notify
@@ -3000,6 +3018,13 @@ class SQStoreCL(Component):
                                 _idx
                             ]
                             entry["amo_data_ready"] = True
+                            # P3 round-5 (G2a): set_amo_data is fired by LQCore
+                            # at the AMO's LQ-completion — the same tick the
+                            # AMO's mem-IQ slot is released via fu_real_complete.
+                            # Mark wb_done so the SQ squash walk skips this
+                            # entry even though its SQ `completed` is set later
+                            # at store-ack (the Flavor B stale-identity window).
+                            entry["wb_done"] = True
                         s.pending_amo_data_ready[_idx] = False
                 # Process commit_stores (Spec §3.5) — set canWB for entries with seqnum <= youngest
                 # Per-thread partition walk (Spec §2.1)

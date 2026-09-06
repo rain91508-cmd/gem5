@@ -1147,94 +1147,13 @@ class LSQParentCL(Component):
         # --- Layer 2-4: @update_once — forward to sub-blocks ---
         @update_once
         def up_process():
-            # LSQP-2: Squash walk — runs first so squashed entries are invalid
-            # before other processing (insert, execute, completion).
-            # Squashed entries become "holes" (valid=False).  The alloc/tail
-            # pointers are NOT rolled back — this wastes some slots but
-            # avoids overwriting valid entries between the squash point and
-            # the tail (correct-path entries dispatched after the squash).
-            # Count IS decremented (in sub-block @update_ff) so free_entries
-            # stays correct.
-            if s.pending_squash:
-                squashed_num = s.pending_squash_num
-                stid = s.pending_squash_tid
-                # LQ partition walk
-                lq_base = stid * s.cfg_lq_per_thread
-                for offset in range(s.cfg_lq_size // s.cfg_max_threads):
-                    local_idx = (
-                        s.lq_core.state_lq_tail[stid] - 1 - offset
-                    ) % s.cfg_lq_per_thread
-                    idx = lq_base + local_idx
-                    lq_entry = s.lq_core.state_lq[idx]
-                    if lq_entry["valid"] and lq_entry["seqnum"] > squashed_num:
-                        # Q13 narrowed (P3 plan-set 2026-09-05 round 4): fire
-                        # fu_real_complete at squash time ONLY for IN-FLIGHT
-                        # loads — `lda_issued` (set by set_execute_fields at
-                        # execute_load processing; the load owns a DTLB/PA/
-                        # D-Cache transaction) AND `not completed` (single-
-                        # fire: a completed entry already freed its IQ slot
-                        # at the completion site; re-firing could deallocate
-                        # a re-occupied slot). Un-issued squashed loads are
-                        # NOT fired here — their IQ slot is freed by the
-                        # Q12-for-LDA fast path at NOP-issue (drain
-                        # invariant: an IQ slot is freed only by a
-                        # fu_real_complete for an ISSUED entry).
-                        if lq_entry.get(
-                            "lda_issued", False
-                        ) and not lq_entry.get("completed", False):
-                            s.fu_real_complete(
-                                lq_entry["cluster_id"], lq_entry["iq_local_id"]
-                            )
-                        s.lq_squash_entry(idx)
-                    if local_idx == s.lq_core.state_lq_head[stid]:
-                        break
-                # SQ partition walk
-                sq_base = stid * s.cfg_sq_per_thread
-                for offset in range(s.cfg_sq_size // s.cfg_max_threads):
-                    local_idx = (
-                        s.sq_store.state_store_tail[stid] - 1 - offset
-                    ) % s.cfg_sq_per_thread
-                    idx = sq_base + local_idx
-                    sq_entry = s.sq_store.state_sq[idx]
-                    if (
-                        sq_entry["valid"]
-                        and sq_entry["seqnum"] > squashed_num
-                        and not sq_entry["canWB"]
-                    ):
-                        # Refined Fix 2 (rv64ua lrsc): a squashed SC/AMO's
-                        # LDA-lifecycle mem-IQ entry is freed only by
-                        # fu_real_complete (ADR 0033 §9), normally fired at SC result
-                        # writeback / AMO completion — never reached here. Fire when
-                        # the executed proxy cluster_id != 0 (STA identity written;
-                        # fsm is NOT a proxy — it stays "idle" until translation)
-                        # AND not completed (completed entries already freed their
-                        # slot at the completion site; re-firing could deallocate a
-                        # re-occupied slot).
-                        if (
-                            (
-                                sq_entry.get("is_sc")
-                                or sq_entry.get("is_atomic")
-                            )
-                            and sq_entry.get("cluster_id", 0) != 0
-                            and not sq_entry.get("completed", False)
-                        ):
-                            s.fu_real_complete(
-                                sq_entry["cluster_id"], sq_entry["iq_local_id"]
-                            )
-                        s.sq_squash_entry(idx)
-                    # IALIAS (plan-set 2026-08-13): NO break-on-head.  The holes
-                    # strategy (tail NOT rolled back on squash) reuses freed slots,
-                    # so live entries also live in [0, head) — the ring is
-                    # fragmented.  A head-terminated walk never reaches those
-                    # wrapped-region survivors; they later get canWB=True from a
-                    # correct-path commit_stores and the writeback engine fires a
-                    # speculative store to memory.  Instead, iterate the FULL
-                    # per-thread partition (bounded loop == cfg_sq_per_thread —
-                    # every slot is visited exactly once) and squash every
-                    # valid && seq > squashed_num && !canWB entry.  The canWB
-                    # guard STAYS: committed SC/AMO entries survive squash.
-                s.pending_squash_complete = True  # 1-cycle pulse: set in @update_once, cleared in @update_ff next cycle
-                s.pending_squash = False
+            # LSQP-2: Squash walk MOVED to up_squash_walk (P3 round-5, G1a).
+            # The walk now runs in its own @update_once block constrained to
+            # execute AFTER lq_core.up_process, so a same-tick D-Cache
+            # completion's completed=True write (to the live next_lq_A buffer,
+            # shallow-aliased with state_lq) is visible and the walk backs off
+            # instead of double-firing fu_real_complete (the H2 window).
+            # See up_squash_walk below.
 
             # C4: Process nonSpecInstReady — CAM search SQ for the entry
             # matching pending_non_spec_ready_seqnum and clear non_spec
@@ -2042,6 +1961,94 @@ class LSQParentCL(Component):
 
         s.up_process = up_process
 
+        # -------------------------------------------------------------------
+        # P3 round-5 (G1a): Squash walk as its own @update_once block.
+        # Constrained to run AFTER lq_core.up_process so a same-tick D-Cache
+        # completion's completed=True write (to the live next_lq_A buffer,
+        # shallow-aliased with state_lq) is visible to the walk's gate. The
+        # real completion owns the release; the synthetic walk backs off,
+        # eliminating the H2 walk-vs-completion double fu_real_complete.
+        # Squashed entries become "holes" (valid=False); alloc/tail pointers
+        # are NOT rolled back (holes strategy); count decremented in the
+        # sub-block @update_ff.
+        # -------------------------------------------------------------------
+        @update_once
+        def up_squash_walk():
+            if s.pending_squash:
+                squashed_num = s.pending_squash_num
+                stid = s.pending_squash_tid
+                # LQ partition walk
+                lq_base = stid * s.cfg_lq_per_thread
+                for offset in range(s.cfg_lq_size // s.cfg_max_threads):
+                    local_idx = (
+                        s.lq_core.state_lq_tail[stid] - 1 - offset
+                    ) % s.cfg_lq_per_thread
+                    idx = lq_base + local_idx
+                    lq_entry = s.lq_core.state_lq[idx]
+                    if lq_entry["valid"] and lq_entry["seqnum"] > squashed_num:
+                        # Q13 narrowed (round 4): fire only for IN-FLIGHT
+                        # loads (lda_issued) that have NOT completed.
+                        # G1a: read `completed` from the LIVE buffer
+                        # (next_lq_A) — after lq_core.up_process this
+                        # reflects a same-tick D-Cache completion, so the
+                        # walk yields to the real completion (single fire).
+                        _live_completed = s.lq_core.next_lq_A[idx].get(
+                            "completed", False
+                        )
+                        if lq_entry.get(
+                            "lda_issued", False
+                        ) and not _live_completed:
+                            s.fu_real_complete(
+                                lq_entry["cluster_id"], lq_entry["iq_local_id"]
+                            )
+                        s.lq_squash_entry(idx)
+                    if local_idx == s.lq_core.state_lq_head[stid]:
+                        break
+                # SQ partition walk
+                sq_base = stid * s.cfg_sq_per_thread
+                for offset in range(s.cfg_sq_size // s.cfg_max_threads):
+                    local_idx = (
+                        s.sq_store.state_store_tail[stid] - 1 - offset
+                    ) % s.cfg_sq_per_thread
+                    idx = sq_base + local_idx
+                    sq_entry = s.sq_store.state_sq[idx]
+                    if (
+                        sq_entry["valid"]
+                        and sq_entry["seqnum"] > squashed_num
+                        and not sq_entry["canWB"]
+                    ):
+                        # Refined Fix 2 (rv64ua lrsc): a squashed SC/AMO's
+                        # LDA-lifecycle mem-IQ entry is freed only by
+                        # fu_real_complete (ADR 0033 §9), normally fired at
+                        # SC result writeback / AMO completion — never reached
+                        # here. G2a: gate on the explicit `wb_done` release
+                        # flag (set at SC-fail / SC-ack / AMO LQ-completion)
+                        # instead of the unreliable `!completed` proxy — an
+                        # AMO's mem-IQ slot is freed at LQ-completion but its
+                        # SQ `completed` is set later at store-ack, so
+                        # `!completed` mis-fires the walk on a recycled slot
+                        # (Flavor B). `cluster_id != 0` kept as identity
+                        # sanity (un-executed entries have no valid target).
+                        if (
+                            (
+                                sq_entry.get("is_sc")
+                                or sq_entry.get("is_atomic")
+                            )
+                            and sq_entry.get("cluster_id", 0) != 0
+                            and not sq_entry.get("wb_done", False)
+                        ):
+                            s.fu_real_complete(
+                                sq_entry["cluster_id"], sq_entry["iq_local_id"]
+                            )
+                        s.sq_squash_entry(idx)
+                    # IALIAS (plan-set 2026-08-13): NO break-on-head — iterate
+                    # the FULL per-thread partition so wrapped-region survivors
+                    # are squashed. canWB guard STAYS (committed survive).
+                s.pending_squash_complete = True  # 1-cycle pulse
+                s.pending_squash = False
+
+        s.up_squash_walk = up_squash_walk
+
         # P1 class M: Store execution completion notification (Spec §3.4,
         # §3.5) MOVED into SQStoreCL.up_once_waiting_data_to_executed — the
         # child owns the lsq_execute_resp output and the scan over its own
@@ -2102,6 +2109,13 @@ class LSQParentCL(Component):
             # writes pending_violation_detected, which parent.up_process
             # reads. So this block must run BEFORE the parent.
             U(s.lq_core.up_once_violation_process) < U(up_process),
+            # P3 round-5 (G1a): the squash walk runs AFTER lq_core.up_process
+            # so a same-tick D-Cache completion's completed=True write (to the
+            # live next_lq_A buffer) is visible to the walk's gate — the walk
+            # backs off and the real completion is the single owner. No cycle:
+            # up_squash_walk is a distinct block from up_process (which calls
+            # lq_core.insert and must precede lq_core.up_process).
+            U(s.lq_core.up_process) < U(up_squash_walk),
             # The reverse direction (parent writes pending_insert* /
             # pending_set_phys_addr* → LQCoreCL.up_process reads them) is
             # enforced by M(lq_core.insert/.set_phys_addr)

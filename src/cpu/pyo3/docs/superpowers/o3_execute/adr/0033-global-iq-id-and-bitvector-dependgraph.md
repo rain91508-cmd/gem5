@@ -637,12 +637,23 @@ documented as part of the design (HW-translatable backstop).
 
 ### Known deferred items (instrumented, separate grill)
 
-- **H2 same-tick walk-vs-completion double broadcast** (pre-existing): a dcache
-  completion landing the same tick as the squash walk can double-fire
-  `fu_real_complete` for one registration; `pending_src_count > 0` guard absorbs
-  single-producer cases; a 2-producer consumer can underflow to premature issue
-  (silent). Measured: 9 events on lrsc (idx=0 fires=2, regular cadence), 0 on
-  the ISA spread. Per-tick dedupe vs deliver-once mask clear = future grill.
+- **H2 same-tick walk-vs-completion double broadcast** — **RESOLVED 2026-09-07
+  (round 5, grill G1a/G2a/G3).** Root cause (analyzer round 5): the squash walk's
+  gates were unsound — the LQ gate read the *committed* `state_lq` while a same-tick
+  D-Cache completion wrote `completed=True` on the live `next_lq_A` (Flavor A); the
+  SQ gate used `cluster_id != 0 && !completed`, but an AMO's mem-IQ slot is freed at
+  LQ-completion while its SQ `completed` is set later at store-ack, so `!completed`
+  mis-fired the walk on a recycled slot (Flavor B). Fix = single-owner release:
+  (G1a) the squash walk moved to its own `@update_once` block constrained after
+  `lq_core.up_process` and reads the live `next_lq_A` completed flag, so a same-tick
+  completion wins and the walk backs off; (G2a) an explicit per-SQ `wb_done` marker
+  set at the SC-fail/SC-ack/AMO-completion release sites (reset at insert) replaces
+  the SQ proxy — the walk fires only for `not wb_done`; (G3) the single-fire
+  duplication check is now an unconditional `assert` in mem_iq/int_iq §3c (merged to
+  canonical) — a second `fu_real_complete` for one local_idx in a tick is a model
+  error. Proven: the assert never fires across lrsc (was 13 double-fires), the ISA
+  spread, AMO, 9 block suites, and 3 schedule seeds. The receiver-side seqnum check
+  and any per-tick dedupe are therefore unnecessary.
 - Latent leaks noted (not fixed): predicated-false load path fires no
   `fu_real_complete` (#8, currently unreachable); squashed+fault_detect LDA
   fired nothing (#9 — closed by Q12-for-LDA).
