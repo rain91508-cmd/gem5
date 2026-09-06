@@ -64,10 +64,13 @@ wait_on_entry = address_overlaps(load, entry) OR entry.barrier (active)
 While a placeholder is **active**, every younger load waits on it
 regardless of address — this is the unconditional ld/ld edge.
 
-For **st/ld** (younger store waits on older acquire-load): a younger
-store checks active barriers in the SQ ahead of it and may not write back
-/ complete until they are disabled — the store "waits for the placeholder
-to commit first", per the grilled design.
+For **st/ld** (younger store waits on older acquire-load): **SQ program
+order alone enforces it — no additional gating.** The placeholder occupies
+the acquire-load's program-order position in the SQ, and store memory
+writes are commit-gated (`canWB` is set by `_commit_stores` at the
+commit boundary), so no younger store can write back before the
+placeholder commits. This is the same reason st/st ordering is free.
+The `barrier` flag gates ONLY the load side (ld/ld).
 
 ### 3. Placeholder lifecycle
 
@@ -75,11 +78,15 @@ to commit first", per the grilled design.
 |---|---|
 | Dispatch | allocate SQ placeholder (`barrier=True`); FENCE no longer allocates an LQ entry |
 | Active | bars younger loads (always-overlap term) and younger stores (commit-order term) |
-| Trigger executes | the corresponding fence completes / aq load executes → placeholder **disabled** (`barrier=False`; entry retains any normal store semantics it has) |
+| Trigger executes | the corresponding fence completes / aq load executes → placeholder **disabled** (`barrier=False`), un-barring younger **loads**; younger **stores** were never gated by the flag — they wait only for the placeholder's **commit**, which SQ program order already guarantees |
 | Commit/squash | placeholder commits like any SQ entry (it stores nothing); squash invalidates it like any SQ entry — no special seqnum logic |
 
-Disabling on execution (not on commit) matches ADR 0029's semantics: a
-completed barrier no longer bars younger ops.
+Disabling at execution (not commit) releases younger **loads** early —
+matching ADR 0029's semantics that a completed barrier no longer bars
+younger ops. Younger **stores** are released by the placeholder's commit
+via SQ order; per the user's grilled design ("stores wait for the
+placeholder to commit first"), and both release paths satisfy freeing
+the barrier.
 
 ### 4. What is removed
 

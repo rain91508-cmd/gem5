@@ -16,7 +16,7 @@ Files touched by multiple plans — merge in this order:
 |---|---|---|---|
 | 1 | P1 ROB identity | rob_cl.py, commit_cl.py, iew_cl.py, write_back_cl.py, wb_rob_ifc.py, commit_rob_ifc.py | P6, P7, P8 |
 | 2 | P2 LSQ identity | lsq_parent_cl.py, sq_store_cl.py, lq_core_cl.py, iew_cl.py, int_iq_cl.py, mem_iq_cl.py | P4, P5, P7 |
-| 3 | P3 IQ wakeup epoch | int_iq_cl.py, mem_iq_cl.py, iq_cl.py, lq_core_cl.py (shift regs) | P7 |
+| 3 | P3 IQ assertion-grade (tiny: flag the early-complete mismatch) | int_iq_cl.py, mem_iq_cl.py | P7 |
 | 4 | P4 fence placeholder (ADR 0041) | lsq_parent_cl.py, sq_store_cl.py, lq_core_cl.py, dispatch_cl.py | P2, P5, P7 |
 | 5 | P5 store-set/violation positional | store_set_cl.py, lq_core_cl.py, sq_store_cl.py | P2, P4 |
 | 6 | P6 SMT oldest-ready | commit_cl.py, commit_rob_ifc.py | P1 |
@@ -58,7 +58,11 @@ must precede P7; P4/P5 serialize with P2 per the table.
   the producer's `sq_idx`/`lq_idx`; non-spec release and fence-complete
   target a specific `sq_idx`/`lq_idx`. Message fields
   (`lsqii_seqnum`, `lsqei_seqnum`, `bc_non_spec_seqnum`, ...) become
-  index-carrying fields.
+  index-carrying fields. The **IQ-side** non-spec release match
+  (`entry["seqnum"] == target_seq` in int_iq/mem_iq §4) re-keys on the
+  entry's `rob_idx` (P1 plumbing) with `bc_non_spec_seqnum` becoming
+  rob_idx-carrying; P1's per-entry `rob_idx` also retires the IQ-side
+  recycle-guard concern.
 - **Invariant:** "release/AMO/dependency events bind to the exact queue
   entry, immune to slot recycle" — recycle guard now compares the
   producer's `sq_idx` (equality on a live entry is recycle-safe by the
@@ -66,52 +70,74 @@ must precede P7; P4/P5 serialize with P2 per the table.
 - **Validation:** rv64ua (AMO/fence), LR/SC tests, fence tests,
   non-spec (CSR/fence) block tests.
 
-## P3 — IQ wakeup: epoch tags, assertions kept (grilled, decided; refined 2026-09-05)
+## P3 — IQ squash-drain: issue-time release for un-issued squashed loads (user-directed, round 4)
 
-- **Current:** wakeup/nack/early-complete payloads carry producer_seqnum.
-  Wakeup/nack mismatch = assertion-grade invariant check (producer_mask
-  is the correctness mechanism; int_iq sets `state_seqnum_mismatch_error`
-  + skip, mem_iq asserts).
-- **Refinement (grill round 3):** the early-complete guard
-  (`_fu_early_complete_method`, int_iq:553 / mem_iq:700) is ALSO
-  assertion-grade. The hold-until-real-completion discipline (load IQ
-  entry deallocs only at `fu_real_complete`) plus the D4
-  cancel-at-completion (`_cancel_shift_speculation` at every LDA
-  completion site, same cycle, before dealloc; also on producer-stall,
-  squash, and pending-push) close the recycle window: a shift-register
-  pop can only fire while the registering load still owns the slot. The
-  seqnum check predates the generalized cancel and is now
-  defense-in-depth for the distributed "every completion site cancels"
-  discipline. A suppressed early-complete is latency-safe (never
-  correctness-safe-critical): `fu_real_complete` still wakes un-acked
-  consumers via `consumer_mask & ~acked_mask`.
-- **Mechanism (epoch):** each IQ entry gains a narrow `epoch` counter
-  (3 bits, wraps; sized so a stale message cannot alias — a message is
-  consumed within the drain window, and the slot must be reallocated ≥2³
-  times inside that window to alias, which exceeds any physical reuse
-  rate). The epoch increments on every (re)allocation of the slot.
-  - Producer side: broadcasts carry `(gid, epoch, mask)` instead of
-    `(gid, seqnum, mask)`. The LSQ shift register stores
-    `(cluster, local_idx, epoch)`; its pop fires early-complete with the
-    stored epoch.
-  - Consumer side: dependency registration records the producer's epoch
-    at `set_dependency` time (`producer_epochs[p_gid]`), replacing
-    `producer_seqnums[p_gid]`. On apply: epoch mismatch ⇒ stale ⇒
-    **assertion semantics on ALL three paths** — wakeup, nack, AND
-    early-complete: flag + skip (int_iq, per R_FV08 @update_ff
-    constraint) / assert (mem_iq), now keyed on epoch. The early-complete
-    `return` is retained as the safety net (provably latency-safe —
-    `fu_real_complete` still wakes un-acked consumers; a firing flag
-    means a cancel site was missed).
-  - The `producer_seqnums` dependency dict is assertion-only today
-    (verified: its only readers are the wakeup/nack apply blocks) and
-    simply becomes `producer_epochs`.
-- **Invariant:** identical to today's — (a) "mask discipline broken" is
-  still detectable and asserted; (b) "recycled slot must not wake a
-  younger consumer" is still enforced (by the cancel mechanism, with the
-  epoch check as its bug detector); both on a 3-bit key instead of 48.
-- **Validation:** IQ block tests + a test with a load whose shift-register
-  pop races its slot recycle (existing D4-race coverage, ADR 0033 §12).
+- **History:** round-1 assertion-demotion premise falsified; round-2 (dispatch-time LQ
+  identity + `not completed` gate + early-complete check deleted) locally green but
+  canonical-verification FAIL on rv64ui-p-lw: round-2 step 1 silently broke trigger
+  #10's `cluster_id != 0` issued proxy, so the eager squash walk fired real_complete
+  for UN-ISSUED squashed loads → stale consumer_mask bit delivered to a recycled slot
+  (MEMIQ_WB_WAKEUP_SEQNUM_MISMATCH). Round-3 traced the full mechanism; round-4 (this)
+  is the user-directed root fix.
+- **Mechanism (round 4 — drain invariant): an IQ slot may be freed only by a
+  fu_real_complete for an entry that has ISSUED** (squashed entries as NOPs,
+  dependency-ordered via all_srcs_ready). free ⟹ issued ⟹ src_count reached 0 ⟹ every
+  registered producer wakeup already applied to this slot ⟹ no stale delivery.
+  1. **Q12-for-LDA** (fu_pool_cl.py): a squashed LDA reaching up_fire_completions fires
+     fu_real_complete at the issue cycle directly (same fast path as non-mem Q12; no
+     lsq_execute_resp, no sb_setReg, no LQ/mem-pipeline interaction). Feasibility
+     verified: select needs only all_srcs_ready; squashed reqs never compute eff-addr.
+  2. **Q13 narrowed** (lsq_parent_cl.py #10 walk): the eager squash-time fire gates on
+     `lda_issued and not completed` — explicit `lda_issued` LQ flag set in
+     set_execute_fields (replaces the P3-broken identity proxy; `not completed`
+     retained for single-fire). LSQ ownership retains ONLY in-flight loads (issued,
+     dcache transaction pending); #6/#7 stay as the issue→LSQ window bridge. H3 guard:
+     force_complete only if entry seqnum == slot-carried seqnum.
+  3. **Q16 force-ack walk: fire DELETED** (liveness proven: all consumers of a squashed
+     producer are squashed; oldest squashed op has only non-squashed producers → drain
+     cascade terminates; force-ack was O(depth) acceleration, not liveness). The walk's
+     **shift-register-clear half is retained** — queue (cluster_id, iq_local_id) into
+     pending_force_ack_keys for the narrowed in-flight class so up_once_force_ack_clear
+     still cancels L1/L2 slots.
+  4. **Round-2 step 1 (dispatch-time LQ identity / set_lq_identity) DELETED entirely**
+     (zero remaining readers after Q16 deletion; kills the #10 un-issued fire, the
+     iq_dispatch==-1 ghost, and the same-tick double-fire window). Step 2 gate retained
+     on the narrowed walk. Step 3 (deleted early-complete seqnum branch) stays deleted;
+     re-run the zero-suppression gate.
+  5. **Wakeup-path receiver checks** (int_iq flag+skip §3d/§3g, mem_iq assert): with the
+     drain invariant, stale delivery is structurally impossible — run the zero-fire
+     proof; on zero, mem_iq §3d/§3g asserts may be demoted to int_iq-style flag+skip
+     (unify), keeping the checks as diagnostic backstop (ADR 0033 §1 outcome documented,
+     no §1 text change).
+- **Deferred (filed open issue, instrumentation this round):** H2 same-tick
+  walk-vs-completion double broadcast (pre-existing, not P3-caused; 2-producer consumers
+  can underflow). Per-tick single-fire counter proves whether it occurs; hygiene
+  mechanism (per-tick dedupe vs deliver-once mask clear) = separate future grill.
+  **RESOLVED 2026-09-07 by grill (G1a/G2a/G3):** the double-fire is a SENDER bug, not
+  receiver tolerance — the squash walk's gates are unsound (they read committed state
+  while a same-tick completion writes next state; the SQ gate's `completed`/`canWB` is
+  not a reliable "IQ released" proxy). Fixes: (G1a) the LQ squash-walk gate reads the
+  LIVE state so a same-tick D-Cache completion is visible and the walk backs off;
+  (G2a) SQ entries gain an explicit `wb_done` marker set at the fu_real_complete release
+  sites (SC-fail, SC-ack, AMO completion) and reset at insert — the SQ walk skips
+  entries with it set; (G3) the single-fire duplication detection becomes an ASSERTION
+  (stop on duplication) and is MERGED INTO CANONICAL (mem_iq §3c, and int_iq §3c — use
+  `assert` per R_FV08). Single-owner release: not-issued → NOP-issue free; issued-not-
+  wb-done → squash-walk free; issued+wb-done → already freed, walk skips.
+- **Hazards validated in spec:** H1 linger-until-drain capacity (accepted, ADR 0033 §9
+  tradeoff); H4 SRE/ADR 0034 interaction (no amendment); H6 iq_dispatch==-1 (naturally
+  safe after step-1 deletion); H7 fence dummies (no MemIQ slot). Latent pre-existing
+  leaks to note in ADR: predicated-false load path fires no real_complete (#8, currently
+  unreachable); squashed+fault_detect LDA fired nothing (#9 — closed by Q12-for-LDA).
+- **Validation:** lw FIRST (the canonical failure) then sd/sw/ld/fence_i/add/bne/jal;
+  rv64ua-p amoadd_w/d + lrsc via run_elf; block suites FUPool 51 / LQCore 118 / SQStore
+  117 / LSQParent 265; zero-stale proof (wakeup + EAC) under ≥3 PYMTL3_SCHED_PERM_SEED
+  on squash-heavy tests; single-fire proof (≤1 real_complete per local_idx per tick);
+  linger-bound diagnostic. Full regression → remote farm.
+- **ADR work at merge:** amend ADR 0033 §12 Q13 (narrow to in-flight; un-issued LDA →
+  Q12) and Q16 (fire deleted, shift-clear retained, rationale rewritten as acceleration);
+  document §1 precondition restoration + receiver-side filter as design; note the two
+  latent leaks.
 
 ## P4 — Fence/AQ/RL ordering: SQ barrier placeholder (grilled, decided) — ADR 0041
 
@@ -220,8 +246,11 @@ sets run in parallel; same-file problems serialize in the listed order.
   Run full regression to pin the pre-change baseline.
 - **Phase 1 — identity tags (foundation, hot path):**
   - 1a = P1 rob_idx tags. First: every later plan consumes rob_idx.
-  - 1b = P3 IQ epoch (disjoint files from 1a — parallel with it).
-  - *Gate:* full rv64ui-p regression + block tests.
+  - 1b = P3 IQ assertion-grade demotion (tiny, disjoint files from 1a —
+    parallel with it; no payload/epoch changes).
+  - *Gate:* full rv64ui-p regression + block tests; P3's
+    seqnum-mismatch flag must NOT fire anywhere (it firing = missed
+    cancel site = plan gap).
 - **Phase 2 — LSQ identity & memory ordering (same files, serialize
   2a→2b→2c):**
   - 2a = P2 sq_idx/lq_idx identity (must land before P4/P5 restructure
