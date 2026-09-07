@@ -660,3 +660,39 @@ documented as part of the design (HW-translatable backstop).
 - Latent leaks noted (not fixed): predicated-false load path fires no
   `fu_real_complete` (#8, currently unreachable); squashed+fault_detect LDA
   fired nothing (#9 — closed by Q12-for-LDA).
+
+### §9 Addendum (2026-09-07, plan-set Problem A) — Paired atomic: which half owns the shared mem-IQ slot
+
+§9's LDA-lifecycle rule ("the LSQ owns `fu_real_complete` for all LDAs") and
+the round-5 **G1a/G2a** single-owner release were written for a *single* LQ
+entry. They do not say who owns the slot when **two** LSQ entries — the LQ
+(LDA) half and the SQ (STA) half of one **paired** atomic — carry the *same*
+mem-IQ identity `(cluster_id, iq_local_id)`. Round-1/round-3 analyzers
+(plan-set `docs/superpowers/plans/2026-09-07-plan-set-vv-failures.md`,
+Problem A, Crash-1 and Crash-2) proved that with no owner named, both halves
+fire in one tick → `[MEMIQ_SINGLEFIRE]` (G3): at the squash walk (LQ-partition
+gate + SQ-partition G2a gate), and again at the `up_process` invalidate
+complements (LQ site + SQ site) for an atomic squashed between issue and
+execute.
+
+**Rule — exactly one owner per shared slot, by instruction type (no dedup
+set, no new state):**
+
+- **AMO (`is_atomic`): the LQ / LDA half owns the slot** — at *both* sites.
+  The SQ-partition walk release branch and the `up_process` SQ-invalidate
+  site are gated to skip `is_atomic`; only the LQ leg fires. FUPool fires an
+  atomic's `fu_complete_lsq_load` and `fu_complete_lsq_store` with the same
+  `wbinfo.cluster_id/iq_local_id`, so an in-flight AMO always has an LQ leg in
+  fire-state whenever its SQ leg would have fired (no leak); if the LQ entry
+  has been recycled (the P3 H3 `seqnum` guard), a SQ fire would have freed the
+  *new* occupant, so suppressing is correct, not leaking.
+- **SC (`is_sc`): the SQ side owns its slot** — SC is store-only (no LQ
+  execute leg; FUPool fires only `fu_complete_lsq_store`), so the SQ-walk and
+  SQ-invalidate fires stay gated on `is_sc`.
+- Discriminator is the insert-time `is_sc` / `is_atomic` flag (mutually
+  exclusive). LR, plain load/store and the non-atomic classes are unaffected.
+
+This is a *site-ownership* clarification of §9, not a new mechanism: the
+invariant G3 asserts (at most one `fu_real_complete` per slot per tick) is now
+guaranteed at the **source** for paired atomics, as it already was for
+walk-vs-completion under G1a/G2a.

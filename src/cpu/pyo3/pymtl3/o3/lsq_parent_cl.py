@@ -1695,16 +1695,22 @@ class LSQParentCL(Component):
                     # unless freed here. If the target SQ entry is already invalid
                     # (squashed) at STA processing time, fire fu_real_complete from
                     # the slot identity and skip the DTLB request. The fire is gated
-                    # on is_sc/is_atomic + store_uop=="ADDR" (the SC/AMO identity is
+                    # on is_sc + store_uop=="ADDR" (the SC identity is
                     # carried on the slot; a plain STA was deallocated at issue and
                     # must never fire into a possibly re-occupied slot) plus a
                     # cluster_id != 0 sanity guard on the slot identity.
+                    # Crash-2 single-owner rule (plan-set 2026-09-07,
+                    # Problem A): a paired AMO fires BOTH legs (fu_pool
+                    # fu_complete_lsq_load + fu_complete_lsq_store, same
+                    # cluster_id/iq_local_id), so this site and the LQ
+                    # complement above would each free the shared slot in one
+                    # tick ([MEMIQ_SINGLEFIRE]). The LQ (LDA-lifecycle) half
+                    # owns an AMO's shared slot at invalidate time; `is_atomic`
+                    # is gated OUT here. SC is store-only (no LQ execute leg),
+                    # so the SQ side owns SC's slot.
                     if not sq_entry["valid"]:
                         if (
-                            (
-                                sq_entry.get("is_sc")
-                                or sq_entry.get("is_atomic")
-                            )
+                            sq_entry.get("is_sc")
                             and slot.get("store_uop") == "ADDR"
                             and slot.get("cluster_id", 0) != 0
                         ):
@@ -2030,11 +2036,18 @@ class LSQParentCL(Component):
                         # `!completed` mis-fires the walk on a recycled slot
                         # (Flavor B). `cluster_id != 0` kept as identity
                         # sanity (un-executed entries have no valid target).
+                        # Crash-1 single-owner rule (plan-set 2026-09-07,
+                        # Problem A): a paired AMO shares ONE mem-IQ LDA slot
+                        # with its LQ twin, and the LQ (LDA-lifecycle) half
+                        # owns that slot's release at walk time — the
+                        # LQ-partition loop above releases it. Firing here too
+                        # for `is_atomic` double-freed the same slot in one tick
+                        # ([MEMIQ_SINGLEFIRE]). SC is store-only (no LQ execute
+                        # leg), so the SQ side keeps the fire for `is_sc` only.
+                        # `sq_squash_entry` still runs for every entry — only
+                        # the fu_real_complete broadcast is gated.
                         if (
-                            (
-                                sq_entry.get("is_sc")
-                                or sq_entry.get("is_atomic")
-                            )
+                            sq_entry.get("is_sc")
                             and sq_entry.get("cluster_id", 0) != 0
                             and not sq_entry.get("wb_done", False)
                         ):
