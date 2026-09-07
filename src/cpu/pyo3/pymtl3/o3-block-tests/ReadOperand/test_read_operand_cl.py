@@ -26,7 +26,12 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from conftest import make_read_operand, MockInstruction, MockPhysRegId, make_iq_issue_req
+from conftest import (
+    MockInstruction,
+    MockPhysRegId,
+    make_iq_issue_req,
+    make_read_operand,
+)
 
 
 class TestReset:
@@ -165,9 +170,10 @@ class TestInterfaces:
 
 
 class TestROInstIssuedProducer:
-    """ro_inst_issued producer (ADR 0025 - carries {seqnum, tid})."""
+    """ro_inst_issued producer (carries bare tid — per-thread counter
+    increment, DEBT_PAYDOWN_PLAN S1 / seqnum-removal plan-set)."""
 
-    def test_ro_inst_issued_called_with_seqnum_and_tid(self):
+    def test_ro_inst_issued_called_with_tid(self):
         dut = make_read_operand()
         calls = []
         dut.ro_inst_issued.method = lambda *args: calls.append(args)
@@ -178,7 +184,7 @@ class TestROInstIssuedProducer:
         dut.sim_tick()
 
         assert len(calls) == 1
-        assert calls[0] == (42, 1)
+        assert calls[0] == (inst.tid,)
 
     def test_ro_inst_issued_called_for_squashed(self):
         """Squashed instructions still signal ro_inst_issued."""
@@ -192,7 +198,7 @@ class TestROInstIssuedProducer:
         dut.sim_tick()
 
         assert len(calls) == 1
-        assert calls[0] == (99, 0)
+        assert calls[0] == (inst.tid,)
 
 
 class TestWBInfoExtraction:
@@ -206,8 +212,13 @@ class TestWBInfoExtraction:
         dut.fu_operand.method = lambda req: captured.append(req)
 
         inst = MockInstruction(
-            seqnum=42, tid=0, num_dest_regs=1,
-            dest_phys_reg=[7], flags=0x3, csr_num=0x305, csr_write_valid=True,
+            seqnum=42,
+            tid=0,
+            num_dest_regs=1,
+            dest_phys_reg=[7],
+            flags=0x3,
+            csr_num=0x305,
+            csr_write_valid=True,
         )
         req = make_iq_issue_req(inst, fu_idx=0)
         dut.fromIQ(req)
@@ -246,15 +257,21 @@ class TestWBInfoADR0033ClusterRouting:
     def test_wbinfo_has_cluster_id_field(self):
         """WBInfo dataclass has a cluster_id field (default 0)."""
         from o3.interfaces.fu_complete_ifc import WBInfo
+
         w = WBInfo()
-        assert hasattr(w, "cluster_id"), "WBInfo must have cluster_id field (ADR 0033 §10)"
+        assert hasattr(
+            w, "cluster_id"
+        ), "WBInfo must have cluster_id field (ADR 0033 §10)"
         assert w.cluster_id == 0, "cluster_id default should be 0"
 
     def test_wbinfo_has_iq_local_id_field(self):
         """WBInfo dataclass has an iq_local_id field (default 0)."""
         from o3.interfaces.fu_complete_ifc import WBInfo
+
         w = WBInfo()
-        assert hasattr(w, "iq_local_id"), "WBInfo must have iq_local_id field (ADR 0033 §10)"
+        assert hasattr(
+            w, "iq_local_id"
+        ), "WBInfo must have iq_local_id field (ADR 0033 §10)"
         assert w.iq_local_id == 0, "iq_local_id default should be 0"
 
     def test_read_operand_populates_cluster_id_from_inst(self):
@@ -271,9 +288,9 @@ class TestWBInfoADR0033ClusterRouting:
         dut.sim_tick()
 
         assert len(captured) == 1
-        assert captured[0].wbinfo.cluster_id == 2, (
-            "ReadOperand must copy inst.cluster_id → wbinfo.cluster_id (ADR 0033 §10)"
-        )
+        assert (
+            captured[0].wbinfo.cluster_id == 2
+        ), "ReadOperand must copy inst.cluster_id → wbinfo.cluster_id (ADR 0033 §10)"
 
     def test_read_operand_populates_iq_local_id_from_inst(self):
         """ReadOperand.up_process copies inst.iq_local_id → wbinfo.iq_local_id."""
@@ -289,9 +306,9 @@ class TestWBInfoADR0033ClusterRouting:
         dut.sim_tick()
 
         assert len(captured) == 1
-        assert captured[0].wbinfo.iq_local_id == 11, (
-            "ReadOperand must copy inst.iq_local_id → wbinfo.iq_local_id (ADR 0033 §10)"
-        )
+        assert (
+            captured[0].wbinfo.iq_local_id == 11
+        ), "ReadOperand must copy inst.iq_local_id → wbinfo.iq_local_id (ADR 0033 §10)"
 
     def test_read_operand_populates_cluster_id_default_when_absent(self):
         """When inst has no cluster_id attribute, wbinfo.cluster_id defaults to 0.
@@ -320,6 +337,7 @@ class TestWBInfoADR0033ClusterRouting:
         so WriteBack's narrowed role can still route fu_real_complete
         via the bundle if needed (per ADR 0033 §10)."""
         from o3.params import O3Params as P
+
         dut = make_read_operand()
         captured = []
         dut.direct_complete.method = lambda bundle: captured.append(bundle)
@@ -333,12 +351,12 @@ class TestWBInfoADR0033ClusterRouting:
         dut.sim_tick()
 
         assert len(captured) == 1
-        assert captured[0].wbinfo.cluster_id == 3, (
-            "direct_complete path must populate wbinfo.cluster_id (ADR 0033 §10)"
-        )
-        assert captured[0].wbinfo.iq_local_id == 7, (
-            "direct_complete path must populate wbinfo.iq_local_id (ADR 0033 §10)"
-        )
+        assert (
+            captured[0].wbinfo.cluster_id == 3
+        ), "direct_complete path must populate wbinfo.cluster_id (ADR 0033 §10)"
+        assert (
+            captured[0].wbinfo.iq_local_id == 7
+        ), "direct_complete path must populate wbinfo.iq_local_id (ADR 0033 §10)"
 
 
 class TestLSQExecuteRespBundleADR0033:
@@ -349,18 +367,20 @@ class TestLSQExecuteRespBundleADR0033:
 
     def test_lsq_execute_resp_has_cluster_id_field(self):
         from o3.interfaces.fu_complete_ifc import LSQExecuteRespBundle
+
         b = LSQExecuteRespBundle()
-        assert hasattr(b, "cluster_id"), (
-            "LSQExecuteRespBundle must have cluster_id field (ADR 0033 §10)"
-        )
+        assert hasattr(
+            b, "cluster_id"
+        ), "LSQExecuteRespBundle must have cluster_id field (ADR 0033 §10)"
         assert b.cluster_id == 0
 
     def test_lsq_execute_resp_has_iq_local_id_field(self):
         from o3.interfaces.fu_complete_ifc import LSQExecuteRespBundle
+
         b = LSQExecuteRespBundle()
-        assert hasattr(b, "iq_local_id"), (
-            "LSQExecuteRespBundle must have iq_local_id field (ADR 0033 §10)"
-        )
+        assert hasattr(
+            b, "iq_local_id"
+        ), "LSQExecuteRespBundle must have iq_local_id field (ADR 0033 §10)"
         assert b.iq_local_id == 0
 
     def test_lsq_execute_resp_to_fu_complete_bundle_forwards_cluster_id(self):
@@ -372,15 +392,20 @@ class TestLSQExecuteRespBundleADR0033:
         (stamped by the LSQ from the LQ entry).
         """
         from o3.interfaces.fu_complete_ifc import LSQExecuteRespBundle
+
         b = LSQExecuteRespBundle(
-            valid=True, seqnum=10, tid=0, result=0xDEAD, dest_count=1,
+            valid=True,
+            seqnum=10,
+            tid=0,
+            result=0xDEAD,
+            dest_count=1,
             cluster_id=4,  # Mem cluster (top-level — authoritative)
             iq_local_id=9,
         )
         fc = b.to_fu_complete_bundle()
-        assert fc.wbinfo.cluster_id == 4, (
-            "to_fu_complete_bundle must forward top-level cluster_id (ADR 0033 §10)"
-        )
+        assert (
+            fc.wbinfo.cluster_id == 4
+        ), "to_fu_complete_bundle must forward top-level cluster_id (ADR 0033 §10)"
 
     def test_lsq_execute_resp_to_fu_complete_bundle_forwards_iq_local_id(self):
         """to_fu_complete_bundle() must forward top-level iq_local_id to the
@@ -392,23 +417,35 @@ class TestLSQExecuteRespBundleADR0033:
         so WriteBack's narrowed role can route fu_real_complete if needed.
         """
         from o3.interfaces.fu_complete_ifc import LSQExecuteRespBundle
+
         b = LSQExecuteRespBundle(
-            valid=True, seqnum=11, tid=0, result=0xBEEF, dest_count=1,
-            cluster_id=4, iq_local_id=6,
+            valid=True,
+            seqnum=11,
+            tid=0,
+            result=0xBEEF,
+            dest_count=1,
+            cluster_id=4,
+            iq_local_id=6,
         )
         fc = b.to_fu_complete_bundle()
-        assert fc.wbinfo.iq_local_id == 6, (
-            "to_fu_complete_bundle must forward top-level iq_local_id (ADR 0033 §10)"
-        )
+        assert (
+            fc.wbinfo.iq_local_id == 6
+        ), "to_fu_complete_bundle must forward top-level iq_local_id (ADR 0033 §10)"
 
     def test_create_load_factory_accepts_cluster_id_iq_local_id(self):
         """LSQExecuteRespBundle.create_load must accept cluster_id +
         iq_local_id so LSQ call sites can stamp them when firing
         fu_real_complete for LDA entries."""
         from o3.interfaces.fu_complete_ifc import LSQExecuteRespBundle
+
         b = LSQExecuteRespBundle.create_load(
-            seqnum=20, tid=0, result=0xCAFE, fault=0,
-            dest_phys_reg=15, cluster_id=4, iq_local_id=3,
+            seqnum=20,
+            tid=0,
+            result=0xCAFE,
+            fault=0,
+            dest_phys_reg=15,
+            cluster_id=4,
+            iq_local_id=3,
         )
         assert b.cluster_id == 4
         assert b.iq_local_id == 3
@@ -714,18 +751,24 @@ class TestRfReadWiring:
         """rf_read invoked for each phys_src_reg on the Instruction."""
         dut = make_read_operand()
 
-        phys_src = [MockPhysRegId(flat_index=42, class_value=0, index=42),
-                     MockPhysRegId(flat_index=43, class_value=0, index=43)]
+        phys_src = [
+            MockPhysRegId(flat_index=42, class_value=0, index=42),
+            MockPhysRegId(flat_index=43, class_value=0, index=43),
+        ]
         inst = MockInstruction(
-            seqnum=10, op_class="IntAluOp", num_src_regs=2,
-            num_dest_regs=1, phys_src_regs=phys_src, tid=0,
+            seqnum=10,
+            op_class="IntAluOp",
+            num_src_regs=2,
+            num_dest_regs=1,
+            phys_src_regs=phys_src,
+            tid=0,
         )
         req = make_iq_issue_req(inst, fu_idx=0)
         dut.fromIQ(req)
         dut.sim_tick()
 
-        assert len(dut._rf_read_calls) == 2, (
-            f"Expected 2 rf_read calls for 2 source regs, got {len(dut._rf_read_calls)}"
-        )
+        assert (
+            len(dut._rf_read_calls) == 2
+        ), f"Expected 2 rf_read calls for 2 source regs, got {len(dut._rf_read_calls)}"
         assert dut._rf_read_calls[0].flat_index == 42
         assert dut._rf_read_calls[1].flat_index == 43

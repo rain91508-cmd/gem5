@@ -6,7 +6,49 @@
 
 ***
 
-Last updated: 2026-09-07 (session: pyo3-debug — seqnum-removal Phase 1: P1 + P3 round-4 + round-5 merged)
+Last updated: 2026-09-07 (session: pyo3-debug — block-test fixes from pyo3-ci report: ro_inst_issued bare-tid stale tests + sw MEMIQ_SINGLEFIRE constraint)
+
+## Current Focus
+
+**2026-09-07 Block-test fixes from pyo3-ci report — BOTH MERGED + VERIFIED + STAGED.**
+Two independent problems (plan-set
+`docs/superpowers/plans/2026-09-07-plan-set-block-test-fixes.md`, user
+grilled 2026-09-07):
+1. **ro_inst_issued bare-tid: 15 stale tests fixed (test-only).** Model fires
+   `ro_inst_issued(inst.tid)` (one arg, `read_operand_base_cl.py:475`);
+   consumer `write_back_cl.py def method(tid)`. The ReadOperandInt/Mem
+   conftests mocked `lambda seqnum, tid: None` and the ReadOperand producer
+   tests asserted `(seqnum, tid)` — stale against the Phase-0/DEBT_PAYDOWN
+   S1 bare-tid contract. Fixed: conftest mocks → `lambda tid: None`,
+   producer asserts → `(inst.tid,)`. Stale-doc corrections:
+   `ReadOperand_Block_Spec.md` §1.5 + ADR 0025 (bare-tid status note).
+   VERIFIED on canonical: ReadOperand 48, ReadOperandInt 14, ReadOperandMem
+   6, WriteBack 89, IEW 112 — all 0 failed.
+2. **rv64ui-p-sw MEMIQ_SINGLEFIRE: genuine model bug fixed (scheduling
+   constraint).** Root cause: the G1a squash-walk gate
+   (`lsq_parent_cl.py up_squash_walk`) was ordered after `up_process` but
+   NOT after `up_once_load_translated` — the forward-hit LDA completion
+   writer (`lq_core_cl.py:2568` writes `completed=True` then fires
+   `fu_real_complete`). Under a legal schedule the walk ran between them,
+   read the not-yet-completed shared `completed` dict, fired
+   `fu_real_complete`, then the real completion fired it again → genuine H2
+   double-fire → unconditional `[MEMIQ_SINGLEFIRE]` assert. User approved
+   after RAW-dependency verification (shallow-aliased dict objects make it a
+   true same-cycle U<U write→read). Fix: `U(up_once_load_translated) <
+   U(up_squash_walk)` added (lsq_parent_cl.py:2128) alongside the existing
+   G1a constraint; ADR 0033 G1a text amended to name BOTH writers.
+   VERIFIED on canonical (CI-equivalent mode): sw passes hashseeds 0-20
+   (was 41/41 fire), LSQParent 265, LQCore 118, IQ 132, neighbors 8/8, zero
+   cycle/pending-var.
+Copies `sa-ro-inst-issued-tid-pymtl3`/`sa-sw-singlefire-pymtl3` deleted
+after merge. STAGED (index = last known good).
+
+**CI-robustness note (deferred, not part of this fix):** the block-test CI
+job runs pytest with no det/perm env, so `PYO3_BASE_SEED=run_id` does NOT
+reach the Testbench suite — the schedule is genuinely random per CI run,
+which is how this sw failure slipped through local det+perm validation.
+Consider setting `PYMTL3_DETERMINISTIC_SCHED=1` + a perm seed in the
+block-test job (Trap #19 / SCHED_BISECT discipline).
 
 ## Current Focus
 

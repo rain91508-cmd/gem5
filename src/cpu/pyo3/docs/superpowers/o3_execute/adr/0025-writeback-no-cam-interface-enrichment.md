@@ -49,6 +49,8 @@ FUPool still receives the Instruction object (needed for `inst.compute(operands)
 
 WriteBack maintains `state_in_flight_count[MaxThreads]` (per-thread counter). `ro_inst_issued` carries only `{seqnum, tid}` — its sole purpose is to increment `state_in_flight_count[tid]` at issue time. The counter is decremented at every completion (`fu_complete`, `lsq_execute_resp`, `direct_complete`). Drain condition: `state_in_flight_count[tid] == 0 && pending_wb_queue.empty()`.
 
+> **Status note (2026-09-07, seqnum-removal plan-set):** `ro_inst_issued` now carries **bare `tid`** — the `seqnum` payload was dropped (DEBT_PAYDOWN_PLAN S1 / seqnum-removal plan-set). The model fires `ro_inst_issued(inst.tid)` and WriteBack's consumer is `def method(tid)`; the per-thread counter increment purpose is unchanged.
+
 `ro_inst_executed` is eliminated as a separate signal — its purpose (mark executed for writeback filter) is implicit in completion arrival. A completion IS the executed signal.
 
 ### Squash handling

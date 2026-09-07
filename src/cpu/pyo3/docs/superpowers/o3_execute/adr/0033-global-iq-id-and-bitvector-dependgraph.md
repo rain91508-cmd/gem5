@@ -645,7 +645,10 @@ documented as part of the design (HW-translatable backstop).
   LQ-completion while its SQ `completed` is set later at store-ack, so `!completed`
   mis-fired the walk on a recycled slot (Flavor B). Fix = single-owner release:
   (G1a) the squash walk moved to its own `@update_once` block constrained after
-  `lq_core.up_process` and reads the live `next_lq_A` completed flag, so a same-tick
+  **all** same-tick LDA completion writers — `lq_core.up_process` AND
+  `lq_core.up_once_load_translated` (the forward-hit LDA completion site, which
+  writes `completed=True` then fires `fu_real_complete`) — and reads the live
+  `next_lq_A` completed flag, so a same-tick
   completion wins and the walk backs off; (G2a) an explicit per-SQ `wb_done` marker
   set at the SC-fail/SC-ack/AMO-completion release sites (reset at insert) replaces
   the SQ proxy — the walk fires only for `not wb_done`; (G3) the single-fire

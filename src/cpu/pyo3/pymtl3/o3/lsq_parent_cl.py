@@ -1995,9 +1995,10 @@ class LSQParentCL(Component):
                         _live_completed = s.lq_core.next_lq_A[idx].get(
                             "completed", False
                         )
-                        if lq_entry.get(
-                            "lda_issued", False
-                        ) and not _live_completed:
+                        if (
+                            lq_entry.get("lda_issued", False)
+                            and not _live_completed
+                        ):
                             s.fu_real_complete(
                                 lq_entry["cluster_id"], lq_entry["iq_local_id"]
                             )
@@ -2116,6 +2117,16 @@ class LSQParentCL(Component):
             # up_squash_walk is a distinct block from up_process (which calls
             # lq_core.insert and must precede lq_core.up_process).
             U(s.lq_core.up_process) < U(up_squash_walk),
+            # G1a (2026-09-07, plan-set block-test-fixes): the walk must be
+            # ordered after EVERY same-tick LDA completion writer — up_process
+            # AND up_once_load_translated (forward-hit LDA completion at
+            # lq_core_cl.py:2568 writes completed=True to the shallow-aliased
+            # entry then fires fu_real_complete) — so a same-tick completion
+            # wins and the walk backs off (single fire). Same-cycle U<U
+            # write-before-read on the shared `completed` field, no cycle (the
+            # walk's lq_squash_entry is a pending-buffer append consumed by
+            # up_clear @update_ff).
+            U(s.lq_core.up_once_load_translated) < U(up_squash_walk),
             # The reverse direction (parent writes pending_insert* /
             # pending_set_phys_addr* → LQCoreCL.up_process reads them) is
             # enforced by M(lq_core.insert/.set_phys_addr)
