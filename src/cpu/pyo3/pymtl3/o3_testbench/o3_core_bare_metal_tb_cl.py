@@ -663,23 +663,61 @@ class O3CoreBareMetalTbCL(Component):
     # Returns (paddr, FaultInfo).
     # ------------------------------------------------------------------
 
-    def _dcache_fwd_probe(s, pte_addr):
-        """Store-buffer forwarding probe (plan 2026-08-14, grill D1).
+    # ------------------------------------------------------------------
+    # PTE-read visibility contract (2026-09-07 plan-set, Phase A): a walker
+    # PTE read of physical address `pa` (8-byte aligned) returns the backing-
+    # memory 8-byte word at pa OVERLAID, byte-lane accurate, by every captured
+    # TB-side store in `_dcache_store_pending` whose byte range intersects
+    # [pa, pa+8); youngest (later-appended, i.e. drain-order) match wins per
+    # lane and uncovered lanes fall back to backing memory.  Each entry's
+    # byte range and data lane layout mirror what `up_dcache_process` writes
+    # this cycle: a normal store right-aligns byte i of `st.data` at
+    # st.phys_addr+i (same byte-lane walk as TB mem_write), CBO.ZERO covers
+    # its whole zeroed block, and CBO.INVAL/CLEAN/FLUSH / suppressed exit
+    # stores write nothing.  None is returned when no entry covers any lane
+    # (caller reads TB memory).
+    # NOT yet covered: a retired store still in the SQ that has not drained
+    # to the TB responder (fence does not drain the SQ — `fence_complete` is
+    # a placeholder, commit_cl.py:524-528).  That window is Phase B (SQ
+    # snoop port), an open issue.
+    # ------------------------------------------------------------------
 
-        The MMU walkers read PTEs from TB memory directly, which bypasses the
-        store queue: a store that ROB-retired but has not yet reached TB
-        memory (still in `_dcache_store_pending`) is invisible to a younger
-        store's walk -> stale PTE -> rv64si-p-dirty FAIL/TIMEOUT.  Before each
-        `mem_read(pte_addr, 8)`, probe the D-Cache store buffer for a store
-        whose `phys_addr` matches the PTE address (8-byte aligned) and return
-        the latest forwarded data on hit (later stores win).  Returns None on
-        miss (caller falls back to TB memory).
-        """
-        _fwd = None
-        for st in s._dcache_store_pending:
-            if (st.phys_addr & ~0x7) == (pte_addr & ~0x7):
-                _fwd = st.data
-        return _fwd
+    def _dcache_fwd_probe(s, pte_addr):
+        """Store-forwarding probe (plan 2026-08-14 grill D1; Phase A
+        byte-lane-accurate overlay 2026-09-07 — see contract above)."""
+        word_lo = pte_addr & ~0x7
+        word_hi = word_lo + 8
+        overlay = 0  # forwarded byte values, lane 0 = byte at word_lo
+        covered = 0  # bit i set → lane i (byte word_lo+i) store-driven
+        _exit_pa = s._cfg_exit_addr & 0xFFFFFFFF
+        for st in s._dcache_store_pending:  # oldest → youngest, youngest wins
+            pa = s._norm_addr(st.phys_addr)  # same normalization as writeback
+            if pa == _exit_pa:
+                continue  # exit store suppressed at writeback: writes nothing
+            if st.cbo_type in (1, 2, 3):
+                continue  # CBO.INVAL/CLEAN/FLUSH hint: no memory write
+            if st.cbo_type == 4:
+                lo = pa & ~(st.size - 1)  # CBO.ZERO: zero the full block
+                data = 0
+            else:
+                lo = pa
+                data = st.data
+            hi = lo + st.size
+            for b in range(max(lo, word_lo), min(hi, word_hi)):
+                shift = (b - word_lo) * 8
+                byte = (data >> ((b - lo) * 8)) & 0xFF
+                overlay = (overlay & ~(0xFF << shift)) | (byte << shift)
+                covered |= 1 << (b - word_lo)
+        if not covered:
+            return None  # no coverage → caller falls back to TB memory
+        result = s.mem_read(word_lo, 8) & ((1 << 64) - 1)
+        for lane in range(8):
+            if (covered >> lane) & 1:
+                shift = lane * 8
+                result = (result & ~(0xFF << shift)) | (
+                    ((overlay >> shift) & 0xFF) << shift
+                )
+        return result & ((1 << 64) - 1)
 
     def _sv39_walk(s, req):
         from o3.interfaces.types import FaultInfo
