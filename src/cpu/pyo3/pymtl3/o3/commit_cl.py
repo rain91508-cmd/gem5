@@ -829,11 +829,18 @@ class CommitCL(Component):
                                 sq_seqnum = head_sn - 1
                     commit_squash_seqnum[tid] = sq_seqnum
                     commit_new_status[tid] = CommitStatus.ROBSquashing
-                    # FIP clear on superseding squash (Spec Section 3.10)
-                    # FIP ring buffer clear: reset pointers (data stays)
-                    s._next_fip_head[tid] = 0
-                    s._next_fip_tail[tid] = 0
-                    s._next_fip_count[tid] = 0
+                    # M-C fix (plan-set 2026-09-07 §Problem M-C): NO FIP ring
+                    # clear on superseding squash (replaces the old Spec
+                    # Section 3.10 / FreeList spec 6.4 "FIP empty before the
+                    # new walk" mandate).  ROB rev-6i marks each walked entry
+                    # reclaimed=True at beat production, so a clear drops
+                    # not-yet-drained entries whose newPhysRegs strand (Int
+                    # free-list depletion).  The ring is CARRIED across squash
+                    # initiations; the streaming drain (full N_free bandwidth
+                    # during ROBSquashing) plus cmt_fip_full backpressure
+                    # handle it.  Conservation is asserted at the REAL discard
+                    # sites instead: the ring-overflow push branch and the
+                    # FreeList write-port breaks in the FIP drain below.
                     s._next_bc_squash[tid] = True
                     s._next_bc_rename_squash[tid] = True
                     # Mark this as a trap squash so rename restores spec_map
@@ -864,11 +871,10 @@ class CommitCL(Component):
                     sq_seqnum = s._state_squash_after_seqnum[tid]
                     commit_squash_seqnum[tid] = sq_seqnum
                     commit_new_status[tid] = CommitStatus.ROBSquashing
-                    # FIP clear on superseding squash (Spec Section 3.10)
-                    # FIP ring buffer clear: reset pointers (data stays)
-                    s._next_fip_head[tid] = 0
-                    s._next_fip_tail[tid] = 0
-                    s._next_fip_count[tid] = 0
+                    # M-C fix (plan-set 2026-09-07 §Problem M-C): FIP ring
+                    # carried across superseding squashes — no clear (see the
+                    # trapSquash site above for the full rationale and the
+                    # revised discard-site assert set).
                     s._next_bc_squash[tid] = True
                     s._next_bc_rename_squash[tid] = True
                     s._next_bc_iew_squash[tid] = True
@@ -926,11 +932,11 @@ class CommitCL(Component):
                             commit_squash_seqnum[tid] = squashed_inst
                             commit_squash_triggered[tid] = True
                             commit_new_status[tid] = CommitStatus.ROBSquashing
-                            # FIP clear on superseding squash (Spec 3.10)
-                            # FIP ring buffer clear: reset pointers (data stays)
-                            s._next_fip_head[tid] = 0
-                            s._next_fip_tail[tid] = 0
-                            s._next_fip_count[tid] = 0
+                            # M-C fix (plan-set 2026-09-07 §Problem M-C): FIP
+                            # ring carried across superseding squashes — no
+                            # clear (see the trapSquash site above for the
+                            # full rationale and the revised discard-site
+                            # assert set).
                             s._next_bc_squash[tid] = True
                             s._next_bc_rename_squash[tid] = True
                             s._next_bc_iew_squash[tid] = True
@@ -2093,10 +2099,24 @@ class CommitCL(Component):
             fl_free_idx = 0
 
             # Commit-time frees have priority (Spec Section 3.10)
+            #
+            # M-C revised assert #2 (plan-set 2026-09-07 §Problem M-C,
+            # user-approved 2026-09-08): the drain may cap at the FreeList
+            # write port, but a commit-time free must never be silently
+            # dropped there.  Commit frees are bounded by commitWidth x
+            # MaxDestRegs <= N_free per cycle (ADR 0002 strict priority), so
+            # exhausting the port while commit frees are still pending is a
+            # genuine leak-by-construction.
             for d in range(s._cfg_max_dest_regs):
                 if d >= commit_free_count:
                     break
                 if fl_free_idx >= s._cfg_n_free:
+                    assert commit_free_count <= s._cfg_n_free, (
+                        f"[FL_PORT_DROP] FreeList write port "
+                        f"({s._cfg_n_free}) exhausted with {commit_free_count} "
+                        f"commit-time frees (dropping lane {d}) — old_phys "
+                        f"silently dropped"
+                    )
                     break
                 fl_req.cmt_fl_free_req_valid[fl_free_idx] = True
                 fl_req.cmt_fl_free_phys_reg[fl_free_idx] = commit_free_list[d]
@@ -2114,6 +2134,20 @@ class CommitCL(Component):
                     if s._next_fip_count[tid] <= 0:
                         break
                     if fl_free_idx >= s._cfg_n_free:
+                        # M-C revised assert #2 (drain side, plan-set
+                        # 2026-09-07 §Problem M-C, approved 2026-09-08): the
+                        # drain may STOP at the FreeList write port, but it
+                        # must not pop-and-lose — the entries that could not
+                        # be placed stay queued in the ring (count within
+                        # [0, depth]) and drain in a later cycle.
+                        assert (
+                            0 < s._next_fip_count[tid] <= s._cfg_fip_fifo_depth
+                        ), (
+                            f"[FIP_RING_STATE] tid={tid} FIP ring count "
+                            f"{s._next_fip_count[tid]} outside "
+                            f"[0, {s._cfg_fip_fifo_depth}] at the write-port "
+                            f"cap"
+                        )
                         break
                     # Pop from FIP ring buffer (head advances)
                     phys_reg = s._next_fip_data[tid][s._next_fip_head[tid]]
@@ -2162,6 +2196,24 @@ class CommitCL(Component):
                 if fip_tid < s._cfg_max_threads:
                     for i in range(s._cfg_n_fip):
                         if fip.cmt_fip_write_valid[i]:
+                            # M-C revised assert #1 (plan-set 2026-09-07
+                            # §Problem M-C, approved 2026-09-08): the push
+                            # must never overflow the ring.  cmt_fip_full
+                            # back-pressure (ADR 0002) stalls the ROB walk
+                            # before a beat can overflow, so reaching this
+                            # site with the ring full means a squashed dest
+                            # is DROPPED on the floor — a genuine
+                            # leak-by-construction (Int free-list depletion).
+                            assert (
+                                s._next_fip_count[fip_tid]
+                                < s._cfg_fip_fifo_depth
+                            ), (
+                                f"[FIP_OVERFLOW] tid={fip_tid} FIP ring "
+                                f"full ({s._next_fip_count[fip_tid]}/"
+                                f"{s._cfg_fip_fifo_depth}) while accepting "
+                                f"push lane {i} — cmt_fip_full back-pressure "
+                                f"failed; squashed dest dropped"
+                            )
                             if (
                                 s._next_fip_count[fip_tid]
                                 < s._cfg_fip_fifo_depth

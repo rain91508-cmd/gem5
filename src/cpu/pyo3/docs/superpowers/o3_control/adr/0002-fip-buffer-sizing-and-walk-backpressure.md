@@ -38,6 +38,7 @@ Adopt **Option B (small FIFO + `cmt_fip_full` back-pressure)** + **strict priori
 
 ### Risks
 - The walk-stall FSM must correctly handle the abort-on-superseding-squash case while stalled (a new squash arriving during a stall must restart the walk at the new boundary).
+  - **Addendum (2026-09-08, plan-set §Problem M-C):** the *re-emission premise* behind this risk — that restarting the walk at the new boundary re-produces the beats of the abandoned walk — is **falsified by ROB revision 6i**, which marks each walked entry `reclaimed=True` at beat **production** (free-once across ranges). A restarted walk therefore never re-emits entries already handed to FIP, so the FIP buffer must be **carried across the superseding squash, not cleared**: clearing at that point discards not-yet-drained entries and strands their `newPhysReg`s (Int free-list depletion → `rv64ua-v-lrsc` timeout). Sizing and `cmt_fip_full` backpressure are unaffected by the carry (Option B still suffices: the walk stalls before the next beat can overflow, so ring depth `2 × SquashWidth × MaxDestRegs` is unchanged); what changes is that the buffer now also survives squash re-initiation, which is exactly the streaming-drain behaviour ADR 0002 assumed. See [FreeList spec §6.4](../../../block_spec_cl/FreeList_Block_Spec.md) and [Commit spec §3.10](../../../block_spec_cl/Commit_Block_Spec.md).
 - `cmt_fip_full` routing must reach both the ROB walk controller and the Rename walk consumer (or the Rename consumer relays it to the ROB). Routing decision TBD at RTL.
 
 ### Spec Changes Required

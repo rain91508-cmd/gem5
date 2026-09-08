@@ -383,13 +383,13 @@ if ic_squash[tid] && commitStatus[tid] != TrapPending
     bc_squash[tid] = 1
     bc_rob_squashing[tid] = 1
     bc_done_seqnum[tid] = squashed_inst
-    fip_fifo[tid].clear()                  # superseding squash clears FIP (§3.10)
+    # fip_fifo[tid] carried — no clear, no re-initiation assert (§3.10, M-C)
     commitStatus[tid] = ROBSquashing
 ```
 
-`trapSquash` calls `squashAll(tid)`, which uses `lastCommitedSeqNum[tid]` if the ROB is empty, otherwise `rob_head_seqnum - 1`. It does **not** drive `bc_squash_inst`. `trapSquash` also clears `fip_fifo[tid]`.
+`trapSquash` calls `squashAll(tid)`, which uses `lastCommitedSeqNum[tid]` if the ROB is empty, otherwise `rob_head_seqnum - 1`. It does **not** drive `bc_squash_inst`. `trapSquash` does **not** clear `fip_fifo[tid]` — the FIP FIFO is carried across superseding squashes (§3.10, M-C 2026-09-07). There is deliberately **no** point-in-time check at this site (a ring carried across a squash is legitimate, not a leak); the conservation asserts live at the real discard sites in §3.10 instead.
 
-In addition to calling `squashAll(tid)` and clearing `fip_fifo[tid]`, `trapSquash` processing clears the following state:
+In addition to calling `squashAll(tid)`, `trapSquash` processing clears the following state (`fip_fifo[tid]` is carried, not cleared — §3.10):
 
 - `trapPending[tid] = 0`
 - `trapInFlight[tid] = 0`
@@ -406,7 +406,7 @@ In addition to calling `squashAll(tid)` and clearing `fip_fifo[tid]`, `trapSquas
 When a `SerializeAfter` instruction or drain boundary is detected at the ROB head:
 
 - **Phase 1 (cycle N):** commit the instruction normally, then `commitStatus[tid] = SquashAfterPending` and buffer `(seqNum, PC)` in `squashAfterSeqNum[tid]` / `squashAfterPC[tid]`.
-- **Phase 2 (cycle N+1):** `squashFromSquashAfter(tid)` calls `squashAll(tid)`, drives `bc_squash_inst[tid]` valid from the buffered instruction, clears `fip_fifo[tid]`, and transitions to `ROBSquashing`.
+- **Phase 2 (cycle N+1):** `squashFromSquashAfter(tid)` calls `squashAll(tid)`, drives `bc_squash_inst[tid]` valid from the buffered instruction, and transitions to `ROBSquashing`. `fip_fifo[tid]` is **not** cleared — it is carried across this superseding squash (§3.10).
 
 ### 3.9 `emptyROB` Four-Way Conjunction
 
@@ -440,7 +440,7 @@ When a `SerializeAfter` instruction or drain boundary is detected at the ROB hea
 
 With forward-replay recovery (per ADR 0005), FIP is only populated by Phase 3 (free collection); the common path (Phase 2 forward replay) does not push FIP entries.
 
-**FIP clear on superseding squash:** When a new squash is initiated (trap, `squashAfter`, IEW), `fip_fifo[tid]` is cleared combinationally before the new walk begins. This enforces the invariant "FIP buffer is empty before the new walk begins."
+**FIP carried across superseding squashes (M-C revision, plan-set 2026-09-07):** When a new squash is initiated (trap, `squashAfter`, IEW), `fip_fifo[tid]` is **not** cleared. The FIFO is carried across squash initiations and drained by the streaming drain above plus `cmt_fip_full` back-pressure. Rationale: each FIP entry is a dead-instruction destination whose ROB entry was already marked `reclaimed=True` at walk beat-production (ROB rev 6i), so the restarted walk never re-emits it — a clear at that point discards not-yet-drained entries and strands their `newPhysReg`s (Int free-list depletion → rename starvation → fetch freeze; rv64ua-v-lrsc timeout). Conservation invariant: **every physical-register allocation is freed exactly once; nothing is discarded in transit.** The model does **not** assert at the squash re-initiation sites — a non-empty ring carried across a squash is legitimate behaviour (entries pushed at cycle T drain at T+1), and a point-in-time empty check there fires falsely. The asserts live at the **real discard sites** where an entry can genuinely be lost: (1) at the FIP push site, the ring must never be full when a push is accepted (`count < fip_fifo_depth` — `cmt_fip_full` back-pressure makes overflow unreachable, so reaching it means a squashed dest was dropped); (2) at the FIP drain, capping at the `cmt_fl_free_req_*` write port must never drop a commit-time free or pop-and-lose a ring entry (entries that could not be placed stay queued in the ring).
 
 ### 3.11 Interrupt Handling
 
@@ -516,7 +516,7 @@ IEW detects mispredict / memory violation
     → rob_squash_req + rob_squash_seqnum → ROB
     → rob_find_req → rob_find_inst → bc_squash_inst
     → bc_squash, bc_rob_squashing, bc_commit_pc, bc_mispredict_inst → backward bus
-    → fip_fifo cleared (superseding squash)
+    → fip_fifo carried across the squash (no clear; §3.10)
     → Fetch/BAC redirect, Rename/IEW flush
 ```
 
@@ -540,7 +540,7 @@ SerializeAfter or drain boundary at ROB head
     → SquashAfterPending, buffer seqNum/PC
     → next cycle: squashFromSquashAfter()
     → squashAll() with bc_squash_inst valid
-    → fip_fifo cleared
+    → fip_fifo carried (no clear; §3.10)
     → ROBSquashing until rob_squash_done
 ```
 
