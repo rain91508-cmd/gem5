@@ -375,6 +375,13 @@ generateFetchTargets(tid):
         if btb_hit:
             // Branch found — predict and finalize
             bb_idx, taken, target = predict(pc, btb_type, tid)
+            if !predict_valid:
+                // BPU back-pressure (history/checkpoint pool full, BPU pipe
+                // busy). TRUE STALL: emit no FT for this branch, leave bacPC
+                // pointing at this FT's start, and end generation for this
+                // cycle — the same PC is retried next cycle. Never emit a
+                // fall-through FT with a placeholder bb_idx: see §3.4.
+                break
             ft = {start_pc=pc_start, end_pc=pc, pred_target=target,
                   is_branch=1, branch_taken=taken, bb_idx=bb_idx}
             bac_to_ftq = ft
@@ -417,10 +424,11 @@ generateFetchTargets(tid):
 **Pseudo code:**
 ```
 predict(pc, branch_type, tid):
-    bb_idx = hist_buf.alloc(tid)               // allocate checkpoint
-    if hist_full:
-        return (bb_idx=0, taken=0, target=pc)  // back-pressure
+    // Back-pressure check FIRST — allocate nothing on a reject.
+    if hist_full /* or any checkpoint SM full, or BPU pipe occupied */:
+        return (valid=0)                       // STALL, not a prediction
 
+    bb_idx = hist_buf.alloc(tid)               // allocate checkpoint
     // BPU predict
     bpu_predict_req_valid = 1
     bpu_predict_pc = pc
@@ -434,6 +442,21 @@ predict(pc, branch_type, tid):
     // All checkpointed at bb_idx
     return (bb_idx, taken, target)
 ```
+
+**Rejected predict = true back-pressure (2026-09-07; supersedes the earlier
+`if hist_full: return (bb_idx=0, taken=0, target=pc)` line, which conflicted
+with BPredUnit Block Spec §1.1/§6.1 "Stalled: BAC stalls").** When `predict()`
+returns `valid=0`, the caller in `generateFetchTargets()` MUST NOT create a
+fetch target for that branch: no FTQ entry, `bacPC` unchanged, and the cycle's
+FT generation ends (see §3.3). Retrying the same PC next cycle is legal because
+the reject is side-effect-free. Emitting a fall-through FT with the `bb_idx=0`
+placeholder is a **protocol violation**, not a stall: `bb_idx=0` becomes the
+FTQ's most recent branch anchor, so a later corrective squash targets history
+row 0 — an invalid row — and the squash silently no-ops before it can release,
+train, or install anything; the history pool therefore never drains and BAC
+stays rejected. Invariant: *every BTB-hit branch is fetched either with a valid
+prediction or with a stall; no branch FT ever carries an anchor allocated by a
+rejected prediction.*
 
 **Timing:** Prediction response is registered (1-cycle latency in pipelined BPU). BAC must pipeline `generateFetchTargets()` accordingly.
 

@@ -34,6 +34,8 @@ Full prediction pipeline: BTB + cPred + RAS + iPred. Returns taken/not-taken, ta
 
 **Protocol:** Valid-driven with back-pressure. BAC asserts `bpu_predict_req_valid`; BPU responds with `bpu_predict_resp_valid`. When `bpu_hist_full` or `!bpu_predict_req_ready`, BAC must not assert request valid.
 
+**Rejected-predict protocol (2026-09-07, Problem B / mechanism M-A).** A response with `bpu_predict_resp_valid = 0` (rows exhausted in `hist_buf` or any checkpoint SM, or the multi-cycle pipeline is occupied) is **true back-pressure, not a prediction of "not-taken"**. The BPU allocates nothing and mutates no predictor state, so the request may be retried unchanged. On the BPU side `bpu_predict_resp_valid=0` is the only legal response in the **Stalled** and **Busy** states (§6.1); the `bpu_hist_full` / `bpu_predict_req_ready` flags identify the reason. On the BAC side "BAC must not assert request valid" means, in the decoupled (FT-generation) implementation: **emit no FTQ entry for the branch, leave `bacPC` unchanged, and end the cycle's fetch-target generation — retry the same PC next cycle** (BAC Block Spec §3.3/§3.4). Emitting a fall-through FT instead is not a stall: it would install a branch entry with a placeholder anchor into the FTQ, which the corrective squash later resolves into a squash-to-invalid-row no-op, so the histories that must drain the pool are never released (self-sustaining deadlock).
+
 ### 1.2 BAC → BPU: `update_req` (Registered, multi-cycle)
 
 Train predictors with committed ground truth. Walks `hist_buf` from `head[tid]` up to `bb_idx`.
@@ -301,6 +303,14 @@ Non-participating predictors write `valid=False` at `bb_idx` to keep all SRAMs s
 ```
 predict(tid, pc):
     // Phase 0: Allocate hist_buf entry
+    // No free row in hist_buf OR in any checkpoint SM (cPred/RAS/iPred), or
+    // the multi-cycle pipe is occupied => REJECT: return
+    // (resp_valid=0, bpu_hist_full=1 / bpu_predict_req_ready=0) and allocate
+    // NOTHING — no history row, no checkpoint, no speculative GHR update, no
+    // BTB access side effects. The request is idempotent and BAC retries it
+    // unchanged next cycle (§1.1 rejected-predict protocol, §6.1 Stalled).
+    if no_free_row: return (resp_valid=0)
+
     bb_idx ← hist_buf.alloc(tid)
 
     // Phase 1: Direction prediction (parallel with Phase 2 BTB)
@@ -403,6 +413,14 @@ commitBranch(tid, bb_idx, entry, rob_entry):
 
 **Multi-cycle:** Process up to `commitWidth` entries per cycle. Steps 1–4 write independent SRAMs and may be parallelized.
 
+> **Update (M-B, plan-set `2026-09-07` Problem B; REVISED 2026-09-08 — Part 2 latched boundary + leak assert retained, Part 1 type-0 promote DROPPED, see §3.3 and ADR 0022):** the commit-walk **release gate** (ADR-0016) is re-keyed off a **latched committed-block-end boundary**, not the *instantaneous* newest-commit `end_of_bb` flag. The old `_do_update_step` gate released the head only when the *current* commit's `bpu_update_tgt_end` was set OR the head was `endBlocked`. Under an Sv39 trap storm the instantaneous flag is rarely set at the cycle a held head is examined, so committed mid-block conditional heads were held indefinitely and the `hist_buf` row pool ratcheted to full (the `+796` leak), which the M-A reject-stall then throttled into fetch starvation.
+>
+> The release rule is now: free the head iff **`head_is_block_terminal (bpu_update_tgt_end) OR endBlocked OR a committed-block-end boundary is latched for the thread`**. The boundary is a per-thread latch `_state_commit_eob_boundary[tid]` (the `bpu_update_bb_idx` of the most recent commit whose instruction is the block terminal), advanced on every `bpu_update_tgt_end`, **cleared when that boundary row is itself released or by a squash**. Because the walk only ever examines the head (the *oldest* live row), a live latch implies the head is at-or-older than the committed terminal ⇒ the head's own block retired (in-order commit) and it may drain — at up to **1 row/cycle**, decoupled from the current commit's flag. The walk is **re-armed** from a latched boundary even after a squash de-activated it, so a committed backlog drains autonomously instead of stalling until the next update.
+>
+> **Invariant preserved (ADR-0016 shared-row protection):** a genuinely in-flight shared row (`[beq, jal]`, ADR-0015 promote) is *never* released early — its block terminal has not committed, so it is neither the instant terminal, nor `endBlocked`, nor covered by a latched boundary that reaches it. It stays held exactly as before.
+>
+> **Leak assert (Part 3):** (primary) a live head that owns its cPred checkpoint (`condOwnAlloc=1`, `condBbIdx>=0`) while a block-end boundary is latched must drain within `_MB_LEAK_BOUND` (≤4) cycles — the `+796` signature; (secondary) at a quiescent `drain-complete` point (all-thread `hist_buf` empty) `hist_alloc_total == hist_rel_commit_total + hist_rel_squash_total` (each row accounted once). Both are silent in correct runs; both are provable to fire with the Part-2 drain disabled (`PYO3_MB_DISABLE=part2` negative test). See ADR 0022.
+
 ### 3.3 `squash()` — Bulk History Only (type=0)
 
 **Description:** Bulk squash all FTQ-anchored speculative histories. Restores BPU state to the checkpoint at `oldest_anchor`. Used for fetch resteer, drain, and other non-corrective squash paths.
@@ -426,6 +444,8 @@ squash(tid, oldest_anchor):
 ```
 
 **Key property:** O(1) restart — tail pointer update completes in one cycle. Response is computed immediately in `_buffer_squash` (@update_once), not deferred to @update_ff.
+
+> **Revision (M-B Part 1 DROPPED, grill gate 2026-09-08):** the M-B round-1 implementer had added a type-0 promote — `endBlocked=True` on a committed conditional anchor (`condOwnAlloc=1`, `condBbIdx>=0`, `!uncond`) after `_bulk_squash_to`, so its commit walk would free its own hist + checkpoint rows. The trigger analyzer PROVED this fires on **FETCH-RESTEER** squashes (BAC priority 4 `bac_resteer` → `_squash_bpu_histories` → `bpu_squash_to`) that are **neither traps nor branch resolutions** — promoting a never-resolved conditional's row lets its commit walk train cPred + shift GHR + release hist + release the checkpoint + re-install BTB (`rv64uc-v-rvc` 39K→TIMEOUT via checkpoint-SM pin + permanent M-A stall). It is also structurally **unreachable for actual traps** in the current wiring (single pending-squash slot per thread overwritten before processing; the commit-origin Simple sends `bb_idx=-1`), so it was dead code for the trap-storm leak it targeted. **Type-0 squash is canonical again: `_bulk_squash_to` only — no anchor marking, no train, no BTB update.** A resteer truncates younger rows (undoing younger speculation) but must never promote the anchor. `endBlocked` is set ONLY by the type-1 corrective (§3.4). The handshake gaps the promote was written around — (a) the one-slot squash-overwrite, (b) `bb_idx=-1` on commit-origin Simple — are spec gaps tracked SEPARATELY, not fixed here. See ADR 0022 (revised).
 
 ### 3.4 `squash()` — Corrective Squash (type=1)
 
@@ -710,8 +730,8 @@ The BPredUnit is not a pipeline stage — it is a shared resource with no per-th
 | State | Condition | Behavior |
 |-------|-----------|----------|
 | **Ready** | `!bpu_hist_full && bpu_predict_req_ready` | Accept prediction requests |
-| **Stalled** | `bpu_hist_full` | Cannot accept prediction requests; BAC stalls |
-| **Busy** | `!bpu_predict_req_ready` (multi-cycle BPU) | Internal pipeline occupied; cannot accept new request |
+| **Stalled** | `bpu_hist_full` | Cannot accept prediction requests; **BAC stalls** — no FTQ entry for the pending branch, `bacPC` unchanged, request retried next cycle (§1.1 rejected-predict protocol). Stalling is the only legal behavior; a fall-through FT with a placeholder anchor is a protocol violation |
+| **Busy** | `!bpu_predict_req_ready` (multi-cycle BPU) | Internal pipeline occupied; cannot accept new request — BAC stalls the same way |
 | **Draining** | `bpu_drain_complete == 0` | Outstanding entries exist; not fully drained |
 | **Drained** | `bpu_drain_complete == 1` | All internal queues empty |
 

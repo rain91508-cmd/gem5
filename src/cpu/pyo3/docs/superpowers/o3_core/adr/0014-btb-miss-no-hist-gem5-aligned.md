@@ -78,6 +78,24 @@ the same history slot. Needs an ADR addendum.**
 FT's bb_idx (not 0). Each FT gets its own anchor row naturally by inheriting from its
 predecessor, so no two FTs share bb_idx and no aliasing occurs. The bb_idx=0 default is
 replaced by a live inheritance from the FTQ head.**
+
+**ADDENDUM (2026-09-07, Problem B / mechanism M-A): a REJECTED predict never produces an
+anchor-0 FT.** This ADR's rule — BAC calls `predict` only on a BTB hit (or an FT-exit
+branch) — has a corollary the specs did not state: on a BTB hit whose `predict` is
+**rejected** (no free `hist_buf` row / no free checkpoint SM row / BPU pipe occupied), BAC
+must **stall** — emit no FTQ entry for that branch, leave `bacPC` unchanged, and retry the
+same PC next cycle. It must not emit a fall-through FT carrying a placeholder anchor.
+Inheriting a live anchor (ADR-0015) does not rescue that case either: the branch FT would
+still be an entry whose anchor is another branch's row, so its corrective squash would
+alias — precisely the failure mode this ADR already rules out for no-branch FTs — and the
+squash-to-a-row-that-is-not-its-own silent no-op drops the release+train+install that would
+have drained the pool, making the rejection self-sustaining (the `rv64ud-v-fmadd`
+hist-pool deadlock, ~46-50 cycles/iteration). Codified in BPredUnit Block Spec §1.1
+(rejected-predict protocol) / §3.1 Phase 0 / §6.1 and BAC Block Spec §3.3 / §3.4. gem5
+reference: the decoupled BAC treats the BPU as a stall source — `BAC::checkStall()` blocks
+on `stalls[tid].bpu`, `BAC::checkSignalsAndUpdate()` then parks the thread in `Blocked`, and
+`BAC::tick()` generates targets only `if (bacStatus[tid] == Running)` (`bac.cc`), so a BPU
+that cannot take a request throttles fetch instead of fabricating a target.
 **GEM5-VERIFIED (2026-08-18): proposal (a) is gem5-aligned; the CL's bb_idx=0 default is a
 CL-only deviation.** gem5's no-branch FT carries NO history anchor (`bpuHistory=nullptr`);
 the bb_idx-analog is the PER-BRANCH `PredictorHistory` (fresh per branch, unique, never
