@@ -54,9 +54,16 @@ if [ "$JOBS" -lt 1 ]; then JOBS=1; fi
 # deferred). Under SV39 VM memory ops are ~3-5x slower; raise the cap to 200K
 # to cover the slow tail (fcvt_w@85K, ma_data@98K, fadd@56K, rvc@68K).
 # A future bpred mid-block fix will drop this to the standard cap.
-# NOTE: rv64ui-v-ld_st and rv64uziccid-v-ziccid are known to loop past 200K
-# under -v- (separate bugs — see status.md).
+# NOTE: rv64ui-v-ld_st is known to loop past 200K under -v- (separate bug —
+# see status.md). rv64uziccid-v-ziccid needs 270K under the Site-B pyisa fix
+# (see ZICCID_CYCLES below) but PASSes there — no longer a "known loop".
 VV_CYCLES=200000
+
+# rv64uziccid-v-ziccid under the Site-B pyisa hi-VA branch fix runs its memcmp
+# correctly (full 512-word loop) and PASSes @~261,593 (was TO@220K before the
+# fix's truncation bug was removed). Raise only this test's cap; the rest stay
+# at VV_CYCLES. Plan-set 2026-09-08-plan-set-vv-timeout-family.md.
+ZICCID_CYCLES=270000
 
 TESTS=(
   rv64ui-v-add rv64ui-v-addi rv64ui-v-addiw rv64ui-v-addw
@@ -171,6 +178,9 @@ run_one() {
     return 0
   fi
   local cap="$VV_CYCLES"
+  # Per-test cap override (lrsc precedent): ziccid-v needs 270K under the
+  # Site-B pyisa fix (PASS@~261,593). All other tests stay at VV_CYCLES.
+  [ "$name" = "rv64uziccid-v-ziccid" ] && cap="$ZICCID_CYCLES"
   local t0 t1 el out rc cyc res perf ext ptok perm permargs
   t0=$(date +%s)
   # Per-test schedule-permutation seed (det=1 always). PYO3_SCHED_PERM=0
@@ -217,7 +227,7 @@ run_one() {
 }
 export -f run_one
 export -f perm_seed
-export WORKER ISA_DIR VV_CYCLES TIMEOUT PYMTL3_SEED PYTHONHASHSEED BASE_SEED PYO3_SCHED_PERM
+export WORKER ISA_DIR VV_CYCLES ZICCID_CYCLES TIMEOUT PYMTL3_SEED PYTHONHASHSEED BASE_SEED PYO3_SCHED_PERM
 
 # Fan out with xargs -P (one worker process per test; -n 1 per invocation so a
 # crash in one test cannot take down the batch). No -I{} flag (conflicts with -n).
@@ -249,10 +259,22 @@ echo ""
 # CI hands the per-test lines to make_ci_report.py (see the -p- runner). Only
 # written when PYO3_RESULTS_FILE is set, so local runs are unchanged.
 if [ -n "${PYO3_RESULTS_FILE:-}" ]; then
+  # The tested gem5 commit: the runner runs inside the gem5 checkout (CI sets
+  # working-directory: src/cpu/pyo3 on the workspace-root gem5 clone), so git
+  # HEAD here is the tree these results were produced against. make_ci_report.py
+  # prefers this header for the report's Commit row (GITHUB_SHA is a reserved
+  # env var that cannot be overridden on the report job -- it names the pyo3-ci
+  # repo's own commit, not the tested gem5 commit).
+  GEM5_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+  GEM5_REF="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
   mkdir -p "$(dirname "$PYO3_RESULTS_FILE")" && {
     echo "# suite=${PYO3_SUITE_NAME:-v-}"
     echo "# shard=${PYO3_SHARD:-none}"
     echo "# base_seed=${BASE_SEED}"
+    if [ -n "$GEM5_SHA" ]; then
+      echo "# gem5_sha=${GEM5_SHA}"
+      echo "# gem5_ref=${GEM5_REF:-unknown}"
+    fi
     cat "$TMP_RESULTS"
   } > "$PYO3_RESULTS_FILE" && echo "results written to $PYO3_RESULTS_FILE"
 fi

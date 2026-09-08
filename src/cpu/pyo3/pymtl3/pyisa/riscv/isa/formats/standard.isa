@@ -581,8 +581,17 @@ def format BOp(code, *opt_flags) {{
     iop = InstObjParams(name, Name, 'ImmOp<int64_t>',
         {'code': code, 'imm_code': imm_code,
          'regs': ','.join(regs)}, opt_flags)
-    # Set branch_taken: compare resolved NPC vs predicted npc_val
-    iop.phased_post_code = '        _result.branch_taken = (NPC != operands.npc_val)\n'
+    # Set branch_taken: compare resolved NPC vs predicted npc_val in the
+    # UNSIGNED 64-bit domain (Site B). The not-taken path runs
+    # NPC = rvSext(NPC) — for a bit-63-set VA (Sv39 hi-mapped) that yields a
+    # NEGATIVE Python int, so `NPC != operands.npc_val` is spurious-taken
+    # even for a not-taken fallthrough. Masking both sides to unsigned 64-bit
+    # restores the true comparison (taken <=> resolved target != fallthrough).
+    iop.phased_post_code = (
+        '        _result.branch_taken = '
+        '((NPC & 0xFFFFFFFFFFFFFFFF) != '
+        '(operands.npc_val & 0xFFFFFFFFFFFFFFFF))\n'
+    )
     header_output = BranchPhasedDeclare.subst(iop)
     decoder_output = ImmConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
