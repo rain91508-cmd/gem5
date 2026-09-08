@@ -6,7 +6,22 @@
 
 ***
 
-Last updated: 2026-09-07 (session: pyo3-debug — block-test fixes from pyo3-ci report: ro_inst_issued bare-tid stale tests + sw MEMIQ_SINGLEFIRE constraint)
+Last updated: 2026-09-08 (session: pyo3-debug — -v- integration fixes: Problem A single-owner + M-C FIP-carry; L1/M-A/M-B held)
+
+## Current Focus
+
+**2026-09-08 `-v-` integration fixes from pyo3-ci report — the ERRORs + lrsc timeout FIXED; predictor perf work HELD.** Plan-set
+`docs/superpowers/plans/2026-09-07-plan-set-vv-failures.md`.
+
+**Committed:**
+- **`13e71481c9`** — Problem A: single-owner atomic slot release (paired AMO/SC fix). `rv64ua-v-amoadd_d` + `rv64ua-v-lrsc` `[MEMIQ_SINGLEFIRE]` ERRORs fixed. Root cause: a paired atomic's LQ half + SQ half both fired `fu_real_complete` for the same shared mem-IQ slot in one tick, at the squash-walk SQ leg (Crash-1) and the `up_process` SQ-invalidate site (Crash-2). Fix: the LQ/LDA half owns an AMO's shared slot at BOTH sites (SQ side gated to `is_sc` only); SC is store-only so the SQ side owns SC's slot. ADR 0033 §9 addendum names the rule. Verified: p-lrsc 10/10 hashseed + 4/4 det-perm PASS, v-amoadd_d PASS, v-lrsc assert-free, block suites green.
+- **`25b8d12ded`** — M-C: carry FIP ring across superseding squash. `rv64ua-v-lrsc` TIMEOUT fixed. Root cause: Commit cleared the FIP ring at 3 superseding-squash sites; ROB 6i's `reclaimed`-at-beat-production made the clear drop not-yet-drained newPhysRegs → Int free-list depletion (224→0) under the Sv39 trap storm. Fix: carry the ring (streaming drain + `cmt_fip_full`), plus revised leak-conservation asserts at the REAL discard sites. Verified: v-lrsc PASS @55,214 (det/perm 0-3), regressions green, suites 65/84/23/59. (Explains the broader -v timeout family.)
+- **`eb798ef908`** — TB `_dcache_fwd_probe` byte-lane PTE-read correctness (from the earlier batch).
+
+**HELD (documented, predictor-session):**
+- **L1 (M-L1a)** — hi-VA B-type `branch_taken` unsigned-64 recompute. Correctness-real (fmadd-v wrong-data gone, byte-loop matches gold) but **deterministically regresses ziccid-v** (8/8 TIMEOUT @360K with L1 vs 4/4 PASS @184,484 without). User decision: HOLD (reverted from canonical; work preserved in `sa-l1-pyisa-branch-pymtl3/`).
+- **M-A + M-B** — hist-pool backpressure + release-cadence. After 3 faithful implementer rounds, no mechanism meets the ziccid-v target without a regression; the revision (drop Part 1, keep P2+P3) still TIMEOUTs ziccid-v (a NEW FtqWait stall, hist=41, different from the pinned-pool) and fmadd-v in commit mode. **User decision: HOLD + document.** Part 1 proved unreachable for traps (one-slot squash-overwrite handshake + `bb_idx=-1`) and the regression source (fetch-resteer promotes a never-resolved branch). Spec-gaps tracked: BPU one-slot squash handshake, `bb_idx=-1` on commit-origin Simple, ADR-0015 causal story, `rv64si-p-dirty` independent defect.
+- Both fmadd-v (128,940) and ziccid-v (184,484) PASS in the current tree WITHOUT M-A/M-B/L1.
 
 ## Current Focus
 
