@@ -38,7 +38,7 @@ LINE = re.compile(
     r"(?P<rest>.*)$"
 )
 HEADER = re.compile(
-    r"^#\s*(?P<key>suite|shard|tests|base_seed)\s*=\s*(?P<val>.*?)\s*$"
+    r"^#\s*(?P<key>suite|shard|tests|base_seed|gem5_sha|gem5_ref)\s*=\s*(?P<val>.*?)\s*$"
 )
 STATUSES = ("PASS", "FAIL", "TIMEOUT", "TIMEOUT-ERR", "ERROR", "MISSING")
 
@@ -508,14 +508,36 @@ def main():
     # base_seed: from the per-file `# base_seed=` headers (union across suites),
     # falling back to the report job's own env when no header was present.
     _file_bases = sorted({m["base_seed"] for m in metas if m.get("base_seed")})
+    # The tested gem5 commit: prefer the `# gem5_sha=` headers the runners emit
+    # from inside the gem5 checkout (this is authoritative -- it is the tree the
+    # results were produced against). Fall back to PYO3_GEM5_SHA (an explicit,
+    # non-reserved env the workflow can set for result files that carry no
+    # header, e.g. pytest JUnit XML), and only then to the runner's own
+    # GITHUB_SHA -- which on the report job is the pyo3-ci repo's commit, NOT
+    # the tested gem5 commit. GITHUB_SHA is a reserved env var: GitHub re-asserts
+    # its own value after a step `env:` block, so overriding it via env is a
+    # no-op and the header is the only reliable channel.
+    _file_hashes = sorted(
+        {m["gem5_sha"] for m in metas if m.get("gem5_sha")}
+    )
+    _file_refs = sorted({m["gem5_ref"] for m in metas if m.get("gem5_ref")})
+    sha = (
+        (_file_hashes[0] if len(_file_hashes) == 1 else ",".join(_file_hashes))
+        or os.environ.get("PYO3_GEM5_SHA")
+        or os.environ.get("GITHUB_SHA", "-")
+    )
+    ref = (
+        (_file_refs[0] if len(_file_refs) == 1 else ",".join(_file_refs))
+        or os.environ.get("PYO3_GEM5_REF")
+        or os.environ.get("GITHUB_REF_NAME", "-")
+    )
     meta = {
         "run_link": (
             f"[{repo}#{run_id}]({server}/{repo}/actions/runs/{run_id})"
             if repo != "-"
             else run_id
         ),
-        "commit": f"`{os.environ.get('GITHUB_SHA', '-')[:10]}` "
-        f"({os.environ.get('GITHUB_REF_NAME', '-')})",
+        "commit": f"`{sha[:10]}` ({ref})",
         "actor": os.environ.get("GITHUB_ACTOR", "-"),
         "base_seed": ", ".join(_file_bases)
         or os.environ.get("PYO3_BASE_SEED")

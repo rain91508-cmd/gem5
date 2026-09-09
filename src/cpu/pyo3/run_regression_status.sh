@@ -179,10 +179,22 @@ echo "FAIL/TIME/ERR: $FAIL_LIST"
 persist_results() {
   [ -z "${PYO3_RESULTS_FILE:-}" ] && return 0
   mkdir -p "$(dirname "$PYO3_RESULTS_FILE")" || return 0
+  # The tested gem5 commit: this runner runs inside the gem5 checkout (CI sets
+  # working-directory: src/cpu/pyo3 on the workspace-root gem5 clone), so git
+  # HEAD here is the tree these results were produced against. make_ci_report.py
+  # prefers this header for the report's Commit row (GITHUB_SHA is a reserved
+  # env var that cannot be overridden on the report job -- it names the pyo3-ci
+  # repo's own commit, not the tested gem5 commit).
+  GEM5_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+  GEM5_REF="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
   {
     echo "# suite=${PYO3_SUITE_NAME:-p-}"
     echo "# shard=${PYO3_SHARD:-none}"
     echo "# base_seed=${BASE_SEED}"
+    if [ -n "$GEM5_SHA" ]; then
+      echo "# gem5_sha=${GEM5_SHA}"
+      echo "# gem5_ref=${GEM5_REF:-unknown}"
+    fi
     cat "$TMP_RESULTS"
   } > "$PYO3_RESULTS_FILE"
   echo "results written to $PYO3_RESULTS_FILE"

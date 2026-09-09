@@ -6,9 +6,14 @@
 
 ***
 
-Last updated: 2026-09-08 (session: pyo3-debug — -v- integration fixes: Problem A single-owner + M-C FIP-carry; L1/M-A/M-B held)
+Last updated: 2026-09-08 (session: debug13 — Phase 1 complete: 3 `-v-` timeout analyzers + A/B verifier; plan-set doc written; Site-B A/B pending before grill)
 
 ## Current Focus
+
+**2026-09-08 debug13 — `-v-` Sv39 timeout family: interim land VERIFIED on canonical + STAGED.** Ground-truth tree `3a28c9c748`. **Root cause:** pyisa hi-VA branch-taken sign bug at the Sv39 memcmp word-loop bound (`bgeu` VA `0xffffffffffe0212c`) → 200K TIMEOUTs. **Interim land (grill-authorized; merged + VERIFIED by sub-agent aca1424fe5d7e2bf5 on canonical, PYO3_PYMTL3_COPY unset):** Site-B pyisa fix (standard.isa BOp 64-bit mask + clean regen, byte-identical to A/B oracle) + ziccid-v per-test cap raise (ZICCID_CYCLES=270000). **Canonical VERIFIED-PASS:** sll@51,641, xperm4@31,373, **ziccid-v@261,593** (exactly the A/B-measured value, was TO@220K), guards fmadd@51,218 / rvc@39,673 / lrsc@60,514 — all PASS, no regressions. **STAGED (git index = last known good).** Session log consolidated. The CI gem5-SHA report-header fix (make_ci_report.py + run_all_vv_80000.sh gem5_sha block + run_regression_status.sh) is still unstaged/uncommitted separately. ma_data-v bimodal (PASS regime locally @96,127; CI livelock regime not locally reproducible — needs a CI/remote run to fully close). xperm8/rol/ror/fcvt_w out of scope (3-test sweep).
+**Also this session:** CI report `Commit` row fix (reported pyo3-ci's own commit, not the tested gem5 commit) — see session_log; gem5-side changes uncommitted, pyo3-ci PR #1 open.
+
+## Prior focus (moved to session_log)
 
 **2026-09-08 `-v-` integration fixes from pyo3-ci report — the ERRORs + lrsc timeout FIXED; predictor perf work HELD.** Plan-set
 `docs/superpowers/plans/2026-09-07-plan-set-vv-failures.md`.
@@ -489,6 +494,7 @@ by the main agent after a verified merge. Copies are deleted after a problem's
 fix is verified+merged.
 
 ## Open Issues / TODOs
+- **[LATENT-CORRECTNESS, user-flagged 2026-09-08] — canonical ziccid-v green rests on a silently-wrong memcmp.** The pyisa hi-VA branch-taken sign bug (rvSext negative NPC vs unsigned npc_val) makes the Sv39 handle_trap memcmp word-loop bound `bgeu@0xffffffffffe0212c` resolve spuriously-taken 100% → each memcmp truncates to ~54 words → returns a wrong "not-equal" that handle_trap tolerates → ziccid-v PASSes @184,484 on a wrong result. The (architecturally-correct, gold-matching) pyisa fix makes memcmp run its full 512-word loop, which the model's mid-block-loop throughput can't retire in 220K → the "regression" that blocks the fix. Holding the pyisa fix to protect ziccid-v preserves a latent wrong-result path. See plan-set `2026-09-08-plan-set-vv-timeout-family.md`. The fix-regime crawl completing at a raised cap is being measured.
 - **[OPEN, spec-gap] — BPredUnit_Block_Spec §3.6 install→visibility timing (2026-09-06):**
   §3.6 "BTB is updated immediately so subsequent predictions for this PC hit" is unqualified —
   should state the invariant (install@N visible to access@N+1, guaranteed by the explicit
