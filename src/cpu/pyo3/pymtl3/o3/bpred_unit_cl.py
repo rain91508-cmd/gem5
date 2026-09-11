@@ -160,6 +160,12 @@ def _make_hist_entry():
         # train skips the counter (<=1 counter update per occurrence).  Default
         # False = the commit half owns the counter (a real BTB-hit conditional).
         cpredSquashTrained=False,
+        # ADR-0023 (2026-09-10): marks a row that a predict PRE-ALLOCATED as
+        # the NEXT BB's row (empty data, carrying the allocating branch's
+        # checkpoint = the next BB's start GHR).  The next ending branch fills
+        # it at its predict.  Non-prealloc rows (filled own rows, placeholders,
+        # promotions) are False.
+        prealloc_target=False,
         # Training data (needed by _do_update)
         pc=0,
         target=0,
@@ -398,6 +404,7 @@ class BPredUnitCL(Component):
         #   indirect  -> IndirectCond / IndirectUncond / CallIndirect
         s._state_perf_cpred_predicted = 0
         s._state_perf_cpred_mispred = 0
+        s._state_perf_cpred_btb_miss_redirect = 0
         s._state_perf_ras_predicted = 0
         s._state_perf_ras_mispred = 0
         s._state_perf_indirect_predicted = 0
@@ -406,6 +413,7 @@ class BPredUnitCL(Component):
         s._pending_perf_ras_predicted = 0
         s._pending_perf_indirect_predicted = 0
         s._next_perf_cpred_mispred = 0
+        s._next_perf_cpred_btb_miss_redirect = 0
         s._next_perf_ras_mispred = 0
         s._next_perf_indirect_mispred = 0
 
@@ -605,6 +613,9 @@ class BPredUnitCL(Component):
         s.cpred_curr_ghr = CallerIfcCL(Type=None)
         s.cpred_curr_ghr //= s.cpred.curr_ghr
 
+        s.cpred_chkpt_alloc_ghr = CallerIfcCL(Type=None)
+        s.cpred_chkpt_alloc_ghr //= s.cpred.chkpt_alloc_ghr
+
         s.ipred_lookup_req = CallerIfcCL(Type=IPredLookupReq)
         s.ipred_lookup_req //= s.ipred.lookup_req
 
@@ -631,6 +642,9 @@ class BPredUnitCL(Component):
 
         s.hist_head = CallerIfcCL(Type=None)
         s.hist_head //= s.hist_buf.head
+
+        s.hist_tail = CallerIfcCL(Type=None)
+        s.hist_tail //= s.hist_buf.tail
 
         s.hist_next_ptr = CallerIfcCL(Type=None)
         s.hist_next_ptr //= s.hist_buf.next_ptr
@@ -706,6 +720,7 @@ class BPredUnitCL(Component):
                 # Reset per-class perf counters
                 s._state_perf_cpred_predicted = 0
                 s._state_perf_cpred_mispred = 0
+                s._state_perf_cpred_btb_miss_redirect = 0
                 s._state_perf_ras_predicted = 0
                 s._state_perf_ras_mispred = 0
                 s._state_perf_indirect_predicted = 0
@@ -714,6 +729,7 @@ class BPredUnitCL(Component):
                 s._pending_perf_ras_predicted = 0
                 s._pending_perf_indirect_predicted = 0
                 s._next_perf_cpred_mispred = 0
+                s._next_perf_cpred_btb_miss_redirect = 0
                 s._next_perf_ras_mispred = 0
                 s._next_perf_indirect_mispred = 0
 
@@ -761,6 +777,9 @@ class BPredUnitCL(Component):
                 )
                 s._pending_perf_indirect_predicted = 0
                 s._state_perf_cpred_mispred += s._next_perf_cpred_mispred
+                s._state_perf_cpred_btb_miss_redirect += (
+                    s._next_perf_cpred_btb_miss_redirect
+                )
                 s._state_perf_ras_mispred += s._next_perf_ras_mispred
                 s._state_perf_indirect_mispred += s._next_perf_indirect_mispred
 
@@ -782,6 +801,7 @@ class BPredUnitCL(Component):
             # Reset next-state accumulators
             s._next_perf_mispredicts = 0
             s._next_perf_cpred_mispred = 0
+            s._next_perf_cpred_btb_miss_redirect = 0
             s._next_perf_ras_mispred = 0
             s._next_perf_indirect_mispred = 0
 
@@ -1188,6 +1208,23 @@ class BPredUnitCL(Component):
         if s.cfg_ipred_enabled and s.ipred_checkpoint_empty_req(tid) is False:
             _ind_cur = s.ipred.ckpt_head(tid)
 
+        # ADR-0023 point 1/3 (2026-09-10): per-BB hist-row ownership.
+        # A predicted branch E at detect ENDS the current BB, creates a NEW
+        # hist row, and its target starts a new BB with that row's bb_idx.
+        # E is the end + OWNER of the PREVIOUS BB's row — i.e. the row the
+        # previous ending branch allocated (the current hist tail).  E's own
+        # block carries the PREVIOUS row R_n (which E fills with its data,
+        # KEEPING R_n's condBbIdx = the previous branch's checkpoint = E's
+        # BB-start GHR — the store-time advanced value, ADR-0023 point 3), and
+        # E ALLOCATES R_{n+1} (carrying E's own condBbIdx = the target BB's
+        # start GHR) for the target.  The FTQ therefore sees E's own row
+        # (returned bb_idx = R_n); the next branch's predict fills R_{n+1}.
+        #
+        # Consequence for the checkpoint readers (ADR-0023 consumer audit):
+        # E's corrective squash / commit-walk restores DIRECTLY from R_n's
+        # condBbIdx = E's BB-start GHR (NOT one-ahead), indexes the counter at
+        # it, and replays E's bit → the target BB's start GHR.  Exact single
+        # shift, matching the store-time advance.
         hist_entry = _make_hist_entry()
         hist_entry.update(
             {
@@ -1211,17 +1248,119 @@ class BPredUnitCL(Component):
                 "inst_size": btb_inst_size,
             }
         )
-        try:
-            bb_idx = s.hist_alloc(tid, data=hist_entry)
-        except RuntimeError:
-            # StorageManager free list exhausted between the is_full() check
-            # and this alloc (a same-cycle insert_after can consume the last
-            # free entry).  Treat as a no-history prediction: return invalid
-            # so the BAC falls back to bb_idx=0 for this FT.
-            return BPUPredictResp(
-                bpu_predict_resp_valid=False,
-                bpu_hist_full=True,
+
+        # The current BB's row = the hist TAIL.  Under ADR-0023 point 1, the
+        # row at the tail is the one the PREVIOUS ending branch allocated for
+        # E's BB (the pre-allocated TARGET row, marked `prealloc_target=True`,
+        # carrying the previous branch's checkpoint = E's BB-start GHR).  E
+        # fills it with its data and returns it as its block's bb_idx.  A row
+        # that is NOT a prealloc target (the FIRST branch — nothing allocated
+        # yet — or a squash-truncated tail) makes E allocate its own row AND a
+        # fresh target row (two allocations, the cold-start case).
+        _cur = s.hist_tail(tid)
+        _cur_entry = (
+            s.hist_get_by_index(_cur)
+            if _cur is not None and 0 <= _cur < s.cfg_max_hist_depth
+            else None
+        )
+        if _cur_entry is not None and _cur_entry.get("valid", False):
+            # E's own block's row = R_n (the current BB's row).  NORMALLY this
+            # is the previous ending branch's pre-allocated TARGET row
+            # (prealloc_target=True); after a squash truncated the prealloc
+            # chain it may be a filled branch row.  Either way it is ONE row
+            # for this BB — overwrite the branch DATA fields and KEEP the
+            # checkpoint idxs (E's BB-start GHR lives in the previous branch's
+            # checkpoint — ADR-0023 point 3, direct restore).  Exactly ONE
+            # allocation follows (R_{n+1}); the two-alloc form below is
+            # reserved for genuine COLD START only (the anchor row).
+            _cur_entry["prealloc_target"] = False
+            _cur_entry.update(
+                {
+                    "type": (
+                        branch_type if branch_detected else BranchType.NoBranch
+                    ),
+                    "call": is_call,
+                    "uncond": is_uncond,
+                    "mispredict": False,
+                    "pc": pc,
+                    "target": target,
+                    "actuallyTaken": pred_taken,
+                    "seqnum": 0,
+                    "inst_size": btb_inst_size,
+                }
             )
+            bb_idx = _cur
+            # Allocate R_{n+1} for the target BB, carrying E's own
+            # checkpoints (the target's BB-start GHR).  Data fields stay at
+            # defaults — the NEXT ending branch fills them.  If the alloc
+            # fails (full), the prediction still succeeds: E's own row is live
+            # and the target's row is created at the next predict (or the
+            # branch re-mispredicts until the pool drains).
+            _next_entry = _make_hist_entry()
+            _next_entry.update(
+                {
+                    "valid": True,
+                    "prealloc_target": True,
+                    "condOwnAlloc": cond_bb_idx >= 0,
+                    "condBbIdx": cond_bb_idx,
+                    "rasBbIdx": (
+                        ras_hist_idx if ras_hist_idx >= 0 else _ras_cur
+                    ),
+                    "indBbIdx": (
+                        ind_hist_idx if ind_hist_idx >= 0 else _ind_cur
+                    ),
+                    "rasOwnAlloc": ras_hist_idx >= 0,
+                    "indOwnAlloc": ind_hist_idx >= 0,
+                    "pc": 0,
+                    "target": 0,
+                    "inst_size": btb_inst_size,
+                }
+            )
+            try:
+                s.hist_alloc(tid, data=_next_entry)
+            except RuntimeError:
+                pass
+        else:
+            # COLD START ONLY (no valid tail — the first predict of a thread,
+            # or the hist was fully drained/squashed).  Per the lifecycle,
+            # cold start gets ONE EXTRA hist allocation to create the anchor
+            # row for the start fetch, so two rows are allocated here (E's own
+            # row + the target prealloc row).  EVERY OTHER BB takes the
+            # single-allocation path above and consumes exactly ONE row.
+            hist_entry["condBbIdx"] = -1
+            hist_entry["condOwnAlloc"] = False
+            try:
+                bb_idx = s.hist_alloc(tid, data=hist_entry)
+            except RuntimeError:
+                # Free list exhausted: no-history prediction.
+                return BPUPredictResp(
+                    bpu_predict_resp_valid=False,
+                    bpu_hist_full=True,
+                )
+            _target_entry = _make_hist_entry()
+            _target_entry.update(
+                {
+                    "valid": True,
+                    "prealloc_target": True,
+                    "condOwnAlloc": cond_bb_idx >= 0,
+                    "condBbIdx": cond_bb_idx,
+                    "rasBbIdx": (
+                        ras_hist_idx if ras_hist_idx >= 0 else _ras_cur
+                    ),
+                    "indBbIdx": (
+                        ind_hist_idx if ind_hist_idx >= 0 else _ind_cur
+                    ),
+                    "rasOwnAlloc": ras_hist_idx >= 0,
+                    "indOwnAlloc": ind_hist_idx >= 0,
+                    "pc": 0,
+                    "target": 0,
+                    "inst_size": btb_inst_size,
+                }
+            )
+            try:
+                s.hist_alloc(tid, data=_target_entry)
+            except RuntimeError:
+                pass
 
         # Step 9: Return BPUPredictResp
         return BPUPredictResp(
@@ -1483,7 +1622,18 @@ class BPredUnitCL(Component):
             ):
                 s._next_perf_indirect_mispred += 1
             elif _m_bt == BranchType.DirectCond:
-                s._next_perf_cpred_mispred += 1
+                # Perf-counter honesty (grill 2026-09-09, frozen): the
+                # cpred_mispred_squash metric must count only rows where a REAL
+                # type-1 corrective squash occurred (the branch resolved wrong
+                # AND caused a fetch redirect).  The discriminator is the
+                # endBlocked flag — set ONLY by a type-1 corrective squash
+                # (_do_squash, bpred_unit_cl.py).  Type-2 placeholder rows and
+                # promoted-in-place rows are allocated with mispredict=True at
+                # _do_placeholder_alloc but endBlocked=False (no corrective
+                # squash, no redirect); they must be EXCLUDED from this counter
+                # (observability-only — no timing/behavior change).
+                if entry.get("endBlocked", False):
+                    s._next_perf_cpred_mispred += 1
 
         # Release history entry (buffered through StorageManager interface).
         # The ADR 0016 train+free gate at the top has already held non-block-end
@@ -1496,7 +1646,16 @@ class BPredUnitCL(Component):
             s._next_update_fsm_active[tid] = False
             s._next_update_fsm_target[tid] = s._cfg_INVALID
 
-        return mispredict
+        # Perf-counter honesty (grill 2026-09-09, frozen): the aggregate
+        # bpu_perf_mispredicts counter (the _next_perf_mispredicts accumulator
+        # fed by this return value) must count only rows where a real type-1
+        # corrective squash occurred, exactly like the cpred class gate above.
+        # Type-2 placeholder/promoted rows are allocated with mispredict=True
+        # but endBlocked=False (no corrective squash); the endBlocked flag is
+        # set ONLY by a type-1 corrective squash (_do_squash).  The per-class
+        # counters use the local `mispredict` (they keep their existing
+        # semantics); this gates only the aggregate.  Observability-only.
+        return mispredict and entry.get("endBlocked", False)
 
     def _cpred_squash_to_all(s, tid):
         """P3 INVALID-idx edge (plan-set item 2): squash_to(INVALID) truncates
@@ -1594,6 +1753,34 @@ class BPredUnitCL(Component):
         bb_idx = req.bpu_squash_bb_idx
         squash_type = req.bpu_squash_type
 
+        # Perf-counter honesty (grill 2026-09-09, frozen): surface the REAL
+        # BTB-miss-then-taken fetch-redirect cost as its own signal.  A type-1
+        # corrective squash of a branch that had NO predict-time cpred lookup
+        # (placeholder / promoted-in-place row, or no row at all — BTB miss
+        # means never predicted at fetch) and resolved TAKEN is a real fetch
+        # redirect + ROB squash: the ~400-event class.  Count it here, across
+        # all branch types, as its own counter so the honest cpred_mispred
+        # counter (gated on endBlocked=True at commit) does not hide it.
+        # Observability-only: no timing/behavior change.
+        #
+        # The no-lookup test mirrors the _cpred_no_lookup provenance check in
+        # the type-1 corrective path below (condOwnAlloc=False placeholder, or
+        # pc != predict-time owner = promoted in place).  An INVALID anchor
+        # (hist row already released) also means the branch was never predicted
+        # at fetch — a BTB-miss redirect.
+        if squash_type == 1 and req.bpu_squash_taken:
+            _bl_nlk = True
+            if 0 <= bb_idx < s.cfg_max_hist_depth:
+                _bl_entry = s.hist_get_by_index(bb_idx)
+                if _bl_entry is not None and _bl_entry.get("valid", False):
+                    _bl_own = _bl_entry.get("condOwnAlloc", True)
+                    _bl_nlk = (not _bl_own) or (
+                        _u64(req.bpu_squash_pc)
+                        != _u64(_bl_entry.get("pc", -1))
+                    )
+            if _bl_nlk:
+                s._next_perf_cpred_btb_miss_redirect += 1
+
         # Placeholder allocation (type=2) does not squash younger entries and
         # does NOT require a valid anchor entry: the entry was PRE-ALLOCATED
         # by _buffer_squash (insert_after handles INVALID/empty by inserting
@@ -1611,14 +1798,58 @@ class BPredUnitCL(Component):
             return
 
         entry = s.hist_get_by_index(bb_idx)
+        _promoted = False
         if entry is None or not entry["valid"]:
-            return
-
-        # Type 0/1: bulk squash younger entries and restore checkpoints
-        s._bulk_squash_to(tid, bb_idx)
+            # RESOLVE-TIME PROMOTION (ADR-0023 point 3/4; ADR-0015
+            # Consequence: "for a truly anchor-less taken branch, the
+            # resolve-squash must allocate the row").  The decode-time type-2
+            # placeholder was REMOVED (ADR-0015 §1), so a no-lookup (BTB-
+            # missed) branch that resolves TAKEN carries a ROB bb_idx naming
+            # no valid row.  Give the branch its OWN row, train/correct
+            # through it, and install the BTB.  Type-0/simple squashes with an
+            # invalid anchor are NOT promotions (trap/resteer rollbacks with
+            # nothing to train) and return silently.
+            if squash_type != 1:
+                return
+            try:
+                _promo_data = _make_hist_entry()
+                _promo_data.update(
+                    {
+                        "valid": True,
+                        "type": req.bpu_squash_branch_type,
+                        "condOwnAlloc": False,
+                        "call": req.bpu_squash_is_call,
+                        "uncond": req.bpu_squash_is_uncond,
+                        "mispredict": True,
+                        "endBlocked": True,
+                        "condBbIdx": -1,
+                        "rasBbIdx": -1,
+                        "indBbIdx": -1,
+                        "pc": req.bpu_squash_pc,
+                        "target": req.bpu_squash_target,
+                        "actuallyTaken": req.bpu_squash_taken,
+                        "cpredSquashTrained": True,
+                        "seqnum": 0,
+                        "inst_size": req.bpu_squash_inst_size,
+                    }
+                )
+                bb_idx = s.hist_insert_after(tid, s._cfg_INVALID, _promo_data)
+                entry = s.hist_get_by_index(bb_idx)
+                if entry is None or not entry["valid"]:
+                    return
+            except (RuntimeError, AssertionError):
+                # hist full — drop the corrective; the branch re-mispredicts
+                # until the pool drains.
+                return
+            # The promoted row is the newest row; nothing younger is live, so
+            # _bulk_squash_to is SKIPPED for it.
+            _promoted = True
+        else:
+            # Type 0/1: bulk squash younger entries and restore checkpoints
+            s._bulk_squash_to(tid, bb_idx)
 
         # Type 1: corrective squash — correct the anchor entry
-        if squash_type == 1:
+        if squash_type == 1 or _promoted:
             # Re-read entry (squash_to preserves the anchor)
             entry = s.hist_get_by_index(bb_idx)
             if entry is None or not entry["valid"]:
@@ -1680,6 +1911,24 @@ class BPredUnitCL(Component):
             # predominantly-taken branch can be admitted to the BTB (and a
             # predominantly-not-taken one stays out).  Before, condBbIdx=-1
             # gated this train OFF entirely (the P1 root cause).
+            #
+            # ADR-0023 resolve-time promotion (2026-09-10): a PROMOTED
+            # anchor-less row (condBbIdx=-1, no checkpoint of its own) must
+            # restore the GHR to its PRE-BRANCH value before training, so the
+            # direction counter trains at the index the predictor will LATER
+            # LOOK UP at.  Without this the train indexes the post-squash
+            # scattered running GHR and an always-taken loop branch never
+            # saturates (the rvc / stale-FTQ defect).  Under the per-BB model
+            # the committed running GHR IS that pre-branch history (all prior
+            # branches resolved), so the restore source is `cpred_curr_ghr` —
+            # a DIRECT restore, no reconstruction.  The bbidx-OWNER path
+            # (condBbIdx>=0) is untouched: its own checkpoint already holds the
+            # correct value (restore_valid stays False).
+            _restore_valid = False
+            _restore_ghr = 0
+            if entry["condBbIdx"] < 0:
+                _restore_ghr = s.cpred_curr_ghr(tid)
+                _restore_valid = True
             s.cpred_train_req(
                 CPredTrainReq(
                     cPred_train_valid=True,
@@ -1688,6 +1937,8 @@ class BPredUnitCL(Component):
                     cPred_train_taken=req.bpu_squash_taken,
                     cPred_train_bb_idx=entry["condBbIdx"],
                     cPred_train_squashed=True,
+                    cPred_train_restore_valid=_restore_valid,
+                    cPred_train_restore_ghr=_restore_ghr,
                     cPred_train_target=req.bpu_squash_target,
                     cPred_train_no_lookup=_cpred_no_lookup,
                 )

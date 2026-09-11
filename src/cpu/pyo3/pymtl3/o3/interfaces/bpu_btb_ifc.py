@@ -51,6 +51,13 @@ class BTBAccessResp:
     btb_access_is_indirect: bool = False  # is indirect branch
     btb_access_is_uncond: bool = False  # is unconditional branch
     btb_access_inst_size: int = 1  # 1=32-bit (4 bytes), 0=16-bit (2 bytes)
+    # Last-2-byte addressing (2026-09-10): the BTB is keyed on the branch's
+    # LAST-2-BYTE address `(pc + size - 1) & ~1`, matching the cPred/gshare
+    # key.  A hit therefore cannot be assumed to be at the probed address, so
+    # the entry stores (and the response carries) the BRANCH START PC.  The
+    # BAC uses it as the FT boundary (end_pc) and the BPU uses it as the
+    # branch PC.
+    btb_access_pc: int = 0  # branch start PC (recovered from the entry)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -62,6 +69,7 @@ class BTBAccessResp:
             "btb_access_is_indirect": bool(self.btb_access_is_indirect),
             "btb_access_is_uncond": bool(self.btb_access_is_uncond),
             "btb_access_inst_size": _u8(self.btb_access_inst_size),
+            "btb_access_pc": _u64(self.btb_access_pc),
         }
 
     @classmethod
@@ -75,6 +83,7 @@ class BTBAccessResp:
             btb_access_is_indirect=d.get("btb_access_is_indirect", False),
             btb_access_is_uncond=d.get("btb_access_is_uncond", False),
             btb_access_inst_size=d.get("btb_access_inst_size", 4),
+            btb_access_pc=d.get("btb_access_pc", 0),
         )
 
 

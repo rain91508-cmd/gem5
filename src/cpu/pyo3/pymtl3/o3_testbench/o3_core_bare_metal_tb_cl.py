@@ -1344,6 +1344,10 @@ class O3CoreBareMetalTbCL(Component):
             "core.frontend.bac.bpu",
             "_state_perf_cpred_mispred",
         ),
+        "cpred_btb_miss_redirect": (
+            "core.frontend.bac.bpu",
+            "_state_perf_cpred_btb_miss_redirect",
+        ),
         "ras_predicted": (
             "core.frontend.bac.bpu",
             "_state_perf_ras_predicted",

@@ -21,7 +21,12 @@ REGISTRY = {
     "cpred_mispred_squash": {
         "label": "cpred mispred squash",
         "owner": "bpred_unit_cl",
-        "desc": "conditional branch mispredict squashes",
+        "desc": "conditional branch mispredict squashes (real type-1 corrective squashes only; type-2 placeholder/promoted rows excluded — grill 2026-09-09)",
+    },
+    "cpred_btb_miss_redirect": {
+        "label": "cpred BTB-miss redirect",
+        "owner": "bpred_unit_cl",
+        "desc": "real BTB-miss-then-taken fetch redirects (type-1 corrective squashes of placeholder/promoted rows resolved taken) — the coverage cost the honest mispredict counter must not hide (grill 2026-09-09)",
     },
     "ras_predicted": {
         "label": "return predicted (RAS)",

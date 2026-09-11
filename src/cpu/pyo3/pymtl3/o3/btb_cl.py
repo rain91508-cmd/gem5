@@ -56,11 +56,34 @@ class BTBEntry:
     is_indirect: bool = False
     is_uncond: bool = False
     inst_size: int = 1  # 1=32-bit (4 bytes), 0=16-bit (2 bytes)
+    # Last-2-byte addressing (2026-09-10): the entry is KEYED on the branch's
+    # last-2-byte address; this field stores the BRANCH START PC so a hit can
+    # recover the true branch address (the FT boundary / branch PC).
+    pc: int = 0  # branch start PC
 
 
 def _make_entry():
     """Factory for an empty BTB entry."""
     return BTBEntry()
+
+
+def _l2b_key(pc, inst_size):
+    """Last-2-byte addressing key (2026-09-10): I = (pc + size - 1) & ~1.
+
+    Matches the cPred/gshare keying (`bpred_unit_cl._last2byte_key`).  The
+    BTB is indexed/tagged at this key; the entry stores the branch START PC
+    (recovered on a hit via `BTBEntry.pc` / `btb_access_pc`).
+
+    inst_size follows the BTB 0/1 convention (1 = 32-bit/4 bytes,
+    0 = 16-bit/2 bytes) and also accepts a raw byte size.
+    """
+    if inst_size == 1:
+        sz = 4
+    elif inst_size == 0:
+        sz = 2
+    else:
+        sz = inst_size
+    return (pc + sz - 1) & ~1
 
 
 class BTBCL(Component):
@@ -123,6 +146,7 @@ class BTBCL(Component):
             is_indirect,
             is_uncond,
             inst_size,
+            pc=0,
         ):
             return BTBEntry(
                 valid=valid,
@@ -134,6 +158,7 @@ class BTBCL(Component):
                 is_indirect=is_indirect,
                 is_uncond=is_uncond,
                 inst_size=inst_size,
+                pc=pc,
             )
 
         def _make_access_resp_hit(
@@ -144,6 +169,7 @@ class BTBCL(Component):
             is_indirect,
             is_uncond,
             inst_size,
+            pc=0,
         ):
             return BTBAccessResp(
                 btb_access_hit=True,
@@ -154,6 +180,7 @@ class BTBCL(Component):
                 btb_access_is_indirect=is_indirect,
                 btb_access_is_uncond=is_uncond,
                 btb_access_inst_size=inst_size,
+                btb_access_pc=pc,
             )
 
         def _make_access_resp_miss():
@@ -203,24 +230,34 @@ class BTBCL(Component):
             Layer 1: reads from committed state_* (s._state_entries, s._state_lru).
             The MRU update is buffered in _pending_mru_update and applied in
             up_process (@update_once) for RTL convertibility.
-            """
-            set_idx = s._index(req.btb_access_pc)
-            tag = s._tag(req.btb_access_pc)
-            way = s._find_way(set_idx, tag)
 
-            if 0 <= way < s._cfg_assoc:
-                entry = s._state_entries[set_idx][way]
-                # Buffer MRU update — processed in up_process @update_once
-                s._pending_mru_update = (set_idx, way)
-                return _make_access_resp_hit(
-                    target=entry.target,
-                    branch_type=entry.branch_type,
-                    is_call=entry.is_call,
-                    is_return=entry.is_return,
-                    is_indirect=entry.is_indirect,
-                    is_uncond=entry.is_uncond,
-                    inst_size=entry.inst_size,
-                )
+            Last-2-byte addressing (2026-09-10): the request carries the BRANCH
+            START PC (the BAC scan position / the BPU branch PC), but entries
+            are keyed on the last-2-byte address.  A branch starting at `addr`
+            keys to `addr` (2-byte) or `addr+2` (4-byte), so probe BOTH
+            candidate keys and return the first hit.  The hit response carries
+            the entry's stored branch START (`btb_access_pc`) so callers use
+            the true branch address, not the probe position.
+            """
+            addr = req.btb_access_pc
+            for probe in (addr, addr + 2):
+                set_idx = s._index(probe)
+                tag = s._tag(probe)
+                way = s._find_way(set_idx, tag)
+                if 0 <= way < s._cfg_assoc:
+                    entry = s._state_entries[set_idx][way]
+                    # Buffer MRU update — processed in up_process @update_once
+                    s._pending_mru_update = (set_idx, way)
+                    return _make_access_resp_hit(
+                        target=entry.target,
+                        branch_type=entry.branch_type,
+                        is_call=entry.is_call,
+                        is_return=entry.is_return,
+                        is_indirect=entry.is_indirect,
+                        is_uncond=entry.is_uncond,
+                        inst_size=entry.inst_size,
+                        pc=entry.pc if entry.pc else addr,
+                    )
             return _make_access_resp_miss()
 
         def _buffer_update(req):
@@ -285,8 +322,14 @@ class BTBCL(Component):
                 req = s._pending_update
                 s._pending_update = None
 
-                set_idx = s._index(req.btb_update_pc)
-                tag = s._tag(req.btb_update_pc)
+                # Last-2-byte addressing (2026-09-10): install at the branch's
+                # last-2-byte key (matching cPred/gshare and the access path),
+                # while storing the true branch START PC in the payload.
+                _upd_key = _l2b_key(
+                    req.btb_update_pc, req.btb_update_inst_size
+                )
+                set_idx = s._index(_upd_key)
+                tag = s._tag(_upd_key)
 
                 way = s._find_way_next(set_idx, tag)
                 if way >= s._cfg_assoc:
@@ -302,6 +345,7 @@ class BTBCL(Component):
                     is_indirect=req.btb_update_is_indirect,
                     is_uncond=req.btb_update_is_uncond,
                     inst_size=req.btb_update_inst_size,
+                    pc=req.btb_update_pc,
                 )
                 s._mru_update_next(set_idx, way)
 

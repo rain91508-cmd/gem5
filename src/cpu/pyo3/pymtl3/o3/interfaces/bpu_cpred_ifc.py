@@ -136,6 +136,16 @@ class CPredTrainReq:
     # iff/skipped routing described above is superseded; this flag is retained
     # as hist-row bookkeeping only and no longer steers the counter update.
     cPred_train_no_lookup: bool = False
+    # ADR-0023 resolve-time promotion (2026-09-10): an EXPLICIT restore GHR for
+    # the squashed train.  Set ONLY on the promotion path (a no-lookup
+    # branch found TAKEN that allocates its own new row with condBbIdx=-1 —
+    # no checkpoint of its own).  The value is the DIRECT BB-start GHR read
+    # from the current BB row's checkpoint (the store-time advanced value, so
+    # NO reconstruction/shift is needed — ADR-0023 point 4).  When
+    # restore_valid is False (the owner path and all other trains), gshare's
+    # checkpoint-restore arm behaves exactly as before.
+    cPred_train_restore_ghr: int = 0
+    cPred_train_restore_valid: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -148,6 +158,8 @@ class CPredTrainReq:
             "cPred_train_target": _u64(self.cPred_train_target),
             "cPred_train_update_ghr": bool(self.cPred_train_update_ghr),
             "cPred_train_no_lookup": bool(self.cPred_train_no_lookup),
+            "cPred_train_restore_ghr": _u64(self.cPred_train_restore_ghr),
+            "cPred_train_restore_valid": bool(self.cPred_train_restore_valid),
         }
 
     @classmethod
@@ -162,6 +174,10 @@ class CPredTrainReq:
             cPred_train_target=d.get("cPred_train_target", 0),
             cPred_train_update_ghr=d.get("cPred_train_update_ghr", True),
             cPred_train_no_lookup=d.get("cPred_train_no_lookup", False),
+            cPred_train_restore_ghr=d.get("cPred_train_restore_ghr", 0),
+            cPred_train_restore_valid=d.get(
+                "cPred_train_restore_valid", False
+            ),
         )
 
 

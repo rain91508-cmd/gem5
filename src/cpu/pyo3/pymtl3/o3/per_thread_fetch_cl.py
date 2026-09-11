@@ -322,6 +322,13 @@ class PerThreadFetchCL(Component):
         # treated as a valid const initializer.
         s._state_status = FetchStatus.Idle
         s._state_pc = s._cfg_initial_pc
+        # Single-owner FT pop (frozen scheme, 2026-10-09): the end_pc of the FT
+        # whose pop was OWNED by the exit-redirect path.  While it matches the
+        # current head's end_pc, the exhausted-range pop must NOT fire — one FT
+        # is released EXACTLY once.  Set by the redirect, expires after one
+        # cycle (cleared at the top of _fetch), so a dropped pop retries.
+        s._state_pop_owner_ft = -1
+        s._next_pop_owner_ft = -1
         s._state_fetch_offset = 0
         s._state_fetch_buf = [0, 0]  # Double-buffered cache line data
         s._state_fetch_buf_pc = [0, 0]  # Aligned PC of each buffer
@@ -413,6 +420,8 @@ class PerThreadFetchCL(Component):
                 # initial value declared in construct.
                 s._state_status = FetchStatus.Idle  # matches construct
                 s._state_pc = s._cfg_initial_pc
+                s._state_pop_owner_ft = -1
+                s._next_pop_owner_ft = -1
                 s._state_fetch_offset = 0
                 s._state_fetch_buf = [0, 0]
                 s._state_fetch_buf_pc = [0, 0]
@@ -526,6 +535,13 @@ class PerThreadFetchCL(Component):
                 # Commit: copy _next_* to _*
                 s._state_status = s._pending_status
                 s._state_pc = s._pending_pc
+                s._state_pop_owner_ft = s._next_pop_owner_ft
+                # Single-owner FT pop: the ownership window is exactly ONE
+                # committed cycle regardless of whether _fetch runs (the
+                # redirect parks the thread in FtqWait, where _fetch is not
+                # called — an expiry placed in _fetch would never fire and the
+                # stale-head pop would be suppressed forever -> livelock).
+                s._next_pop_owner_ft = -1
                 s._state_fetch_offset = s._pending_fetch_offset
                 s._state_fetch_buf = list(s._pending_fetch_buf)
                 s._state_fetch_buf_pc = list(s._pending_fetch_buf_pc)
@@ -748,7 +764,21 @@ class PerThreadFetchCL(Component):
             FetchStatus.Running,
             FetchStatus.IcacheAccessComplete,
         ):
-            s._fetch(tick_req)
+            # Logically-correct stall (user directive, 2026-09-10): fetch must
+            # NEVER extract or emit downstream without a valid FTQ head that
+            # defines the FT boundary.  With no head, every FT-boundary/exit
+            # test inside _fetch is `if pt_ftq_head_valid:`-gated, so the
+            # extraction loop would have NO boundary at all and would emit
+            # instructions with is_exit=0/ptgt=0 — i.e. fabricate a
+            # fall-through that the pipeline later has to squash.  Stall
+            # instead: emit NO instruction downstream and wait for the head.
+            # Recovery is the existing FtqWait->Running transition
+            # (checkSignalsAndUpdate Priority 7), which fires as soon as a
+            # valid head is available.
+            if not tick_req.pt_ftq_head_valid:
+                s._pending_status = FetchStatus.FtqWait
+            else:
+                s._fetch(tick_req)
 
         # Phase 3: Build final response
         resp = s._pending_resp
@@ -1127,10 +1157,16 @@ class PerThreadFetchCL(Component):
             # ALL FTQ entries (including valid ones for subsequent PCs),
             # causing an infinite squash-refill loop. The next FTQ entry
             # should cover the current PC (BAC generates contiguous entries).
-            # bpred arc (2026-08-16): boundary is `>` not `>=` so a branch
-            # FT's EXIT instruction (at end_pc) is fetched — the exit branch
-            # must reach Decode for BTB-miss placeholder allocation.
-            if s._pending_pc > tick_req.pt_ftq_end_pc:
+            # Frozen scheme (2026-09-10): end_pc is now EXCLUSIVE, so the
+            # consumed-range test is `>=`.  The exit branch itself sits at
+            # end_pc - inst_size (< end_pc) and is therefore still fetched
+            # (and reaches Decode for BTB-miss handling); the redirect/pop
+            # happens inside the loop via the exit test, or here once pc has
+            # advanced past end_pc.
+            if (
+                s._pending_pc >= tick_req.pt_ftq_end_pc
+                and tick_req.pt_ftq_end_pc != s._state_pop_owner_ft
+            ):
                 s._pending_resp.pt_ftq_pop_req = True
                 s._pending_resp.pt_ftq_clear_head_history = True
                 s._pending_status = FetchStatus.FtqWait
@@ -1172,11 +1208,11 @@ class PerThreadFetchCL(Component):
             # loop would overshoot end_pc and fetch instructions from
             # the next FTQ entry without popping the current one first,
             # causing UB-RESTEER and stale head desync.
-            # bpred arc: boundary is `>` so the exit branch (at end_pc) IS
-            # fetched and reaches Decode for BTB-miss placeholder allocation.
+            # Frozen scheme (2026-09-10): end_pc exclusive -> `>=`.
             if (
                 tick_req.pt_ftq_head_valid
-                and current_pc > tick_req.pt_ftq_end_pc
+                and current_pc >= tick_req.pt_ftq_end_pc
+                and tick_req.pt_ftq_end_pc != s._state_pop_owner_ft
             ):
                 break
 
@@ -1318,11 +1354,13 @@ class PerThreadFetchCL(Component):
                     # the linear continuation would skip).
                     if (
                         tick_req.pt_ftq_head_valid
-                        and current_pc == s._pending_ftq_end_pc
+                        and current_pc + inst_size == s._pending_ftq_end_pc
                         and s._pending_ftq_pred_target != 0
                     ):
                         s._pending_pc = s._pending_ftq_pred_target
                         s._pending_redirected = True
+                        # Single-owner FT pop (merge-path site).
+                        s._next_pop_owner_ft = s._pending_ftq_end_pc
                         s._pending_resp.pt_ftq_pop_req = True
                         s._pending_resp.pt_ftq_clear_head_history = True
                         s._pending_status = FetchStatus.FtqWait
@@ -1390,11 +1428,13 @@ class PerThreadFetchCL(Component):
             # redirect (fetch follows the FTQ).
             if (
                 tick_req.pt_ftq_head_valid
-                and current_pc == s._pending_ftq_end_pc
+                and current_pc + inst_size == s._pending_ftq_end_pc
                 and s._pending_ftq_pred_target != 0
             ):
                 s._pending_pc = s._pending_ftq_pred_target
                 s._pending_redirected = True
+                # Single-owner FT pop: this redirect owns the pop for this FT.
+                s._next_pop_owner_ft = s._pending_ftq_end_pc
                 s._pending_resp.pt_ftq_pop_req = True
                 s._pending_resp.pt_ftq_clear_head_history = True
                 s._pending_status = FetchStatus.FtqWait
@@ -1423,11 +1463,11 @@ class PerThreadFetchCL(Component):
 
             # Pop FTQ entry if we've consumed it (Section 2.1)
             # Spec change 3/8: clear_head_history before popHead on normal match
-            # bpred arc: boundary is `>` so the exit branch (at end_pc) is
-            # fetched before the FT is popped.
+            # Frozen scheme (2026-09-10): end_pc exclusive -> `>=`.
             if (
                 tick_req.pt_ftq_head_valid
-                and current_pc > tick_req.pt_ftq_end_pc
+                and current_pc >= tick_req.pt_ftq_end_pc
+                and tick_req.pt_ftq_end_pc != s._state_pop_owner_ft
             ):
                 s._pending_resp.pt_ftq_pop_req = True
                 s._pending_resp.pt_ftq_clear_head_history = True
@@ -1680,10 +1720,15 @@ class PerThreadFetchCL(Component):
         if s._pending_resp.pt_icache_req_valid:
             return
 
-        # Prefetch line = the line covering the peeked FT's END, so a
-        # straddling trailing instruction's tail line is covered (which
-        # align(peek_start_pc) skipped as a same-line duplicate).
-        peek_ref = tick_req.pt_ftq_peek_end_pc or tick_req.pt_ftq_peek_start_pc
+        # Prefetch line = the line covering the LAST BYTE of the peeked FT.
+        # end_pc is EXCLUSIVE (frozen scheme, 2026-09-10), so the last covered
+        # byte is end_pc - 1; aligning `end_pc - 1` (not `end_pc`, which
+        # over-fetches one line when end_pc is line-aligned) yields the single
+        # line that covers the FT's trailing bytes.
+        _peek_end = tick_req.pt_ftq_peek_end_pc
+        peek_ref = (
+            (_peek_end - 1) if _peek_end else tick_req.pt_ftq_peek_start_pc
+        )
         peek_line = s._align_to_buffer(peek_ref)
 
         # Dedup ONLY by prefetch state (fully decoupled from the decode line):
@@ -1823,10 +1868,12 @@ class PerThreadFetchCL(Component):
                 # argument types) and must propagate per project hard constraint.
                 pass  # pyisa decode failed; leave fields at defaults
 
-        # The FT's prediction applies ONLY to the exit instruction at
-        # ftq_end_pc.  Non-exit instructions are not predicted (they were
-        # not looked up / not covered by the FT's prediction).
-        is_exit = ftq_end_pc != 0 and pc == ftq_end_pc
+        # The FT's prediction applies ONLY to the exit instruction — the one
+        # whose EXCLUSIVE end coincides with the FT's exclusive end_pc.
+        # Exact match: an instruction is the FT's last iff its end lands
+        # exactly on end_pc (bijective over contiguous, non-overlapping FTs;
+        # width-agnostic, and no premature match by a predecessor).
+        is_exit = (ftq_end_pc != 0) and (pc + inst_size == ftq_end_pc)
         pred_taken = ftq_predicted_taken and is_exit
 
         # fd_inst_pred_pc = predicted next PC (Decode Block Spec §1.3).

@@ -780,8 +780,25 @@ class BACCL(Component):
                     )
                     btb_resp = s.bpu.btb.access_req(btb_req)
 
-                    if btb_resp is not None and btb_resp.btb_access_hit:
-                        # BTB hit -> branch found
+                    # BUG 1 fix (2026-09-10, M1): the BTB is keyed on the
+                    # branch's LAST-2-BYTE address, and `_access` probes BOTH
+                    # `search_addr` and `search_addr + 2`.  The +2 probe can
+                    # therefore return an entry for a branch that STARTS at
+                    # `search_addr + 2` (a foreign branch the scan has not
+                    # reached) — or, equivalently, terminate the FT at a pc
+                    # the scan never stepped to.  The FT must terminate ONLY at
+                    # the branch actually scanned to: require the hit's true
+                    # branch start to equal `search_addr`.  Otherwise treat the
+                    # probe as a miss for FT formation and keep scanning (the
+                    # branch will be found when the scan reaches its own
+                    # start, where its key matches at the `search_addr` probe).
+                    if (
+                        btb_resp is not None
+                        and btb_resp.btb_access_hit
+                        and (btb_resp.btb_access_pc or search_addr)
+                        == search_addr
+                    ):
+                        # BTB hit at THIS scan position -> branch found
                         branch_found = True
                         break
 
@@ -793,10 +810,48 @@ class BACCL(Component):
 
                     search_addr += s._cfg_min_inst_size
 
-                # end_pc semantics differ by case:
-                #   branch_found: end_pc = branch instruction PC (exit point of this FT)
-                #   no branch:    end_pc = last scanned address (FT spans full scan range)
-                end_pc = search_addr
+                # Last-2-byte FT end (2026-09-10, user directive): the BTB is
+                # keyed on the branch's LAST-2-BYTE address and its entries
+                # store the branch START.  When a branch is found, the FT must
+                # span ALL of the branch's bytes, so:
+                #   branch_pc = the branch's true START (recovered from the
+                #               BTB entry) — what the BPU predicts;
+                #   end_pc    = the branch's LAST-2-BYTE address
+                #               (pc + size - 1) & ~1 — the FT exit, so the
+                #               fetch covers every byte of the branch.
+                # No branch found: end_pc = last scanned address (unchanged).
+                # branch_pc = the branch's true START PC (recovered from the
+                # BTB entry, whose key is the last-2-byte address).
+                #
+                # end_pc MUST equal the branch PC here: fetch derives
+                # `is_exit = (pc == ftq_end_pc)` and attaches the FT's
+                # prediction only to that instruction (per_thread_fetch_cl.py
+                # :1852).  Setting end_pc to the branch's last-2-byte/key
+                # address instead makes is_exit False for the branch, so it is
+                # never treated as predicted-taken → decode Case-2 mispredict
+                # on every iteration.
+                branch_pc = search_addr
+                # FT END = the branch's EXCLUSIVE end (frozen scheme,
+                # 2026-09-10): end_pc = branch_pc + inst_size_bytes — the
+                # first byte PAST the branch, so the FT covers every byte of
+                # the branch ([start_addr, end_pc)).  Fetch's exit test is the
+                # exact match `pc + inst_size == end_pc` (bijective over
+                # contiguous, non-overlapping FTs) and its pop test is
+                # `pc >= end_pc`.
+                branch_pc = search_addr
+                if branch_found and btb_resp is not None:
+                    branch_pc = btb_resp.btb_access_pc or search_addr
+                    # BTB inst_size convention: 0 = 16-bit (2 bytes),
+                    # 1 = 32-bit (4 bytes).
+                    _bsz = 2 if btb_resp.btb_access_inst_size == 0 else 4
+                    end_pc = branch_pc + _bsz
+                else:
+                    # No-branch FT: search_addr has already walked to the
+                    # exclusive end of the scanned window (start_addr +
+                    # fetch_target_width, in min_inst_size steps), so it
+                    # ALREADY has exclusive-end semantics — consistent with
+                    # the branch case.  Kept unchanged.
+                    end_pc = search_addr
 
                 # Branch prediction if branch found
                 # Default next_pc for no-branch case: next FTQ starts at end_pc
@@ -813,7 +868,7 @@ class BACCL(Component):
                     # bb_idx is allocated internally by BPU during predict()
                     pred_req = BPUPredictReq(
                         bpu_predict_req_valid=True,
-                        bpu_predict_pc=end_pc,
+                        bpu_predict_pc=branch_pc,
                         bpu_predict_tid=tid,
                     )
                     pred_resp = s.bpu_predict_req(pred_req)
@@ -830,14 +885,29 @@ class BACCL(Component):
                             # Not-taken: fallthrough advances past the branch
                             # by its actual size (2B for a compressed RVC
                             # branch, 4B for a base branch).
-                            next_pc = end_pc + (
+                            next_pc = branch_pc + (
                                 2 if btb_resp.btb_access_inst_size == 0 else 4
                             )
                     else:
-                        # BPU not ready or no response — use fallthrough
-                        next_pc = end_pc + (
-                            2 if btb_resp.btb_access_inst_size == 0 else 4
-                        )
+                        # BPU could not predict: the hist buffer / checkpoint
+                        # SMs are FULL (bpu_hist_full) or the BPU pipeline is
+                        # occupied.  The prediction MUST STALL here — do NOT
+                        # fabricate a not-taken fallthrough FT.  A BTB hit
+                        # whose direction was not produced cannot be guessed:
+                        # an unconditional branch would be mis-predicted
+                        # not-taken, fetched down the wrong path, and re-
+                        # squashed every occurrence (the stale-FTQ resteer
+                        # storm).  Hold the BAC with NO FTQ insert and re-try
+                        # this PC next cycle, once the hist buffer drains.
+                        #
+                        # Spec-exact stall (BAC Block Spec §3.3 Priority 5;
+                        # BPredUnit §6.1 Stalled / §1.1 rejected-predict):
+                        # emit no FT, leave bacPC at this FT's start, end
+                        # generation for this cycle.  No status change — the
+                        # BAC stays Running and retries the same PC next cycle
+                        # once the hist buffer drains.  (Not FTQFull: that
+                        # status means the FTQ is full, Priority 12.)
+                        break
 
                 # Create FTQ entry
                 # Determine if BPU history is valid (when branch_found and

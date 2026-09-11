@@ -185,6 +185,21 @@ class GshareCL(Component):
         s.curr_ghr = CalleeIfcCL(
             method=s._curr_ghr, rdy=lambda: True, Type=None
         )
+        # ADR-0023 point 4 (2026-09-10): allocate a checkpoint with an EXPLICIT
+        # GHR.  Used by the resolve-time promotion so the promoted no-lookup
+        # branch's target row R_{n+1} carries the advanced BB-start GHR
+        # (R_n GHR << 1) | own_resolved — preserving the per-BB invariant that
+        # every BB's row carries its previous ending branch's checkpoint.
+        s.chkpt_alloc_ghr = CalleeIfcCL(
+            method=lambda tid, ghr: s.chkpt_alloc(
+                tid,
+                _local_chkpt_entry(
+                    valid=True, tid=tid, ghr=ghr & s._cfg_ghr_mask
+                ),
+            ),
+            rdy=lambda: not s.chkpt.is_full(),
+            Type=None,
+        )
 
         # --- Per-type pending buffers (R14a: one writer per type) ---
 
@@ -224,10 +239,16 @@ class GshareCL(Component):
             idx = s._compute_index(req.cPred_lookup_pc, s._state_ghr[tid])
             taken = s._state_counters[idx] >= 2
 
-            # Allocate checkpoint saving current GHR
+            # Allocate checkpoint saving the BB-start GHR advanced by this
+            # branch's predicted direction (ADR-0023 store-time advance):
+            # (running_ghr << 1) | pred_taken — the GHR in effect at the
+            # start of the NEXT basic block.
+            adv_ghr = (
+                (s._state_ghr[tid] << 1) | (1 if taken else 0)
+            ) & s._cfg_ghr_mask
             chkpt_idx = s.chkpt_alloc(
                 tid,
-                _local_chkpt_entry(valid=True, tid=tid, ghr=s._state_ghr[tid]),
+                _local_chkpt_entry(valid=True, tid=tid, ghr=adv_ghr),
             )
 
             return _local_lookup_resp(
@@ -566,8 +587,20 @@ class GshareCL(Component):
         )
 
         if req.cPred_train_squashed:
-            # Step 1: Restore GHR from saved checkpoint data
-            if 0 <= bb_idx < s.chkpt_depth():
+            # Step 1: Restore GHR from saved checkpoint data, or — ADR-0023
+            # resolve-time promotion (2026-09-10) — from the EXPLICIT BB-start
+            # GHR supplied by BPredUnit's promotion of an anchor-less taken
+            # no-lookup branch.  The promoted row has condBbIdx=-1 (no
+            # checkpoint of its own); the value is read DIRECTLY from the
+            # current BB row's checkpoint (which the store-time advance already
+            # stores as the advanced BB-start GHR — ADR-0023 point 4, no
+            # reconstruction).  restore_valid=False (the bbidx-OWNER path and
+            # all other trains) keeps the pre-existing behavior exactly.
+            if req.cPred_train_restore_valid:
+                s._next_ghr[tid] = (
+                    req.cPred_train_restore_ghr & s._cfg_ghr_mask
+                )
+            elif 0 <= bb_idx < s.chkpt_depth():
                 s._next_ghr[tid] = s._pending_train_saved_ghr[slot_idx]
             # Step 1.5: §3.5.3 amendment (M1, plan-set 2026-09-03 residual #2),
             # re-scoped by the 2026-09-05 grill decision into the cfg_train_mode

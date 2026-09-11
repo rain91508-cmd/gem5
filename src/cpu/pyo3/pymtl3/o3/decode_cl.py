@@ -1597,36 +1597,28 @@ class DecodeCL(Component):
                     )
                     return True
 
-            # Case 3: BTB miss (Spec Section 3.3 Case 3)
-            # Instruction IS a direct CONDITIONAL branch but FTQ said
-            # non-branch → BTB missed it. PlaceholderOnly — no pipeline
-            # redirect (the branch executes and the mispredict is detected at
-            # IEW/commit; the placeholder gives it a hist entry so the BTB +
-            # gshare are trained). Checked AFTER Case 2 so uncond branches
-            # (which must redirect) are not misrouted here.
-            if (
-                branch_flags.isDirectControl
-                and not ftq_is_branch
-                and not inst.fd_inst_pred_taken
-            ):
-                actual_target = _compute_branch_target(
-                    inst, branch_flags, machInst
-                )
-                # Use fallthrough PC as corrected_pc (no redirect at decode)
-                corrected_pc = (inst.fd_inst_pc + inst.fd_inst_size) & (
-                    (1 << 64) - 1
-                )
-                _initiate_decode_squash(
-                    inst,
-                    tid,
-                    corrected_pc,
-                    squash_req,
-                    bpu_req,
-                    is_branch_mispredict=False,
-                    is_btb_miss=True,
-                    btb_miss_target=actual_target,
-                )
-                return True
+            # Case 3: BTB miss (Spec Section 3.3 Case 3) — DEFERRED TO RESOLVE.
+            # ADR-0015 Decision §1 (Status Active): the conditional BTB-miss
+            # placeholder is "deferred from decode to resolve-time — or
+            # dropped." The decode-time type=2 placeholder allocation was
+            # NEVER fully removed — this block was the residual.  Per ADR-0023,
+            # a BTB-missed conditional shares the lead row (the current BB's
+            # hist row, inherited through the FTQ bb_idx) and allocates NO
+            # decode-time row.  Its taken-ness is detected at IEW/commit and
+            # the resolve-time type=1 corrective owns the promotion (new
+            # self-row + BTB alloc + train at the lead GHR+pred).
+            #
+            # So this Case-3 block is REMOVED: a direct conditional that the
+            # FTQ did not flag (BTB miss) flows through decode as a normal
+            # instruction (no pipeline redirect, no placeholder-only squash,
+            # no dr_inst bb_idx patch).  Its ROB entry keeps the FTQ-inherited
+            # shared bb_idx.  The commit-origin type=1 (fired when the branch
+            # resolves TAKEN at IEW) implements the lifecycle promotion.
+            #
+            # Scope guard: unconditional branches are excluded by construction
+            # (they are handled by Case-2 above — the always-taken resteer).
+            # A conditional that IS predicted-taken and reaches decode is a
+            # BTB-hit FT-exit (ftq_is_branch=True), so it never enters here.
 
             return False
 
