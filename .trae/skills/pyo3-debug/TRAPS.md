@@ -524,3 +524,168 @@ Found during the BTB install->visibility fix (session_log 2026-09-06); candidate
 the four equally-dead M-form edges (`cpred.update_hist_req`, `cpred.train_req`,
 `cpred.squash_to_req`, `btb_update_req`) is deferred pending a PendingVarCheckPass
 baseline decision.
+
+### 21. Hand-rolled `git show … > file` loops inside `wsl -e bash -lc "…"` silently write ZERO-BYTE files
+
+Building a baseline copy by looping over changed paths inside a `wsl -e bash -lc "…"`
+one-liner is a trap: the nested quoting mangles `$f` / `${f#prefix}`, so `git show` is
+invoked with an empty path and the redirection creates an **empty** file. Worse, the
+obvious verification (`diff <(git show <rev>:$f) "$DEST/$rel"`) mangles the same way and
+compares **two empty streams**, reporting `OK` for every file.
+Symptom: `ImportError: cannot import name 'O3CoreBareMetalTbCL' from 'o3_testbench.…'`
+for a class that is plainly present in the file — because the file is 0 bytes.
+Fix: do the overlay from a Python helper (subprocess + explicit `len(data)` check +
+byte compare against `git show` output written to a temp file), and always assert
+`wc -c > 0`. Reusable helpers: `src/cpu/pyo3/sa-revert-group.py` (group setter,
+byte-verified, rejects zero-length). Found 2026-09-11 while building the
+`sa-vand-base-pymtl3` A/B baseline.
+
+### 22. Perf-regression attribution: byte-exact baselines, ONE injection state, and never equate squash count with cycle cost
+
+Four independent lessons from the `rv64ui-v-and` attribution (2026-09-11,
+`docs/superpowers/plans/2026-09-11-plan-set-vand-perf.md`):
+
+1. **A hand-reverted "pre" copy is not a baseline.** Such a copy accumulates drift
+   (hand-rebuilt files after a diagnostic-strip accident, leftover diagnostics). One such
+   copy measured 45451 (= 2.28x canonical) and produced a whole session's false conclusion
+   that "the regression is not in this commit". The true baseline was 19901 = 1.0x. Only a
+   **byte-identical reconstruction** of the commit (revert exactly `git diff <rev> HEAD`,
+   then `cmp` every file against `git show <rev>:<path>`) is a trustworthy reference.
+2. **Injected diagnostics perturb the cycle count.** Adding an env-gated diagnostic (even
+   default-OFF) to a *scheduled* CL module changes the deterministic schedule — measured
+   +3 cycles on the baseline and +23 on HEAD here. **All arms of an A/B sweep must be
+   measured in ONE injection state**, or the deltas are noise.
+3. **Cycle count does NOT track squash count.** An arm with **1648** squashes ran *faster*
+   (42991) than one with **949** (47772). Attribute CPI directly (NOCOMMIT fraction,
+   non-squash cycle count) — never size a regression as `squashes × cycles-per-squash`;
+   that arithmetic was published once and was self-refuting (942 x 51.9 = 48900 > 47795).
+4. **A coarse squash-source flag lies.** `dec_bpu_squash` also fires on commit/resolve cpred
+   corrections, so attributing by flag produced "942 decode-origin squashes" where direct
+   instrumentation of the firing site gave **27**. Instrument the site, not the flag.
+
+Corollary for coupled regressions: if `revert group X` recovers only ~10 % while
+`revert everything` recovers 100 %, the effect is coupled — switch from backward
+elimination to a **forward cumulative bisect from the exact baseline** and look for
+non-additivity (`base+G4` alone = 83 % of the gap *and* `base+{G1,G2}` alone = 90 %,
+while `base+{G1,G2,G4}` ≈ the latter) to identify substitute levers.
+
+### 23. A predictor can be trained perfectly and still predict nothing — check TRAIN-INDEX vs READ-INDEX
+
+The trap: a regression looks like "the branch was never installed / never trained", you check the
+install and train paths, they are all present and firing — and you conclude "the mechanism exists,
+so it must be something else". The real fault is that the **index written is not the index read**,
+so the training is a no-op.
+
+Seen on `rv64ui-v-and` / `460efd022e` (2026-09-11): the direction predictor's counter was
+saturated to fully-taken **at index 3299** while **all 572** predict-time lookups of the same
+branch read **index 2144 with counter 0**. Globally: 91 distinct `(pc, idx)` trained vs 498 read,
+**overlap 1**; **2/922 (0.2 %)** of trains landed on any later-read `(pc, idx)`; **99.8 %** of
+lookups (15234/15267) read counter 0. ⇒ the predictor had effectively no direction state at all.
+
+Rules that follow:
+
+1. **Measure the pair, not each side.** Log the lookup `(pc, ghr, idx, counter, taken)` AND the
+   train `(pc, bb_idx, ghr, idx, counter_before, taken)`, then compute the **overlap of the
+   trained vs read index sets**. "Train count > 0" proves nothing.
+2. **A lookup is only reachable on a BTB hit** — so a lookup count *is* a BTB-hit count. If a
+   branch is looked up, the install already landed; stop hunting for a missing install.
+3. **When `gshare`-style GHR indexing is involved, audit the TWO GHR representations**: the
+   running register used to *read* (`_state_ghr`, advanced speculatively once per predicted
+   branch) and the checkpoint chain used to *write* (stored at lookup). They must be
+   bit-identical; nothing in the code enforces it. An ADR's "consumer audit" that only checks
+   the readers of a checkpoint has **not** checked this pair.
+   **CONFIRMED CAUSE (2026-09-11, `rv64ui-v-and` 2.40×):** the checkpoint payload was changed from
+   the read value (`ghr = _state_ghr[tid]`) to a derived one
+   (`ghr = (_state_ghr[tid] << 1) | (counters[idx] >= 2)`).
+   **Measured decomposition — do not generalize the wrong half:**
+   - *conditional*: the stored bit and `pred_taken` are the **same variable**
+     (`pred_taken = cond_taken`, `bpred_unit_cl.py:1104`) → **1709/1709 agree**. The conditional
+     store is NOT the bug.
+   - *unconditional* (jal/jalr/ret): `pred_taken` is forced `True` (`:1101-1102`) while the store
+     still appends the *conditional* counter's opinion — a counter indexed at the uncond branch's
+     own PC, which **never trains** (an uncond branch never mispredicts), so it is permanently 0.
+     → **13555/13555 disagree = 88.8 % of all predictions**: the row gets bit 0 while the register
+     shifts in 1.
+   Net: the checkpoint a branch will TRAIN with equals the GHR it READ with in only **10.2 %** of
+   predictions (1559/15264; 3.5 % for conditionals). Because `_do_train` writes the checkpoint value
+   back into `_next_ghr` before replaying, the offset is re-injected on every squash — the register
+   becomes a **fixed point** that never advances (`read == (train << 1) | 1`, constant in 512/572
+   predictions of the hot branch).
+   **Spec anchor (`BPredUnit_Block_Spec.md` §3.3 `predict()`) — the spec has ONE direction bit.**
+   Phase 1: `uncond ← (branch_type is unconditional); if uncond: condPred ← true; predTaken ←
+   condPred`; Phase 3: `cPred.updateHistories(tid, pc, uncond, predTaken, target, condHistIdx)`.
+   Both the GHR shift *and* the checkpoint must consume that same post-override bit. A consumer that
+   instead re-reads `counters[idx]` has forked it — that is this bug.
+   **Do NOT "fix" it by excluding unconditional branches from the GHR.** ADR-0013's Revision
+   (2026-09-05) makes *all-branch GHR over BTB-visible branches* the **policy of record** ("visible
+   branches — taken or not-taken — shift their direction bit"; the operative invariant is that
+   **BTB-invisible** branches must not shift). An uncond BTB hit is visible and taken ⇒ it shifts a
+   **1** under both the original taken-only decision and the revision. Narrowing the policy to
+   conditional-only is an **ADR-level change** requiring a superseding ADR + a §3.3 spec edit, and it
+   moves every conditional index — re-measure as a whole, never assume it is better.
+   **Role assignment — settle this before blaming the row index.** The row a branch trains with is
+   **not** the one it just allocated; it is its **own BB's** row, allocated by the **previous ending
+   branch** (`bpred_unit_cl.py:1292` returns the hist tail as `bpu_predict_bb_idx`; the new
+   checkpoint rides on the `prealloc_target` row for the *next* BB, `:1299-1322`). So "the train
+   reads a checkpoint another branch wrote" is **correct ADR-0023 design**, not the bug — measured
+   512/512 trains on the hot branch used the row written by the immediately preceding branch.
+   **Fingerprint of the closed loop.** When the stored bit comes from the *counter table* while the
+   register is advanced by `pred_taken`, the train index sits one bit off the read index; the
+   counter at the read index is therefore never trained, stays 0, and `counters[idx] >= 2` keeps
+   answering not-taken — so the next store appends 0 again. Measured: **15266/15267 rows stored bit
+   0** and 79.4 % of adjacent pairs disagreed by exactly that bit. A near-constant stored bit is the
+   signature: the counter is reading its own untrained state, not the branch's history.
+   **Dominant reason comes first:** 88.8 % of the predictions are **unconditional** branches, and
+   those always store 0 — so a "stored bit is nearly always 0" reading is explained by branch
+   composition alone, and must be split by class before any conclusion is drawn.
+   **Recipe for the split:** instrument the *prediction* site and log per branch
+   `{pc, is_uncond, counter_bit, pred_taken, target_provider, ghr, own_checkpoint_idx,
+   own_checkpoint_ghr, own_checkpoint_ghr == ghr}`. The last field is the invariant that matters
+   ("the row I will train with carries the GHR I am reading with") and it needs no timing inference.
+   **Diagnostic recipe:** log at BOTH ends — at the checkpoint alloc, record `{slot: value}`; at the
+   train, compare the read-back against the recorded value. If they match, the *value* is wrong (a
+   source/writer bug); if they differ, the slot was recycled (a lifetime bug). Here 720/720 matched,
+   which is what ruled out recycling in one run. Note the checkpoint index is a **direct storage
+   slot**, not a linked-list position (`StorageManager.get_by_index` → `_state_data[idx]`), so
+   lifetime bugs are plausible in principle and must be tested, not assumed.
+   **Fix direction:** one direction bit, one chain — the checkpoint payload and the register advance
+   must be produced by the same event with the same bit.
+4. **Verify the PC key separately.** Here it was *not* the bug — both sides used `_last2byte_key`
+   (confirmed numerically: `(lookup_pc>>shift) & 0xFFF == (train_pc>>shift) & 0xFFF`). Do this
+   check first; it is cheap and it eliminates a tempting wrong answer.
+
+Tooling: `src/cpu/pyo3/sa-vand-lookup-probe.py` (idempotent inject / `--strip`) and
+`sa-vand-lookup-analyze.py` (overlap report); `sa-vand-slot-trace.py` (records `{slot: value}` at
+alloc and diffs it at train — the more decisive of the two). All are gshare-specific in their
+anchors but the pattern — log both ends of a table access and diff the key sets — is the general
+lesson.
+
+### 24. Windows-side tooling silently rewrites the WSL source tree with CRLF — the diff explodes
+
+**Symptom.** `diff -u pymtl3/o3/gshare_cl.py sa-<problem>-pymtl3/o3/gshare_cl.py` prints the
+**entire file** as removed and re-added (`-line` / `+line` pairs that look identical), and the
+`git diff HEAD` review surface for the merge becomes unusable. A change that touched 4 lines appears
+to touch 2 200.
+
+**Cause.** A file in the WSL tree was written by a Windows-side writer — PowerShell
+`Set-Content`/`Out-File`, a Windows `python.exe`, or any editor that defaults to CRLF. The
+canonical tree is pure LF, so every line now differs by one invisible byte.
+
+**Diagnose in one command** (WSL python, no heredoc):
+`python3 -c 'd=open("PATH","rb").read(); print(d.count(b"\r\n"), d.count(b"\n"))'` — equal
+non-zero counts on BOTH = CRLF contamination.
+
+**Rules.**
+1. **All execution goes through the host-appropriate path** — on a Windows host that means
+   `wsl -e bash -lc "…"` for every command; a Windows-side shell is also what produces the
+   zero-byte/heredoc failure of TRAPS #21. See `IMPORTANT.md` → "Execution environment".
+2. **Write files with the file-editing tool on the `Z:\home\cp\gem5\…` path** (it writes LF and is
+   the same file WSL sees); if you must generate a file from inside WSL, use a WSL python script
+   and then verify the byte content.
+3. **Verify before reporting / merging:** CRLF count 0 on every touched file, and
+   `diff --strip-trailing-cr` for the semantic change set. `diff --strip-trailing-cr -u A B | grep '^[+-]'`
+   is the review surface when line endings are suspect.
+4. **Normalize (mechanical, no semantic change)** with a WSL one-liner before merging:
+   `python3 -c 'import sys;p=sys.argv[1];d=open(p,"rb").read().replace(b"\r\n",b"\n");open(p,"wb").write(d)' <file>`
+5. The main agent owns the merge, so contamination found at review time is **not** a reason to
+   re-do the implementation — normalize, re-diff, then merge the semantic hunks only.

@@ -616,6 +616,12 @@ class BPredUnitCL(Component):
         s.cpred_chkpt_alloc_ghr = CallerIfcCL(Type=None)
         s.cpred_chkpt_alloc_ghr //= s.cpred.chkpt_alloc_ghr
 
+        # Plan-set S8 round-2 ROUTE 1 heal: write the resolved post-E GHR into an
+        # EXISTING (inherited) checkpoint slot — reused, never a fresh alloc, so the
+        # checkpoint pool cannot leak.
+        s.cpred_chkpt_write_entry = CallerIfcCL(Type=None)
+        s.cpred_chkpt_write_entry //= s.cpred.chkpt_write_entry
+
         s.ipred_lookup_req = CallerIfcCL(Type=IPredLookupReq)
         s.ipred_lookup_req //= s.ipred.lookup_req
 
@@ -1022,6 +1028,7 @@ class BPredUnitCL(Component):
             cPred_lookup_req_valid=True,
             cPred_lookup_pc=_last2byte_key(pc, btb_inst_size),
             cPred_lookup_tid=tid,
+            cPred_lookup_uncond=is_uncond,
         )
         cpred_resp = s.cpred_lookup_req(cpred_req)
         cond_taken = cpred_resp.cPred_lookup_taken
@@ -1274,6 +1281,32 @@ class BPredUnitCL(Component):
             # allocation follows (R_{n+1}); the two-alloc form below is
             # reserved for genuine COLD START only (the anchor row).
             _cur_entry["prealloc_target"] = False
+            # Plan-set S8 round-2 ROUTE 1 (hypothesis B, 84% of cond eq=0): heal a
+            # STALE inherited condBbIdx.  The inherited checkpoint's GHR is one
+            # advance behind the GHR this branch actually reads with
+            # (ghr == (ckghr<<1)|1).  ADR-0042 invariant: "the checkpoint a branch
+            # inherits must equal the GHR it reads with" — so write the resolved
+            # post-E GHR (the live register) INTO the inherited slot, REUSING it.
+            # REUSE (not a fresh alloc) is mandatory: the inherited slot is still
+            # referenced by this row, so allocating a new one would orphan the old
+            # and drain the checkpoint pool -> later alloc raises -> pipeline
+            # stalls.  The write is buffered by StorageManager's write_entry callee
+            # and committed in its @update_ff (pymtl3-modeling: no submodule-state
+            # write from this @update_once).  Same-cycle readers see the pre-write
+            # value; the train that later consumes this slot runs after the commit.
+            _vand_s8_ck = _cur_entry.get("condBbIdx", -1)
+            if (
+                _vand_s8_ck >= 0
+                and s.cpred_chkpt_ghr(tid, _vand_s8_ck) != s.cpred_curr_ghr(tid)
+            ):
+                try:
+                    s.cpred_chkpt_write_entry(
+                        tid, _vand_s8_ck, s.cpred_curr_ghr(tid)
+                    )
+                except RuntimeError:
+                    # Pool/entry-buffer exhausted: keep the stale slot rather than
+                    # crash the run.
+                    pass
             _cur_entry.update(
                 {
                     "type": (
@@ -1517,6 +1550,7 @@ class BPredUnitCL(Component):
                 cPred_train_target=entry["target"],
                 cPred_train_update_ghr=not entry["mispredict"],
                 cPred_train_no_lookup=_commit_no_lookup,
+                cPred_train_uncond=entry["uncond"],
             )
         )
 
@@ -1941,6 +1975,7 @@ class BPredUnitCL(Component):
                     cPred_train_restore_ghr=_restore_ghr,
                     cPred_train_target=req.bpu_squash_target,
                     cPred_train_no_lookup=_cpred_no_lookup,
+                    cPred_train_uncond=entry["uncond"],
                 )
             )
 

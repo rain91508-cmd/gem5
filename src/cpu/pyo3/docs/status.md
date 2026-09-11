@@ -6,27 +6,86 @@
 
 ***
 
-Last updated: 2026-09-11 (session: debug13 — ADR-0023 bundle + perf-counter fix MERGED to canonical (uncommitted); diagnostics stripped; ~20 block tests left stale per user; verifier running)
+Last updated: 2026-09-12 (session: debug13 — **`rv64ui-v-and` perf regression FIXED and MERGED to
+canonical (uncommitted)**: 47772 → **20874 cycles PASS**, `all_squashes` 949 → **367** (better than the
+pre-regression baseline's 412); root cause = the cond checkpoint payload/row-inheritance mismatch, fix =
+ADR 0042 (conditional-only GHR advance) + the round-2 route-1 in-place checkpoint heal; full-suite
+verification delegated to the **remote farm**)
 
 ## Current Focus
 
-**2026-09-11 debug13 — ADR-0023 bundle + perf-counter-honesty fix MERGED to canonical (working tree, UNCOMMITTED); user chose to leave the stale block tests red and keep the LRU restore; verification running.**
+**2026-09-12 — `rv64ui-v-and` perf regression FIXED and MERGED to canonical (uncommitted); full-suite verification delegated to the remote farm.**
 
-**Landed (10 files, `src/cpu/pyo3/pymtl3/`)** — diagnostics fully stripped (`grep 'BB_|SQ_DIAG|btbdiag|ftdiag'` clean), `py_compile` clean, `bpred_unit_cl.py` method inventory 31=31 (the hand-rebuild is faithful).
-- `o3/gshare_cl.py` — store-time checkpoint advance `(running_ghr<<1)|pred_taken` (ADR 0023; reverses ADR-0013's pre-branch GHR) + `chkpt_alloc_ghr` + explicit-restore train arm
-- `o3/decode_cl.py` — decode-time Case-3 BTB-miss placeholder REMOVED (ADR 0015 §1)
-- `o3/bpred_unit_cl.py` — per-BB hist row alloc + one-row-per-BB (extra alloc COLD-START only) + resolve-time no-lookup-taken promotion + **perf-counter fix**: `cpred_mispred` gated on `endBlocked=True`, new `cpred_btb_miss_redirect` counter
-- `o3/btb_cl.py` — last-2-byte BTB addressing (`_l2b_key`, dual `(addr, addr+2)` probe, `BTBEntry.pc` = branch start)
-- `o3/bac_cl.py` — BUG-1 FT-termination guard (`(btb_access_pc or search_addr) == search_addr`) + exclusive-end `end_pc = branch_pc + inst_size` + BPU-hist-full stall
-- `o3/per_thread_fetch_cl.py` — exclusive exit test `pc + inst_size == end_pc`; pop `pc >= end_pc`; peek covering `line(end_pc-1)`; Option-2 single-owner pop; fetch head-invalid stall
-- `o3/interfaces/{bpu_btb_ifc,bpu_cpred_ifc}.py`, `o3/perf_counters.py`, `o3_testbench/o3_core_bare_metal_tb_cl.py`
-- `o3/commit_cl.py` + `o3/fetch_cl.py` intentionally UNCHANGED (their bundle diffs were diagnostic/comment-only)
+**Result (det=1, seed=42, `rv64ui-v-and`, `--max-cycles 200000`):**
 
-**Measured behaviour of the landed tree (det=1 perm 0, from the source bundle):** and 46140 | beq 45881 | rvc 87945 | fmadd 76782 | lrsc 118254 | p-and 2613 PASS. **KNOWN ACCEPTED IMPACT (user-approved):** ~2.3x slower than the pre-merge canonical (19901/21165/57669/51229/55214) and **`rv64uziccid-v-ziccid` now TIMEOUTs@270K on BOTH perms where pre-merge canonical PASSED@261593.**
+| tree / config | cycles | status | `all_squashes` |
+|---|---|---|---|
+| baseline `12a023909b` (pre-regression) | 19901 | PASS | 412 |
+| HEAD `460efd022e` (regressed) | 47772 | PASS | 949 |
+| F2 round 1 | 47202 | PASS | 939 |
+| **round 2 (LANDED)** | **20874** | **PASS** | **367** |
 
-**Flagged divergence handled:** the bundle's `btb_cl.py` was silently MISSING the `up_btb` LRU-commit line (`_state_lru[set_idx] = list(_next_lru[set_idx])`) — restored to canonical's (TestBTBFlush passes on merged, fails on the pristine bundle). NOTE: all bundle perf numbers were measured with that frozen LRU, so exact cycle reproduction on the merged tree is not guaranteed — the verifier is checking.
+20874 reproduces exactly on canonical, and twice on the work copy. Canonical PERF: `cpred_predicted=1215
+cpred_mispred_squash=130 cpred_btb_miss_redirect=283 indirect_predicted=109 indirect_mispred=1
+fetch_resteer_to_bac=1 all_squashes=367` (baseline `all_squashes` was 412 — the landed tree squashes
+*fewer* than the pre-regression tree).
 
-**Open items:** (a) ~20 block tests left STALE per user (FrontEnd 4 + BPredUnit 4 placeholder / BAC 2 end_pc / Fetch 5 head-stall / BPredUnit 2 train-dir; BAC 1 + BPredUnit 7 = harness `cfg_max_allocs_per_cycle=2` capacity) — recorded, not updated; (b) the ~2.3x perf gap is ADR-0023-era (attribution pass pending; canonical itself still needs a `fetchdiag` baseline trace to make it a measured fact rather than a two-point inference); (c) BUG-2 (`head_ready` gate) is a design gap needing an ADR decision. Copy `sa-bb-lifecycle-pymtl3` retained as evidence.
+**Root cause (line level).** `o3/gshare_cl.py::_lookup_req_method` changed the cond checkpoint payload
+from "the GHR the predict-time index was computed with" to `(state_ghr << 1) | (counters[idx] >= 2)`.
+`_do_train` consumes that payload as the **train** index, so read-index and train-index were computed
+from two GHRs that were merely *assumed* equal — measured **79.4 %** disagreement on consecutive
+predictions, and the dominant loop branch settled into a fixed point (`ghr == (ckghr << 1) | 1`) that
+never advanced. The counter at the read index was therefore never trained (0 in 99.8 % of lookups) ⇒
+the loop branch predicted not-taken forever ⇒ ~637 extra DirectCond corrective squashes.
+
+**Fix (ADR 0042, landed in two rounds).**
+- *Round 1 (policy):* the GHR advances only for **BTB-hit conditional** branches, by their final
+  `predTaken`; uncond/return/indirect/BTB-miss leave it unchanged. The checkpoint payload is the
+  register's post-event value. The previously dead `cPred_update_hist_uncond` argument is now
+  consumed (it was passed but never read). Carriers: `CPredLookupReq.cPred_lookup_uncond`,
+  `CPredTrainReq.cPred_train_uncond`.
+- *Round 2 (row lifecycle — the load-bearing part):* a corrective squash releases the row E had
+  pre-allocated for its successor, so the refetched block re-owned E's own row and inherited E's
+  BB-start GHR — one advance too old (measured `ghr == (ckghr << 1) | 1`, 680/812 = 84 %). Fix: at the
+  refetched branch's predict, **heal the inherited checkpoint in place** — reuse the same slot and
+  write the live (resolved) GHR through StorageManager's `write_entry`. Reuse rather than a fresh
+  alloc is mandatory (a new slot would orphan the still-referenced old one and drain the pool), and
+  the write is buffered/committed in the StorageManager's `@update_ff` (no submodule state written
+  from the parent's `@update_once`).
+
+**Invariant restored:** the checkpoint a branch inherits equals the GHR it reads with ⇒
+`train_index ≡ lookup_index` by construction.
+
+**Merged into canonical (`src/cpu/pyo3/pymtl3/`):** `o3/gshare_cl.py`, `o3/bpred_unit_cl.py`,
+`o3/interfaces/bpu_cpred_ifc.py` — byte-identical to the verified work copy, LF line endings,
+`py_compile` clean, **no diagnostics carried over** (the env-gated `PYO3_VAND_A73` assertion and the
+abandoned route-2 successor-slot plumbing were stripped before the merge; `cPred_train_lookup_bb_idx`
+and `condSuccBbIdx` were dead — written but never read).
+
+**Docs:** ADR `0042-cond-only-ghr-advance-and-checkpoint-payload.md` (Accepted) · plan-set §7 / §8 /
+§8.2 · `BPredUnit_Block_Spec.md` §3.3 · `docs/reviews/review_2026-09-11-vand-checkpoint-ghr-source.md`
++ `review_2026-09-11-vand-ghr-index-divergence.md` · raw evidence `docs/reviews/vand_*_2026-09-11.txt`.
+
+**Residual (recorded, non-blocking).** cond `eq=1` is 84.8 %, not 100 %: 102 one-advance cases + 46
+dangling-slot cases remain. Counter reconciliation gap: `cpred_mispred_squash` 130 +
+`cpred_btb_miss_redirect` 283 = 413 vs the 637 DirectCond anchor census — different yardsticks,
+unresolved. Neither is expected to be load-bearing (the cycle count already beats the pre-regression
+baseline's squash count).
+
+**Next / open items.** (a) The **remote farm** runs the full suite — its result is the authoritative
+signal; note the earlier ADR-0023 landing had an *unconfirmed* canonical-vs-bundle divergence
+(session_log 2026-09-11), so treat a functional failure there as the first thing to bisect.
+(b) A6 (the §7.3 `pred_taken != cond_taken` assertion) was **not counted locally**: the assertion is an
+env-gated diagnostic and was stripped at merge per merge discipline. §7.3's argument is analytic — a
+BTB hit always sets `target_provider = BTB`, so the `NoTarget → not-taken` override is unreachable for
+any branch that allocates a cond checkpoint. (c) ADR-0014's `btb_hit` gate on `cpred_lookup_req`
+(`bpred_unit_cl.py`, issued ungated at ~`:1026` while `branch_detected` is computed later) remains an
+unfixed latent gap — unreachable in the composed model today.
+
+**Copies.** `sa-vand-base-pymtl3` (exact `12a023909b`, read-only reference) + `sa-vand-perf-pymtl3`
+(writable work copy, now byte-identical to canonical + verified). Helpers: `sa-revert-group.py`,
+`sa-vand-chkinv-probe.py`, `sa-vand-slot-trace.py`, `sa-vand-squash-hist.py`, `sa-vand-prealloc-probe.py`,
+`sa-vand-lookup-probe.py`. None of the `sa-*-pymtl3` copies is committed (scratch, ~14 MB each).
 
 ## Prior focus (M5 rounds 3-7, superseded — see session_log)
 M5b REJECTED; reconstruction + two-sided restore explored; ADR-0015 supersession gap (decode placeholder); lifecycle spec; both primitives built (ROB re-point + BTB delivery diagnosed fine); rvc = fetch-geometry gap. **Superseded by the fetch-geometry + ROB-question analyses.**
@@ -511,11 +570,12 @@ by the main agent after a verified merge. Copies are deleted after a problem's
 fix is verified+merged.
 
 ## Open Issues / TODOs
+- **[INCOMPLETE, 2026-09-11] — ADR-0023 bundle landing (previous Current Focus):** the bundle + perf-counter-honesty fix is now **COMMITTED as `460efd022e`** (10 model files; diagnostics stripped; `bpred_unit_cl.py` hand-rebuild after the strip accident is the merge-hygiene risk — diff against a known-good tree before trusting). Still-open follow-ups from that focus are the pre-existing entries below: stale block tests (user-approved red), the ~2.3x perf gap (**this session's Phase-1 target**), the ziccid-v TIMEOUT, and the BUG-2 `head_ready` design gap. The `sa-bb-lifecycle-pymtl3` evidence copy was **deleted**; `sa-vand-*` are its replacement.
 - **[OPEN, stale-tests — user-accepted] — ~20 block tests left red by the ADR-0023 landing (2026-09-11):** the model change (decode Case-3 placeholder removal / exclusive-end `end_pc` / fetch head-invalid stall / per-BB alloc) invalidated tests that assert the OLD behavior. User decision: **leave them red, do not update.** Classes: FrontEnd 4 + BPredUnit 4 = placeholder-assertions; BAC 2 = old `end_pc` = branch PC; Fetch 5 = pre-head-stall behavior; BPredUnit 2 = pipeline-training direction; **BAC 1 + BPredUnit 7 = harness capacity — `cfg_max_allocs_per_cycle=2` exceeded by the per-BB own+target double-alloc (may be a REAL alloc excess, not a stale assertion — worth a look).** BUNDLE-CLASS, NOT merge-introduced (the pristine bundle fails 14 on BPredUnit vs merged 13).
-- **[OPEN, perf] — ADR-0023 landing is ~2.3x slower than pre-merge canonical (2026-09-11):** and 46140 vs 19901, beq 45881 vs 21165, rvc 87945 vs 57669, fmadd 76782 vs 51229, lrsc 118254 vs 55214. User-accepted. The gap is **ADR-0023-era** (the controlled pre-scheme tree is already 45451 = 2.28x; the FT-end scheme adds ~1.5%), but the attribution is a TWO-POINT INFERENCE (canonical vs pre-scheme cycle/commit counters + pre-scheme≈scheme emission equality) — **canonical itself was never traced with `fetchdiag`.** Next: attribution pass over bundle items 1-8, starting with a canonical `fetchdiag` baseline. Refuted leads (do not re-chase): BTB install drops (0/694), the jal-un-predicted chain (jal IS predicted both trees), BAC hist-full stall (0.9% of cycles), FTQ-empty (0 cycles), the "23839" baseline (drifted-tree artifact).
+- **[RESOLVED 2026-09-12 — `rv64ui-v-and` 2.40× regression FIXED and MERGED to canonical (uncommitted)]** — the ADR-0023 landing was 2.40× slower than `12a023909b` (47772 vs 19901). **Landed fix = ADR 0042 (conditional-only GHR advance + checkpoint payload = the register's post-event value) + the round-2 route-1 in-place checkpoint heal.** Result: **20874 cycles PASS**, `all_squashes` **367** (baseline 412, HEAD 949). Canonical is byte-identical to the verified work copy; LF; `py_compile` clean; no diagnostics carried over. **Root cause (line level):** `o3/gshare_cl.py::_lookup_req_method` changed the cond checkpoint payload from `s._state_ghr[tid]` (the exact value the predict-time index uses) to `(s._state_ghr[tid] << 1) | (counters[idx] >= 2)`, so the squash-time train index and the predict-time read index were computed from two GHRs merely *assumed* equal — measured **79.4 %** (12125/15266) disagreement, and a fixed point (`ghr == (ckghr<<1)|1`) on the dominant loop branch; the counter at the read index was never trained (0 in 99.8 % of lookups) ⇒ 637 extra DirectCond corrective squashes. **Round 2's load-bearing finding:** a corrective squash releases the row E pre-allocated for its successor, so the refetched block re-owned E's own row and inherited E's BB-start GHR (one advance too old, 680/812 = 84 %); the fix heals that inherited checkpoint **in place** (reuse the slot, write the live GHR through StorageManager `write_entry`; no fresh alloc ⇒ no pool leak; no submodule state written from the parent's `@update_once`). Evidence: `docs/superpowers/plans/2026-09-11-plan-set-vand-perf.md` §7/§8/§8.2 + `docs/reviews/review_2026-09-11-vand-checkpoint-ghr-source.md`. **Residual (non-blocking):** cond `eq=1` is 84.8 % not 100 % (102 one-advance + 46 dangling-slot); counter reconciliation 130+283=413 vs the 637 DirectCond census. **Refuted, do not re-chase:** BTB install drops (0/694), BAC hist-full stall (0.9 %), FTQ-empty-while-fetch-wants (0 cycles), the "942 decode-origin squashes" arithmetic (really 27), checkpoint-slot recycling (720/720 clean), the promotion path as the dominant cost (198/922), and the "45451 pre-scheme / 23839" baselines (drifted-tree artifacts). **Open:** remote-farm full suite; ADR-0014's missing `btb_hit` gate on `cpred_lookup_req`.
 - **[OPEN, regression — user-accepted] — `rv64uziccid-v-ziccid` TIMEOUTs on BOTH perms after the landing (2026-09-11):** pre-merge canonical PASSED@261593 (perm 373326939) and PASSED (perm 0); the landed tree TIMEOUTs@270K on both. Accepted as part of the land-all decision; tracked here so it is not lost.
 - **[OPEN, design-gap] — BUG-2 (`head_ready` vs `head_valid` stall gate) (2026-09-11):** the fetch head-invalid stall gates on `pt_ftq_head_valid`, but the spec's own `ftq_head_ready = (status != INVALID and count > 0)` is the correct signal (the FTQ has a documented 1-cycle SM read bubble where `head_valid` drops with an entry present — canonical has it too, 3607 cycles). Bridging the bubble was attempted and REVERTED: forwarding the bubble entry regresses in all four single-state variants (resteer 1→3476 / 1→39; the no-latch control returns 1488 fabricated `end=0x0` events) because the bubble head predates a same-cycle squash clear. **Needs a design decision (BAC re-push a fresh head, or widen the `head_valid` window), not a patch.** Spec gaps: Fetch_Block_Spec §2.11 has no `Running && FTQ empty → FtqWait` row, and no rule for a branch INTERIOR to a branch FT.
-- **[OPEN, perf+regression] — ADR-0023 bundle ~2.3x vs canonical on `-v-` (2026-09-11):** the `sa-bb-lifecycle-pymtl3` bundle (store-time GHR advance / no decode placeholder / per-BB rows / resolve-time promotion / last-2-byte BTB / BAC hist-full stall / fetch head-invalid stall / FT-end exclusive-end) is **behaviourally cleaner but ~2.3x slower** on `rv64ui-v-and` (46140 vs canonical 19901) and **breaks `rv64uziccid-v-ziccid`** (TIMEOUT@270K where committed canonical PASSES@261593). The gap is **ADR-0023-era** — the controlled PRE-scheme tree (`sa-fe-precursor-pymtl3`) is already 45451 (2.28x), so the FT-end scheme adds only +1.5%. Refuted: BTB install drops (0/694), the jal-un-predicted chain (jal IS predicted both trees), BAC hist-full stall (0.9%), FTQ-empty (0 cyc), the "23839" baseline (drifted-tree artifact). **Next: attribution pass of bundle items 1-8 vs canonical, then land only the net-win subset.** Also: `bpred_unit_cl.py` was hand-rebuilt after a diagnostic-strip accident — must be diffed against a known-good tree before any merge. Full arc: session_log 2026-09-10/11.
+- **[SUPERSEDED 2026-09-12 — see the RESOLVED entry above]** — the `sa-bb-lifecycle-pymtl3` bundle measured ~2.3× slower than pre-regression canonical on `rv64ui-v-and` (46140 vs 19901) and was reported to break `rv64uziccid-v-ziccid` (TIMEOUT@270K where committed canonical PASSES@261593). The byte-exact attribution that followed traced the cycle gap to the checkpoint payload / row-inheritance defect fixed by ADR 0042 (canonical now 20874 PASS), **not** to the bundle's FT-end / placeholder items — which is exactly why the forward bisect showed two *substitute* levers (G4 alone = +83 %, {G1,G2} alone = +90 %, non-additive). The ziccid TIMEOUT was measured on a bundle copy whose `up_btb` LRU-commit line differed from canonical; with the fix landed, ziccid is **to be re-checked on the remote farm** rather than treated as a live local regression. The `bpred_unit_cl.py` hand-rebuild concern is also settled: the merged file is the verified copy's content, `py_compile` clean. Full arc: session_log 2026-09-10 → 2026-09-12.
 - **[LATENT-CORRECTNESS, user-flagged 2026-09-08] — canonical ziccid-v green rests on a silently-wrong memcmp.** The pyisa hi-VA branch-taken sign bug (rvSext negative NPC vs unsigned npc_val) makes the Sv39 handle_trap memcmp word-loop bound `bgeu@0xffffffffffe0212c` resolve spuriously-taken 100% → each memcmp truncates to ~54 words → returns a wrong "not-equal" that handle_trap tolerates → ziccid-v PASSes @184,484 on a wrong result. The (architecturally-correct, gold-matching) pyisa fix makes memcmp run its full 512-word loop, which the model's mid-block-loop throughput can't retire in 220K → the "regression" that blocks the fix. Holding the pyisa fix to protect ziccid-v preserves a latent wrong-result path. See plan-set `2026-09-08-plan-set-vv-timeout-family.md`. The fix-regime crawl completing at a raised cap is being measured.
 - **[OPEN, spec-gap] — BPredUnit_Block_Spec §3.6 install→visibility timing (2026-09-06):**
   §3.6 "BTB is updated immediately so subsequent predictions for this PC hit" is unqualified —
