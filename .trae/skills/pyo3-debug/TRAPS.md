@@ -689,3 +689,31 @@ non-zero counts on BOTH = CRLF contamination.
    `python3 -c 'import sys;p=sys.argv[1];d=open(p,"rb").read().replace(b"\r\n",b"\n");open(p,"wb").write(d)' <file>`
 5. The main agent owns the merge, so contamination found at review time is **not** a reason to
    re-do the implementation — normalize, re-diff, then merge the semantic hunks only.
+
+## Trap #25 — A "read-only" probe can change behaviour on a DIFFERENT tree
+
+**Symptom.** You run an env-gated logging probe (prints / appends to a file, touches no model
+state) on tree A and confirm it is neutral (identical cycles and counters with and without it).
+You then run the *same* probe on tree B and the numbers move — sometimes a lot. Because the
+probe "only logs", you assume tree B's numbers are real and attribute the difference to the model.
+
+**Measured instance (2026-09-12, `rv64ui-v-and`).** The squash-census probe
+`sa-vand-squash-hist.py` is *exactly* neutral on the ADR-0042 fixed tree — 20874 cycles / 367
+squashes both with and without it. On the pre-regression baseline `12a023909b` the same probe
+gives **19825 / 334** while the clean tree gives **19901 / 412** — a −0.4 % cycle and **−19 %
+squash** shift, and it reproduces deterministically. It is *not* a `__pycache__` artifact: the
+contaminated run reproduces identically after `find <copy> -name __pycache__ -prune -exec rm -rf`.
+
+**Rules.**
+1. **Probe neutrality is a property of (probe × tree), not of the probe.** Re-verify it on every
+   tree you compare — run clean, run instrumented, diff cycles *and* the counters you plan to
+   quote. A probe validated on the tree you are fixing says nothing about the baseline.
+2. **Never quote a composition/census from a tree where neutrality was not verified.** Either
+   re-derive it with a probe that is neutral there, or label it explicitly as indicative and say
+   which way it is skewed.
+3. If two trees disagree and one of them was only ever measured with a probe, **re-run the clean
+   measurement first** — do not start a root-cause hunt on a number the probe may have moved.
+4. Cheap discriminator: if the probe is on, does the *named counter* you trust (e.g.
+   `all_squashes`) also move? If yes, the probe perturbed behaviour, not just observation.
+
+**See** `docs/reviews/review_2026-09-12-vand-residual-squash-census.md` §5 for the full table.

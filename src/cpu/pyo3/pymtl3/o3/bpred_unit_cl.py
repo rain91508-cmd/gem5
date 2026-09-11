@@ -1867,6 +1867,29 @@ class BPredUnitCL(Component):
                         "inst_size": req.bpu_squash_inst_size,
                     }
                 )
+                # ADR-0023 point 4 (2026-09-10) — implemented 2026-09-12
+                # (review_2026-09-12-vand-promotion-restore-ghr-experiment.md
+                # §4d/§4e): a promoted COND branch is still a cond branch, so
+                # its target row R_{n+1} must carry a real checkpoint —
+                # (BB-start GHR << 1) | own_resolved.  The promotion previously
+                # created the row with condBbIdx=-1 and NO checkpoint, silently
+                # dropping what chkpt_alloc_ghr (a wired-but-never-called API)
+                # exists for.  Base term is the live register; the true
+                # predict-time read GHR does not survive to this point (§3b/§4c)
+                # and carrying it needs an interface change (plan gap, §5).
+                # Guard: a checkpoint-pool failure must not crash the squash
+                # path — fall back to the legacy condBbIdx=-1 row.
+                try:
+                    _promo_ghr = (
+                        (s.cpred_curr_ghr(tid) << 1)
+                        | (1 if req.bpu_squash_taken else 0)
+                    )
+                    _promo_slot = s.cpred_chkpt_alloc_ghr(tid, _promo_ghr)
+                    if _promo_slot is not None and _promo_slot >= 0:
+                        _promo_data["condBbIdx"] = _promo_slot
+                        _promo_data["condOwnAlloc"] = True
+                except (RuntimeError, AssertionError):
+                    pass
                 bb_idx = s.hist_insert_after(tid, s._cfg_INVALID, _promo_data)
                 entry = s.hist_get_by_index(bb_idx)
                 if entry is None or not entry["valid"]:

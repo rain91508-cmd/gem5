@@ -45,7 +45,7 @@ BPU_BLOCK = """\
                 with open("/tmp/vand_sqhist.txt", "a") as _vh_f2:
                     _vh_f2.write(
                         "BPU type=%d taken=%d pc=0x%x bb=%d "
-                        "ev=%d eu=%d et=%d ealloc=%d\\n"
+                        "ev=%d eu=%d et=%d ealloc=%d bt=%d bu=%d\\n"
                         % (
                             squash_type,
                             1 if req.bpu_squash_taken else 0,
@@ -55,6 +55,8 @@ BPU_BLOCK = """\
                             int(_vh_ent.get("uncond", 0)) if _vh_ent else -1,
                             int(_vh_ent.get("type", -1)) if _vh_ent else -1,
                             int(_vh_ent.get("condOwnAlloc", 0)) if _vh_ent else -1,
+                            int(req.bpu_squash_branch_type),
+                            1 if req.bpu_squash_is_uncond else 0,
                         )
                     )
             except Exception:

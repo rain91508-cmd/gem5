@@ -6,86 +6,48 @@
 
 ***
 
-Last updated: 2026-09-12 (session: debug13 — **`rv64ui-v-and` perf regression FIXED and MERGED to
-canonical (uncommitted)**: 47772 → **20874 cycles PASS**, `all_squashes` 949 → **367** (better than the
-pre-regression baseline's 412); root cause = the cond checkpoint payload/row-inheritance mismatch, fix =
-ADR 0042 (conditional-only GHR advance) + the round-2 route-1 in-place checkpoint heal; full-suite
-verification delegated to the **remote farm**)
+Last updated: 2026-09-12 (session: debug13-cont — **promotion R_{n+1} fix (R3D) LANDED on canonical**:
+`rv64ui-v-and` 20874 → **20339 cycles PASS**, `all_squashes` 367 → **355**; committed on top of
+`d20ec150e1`. Also: debug14 — **Phase-1 ANALYSIS of `rv64uc-v-rvc` + `rv64ui-v-sh` TIMEOUTs** on
+canonical `d20ec150e1`; two analyzers dispatched in parallel on
+`sa-rvc-v-timeout-pymtl3` / `sa-sh-v-timeout-pymtl3`; plan-set written + grill closed (option (c)),
+Phase-2 implementer dispatched — board below is debug14's live state)
 
 ## Current Focus
 
-**2026-09-12 — `rv64ui-v-and` perf regression FIXED and MERGED to canonical (uncommitted); full-suite verification delegated to the remote farm.**
+> **debug13-cont model change note (2026-09-12):** `bpred_unit_cl.py` gained the ADR-0023 §4
+> checkpoint allocation on the resolve-time promotion path (R_{n+1} = `(live GHR << 1) | actual`,
+> via the previously-dead `chkpt_alloc_ghr` API; measured 20874 → 20339, review
+> `review_2026-09-12-vand-promotion-restore-ghr-experiment.md` §4d/§4e). Regression guard updated
+> accordingly: **`rv64ui-v-and` reference is now 20339** (was 20874). Residual plan gap (§5): the
+> payload base term is the live register; the true predict-time read GHR must be carried with the
+> instruction (20874 → 19995 measured) — needs an interface ADR.
 
-**Result (det=1, seed=42, `rv64ui-v-and`, `--max-cycles 200000`):**
-
-| tree / config | cycles | status | `all_squashes` |
-|---|---|---|---|
-| baseline `12a023909b` (pre-regression) | 19901 | PASS | 412 |
-| HEAD `460efd022e` (regressed) | 47772 | PASS | 949 |
-| F2 round 1 | 47202 | PASS | 939 |
-| **round 2 (LANDED)** | **20874** | **PASS** | **367** |
-
-20874 reproduces exactly on canonical, and twice on the work copy. Canonical PERF: `cpred_predicted=1215
-cpred_mispred_squash=130 cpred_btb_miss_redirect=283 indirect_predicted=109 indirect_mispred=1
-fetch_resteer_to_bac=1 all_squashes=367` (baseline `all_squashes` was 412 — the landed tree squashes
-*fewer* than the pre-regression tree).
-
-**Root cause (line level).** `o3/gshare_cl.py::_lookup_req_method` changed the cond checkpoint payload
-from "the GHR the predict-time index was computed with" to `(state_ghr << 1) | (counters[idx] >= 2)`.
-`_do_train` consumes that payload as the **train** index, so read-index and train-index were computed
-from two GHRs that were merely *assumed* equal — measured **79.4 %** disagreement on consecutive
-predictions, and the dominant loop branch settled into a fixed point (`ghr == (ckghr << 1) | 1`) that
-never advanced. The counter at the read index was therefore never trained (0 in 99.8 % of lookups) ⇒
-the loop branch predicted not-taken forever ⇒ ~637 extra DirectCond corrective squashes.
-
-**Fix (ADR 0042, landed in two rounds).**
-- *Round 1 (policy):* the GHR advances only for **BTB-hit conditional** branches, by their final
-  `predTaken`; uncond/return/indirect/BTB-miss leave it unchanged. The checkpoint payload is the
-  register's post-event value. The previously dead `cPred_update_hist_uncond` argument is now
-  consumed (it was passed but never read). Carriers: `CPredLookupReq.cPred_lookup_uncond`,
-  `CPredTrainReq.cPred_train_uncond`.
-- *Round 2 (row lifecycle — the load-bearing part):* a corrective squash releases the row E had
-  pre-allocated for its successor, so the refetched block re-owned E's own row and inherited E's
-  BB-start GHR — one advance too old (measured `ghr == (ckghr << 1) | 1`, 680/812 = 84 %). Fix: at the
-  refetched branch's predict, **heal the inherited checkpoint in place** — reuse the same slot and
-  write the live (resolved) GHR through StorageManager's `write_entry`. Reuse rather than a fresh
-  alloc is mandatory (a new slot would orphan the still-referenced old one and drain the pool), and
-  the write is buffered/committed in the StorageManager's `@update_ff` (no submodule state written
-  from the parent's `@update_once`).
-
-**Invariant restored:** the checkpoint a branch inherits equals the GHR it reads with ⇒
-`train_index ≡ lookup_index` by construction.
-
-**Merged into canonical (`src/cpu/pyo3/pymtl3/`):** `o3/gshare_cl.py`, `o3/bpred_unit_cl.py`,
-`o3/interfaces/bpu_cpred_ifc.py` — byte-identical to the verified work copy, LF line endings,
-`py_compile` clean, **no diagnostics carried over** (the env-gated `PYO3_VAND_A73` assertion and the
-abandoned route-2 successor-slot plumbing were stripped before the merge; `cPred_train_lookup_bb_idx`
-and `condSuccBbIdx` were dead — written but never read).
-
-**Docs:** ADR `0042-cond-only-ghr-advance-and-checkpoint-payload.md` (Accepted) · plan-set §7 / §8 /
-§8.2 · `BPredUnit_Block_Spec.md` §3.3 · `docs/reviews/review_2026-09-11-vand-checkpoint-ghr-source.md`
-+ `review_2026-09-11-vand-ghr-index-divergence.md` · raw evidence `docs/reviews/vand_*_2026-09-11.txt`.
-
-**Residual (recorded, non-blocking).** cond `eq=1` is 84.8 %, not 100 %: 102 one-advance cases + 46
-dangling-slot cases remain. Counter reconciliation gap: `cpred_mispred_squash` 130 +
-`cpred_btb_miss_redirect` 283 = 413 vs the 637 DirectCond anchor census — different yardsticks,
-unresolved. Neither is expected to be load-bearing (the cycle count already beats the pre-regression
-baseline's squash count).
-
-**Next / open items.** (a) The **remote farm** runs the full suite — its result is the authoritative
-signal; note the earlier ADR-0023 landing had an *unconfirmed* canonical-vs-bundle divergence
-(session_log 2026-09-11), so treat a functional failure there as the first thing to bisect.
-(b) A6 (the §7.3 `pred_taken != cond_taken` assertion) was **not counted locally**: the assertion is an
-env-gated diagnostic and was stripped at merge per merge discipline. §7.3's argument is analytic — a
-BTB hit always sets `target_provider = BTB`, so the `NoTarget → not-taken` override is unreachable for
-any branch that allocates a cond checkpoint. (c) ADR-0014's `btb_hit` gate on `cpred_lookup_req`
-(`bpred_unit_cl.py`, issued ungated at ~`:1026` while `branch_detected` is computed later) remains an
-unfixed latent gap — unreachable in the composed model today.
-
-**Copies.** `sa-vand-base-pymtl3` (exact `12a023909b`, read-only reference) + `sa-vand-perf-pymtl3`
-(writable work copy, now byte-identical to canonical + verified). Helpers: `sa-revert-group.py`,
-`sa-vand-chkinv-probe.py`, `sa-vand-slot-trace.py`, `sa-vand-squash-hist.py`, `sa-vand-prealloc-probe.py`,
-`sa-vand-lookup-probe.py`. None of the `sa-*-pymtl3` copies is committed (scratch, ~14 MB each).
+**2026-09-12 — PHASE 2 (IMPLEMENT, authorized) `rv64uc-v-rvc` + `rv64ui-v-sh` TIMEOUT: L1 mechanism
+(c) — spec-conformant Simple-squash anchor.** Grill decision: option (c) for L1 ONLY; L2 (ADR-0022
+Part-2 latched release boundary) DEFERRED pending measurement of (c) alone. Mechanism: in BAC
+Priority-1, the Simple squash's `bpu_squash_bb_idx` carries the oldest FTQ bpu anchor
+(`ftq_get_oldest_bpu_anchor(tid)`) instead of `tick_req.bc_bb_idx[tid]` (-1 for traps), so `_do_squash`
+type-0 actually truncates/recycles younger hist rows (BAC_Block_Spec §3.5 single combined call;
+§3.4.3 `type=0 → oldest_anchor`); `-1` fallback kept when no valid anchor. OUT of scope: no type-0
+`endBlocked` promote (refuted M-B Part-1), no BAC reject-stall change, no commit-walk gate change.
+Plan-set (authorized section):
+`docs/superpowers/plans/2026-09-12-plan-set-rvc-sh-hist-pool-deadlock.md` → "GRILL DECISION".
+Implementer dispatched on shared copy `sa-rvc-v-timeout-pymtl3` (inherits round-2 `PYO3_RVC_*`
+diagnostics). Validation: rvc-v + v-sh PASS <200K (det=1 + perms/hashseed spread) + regression
+guards (ziccid-v, fmadd, uc-p-rvc, ua-v-lrsc, ui-v-and@20339, si-p-dirty, ui-v-sll, zbkx-v-xperm4)
++ BPredUnit/BAC/FrontEnd/StorageManager suites. Pending: implementer report → canonical merge
+gate → verify → stage.
+- **rvc-v:** known `-v-` stall history — "deterministic no-commit stall at seq=22804, kernel VA
+  `0xffffffffffe00150`" (2026-08-31); prior focuses: "rvc = fetch-geometry gap" and the Sv39
+  DATA-path demand-paging class (R5), the latter REFUTED for fmadd-v in
+  `2026-09-07-plan-set-vv-failures.md` (real cause = never-predicted S-handler loop-back / BTB-miss
+  mid-FT branch, cf. ziccid-v). Also `2026-08-31-plan-set-rvc-machinst-width.md` and
+  `2026-08-31-plan-set-vv-sv39-fetch-fault-livelock.md`. Gold trace exists:
+  `spike-traces/rv64uc-v-rvc.trace`.
+- **v-sh:** no dedicated prior analysis; sibling `rv64ui-v-ld_st` FAIL (tohost `0x0101000000000041`)
+  is an OPEN regression. Gold trace does NOT exist yet (must be generated).
+Pending: synthesize plan-set doc + grill gate (Phase 2 blocked until user consensus).
 
 ## Prior focus (M5 rounds 3-7, superseded — see session_log)
 M5b REJECTED; reconstruction + two-sided restore explored; ADR-0015 supersession gap (decode placeholder); lifecycle spec; both primitives built (ROB re-point + BTB delivery diagnosed fine); rvc = fetch-geometry gap. **Superseded by the fetch-geometry + ROB-question analyses.**
