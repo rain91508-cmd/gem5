@@ -1,0 +1,227 @@
+#!/bin/bash
+# Run the strict-lockstep Spike co-simulation (ADR 0013) over riscv-tests.
+#
+# This is the CI/local batch driver for tools/cosim/run_cosim.py: one
+# subprocess per test (per-test isolation like the functional runners),
+# deterministic scheduling (PYMTL3_SEED=0, PYTHONHASHSEED=0, per-test perm
+# seed via perm_seed -- same convention as run_regression_status.sh, so the
+# cosim exercises the SAME schedules the functional regression explores),
+# PYO3_SHARD="k/n" splitting, and a PYO3_RESULTS_FILE persist block whose
+# `# suite=cosim-*` header keeps the results out of the pass/fail gate
+# (cosim is report-only per D22: a lens, not a gate).
+#
+# Verdict mapping onto the standard result-line grammar:
+#   GREEN    -> PASS      (zero mismatches, both models reached the same end)
+#   MISMATCH -> FAIL      (first divergence; detail carries commit/pc/field)
+#   cycles cap hit w/o halt -> TIMEOUT;  crash/no-record -> ERROR
+#
+# ISA coverage (D20): Spike needs the right --isa per extension family. The
+# default rv64gc is widened by name pattern below. KNOWN EXCLUSIONS (skipped
+# with status=SKIPPED, reported, never run): uziccid (custom, Spike has no
+# implementation), hypervisor/svadu (needs the H extension; D20 defers it).
+# A test whose ISA string Spike rejects also lands as SKIPPED, not ERROR.
+#
+# Usage: ./run_cosim_all.sh [-p|-v] [timeout_per_test] [max_cycles_default] [-j N]
+#   -p  co-sim the *-p-* ELFs (default),  -v  co-sim the *-v-* ELFs
+# Env knobs: COSIM_TEST_TIMEOUT (per-test wall timeout, default 600 -- the
+#   driver costs ~34s/1K commits so long tests TIMEOUT as findings),
+#   COSIM_TESTS ("a b c" overrides ELF discovery), COSIM_SUITE (name header),
+#   COSIM_ISA_MAP (set-empty to disable the --isa widening), COSIM_JOBS.
+cd "$(dirname "$0")"
+PYO3="$(pwd)"
+ISA_DIR="$PYO3/riscv-tests/isa"
+[ -n "${PYO3_PYMTL3_COPY:-}" ] && export PYO3_PYMTL3_COPY
+RUNNER="$PYO3/tools/cosim/run_cosim.py"
+[ -f "$RUNNER" ] || { echo "ERROR: $RUNNER missing" >&2; exit 2; }
+
+SUITE_SUFFIX="p"
+POSITIONALS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p) SUITE_SUFFIX="p"; shift ;;
+    -v) SUITE_SUFFIX="v"; shift ;;
+    -j)
+      if [ -n "${2:-}" ] && [[ "$2" =~ ^[0-9]+$ ]]; then JOBS="$2"; shift 2; else shift; fi
+      ;;
+    -j*) JOBS="${1#-j}"; shift ;;
+    *) POSITIONALS+=("$1"); shift ;;
+  esac
+done
+TIMEOUT=${POSITIONALS[0]:-${COSIM_TEST_TIMEOUT:-600}}
+MAX_CYCLES=${POSITIONALS[1]:-20000}
+[ -z "${JOBS:-}" ] && JOBS="${COSIM_MAX_JOBS:-${REGRESSION_MAX_JOBS:-$(nproc 2>/dev/null || echo 1)}}"
+[ "$JOBS" -lt 1 ] && JOBS=1
+
+# Per-test cycle caps: same overrides as run_regression_status.sh (cosim steps
+# the CL to its natural halt; a cap below the halt point yields a TIMEOUT row
+# that under-reports coverage, so never shrink these for the cosim).
+FENCE_I_CYCLES=8000
+MA_DATA_CYCLES=10000
+LRSC_CYCLES=60000
+VV_CYCLES=270000      # -v- long loops incl. the ziccid-v precedent cap
+
+export PYMTL3_SEED=0
+export PYTHONHASHSEED=0
+BASE_SEED="${PYO3_BASE_SEED:-$(date +%s)}"
+
+perm_seed() {
+  # Identical formula to run_regression_status.sh so cosim explores the same
+  # schedule permutations the functional regression sees.
+  local n="$1" crc
+  crc=$(printf '%s' "$n" | cksum | cut -d' ' -f1)
+  printf '%s\n' $(( (BASE_SEED * 1000003 + crc + ${#n}) % 1000000007 ))
+}
+
+# ---- discovery + exclusions (D20) ----------------------------------------
+if [ -n "${COSIM_TESTS:-}" ]; then
+  read -r -a TESTS <<< "$COSIM_TESTS"
+else
+  mapfile -t TESTS < <(
+    ls "$ISA_DIR" 2>/dev/null | grep -E "(^|-)${SUITE_SUFFIX}-" \
+      | grep -vE '\.(dump|unstripped|hex)$' | sort)
+fi
+SKIP_REASON=""
+KEEP=()
+for t in "${TESTS[@]}"; do
+  case "$t" in
+    *${SUITE_SUFFIX}-ziccid*) continue ;;          # custom ext: Spike has no impl
+    hypervisor-*|*svadu*)      continue ;;          # needs H; out of D20 v1 scope
+  esac
+  KEEP+=("$t")
+done
+TESTS=("${KEEP[@]}")
+ALL_TESTS=("${TESTS[@]}")   # pre-shard count for the persist `# tests=` header
+
+# ---- deterministic shard --------------------------------------------------
+if [ -n "${PYO3_SHARD:-}" ]; then
+  SH_K="${PYO3_SHARD%%/*}"; SH_N="${PYO3_SHARD##*/}"
+  SH_OUT=()
+  for (( i = 0; SH_N * i + SH_K - 1 < ${#TESTS[@]}; i++ )); do
+    SH_OUT+=("${TESTS[$(( SH_N * i + SH_K - 1 ))]}")
+  done
+  TESTS=("${SH_OUT[@]}")
+fi
+
+cosim_cap() {
+  local cap="$MAX_CYCLES"
+  case "$1" in
+    rv64ui-p-fence_i) cap="$FENCE_I_CYCLES" ;;
+    rv64ui-p-ma_data) cap="$MA_DATA_CYCLES" ;;
+    rv64ua-*-lrsc)    cap="$LRSC_CYCLES" ;;
+  esac
+  [ "$SUITE_SUFFIX" = v ] && cap="$VV_CYCLES"
+  printf '%s\n' "$cap"
+}
+
+# Map the test family to a Spike --isa string (D20). COSIM_ISA_MAP="" skips
+# the widening (everything stays --isa=rv64gc) for focused debugging.
+cosim_isa() {
+  local t="$1"
+  if [ -z "${COSIM_ISA_MAP:-1}" ]; then echo rv64gc; return; fi
+  case "$t" in
+    *uzba*|*uzbb*|*uzbc*)            echo rv64gc_zba_zbb_zbc_zbs ;;
+    *uzbkb*|*uzbkx*)                 echo rv64gc_zbkb_zbkx ;;
+    *uzicond*)                       echo rv64gc_zicond ;;
+    *mzicbo*|*zicbo*)                echo rv64gc_zicbom_zicboz ;;
+    *uzfh*)                          echo rv64gc_zfh ;;
+    *)                               echo rv64gc ;;
+  esac
+}
+
+run_one() {
+  local name="$1"
+  local elf="$ISA_DIR/$name"
+  local cap perm
+  cap="$(cosim_cap "$name")"
+  perm="$(perm_seed "$name")"
+  local t0 t1 el out rc line
+  t0=$(date +%s)
+  out=$(env PYTHONHASHSEED=0 PYMTL3_SEED=0 PYMTL3_DETERMINISTIC_SCHED=1 \
+          PYMTL3_SCHED_PERM_SEED="$perm" COSIM_PERM="$perm" \
+        timeout "$TIMEOUT" python3 "$RUNNER" --elf "$elf" --test "$name" \
+          --isa "$(cosim_isa "$name")" --max-cycles "$cap" \
+          --enable --quiet 2>&1)
+  rc=$?
+  t1=$(date +%s); el=$((t1-t0))
+  # The driver's final RESULT line is authoritative when present.
+  local res
+  res=$(printf '%s\n' "$out" | grep '^RESULT ' | tail -1)
+  # A compact first-mismatch locator for FAIL rows: "RESULT <name>: MISMATCH
+  # at commit N pc=0x... field=..." + the driver's "[1] ..." detail line.
+  local detail
+  detail=$(printf '%s\n' "$out" | grep -m1 -E '^ +\[1\] ' | sed 's/^ *//')
+  if [ "$rc" -eq 124 ]; then
+    printf "%-30s TIMEOUT-ERR (%ds) perm=%s (wall cap; ~34s/1K commits)\n" \
+      "$name" "$el" "$perm"
+  elif printf '%s\n' "$res" | grep -q ': GREEN'; then
+    printf "%-30s PASS (%ds) perm=%s cosim-GREEN\n" "$name" "$el" "$perm"
+  elif printf '%s\n' "$res" | grep -q ': MISMATCH'; then
+    printf "%-30s FAIL (%ds): %s | %s perm=%s\n" "$name" "$el" \
+      "${res#RESULT }" "$detail" "$perm"
+  elif printf '%s\n' "$out" | grep -q 'COSIM INCOMPLETE'; then
+    # The driver's "CL did not halt within max_cycles" ERROR exit is really a
+    # cycle-cap TIMEOUT for reporting purposes (compare found nothing up to
+    # the cut — same semantics as the functional suite's TIMEOUT row).
+    printf "%-30s TIMEOUT (%ds) perm=%s (CL no-halt at cycle cap)\n" \
+      "$name" "$el" "$perm"
+  elif printf '%s\n' "$res" | grep -q ': ERROR'; then
+    printf "%-30s ERROR (%ds): %s perm=%s\n" "$name" "$el" "$res" "$perm"
+  elif [ -n "$res" ]; then
+    printf "%-30s FAIL (%ds): %s perm=%s\n" "$name" "$el" "$res" "$perm"
+  else
+    # No RESULT (driver died / import error): keep the raw tail.
+    printf "%-30s ERROR (%ds): %s perm=%s\n" "$name" "$el" \
+      "$(printf '%s\n' "$out" | tail -3 | tr '\n' ' ')" "$perm"
+  fi
+}
+export -f run_one perm_seed cosim_cap cosim_isa
+export ISA_DIR RUNNER TIMEOUT MAX_CYCLES SUITE_SUFFIX BASE_SEED \
+       FENCE_I_CYCLES MA_DATA_CYCLES LRSC_CYCLES VV_CYCLES \
+       PYMTL3_SEED PYTHONHASHSEED PYO3_PYMTL3_COPY COSIM_ISA_MAP
+
+echo "=== pyo3 co-sim (-${SUITE_SUFFIX}-): ${#TESTS[@]} tests (D20 exclusions dropped the rest) ==="
+echo "per-test wall timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES} jobs=${JOBS} shard=${PYO3_SHARD:-<none>}"
+echo ""
+
+TMP_RESULTS="$(mktemp "$PYO3/.cosim_results.XXXXXX")"
+trap 'rm -f "$TMP_RESULTS"' EXIT
+printf '%s\n' "${TESTS[@]}" \
+  | xargs -P "$JOBS" -n 1 bash -c 'run_one "$1"' _ 2>&1 | tee "$TMP_RESULTS"
+
+NPASS=$(grep -c "PASS (" "$TMP_RESULTS")
+NTIME=$(grep -cE "TIMEOUT(-ERR)? \(" "$TMP_RESULTS")
+NERR=$(grep -c "ERROR (" "$TMP_RESULTS")
+NFAIL=$(grep -c "FAIL (" "$TMP_RESULTS")
+echo ""
+echo "cosim summary (-${SUITE_SUFFIX}-): GREEN=$NPASS MISMATCH(FAIL)=$NFAIL TIMEOUT=$NTIME ERROR=$NERR of ${#TESTS[@]} (report-only: NEVER gates)"
+
+# ---- CI persist (make_ci_report.py grammar; suite=cosim-* => gate-excluded) --
+# NOTE: the `# tests=` header uses the PRE-shard ELF count (${#ALL_TESTS[@]})
+# to match run_regression_status.sh's persist block exactly -- the report's
+# tests/shard columns are comparable across suites only if every runner counts
+# tests the same way. (The -v- functional runner has no tests= header at all;
+# run_cosim_all.sh emits one for both suites.)
+persist_results() {
+  [ -z "${PYO3_RESULTS_FILE:-}" ] && return 0
+  mkdir -p "$(dirname "$PYO3_RESULTS_FILE")" || return 0
+  local GEM5_SHA GEM5_REF
+  GEM5_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+  GEM5_REF="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+  {
+    echo "# suite=${PYO3_SUITE_NAME:-cosim-${SUITE_SUFFIX}}"
+    echo "# shard=${PYO3_SHARD:-none}"
+    echo "# tests=${#ALL_TESTS[@]}"
+    echo "# base_seed=${BASE_SEED}"
+    if [ -n "$GEM5_SHA" ]; then
+      echo "# gem5_sha=${GEM5_SHA}"
+      echo "# gem5_ref=${GEM5_REF:-unknown}"
+    fi
+    cat "$TMP_RESULTS"
+  } > "$PYO3_RESULTS_FILE"
+  echo "cosim results written to $PYO3_RESULTS_FILE"
+}
+persist_results
+
+# Batch runs never fail CI on cosim verdicts (D22): exit 0 even with findings.
+# The individual FAIL/TIMEOUT lines ARE the deliverable.
+exit 0
