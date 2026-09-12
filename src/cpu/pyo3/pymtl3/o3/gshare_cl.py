@@ -138,6 +138,9 @@ class GshareCL(Component):
             cfg_max_inserts_per_cycle=1,
             cfg_max_squashes_per_cycle=2,
             cfg_max_write_entries_per_cycle=cfg_max_pending_updates,
+# VAND-PAIR-BEGIN
+            cfg_pair_tag="chkpt",
+# VAND-PAIR-END
         )
 
         # --- Local helper functions (avoid R26 direct sub-comp calls, avoid R32 external calls) ---

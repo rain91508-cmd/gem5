@@ -717,3 +717,151 @@ contaminated run reproduces identically after `find <copy> -name __pycache__ -pr
    `all_squashes`) also move? If yes, the probe perturbed behaviour, not just observation.
 
 **See** `docs/reviews/review_2026-09-12-vand-residual-squash-census.md` §5 for the full table.
+
+## Trap #26 — Authoring env-gated probes in pymtl3 update blocks: the five ways they fail silently
+
+**Symptom.** You add a few lines to a model file to observe or assert something, `py_compile` passes,
+and the run either crashes with an opaque AST error, or — worse — reports nothing at all and you
+conclude "the invariant holds".
+
+**Measured instance (2026-09-12, checkpoint pair/alignment/FTQ campaign).** Five distinct failures,
+each costing a run:
+
+1. **`del lst[:]` inside `@update_ff` is rejected.**
+   `TypeError: Wrong ast node context <class 'ast.Del'>` from `pymtl3/dsl/AstHelper.py::visit_Subscript`
+   — pymtl3 walks the block's AST and has no case for `Delete`. Use `lst.clear()` (a `Call`, fine).
+2. **A nested `def` inside an update block breaks pymtl3's source rewriting.**
+   `IndentationError: unindent does not match any outer indentation level (<unknown>, line N)` —
+   the failure is reported against a *synthetic* file (`<unknown>`), so the traceback does not point
+   at your function. Inline the logic (duplicate the loop for each case) instead of a local helper.
+3. **`import os` inside an update block is fine** (unlike the two above) — the standard shape is
+   `if os.environ.get("PYO3_XXX") == "1":` at the top of the injected block, with the whole body in
+   `try/except Exception: pass` so an instrumentation fault can never change model behaviour.
+4. **Stripping must delete WHOLE marker lines, and you MUST re-run after stripping.**
+   A stripped helper (`_vand_ca_cr`) left a *reference* to it in a non-probe line (the promo-tail fix),
+   so `py_compile` passed, `grep -c '_vand_ca_cr'` was 0, and the tree only failed at runtime with
+   `NameError` in `_do_squash`. Grep for the helper name *without* the marker, and always re-run the
+   test after `--strip` (a compile check does not execute the path).
+5. **`cPred_train_pc` is the last-2-byte KEY, not the branch PC.**
+   Joining a predict-site log to a train-site log by raw `pc` gave **326/326 no-reference**; the train
+   field carries `_last2byte_key(pc, inst_size) = (pc + inst_size - 1) & ~1` (all TR keys were exactly
+   `pc+2` for 4-byte instructions). Key BOTH sides by the same transform, or the join silently
+   produces "no data" instead of an error.
+
+**Handy facts for read-only probes from a grandparent (e.g. BAC).** Calling a grandchild's callee
+ports works and is the cheapest way to observe predictor state without new plumbing:
+`s.bpu.cpred.chkpt.head(tid)` / `.next_ptr(idx)` / `.get_by_index(idx)` / `.chkpt_ghr_at(tid, idx)`
+(what training will read) and `s.bpu.cpred.curr_ghr(tid)` (= `_state_ghr[tid]`, the live committed GHR).
+
+**See** `sa-vand-chkpair-probe.py`, `sa-vand-tralign-probe.py`, `sa-vand-ftqchk-probe.py`; and
+Trap #25 for the neutrality rule that still applies to every one of them.
+
+## Trap #27 — An assertion downstream of a buffered write reads the PRE-write value (and extra buffer reads move the schedule)
+
+**Symptom.** You add a correctness assertion at a downstream point in the pipeline (e.g. FTQ
+insertion) against a value that some upstream block updated *this same cycle*. The assertion fails
+in a small, stable, PC-concentrated set. You classify it as a design defect and start hunting.
+
+**Measured instance (2026-09-12, `rv64ui-v-and`, three assertions live).** The FTQ-handoff assertion
+`chkpt_ghr_at(tid, bb_idx) == curr_ghr(tid)` failed **271 / 4545** inserts, concentrated on 31 PCs
+(trap-handler + boot). Adding one extra field to the probe — "is there a write buffered for this
+slot this cycle, and what value does it carry?" — split it perfectly:
+
+| committed read | effective read (pending write wins) | pending write this cycle | count |
+|---|---|---|---|
+| equal | equal | no  | 4250 |
+| **differs** | **equal** | **yes (carries exactly `live`)** | **271** |
+| equal | equal | yes | 24 |
+
+All 271 "failures" are the same-cycle heal (`bpred_unit_cl.py`, round-2 route 1: write the live GHR
+into a stale inherited checkpoint). Its write goes through the StorageManager's pending
+`write_entry` buffer and is committed by that SM's `@update_ff` at the end of the cycle, so a reader
+in the same cycle still sees the stale entry. **Against the effective value the assertion holds
+4545/4545 = 100 %**, and in strict mode (raise on mismatch) it runs the whole test without firing.
+
+**Rules.**
+1. Before declaring a defect, ask **who writes this state and when**. If the writer buffers and the
+   commit happens in `@update_ff`, a same-cycle reader is *supposed* to see the old value; compare
+   against the **effective** value (pending buffer if present, else committed) or accept the lag.
+2. Same for identity/alloc: a slot allocated this cycle is not visible until commit
+   (`_pending_pa_*`). If you cannot read that buffer without side effects (see rule 3), make the
+   check **vacuous** for that case (skip) rather than failing it — and say so explicitly.
+3. **"Read-only" does not mean neutral.** Adding reads of internal buffers inside an `@update_once`
+   block changes pymtl3's inferred read set / schedule: the same probe with two extra buffer scans
+   moved the test from **20737 → 20184 cycles** (deterministic), while the same probe *without* those
+   reads reproduced 20737 exactly. Prefer making a case vacuous over adding model-state reads to an
+   update block, and always re-verify cycles **and** the counters you quote (Trap #25).
+4. A strict assertion is only landable once every class of "failure" has been explained. 271 → 0 by
+   *understanding*, not by loosening the check.
+
+**See** `sa-vand-ftqchk-probe.py` (`eff` / `pend` / `eqeff` fields, `PYO3_VAND_FTQC_STRICT=1`);
+evidence `docs/reviews/vand_ftqchk_eff_2026-09-12.txt`.
+
+## Trap #28 — A probe's exact SOURCE LAYOUT is part of the experiment (same semantics, different cycles)
+
+**Symptom.** A probe is neutral on a tree (identical cycles/counters with and without it). You then
+edit the probe — touching only a *condition* and a `raise` message, nothing the model can read —
+re-inject, and the tree now runs **deterministically at a different cycle count**. You attribute it
+to the thing you last touched and start "fixing" the model or the probe.
+
+**Measured instance (2026-09-12, `rv64ui-v-and`, three assertions injected).**
+
+| state | cycles | `cpred_predicted` / `all_squashes` |
+|---|---|---|
+| clean copy (no probes) | **20737** | 1185 / 353 |
+| probes injected, layout A | **20737** | 1185 / 353 |
+| probes injected, layout B (only a `if`-condition + raise text edited) | **20184** | 1164 / 341 |
+| layout B, `PYTHONHASHSEED=0` (twice) and `=1` | **20184** each | — |
+
+Reverting the condition edit did **not** restore 20737, and hash randomization was ruled out
+(seeds 0/1/`<unset>` all identical), so the differentiator is the injected block's **layout**
+(line layout/byte offsets of the update-block source), not its semantics. pymtl3 caches update-block
+AST metadata (`_cache_func_meta`) and derives scheduling from it; a layout change evidently moves
+edges between `@update_once` blocks.
+
+**Rules.**
+1. **Verify neutrality on the exact injected revision** — a "neutral" probe is neutral for one
+   byte-layout, not for the idea. Re-verify after ANY edit, including comments and conditions.
+2. When you must compare model numbers, **strip the probes** and measure the clean copy; never
+   compare a cycle count taken with probes against one taken without.
+3. Keep injected blocks **as small and as stable as possible**; each strip/inject cycle is a new
+   layout, so batch edits into one revision instead of iterating inside the block.
+4. If cycles move after a probe edit and none of the reads you added are model state, suspect the
+   layout before suspecting the model.
+
+**See** `sa-vand-ftqchk-probe.py`, `sa-vand-chkpair-probe.py`; Trap #25 (probe × tree) and Trap #27
+(buffered-write visibility) are the companion rules.
+
+## Trap #29 — `_find_in_next_data_upd` returns the FIRST match while the commit applies the LAST (same-slot multi-update reads stale)
+
+**Symptom.** A checkpoint slot is written correctly *at creation* (verified by logging every
+`write_entry`), yet a reader — sometimes in a *later* cycle — still sees a stale payload, and a
+downstream consumer (the squashed-train GHR restore) trains at the wrong index. You suspect the
+writer, then slot aliasing, then the heal; all ruled out.
+
+**Measured instance (2026-09-12/13, `rv64ui-v-and`, heal disabled, FIXC+FIXE).** 108 / 3829
+adoptions read a stale ck payload. Logging every `write_entry` (`sa-vand-welog-probe.py`) and
+computing the **latest event** (alloc-data or write_entry) on the adopted slot proved
+**108/108: the last event carries exactly the live GHR**, yet the committed read returns the
+older alloc payload. Root cause: `StorageManager._find_in_next_data_upd` scans the
+`_next_data_upd*` buffer **forward and returns the first match**, while the `@update_ff` commit
+applies the buffer **in order, so the last write wins**. The cpred cold path allocates a slot
+(`chkpt_alloc_ghr`, payload = live-at-that-moment) and then rewrites it in the same cycle (the
+A1-v2 payload swap), so any same-or-later-cycle reader of the *buffer* path gets the stale first
+entry. Fix (`sa-vand-fixg.py`): scan the buffer **backwards**. Result: adoption invariant
+**3829/3829 = 100 %** with the heal removed, `cycles` unchanged (19255), all structural
+assertions green.
+
+**Rules.**
+1. When a buffer is applied "in order, last wins" at commit, every reader of that buffer must
+   also take the **last** match — first-match reads are a latent semantics split between the
+   read path and the commit path.
+2. To diagnose "written correctly but reads stale", log the *writer events* (alloc-data +
+   `write_entry`) per slot and compare the **latest event's value** with the committed read;
+   a mismatch localizes the defect to the read path, not the writer.
+3. A same-cycle heal/update can *mask* this class: run the experiment with the compensating
+   writer disabled (`PYO3_VAND_FIXC_NOH=1`) or the mask becomes self-fulfilling evidence
+   (the `pw=1` you observe is the heal's own write).
+
+**See** `sa-vand-fixg.py` (the fix), `sa-vand-welog-probe.py` (the diagnostic),
+`sa-vand-refetch-probe.py` (`pw`/`pa`/`eff`/`eqeff` fields); Trap #27 is the same-day companion.

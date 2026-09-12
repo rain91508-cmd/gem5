@@ -118,6 +118,9 @@ CL state-update discipline:
 from pymtl3 import *
 
 
+# __VAND_FTQM_BEGIN__
+_VFTQ_MAP = {}
+# __VAND_FTQM_END__
 class StorageManagerCL(Component):
     """Fixed-depth linked-list SRAM manager with per-thread head/tail pointers.
 
@@ -147,6 +150,9 @@ class StorageManagerCL(Component):
         cfg_max_write_entries_per_cycle=1,
         cfg_enable_peek_port=False,
         cfg_max_peek_advances=1,
+# VAND-PAIR-BEGIN
+        cfg_pair_tag="",
+# VAND-PAIR-END
     ):
         if cfg_depth & (cfg_depth - 1) != 0:
             raise ValueError(
@@ -161,6 +167,15 @@ class StorageManagerCL(Component):
         s._cfg_depth = cfg_depth
         s._cfg_num_threads = cfg_num_threads
         s._cfg_entry_factory = cfg_entry_factory
+# VAND-PAIR-BEGIN
+        import os as _pair_os
+        _pair_tag = cfg_pair_tag
+        _pair_on = bool(_pair_os.environ.get("PYO3_VAND_PAIR")) and bool(_pair_tag)
+        _pair_cur = []
+        _pair_cyc = [0]
+        _pair_prev_out = [None]
+        s._pair_out = _pair_prev_out
+# VAND-PAIR-END
 
         # cl_check: const_func
         def _make_fresh_entry():
@@ -923,16 +938,17 @@ class StorageManagerCL(Component):
             committed by @update_ff next cycle.  Read methods check this
             buffer for same-cycle visibility of just-computed data.
             """
-            for i in range(
-                s._cfg_depth * s._cfg_num_threads
-                + s._cfg_max_write_entries
-                + s._cfg_max_allocs
-                + s._cfg_max_releases
-                + s._cfg_max_pops
-            ):
-                if i < s._next_data_upd_count:
-                    if s._next_data_upd_idx[i] == idx:
-                        return s._next_data_upd_val[i]
+            # FIXG (2026-09-13): scan newest-first.  _next_data_upd* is
+            # appended in program order and the @update_ff commit applies
+            # entries in order (last write wins); the read path must
+            # agree, otherwise a same-cycle reader of a slot written
+            # twice (e.g. chkpt_alloc_ghr followed by a payload
+            # rewrite) observes the stale pre-overwrite value.
+            i = s._next_data_upd_count - 1
+            while i >= 0:
+                if s._next_data_upd_idx[i] == idx:
+                    return s._next_data_upd_val[i]
+                i -= 1
             return None
 
         s._find_in_next_data_upd = _find_in_next_data_upd
@@ -1082,6 +1098,10 @@ class StorageManagerCL(Component):
         # ------------------------------------------------------------------
 
         def alloc_method(tid, data=None):
+# VAND-PAIR-BEGIN
+            if _pair_on:
+                _pair_cur.append((_pair_tag, "alloc", tid, -1))
+# VAND-PAIR-END
             """Reserve a free entry for thread tid's linked list.
 
             Spec reference: Frontend Block Spec Section 2.2.2 alloc(tid)
@@ -1130,6 +1150,10 @@ class StorageManagerCL(Component):
         s.alloc = CalleeIfcCL(method=alloc_method, rdy=alloc_rdy)
 
         def insert_after_method(tid, anchor_idx, data=None):
+# VAND-PAIR-BEGIN
+            if _pair_on:
+                _pair_cur.append((_pair_tag, "insert", tid, anchor_idx))
+# VAND-PAIR-END
             """Reserve a free entry and insert it after anchor_idx.
 
             Algorithm (linked-list insertion):
@@ -1186,6 +1210,10 @@ class StorageManagerCL(Component):
         )
 
         def release_head_method(tid):
+# VAND-PAIR-BEGIN
+            if _pair_on:
+                _pair_cur.append((_pair_tag, "release", tid, -1))
+# VAND-PAIR-END
             """Buffer a release_head request for thread tid.
 
             Spec reference: Section 2.2.2 release_head(tid)
@@ -1209,6 +1237,10 @@ class StorageManagerCL(Component):
         )
 
         def squash_to_method(tid, anchor_idx):
+# VAND-PAIR-BEGIN
+            if _pair_on:
+                _pair_cur.append((_pair_tag, "squash", tid, anchor_idx))
+# VAND-PAIR-END
             """Buffer a squash_to request for thread tid.
 
             Spec reference: Frontend Block Spec Section 2.2.2 squash_to(tid, bb_idx)
@@ -1239,7 +1271,20 @@ class StorageManagerCL(Component):
 
         s.squash_to = CalleeIfcCL(method=squash_to_method, rdy=squash_to_rdy)
 
+        # ADR-0043 hygiene (B3, 2026-09-12): expose the reachability
+        # check the Tolerant squash_to uses, so callers can align their
+        # truncations with the hist side's no-op semantics.
+        s.is_reachable = CalleeIfcCL(
+            method=lambda tid, idx: s._is_reachable_next(tid, idx),
+            rdy=lambda: True,
+            Type=None,
+        )
+
         def reset_method(tid=None):
+# VAND-PAIR-BEGIN
+            if _pair_on:
+                _pair_cur.append((_pair_tag, "reset", tid, -1))
+# VAND-PAIR-END
             """Buffer a reset request.
 
             If tid is None, reset all threads.
@@ -1447,6 +1492,10 @@ class StorageManagerCL(Component):
         )
 
         def clear_method(tid):
+# VAND-PAIR-BEGIN
+            if _pair_on:
+                _pair_cur.append((_pair_tag, "clear", tid, -1))
+# VAND-PAIR-END
             """Buffer a clear request for thread tid.
 
             FTQ mode: frees all entries for tid, resets head/tail/count.
@@ -1499,6 +1548,12 @@ class StorageManagerCL(Component):
 
         @update_ff
         def up_storage_manager():
+# VAND-PAIR-BEGIN
+            if _pair_on:
+                _pair_cyc[0] += 1
+                _pair_prev_out[0] = (list(_pair_cur), _pair_cyc[0])
+                _pair_cur.clear()
+# VAND-PAIR-END
             if s.reset:
                 # State variables — whole-array reset matching construct initial values
                 s._state_data = [_make_fresh_entry()] * cfg_depth

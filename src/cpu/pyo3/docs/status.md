@@ -23,21 +23,19 @@ Phase-2 implementer dispatched — board below is debug14's live state)
 > payload base term is the live register; the true predict-time read GHR must be carried with the
 > instruction (20874 → 19995 measured) — needs an interface ADR.
 
-**2026-09-12 — PHASE 2 (IMPLEMENT, authorized) `rv64uc-v-rvc` + `rv64ui-v-sh` TIMEOUT: L1 mechanism
-(c) — spec-conformant Simple-squash anchor.** Grill decision: option (c) for L1 ONLY; L2 (ADR-0022
-Part-2 latched release boundary) DEFERRED pending measurement of (c) alone. Mechanism: in BAC
-Priority-1, the Simple squash's `bpu_squash_bb_idx` carries the oldest FTQ bpu anchor
-(`ftq_get_oldest_bpu_anchor(tid)`) instead of `tick_req.bc_bb_idx[tid]` (-1 for traps), so `_do_squash`
-type-0 actually truncates/recycles younger hist rows (BAC_Block_Spec §3.5 single combined call;
-§3.4.3 `type=0 → oldest_anchor`); `-1` fallback kept when no valid anchor. OUT of scope: no type-0
-`endBlocked` promote (refuted M-B Part-1), no BAC reject-stall change, no commit-walk gate change.
-Plan-set (authorized section):
-`docs/superpowers/plans/2026-09-12-plan-set-rvc-sh-hist-pool-deadlock.md` → "GRILL DECISION".
-Implementer dispatched on shared copy `sa-rvc-v-timeout-pymtl3` (inherits round-2 `PYO3_RVC_*`
-diagnostics). Validation: rvc-v + v-sh PASS <200K (det=1 + perms/hashseed spread) + regression
-guards (ziccid-v, fmadd, uc-p-rvc, ua-v-lrsc, ui-v-and@20339, si-p-dirty, ui-v-sll, zbkx-v-xperm4)
-+ BPredUnit/BAC/FrontEnd/StorageManager suites. Pending: implementer report → canonical merge
-gate → verify → stage.
+**2026-09-12 — L1 option (c) MERGED + VERIFIED + STAGED on canonical. `rv64uc-v-rvc` + `rv64ui-v-sh`
+TIMEOUT FIXED.** One-line fix in bac_cl.py Priority-1 Simple branch:
+`bpu_squash_bb_idx=tick_req.bc_bb_idx[tid]` → `s.ftq_get_oldest_bpu_anchor(tid)` (spec BAC_Block_Spec
+§3.5: type=0 → oldest_anchor; trap squashes now actually truncate+recycle younger hist rows; `-1`
+fallback kept for no-anchor). **Canonical VERIFIED-PASS (sub-agent):** rvc-v **46,226** PASS (det=1 +
+perm=1 identical), v-sh **31,692** PASS (det=1 + perm=1 identical) — both were TIMEOUT@200K; guards
+uc-p-rvc 1,589 / ua-v-lrsc 47,263 / ui-v-and 20,887 (≈20339 ref) / si-p-dirty 2,249 (ADR-0016 hold
+intact) / ui-v-sll 35,979 all PASS; BPredUnit+BAC 176/16 (same 16 pre-existing, no new), FrontEnd
+68/4 (pre-existing flows). **ziccid-v TIMEOUT@270K proven PRE-EXISTING on canonical** (A/B: identical
+SCHEDHASH ff179c720261 both sides; NOT a regression of this fix). STAGED (index = last known good).
+L2 (ADR-0022 Part-2 latched release boundary) **DEFERRED — not needed to fix these two tests**;
+copies `sa-rvc-v-timeout-pymtl3`/`sa-sh-v-timeout-pymtl3` KEPT for their env-gated diagnostics
+should L2/ziccid-v be pursued. Pending user: commit, and L2/ziccid-v disposition.
 - **rvc-v:** known `-v-` stall history — "deterministic no-commit stall at seq=22804, kernel VA
   `0xffffffffffe00150`" (2026-08-31); prior focuses: "rvc = fetch-geometry gap" and the Sv39
   DATA-path demand-paging class (R5), the latter REFUTED for fmadd-v in

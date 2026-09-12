@@ -89,6 +89,16 @@ class _AttrDict(dict):
         self[name] = value
 
 
+# __VAND_FIXC_BEGIN__
+# FIXC (ADR-0042 conformance, 2026-09-13): a corrective (type=1)
+# squash resolves the post-squash GHR with the ACTUAL direction; the
+# next prediction gives the new BB its OWN row checkpointed with that
+# resolved value (new BB -> new row) instead of adopting the
+# truncated anchor row.  Always on.
+_VFX_PEND = {}
+# __VAND_FIXC_END__
+
+
 def _last2byte_key(pc, inst_size):
     """ADR0018 last-2-byte training key: I = (pc + inst_size - 1) & ~1.
 
@@ -186,6 +196,155 @@ class _DrainCompleteResp:
 
     def __bool__(self):
         return self.complete
+
+
+def _vand_ca_cr(slot, data, site):
+    """EXPERIMENT ONLY (PYO3_VAND_CHKASSERT=1): row-creation registry."""
+    import os as _vo
+
+    if _vo.environ.get("PYO3_VAND_CHKASSERT") != "1":
+        return slot
+    if slot is None or slot < 0:
+        return slot
+    _st = getattr(_vo, "_VCA_ST", None)
+    if _st is None:
+        _st = _vo._VCA_ST = {
+            "gen": 0,
+            "rows": {},
+            "log": open("/tmp/vand_chkassert_cr.txt", "a", buffering=1),
+        }
+    if _st["log"] is None:
+        _st["log"] = open("/tmp/vand_chkassert_cr.txt", "a", buffering=1)
+    _st["gen"] += 1
+    _g = _st["gen"]
+    _pc = data.get("pc", 0) if isinstance(data, dict) else 0
+    _ck = data.get("condBbIdx", -1) if isinstance(data, dict) else -1
+    _pt = 1 if (isinstance(data, dict) and data.get("prealloc_target", False)) else 0
+    _st["rows"][slot] = (_g, _pc, _ck, site)
+    _st["log"].write(
+        "CR slot=%d gen=%d pc=0x%x ck=%d pt=%d site=%s\n"
+        % (_slot_int(slot), _g, _pc & 0xFFFFFFFFFFFF, _ck, _pt, site)
+    )
+    return slot
+
+
+def _slot_int(v):
+    return v
+
+
+def _vand_ca_scan(s, req):
+    """EXPERIMENT ONLY (PYO3_VAND_CHKASSERT=1): per-squash hygiene scan."""
+    import os as _vo
+
+    if _vo.environ.get("PYO3_VAND_CHKASSERT") != "1":
+        return
+    _log = getattr(_vo, "_VCA_LOG", None)
+    if _log is None:
+        _log = open("/tmp/vand_chkassert.txt", "a", buffering=1)
+        _vo._VCA_LOG = _log
+    _st = getattr(_vo, "_VCA_ST", None)
+    if _st is None:
+        _st = _vo._VCA_ST = {"gen": 0, "rows": {}, "log": None}
+    _tid = req.bpu_squash_tid
+    _prev = getattr(_vo, "_VCA_PREV", None)
+    if _prev is None:
+        _prev = _vo._VCA_PREV = {}
+    _snap = {}
+    _n_live = _n_nock = _n_dead = _n_alias = _n_rep_g = _n_rep_r = _n_reval = 0
+    _ck_seen = {}
+    _viols = []
+    for _i in range(s.cfg_max_hist_depth):
+        try:
+            _e = s.hist_get_by_index(_i)
+        except Exception:
+            continue
+        if _e is None or not _e["valid"]:
+            continue
+        _n_live += 1
+        _pc = _e.get("pc", 0)
+        _ck = _e.get("condBbIdx", -1)
+        if _ck is None or _ck < 0:
+            _n_nock += 1
+            if len(_viols) < 10:
+                _viols.append(
+                    "A1 row=%d pc=0x%x ck=-1 pt=%d"
+                    % (
+                        _i,
+                        _pc & 0xFFFFFFFFFFFF,
+                        1 if _e.get("prealloc_target", False) else 0,
+                    )
+                )
+            continue
+        try:
+            _val = s.cpred_chkpt_ghr(_tid, _ck)
+        except Exception:
+            _n_dead += 1
+            if len(_viols) < 10:
+                _viols.append("A2 row=%d ck=%d FREED while row alive" % (_i, _ck))
+            continue
+        if _ck in _ck_seen:
+            _n_alias += 1
+            if len(_viols) < 10:
+                _o = _ck_seen[_ck]
+                _viols.append(
+                    "B3 ck=%d rows %d(gen %d,pc 0x%x) & %d(gen %d,pc 0x%x)"
+                    % (
+                        _ck,
+                        _o[0],
+                        _o[1],
+                        _o[2] & 0xFFFFFFFFFFFF,
+                        _i,
+                        _st["rows"].get(_i, (0,))[0],
+                        _pc & 0xFFFFFFFFFFFF,
+                    )
+                )
+        else:
+            _ck_seen[_ck] = (_i, _st["rows"].get(_i, (0,))[0], _pc)
+        _key = (_tid, _i)
+        _gen = _st["rows"].get(_i, (0,))[0]
+        if _key in _prev:
+            _p_ck, _p_val, _p_pc, _p_gen = _prev[_key]
+            if _p_ck != _ck:
+                if _gen != _p_gen:
+                    _n_rep_r += 1
+                else:
+                    _n_rep_g += 1
+                    if len(_viols) < 10:
+                        _viols.append(
+                            "B1-GENUINE row=%d ck %d->%d pc 0x%x"
+                            % (_i, _p_ck, _ck, _pc & 0xFFFFFFFFFFFF)
+                        )
+            elif _p_val != _val:
+                _n_reval += 1
+        _snap[_key] = (_ck, _val, _pc, _gen)
+    _vo._VCA_PREV = _snap
+    _anch_row = req.bpu_squash_bb_idx
+    _anch_ck = -1
+    if _anch_row is not None and 0 <= _anch_row < s.cfg_max_hist_depth:
+        try:
+            _ae = s.hist_get_by_index(_anch_row)
+            if _ae is not None:
+                _anch_ck = _ae.get("condBbIdx", -1)
+        except Exception:
+            pass
+    _log.write(
+        "SQ type=%d pc=0x%x live=%d nock=%d dead=%d alias=%d"
+        " repointG=%d repointR=%d reval=%d anch_row=%d anch_ck=%d%s\n"
+        % (
+            req.bpu_squash_type,
+            req.bpu_squash_pc & 0xFFFFFFFFFFFF,
+            _n_live,
+            _n_nock,
+            _n_dead,
+            _n_alias,
+            _n_rep_g,
+            _n_rep_r,
+            _n_reval,
+            _anch_row if _anch_row is not None else -1,
+            _anch_ck,
+            ("" if not _viols else " | " + " ; ".join(_viols)),
+        )
+    )
 
 
 class BPredUnitCL(Component):
@@ -349,6 +508,9 @@ class BPredUnitCL(Component):
             cfg_num_threads=cfg_num_threads,
             cfg_entry_factory=_make_hist_entry,
             cfg_max_allocs_per_cycle=max(cfg_num_threads * 2, 2),
+# VAND-PAIR-BEGIN
+            cfg_pair_tag="hist",
+# VAND-PAIR-END
         )
 
         s._cfg_INVALID = StorageManager.INVALID
@@ -672,6 +834,9 @@ class BPredUnitCL(Component):
 
         s.hist_squash_to = CallerIfcCL(Type=None)
         s.hist_squash_to //= s.hist_buf.squash_to
+        # ADR-0043 hygiene (B3): anchor-reachability query on the hist SM
+        s.hist_is_reachable = CallerIfcCL(Type=None)
+        s.hist_is_reachable //= s.hist_buf.is_reachable
 
         # ------------------------------------------------------------------
         # @update_ff — sequential state updates driven by sim_tick()
@@ -1270,7 +1435,16 @@ class BPredUnitCL(Component):
             if _cur is not None and 0 <= _cur < s.cfg_max_hist_depth
             else None
         )
-        if _cur_entry is not None and _cur_entry.get("valid", False):
+# __VAND_FIXC_BEGIN__
+        _vfx_res = _VFX_PEND.get(tid, 0) - 1
+        _VFX_PEND[tid] = 0
+        _vfx_pend = _vfx_res >= 0
+# __VAND_FIXC_END__
+        if (
+            _cur_entry is not None
+            and _cur_entry.get("valid", False)
+            and not _vfx_pend
+        ):
             # E's own block's row = R_n (the current BB's row).  NORMALLY this
             # is the previous ending branch's pre-allocated TARGET row
             # (prealloc_target=True); after a squash truncated the prealloc
@@ -1281,32 +1455,6 @@ class BPredUnitCL(Component):
             # allocation follows (R_{n+1}); the two-alloc form below is
             # reserved for genuine COLD START only (the anchor row).
             _cur_entry["prealloc_target"] = False
-            # Plan-set S8 round-2 ROUTE 1 (hypothesis B, 84% of cond eq=0): heal a
-            # STALE inherited condBbIdx.  The inherited checkpoint's GHR is one
-            # advance behind the GHR this branch actually reads with
-            # (ghr == (ckghr<<1)|1).  ADR-0042 invariant: "the checkpoint a branch
-            # inherits must equal the GHR it reads with" — so write the resolved
-            # post-E GHR (the live register) INTO the inherited slot, REUSING it.
-            # REUSE (not a fresh alloc) is mandatory: the inherited slot is still
-            # referenced by this row, so allocating a new one would orphan the old
-            # and drain the checkpoint pool -> later alloc raises -> pipeline
-            # stalls.  The write is buffered by StorageManager's write_entry callee
-            # and committed in its @update_ff (pymtl3-modeling: no submodule-state
-            # write from this @update_once).  Same-cycle readers see the pre-write
-            # value; the train that later consumes this slot runs after the commit.
-            _vand_s8_ck = _cur_entry.get("condBbIdx", -1)
-            if (
-                _vand_s8_ck >= 0
-                and s.cpred_chkpt_ghr(tid, _vand_s8_ck) != s.cpred_curr_ghr(tid)
-            ):
-                try:
-                    s.cpred_chkpt_write_entry(
-                        tid, _vand_s8_ck, s.cpred_curr_ghr(tid)
-                    )
-                except RuntimeError:
-                    # Pool/entry-buffer exhausted: keep the stale slot rather than
-                    # crash the run.
-                    pass
             _cur_entry.update(
                 {
                     "type": (
@@ -1323,6 +1471,63 @@ class BPredUnitCL(Component):
                 }
             )
             bb_idx = _cur
+            # __VAND_FTQM_BEGIN__
+            try:
+                from .storage_manager_cl import _VFTQ_MAP as _vftq_map
+
+                _vftq_map[(tid, bb_idx)] = s.cpred_curr_ghr(tid)
+            except Exception:
+                pass
+            # __VAND_FTQM_END__
+            # __VAND_CKP_BEGIN__
+            try:
+                import os as _ckp_os
+
+                if _ckp_os.environ.get("PYO3_VAND_CKP") == "1":
+                    _ckp_ck = _cur_entry.get("condBbIdx", -1)
+                    _ckp_pay = (
+                        s.cpred_chkpt_ghr(tid, _ckp_ck) if _ckp_ck >= 0 else None
+                    )
+                    _ckp_live = s.cpred_curr_ghr(tid)
+                    _ckp_ptg = 1 if _cur_entry.get("prealloc_target", False) else 0
+                    _ckp_eq = (
+                        1
+                        if (_ckp_pay is not None and _ckp_pay == _ckp_live)
+                        else 0
+                    )
+                    with open("/tmp/vand_ckpredict.txt", "a") as _ckp_f:
+                        _ckp_f.write(
+                            "ADOPT pc=0x%x tid=%d u=%d ck=%d pay=%s live=0x%x "
+                            "eq=%d ptg=%d own=%d\n"
+                            % (
+                                pc,
+                                tid,
+                                1 if is_uncond else 0,
+                                _ckp_ck,
+                                (
+                                    "0x%x" % _ckp_pay
+                                    if _ckp_pay is not None
+                                    else "none"
+                                ),
+                                _ckp_live,
+                                _ckp_eq,
+                                _ckp_ptg,
+                                1 if _cur_entry.get("condOwnAlloc", False) else 0,
+                            )
+                        )
+                    if (
+                        _ckp_eq == 0
+                        and _ckp_os.environ.get("PYO3_VAND_CKP_STRICT") == "1"
+                    ):
+                        raise AssertionError(
+                            "VANDCKP-MISMATCH pc=0x%x ck=%d pay=%s live=0x%x "
+                            "ptg=%d" % (pc, _ckp_ck, _ckp_pay, _ckp_live, _ckp_ptg)
+                        )
+            except AssertionError:
+                raise
+            except Exception:
+                pass
+            # __VAND_CKP_END__
             # Allocate R_{n+1} for the target BB, carrying E's own
             # checkpoints (the target's BB-start GHR).  Data fields stay at
             # defaults — the NEXT ending branch fills them.  If the alloc
@@ -1350,7 +1555,7 @@ class BPredUnitCL(Component):
                 }
             )
             try:
-                s.hist_alloc(tid, data=_next_entry)
+                _vand_ca_cr(s.hist_alloc(tid, data=_next_entry), _next_entry, "warm-target")
             except RuntimeError:
                 pass
         else:
@@ -1360,10 +1565,55 @@ class BPredUnitCL(Component):
             # row for the start fetch, so two rows are allocated here (E's own
             # row + the target prealloc row).  EVERY OTHER BB takes the
             # single-allocation path above and consumes exactly ONE row.
+            # ADR-0043 hygiene (A1): the cold-start own row also gets a
+            # cond checkpoint.  At cold start the live register IS this
+            # block's BB-start GHR, so the slot carries the exact value the
+            # block's branches read with — the checkpoint a squash landing
+            # on this row restores from.  -1 fallback if the pool refuses.
             hist_entry["condBbIdx"] = -1
             hist_entry["condOwnAlloc"] = False
             try:
-                bb_idx = s.hist_alloc(tid, data=hist_entry)
+                _own_ck = s.cpred_chkpt_alloc_ghr(tid, s.cpred_curr_ghr(tid))
+                if _own_ck is not None and _own_ck >= 0:
+                    hist_entry["condBbIdx"] = _own_ck
+                    hist_entry["condOwnAlloc"] = True
+            except RuntimeError:
+                pass
+            # ADR-0043 hygiene (A1-v2, 2026-09-12): keep ck slots
+            # position-aligned with row slots.  Cold start allocates the
+            # target's ck (via the cpred lookup) BEFORE the own ck, but the
+            # own row takes the EARLIER row slot — the two (row, ck) pairs
+            # come out crossed (measured: rows' condBbIdx sequence [1, 0, ..]
+            # vs ck list [0, 1, ..]).  gshare's train path indexes the ck SM
+            # by ROW slot (chkpt_get_by_index(bb_idx)), so the crossing made
+            # each paired commit release the wrong ck (rolling orphan at the
+            # ck head) and produced the startup B3 aliases.  Swap the two
+            # slots' payloads and handles so row slot i <-> ck slot i.
+            if (
+                _own_ck is not None
+                and _own_ck >= 0
+                and cond_bb_idx >= 0
+                and _own_ck != cond_bb_idx
+            ):
+                _tgt_ghr = s.cpred_chkpt_ghr(tid, cond_bb_idx)
+                s.cpred_chkpt_write_entry(
+                    tid, cond_bb_idx, s.cpred_curr_ghr(tid)
+                )
+                s.cpred_chkpt_write_entry(tid, _own_ck, _tgt_ghr)
+                _own_ck, cond_bb_idx = cond_bb_idx, _own_ck
+                hist_entry["condBbIdx"] = _own_ck
+                hist_entry["condOwnAlloc"] = True
+            # FIXC: the own row's ck must carry the RESOLVED post-squash
+            # GHR (write buffered by the SM, committed at @update_ff).
+            try:
+                if _vfx_pend and _vfx_res >= 0:
+                    _vfx_own = hist_entry.get("condBbIdx", -1)
+                    if _vfx_own >= 0:
+                        s.cpred_chkpt_write_entry(tid, _vfx_own, _vfx_res)
+            except Exception:
+                pass
+            try:
+                bb_idx = _vand_ca_cr(s.hist_alloc(tid, data=hist_entry), hist_entry, "cold-own")
             except RuntimeError:
                 # Free list exhausted: no-history prediction.
                 return BPUPredictResp(
@@ -1391,9 +1641,10 @@ class BPredUnitCL(Component):
                 }
             )
             try:
-                s.hist_alloc(tid, data=_target_entry)
+                _vcs_tgt = s.hist_alloc(tid, data=_target_entry)
+                _vand_ca_cr(_vcs_tgt, _target_entry, "cold-target")
             except RuntimeError:
-                pass
+                _vcs_tgt = -1
 
         # Step 9: Return BPUPredictResp
         return BPUPredictResp(
@@ -1548,7 +1799,11 @@ class BPredUnitCL(Component):
                 cPred_train_bb_idx=_cpred_train_bb_idx,
                 cPred_train_squashed=False,
                 cPred_train_target=entry["target"],
-                cPred_train_update_ghr=not entry["mispredict"],
+                # FIXE (2026-09-13): no commit-time GHR replay.  The GHR
+                # advances exclusively via resolve/squash-time train
+                # requests (gshare _do_train); replaying here as well
+                # double-shifts the register and desynchronizes bases.
+                cPred_train_update_ghr=False,
                 cPred_train_no_lookup=_commit_no_lookup,
                 cPred_train_uncond=entry["uncond"],
             )
@@ -1723,6 +1978,17 @@ class BPredUnitCL(Component):
         if bb_idx < 0 or bb_idx >= s.cfg_max_hist_depth:
             return
 
+        # Hygiene (B3, 2026-09-12): mirror the hist side's Tolerant
+        # no-op.  When the anchor row is unreachable (released or
+        # squashed past), hist_squash_to below is a no-op — but the
+        # predictor truncations keyed by the anchor's recorded
+        # checkpoint may still free in THEIR lists, stripping
+        # checkpoints from rows that remain live on the hist side
+        # (measured: two live BBs sharing one checkpoint slot).
+        # Gate all predictor truncations on reachability.
+        if not s.hist_is_reachable(tid, bb_idx):
+            return
+
         entry = s.hist_get_by_index(bb_idx)
         if entry is None or not entry["valid"]:
             return
@@ -1737,7 +2003,13 @@ class BPredUnitCL(Component):
                 )
             )
         else:
-            s._cpred_squash_to_all(tid)
+            # Hygiene (B3, 2026-09-12): the anchor row carries no cond
+            # checkpoint (its creation-time alloc failed).  The whole-SM
+            # clear frees checkpoints that still belong to LIVE rows
+            # (measured: two live BBs sharing one slot).  Skip the
+            # truncate — the pool may stay pinned longer, but no
+            # wrongful frees.  (Same-class ras/ipred clears untouched.)
+            pass
 
         # RAS squash_to (INVALID idx -> truncate whole checkpoint SM)
         if entry["rasBbIdx"] >= 0:
@@ -1768,6 +2040,7 @@ class BPredUnitCL(Component):
         s.hist_squash_to(tid, bb_idx)
 
     def _do_squash(s, req):
+        _vand_ca_scan(s, req)
         """Frontend Block Spec Section 3.5.3: Unified squash flow.
 
         type=0 (simple/bulk): keep anchor entry at bb_idx, free all
@@ -1890,7 +2163,11 @@ class BPredUnitCL(Component):
                         _promo_data["condOwnAlloc"] = True
                 except (RuntimeError, AssertionError):
                     pass
-                bb_idx = s.hist_insert_after(tid, s._cfg_INVALID, _promo_data)
+                # ADR-0043 hygiene (B3): append at the TAIL so the row sits at
+                # the same (youngest) end of the hist list as its checkpoint
+                # sits in the ck list — head-insert inverted the (row, ck)
+                # order pairing and made later truncations inconsistent.
+                bb_idx = _vand_ca_cr(s.hist_alloc(tid, data=_promo_data), _promo_data, "promo-tail")
                 entry = s.hist_get_by_index(bb_idx)
                 if entry is None or not entry["valid"]:
                     return
@@ -2001,6 +2278,22 @@ class BPredUnitCL(Component):
                     cPred_train_uncond=entry["uncond"],
                 )
             )
+            # FIXC: resolve the post-squash GHR with the ACTUAL direction
+            # and arm the next prediction to allocate its own BB row.
+            _vfx_base = s.cpred_curr_ghr(tid)
+            _vfx_ck = entry["condBbIdx"]
+            if _vfx_ck >= 0:
+                _vfx_bg = s.cpred_chkpt_ghr(tid, _vfx_ck)
+                if _vfx_bg is not None:
+                    _vfx_base = _vfx_bg
+            if entry["uncond"]:
+                _vfx_res = int(_vfx_base) & 0xFFFFF
+            else:
+                _vfx_res = (
+                    (int(_vfx_base) << 1)
+                    | (1 if req.bpu_squash_taken else 0)
+                ) & 0xFFFFF
+            _VFX_PEND[tid] = _vfx_res + 1
 
             # iPred correct — P3: only for the entry that allocated its OWN
             # iPred checkpoint; an inherited idx is a shared row owned by an
