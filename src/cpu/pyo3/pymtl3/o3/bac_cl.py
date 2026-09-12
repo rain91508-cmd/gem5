@@ -239,6 +239,9 @@ class BACCL(Component):
 
         # --- Instantiate sub-components ---
         s.bpu = BPredUnitCL(cfg_num_threads=cfg_num_threads)
+# VAND-PAIR-BEGIN
+        s._vand_pair_state = [0, 0]
+# VAND-PAIR-END
 
         # FTQ sub-component — all calls routed through CallerIfcCL interfaces (Checklist Item 4)
         # cl_check: allow=R30
@@ -546,7 +549,14 @@ class BACCL(Component):
                         BPUSquashReq(
                             bpu_squash_valid=True,
                             bpu_squash_type=SquashType.Simple,
-                            bpu_squash_bb_idx=tick_req.bc_bb_idx[tid],
+                            # L1 (plan-set 2026-09-12, grill option c): a commit-origin
+                            # Simple squash must carry the REAL rollback anchor (oldest
+                            # FTQ bpu anchor; BAC Block Spec §3.5: type=0 -> oldest_anchor)
+                            # so _do_squash truncates+recycles younger hist rows. bc_bb_idx
+                            # is -1 for traps (commit_cl.py), which made every trap squash a
+                            # silent hist no-op and pinned the 64-entry pool. Getter <0
+                            # keeps -1: _do_squash's bb_idx<0 early-return is a safe no-op.
+                            bpu_squash_bb_idx=s.ftq_get_oldest_bpu_anchor(tid),
                             bpu_squash_tid=tid,
                         )
                     )
@@ -933,6 +943,185 @@ class BACCL(Component):
 
                 # Insert into FTQ (buffered — always returns True;
                 # actual validation happens in @update_ff)
+                # __VAND_FTQC_BEGIN__
+                try:
+                    import os as _ftqc_os
+
+                    if _ftqc_os.environ.get("PYO3_VAND_FTQC") == "1":
+                        _ftqc_ck = (
+                            s.bpu.cpred.chkpt_ghr_at(tid, bb_idx)
+                            if (bpu_hist_valid and bb_idx >= 0)
+                            else None
+                        )
+                        _ftqc_live = s.bpu.cpred.curr_ghr(tid)
+                        # Witness for the timing question: is the register still
+                        # PRE-shift at this instant?  `_do_update_hist` writes the
+                        # shift into `_next_ghr`; `_state_ghr` (= live) only takes
+                        # it in the SM's @update_ff at end of cycle.  If the heal's
+                        # value equals live while `_next_ghr` already holds the
+                        # shifted value, the write carries the CURRENT BB's GHR
+                        # and the shifted one is reserved for the NEXT BB.
+                        _ftqc_nxt = None
+                        try:
+                            _ftqc_nxt = s.bpu.cpred._next_ghr[tid]
+                        except Exception:
+                            pass
+                        # Reference value: the GHR THIS prediction indexed with,
+                        # captured at the prediction point for this very row.
+                        _ftqc_ref = None
+                        try:
+                            from .storage_manager_cl import (
+                                _VFTQ_MAP as _vftq_map,
+                            )
+
+                            _ftqc_ref = _vftq_map.get((tid, bb_idx))
+                        except Exception:
+                            pass
+                        _ftqc_eq = (
+                            1
+                            if (_ftqc_ck is not None and _ftqc_ck == _ftqc_live)
+                            else 0
+                        )
+                        # Same-cycle heal visibility: a write buffered for this
+                        # slot this cycle (the round-2 heal) has not been
+                        # committed yet, so the committed read above still shows
+                        # the stale value.  Compute the EFFECTIVE value (pending
+                        # write if any) — that is the value the checkpoint will
+                        # hold for the training that consumes it later.
+                        _ftqc_pend = 0
+                        _ftqc_eff = _ftqc_ck
+                        try:
+                            _ftqc_sm = s.bpu.cpred.chkpt
+                            for _ftqc_i in range(_ftqc_sm._pending_we_count):
+                                if _ftqc_sm._pending_we_idx[_ftqc_i] == bb_idx:
+                                    _ftqc_pe = _ftqc_sm._pending_we_data[_ftqc_i]
+                                    _ftqc_pg = getattr(_ftqc_pe, "ghr", None)
+                                    if _ftqc_pg is not None:
+                                        _ftqc_eff = _ftqc_pg
+                                        _ftqc_pend = 1
+                        except Exception:
+                            pass
+                        _ftqc_eqeff = (
+                            1
+                            if (_ftqc_eff is not None and _ftqc_eff == _ftqc_live)
+                            else 0
+                        )
+                        # The semantically precise form: the value the training
+                        # will consume vs the value THIS prediction used.
+                        _ftqc_eqref = (
+                            1
+                            if (
+                                _ftqc_eff is not None
+                                and _ftqc_ref is not None
+                                and _ftqc_eff == _ftqc_ref
+                            )
+                            else 0
+                        )
+                        _ftqc_liveref = (
+                            1
+                            if (
+                                _ftqc_ref is not None
+                                and _ftqc_ref == _ftqc_live
+                            )
+                            else 0
+                        )
+                        _ftqc_nxtrel = "other"
+                        if _ftqc_nxt is not None:
+                            if _ftqc_nxt == _ftqc_live:
+                                _ftqc_nxtrel = "eq"
+                            else:
+                                for _ftqc_nb in (0, 1):
+                                    if _ftqc_nxt == (
+                                        (_ftqc_live << 1) | _ftqc_nb
+                                    ) & 0xFFFFF:
+                                        _ftqc_nxtrel = "adv"
+                                        break
+                        _ftqc_sig = "nock"
+                        if _ftqc_ck is not None:
+                            _ftqc_sig = "eq" if _ftqc_eq else "other"
+                            if _ftqc_eq == 0:
+                                for _ftqc_b in (0, 1):
+                                    if _ftqc_ck == (
+                                        (_ftqc_live << 1) | _ftqc_b
+                                    ) & 0xFFFFF:
+                                        _ftqc_sig = "ck_behind_live"
+                                        break
+                                    if _ftqc_live == (
+                                        (_ftqc_ck << 1) | _ftqc_b
+                                    ) & 0xFFFFF:
+                                        _ftqc_sig = "live_behind_ck"
+                                        break
+                        with open("/tmp/vand_ftqchk.txt", "a") as _ftqc_f:
+                            _ftqc_f.write(
+                                "FTQ pc=0x%x tid=%d hv=%d bb=%d taken=%d "
+                                "ckghr=%s eff=%s pend=%d live=0x%x nxt=%s "
+                                "nxtrel=%s eq=%d "
+                                "eqeff=%d ref=%s eqref=%d liveref=%d sig=%s\n"
+                                % (
+                                    start_addr,
+                                    tid,
+                                    1 if bpu_hist_valid else 0,
+                                    bb_idx,
+                                    1 if predict_taken else 0,
+                                    (
+                                        "0x%x" % _ftqc_ck
+                                        if _ftqc_ck is not None
+                                        else "none"
+                                    ),
+                                    (
+                                        "0x%x" % _ftqc_eff
+                                        if _ftqc_eff is not None
+                                        else "none"
+                                    ),
+                                    _ftqc_pend,
+                                    _ftqc_live,
+                                    (
+                                        "0x%x" % _ftqc_nxt
+                                        if _ftqc_nxt is not None
+                                        else "none"
+                                    ),
+                                    _ftqc_nxtrel,
+                                    _ftqc_eq,
+                                    _ftqc_eqeff,
+                                    (
+                                        "0x%x" % _ftqc_ref
+                                        if _ftqc_ref is not None
+                                        else "none"
+                                    ),
+                                    _ftqc_eqref,
+                                    _ftqc_liveref,
+                                    _ftqc_sig,
+                                )
+                            )
+                        # Strict uses the EFFECTIVE-vs-live form: it is exact
+                        # for every insert whose prediction is same-cycle (and
+                        # the 271 heal cases are verified equal to the value
+                        # that prediction used, per the `eqref` diagnostic).
+                        # `eqref` cannot be exact in general: the FT carries
+                        # only bb_idx, so a delayed insert cannot be matched to
+                        # its own prediction — 598 (pc,bb) keys, 313 repeating,
+                        # 236 with differing values.  Exactness needs the GHR
+                        # carried on the instruction (ADR-0043).
+                        if (
+                            bpu_hist_valid
+                            and bb_idx >= 0
+                            and _ftqc_eff is not None
+                            and _ftqc_ref is not None
+                            and _ftqc_eqref == 0
+                            and _ftqc_os.environ.get("PYO3_VAND_FTQC_STRICT")
+                            == "1"
+                        ):
+                            raise AssertionError(
+                                "VANDFTQC-MISMATCH pc=0x%x bb=%d eff=%s "
+                                "ref=0x%x live=0x%x"
+                                % (start_addr, bb_idx, _ftqc_eff, _ftqc_ref,
+                                   _ftqc_live)
+                            )
+                except AssertionError:
+                    raise
+                except Exception:
+                    pass
+                # __VAND_FTQC_END__
                 s.ftq_insert(ftq_req)
 
                 # BGE_DEBUG: trace FTQ entries around the problematic range
@@ -1430,6 +1619,71 @@ class BACCL(Component):
         # ===================================================================
         # @update_ff — Next-state commit
         # ===================================================================
+# VAND-PAIR-BEGIN
+        @update_once
+        def up_vand_pair_check():
+            if s.reset:
+                return
+            hb = getattr(s.bpu, "hist_buf", None)
+            cp = getattr(getattr(s.bpu, "cpred", None), "chkpt", None)
+            if hb is None or cp is None:
+                return
+            hout = getattr(hb, "_pair_out", None)
+            cout = getattr(cp, "_pair_out", None)
+            if hout is None or cout is None or hout[0] is None or cout[0] is None:
+                return
+            hcalls, hcyc = hout[0]
+            ccalls, ccyc = cout[0]
+            if hcyc != ccyc:
+                print("VANDPAIR-MISMATCH cyc-skew h=%d c=%d" % (hcyc, ccyc), flush=True)
+                return
+            hd = {}
+            for _pt, _pk, _ptid, _pa in hcalls:
+                hd.setdefault((_pk, _ptid), []).append(_pa)
+            cd = {}
+            for _pt, _pk, _ptid, _pa in ccalls:
+                cd.setdefault((_pk, _ptid), []).append(_pa)
+            for _key in sorted(set(hd) | set(cd)):
+                kind = _key[0]
+                tid = _key[1]
+                ha = hd.get(_key, [])
+                ca = cd.get(_key, [])
+                if kind == "squash":
+                    if len(ca) < len(ha) or len(ca) > len(ha) + 1:
+                        print("VANDPAIR-MISMATCH cyc=%d kind=%s tid=%d hist=%d%s chk=%d%s" % (hcyc, kind, tid, len(ha), ha, len(ca), ca), flush=True)
+                    elif len(ca) == len(ha) + 1 and s._vand_pair_state[1] < 8:
+                        s._vand_pair_state[1] += 1
+                        print("VANDPAIR-SOLO cyc=%d hist=%d%s chk=%d%s" % (hcyc, len(ha), ha, len(ca), ca), flush=True)
+                elif len(ha) != len(ca):
+                    print("VANDPAIR-MISMATCH cyc=%d kind=%s tid=%d hist=%d%s chk=%d%s" % (hcyc, kind, tid, len(ha), ha, len(ca), ca), flush=True)
+            _sqm = 0
+            for _key in sorted(set(hd) | set(cd)):
+                if _key[0] == "squash" and len(hd.get(_key, [])) != len(cd.get(_key, [])):
+                    _sqm += 1
+            if _sqm > 0 and s._vand_pair_state[0] < 12:
+                s._vand_pair_state[0] += 1
+                hseq = []
+                cur = hb.head(0)
+                for _ in range(64):
+                    if cur == hb.INVALID or cur < 0:
+                        break
+                    he = hb.get_by_index(cur)
+                    if he is None:
+                        break
+                    hseq.append(he.get("condBbIdx", -1))
+                    cur = hb.next_ptr(cur)
+                cseq = []
+                cur = cp.head(0)
+                for _ in range(64):
+                    if cur == cp.INVALID or cur < 0:
+                        break
+                    cseq.append(cur)
+                    cur = cp.next_ptr(cur)
+                if hseq != cseq:
+                    print("VANDPAIR-ALIGN-MISMATCH cyc=%d rows=%s cks=%s" % (hcyc, hseq, cseq), flush=True)
+                else:
+                    print("VANDPAIR-ALIGN-OK cyc=%d n=%d" % (hcyc, len(hseq)), flush=True)
+# VAND-PAIR-END
         @update_ff
         def up_bac():
             if s.reset:

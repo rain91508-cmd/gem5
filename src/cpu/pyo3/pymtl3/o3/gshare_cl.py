@@ -137,6 +137,10 @@ class GshareCL(Component):
             cfg_max_allocs_per_cycle=8,
             cfg_max_inserts_per_cycle=1,
             cfg_max_squashes_per_cycle=2,
+            cfg_max_write_entries_per_cycle=cfg_max_pending_updates,
+# VAND-PAIR-BEGIN
+            cfg_pair_tag="chkpt",
+# VAND-PAIR-END
         )
 
         # --- Local helper functions (avoid R26 direct sub-comp calls, avoid R32 external calls) ---
@@ -149,6 +153,9 @@ class GshareCL(Component):
         # --- Forwarding ports to StorageManager via //= connections ---
         s.chkpt_alloc = CallerIfcCL()
         s.chkpt_alloc //= s.chkpt.alloc
+
+        s.chkpt_write_entry_caller = CallerIfcCL()
+        s.chkpt_write_entry_caller //= s.chkpt.write_entry
 
         s.chkpt_get_by_index = CallerIfcCL()
         s.chkpt_get_by_index //= s.chkpt.get_by_index
@@ -200,6 +207,21 @@ class GshareCL(Component):
             rdy=lambda: not s.chkpt.is_full(),
             Type=None,
         )
+        # Plan-set S8 round-2 ROUTE 1 heal: write the resolved post-E GHR into an
+        # EXISTING checkpoint slot (the inherited one) so the refetched branch's
+        # row carries the GHR it actually reads with.  Reusing the inherited slot
+        # (rather than allocating a new one) avoids orphaning the live slot the row
+        # used to reference — no checkpoint-pool leak.  The write goes through
+        # StorageManager's write_entry callee and is committed in its @update_ff
+        # (no direct submodule-state write from this @update_once).
+        s.chkpt_write_entry = CalleeIfcCL(
+            method=lambda tid, idx, ghr: s.chkpt_write_entry_caller(
+                idx,
+                GshareChkptEntry(valid=True, tid=tid, ghr=ghr & s._cfg_ghr_mask),
+            ),
+            rdy=lambda: True,
+            Type=None,
+        )
 
         # --- Per-type pending buffers (R14a: one writer per type) ---
 
@@ -243,9 +265,20 @@ class GshareCL(Component):
             # branch's predicted direction (ADR-0023 store-time advance):
             # (running_ghr << 1) | pred_taken — the GHR in effect at the
             # start of the NEXT basic block.
-            adv_ghr = (
-                (s._state_ghr[tid] << 1) | (1 if taken else 0)
-            ) & s._cfg_ghr_mask
+            # ADR-0042 (2026-09-11): uncond/return/indirect/BTB-miss branches
+            # leave the GHR unchanged; the checkpoint payload is the running
+            # GHR (R) unchanged. A BTB-hit conditional advances it by its
+            # final predicted direction (R << 1) | taken. The source bit is
+            # the counter table opinion, which equals pred_taken for every
+            # conditional branch (measured 1709/1709); only the advance
+            # policy differs between branches.
+            R = s._state_ghr[tid]
+            if req.cPred_lookup_uncond:
+                adv_ghr = R & s._cfg_ghr_mask
+            else:
+                adv_ghr = (
+                    (R << 1) | (1 if taken else 0)
+                ) & s._cfg_ghr_mask
             chkpt_idx = s.chkpt_alloc(
                 tid,
                 _local_chkpt_entry(valid=True, tid=tid, ghr=adv_ghr),
@@ -303,6 +336,12 @@ class GshareCL(Component):
                 s._pending_train_valid[slot] = True
                 s._pending_train_req[slot] = req
                 s._pending_train_count = slot + 1
+                # ADR-0042 round-2 (route 1): the successor row's checkpoint is
+                # healed at the refetched branch's PREDICT (bpred_unit_cl.py),
+                # which reuses the inherited slot and writes the live GHR into it.
+                # No write-back is required here: the successor slot E allocated
+                # is already released by E's corrective squash (checkpoint
+                # squash_to), so a write-back would be inert.
 
         def _squash_to_req_method(req):
             """Buffer a bulk squash_to request for @update_ff.
@@ -568,6 +607,10 @@ class GshareCL(Component):
         """Speculative GHR update: _next_ghr = (_next_ghr << 1) | taken, masked."""
         tid = req.cPred_update_hist_tid
         taken = req.cPred_update_hist_taken
+        # ADR-0042 (2026-09-11): uncond/return/indirect/BTB-miss branches do
+        # not shift the GHR; honour the flag now that it is wired (was dead).
+        if req.cPred_update_hist_uncond:
+            return
         old = s._next_ghr[tid]
         s._next_ghr[tid] = (
             (s._next_ghr[tid] << 1) | (1 if taken else 0)
@@ -619,11 +662,15 @@ class GshareCL(Component):
                     s._next_counters[idx] = min(counter + 1, 3)
                 else:
                     s._next_counters[idx] = max(counter - 1, 0)
-            # Step 2: Replay correct direction into GHR
-            old = s._next_ghr[tid]
-            s._next_ghr[tid] = (
-                (s._next_ghr[tid] << 1) | (1 if req.cPred_train_taken else 0)
-            ) & s._cfg_ghr_mask
+            # Step 2: Replay correct direction into GHR. ADR-0042: skip for
+            # uncond/return/indirect/BTB-miss branches (they leave the GHR
+            # unchanged, so replaying would re-inject the shift the lookup
+            # no longer performs).
+            if not req.cPred_train_uncond:
+                old = s._next_ghr[tid]
+                s._next_ghr[tid] = (
+                    (s._next_ghr[tid] << 1) | (1 if req.cPred_train_taken else 0)
+                ) & s._cfg_ghr_mask
         else:
             # Non-squashed commit-time training
             chkpt_ghr = s._next_ghr[tid]
@@ -650,7 +697,7 @@ class GshareCL(Component):
             # For entries already corrected by a squash, BPredUnitCL sets
             # cPred_train_update_ghr=False so the squash-corrected GHR is
             # preserved (the counter trains here only in COMMIT mode).
-            if req.cPred_train_update_ghr:
+            if req.cPred_train_update_ghr and not req.cPred_train_uncond:
                 s._next_ghr[tid] = (
                     (chkpt_ghr << 1) | (1 if req.cPred_train_taken else 0)
                 ) & s._cfg_ghr_mask

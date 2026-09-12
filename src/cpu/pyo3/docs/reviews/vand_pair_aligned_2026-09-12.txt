@@ -1,0 +1,39 @@
+[pymtl3] using COPY : /home/cp/gem5/src/cpu/pyo3/sa-chk-assert-pymtl3
+VANDPAIR-SOLO cyc=11 hist=0[] chk=1[0]
+VANDPAIR-ALIGN-OK cyc=11 n=0
+VANDPAIR-SOLO cyc=15 hist=1[0] chk=2[0, 0]
+VANDPAIR-ALIGN-OK cyc=15 n=1
+VANDPAIR-SOLO cyc=37 hist=0[] chk=1[0]
+VANDPAIR-ALIGN-OK cyc=37 n=0
+VANDPAIR-SOLO cyc=271 hist=1[3] chk=2[3, 3]
+VANDPAIR-ALIGN-OK cyc=271 n=5
+VANDPAIR-SOLO cyc=279 hist=1[0] chk=2[0, 0]
+VANDPAIR-ALIGN-OK cyc=279 n=4
+VANDPAIR-SOLO cyc=360 hist=0[] chk=1[0]
+VANDPAIR-ALIGN-OK cyc=360 n=3
+VANDPAIR-SOLO cyc=368 hist=1[0] chk=2[0, 0]
+VANDPAIR-ALIGN-OK cyc=368 n=3
+VANDPAIR-SOLO cyc=1036 hist=1[0] chk=2[0, 0]
+VANDPAIR-ALIGN-OK cyc=1036 n=64
+VANDPAIR-ALIGN-OK cyc=1086 n=26
+VANDPAIR-ALIGN-OK cyc=1140 n=28
+VANDPAIR-ALIGN-OK cyc=1196 n=29
+VANDPAIR-ALIGN-OK cyc=1260 n=33
+PERF_COUNTERS
+  cpred predicted                        1185
+  cpred mispred squash                      3
+  cpred BTB-miss redirect                 265
+  return predicted (RAS)                    0
+  RAS mispredicts                           0
+  indirect predicted                      116
+  indirect mispredicts                      3
+  fetch resteers to BAC                     1
+  loads executed                         1726
+  LR executed                               0
+  stores executed                         822
+  SC executed                               0
+  store-violation-check squashes            0
+  ALL squashes                            353
+END_PERF_COUNTERS
+RESULT rv64ui-v-and seed=42 hashseed=<unset> det=1 perm=0 exit=1 cycles=20737 status=PASS
+PERF cpred_predicted=1185,cpred_mispred_squash=3,cpred_btb_miss_redirect=265,ras_predicted=0,ras_mispred=0,indirect_predicted=116,indirect_mispred=3,fetch_resteer_to_bac=1,load_committed=1726,lr_committed=0,store_committed=822,sc_committed=0,store_violation_squash=0,all_squashes=353

@@ -7,6 +7,37 @@ This file contains the non-negotiable methodology, the reference links,
 and the STOP conditions. It is referenced from
 [`SKILL.md`](SKILL.md); do not skip it.
 
+## Execution environment — run commands where the project lives (HOST-CONDITIONAL)
+
+**Every command must run in the environment that actually owns the project tree.** Which one that
+is depends on the agent host, so determine it once, at the start of the session, before running
+anything:
+
+| host | how to tell | how to run |
+|---|---|---|
+| **Native Linux** | `uname -s` prints `Linux`; the project is at `/home/cp/gem5` | run commands **directly**: `cd /home/cp/gem5/src/cpu/pyo3 && python3 …` |
+| **Windows host driving a WSL distro** | `uname -s` prints `MINGW*`/`MSYS*`/`CYGWIN*`, and `wsl.exe` exists; the same tree is also visible on the Windows side as `Z:\home\cp\gem5` (== `/home/cp/gem5` inside WSL) | **wrap every command**: `wsl -e bash -lc "cd /home/cp/gem5/src/cpu/pyo3 && …"` |
+
+On a Windows host, **do NOT let a Windows-side shell or a Windows-installed Python run project
+code.** The failure signature is unmistakable — if you see it, you are on the wrong host path:
+
+```
+C:\Users\…\binaries\python\versions\3.x\python3.exe: can't open file 'z:\home\cp\gem5\…': [Errno 2]
+<shim>: line 1: <some-token>: command not found
+<shim>: line 3: dirname: command not found
+```
+
+Those mean the outer Windows shell, not bash-in-WSL, parsed your command. On Linux the same command
+needs no `wsl` prefix at all — so **never hardcode `wsl -e bash -lc` into a script, a Makefile, or
+skill text without the host condition above.**
+
+**Corollary — never build a command by nesting a heredoc inside the wrapper.** On a Windows host,
+`wsl -e bash -lc "cat > f <<'EOF' … EOF"` is parsed by the OUTER shell first: the redirect can fire
+early, every line of the body is executed as a shell command, and the file ends up truncated or
+garbage while the "verification" may pass against an empty file (see TRAPS #21). Write files with
+the file-writing tool (the Windows-side path `Z:\home\cp\gem5\…` and the WSL path are the same
+file), then run/verify them via the wrapper.
+
 ## Iron Rule: Spec First, Code Second (and when to STOP)
 
 **NEVER base your understanding solely on reading the `.py` CL code.**

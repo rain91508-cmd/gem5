@@ -25,12 +25,15 @@ class CPredLookupReq:
     cPred_lookup_req_valid: bool = False  # request valid
     cPred_lookup_pc: int = 0  # program counter (AddrWidth)
     cPred_lookup_tid: int = 0  # thread ID
+    # ADR-0042 (2026-09-11): uncond/return/indirect/BTB-miss branches leave the GHR unchanged; carries uncond-ness for gshare.
+    cPred_lookup_uncond: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "cPred_lookup_req_valid": bool(self.cPred_lookup_req_valid),
             "cPred_lookup_pc": _u64(self.cPred_lookup_pc),
             "cPred_lookup_tid": self.cPred_lookup_tid,
+            "cPred_lookup_uncond": bool(self.cPred_lookup_uncond),
         }
 
     @classmethod
@@ -39,6 +42,7 @@ class CPredLookupReq:
             cPred_lookup_req_valid=d.get("cPred_lookup_req_valid", False),
             cPred_lookup_pc=d.get("cPred_lookup_pc", 0),
             cPred_lookup_tid=d.get("cPred_lookup_tid", 0),
+            cPred_lookup_uncond=d.get("cPred_lookup_uncond", False),
         )
 
 
@@ -146,6 +150,8 @@ class CPredTrainReq:
     # checkpoint-restore arm behaves exactly as before.
     cPred_train_restore_ghr: int = 0
     cPred_train_restore_valid: bool = False
+    # ADR-0042 (2026-09-11): uncond/return/indirect/BTB-miss branches leave the GHR unchanged, so the train GHR replay in _do_train must be skipped for them.
+    cPred_train_uncond: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -160,6 +166,7 @@ class CPredTrainReq:
             "cPred_train_no_lookup": bool(self.cPred_train_no_lookup),
             "cPred_train_restore_ghr": _u64(self.cPred_train_restore_ghr),
             "cPred_train_restore_valid": bool(self.cPred_train_restore_valid),
+            "cPred_train_uncond": bool(self.cPred_train_uncond),
         }
 
     @classmethod
@@ -178,6 +185,7 @@ class CPredTrainReq:
             cPred_train_restore_valid=d.get(
                 "cPred_train_restore_valid", False
             ),
+            cPred_train_uncond=d.get("cPred_train_uncond", False),
         )
 
 

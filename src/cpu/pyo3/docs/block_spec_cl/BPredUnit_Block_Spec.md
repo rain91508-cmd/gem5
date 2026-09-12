@@ -355,7 +355,13 @@ predict(tid, pc):
         predTaken ← false
 
     // Phase 3: Speculative history update
+    // ADR-0042 (2026-09-11): the GHR advances ONLY for a BTB-hit CONDITIONAL
+    // branch, by its final predicted direction.  An unconditional / return /
+    // indirect branch still carries predTaken (=1) for its own prediction and
+    // for the target mux, but contributes NO bit and NO shift to the GHR
+    // (cPred_update_hist_uncond is honoured, not ignored).
     cPred.updateHistories(tid, pc, uncond, predTaken, target, condHistIdx)
+       //  -> counter/index path for all branches; GHR shift iff !uncond
     if iPred:
         iPred.specUpdate(tid, bb_idx, pc, predTaken, target, branch_type, indHistIdx)
 
@@ -363,6 +369,11 @@ predict(tid, pc):
     hist_buf[bb_idx] ← {type=btb_type, call=btb_is_call, uncond,
                          mispredict=False, condHistIdx, rasHistIdx, indHistIdx}
     // Non-participating predictors: write valid=False at bb_idx
+
+    // ADR-0042: the cond checkpoint at condHistIdx carries the GHR value the
+    // register holds AFTER this branch's event — (R<<1)|predTaken for a
+    // BTB-hit conditional, R UNCHANGED for a branch the GHR does not track.
+    // It must never be derived from the direction counter table.
 
     return (taken=predTaken, target=target, bb_idx=bb_idx)
 ```
