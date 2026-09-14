@@ -25,6 +25,9 @@ if _pymtl3_dir not in sys.path:
 from pyisa.riscv.riscv_isa import RiscvISA
 from pymtl3 import *
 
+# PYO3_ILLEGAL_DBG stall diagnostic state (module-level, env-gated).
+_DIAG_STALL = {}
+
 from .csr_file_cl import MISCREG_PRV_KEY
 from .interfaces.backward_ctrl_ifc import (
     BackwardCtrlBus,
@@ -219,6 +222,13 @@ class CommitCL(Component):
         s._state_avoid_quiesce_live_lock = [False] * s._cfg_max_threads
         s._state_trap_squash = [False] * s._cfg_max_threads
         s._state_tc_squash = [False] * s._cfg_max_threads
+        # round-28 (P1 illegal): persistent per-thread latch carrying the
+        # commit-origin Simple (trap/squashAfter) squash anchor — the ROB
+        # head's OWN bb_idx, captured at trap/squashAfter SET time (head still
+        # points at the instruction). _next_bc_bb_idx is reset to -1 at the
+        # top of up_commit each cycle, so it cannot carry this across the
+        # trap-Latency/squashAfter delay; this committed latch does.
+        s._state_cmt_simple_bb_idx = [-1] * s._cfg_max_threads
         s._state_interrupt = _make_fault_info_list()
         # Plan-set 2026-08-25 (G-A): the pending interrupt source is now a
         # bare per-thread external-request bit (list of bool), not a
@@ -283,6 +293,9 @@ class CommitCL(Component):
         s._next_avoid_quiesce_live_lock = [False] * s._cfg_max_threads
         s._next_trap_squash = [False] * s._cfg_max_threads
         s._next_tc_squash = [False] * s._cfg_max_threads
+        # round-28 (P1 illegal): next-cycle copy of the commit-origin Simple
+        # squash-anchor latch (charged at trap/squashAfter set time).
+        s._next_cmt_simple_bb_idx = [-1] * s._cfg_max_threads
         s._next_interrupt = _make_fault_info_list()
 
         s._next_selected_thread = 0
@@ -593,6 +606,10 @@ class CommitCL(Component):
                 )
                 s._next_trap_squash[tid] = s._state_trap_squash[tid]
                 s._next_tc_squash[tid] = s._state_tc_squash[tid]
+                # round-28 (P1 illegal): preserve the commit-origin Simple
+                # squash-anchor latch across cycles (charged at trap/squashAfter
+                # set time, read at squash-fire time).
+                s._next_cmt_simple_bb_idx[tid] = s._state_cmt_simple_bb_idx[tid]
                 s._next_interrupt[tid] = s._state_interrupt[tid]
 
             s._next_selected_thread = s._state_selected_thread
@@ -843,6 +860,10 @@ class CommitCL(Component):
                     # FreeList write-port breaks in the FIP drain below.
                     s._next_bc_squash[tid] = True
                     s._next_bc_rename_squash[tid] = True
+                    # round-28 (P1 illegal): carry the trap-origin Simple
+                    # squash anchor (head's bb_idx captured at trap-set) into
+                    # bc_bb_idx so BAC _bulk_squash_to releases younger rows.
+                    s._next_bc_bb_idx[tid] = s._state_cmt_simple_bb_idx[tid]
                     # Mark this as a trap squash so rename restores spec_map
                     # from arch_map (precise architectural state) instead of
                     # from a stale checkpoint.  Instructions after the most
@@ -877,6 +898,10 @@ class CommitCL(Component):
                     # revised discard-site assert set).
                     s._next_bc_squash[tid] = True
                     s._next_bc_rename_squash[tid] = True
+                    # round-28 (P1 illegal): carry the squashAfter-origin
+                    # Simple squash anchor (serialize-after head's bb_idx,
+                    # captured when SquashAfterPending was set) into bc_bb_idx.
+                    s._next_bc_bb_idx[tid] = s._state_cmt_simple_bb_idx[tid]
                     s._next_bc_iew_squash[tid] = True
                     s._next_bc_decode_squash[tid] = True
                     s._next_bc_rename_rob_squashing[tid] = True
@@ -1065,6 +1090,37 @@ class CommitCL(Component):
                                     s.violation_ack(tid)
                 s._pending_iew = None
 
+            # ANALYZER-DIAG (env-gated, PYO3_SQUASHORIGIN=1): per-cycle commit
+            # squash origin. Diagnoses exactly which source (trap/squashAfter/
+            # iew) set _next_bc_squash, plus the squash pc/doneSeq/bb_idx that
+            # feed BAC's Simple/Corrective. Diagnostic only — no state change.
+            if os.environ.get("PYO3_SQUASHORIGIN"):
+                s._diag_cycle = getattr(s, "_diag_cycle", 0) + 1
+                _soc = s._diag_cycle
+                for _tid in range(s._cfg_max_threads):
+                    if s._next_bc_squash[_tid]:
+                        _spc = s._next_bc_commit_pc[_tid]
+                        if _spc is None:
+                            _spc = 0
+                        _tp = s._state_trap_pc[_tid]
+                        _hb = None
+                        _hsn = -1
+                        if rob_resp is not None and rob_resp.rob_head_valid:
+                            _hb = rob_resp.rob_head_inst.robhi_pc
+                            _hsn = rob_resp.rob_head_inst.robhi_seqnum
+                        print(
+                            f"[SQUASHORIGIN] cyc={_soc} tid={_tid} "
+                            f"src={squash_src_txt[_tid]} "
+                            f"sq_pc=0x{(_spc or 0):x} "
+                            f"doneSeq={s._next_bc_done_seqnum[_tid]} "
+                            f"bc_bb_idx={s._next_bc_bb_idx[_tid]} "
+                            f"commit_bb_idx={s._next_bc_commit_bb_idx[_tid]} "
+                            f"trap_pc=0x{(_tp or 0):x} "
+                            f"head_pc=0x{(_hb or 0):x} head_sn={_hsn} "
+                            f"status={s._next_commit_status[_tid]}",
+                            flush=True,
+                        )
+
             # --------------------------------------------------------------
             # 5. commitInsts() (Spec Section 3.2)
             # --------------------------------------------------------------
@@ -1212,6 +1268,23 @@ class CommitCL(Component):
                                 break
                 commit_selected = selected_tid
 
+                if os.environ.get("PYO3_ILLEGAL_DBG"):
+                    _DIAG_STALL["n"] = _DIAG_STALL.get("n", 0) + 1
+                    if _DIAG_STALL["n"] % 100 == 0:
+                        print(
+                            f"[CMT-HEAD] cyc={getattr(s, '_diag_cycle', 0)} "
+                            f"status={s._next_commit_status[selected_tid]} "
+                            f"hvalid={rob_resp.rob_head_valid_per_thread[selected_tid]} "
+                            f"hpc=0x{rob_resp.rob_head_inst.robhi_pc:x} "
+                            f"hseq={rob_resp.rob_head_inst.robhi_seqnum} "
+                            f"hex={rob_resp.rob_head_inst.robhi_executed} "
+                            f"hst={rob_resp.rob_head_inst.robhi_status} "
+                            f"hfv={rob_resp.rob_head_inst.robhi_fault.fault_valid} "
+                            f"rob_free={rob_resp.rob_free_entries_per_thread[selected_tid]} "
+                            f"last_cmt={s._next_last_committed_seqnum[selected_tid]}",
+                            flush=True,
+                        )
+
                 if s._next_commit_status[selected_tid] == CommitStatus.Running:
                     # commitInsts loop (Spec Section 3.2)
                     # Use per-thread valid/ready (always populated by ROB
@@ -1237,9 +1310,43 @@ class CommitCL(Component):
                     # instructions need to be released BEFORE they can execute.
                     if head_valid:
                         head = rob_resp.rob_head_inst
+                        if os.environ.get("PYO3_ILLEGAL_DBG"):
+                            _dl = _DIAG_STALL.setdefault("last_cmt", -1)
+                            if s._next_last_committed_seqnum[selected_tid] == _dl:
+                                _DIAG_STALL["cnt"] = _DIAG_STALL.get("cnt", 0) + 1
+                            else:
+                                _DIAG_STALL["cnt"] = 0
+                            _DIAG_STALL["last_cmt"] = s._next_last_committed_seqnum[
+                                selected_tid
+                            ]
+                            if _DIAG_STALL["cnt"] % 200 == 100:
+                                print(
+                                    f"[CMT-STALL] cyc={getattr(s, '_diag_cycle', 0)} "
+                                    f"head_pc=0x{head.robhi_pc:x} seq={head.robhi_seqnum} "
+                                    f"ex={head.robhi_executed} st={head.robhi_status} "
+                                    f"fv={head.robhi_fault.fault_valid} ready={head_ready} "
+                                    f"rob_free={rob_resp.rob_free_entries_per_thread[selected_tid]}",
+                                    flush=True,
+                                )
 
                         # Update PC to head instruction's PC
                         commit_new_pc[selected_tid] = head.robhi_pc
+
+                        # --- ANALYZER-DIAG (env-gated, PYO3_PERITER_AUDIT=1) ---
+                        # round-25: commit stage (C).  A 0x1f8 instruction
+                        # retired at the ROB head.  Confirms whether a 0x1f8
+                        # ROB entry actually commut the head.
+                        import os as _ai_os
+                        if _ai_os.environ.get("PYO3_PERITER_AUDIT") == "1":
+                            try:
+                                with open("/tmp/periter_audit.txt", "a") as _ai_f:
+                                    if (int(head.robhi_pc) & 0xFFFFFFFF) in (0x1F8, 0x800001F8):
+                                        _ai_f.write(
+                                            "COMMIT pc=0x%x bb=%s eob=%s\n"
+                                            % (int(head.robhi_pc), int(head.robhi_bb_idx), int(head.robhi_end_of_bb))
+                                        )
+                            except Exception:
+                                pass
 
                         # Step 6: If head is squashed, silently retire.
                         # Retire up to commitWidth squashed heads per cycle.
@@ -1296,6 +1403,17 @@ class CommitCL(Component):
                                 CommitStatus.TrapPending
                             )
                             s._next_bc_trap_pending[selected_tid] = True
+                            # round-28 (P1 illegal): seed the commit-origin
+                            # Simple/trap squash anchor from the ROB head's OWN
+                            # bb_idx, captured while head STILL points at the
+                            # trapped/faulted/interrupted instruction (NOT at
+                            # trap-fire, where head may have advanced). BAC uses
+                            # bc_bb_idx for _bulk_squash_to; without this it
+                            # stays -1 (default) and releases nothing, pinning
+                            # the hist/ck pool full (0x1f8 self-loop leak).
+                            s._next_cmt_simple_bb_idx[selected_tid] = (
+                                head.robhi_bb_idx
+                            )
                             s._next_no_squash_from_tc[selected_tid] = True
                             _int_fault = s._state_interrupt[selected_tid]
                             _int_updates = _build_head_trap_dict(
@@ -1395,6 +1513,13 @@ class CommitCL(Component):
                                     CommitStatus.TrapPending
                                 )
                                 s._next_bc_trap_pending[selected_tid] = True
+                                # round-28 (P1 illegal): seed the commit-origin
+                                # Simple/trap squash anchor from the ROB head's
+                                # OWN bb_idx (captured while head still points at
+                                # the MCE-faulted instruction).
+                                s._next_cmt_simple_bb_idx[selected_tid] = (
+                                    head.robhi_bb_idx
+                                )
                                 s._next_no_squash_from_tc[selected_tid] = True
                                 _mce_updates = _build_head_trap_dict(
                                     selected_tid,
@@ -1455,6 +1580,13 @@ class CommitCL(Component):
                             and head.robhi_status == 0
                             and not head.robhi_fault.fault_valid
                         ):
+                            if os.environ.get("PYO3_ILLEGAL_DBG"):
+                                print(
+                                    f"[CMT-NSREL] cyc={getattr(s, '_diag_cycle', 0)} "
+                                    f"pc=0x{head.robhi_pc:x} seq={head.robhi_seqnum} "
+                                    f"ex={head.robhi_executed} st={head.robhi_status}",
+                                    flush=True,
+                                )
                             # Non-speculative handling (Spec Section 3.5)
                             # Fix 11: rob_clear_can_commit removed — it
                             # cleared can_commit for the head, which is
@@ -1511,6 +1643,17 @@ class CommitCL(Component):
                                         selected_tid
                                     ] = True
                         elif head.robhi_fault.fault_valid:
+                            if os.environ.get("PYO3_ILLEGAL_DBG") and (
+                                0x800000E0 <= head.robhi_pc <= 0x80000100
+                            ):
+                                print(
+                                    f"[CMT-FAULT] cyc={getattr(s, '_diag_cycle', 0)} "
+                                    f"pc=0x{head.robhi_pc:x} seq={head.robhi_seqnum} "
+                                    f"ex={head.robhi_executed} st={head.robhi_status} "
+                                    f"rc={rob_req.rob_retire_count} "
+                                    f"code={head.robhi_fault.fault_code}",
+                                    flush=True,
+                                )
                             # Fault/trap handling (Spec Section 3.6)
                             # The iew_has_stores guard from the spec is
                             # relaxed here: for bare-metal testing, the SQ
@@ -1527,6 +1670,13 @@ class CommitCL(Component):
                                     CommitStatus.TrapPending
                                 )
                                 s._next_bc_trap_pending[selected_tid] = True
+                                # round-28 (P1 illegal): seed the commit-origin
+                                # Simple/trap squash anchor from the ROB head's
+                                # OWN bb_idx (captured while head still points at
+                                # the faulting instruction).
+                                s._next_cmt_simple_bb_idx[selected_tid] = (
+                                    head.robhi_bb_idx
+                                )
                                 # noSquashFromTC: prevent TC squash during
                                 # trap critical section (Spec Section 3.6)
                                 s._next_no_squash_from_tc[selected_tid] = True
@@ -1694,6 +1844,17 @@ class CommitCL(Component):
                                     )
                         else:
                             # Normal commit (Spec Section 3.4)
+                            if os.environ.get("PYO3_ILLEGAL_DBG") and (
+                                0x800000E0 <= head.robhi_pc <= 0x80000100
+                            ):
+                                print(
+                                    f"[CMT-COMMIT] cyc={getattr(s, '_diag_cycle', 0)} "
+                                    f"pc=0x{head.robhi_pc:x} seq={head.robhi_seqnum} "
+                                    f"ex={head.robhi_executed} st={head.robhi_status} "
+                                    f"fv={head.robhi_fault.fault_valid} "
+                                    f"rc={rob_req.rob_retire_count}",
+                                    flush=True,
+                                )
                             # Fix 11: After removing rob_clear_can_commit
                             # from the non-spec branch, can_commit is only
                             # set by WriteBack (never cleared). So the else
@@ -1975,6 +2136,16 @@ class CommitCL(Component):
                                 )
                                 s._next_squash_after_pc[selected_tid] = (
                                     head.robhi_pc + head.robhi_inst_size
+                                )
+                                # round-28 (P1 illegal): seed the commit-origin
+                                # Simple/squashAfter anchor from the serialize-
+                                # after head's OWN bb_idx, captured on the cycle
+                                # SquashAfterPending is set (head is still this
+                                # instr) — NOT at Phase-2 squash-fire, where head
+                                # has advanced past it. Corrigates round-21's
+                                # _next_last_valid_bb_idx (also -1 for BTB-hit).
+                                s._next_cmt_simple_bb_idx[selected_tid] = (
+                                    head.robhi_bb_idx
                                 )
 
             # --------------------------------------------------------------
@@ -2545,6 +2716,7 @@ class CommitCL(Component):
                 s._state_avoid_quiesce_live_lock = [False] * s._cfg_max_threads
                 s._state_trap_squash = [False] * s._cfg_max_threads
                 s._state_tc_squash = [False] * s._cfg_max_threads
+                s._state_cmt_simple_bb_idx = [-1] * s._cfg_max_threads
                 s._state_interrupt = _make_fault_info_list()
                 s._state_selected_thread = 0
                 s._state_rr_ptr = 0
@@ -2663,6 +2835,11 @@ class CommitCL(Component):
                     )
                     s._state_trap_squash[tid] = s._next_trap_squash[tid]
                     s._state_tc_squash[tid] = s._next_tc_squash[tid]
+                    # round-28 (P1 illegal): commit the Simple squash-anchor
+                    # latch (set at trap/squashAfter set time).
+                    s._state_cmt_simple_bb_idx[tid] = (
+                        s._next_cmt_simple_bb_idx[tid]
+                    )
                     s._state_interrupt[tid] = s._next_interrupt[tid]
                     s._state_trap_retire_sent[tid] = s._next_trap_retire_sent[
                         tid

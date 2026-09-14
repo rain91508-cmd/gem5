@@ -318,8 +318,10 @@ class BACCL(Component):
         s.ftq_is_ready = CallerIfcCL(Type=None)  # Returns bool
         s.ftq_get_by_bb_idx = CallerIfcCL(Type=None)  # Returns entry dict
         s.ftq_get_oldest_bpu_anchor = CallerIfcCL(Type=None)
-        # NOTE: _squash_bpu_histories uses get_oldest_bpu_anchor() + bulk
-        # squash_to() per Frontend Spec Section 3.5.2. No per-entry iteration.
+        # NOTE (round-21): _squash_bpu_histories / commit-origin Simple squash
+        # no longer call get_oldest_bpu_anchor — the anchor is BAC's own
+        # _next_last_valid_bb_idx (FTQ-empty no longer degenerates to -1 no-op).
+        # The interface stays declared for block-test mocking; no caller left.
         s.ftq_clear_bpu_history = CallerIfcCL(Type=None)
 
         # Wire BAC FTQ callers to FTQ callees
@@ -545,18 +547,36 @@ class BACCL(Component):
                 else:
                     # Simple squash (non-control or trap)
                     s._squash(corrected_pc, tid)
+                    # round-21 (user-directed): the squash anchor comes from the
+                    # commit side / BAC's own maintained current-BB hist row —
+                    # NOT the FTQ.  bc_bb_idx is mispredict-only (set by rob_find
+                    # in commit_cl.py; -1 for trap/squashAfter), so fall back to
+                    # _next_last_valid_bb_idx (BAC's maintained current-BB row).
+                    # When the FTQ is already empty, ftq_get_oldest_bpu_anchor()
+                    # would return -1 and bpred's bb_idx<0 early-return would
+                    # release nothing, pinning the hist/ck pool full; this source
+                    # keeps the squash effective (release younger-than-current-BB
+                    # rows) regardless of FTQ state.
+                    sq_anchor = tick_req.bc_bb_idx[tid]
+                    if sq_anchor < 0:
+                        sq_anchor = s._next_last_valid_bb_idx[tid]
+                    # ANALYZER-DIAG (env-gated, PYO3_SQUASHORIGIN=1): commit
+                    # Simple (non-mispredict) squash anchor chain — the exact
+                    # sq_anchor fed to bpred _bulk_squash_to, and its origin.
+                    if __import__("os").environ.get("PYO3_SQUASHORIGIN"):
+                        print(
+                            f"[BAC_SIMPLE_SQ] tid={tid} ci.pc=0x{ci.pc:x} "
+                            f"doneSeq={ci.doneSeqNum} "
+                            f"bc_bb_idx={tick_req.bc_bb_idx[tid]} "
+                            f"last_valid={s._next_last_valid_bb_idx[tid]} "
+                            f"sq_anchor={sq_anchor}",
+                            flush=True,
+                        )
                     s.bpu_squash_req(
                         BPUSquashReq(
                             bpu_squash_valid=True,
                             bpu_squash_type=SquashType.Simple,
-                            # L1 (plan-set 2026-09-12, grill option c): a commit-origin
-                            # Simple squash must carry the REAL rollback anchor (oldest
-                            # FTQ bpu anchor; BAC Block Spec §3.5: type=0 -> oldest_anchor)
-                            # so _do_squash truncates+recycles younger hist rows. bc_bb_idx
-                            # is -1 for traps (commit_cl.py), which made every trap squash a
-                            # silent hist no-op and pinned the 64-entry pool. Getter <0
-                            # keeps -1: _do_squash's bb_idx<0 early-return is a safe no-op.
-                            bpu_squash_bb_idx=s.ftq_get_oldest_bpu_anchor(tid),
+                            bpu_squash_bb_idx=sq_anchor,
                             bpu_squash_tid=tid,
                         )
                     )
@@ -1155,14 +1175,21 @@ class BACCL(Component):
 
         # --- squashBpuHistories() — BAC Block Spec Section 2.7.1 ---
         def _squash_bpu_histories(tid):
-            """Bulk squash all FTQ-anchored BPU histories — O(1) per sub-predictor.
+            """Bulk squash BPU histories to BAC's maintained current-BB row
+            (anchor) — O(1) per sub-predictor.
 
             Spec reference: Frontend Block Spec Section 3.5.2.
             O(1) per sub-predictor bulk squash.
 
+            round-21 (user-directed): the anchor is BAC's OWN maintained
+            current-BB hist row (_next_last_valid_bb_idx), NOT the FTQ's
+            oldest bpu anchor.  This keeps the bulk squash_to effective when
+            the FTQ is empty (ftq_get_oldest_bpu_anchor would return -1 and
+            the bpred bb_idx<0 early-return would release nothing).
+
             Algorithm:
-              1. Find oldest FTQ entry with bpu_history_valid=True
-                 (get_oldest_bpu_anchor)
+              1. Read BAC's maintained current-BB anchor
+                 (_next_last_valid_bb_idx[tid])
               2. Call BPU squash_to(anchor) which bulk-restores all 4
                  sub-predictor checkpoint SRAMs in O(1)
               3. FTQ cleanup is performed separately by the caller
@@ -1170,7 +1197,7 @@ class BACCL(Component):
 
             No per-entry iteration or scanning required.
             """
-            anchor = s.ftq_get_oldest_bpu_anchor(tid)
+            anchor = s._next_last_valid_bb_idx[tid]
             if anchor >= 0:
                 s.bpu_squash_to(
                     BPUSquashReq(
