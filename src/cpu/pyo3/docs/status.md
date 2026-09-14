@@ -6,61 +6,36 @@
 
 ***
 
-Last updated: 2026-09-12 (session: cosim — Tasks A+B+C IMPLEMENTED+VERIFIED+COMMITTED `0ac5dbbb72`, merged with origin/pycpu (remote CL-model state kept); CI co-sim flow on pyo3-ci branch `cosim-ci`. Remote debug13-cont/debug14 board follows below.)
+Last updated: 2026-09-14 (merged origin/pycpu incl. cosim `0ac5dbbb72`; debug15 P1+P2 fixes both COMMITTED).
+
+> **Merge note (2026-09-14):** pulled origin/pycpu — merged the 2026-09-12 cosim arc
+> (`tools/cosim/*`, spike-lockstep ADR 0013, plan-set, cosim CI flow on branch `pyo3-ci`,
+> `.gitmodules` fork-repoint still PENDING). Remote arcs below are in `session_log.md`.
 
 ## Current Focus
 
-**2026-09-12 cosim — Tasks A+B+C ALL MERGED + RE-VERIFIED ON CANONICAL + COMMITTED `0ac5dbbb72` (+ merge of origin/pycpu). cosim v1 is FUNCTIONAL and already caught real CL bugs.**
+**2026-09-14 — debug15 P1 + P2 both FIXED, VERIFIED and COMMITTED on canonical.**
 
-- **Task B driver** merged to `tools/cosim/{cosim.py,run_cosim.py}` (1609+155 lines): external sim_tick driver; strict lockstep, abort-on-first-mismatch with full context report; 13 mappings (fflags fcsr-0x003→Spike-0x001, priv pseudo-CSR drop, PA `&0xFFFFFFFF` both sides, per-byte-lane store stream, tohost rule M8); D11 tightened to ADR-0012 predicate (incl. c.* forms); **D19 final = SC source `spike`-natural + compare DEFAULT** (lrsc: 1028 SCs, 1028 agree, 0 mismatch, halt 6285 commits; `--sc-verdict-source always` reproduces the desync harm, proving natural is real). Task C pre-tick workaround deleted (single-source reads). Determinism: architectural fields md5-stable; only CL timing fields jitter (pre-existing).
-- **REAL CL FINDINGS (the feature working — gate test NOT green BY DESIGN):** every `-p-` test aborts at **commit 38 `pc=0x800000e0 csrwi mnstatus,8` (cause=2 both models)**: (F1) `mtval` CL=0 vs Spike=0x74445073 — `commit_cl.py:2498` gates mtval on `fault_addr!=0`, never set for illegal-instr; (F2) trapping insn's **`mnstatus`(0x744)=8 writeback survives** — violates "trap at commit ⇒ no state commit" (`commit_cl.py:2408-2498`) AND the CL's own illegal-write doc (`fu_pool_cl.py:1020`); (F3, fmadd) `mstatus.FS` never →Dirty on FP use, `SD` bit unimplemented (csr300 at commits 70/75/237); (F4, out-of-gate `rv64ui-p-ma_data`) CL executes misaligned `lh`, Spike traps cause=4 — no misalignment check in LQ. **F2/F4 smell like spec gaps → next session = debug-flow grill, do NOT auto-fix.**
-- **Also found**: `--log-commits` cannot print non-memory traps → existing gold `.trace`s under-report traps; `diff_spike.py` invalid oracle for D8 (cosim supersedes). Task C fix (priv pre-tick universal bug + latent dest race) verified: PRIV_DIV 1–2/test → 0.
-- **COMMITTED `0ac5dbbb72`** (12 paths: fork gitlink → `ea9682ca` on `fork` branch `cosim-pycpu`; **`.gitmodules` still upstream — the pinned fork commit is only fetchable from the fork; repoint pending user decision. CI clones the fork by name, so this does not block it.** readout+selftest, driver ×2, run_cosim_all.sh, make_ci_report --warn-suites, plan-set, ADR 0013, CONTEXT). v1 bar per D22 = lens; green-on-full-seed needs F1–F3 CL fixes first (separate debug session).
+**P2 (rv64uzbb-v-clz) — FIXED + COMMITTED `e40d24ebb2`.** Root cause: `bpred_unit_cl.py::_complete_prediction`
+cold-start `_own_ck` unbound (`cpred_chkpt_alloc_ghr` pool full → `RuntimeError` was swallowed →
+`UnboundLocalError`). GRILLED fix: pool-full → BAC backpressure
+(`BPUPredictResp(valid=False, bpu_hist_full=True)`, mirroring entry gate + hist-alloc-fail path),
+`_own_ck=None` defensive. Spec-gap closed in BPredUnit_Block_Spec §3.1/§3.4. Canonical VERIFIED:
+v-clz PASS@18278 (was ERROR), tc-p twin 1497, 10/10 targets/neighbors/guards PASS, block suites
+15/177 (== baseline, no new).
 
-- **CI co-sim flow (2026-09-12, branch `cosim-ci` pushed to public pyo3-ci; NOT yet on main):** **`enable_cosim` workflow switch cosims INSIDE the EXISTING o3-core test jobs** (user correction — no extra jobs): the `-p-` job and each `-v-` shard run `run_cosim_all.sh` as an extra step over the SAME ELFs/shard after the functional pass, `setup-pyo3` gains `build_spike` (apt dtc/boost/python3-dev → build libriscv → `pycosim/build.sh`; clones the PUBLIC fork at `cosim-pycpu`, never the gem5 gitlink), job caps widen only when cosim is on (p 120→360, v 240→480). **Report-only (D22):** Gate awk excludes `^cosim` suites, prints one `::warning N of M not GREEN`; `make_ci_report.py --warn-suites cosim-` (default) annotates cosim rows as `::warning`. Runner-side `run_cosim_all.sh` (gem5, committed): per-test subprocess, same perm-seed formula as `run_regression_status.sh` (identical schedules explored), D20 exclusions (ziccid/hypervisor), standard result grammar + `# suite=cosim-*` persist header, always exits 0. Smoke-verified incl. PYO3_SHARD + persist + gate/report parsing; branch action refs pinned `@cosim-ci` (flip to `@main` at merge).
-- **Open follow-ups:** `.gitmodules` fork-repoint decision; push once this merge lands; first real cosim CI dispatch after the runner-side files are on the tested ref (now committed here).
-
-Last updated: 2026-09-12 (session: debug13-cont — **promotion R_{n+1} fix (R3D) LANDED on canonical**:
-`rv64ui-v-and` 20874 → **20339 cycles PASS**, `all_squashes` 367 → **355**; committed on top of
-`d20ec150e1`. Also: debug14 — **Phase-1 ANALYSIS of `rv64uc-v-rvc` + `rv64ui-v-sh` TIMEOUTs** on
-canonical `d20ec150e1`; two analyzers dispatched in parallel on
-`sa-rvc-v-timeout-pymtl3` / `sa-sh-v-timeout-pymtl3`; plan-set written + grill closed (option (c)),
-Phase-2 implementer dispatched — board below is debug14's live state)
-
-## Current Focus
-
-> **debug13-cont model change note (2026-09-12):** `bpred_unit_cl.py` gained the ADR-0023 §4
-> checkpoint allocation on the resolve-time promotion path (R_{n+1} = `(live GHR << 1) | actual`,
-> via the previously-dead `chkpt_alloc_ghr` API; measured 20874 → 20339, review
-> `review_2026-09-12-vand-promotion-restore-ghr-experiment.md` §4d/§4e). Regression guard updated
-> accordingly: **`rv64ui-v-and` reference is now 20339** (was 20874). Residual plan gap (§5): the
-> payload base term is the live register; the true predict-time read GHR must be carried with the
-> instruction (20874 → 19995 measured) — needs an interface ADR.
-
-
-**2026-09-12 — L1 option (c) MERGED + VERIFIED + STAGED on canonical. `rv64uc-v-rvc` + `rv64ui-v-sh`
-TIMEOUT FIXED.** One-line fix in bac_cl.py Priority-1 Simple branch:
-`bpu_squash_bb_idx=tick_req.bc_bb_idx[tid]` → `s.ftq_get_oldest_bpu_anchor(tid)` (spec BAC_Block_Spec
-§3.5: type=0 → oldest_anchor; trap squashes now actually truncate+recycle younger hist rows; `-1`
-fallback kept for no-anchor). **Canonical VERIFIED-PASS (sub-agent):** rvc-v **46,226** PASS (det=1 +
-perm=1 identical), v-sh **31,692** PASS (det=1 + perm=1 identical) — both were TIMEOUT@200K; guards
-uc-p-rvc 1,589 / ua-v-lrsc 47,263 / ui-v-and 20,887 (≈20339 ref) / si-p-dirty 2,249 (ADR-0016 hold
-intact) / ui-v-sll 35,979 all PASS; BPredUnit+BAC 176/16 (same 16 pre-existing, no new), FrontEnd
-68/4 (pre-existing flows). **ziccid-v TIMEOUT@270K proven PRE-EXISTING on canonical** (A/B: identical
-SCHEDHASH ff179c720261 both sides; NOT a regression of this fix). STAGED (index = last known good).
-L2 (ADR-0022 Part-2 latched release boundary) **DEFERRED — not needed to fix these two tests**;
-copies `sa-rvc-v-timeout-pymtl3`/`sa-sh-v-timeout-pymtl3` KEPT for their env-gated diagnostics
-should L2/ziccid-v be pursued. Pending user: commit, and L2/ziccid-v disposition.
-- **rvc-v:** known `-v-` stall history — "deterministic no-commit stall at seq=22804, kernel VA
-  `0xffffffffffe00150`" (2026-08-31); prior focuses: "rvc = fetch-geometry gap" and the Sv39
-  DATA-path demand-paging class (R5), the latter REFUTED for fmadd-v in
-  `2026-09-07-plan-set-vv-failures.md` (real cause = never-predicted S-handler loop-back / BTB-miss
-  mid-FT branch, cf. ziccid-v). Also `2026-08-31-plan-set-rvc-machinst-width.md` and
-  `2026-08-31-plan-set-vv-sv39-fetch-fault-livelock.md`. Gold trace exists:
-  `spike-traces/rv64uc-v-rvc.trace`.
-- **v-sh:** no dedicated prior analysis; sibling `rv64ui-v-ld_st` FAIL (tohost `0x0101000000000041`)
-  is an OPEN regression. Gold trace does NOT exist yet (must be generated).
-Pending: synthesize plan-set doc + grill gate (Phase 2 blocked until user consensus).
+**P1 (rv64mi-p-illegal) — FIXED + COMMITTED `5452e0027e`.** Full root-cause chain pinned:
+0x1f8 (`jal x0,self`) self-loop allocates a hist row/iteration; every commit-origin Simple
+(trap/CSPR serialize-after) squash carried bb_idx=-1 (commit defaults bc_bb_idx=-1 for
+non-mispredict; BAC fallback `_next_last_valid_bb_idx` is only seeded by BTB-miss placeholder →
+-1 for BTB-hit) → bpred `_bulk_squash_to` bb_idx<0 early-return released nothing → hist/ck pool
+full → BAC hist_full stops fetch → frontend starves → TIMEOUT. **Fix:** commit_cl.py adds a
+persistent per-thread latch `_state/_next_cmt_simple_bb_idx` capturing `head.robhi_bb_idx` at
+trap/squashAfter SET time and charging it into `bc_bb_idx` at fire (correcting round-21's
+"one -1 for another -1"); bac_cl (round-21, user-directed) no longer uses
+`ftq_get_oldest_bpu_anchor` — uses bc_bb_idx + BAC-maintained `_next_last_valid_bb_idx` fallback.
+Canonical VERIFIED: **rv64mi-p-illegal PASS exit=1 cycles=4358** (was TIMEOUT), rv64ui-p-add
+PASS@2453 leaks=0. Env-gated leak probe `PYO3_LEAK_ASSERT` / round-6 assertion now reusable.
 
 ## Prior focus (M5 rounds 3-7, superseded — see session_log)
 M5b REJECTED; reconstruction + two-sided restore explored; ADR-0015 supersession gap (decode placeholder); lifecycle spec; both primitives built (ROB re-point + BTB delivery diagnosed fine); rvc = fetch-geometry gap. **Superseded by the fetch-geometry + ROB-question analyses.**
