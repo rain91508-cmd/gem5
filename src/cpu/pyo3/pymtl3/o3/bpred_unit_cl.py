@@ -1572,13 +1572,32 @@ class BPredUnitCL(Component):
             # on this row restores from.  -1 fallback if the pool refuses.
             hist_entry["condBbIdx"] = -1
             hist_entry["condOwnAlloc"] = False
+            # P2 fix (2026-09-13, GRILLED): pre-initialize _own_ck as defensive
+            # hygiene so no code path can reference an unbound local.
+            _own_ck = None
             try:
+                # GRILLED 2026-09-13 (P2): a full ck pool must BACKPRESSURE BAC
+                # (resp_valid=False + bpu_hist_full=True, mirroring the entry
+                # gate and the hist-alloc-fail path), never silently degrade to
+                # condBbIdx=-1.  rdy() False or a StorageManager alloc RuntimeError
+                # (full pool) both land here.
+                if not s.cpred_chkpt_alloc_ghr.rdy():
+                    raise RuntimeError("ck pool full (rdy=False)")
                 _own_ck = s.cpred_chkpt_alloc_ghr(tid, s.cpred_curr_ghr(tid))
                 if _own_ck is not None and _own_ck >= 0:
                     hist_entry["condBbIdx"] = _own_ck
                     hist_entry["condOwnAlloc"] = True
             except RuntimeError:
-                pass
+                # BACKPRESSURE (grilled): BAC keeps Running, pushes no FTQ,
+                # retries the same PC once squash frees ck/hist rows.  The
+                # same-cycle target ck (cond_bb_idx, from the cpred lookup) is an
+                # orphan row — harmless under retry semantics (any following
+                # squash_to truncates the ck list past its anchor and frees it).
+                # NOT a leak: pool-full is transient (squash releases SM entries).
+                return BPUPredictResp(
+                    bpu_predict_resp_valid=False,
+                    bpu_hist_full=True,
+                )
             # ADR-0043 hygiene (A1-v2, 2026-09-12): keep ck slots
             # position-aligned with row slots.  Cold start allocates the
             # target's ck (via the cpred lookup) BEFORE the own ck, but the

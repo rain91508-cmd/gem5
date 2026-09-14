@@ -310,6 +310,15 @@ predict(tid, pc):
     // BTB access side effects. The request is idempotent and BAC retries it
     // unchanged next cycle (§1.1 rejected-predict protocol, §6.1 Stalled).
     if no_free_row: return (resp_valid=0)
+    // Pool-full backpressure contract (2026-09-13, v-clz fix): the SAME
+    // backpressure applies to any LATER allocation inside this predict,
+    // including the cold-start own-checkpoint allocation (the cpred lookup
+    // for the target row may fill the pool mid-prediction). A refused
+    // own-ck allocation returns (resp_valid=0, bpu_hist_full=1) — never a
+    // silent degradation to condHistIdx=-1. BAC pushes no FTQ, stays Running,
+    // and retries the same PC; recovery comes from squash releasing SM
+    // entries (§3.4 Step 1). Pool-full is TRANSIENT, not a leak: every
+    // squash_to truncates younger checkpoint rows back to the free list.
 
     bb_idx ← hist_buf.alloc(tid)
 
@@ -477,6 +486,11 @@ squash(tid, bb_idx, pc, actually_taken, target):
     cPred.squash_to(tid, bb_idx)
     RAS.squash_to(tid, bb_idx)
     iPred.squash_to(tid, bb_idx)
+    // Pool-full recovery (2026-09-13, v-clz fix): squash_to truncates the ck /
+    // hist lists to the anchor and returns every younger row to the free list.
+    // This is the ONLY release path a backpressured BAC waits on: a pool-full
+    // rejected prediction (§3.1) leaves the same-cycle target ck as an orphan
+    // row at the list tail; the next squash_to frees it and un-stalls BAC.
 
     // Step 2: Correct the mispredicted entry
     entry ← hist_buf[bb_idx]
