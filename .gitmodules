@@ -6,4 +6,4 @@
 	url = https://github.com/riscv-software-src/riscv-tests
 [submodule "src/cpu/pyo3/riscv-isa-sim"]
 	path = src/cpu/pyo3/riscv-isa-sim
-	url = https://github.com/riscv-software-src/riscv-isa-sim
+	url = git@github.com:rain91508-cmd/riscv-isa-sim.git
