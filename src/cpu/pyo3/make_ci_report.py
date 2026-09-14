@@ -21,6 +21,7 @@ Usage:
 
 import argparse
 import datetime
+import fnmatch
 import json
 import os
 import re
@@ -457,6 +458,14 @@ def main():
         help="emit ::error:: workflow commands for each non-PASS test",
     )
     ap.add_argument(
+        "--warn-suites",
+        default="cosim-",
+        help="comma list of suite name prefixes/globs whose non-PASS rows "
+        "annotate as ::warning:: instead of ::error:: (report-only suites, "
+        "e.g. the cosim lens per D22); empty string = annotate everything "
+        "as errors (legacy behavior)",
+    )
+    ap.add_argument(
         "--max-annotations",
         type=int,
         default=50,
@@ -517,9 +526,7 @@ def main():
     # the tested gem5 commit. GITHUB_SHA is a reserved env var: GitHub re-asserts
     # its own value after a step `env:` block, so overriding it via env is a
     # no-op and the header is the only reliable channel.
-    _file_hashes = sorted(
-        {m["gem5_sha"] for m in metas if m.get("gem5_sha")}
-    )
+    _file_hashes = sorted({m["gem5_sha"] for m in metas if m.get("gem5_sha")})
     _file_refs = sorted({m["gem5_ref"] for m in metas if m.get("gem5_ref")})
     sha = (
         (_file_hashes[0] if len(_file_hashes) == 1 else ",".join(_file_hashes))
@@ -577,6 +584,18 @@ def main():
     )
 
     if args.github_annotations:
+        warn_suites = [
+            s.strip()
+            for s in (getattr(args, "warn_suites", "") or "").split(",")
+            if s.strip()
+        ]
+
+        def _is_warn(row):
+            return any(
+                row["suite"].startswith(p) or fnmatch(row["suite"], p)
+                for p in warn_suites
+            )
+
         bad = sorted(
             (r for r in rows if r["status"] != "PASS"),
             key=lambda r: (r["suite"], r["test"]),
@@ -588,8 +607,12 @@ def main():
                 f"wall={r['wall_s']}s" if r["wall_s"] else "",
                 f"perm={r['perm']}" if r["perm"] else "",
             ]
+            # Report-only suites (e.g. cosim-*, D22) annotate as warnings:
+            # findings must be visible on the run page without reading as
+            # errors for a suite that never gates.
+            cmd = "::warning" if _is_warn(r) else "::error"
             print(
-                f"::error title=pyo3 {r['status']} ({r['suite']}),"
+                f"{cmd} title=pyo3 {r['status']} ({r['suite']}),"
                 f"{r['shard']}::{r['test']} {' '.join(b for b in bits if b)}"
             )
         if len(bad) > args.max_annotations:

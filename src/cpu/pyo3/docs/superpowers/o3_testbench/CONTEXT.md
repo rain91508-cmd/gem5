@@ -45,3 +45,63 @@ _Avoid_: "run forever" (rejected - needs timeout safety net), "silent timeout" (
 
 **Rename→IEW deadlock (current issue)**:
 The pipeline reaches ROB=1 (1 instruction inserted) but never dispatches it to IEW. Fetch goes FtqWait, Decode buffers are empty, Rename has processed 1 instruction, ROB has 1 entry, IEW is completely empty. The instruction in the ROB is never issued to IQ/FUPool. Likely causes: (1) Dispatch not receiving the rename-to-iew bundle, (2) Scoreboard signaling issues, (3) Physical register file not ready, (4) IQ not issuing due to wakeup/select logic. This is a downstream pipeline issue — the testbench and frontend are working correctly.
+
+---
+
+## Co-simulation glossary (added with ADR 0013)
+
+**Strict-Lockstep Co-Simulation (cosim)**:
+Online verification mode in which each architectural instruction the CL retires
+drives exactly one retired-instruction step of Spike, and the resulting
+architectural state delta is compared; the run **aborts on the first mismatch**.
+Contrast with the offline post-hoc text diff (`tools/diag/diff_spike.py`). The
+cosim is a pure external observer — it never perturbs CL scheduling. See ADR 0013.
+_Avoid_: "co-sim", "trace diff" (that is the offline flow), "the checker" (ambiguous with gem5 CheckerCPU).
+
+**Self-Checking Oracle**:
+The cosim discipline in which the CL side of every comparison is read from the CL's
+own committed state (ROB entry, physical register file, CSR file, store writeback
+stream) — never back-doored from Spike. A wrong CL value is a mismatch, not a value
+Spike overwrites. This is what makes cosim a checker rather than a golden-model driver.
+_Avoid_: "back-door injection", "apply Spike's writes into the CL".
+
+**Architectural Retirement Event**:
+The unit of comparison — one instruction actually retired by the CL, together with its
+PC, encoding, register/FP/CSR writes, and memory stores. A **trap** is one composite
+Retirement Event (faulting instruction with no state writes, then trap-CSR writes, then
+the PC redirect). A true-NOP is a Retirement Event the CL legitimately *omits* (ADR 0012)
+and the cosim reconciles by Absorbed-NOP.
+_Avoid_: "step", "cycle", "commit" used loosely (a Spike *step* and a CL *retirement* are
+the same thing only after Absorbed-NOP and serialize reconciliation).
+
+**Absorbed-NOP**:
+A Spike retired-instruction step that the cosim skips because the CL never committed it —
+permitted **only** when the instruction functions as a NOP (empty write set and
+`pc_next == pc + insn_size`). An absorbed step that is not NOP-like is itself a mismatch,
+so a *lost CL commit* cannot be laundered as a dropped NOP. Enforces ADR 0012.
+_Avoid_: "skip any extra spike insn", "PC match without audit".
+
+**Store Write-Set**:
+The set of `(physical-address, data, size)` memory writes attributable to one Retirement
+Event. The two models keep **independent memory images**; correctness is proven by
+comparing Store Write-Sets per instruction, not the images — so a wrong-PA, wrong-data,
+duplicate, or lost store is caught at the instruction that made it. A bad *load* is caught
+via its destination-register write. See ADR 0013.
+_Avoid_: "shared memory", "compare memory images", "compare load data" (Spike records load
+addresses only, never the loaded value).
+
+**SC Back-Annotation**:
+The one intentional TB→Spike input channel: the exclusive-monitor verdict (SC pass/fail) is
+owned by the **testbench**, not decided inside either core — today single-core always-pass; a
+future multicore TB injects a remote-core snoop to force SC-fail. That verdict is pushed into
+Spike before its SC step, and the **data write and resulting memory** — not the verdict — are
+compared.
+_Avoid_: "force Spike's SC to match the CL's rd" (that would make the result-compare
+tautological; the verdict is a TB external event, not a CL internal to check).
+
+**Spike Step Record**:
+The structured per-retired-instruction payload the modified Spike fork returns over the
+pybind11 binding: PC, encoding, privilege, the register/FP/CSR write list, and the memory
+read/write list carrying **both VA and PA**. It is the in-memory form of what `--log-commits`
+prints as text, captured at Spike's per-step log clear-point.
+_Avoid_: "parsing the --log-commits text" (the binding reads the structures, not the log file).

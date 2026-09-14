@@ -1,0 +1,930 @@
+"""cosim_cl_readout — CL-side committed-write-set readout for the Spike
+lockstep co-simulation (plan-set 2026-09-11-spike-cosim, Task C).
+
+This module is a PURE-READ OBSERVER of a constructed
+``O3CoreBareMetalTbCL``.  It extracts, per retired instruction, the CL's
+committed write set (int/FP dest values, fflags, CSR writes, trap fields,
+PC/encoding) plus the ordered store-writeback stream, so the co-sim driver
+(Task B) can compare against Spike's ``StepRecord``.
+
+Design rules it implements (ADR 0013 / plan-set §0):
+  D2  true self-checking: everything is read from CL committed state
+      (ROB head + PRF + CSRFile + SQ), never back-doored from Spike.
+  D8  trap fields ride the record: fault_code/addr/addr2/inst (FaultInfo)
+      + the applied trap-CSR update dict.
+  D9  CSR writes compared; timing CSRs (time/mcycle/minstret/cycle/hpm
+      counters) EXCLUDED by default (``EXCLUDED_CSR_NUMS``).
+  D10 fflags as a SEPARATE write (entry.dest_fflags_val, 8-bit fcsr
+      composite), never folded into the FP register value.
+  D13/D14 external Python readout only: NO CL model source edits, NO
+      @update_once, NO schedule perturbation.  It reads the same state the
+      commit stage reads (``rob.rob_read_head`` public combinational read
+      port + ``commit._state_last_committed_seqnum`` +
+      ``prf.state_int/state_float`` + ``csr_file._state_csr``), following
+      the proven ``tools/diag/commit_log.py`` capture discipline: EVERYTHING
+      the record reports (ROB head fields, the dest values read out of the
+      PRF, the committed priv) is snapshotted BEFORE ``sim_tick()``; after
+      the tick only the retire detector (``last_committed_seqnum``) is read.
+
+      WHY THE VALUE READS MUST BE PRE-TICK (bug fixed 2026-09-12, Task C):
+      instruction retire FREES the head's phys dest in the very same tick,
+      so ``prf.state_int[pidx]`` read after the tick belongs to the free
+      list and can be reallocated + overwritten by a younger instruction --
+      the retired value is not guaranteed to survive the tick.  Same class
+      on priv: the trap/return CSR update visible at the retire tick's
+      ``_state_csr`` edge makes a POST-tick priv read report the NEW
+      privilege (measured on rv64ui-p-add: mret @0x8000018c pre=3 post=0,
+      ecall @0x800006b0 pre=0 post=3; Spike's StepRecord.priv is
+      last_inst_priv, i.e. the pre-tick value on both).
+  D15 store records come from the TB dcache writeback stream (the
+      ``StoreToDCacheReq`` edge already routed to
+      ``tb._dcache_store_pa_req_method``).  The record carries NO pc/seqnum
+      (plan-set §1.5) — the collector appends in program/writeback order;
+      skew-window pairing is Task B's job.  CBO.ZERO (64B zero write) and
+      cbo.inval/clean/flush (no-op hints) are classified so they cannot
+      masquerade as phantom stores; split-store fragments (is_frag1) are
+      exposed separately and NOT pre-merged.
+  D16/D17 ``norm_pa()`` mirrors the TB's ``_norm_addr`` (PA masked to
+      & 0xFFFFFFFF, TB:576).  Convention: CL PAs are reported BOTH raw
+      (as the model's Sv39 walker produced them, possibly Python-signed)
+      and normalized; Spike's full-width PAs must be masked with the same
+      32-bit rule before a PA<->PA compare (the -p- physical map is < 4 GiB).
+  D19 the SC verdict is READ, not computed: it is the retiring SC's ``rd``
+      dest value (RISC-V rd = !success).  ``read_sc_reservation()`` also
+      exposes the SQ's reservation registers for the driver's back-annotate.
+
+Observer mechanism (why the method spies are schedule-safe):
+  The CL exposes its external interactions as pymtl3 CallerIfcCL/CalleeIfcCL
+  ports whose dispatch is a *dynamic Python attribute read at call time*
+  (``NonBlockingIfc.__call__ → self.method(...)``).  Replacing that
+  attribute with a pass-through recorder is exactly what the TB's own
+  ``wire_handlers()`` does (``tb.core.lsq_dcache_store_pa_req.method =
+  handler``) — no files change, no update blocks added, no DAG node added,
+  no new state the model can read, original handler still invoked.  The
+  wrapper additionally snapshots the callee's ``_pending_*`` CSR slot after
+  delegation to capture the write's *resolved* (post-fold / post-WARL)
+  (csr_num, value) — a plain read, at the same moment the model reads it.
+
+Spike StepRecord contract alignment (Task A):
+  CLCommitRecord.pc / .encoding / .insn_len  ←  pc / insn_bits / insn_len
+  CLCommitRecord.reg_writes[(type,num,val64)] ←  reg_writes same shape
+      (type: 0=int, 1=fp — identical numbering to Spike's reg-class codes)
+  CLCommitRecord.csr_writes[(num,val64)]     ←  csr_writes
+      (fcsr-family FP side effects appear HERE as CSR 0x003 writes, plus a
+      convenience copy in .fflags; Spike logs the same effect as a type-4
+      CSR-1 (fflags) write — driver reconciles)
+  CLCommitRecord.trapped/.cause/.tval        ←  trapped/cause/tval
+  CLCommitRecord.stores / .loads             ←  ALWAYS [] on the CL side:
+      stores are compared as a separate ordered stream (D16), and Spike
+      load data is not logged (§1.1) so loads are proven via reg_writes.
+  retired is implicit (records are produced only on a detected retire).
+
+Attribution conventions Task B must know:
+  * CSR events are drained in retire windows: the record of retired insn K
+    carries every CSR-write port event observed since the previous record
+    (trap / cmt-fflags events fire in K's own retire window by construction;
+    a non-spec CSR instruction's writeback fires ≥ one update phase after
+    the retire of its older neighbour, so it lands in its OWN record).
+  * Priv on every record -- trap-taking, trap-returning or plain -- is the
+    PRE-tick privilege, i.e. the privilege the retiring instruction executed
+    in (Spike's StepRecord.priv = last_inst_priv).  It is captured by
+    ``capture_head`` BEFORE the tick, so neither a taken trap (->M) nor an
+    mret/sret (->MPP) at that tick's clock edge can leak the NEW privilege
+    into the record.
+  * sstatus/sie/sip writes are folded into mstatus/mie/mip by the model's
+    write method; the resolved tuple reports the folded key, the raw tuple
+    reports the architectural number as executed.
+"""
+
+from dataclasses import (
+    dataclass,
+    field,
+)
+from typing import (
+    Any,
+    Dict,
+    List,
+    Optional,
+    Tuple,
+)
+
+from o3.csr_file_cl import MISCREG_PRV_KEY
+from o3.interfaces.commit_rob_ifc import ROBReadHeadReq
+
+# Reg-class constants (interfaces/types.py:38) — same numbering the
+# driver/StepRecord contract uses for Spike (int=0, fp=1).
+from o3.interfaces.types import (
+    REG_CLASS_FFLAGS,
+    REG_CLASS_FLOAT,
+    REG_CLASS_INT,
+)
+
+U64 = 0xFFFFFFFFFFFFFFFF
+PA32 = 0xFFFFFFFF
+
+# D9 exclusion: timing / counter CSRs that can NEVER agree (cycle-accurate
+# CL vs CPI=1 Spike).  Numbers: cycle 0xC00, time 0xC01, instret 0xC02,
+# hpmcounter3..31 0xC03..0xC1F; machine-side mirrors mcycle 0xB00,
+# minstret 0xB02, mhpmcounter3..31 0xB03..0xB1F.  (0xB80 is the RV32-only
+# ``mcycleh`` number; this model is RV64 so machine-side mcycle is 0xB00.)
+EXCLUDED_CSR_NUMS = frozenset(
+    {0xC00, 0xC01, 0xC02, 0xB00, 0xB02}
+    | set(range(0xC03, 0xC20))
+    | set(range(0xB03, 0xB20))
+)
+
+# FCSR composite (frm[7:5]|fflags[4:0]) architectural number.
+CSR_FCSR = 0x003
+
+
+def norm_pa(addr: int) -> int:
+    """D16/D17 address normalization convention (mirrors TB _norm_addr).
+
+    The TB masks every physical address ``& 0xFFFFFFFF`` before touching
+    its sparse memory (``O3CoreBareMetalTbCL._norm_addr``, TB:576) because
+    the Sv39 walker's rvSext yields Python-signed ints.  Spike logs full
+    64-bit PAs.  BOTH sides must be passed through this function before a
+    PA<->PA comparison.
+    """
+    return int(addr) & PA32
+
+
+def mask_encoding(inst_word: int, inst_size: int) -> int:
+    """Mask the raw fetch-window word to the instruction's actual size.
+
+    ``ROBEntry.inst_word`` is a 32-bit read at the instruction's first byte
+    (per_thread_fetch_cl._extract_inst); for a 16-bit RVC instruction the
+    upper half is the FOLLOWING bytes, so a 2-byte instruction must be
+    masked to its low 16 bits to match Spike's ``insn_bits``.
+    """
+    return int(inst_word) & (0xFFFF if inst_size == 2 else 0xFFFFFFFF)
+
+
+# ---------------------------------------------------------------------------
+# Data shapes
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CLRegWrite:
+    """One architectural register write of a retired instruction."""
+
+    reg_class: int  # REG_CLASS_INT(0)/REG_CLASS_FLOAT(1) — Spike type
+    arch_num: int  # rd/fd number (flat_dest_reg index)
+    phys_flat: int  # physical reg flat_index (diagnostics: (name=P##))
+    value: int  # raw 64-bit committed value (no masking beyond width)
+
+
+@dataclass
+class CLCsrWrite:
+    """One architectural CSR write attributed to a retired instruction."""
+
+    csr_num: int
+    value: int  # RESOLVED (post fold/WARL) value when available
+    raw_value: int  # value as passed to the write port (pre fold)
+    source: str  # "entry_fflags" | "cmt_write" | "wb_write" | "trap_write"
+
+
+@dataclass
+class CLStoreEvent:
+    """One dcache store-writeback request (D15) — raw record, ordered.
+
+    kind classifies the request exactly as the TB's up_dcache_process will
+    treat it (plan-set §1.5):
+      "store"    regular data write        (driver compares this)
+      "cbo_zero" CBO.ZERO — a 64B zero write at the block-aligned address
+      "cbo_hint" cbo.inval/clean/flush — cache-hint NO-OP (never a store)
+      "exit"     magic tohost/exit store — SUPPRESSED by the TB (not a
+                 memory write; it is what terminates the run)
+    """
+
+    seq: int  # monotonic collector sequence number (program/writeback order)
+    cycle: int  # tb._dbg_cycle at arrival (writeback is 1+ cycles after
+    #               retirement — skew-window pairing is Task B's job)
+    kind: str
+    phys_addr: int  # raw PA as the Sv39 walker produced it (may be signed)
+    pa_norm: int  # norm_pa(phys_addr) — the address the TB will write
+    size: int
+    data: int
+    cbo_type: int  # CboType enum value: 0 NONE,1 INVAL,2 CLEAN,3 FLUSH,4 ZERO
+    idx: int  # SQ entry index (response routing tag — NOT an instruction id)
+    is_frag1: bool  # 2nd fragment of a split store (both frags exposed)
+    # FRAGMENT-DATA QUIRK (Task B, verify against Spike): the SQ passes the
+    # FULL logical store_data on BOTH split fragments with per-fragment
+    # (paddr,size) (sq_store_cl.py:2403-2426) — fragment byte selection is
+    # address-implied, not data-shifted.  Fragments are exposed verbatim
+    # (D15: no pre-merge); the driver normalizes fragment grouping on both
+    # sides (plan-set risk #2).
+
+
+@dataclass
+class CLHeadSnapshot:
+    """Pre-``sim_tick()`` snapshot of the ROB head entry (commit_log.py
+    discipline).  The ROB slot is recycled after retire, so every value is
+    COPIED out -- INCLUDING the PRF dest values and the committed priv, which
+    the retire frees / rewrites during the same tick (see module
+    docstring)."""
+
+    valid: bool = False
+    tid: int = 0
+    seqnum: int = 0
+    pc: int = 0
+    inst_size: int = 4
+    inst_word: int = 0
+    num_dests: int = 0
+    flat_dest: List[Tuple[int, int]] = field(default_factory=list)
+    # (reg_class, per-class index)
+    phys_dest: List[Tuple[int, int, int]] = field(default_factory=list)
+    # (reg_class, index, flat_index)
+    # PRE-tick value of every int/float dest, parallel with ``phys_dest``
+    # (None = class not read in v1 / read failed -> post-tick fallback).
+    dest_values: List[Optional[int]] = field(default_factory=list)
+    # PRE-tick committed privilege (MISCREG_PRV_KEY); None if unavailable.
+    priv: Optional[int] = None
+    is_store: bool = False
+    is_load: bool = False
+    is_lr: bool = False
+    is_store_conditional: bool = False
+    is_atomic: bool = False
+    # D8 trap state as Commit will see it at the head:
+    fault_valid: bool = False
+    fault_code: int = 0
+    fault_addr: int = 0
+    fault_addr2: int = 0
+    fault_inst: int = 0
+    # trap/return CSR update dict per the head-time merge rule
+    # (shared fault-slot for a taken fault, entry's own for a returning
+    # mret/sret): {csr_num: value}, possibly with the "_redirect" str key.
+    trap_updates: Optional[Dict[Any, Any]] = None
+    # D10: 8-bit fcsr composite carried on the entry (WB-captured)
+    dest_fflags_val: int = 0
+    has_fflags_dest: bool = False
+
+
+@dataclass
+class CLCommitRecord:
+    """The CL side of one StepRecord comparison (see module docstring)."""
+
+    pc: int
+    encoding: int  # inst_word masked to inst_size (RVC 2 vs 4 byte)
+    inst_word: int  # raw fetch-window word (diagnostics)
+    insn_len: int  # inst_size (2/4) — Spike field name
+    seqnum: int
+    tid: int
+    priv: int  # committed priv PRE-tick = the priv the insn executed in
+    reg_writes: List[CLRegWrite] = field(default_factory=list)
+    other_dests: List[Tuple[int, int]] = field(default_factory=list)
+    # (reg_class, arch_num) dests of classes not read in v1 (vec/mat/cc/…)
+    fflags: Optional[int] = None  # 8-bit fcsr composite, D10 (None=no dest)
+    csr_writes: List[CLCsrWrite] = field(default_factory=list)
+    stores: List[CLStoreEvent] = field(default_factory=list)  # always [] —
+    loads: List[Tuple[int, int, int]] = field(default_factory=list)  #  D15/D16
+    is_store: bool = False
+    is_load: bool = False
+    is_lr: bool = False
+    is_sc: bool = False
+    is_atomic: bool = False
+    sc_success: Optional[bool] = (
+        None  # D19 verdict, read from rd (None=not SC)
+    )
+    # D8 composite trap event:
+    trapped: bool = False
+    cause: int = 0
+    tval: int = 0
+    tval2: int = 0  # fault_addr2 (hypervisor mtval2)
+    tinst: int = 0  # fault_inst (hypervisor mtinst)
+    trap_updates: Optional[Dict[Any, Any]] = None  # snapshot dict
+    trap_redirect_pc: Optional[int] = None  # "_redirect" (delegated S-mode)
+    # fault_addr of a fault_code==0 FaultInfo = mret/sret return target:
+    return_target: Optional[int] = None
+
+    # -- Spike-shaped convenience views -------------------------------
+    def reg_write_tuples(self) -> List[Tuple[int, int, int]]:
+        """[(type, num, val64)] — 1:1 with StepRecord.reg_writes."""
+        return [(w.reg_class, w.arch_num, w.value) for w in self.reg_writes]
+
+    def csr_write_tuples(self) -> List[Tuple[int, int]]:
+        """[(num, val64)] resolved — 1:1 with StepRecord.csr_writes."""
+        return [(w.csr_num, w.value) for w in self.csr_writes]
+
+    def line(self) -> str:
+        parts = [
+            f"CL cmt tid={self.tid} sn={self.seqnum} pc=0x{self.pc:x} "
+            f"len={self.insn_len} enc=0x{self.encoding:x} priv={self.priv}"
+        ]
+        if self.trapped:
+            parts.append(
+                f"TRAP cause={self.cause} tval=0x{self.tval:x}"
+                + (
+                    f" redirect=0x{self.trap_redirect_pc:x}"
+                    if self.trap_redirect_pc is not None
+                    else ""
+                )
+            )
+        for w in self.reg_writes:
+            nm = "x" if w.reg_class == REG_CLASS_INT else "f"
+            parts.append(f"{nm}{w.arch_num}=0x{w.value:016x}(P{w.phys_flat})")
+        for c in self.csr_writes:
+            parts.append(f"c{c.csr_num:03x}=0x{c.value:x}[{c.source}]")
+        if self.fflags is not None:
+            parts.append(f"fflags(fcsr)=0x{self.fflags:02x}")
+        if self.sc_success is not None:
+            parts.append(f"SC={'pass' if self.sc_success else 'fail'}")
+        return " ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Head capture (pre-tick)
+# ---------------------------------------------------------------------------
+
+
+def capture_head(tb, tid: int = 0) -> Optional[CLHeadSnapshot]:
+    """Snapshot the ROB head entry BEFORE sim_tick() (commit_log.py pattern).
+
+    Uses the ROB's public combinational read port ``rob_read_head`` — the
+    very same read Commit performs — so the trap/fault-slot merge and the
+    SMT physical-slot mapping are the model's own logic, not ours.
+    ``inst_word`` is absent from the ROBHeadInst bundle, so it is read from
+    the entry at the same slot (single-thread formula head_ptr % rob_size,
+    identical to what commit_log.py uses).
+    """
+    rob = tb.core.control.rob
+    req = ROBReadHeadReq()
+    req.tid = tid
+    resp = rob.rob_read_head(req)
+    if not resp.head_valid:
+        return None
+    hi = resp.head_inst
+    # inst_word: raw encoding word from the entry at the same slot.
+    inst_word = 0
+    try:
+        max_e = rob._state_max_entries[tid]
+        hp = rob._state_head_ptr[tid]
+        slot = hp % max_e if max_e > 0 else hp % rob._cfg_rob_size
+        phys_idx = rob._phys_index(tid, slot)
+        inst_word = int(rob._state_rob_entries[phys_idx].inst_word)
+    except (AttributeError, IndexError, ZeroDivisionError):
+        pass  # diagnostics-only field; record still complete without it
+
+    flat_dest = []
+    phys_dest = []
+    dest_values: List[Optional[int]] = []
+    has_fflags = False
+    # Same array + same index the post-tick assembly used to read
+    # (pr.index, NOT pr.flat_index) -- only the WHEN changes, not the WHAT.
+    prf = tb.core.iew.phys_reg_file
+    for d in range(hi.robhi_num_dests):
+        fr = hi.robhi_flat_dest_reg[d]
+        pr = hi.robhi_phys_dest_reg[d]
+        flat_dest.append((fr.reg_class, fr.index))
+        phys_dest.append((pr.reg_class, pr.index, pr.flat_index))
+        val: Optional[int] = None
+        try:
+            if fr.reg_class == REG_CLASS_INT:
+                val = int(prf.state_int[pr.index]) & U64
+            elif fr.reg_class == REG_CLASS_FLOAT:
+                val = int(prf.state_float[pr.index]) & U64
+        except (AttributeError, IndexError, KeyError, TypeError):
+            val = None  # -> read_committed_write_set falls back post-tick
+        dest_values.append(val)
+        if fr.reg_class == REG_CLASS_FFLAGS:
+            has_fflags = True
+
+    # Committed privilege of the instruction sitting at the head (Spike's
+    # StepRecord.priv == last_inst_priv, the privilege it EXECUTED in).
+    try:
+        priv_pre: Optional[int] = int(
+            tb.core.iew.csr_file._state_csr[tid].get(MISCREG_PRV_KEY, 3)
+        )
+    except (AttributeError, KeyError, IndexError, TypeError):
+        priv_pre = None
+
+    snap = CLHeadSnapshot(
+        valid=True,
+        tid=tid,
+        seqnum=int(hi.robhi_seqnum),
+        pc=int(hi.robhi_pc) & U64,
+        inst_size=int(hi.robhi_inst_size),
+        inst_word=inst_word & U64,
+        num_dests=int(hi.robhi_num_dests),
+        flat_dest=flat_dest,
+        phys_dest=phys_dest,
+        dest_values=dest_values,
+        priv=priv_pre,
+        is_store=bool(hi.robhi_is_store),
+        is_load=bool(hi.robhi_is_load),
+        is_lr=bool(hi.robhi_is_lr),
+        is_store_conditional=bool(hi.robhi_is_store_conditional),
+        is_atomic=bool(hi.robhi_is_atomic),
+        fault_valid=bool(hi.robhi_fault.fault_valid),
+        fault_code=int(hi.robhi_fault.fault_code),
+        fault_addr=int(hi.robhi_fault.fault_addr) & U64,
+        fault_addr2=int(hi.robhi_fault.fault_addr2) & U64,
+        fault_inst=int(hi.robhi_fault.fault_inst) & U64,
+        trap_updates=(
+            dict(hi.robhi_trap_updates) if hi.robhi_trap_updates else None
+        ),
+        dest_fflags_val=int(hi.robhi_dest_fflags_val) & 0xFF,
+        has_fflags_dest=has_fflags,
+    )
+    return snap
+
+
+# ---------------------------------------------------------------------------
+# Write-set assembly (post-tick) — module-level form named per the task
+# ---------------------------------------------------------------------------
+
+
+def read_committed_write_set(
+    tb,
+    head_entry: CLHeadSnapshot,
+    include_excluded_csrs: bool = False,
+) -> CLCommitRecord:
+    """Build the CLCommitRecord for the instruction snapshotted in
+    ``head_entry`` that retired during the tick since the capture.
+
+    Called AFTER ``sim_tick()`` once the caller has observed the commit
+    detector advance (see ``last_committed_seqnum``) -- that advance is the
+    ONLY thing read after the tick: it gates the record on the commit having
+    actually happened.  The dest VALUES and the priv come out of
+    ``head_entry`` (read pre-tick by ``capture_head``), because retire frees
+    this instruction's phys dests during the same tick and applies the
+    trap/return priv update, so a post-tick read of ``prf.state_*`` /
+    ``csr._state_csr[PRV]`` can return the wrong value (see module
+    docstring).  A snapshot with no captured value (an older capture_head,
+    or a read that failed) falls back to the post-tick PRF read.  CSR *write
+    events* are contributed by the
+    ``CosimClReadout`` window when one is installed for ``tb`` (module-level
+    fallback: entry-derived fflags write + snapshot trap dict only).
+    """
+    prf = tb.core.iew.phys_reg_file
+    csr = tb.core.iew.csr_file
+    tid = head_entry.tid
+    vals = head_entry.dest_values or []
+
+    reg_writes: List[CLRegWrite] = []
+    other_dests: List[Tuple[int, int]] = []
+    for d in range(head_entry.num_dests):
+        cls, arch = head_entry.flat_dest[d]
+        pcls, pidx, pflat = head_entry.phys_dest[d]
+        val = vals[d] if d < len(vals) else None
+        if val is not None:
+            pass  # PRE-tick captured value -- the normal path
+        elif cls == REG_CLASS_INT:
+            val = int(prf.state_int[pidx]) & U64  # int base==0: idx==flat
+        elif cls == REG_CLASS_FLOAT:
+            val = int(prf.state_float[pidx]) & U64
+        elif cls == REG_CLASS_FFLAGS:
+            continue  # D10: reported via .fflags + csr_writes, not a reg
+        else:
+            other_dests.append((cls, arch))
+            continue
+        reg_writes.append(
+            CLRegWrite(
+                reg_class=cls, arch_num=arch, phys_flat=pflat, value=val
+            )
+        )
+
+    # D19 SC verdict: read it off the rd write (RISC-V: rd = !success).
+    sc_success: Optional[bool] = None
+    if head_entry.is_store_conditional:
+        for w in reg_writes:
+            if w.reg_class == REG_CLASS_INT:
+                sc_success = w.value == 0
+                break
+
+    # CSR writes — entry-derived (D10 fflags) first; window events added by
+    # CosimClReadout.read_committed_write_set when spies are installed.
+    csr_writes: List[CLCsrWrite] = []
+    trap_redirect_pc: Optional[int] = None
+    if head_entry.has_fflags_dest:
+        csr_writes.append(
+            CLCsrWrite(
+                csr_num=CSR_FCSR,
+                value=head_entry.dest_fflags_val,
+                raw_value=head_entry.dest_fflags_val,
+                source="entry_fflags",
+            )
+        )
+    if head_entry.trap_updates:
+        for k, v in head_entry.trap_updates.items():
+            if not isinstance(k, int):
+                if k == "_redirect":
+                    trap_redirect_pc = int(v) & U64
+                continue
+            csr_writes.append(
+                CLCsrWrite(
+                    csr_num=k,
+                    value=int(v) & U64,
+                    raw_value=int(v) & U64,
+                    source="trap_write",
+                )
+            )
+    if not include_excluded_csrs:
+        csr_writes = [
+            w for w in csr_writes if w.csr_num not in EXCLUDED_CSR_NUMS
+        ]
+
+    # PRE-tick priv: the privilege the retiring instruction executed in.
+    priv = (
+        head_entry.priv
+        if head_entry.priv is not None
+        else int(csr._state_csr[tid].get(MISCREG_PRV_KEY, 3))
+    )
+
+    # D8 semantics on this model: fault_valid AND fault_code>0 is an
+    # exception/fault TAKEN at retire; fault_valid AND fault_code==0 is a
+    # RETURN-from-trap (mret/sret/mnret — a normal commit whose CSR
+    # effects ride trap_updates; fault_addr doubles as the return target).
+    trapped = head_entry.fault_valid and head_entry.fault_code != 0
+    return_target = (
+        head_entry.fault_addr
+        if (head_entry.fault_valid and head_entry.fault_code == 0)
+        else None
+    )
+
+    return CLCommitRecord(
+        pc=head_entry.pc,
+        encoding=mask_encoding(head_entry.inst_word, head_entry.inst_size),
+        inst_word=head_entry.inst_word,
+        insn_len=head_entry.inst_size,
+        seqnum=head_entry.seqnum,
+        tid=tid,
+        priv=priv,
+        reg_writes=reg_writes,
+        other_dests=other_dests,
+        fflags=(
+            head_entry.dest_fflags_val if head_entry.has_fflags_dest else None
+        ),
+        csr_writes=csr_writes,
+        is_store=head_entry.is_store,
+        is_load=head_entry.is_load,
+        is_lr=head_entry.is_lr,
+        is_sc=head_entry.is_store_conditional,
+        is_atomic=head_entry.is_atomic,
+        sc_success=sc_success,
+        trapped=trapped,
+        cause=head_entry.fault_code,
+        tval=head_entry.fault_addr,
+        tval2=head_entry.fault_addr2,
+        tinst=head_entry.fault_inst,
+        trap_updates=head_entry.trap_updates,
+        trap_redirect_pc=trap_redirect_pc,
+        return_target=return_target,
+    )
+
+
+def last_committed_seqnum(tb, tid: int = 0) -> int:
+    """Retire detector (plan-set §1.4): the committed per-thread value.
+
+    Read AFTER sim_tick() and compare with the value captured BEFORE the
+    tick: a change means the pre-tick ROB head retired (commit is 1
+    instruction/cycle on the retire path; the commit_width-wide site is a
+    squashed-only drain that does NOT advance this).
+    """
+    return int(tb.core.control.commit._state_last_committed_seqnum[tid])
+
+
+def read_committed_csrs(tb, tid: int = 0) -> Dict[int, int]:
+    """Copy of the CSRFile's committed CSR dict {csr_num: value}.
+
+    Keys include the non-architectural MISCREG_PRV_KEY (0x80000001) for
+    privilege.  Trap writes become visible in this dict one clock edge
+    after the retire tick (registered pending slot).
+
+    NOTE (CSR-FILE BEHAVIOUR, observer does not change it): key 0x002 is the
+    architectural CSR number for frm, yet this model stores 0x1800 there --
+    not a clean 3-bit frm -- so ``_state_csr[0x002]`` is NOT a usable frm
+    store.  frm must be compared through the 0x003 (fcsr) composite,
+    bits [7:5].
+    """
+    return dict(tb.core.iew.csr_file._state_csr[tid])
+
+
+def read_sc_reservation(tb, tid: int = 0) -> Tuple[bool, int]:
+    """D19: (reservation_valid, reservation_addr) from the SQStoreCL.
+
+    The TB owns the exclusive-monitor model; the driver back-annotates the
+    verdict into Spike.  Today: single-core, always-pass.
+    """
+    sq = tb.core.iew.lsq.sq_store
+    return (
+        bool(sq.state_reservation_valid[tid]),
+        int(sq.state_reservation_addr[tid]),
+    )
+
+
+# ---------------------------------------------------------------------------
+# CSR-write spy record (raw, cycle-stamped) — exposed via .csr_events
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CLCsrEvent:
+    seq: int
+    cycle: int
+    source: str  # "wb_write" | "cmt_write" | "trap_write"
+    tid: int
+    csr_num: Optional[int]  # None for trap_write (multi-CSR dict payload)
+    value: int
+    resolved_num: Optional[int]  # post-fold/WARL (from the pending slot)
+    resolved_value: Optional[int]
+    updates: Optional[Dict[Any, Any]]  # trap_write payload dict
+
+
+# ---------------------------------------------------------------------------
+# The readout object: spies + ordered streams
+# ---------------------------------------------------------------------------
+
+
+class CosimClReadout:
+    """Bundles the per-instruction readout with the ordered store stream
+    and the CSR-write event stream.
+
+    MUST be constructed AFTER ``tb.wire_handlers()`` (it re-wraps the port
+    methods wire_handlers installed) and BEFORE the sim loop.  ``detach()``
+    restores the original methods (idempotent).
+    """
+
+    def __init__(self, tb, tid: int = 0, max_threads: int = 1):
+        self.tb = tb
+        self.tid = tid
+        self.max_threads = max_threads
+        self.store_stream: List[CLStoreEvent] = []
+        self.csr_events: List[CLCsrEvent] = []
+        self._store_seq = 0
+        self._csr_seq = 0
+        self._csr_drain_at = 0  # events with seq >= this feed next record
+        self._restore = []  # (obj, attr, original) tuples
+        self._install_spies()
+
+    # -- spy plumbing --------------------------------------------------
+    def _wrap_method(self, obj, fn):
+        """Replace obj.method (dynamic call-time attribute — same
+        mechanism as the TB's own wire_handlers) with ``fn``; remember the
+        original for detach()."""
+        orig = obj.method
+        obj.method = fn
+        self._restore.append((obj, orig))
+
+    def _install_spies(self):
+        tb = self.tb
+
+        # ---- store writeback stream (D15) ----------------------------
+        # After wire_handlers(), port.method is the TB's plain handler
+        # function (wire_handlers replaces the attribute itself); wrapping
+        # it one more time and delegating keeps the TB semantics intact.
+        store_port = tb.core.lsq_dcache_store_pa_req
+        orig_store = store_port.method
+
+        def store_spy(req):
+            self._record_store(req)
+            return orig_store(req)
+
+        self._wrap_method(store_port, store_spy)
+
+        # ---- CSR write spies (D9/D10) --------------------------------
+        csr_file = tb.core.iew.csr_file
+        commit = tb.core.control.commit
+        wb = tb.core.iew.write_back
+
+        orig_wb = wb.wb_csr_write.method
+
+        def wb_spy(tid=0, csr_num=0, value=0):
+            r = orig_wb(tid, csr_num, value)
+            self._record_csr(
+                "wb_write",
+                tid,
+                csr_num,
+                value,
+                pending=csr_file._pending_write,
+            )
+            return r
+
+        self._wrap_method(wb.wb_csr_write, wb_spy)
+
+        orig_cmt = commit.cmt_csr_write.method
+
+        def cmt_spy(tid=0, csr_num=0, value=0):
+            r = orig_cmt(tid, csr_num, value)
+            self._record_csr(
+                "cmt_write",
+                tid,
+                csr_num,
+                value,
+                pending=csr_file._pending_cmt_write,
+            )
+            return r
+
+        self._wrap_method(commit.cmt_csr_write, cmt_spy)
+
+        orig_trap = commit.trap_write.method
+
+        def trap_spy(tid=0, updates=None):
+            r = orig_trap(tid, updates)
+            self._record_trap(
+                "trap_write",
+                tid,
+                updates,
+                pending=csr_file._pending_trap_write,
+            )
+            return r
+
+        self._wrap_method(commit.trap_write, trap_spy)
+
+    def detach(self):
+        for obj, orig in reversed(self._restore):
+            obj.method = orig
+        self._restore = []
+
+    # -- recorders -----------------------------------------------------
+    def _cyc(self) -> int:
+        return int(getattr(self.tb, "_dbg_cycle", -1))
+
+    def _record_store(self, req):
+        pa = int(req.phys_addr)
+        pnorm = norm_pa(pa)
+        cbo = int(req.cbo_type)
+        size = int(req.size)
+        data = int(req.data) & U64
+        tb = self.tb
+        if pnorm == (int(tb._cfg_exit_addr) & PA32):
+            kind = "exit"
+        elif cbo == 4:
+            # CBO.ZERO: the TB ignores req.data and mem_writes 0 across the
+            # full block at the BLOCK-ALIGNED address (up_dcache_process:
+            # block_addr = pa & ~(size-1); s.mem_write(block_addr, size, 0)).
+            # Present the event with those exact semantics so it cannot
+            # masquerade as a normal data store at an unaligned address
+            # (plan-set §1.5).  INVAL/CLEAN/FLUSH fall to cbo_hint below.
+            kind = "cbo_zero"
+            pnorm = pnorm & ~(size - 1)
+            pa = pa & ~(size - 1)
+            data = 0
+        elif cbo in (1, 2, 3):
+            # cache-hint no-ops: the TB acks but writes no memory.  Kept in
+            # the raw stream (so nothing is silently lost) but excluded from
+            # data_store_events().
+            kind = "cbo_hint"
+        else:
+            kind = "store"
+        self.store_stream.append(
+            CLStoreEvent(
+                seq=self._store_seq,
+                cycle=self._cyc(),
+                kind=kind,
+                phys_addr=pa,
+                pa_norm=pnorm,
+                size=size,
+                data=data,
+                cbo_type=cbo,
+                idx=int(req.idx),
+                is_frag1=bool(req.is_frag1),
+            )
+        )
+        self._store_seq += 1
+
+    def _record_csr(self, source, tid, csr_num, value, pending):
+        rnum, rval = csr_num, value
+        if (
+            isinstance(pending, tuple)
+            and len(pending) == 3
+            and pending[0] == tid
+        ):
+            rnum, rval = pending[1], pending[2]
+        self.csr_events.append(
+            CLCsrEvent(
+                seq=self._csr_seq,
+                cycle=self._cyc(),
+                source=source,
+                tid=tid,
+                csr_num=int(csr_num),
+                value=int(value) & U64,
+                resolved_num=int(rnum),
+                resolved_value=int(rval) & U64,
+                updates=None,
+            )
+        )
+        self._csr_seq += 1
+
+    def _record_trap(self, source, tid, updates, pending):
+        clean = None
+        if isinstance(pending, tuple) and len(pending) == 2:
+            clean = pending[1]
+        if clean is None and isinstance(updates, dict):
+            clean = updates
+        self.csr_events.append(
+            CLCsrEvent(
+                seq=self._csr_seq,
+                cycle=self._cyc(),
+                source=source,
+                tid=tid,
+                csr_num=None,
+                value=0,
+                resolved_num=None,
+                resolved_value=None,
+                updates=(
+                    dict(clean)
+                    if clean
+                    else (dict(updates) if updates else None)
+                ),
+            )
+        )
+        self._csr_seq += 1
+
+    # -- capture / assemble -------------------------------------------
+    def capture_head(self, tid: Optional[int] = None):
+        return capture_head(self.tb, self.tid if tid is None else tid)
+
+    def last_committed_seqnum(self, tid: Optional[int] = None) -> int:
+        return last_committed_seqnum(self.tb, self.tid if tid is None else tid)
+
+    def read_committed_write_set(
+        self,
+        head_entry: CLHeadSnapshot,
+        include_excluded_csrs: bool = False,
+    ) -> CLCommitRecord:
+        """Module-level readout + the CSR-event window drain.
+
+        Events with ``tid == head_entry.tid`` fired since the previous
+        record are attributed to THIS record (trap/fflags events are in the
+        head's own retire window by construction; see module docstring for
+        the non-spec CSR writeback ordering proof sketch).  cmt_write
+        duplicates of the entry-derived fflags write are suppressed.
+        """
+        rec = read_committed_write_set(
+            self.tb, head_entry, include_excluded_csrs=True
+        )
+        seen = {(w.csr_num, w.value) for w in rec.csr_writes}
+        for e in self.csr_events[self._csr_drain_at :]:
+            if e.tid != head_entry.tid:
+                continue
+            if e.source == "cmt_write" and head_entry.has_fflags_dest:
+                # Duplicate of the entry-derived (0x003, dest_fflags_val)
+                # write — Commit fires cmt_write only for the retiring
+                # head's FFLAGS dest; the entry is the authoritative copy.
+                continue
+            if e.updates:
+                for k, v in e.updates.items():
+                    if not isinstance(k, int):
+                        if k == "_redirect":
+                            rec.trap_redirect_pc = int(v) & U64
+                        continue
+                    cv = int(v) & U64
+                    if (k, cv) in seen:
+                        continue
+                    seen.add((k, cv))
+                    rec.csr_writes.append(
+                        CLCsrWrite(
+                            csr_num=k,
+                            value=cv,
+                            raw_value=cv,
+                            source="trap_write",
+                        )
+                    )
+            else:
+                num = (
+                    e.resolved_num if e.resolved_num is not None else e.csr_num
+                )
+                val = (
+                    e.resolved_value
+                    if e.resolved_value is not None
+                    else e.value
+                )
+                if (num, val) in seen:
+                    continue
+                seen.add((num, val))
+                rec.csr_writes.append(
+                    CLCsrWrite(
+                        csr_num=num,
+                        value=val,
+                        raw_value=e.value,
+                        source=e.source,
+                    )
+                )
+        self._csr_drain_at = self._csr_seq
+        if not include_excluded_csrs:
+            rec.csr_writes = [
+                w for w in rec.csr_writes if w.csr_num not in EXCLUDED_CSR_NUMS
+            ]
+        return rec
+
+    # -- store-stream helpers (pairing stays in Task B) -----------------
+    def data_store_events(self) -> List[CLStoreEvent]:
+        """The events that actually hit memory: stores + cbo.zero."""
+        return [
+            e for e in self.store_stream if e.kind in ("store", "cbo_zero")
+        ]
+
+    def take_store_events(self) -> List[CLStoreEvent]:
+        """Drain the stream (driver calls once per compare)."""
+        out = self.store_stream
+        self.store_stream = []
+        return out
+
+    # -- convenience readers -------------------------------------------
+    def read_committed_csrs(self, tid: Optional[int] = None):
+        return read_committed_csrs(self.tb, self.tid if tid is None else tid)
+
+    def read_sc_reservation(self, tid: Optional[int] = None):
+        return read_sc_reservation(self.tb, self.tid if tid is None else tid)
