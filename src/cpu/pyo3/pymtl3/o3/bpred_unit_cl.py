@@ -202,6 +202,14 @@ def _vand_ca_cr(slot, data, site):
     """EXPERIMENT ONLY (PYO3_VAND_CHKASSERT=1): row-creation registry."""
     import os as _vo
 
+    if _vo.environ.get("PYO3_LAZY_DIAG") == "1":
+        _LD = getattr(_vo, "_LAZY_DIAG", None)
+        if _LD is None:
+            _LD = _vo._LAZY_DIAG = {}
+        _LD[site] = _LD.get(site, 0) + 1
+        if _vo.environ.get("PYO3_LAZY_DIAG_VERBOSE") == "1":
+            print("LAZYDIAG site=%s cum=%s" % (site, dict(_LD)), flush=True)
+
     if _vo.environ.get("PYO3_VAND_CHKASSERT") != "1":
         return slot
     if slot is None or slot < 0:
@@ -1375,7 +1383,7 @@ class BPredUnitCL(Component):
         # anchor's recorded idxs to truncate each checkpoint list in O(1).
         _ras_cur = -1
         if s.ras_checkpoint_empty_req(tid) is False:
-            _ras_cur = s.ras.head(tid)
+            _ras_cur = s.ras.ckpt_head(tid)
         _ind_cur = -1
         if s.cfg_ipred_enabled and s.ipred_checkpoint_empty_req(tid) is False:
             _ind_cur = s.ipred.ckpt_head(tid)
@@ -1421,249 +1429,66 @@ class BPredUnitCL(Component):
             }
         )
 
-        # The current BB's row = the hist TAIL.  Under ADR-0023 point 1, the
-        # row at the tail is the one the PREVIOUS ending branch allocated for
-        # E's BB (the pre-allocated TARGET row, marked `prealloc_target=True`,
-        # carrying the previous branch's checkpoint = E's BB-start GHR).  E
-        # fills it with its data and returns it as its block's bb_idx.  A row
-        # that is NOT a prealloc target (the FIRST branch — nothing allocated
-        # yet — or a squash-truncated tail) makes E allocate its own row AND a
-        # fresh target row (two allocations, the cold-start case).
-        _cur = s.hist_tail(tid)
-        _cur_entry = (
-            s.hist_get_by_index(_cur)
-            if _cur is not None and 0 <= _cur < s.cfg_max_hist_depth
-            else None
-        )
+        # LAZY-SUCCESSOR (2026-09-15, finding-C v2): EVERY predict — cold OR
+        # warm — self-allocates exactly ONE hist row (its own) + one cpred
+        # checkpoint at cpred_curr_ghr(tid) (its read-GHR).  ADR-0023's eager
+        # successor prealloc (the target row R_{n+1}, marked
+        # `prealloc_target=True`, plus the warm tail-reuse path) is DROPPED:
+        # there is no longer a second row to pre-fill, so the old cold/warm
+        # split collapses into a single self-alloc path.  The live register
+        # at every predict IS this block's BB-start GHR, so the own row's ck
+        # slot carries the exact value this block's branches read with — the
+        # checkpoint a squash landing on this row restores from (direct
+        # restore, no one-ahead successor).  Checkpoint / (write,hist) / GHR
+        # semantics are unchanged; only the successor prealloc is removed.
+        # Per-cycle hist allocs are now bounded to ≤ 1 predict + 1 promote,
+        # eliminating the `StorageManager: alloc buffer full`
+        # (cfg_max_allocs_per_cycle=2) overflow that crashed the 4 real
+        # rv64ui-p Testbench ISAs.  `prealloc_target` is no longer consumed
+        # by a successor (diag-only reader); `condOwnAlloc` marks the own row.
 # __VAND_FIXC_BEGIN__
         _vfx_res = _VFX_PEND.get(tid, 0) - 1
         _VFX_PEND[tid] = 0
         _vfx_pend = _vfx_res >= 0
 # __VAND_FIXC_END__
-        if (
-            _cur_entry is not None
-            and _cur_entry.get("valid", False)
-            and not _vfx_pend
-        ):
-            # E's own block's row = R_n (the current BB's row).  NORMALLY this
-            # is the previous ending branch's pre-allocated TARGET row
-            # (prealloc_target=True); after a squash truncated the prealloc
-            # chain it may be a filled branch row.  Either way it is ONE row
-            # for this BB — overwrite the branch DATA fields and KEEP the
-            # checkpoint idxs (E's BB-start GHR lives in the previous branch's
-            # checkpoint — ADR-0023 point 3, direct restore).  Exactly ONE
-            # allocation follows (R_{n+1}); the two-alloc form below is
-            # reserved for genuine COLD START only (the anchor row).
-            _cur_entry["prealloc_target"] = False
-            _cur_entry.update(
-                {
-                    "type": (
-                        branch_type if branch_detected else BranchType.NoBranch
-                    ),
-                    "call": is_call,
-                    "uncond": is_uncond,
-                    "mispredict": False,
-                    "pc": pc,
-                    "target": target,
-                    "actuallyTaken": pred_taken,
-                    "seqnum": 0,
-                    "inst_size": btb_inst_size,
-                }
-            )
-            bb_idx = _cur
-            # __VAND_FTQM_BEGIN__
-            try:
-                from .storage_manager_cl import _VFTQ_MAP as _vftq_map
-
-                _vftq_map[(tid, bb_idx)] = s.cpred_curr_ghr(tid)
-            except Exception:
-                pass
-            # __VAND_FTQM_END__
-            # __VAND_CKP_BEGIN__
-            try:
-                import os as _ckp_os
-
-                if _ckp_os.environ.get("PYO3_VAND_CKP") == "1":
-                    _ckp_ck = _cur_entry.get("condBbIdx", -1)
-                    _ckp_pay = (
-                        s.cpred_chkpt_ghr(tid, _ckp_ck) if _ckp_ck >= 0 else None
-                    )
-                    _ckp_live = s.cpred_curr_ghr(tid)
-                    _ckp_ptg = 1 if _cur_entry.get("prealloc_target", False) else 0
-                    _ckp_eq = (
-                        1
-                        if (_ckp_pay is not None and _ckp_pay == _ckp_live)
-                        else 0
-                    )
-                    with open("/tmp/vand_ckpredict.txt", "a") as _ckp_f:
-                        _ckp_f.write(
-                            "ADOPT pc=0x%x tid=%d u=%d ck=%d pay=%s live=0x%x "
-                            "eq=%d ptg=%d own=%d\n"
-                            % (
-                                pc,
-                                tid,
-                                1 if is_uncond else 0,
-                                _ckp_ck,
-                                (
-                                    "0x%x" % _ckp_pay
-                                    if _ckp_pay is not None
-                                    else "none"
-                                ),
-                                _ckp_live,
-                                _ckp_eq,
-                                _ckp_ptg,
-                                1 if _cur_entry.get("condOwnAlloc", False) else 0,
-                            )
-                        )
-                    if (
-                        _ckp_eq == 0
-                        and _ckp_os.environ.get("PYO3_VAND_CKP_STRICT") == "1"
-                    ):
-                        raise AssertionError(
-                            "VANDCKP-MISMATCH pc=0x%x ck=%d pay=%s live=0x%x "
-                            "ptg=%d" % (pc, _ckp_ck, _ckp_pay, _ckp_live, _ckp_ptg)
-                        )
-            except AssertionError:
-                raise
-            except Exception:
-                pass
-            # __VAND_CKP_END__
-            # Allocate R_{n+1} for the target BB, carrying E's own
-            # checkpoints (the target's BB-start GHR).  Data fields stay at
-            # defaults — the NEXT ending branch fills them.  If the alloc
-            # fails (full), the prediction still succeeds: E's own row is live
-            # and the target's row is created at the next predict (or the
-            # branch re-mispredicts until the pool drains).
-            _next_entry = _make_hist_entry()
-            _next_entry.update(
-                {
-                    "valid": True,
-                    "prealloc_target": True,
-                    "condOwnAlloc": cond_bb_idx >= 0,
-                    "condBbIdx": cond_bb_idx,
-                    "rasBbIdx": (
-                        ras_hist_idx if ras_hist_idx >= 0 else _ras_cur
-                    ),
-                    "indBbIdx": (
-                        ind_hist_idx if ind_hist_idx >= 0 else _ind_cur
-                    ),
-                    "rasOwnAlloc": ras_hist_idx >= 0,
-                    "indOwnAlloc": ind_hist_idx >= 0,
-                    "pc": 0,
-                    "target": 0,
-                    "inst_size": btb_inst_size,
-                }
-            )
-            try:
-                _vand_ca_cr(s.hist_alloc(tid, data=_next_entry), _next_entry, "warm-target")
-            except RuntimeError:
-                pass
+        # LAZY one-ck-per-row (2026-09-15, analyzer-confirmed plan-gap fix;
+        # completes the lazy-successor redesign): ONE predict must allocate
+        # EXACTLY ONE cpred checkpoint.  The predict's SINGLE gshare lookup ck
+        # (cond_bb_idx, from cpred_lookup) becomes the row's condBbIdx, and we
+        # write the live READ-GHR (cpred_curr_ghr(tid)) into that slot via
+        # chkpt_write_entry — REUSING the lookup slot, NOT fresh-allocating a
+        # second ck (ADR-0042 route-1 discipline).  The former separate
+        # own-ck alloc + A1-v2 slot swap allocated a second ck whose index was
+        # dropped into a local and never recorded in any hist row → orphaned,
+        # so the ck pool never fully drained (drain_complete stuck False) and
+        # rows accumulated (leak).  Invariant restored: 1 predict ⇔ 1 hist
+        # row ⇔ 1 ck, all released by that row's commit-walk / squash.
+        if cond_bb_idx >= 0:
+            s.cpred_chkpt_write_entry(tid, cond_bb_idx, s.cpred_curr_ghr(tid))
+            hist_entry["condBbIdx"] = cond_bb_idx
+            hist_entry["condOwnAlloc"] = True
         else:
-            # COLD START ONLY (no valid tail — the first predict of a thread,
-            # or the hist was fully drained/squashed).  Per the lifecycle,
-            # cold start gets ONE EXTRA hist allocation to create the anchor
-            # row for the start fetch, so two rows are allocated here (E's own
-            # row + the target prealloc row).  EVERY OTHER BB takes the
-            # single-allocation path above and consumes exactly ONE row.
-            # ADR-0043 hygiene (A1): the cold-start own row also gets a
-            # cond checkpoint.  At cold start the live register IS this
-            # block's BB-start GHR, so the slot carries the exact value the
-            # block's branches read with — the checkpoint a squash landing
-            # on this row restores from.  -1 fallback if the pool refuses.
+            # Defensive record consistency (no predict-time lookup ck, e.g.
+            # requiresBTBHit miss): row owns no cond ck.
             hist_entry["condBbIdx"] = -1
             hist_entry["condOwnAlloc"] = False
-            # P2 fix (2026-09-13, GRILLED): pre-initialize _own_ck as defensive
-            # hygiene so no code path can reference an unbound local.
-            _own_ck = None
-            try:
-                # GRILLED 2026-09-13 (P2): a full ck pool must BACKPRESSURE BAC
-                # (resp_valid=False + bpu_hist_full=True, mirroring the entry
-                # gate and the hist-alloc-fail path), never silently degrade to
-                # condBbIdx=-1.  rdy() False or a StorageManager alloc RuntimeError
-                # (full pool) both land here.
-                if not s.cpred_chkpt_alloc_ghr.rdy():
-                    raise RuntimeError("ck pool full (rdy=False)")
-                _own_ck = s.cpred_chkpt_alloc_ghr(tid, s.cpred_curr_ghr(tid))
-                if _own_ck is not None and _own_ck >= 0:
-                    hist_entry["condBbIdx"] = _own_ck
-                    hist_entry["condOwnAlloc"] = True
-            except RuntimeError:
-                # BACKPRESSURE (grilled): BAC keeps Running, pushes no FTQ,
-                # retries the same PC once squash frees ck/hist rows.  The
-                # same-cycle target ck (cond_bb_idx, from the cpred lookup) is an
-                # orphan row — harmless under retry semantics (any following
-                # squash_to truncates the ck list past its anchor and frees it).
-                # NOT a leak: pool-full is transient (squash releases SM entries).
-                return BPUPredictResp(
-                    bpu_predict_resp_valid=False,
-                    bpu_hist_full=True,
-                )
-            # ADR-0043 hygiene (A1-v2, 2026-09-12): keep ck slots
-            # position-aligned with row slots.  Cold start allocates the
-            # target's ck (via the cpred lookup) BEFORE the own ck, but the
-            # own row takes the EARLIER row slot — the two (row, ck) pairs
-            # come out crossed (measured: rows' condBbIdx sequence [1, 0, ..]
-            # vs ck list [0, 1, ..]).  gshare's train path indexes the ck SM
-            # by ROW slot (chkpt_get_by_index(bb_idx)), so the crossing made
-            # each paired commit release the wrong ck (rolling orphan at the
-            # ck head) and produced the startup B3 aliases.  Swap the two
-            # slots' payloads and handles so row slot i <-> ck slot i.
-            if (
-                _own_ck is not None
-                and _own_ck >= 0
-                and cond_bb_idx >= 0
-                and _own_ck != cond_bb_idx
-            ):
-                _tgt_ghr = s.cpred_chkpt_ghr(tid, cond_bb_idx)
-                s.cpred_chkpt_write_entry(
-                    tid, cond_bb_idx, s.cpred_curr_ghr(tid)
-                )
-                s.cpred_chkpt_write_entry(tid, _own_ck, _tgt_ghr)
-                _own_ck, cond_bb_idx = cond_bb_idx, _own_ck
-                hist_entry["condBbIdx"] = _own_ck
-                hist_entry["condOwnAlloc"] = True
-            # FIXC: the own row's ck must carry the RESOLVED post-squash
-            # GHR (write buffered by the SM, committed at @update_ff).
-            try:
-                if _vfx_pend and _vfx_res >= 0:
-                    _vfx_own = hist_entry.get("condBbIdx", -1)
-                    if _vfx_own >= 0:
-                        s.cpred_chkpt_write_entry(tid, _vfx_own, _vfx_res)
-            except Exception:
-                pass
-            try:
-                bb_idx = _vand_ca_cr(s.hist_alloc(tid, data=hist_entry), hist_entry, "cold-own")
-            except RuntimeError:
-                # Free list exhausted: no-history prediction.
-                return BPUPredictResp(
-                    bpu_predict_resp_valid=False,
-                    bpu_hist_full=True,
-                )
-            _target_entry = _make_hist_entry()
-            _target_entry.update(
-                {
-                    "valid": True,
-                    "prealloc_target": True,
-                    "condOwnAlloc": cond_bb_idx >= 0,
-                    "condBbIdx": cond_bb_idx,
-                    "rasBbIdx": (
-                        ras_hist_idx if ras_hist_idx >= 0 else _ras_cur
-                    ),
-                    "indBbIdx": (
-                        ind_hist_idx if ind_hist_idx >= 0 else _ind_cur
-                    ),
-                    "rasOwnAlloc": ras_hist_idx >= 0,
-                    "indOwnAlloc": ind_hist_idx >= 0,
-                    "pc": 0,
-                    "target": 0,
-                    "inst_size": btb_inst_size,
-                }
+        # FIXC: the own row's ck must carry the RESOLVED post-squash
+        # GHR (write buffered by the SM, committed at @update_ff).
+        try:
+            if _vfx_pend and _vfx_res >= 0:
+                _vfx_own = hist_entry.get("condBbIdx", -1)
+                if _vfx_own >= 0:
+                    s.cpred_chkpt_write_entry(tid, _vfx_own, _vfx_res)
+        except Exception:
+            pass
+        try:
+            bb_idx = _vand_ca_cr(s.hist_alloc(tid, data=hist_entry), hist_entry, "cold-own")
+        except RuntimeError:
+            # Free list exhausted: no-history prediction.
+            return BPUPredictResp(
+                bpu_predict_resp_valid=False,
+                bpu_hist_full=True,
             )
-            try:
-                _vcs_tgt = s.hist_alloc(tid, data=_target_entry)
-                _vand_ca_cr(_vcs_tgt, _target_entry, "cold-target")
-            except RuntimeError:
-                _vcs_tgt = -1
 
         # Step 9: Return BPUPredictResp
         return BPUPredictResp(

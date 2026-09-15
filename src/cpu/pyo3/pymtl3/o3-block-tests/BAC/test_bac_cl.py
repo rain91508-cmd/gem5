@@ -299,7 +299,7 @@ class TestSquashHandling:
         assert bac.get_status(0) == BACStatus.Running
 
     def test_squash_bpu_histories(self):
-        """squashBpuHistories calls bpu_squash_to with oldest FTQ anchor."""
+        """squashBpuHistories calls bpu_squash_to with BAC's own current-BB anchor."""
         bac = make_bac()
         call_log = []
 
@@ -307,27 +307,16 @@ class TestSquashHandling:
             call_log.append(req)
 
         bac.bpu_squash_to.method = mock_squash_to
-        # Mock ftq_get_oldest_bpu_anchor to return a valid anchor
-        bac.ftq_get_oldest_bpu_anchor.method = lambda tid: 10
-
-        # Insert entries with bpred_hist
-        bac.ftq.insert(
-            0,
-            make_ftq_insert_req(ftq_bb_idx=1),
-        )
-        tick_ftq(bac.ftq)
-        bac.ftq.insert(
-            0,
-            make_ftq_insert_req(ftq_bb_idx=2),
-        )
-        tick_ftq(bac.ftq)
+        # Anchor is read from BAC's own _next_last_valid_bb_idx
+        bac._next_last_valid_bb_idx[0] = 10
 
         bac._squash_bpu_histories(0)
 
-        # Should have called bpu_squash_to once with the oldest anchor
+        # Should have called bpu_squash_to once with the current-BB anchor
         assert len(call_log) == 1
         assert call_log[0].bpu_squash_bb_idx == 10
         assert call_log[0].bpu_squash_valid is True
+        assert call_log[0].bpu_squash_tid == 0
 
 
 class TestBacResteer:
@@ -663,7 +652,7 @@ class TestGenerateFetchTargets:
         assert bac.ftq.size(0) == 1
         entry = bac.ftq.read_head(0).head_entry
         assert entry.start_pc == 0x1000
-        assert entry.end_pc == 0x1000  # BTB hit at startPC
+        assert entry.end_pc == 0x1004  # exclusive end_pc = branch_pc + inst_size (branch at 0x1000)
         assert entry.is_branch is True
         assert entry.branch_taken is True
         assert entry.pred_target == 0x2000
@@ -695,12 +684,12 @@ class TestGenerateFetchTargets:
         assert bac.ftq.size(0) == 1
         entry = bac.ftq.read_head(0).head_entry
         assert entry.start_pc == 0x1000
-        assert entry.end_pc == 0x1004  # BTB hit at 0x1004
+        assert entry.end_pc == 0x1008  # exclusive end_pc = branch_pc + inst_size (branch at 0x1004)
         assert entry.is_branch is True
         assert entry.branch_taken is False
 
-        # bacPC should advance past the branch
-        assert bac.get_pc(0) == 0x1004 + 4  # end_pc + min_inst_size
+        # bacPC should advance past the branch (not-taken fallthrough)
+        assert bac.get_pc(0) == 0x1004 + 4  # branch_pc + inst_size
 
     def test_max_ft_per_cycle_limit(self):
         """generateFetchTargets respects max_ft_per_cycle limit."""
@@ -1142,10 +1131,10 @@ class TestBPUSquashTo:
     """Group 5.1: bpu_squash_to interface (Section 2.7.1, 3.4.5)."""
 
     def test_squash_to_calls_bpu_squash_to(self):
-        """_squash_bpu_histories calls bpu_squash_to with oldest anchor.
+        """_squash_bpu_histories calls bpu_squash_to with the current-BB anchor.
 
-        Spec reference: Section 2.7.1 — uses get_oldest_bpu_anchor to find
-        the oldest entry, then calls bpu_squash_to with that anchor.
+        Spec reference: Section 2.7.1 — reads the anchor from BAC's own
+        _next_last_valid_bb_idx, then calls bpu_squash_to with that anchor.
         """
         bac = make_bac()
         call_log = []
@@ -1155,34 +1144,28 @@ class TestBPUSquashTo:
                 {
                     "valid": req.bpu_squash_valid,
                     "anchor": req.bpu_squash_bb_idx,
+                    "tid": req.bpu_squash_tid,
                 }
             )
 
         bac.bpu_squash_to.method = mock_squash_to
-        # Mock ftq_get_oldest_bpu_anchor to return a valid anchor
-        bac.ftq_get_oldest_bpu_anchor.method = lambda tid: 10
-
-        # Insert FTQ entries with bpred_hist
-        bac.ftq.insert(
-            0,
-            make_ftq_insert_req(ftq_bb_idx=1),
-        )
-        tick_ftq(bac.ftq)
-        bac.ftq.insert(
-            0,
-            make_ftq_insert_req(ftq_bb_idx=2),
-        )
-        tick_ftq(bac.ftq)
+        # Anchor is read from BAC's own _next_last_valid_bb_idx
+        bac._next_last_valid_bb_idx[0] = 10
 
         bac._squash_bpu_histories(0)
 
-        # Should have called bpu_squash_to once with the oldest anchor
+        # Should have called bpu_squash_to once with the current-BB anchor
         assert len(call_log) == 1
         assert call_log[0]["anchor"] == 10
         assert call_log[0]["valid"] is True
+        assert call_log[0]["tid"] == 0
 
     def test_squash_to_skips_zero_hist(self):
-        """Entries with bpred_hist=0 (bpu_history_valid=False) are skipped by get_oldest_bpu_anchor."""
+        """_squash_bpu_histories uses the current-BB anchor row for squash_to.
+
+        The anchor is BAC's maintained current-BB row (_next_last_valid_bb_idx)
+        that points at the last entry with bpu_history_valid=True.
+        """
         bac = make_bac()
         call_log = []
 
@@ -1190,30 +1173,17 @@ class TestBPUSquashTo:
             call_log.append(req.bpu_squash_bb_idx)
 
         bac.bpu_squash_to.method = mock_squash_to
-        # Mock ftq_get_oldest_bpu_anchor to return the anchor of the entry
-        # with bpred_hist=5, skipping the entry with bpred_hist=0
-        bac.ftq_get_oldest_bpu_anchor.method = lambda tid: 5
-
-        bac.ftq.insert(
-            0,
-            make_ftq_insert_req(ftq_bb_idx=1),
-        )
-        tick_ftq(bac.ftq)
-        bac.ftq.insert(
-            0,
-            make_ftq_insert_req(ftq_bb_idx=2),
-        )
-        tick_ftq(bac.ftq)
+        # Anchor is read from BAC's own _next_last_valid_bb_idx
+        bac._next_last_valid_bb_idx[0] = 5
 
         bac._squash_bpu_histories(0)
 
         # Should have called bpu_squash_to once with anchor=5
-        # (entry with bpred_hist=0 is skipped because bpu_history_valid=False)
         assert len(call_log) == 1
         assert call_log[0] == 5
 
     def test_squash_to_clears_bpred_hist(self):
-        """After _squash_bpu_histories, bpu_squash_to is called with the oldest anchor."""
+        """After _squash_bpu_histories, bpu_squash_to is called with the current-BB anchor."""
         bac = make_bac()
         call_log = []
 
@@ -1221,33 +1191,24 @@ class TestBPUSquashTo:
             call_log.append(req)
 
         bac.bpu_squash_to.method = mock_squash_to
-        # Mock ftq_get_oldest_bpu_anchor to return a valid anchor
-        bac.ftq_get_oldest_bpu_anchor.method = lambda tid: 10
-
-        bac.ftq.insert(
-            0,
-            make_ftq_insert_req(ftq_bb_idx=1),
-        )
-        tick_ftq(bac.ftq)
-        bac.ftq.insert(
-            0,
-            make_ftq_insert_req(ftq_bb_idx=2),
-        )
-        tick_ftq(bac.ftq)
+        # Anchor is read from BAC's own _next_last_valid_bb_idx
+        bac._next_last_valid_bb_idx[0] = 10
 
         bac._squash_bpu_histories(0)
 
-        # bpu_squash_to should have been called once with the oldest anchor
+        # bpu_squash_to should have been called once with the current-BB anchor
         assert len(call_log) == 1
         assert call_log[0].bpu_squash_bb_idx == 10
         assert call_log[0].bpu_squash_valid is True
+        assert call_log[0].bpu_squash_tid == 0
 
     def test_squash_to_empty_ftq(self):
-        """_squash_bpu_histories on empty FTQ does nothing."""
+        """_squash_bpu_histories with anchor -1 (no current-BB row) does nothing."""
         bac = make_bac()
         call_log = []
         bac.bpu_squash_to.method = lambda req: call_log.append(1)
 
+        # No current-BB row (anchor = -1), so no bpu_squash_to is issued
         bac._squash_bpu_histories(0)
         assert len(call_log) == 0
 
@@ -1400,19 +1361,15 @@ class TestSpecCrossCheckGaps:
             call_log.append(req)
 
         bac.bpu_squash_to.method = mock_squash_to
-
-        # Insert FTQ entries with bpred_hist for thread 0
-        bac.ftq.insert(
-            0,
-            make_ftq_insert_req(ftq_bb_idx=1),
-        )
-        tick_ftq(bac.ftq)
+        # Anchor is read from BAC's own _next_last_valid_bb_idx
+        bac._next_last_valid_bb_idx[0] = 5
 
         bac._squash_bpu_histories(0)
 
         # Verify tid was passed in the call
         assert len(call_log) == 1
         assert call_log[0].bpu_squash_tid == 0
+        assert call_log[0].bpu_squash_bb_idx == 5
 
     def test_squash_to_passes_tid_nonzero(self):
         """GAP-2: _squash_bpu_histories passes correct tid for thread != 0."""
@@ -1423,21 +1380,14 @@ class TestSpecCrossCheckGaps:
             call_log.append(req)
 
         bac.bpu_squash_to.method = mock_squash_to
-
-        # Insert FTQ entries for thread 1
-        bac.ftq.insert(
-            1,
-            make_ftq_insert_req(
-                ftq_bb_idx=1,
-                ftq_tid=1,
-            ),
-        )
-        tick_ftq(bac.ftq)
+        # Anchor is read from BAC's own _next_last_valid_bb_idx
+        bac._next_last_valid_bb_idx[1] = 7
 
         bac._squash_bpu_histories(1)
 
         assert len(call_log) == 1
         assert call_log[0].bpu_squash_tid == 1
+        assert call_log[0].bpu_squash_bb_idx == 7
 
     def test_status_change_on_ftq_full_in_generation(self):
         """GAP-4: tick() returns status_change=True when FTQ becomes full
@@ -1800,10 +1750,10 @@ class TestBPUSMTAndValidation:
         ), "bpu_history_valid default should be False"
 
     def test_squash_to_uses_bpu_history_valid(self):
-        """FTQ-FIELDS: squashBpuHistories uses bpu_history_valid flag.
+        """FTQ-FIELDS: squashBpuHistories uses the current-BB anchor row.
 
-        Insert an entry with bpu_history_valid=True.
-        The squash should call bpu_squash_to for it.
+        The anchor is BAC's maintained current-BB row (_next_last_valid_bb_idx)
+        that points at the last entry with bpu_history_valid=True.
         """
         bac = make_bac()
         call_log = []
@@ -1813,21 +1763,17 @@ class TestBPUSMTAndValidation:
 
         bac.bpu_squash_to.method = mock_squash_to
 
-        # Insert FTQ entry with bpu_history_valid=True
-        bac.ftq.insert(
-            0,
-            make_ftq_insert_req(ftq_bb_idx=1),
-        )
-        tick_ftq(bac.ftq)
+        # Anchor is read from BAC's own _next_last_valid_bb_idx
+        bac._next_last_valid_bb_idx[0] = 1
 
         bac._squash_bpu_histories(0)
 
-        # Should have called bpu_squash_to
+        # Should have called bpu_squash_to once with the current-BB anchor
         assert len(call_log) == 1, (
-            f"Expected 1 squash_to call for bpu_history_valid=True "
-            f"entry, got {len(call_log)}"
+            f"Expected 1 squash_to call, got {len(call_log)}"
         )
         assert call_log[0].bpu_squash_bb_idx == 1
+        assert call_log[0].bpu_squash_tid == 0
 
 
 class TestBACSpecGapsRound2:
@@ -2399,6 +2345,10 @@ class TestRound3MediumGaps:
             updatepc_is_uncond=True,
         )
         bac.update_pc(req)
+        # Pace: each update_pc drives a cold-start predict (own+target = 2
+        # hist rows); drain the StorageManager alloc buffer before the next
+        # predict so the 2 predicts each own a cycle (max_allocs=2).
+        bac.sim_tick()
 
         assert captured_req[0] is not None
         assert captured_req[0].updatepd_is_uncond is True, (

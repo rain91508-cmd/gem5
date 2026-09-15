@@ -419,6 +419,28 @@ class StorageManagerCL(Component):
 
         s._count_free_list_entries = _count_free_list_entries
 
+        def _count_free_available():
+            """Count rows available for additional allocation THIS cycle.
+
+            Walks the free list exactly like _find_free (skipping entries
+            reserved by a pending alloc/insert/push_back) and returns how many
+            MORE allocations can still be issued this cycle without colliding.
+            The bpred atomic pre-commit gate uses it to prove a multi-pool
+            predict can issue its whole per-path need (free rows AND per-cycle
+            pending-alloc budget) before ANY allocation commits.
+            """
+            avail = 0
+            curr = s._next_free_head
+            for _ in range(s._cfg_depth):
+                if curr == s.INVALID:
+                    break
+                if not s._is_reserved(curr):
+                    avail += 1
+                curr = s._next_nxt_ptr[curr]
+            return avail
+
+        s._count_free_available = _count_free_available
+
         # ------------------------------------------------------------------
         # Internal: process pending operations (called from @update_ff)
         # ------------------------------------------------------------------

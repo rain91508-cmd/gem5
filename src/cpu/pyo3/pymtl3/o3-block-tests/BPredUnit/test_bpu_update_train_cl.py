@@ -95,6 +95,14 @@ def train_taken_cycle(bpu, pc, tid, target_pc):
     """Perform one predict→squash(taken=True)→update cycle with dual ticks.
 
     Returns the BPUPredictResp from the predict call.
+
+    Harness pacing (Problem B finding-C mitigation, test-only): the per-BB
+    predict allocates the own+target hist / cPred checkpoint rows (2 allocs
+    per SM), so the pending-alloc buffer cap (cfg_max_allocs_per_cycle=2) is
+    exhausted in the very cycle. A `sim_tick()` is inserted between the
+    predict and the squash+update cycle so the pending alloc buffer drains
+    before the next event — the (rewritten) training assertion becomes
+    reachable. This is test-infra pacing, NOT a model change.
     """
     resp = bpu.predict_req(
         BPUPredictReq(
@@ -103,6 +111,8 @@ def train_taken_cycle(bpu, pc, tid, target_pc):
             bpu_predict_tid=tid,
         )
     )
+    # Drain the predict-time alloc buffer before the squash+update cycle.
+    bpu.sim_tick()
     bpu.squash_req(
         BPUSquashReq(
             bpu_squash_valid=True,
@@ -215,6 +225,7 @@ class TestBPUTrainPipeline:
         assert (
             final.bpu_predict_target == target_pc
         ), f"expected target={target_pc:#x}, got {final.bpu_predict_target:#x}"
+        bpu.sim_tick()  # harness pacing: drain the predict alloc buffer
 
         # --- Phase 2: Clean commit (correctly-predicted) ---
         resp = bpu.predict_req(
@@ -225,6 +236,7 @@ class TestBPUTrainPipeline:
             )
         )
         assert resp.bpu_predict_taken is True
+        bpu.sim_tick()  # harness pacing: drain the predict alloc buffer
         bb_idx = resp.bpu_predict_bb_idx
 
         bpu.update_req(
@@ -260,6 +272,7 @@ class TestBPUTrainPipeline:
             )
         )
         assert next_resp.bpu_predict_taken is True
+        bpu.sim_tick()  # harness pacing: drain the predict alloc buffer
 
         # --- Phase 3: Reversal (squash not-taken) ---
         resp3 = bpu.predict_req(
@@ -270,6 +283,7 @@ class TestBPUTrainPipeline:
             )
         )
         assert resp3.bpu_predict_taken is True
+        bpu.sim_tick()  # harness pacing: drain the predict alloc buffer
         taken_bb_idx = resp3.bpu_predict_bb_idx
 
         bpu.squash_req(

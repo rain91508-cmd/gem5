@@ -400,6 +400,33 @@ class O3CoreCL(Component):
             U(s.frontend.decode.up_dispatch) < U(s.control.rename.up_rename),
         )
 
+        # ------------------------------------------------------------------
+        # Same-cycle dataflow: the IQ completion markers (up_fu_early_complete)
+        # sit between the real _fu_early_complete method and lsq's backward-bus
+        # contribution block.  lsq::up_bc_contribute reads the store/branch
+        # completion state (state_has_stores_to_wb / pending_store_complete /
+        # pending_commit_stores) that the IQ FU-early-complete path has updated
+        # within the same cycle to build bc_iew_has_stores_to_wb.  When
+        # up_bc_contribute runs BEFORE the IQ completion marker it reads the
+        # stale flag, stalling the fence/BC handshake and the frontend deadlocks
+        # (schedule-order dependent: rv64uzbs-v-bclri hangs at perm 711016624).
+        # Enforce early-complete-before-bc-contribute for every IQ cluster whose
+        # up_fu_early_complete can contribute to the BC bus (symmetric
+        # instances, mirroring the 2026-07-30 dispatch pattern).
+        # ------------------------------------------------------------------
+        s.add_constraints(
+            U(s.iew.iq.int_iq.up_fu_early_complete)
+            < U(s.iew.lsq.up_bc_contribute),
+            U(s.iew.iq.mem_iq.up_fu_early_complete)
+            < U(s.iew.lsq.up_bc_contribute),
+            U(s.iew.iq.float_iq.up_fu_early_complete)
+            < U(s.iew.lsq.up_bc_contribute),
+            U(s.iew.iq.branch_iq.up_fu_early_complete)
+            < U(s.iew.lsq.up_bc_contribute),
+            U(s.iew.iq.vector_iq.up_fu_early_complete)
+            < U(s.iew.lsq.up_bc_contribute),
+        )
+
     def line_trace(s):
         # ADR 0010: SB segment moved into IEW's line_trace (Scoreboard is
         # now an IEW sub-component, not an O3Core sub-component).

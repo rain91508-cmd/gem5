@@ -1716,30 +1716,19 @@ class TestEndToEndBTBMissAndTraining:
     """
 
     def test_btb_miss_placeholder_detection(self):
-        """BTB miss detected by Decode → PlaceholderOnly squash.
+        """BTB miss decodes WITHOUT a type-2 placeholder squash (removed).
 
-        With empty BTB, BAC generates non-branch FTQ entries (ftq_is_branch=False).
-        When Fetch provides a branch instruction (BEQ at PC=0), Decode detects
-        the mismatch (Case 3: IsDirectControl and not ftq_is_branch) and triggers
-        a PlaceholderOnly squash — no pipeline redirect, no FTQ flush.
-
-        Flow:
-          1. BAC Idle → Running (tick with bac_backward_ctrl)
-          2. BAC generates non-branch FTQ entries
-          3. Provide icache response with BEQ instruction
-          4. Fetch processes response, Decode drain request
-          5. Decode decodes BEQ, detects BTB miss
-          6. Verify PlaceholderOnly squash via bpu_squash_req capture
-          7. Verify BAC stays in Running state (no FTQ flush)
+        ADR-0015 §1 / ADR-0023 item 2 removed the decode-time Case-3 type-2
+        placeholder allocation. A no-lookup conditional (BTB miss) now flows
+        through decode with NO type-2 squash issued; it is later owned by the
+        resolve-time type-1 correction (exercised thoroughly by the
+        block-level promotion test in test_bpred_unit_cl.py). Here we assert
+        the removal contract: zero type-2 squashes, BAC stays Running, and the
+        FTQ is not flushed.
         """
-        from o3.bac_cl import (  # noqa (used for PlaceholderOnly check)
-            SquashType,
-        )
-        from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode
-
         fe = make_frontend()
 
-        # Intercept bpu_squash_req to capture PlaceholderOnly squash type
+        # Intercept bpu_squash_req to confirm NO type-2 placeholder squash.
         squash_calls = []
         original_squash = fe.bac.bpu_squash_req.method
 
@@ -1759,9 +1748,8 @@ class TestEndToEndBTBMissAndTraining:
         _tick_frontend(fe, tick_req=make_tick_req())
 
         # Now push a BEQ instruction directly to the shared Fetch queue.
-        # This bypasses the FTQ→fetch→icache pipeline which has FTQ pop
-        # latency issues.  The instruction carries FTQ-is_branch=False so
-        # Decode's BTB miss detection (Case 3) triggers correctly.
+        # It carries FTQ_is_branch=False (BTB miss) exactly as pre-decode sees
+        # it for an entry never looked up by the BPU.
         from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode
 
         inst = DynInstFetchDecode(
@@ -1769,10 +1757,10 @@ class TestEndToEndBTBMissAndTraining:
             fd_inst_tid=0,
             fd_inst_pc=0,
             fd_inst_pred_pc=4,
-            fd_inst_pred_taken=False,  # FTQ said not-taken (empty BTB)
-            fd_inst_is_branch=True,  # BEQ is a branch (pre-decode)
-            fd_inst_ftq_is_branch=False,  # FTQ said non-branch (BTB miss)
-            fd_inst_branch_type=4,  # DirectCond
+            fd_inst_pred_taken=False,
+            fd_inst_is_branch=True,
+            fd_inst_ftq_is_branch=False,
+            fd_inst_branch_type=4,
             fd_inst_static_opcode=BEQ_ALWAYS_8,
         )
         fe.fetch._fq_push_tail(0, inst)
@@ -1781,40 +1769,39 @@ class TestEndToEndBTBMissAndTraining:
         # Cycle 4: Drain to Decode
         from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
 
-        drain_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
-        fe.fetch.decode_drain_sel(drain_req)
+        fe.fetch.decode_drain_sel(
+            FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
+        )
         _tick_frontend(fe, tick_req=make_tick_req())
 
-        # Cycle 5: Decode processes the BEQ instruction, detects BTB miss,
-        #          buffers the correction in _pending_decode_bpu_correction
+        # Cycle 5-6: Decode processes the BEQ; BAC keeps running. With the
+        # placeholder removed, decode performs NO squash for this no-lookup
+        # conditional (it is owned later at resolve time).
+        _tick_frontend(fe, tick_req=make_tick_req())
         _tick_frontend(fe, tick_req=make_tick_req())
 
-        # Cycle 6: BAC processes the BTB miss correction via
-        #          _bac_backward_ctrl_method merge → PlaceholderOnly squash
-        _tick_frontend(fe, tick_req=make_tick_req())
-
-        # Verify: BAC stays in Running (PlaceholderOnly does NOT flush FTQ)
-        assert (
-            fe.bac.get_status(0) == BACStatus.Running
-        ), f"Expected Running after PlaceholderOnly, got {fe.bac.get_status(0)}"
-
-        # Verify: PlaceholderOnly squash was issued via bpu_squash_req
-        placeholder_calls = [
+        # Verify: zero type-2 (placeholder) squashes are emitted.
+        type2_calls = [
             c
             for c in squash_calls
-            if c.bpu_squash_valid
-            and c.bpu_squash_type == 2  # PlaceholderOnly = 2
+            if c.bpu_squash_valid and c.bpu_squash_type == 2
         ]
-        assert len(placeholder_calls) > 0, (
-            f"Expected PlaceholderOnly squash call, got {len(squash_calls)} calls: "
-            f"types={[c.bpu_squash_type for c in squash_calls]}"
+        assert len(type2_calls) == 0, (
+            f"Expected NO type-2 placeholder squash, got {len(type2_calls)}; "
+            f"types={[c.bpu_squash_type for c in squash_calls]} "
+            "(decode-time placeholder allocation was removed per ADR-0015 §1)"
         )
 
-        # Verify: BAC continues generating FTQ entries (no FTQ flush)
+        # Verify: BAC stays Running (no FTQ flush).
+        assert (
+            fe.bac.get_status(0) == BACStatus.Running
+        ), f"Expected Running after BTB-miss decode, got {fe.bac.get_status(0)}"
+
+        # Verify: FTQ still holds its entries (no flush).
         _tick_frontend(fe, tick_req=make_tick_req())
         ftq_resp = fe.bac.ftq.read_head(0)
         assert ftq_resp.head_valid is True, (
-            f"FTQ should have entries after PlaceholderOnly (no flush), "
+            f"FTQ should still have entries (no flush on BTB-miss decode), "
             f"got head_valid={ftq_resp.head_valid}, count={ftq_resp.entry_count}"
         )
 
@@ -1822,10 +1809,11 @@ class TestEndToEndBTBMissAndTraining:
         fe.bac.bpu_squash_req.method = original_squash
 
     def test_btb_miss_then_training_flow(self):
-        """After BTB miss placeholder, training via bc_commit_bb_idx triggers BPU update.
+        """After BTB-miss decode (no placeholder), commit training still
+        triggers the BPU update.
 
         Flow:
-          1. Same BTB miss setup → PlaceholderOnly squash
+          1. Same BTB miss setup → NO type-2 placeholder squash (removed)
           2. Send bc_commit_bb_idx via bac_backward_ctrl (training trigger)
           3. Verify BPU update request with correct bb_idx
         """
@@ -1840,29 +1828,21 @@ class TestEndToEndBTBMissAndTraining:
 
         fe.bac.bpu_update_req.method = mock_update
 
-        # Intercept bpu_squash_req to verify PlaceholderOnly
+        # Intercept bpu_squash_req to confirm no type-2 is emitted.
         squash_calls = []
         original_squash = fe.bac.bpu_squash_req.method
 
         def mock_squash(req):
             squash_calls.append(req)
-            original_squash(
-                req
-            )  # Must call through for bpu_squash_resp to work
 
         fe.bac.bpu_squash_req.method = mock_squash
 
-        # Phase 1: BTB miss flow (same approach as test_btb_miss_placeholder_detection)
-        # Cycle 1: BAC Idle → Running
+        # Cycle 1-3: BAC Idle → Running, generates FTQ entries
+        _tick_frontend(fe, tick_req=make_tick_req())
+        _tick_frontend(fe, tick_req=make_tick_req())
         _tick_frontend(fe, tick_req=make_tick_req())
 
-        # Cycle 2: BAC generates FTQ entries
-        _tick_frontend(fe, tick_req=make_tick_req())
-
-        # Cycle 3: FTQ head pushed to Fetch
-        _tick_frontend(fe, tick_req=make_tick_req())
-
-        # Push BEQ directly to shared FQ as in test_btb_miss_placeholder_detection
+        # Push BEQ directly to shared FQ (BTB miss).
         from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode
 
         inst = DynInstFetchDecode(
@@ -1879,47 +1859,38 @@ class TestEndToEndBTBMissAndTraining:
         fe.fetch._fq_push_tail(0, inst)
         fe.sim_tick()
 
-        # Cycle 4: Drain to Decode
+        # Cycle 4-5: Drain to Decode, Decode processes the BEQ (no squash).
         from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
 
-        drain_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
-        fe.fetch.decode_drain_sel(drain_req)
+        fe.fetch.decode_drain_sel(
+            FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
+        )
+        _tick_frontend(fe, tick_req=make_tick_req())
         _tick_frontend(fe, tick_req=make_tick_req())
 
-        # Cycle 5: Decode detects BTB miss, buffers correction
-        _tick_frontend(fe, tick_req=make_tick_req())
-
-        # Cycle 6: BAC processes correction → PlaceholderOnly squash
-        _tick_frontend(fe, tick_req=make_tick_req())
-
-        # Verify PlaceholderOnly happened
-        placeholder_calls = [
+        # Verify no type-2 placeholder squash was issued.
+        type2_calls = [
             c
             for c in squash_calls
             if c.bpu_squash_valid and c.bpu_squash_type == 2
         ]
-        assert (
-            len(placeholder_calls) > 0
-        ), "PlaceholderOnly squash should have occurred"
-
-        bb_idx = (
-            placeholder_calls[0].bpu_squash_bb_idx if placeholder_calls else 42
+        assert len(type2_calls) == 0, (
+            f"Expected NO type-2 placeholder squash, got {len(type2_calls)}; "
+            "decode-time placeholder allocation was removed per ADR-0015 §1"
         )
 
         # Phase 2: Training via bc_commit_bb_idx / doneSeqNum
-        # Use the bb_idx from the placeholder; doneSeqNum is the trigger.
+        bb_idx = 7
         tick_req = make_tick_req(
             bc_commit_bb_idx=[bb_idx],
             commit_info=[CommitInfo(doneSeqNum=1)],
         )
         _tick_frontend(fe, tick_req=tick_req)
 
-        # Verify: BPU update request was made
+        # Verify: BPU update request was made with the commit bb_idx.
         assert (
             len(update_calls) >= 1
         ), f"Expected at least 1 BPU update, got {len(update_calls)}"
-
-        # The most recent update should match our commit bb_idx
         latest_update = update_calls[-1]
         assert latest_update.bpu_update_valid is True
         assert (
@@ -1935,24 +1906,18 @@ class TestEndToEndBTBMissAndTraining:
         fe.bac.bpu_update_req.method = original_update
 
     def test_prediction_switch_not_taken_to_taken(self):
-        """BPU update with branch_taken=True trains predictor after placeholder.
+        """The prediction switch is driven by counter learning, not a placeholder.
 
-        After a BTB miss PlaceholderOnly, the BPU has a placeholder entry.
-        Sending bc_commit_bb_idx with branch_taken=True (via CommitInfo)
-        trains the predictor to update its counter toward 'taken'.
-
-        Flow:
-          1. BTB miss → PlaceholderOnly (same setup)
-          2. Send commit with branchTaken=True + bc_commit_bb_idx
-          3. Verify BPU update carries the correct training data
-          4. Repeat training to demonstrate prediction is being updated
+        The decode-time type-2 placeholder is REMOVED (ADR-0015 §1). A taking
+        BTB-miss conditional that resolves TAKEN is promoted at resolve time by
+        a type-1 corrective on an invalid/anchor-missing entry; that promotion
+        trains the direction counter at the branch's last-2-byte key. Repeated
+        taken resolutions increment it toward the >= 2 "taken" threshold — the
+        prediction moves from not-taken to taken purely by counter learning,
+        with no type-2 placeholder involved.
         """
-        # Use larger FTQ to accommodate entries generated while the
-        # pipeline processes the PlaceholderOnly and training without
-        # hitting FTQFull.
         fe = make_frontend(ftq_entries=16)
 
-        # Intercept bpu_update_req
         update_calls = []
         original_update = fe.bac.bpu_update_req.method
 
@@ -1961,26 +1926,22 @@ class TestEndToEndBTBMissAndTraining:
 
         fe.bac.bpu_update_req.method = mock_update
 
-        # Intercept bpu_squash_req
+        # Intercept bpu_squash_req to confirm no type-2 is emitted.
         squash_calls = []
         original_squash = fe.bac.bpu_squash_req.method
 
         def mock_squash(req):
             squash_calls.append(req)
+            return original_squash(req)
 
         fe.bac.bpu_squash_req.method = mock_squash
 
-        # Phase 1: BTB miss → PlaceholderOnly (same approach as test_btb_miss_placeholder_detection)
-        # Cycle 1: BAC Idle → Running
+        # Cycle 1-3: BAC Idle → Running, generates FTQ entries
+        _tick_frontend(fe, tick_req=make_tick_req())
+        _tick_frontend(fe, tick_req=make_tick_req())
         _tick_frontend(fe, tick_req=make_tick_req())
 
-        # Cycle 2: BAC generates FTQ entries
-        _tick_frontend(fe, tick_req=make_tick_req())
-
-        # Cycle 3: FTQ head pushed to Fetch
-        _tick_frontend(fe, tick_req=make_tick_req())
-
-        # Push BEQ directly to shared FQ as in test_btb_miss_placeholder_detection
+        # Push BEQ directly to shared FQ (BTB miss).
         from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode
 
         inst = DynInstFetchDecode(
@@ -1997,73 +1958,81 @@ class TestEndToEndBTBMissAndTraining:
         fe.fetch._fq_push_tail(0, inst)
         fe.sim_tick()
 
-        # Cycle 4: Drain to Decode
+        # Cycle 4-5: Drain to Decode, Decode processes the BEQ (no squash).
         from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
 
-        drain_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
-        fe.fetch.decode_drain_sel(drain_req)
+        fe.fetch.decode_drain_sel(
+            FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
+        )
+        _tick_frontend(fe, tick_req=make_tick_req())
         _tick_frontend(fe, tick_req=make_tick_req())
 
-        # Cycle 5: Decode detects BTB miss, buffers correction
-        _tick_frontend(fe, tick_req=make_tick_req())
-
-        # Cycle 6: BAC processes correction → PlaceholderOnly squash
-        _tick_frontend(fe, tick_req=make_tick_req())
-
-        # Verify PlaceholderOnly occurred
-        placeholder_calls = [
+        # Verify: zero type-2 squashes — the placeholder is gone.
+        type2_calls = [
             c
             for c in squash_calls
             if c.bpu_squash_valid and c.bpu_squash_type == 2
         ]
-        assert (
-            len(placeholder_calls) > 0
-        ), "PlaceholderOnly squash required for training test"
-        bb_idx = (
-            placeholder_calls[0].bpu_squash_bb_idx if placeholder_calls else 42
+        assert len(type2_calls) == 0, (
+            f"Expected NO type-2 placeholder squash, got {len(type2_calls)}; "
+            "decode-time placeholder allocation was removed per ADR-0015 §1"
         )
 
-        # Phase 2: Send training with branch_taken=True (commit with taken branch)
+        total_before = sum(fe.bac.bpu.cpred._state_counters)
+
+        # Resolve-time promotion + counter learning: two taken commit-origin
+        # correctives on an INVALID anchor (bb_idx=5) promote a row and train
+        # the direction counter toward taken.
         from o3.interfaces.backward_ctrl_ifc import BcMispredictInst
 
-        tick_req = make_tick_req(
-            bc_commit_bb_idx=[bb_idx],
-            commit_info=[
-                CommitInfo(
-                    branchTaken=True,
-                    doneSeqNum=1,
-                    mispredictInst=BcMispredictInst(
-                        bc_misp_inst_tid=0,
-                        bc_misp_inst_pc=0,
-                        bc_misp_inst_seqnum=1,
-                    ),
-                )
-            ],
+        bb = 5
+        for i in range(2):
+            _tick_frontend(
+                fe,
+                tick_req=make_tick_req(
+                    bc_commit_squash=[True],
+                    bc_bb_idx=[bb],
+                    commit_info=[
+                        CommitInfo(
+                            pc=0,
+                            branchTaken=True,
+                            mispredictInst=BcMispredictInst(
+                                bc_misp_inst_tid=0,
+                                bc_misp_inst_pc=0,
+                                bc_misp_inst_seqnum=i + 1,
+                            ),
+                        )
+                    ],
+                ),
+            )
+            # Fully drain the corrective's allocations (commit + clear the
+            # 2-slot StorageManager buffer) BEFORE the BAC's next fetch-target
+            # predict runs, so that predict never races a still-pending alloc.
+            fe.sim_tick()
+            fe.sim_tick()
+            _tick_frontend(fe, tick_req=make_tick_req())
+            fe.sim_tick()
+            fe.sim_tick()
+
+        # Two resolve-time promotions (type-1) fired, still no type-2.
+        promo_calls = [
+            c
+            for c in squash_calls
+            if c.bpu_squash_valid and c.bpu_squash_type == 1 and c.bpu_squash_bb_idx == bb
+        ]
+        assert len(promo_calls) == 2, (
+            f"Expected two resolve-time promotions, got {len(promo_calls)}"
         )
-        _tick_frontend(fe, tick_req=tick_req)
 
-        # Phase 3: Second training cycle (simulating another committed branch)
-        tick_req = make_tick_req(
-            bc_commit_bb_idx=[bb_idx],
-            commit_info=[CommitInfo(branchTaken=True, doneSeqNum=2)],
-        )
-        _tick_frontend(fe, tick_req=tick_req)
-
-        # Verify: BPU update requests were generated
-        assert len(update_calls) >= 2, (
-            f"Expected at least 2 BPU updates after 2 training cycles, "
-            f"got {len(update_calls)}"
+        # Counter learning: two taken training events incremented the direction
+        # counter, demonstrating the prediction switch is driven by counter
+        # learning (not a placeholder).
+        total_after = sum(fe.bac.bpu.cpred._state_counters)
+        assert (total_after - total_before) == 2, (
+            f"expected 2 taken counter increments, got {total_after - total_before}"
         )
 
-        # Each update should carry the correct training data
-        for i, update in enumerate(update_calls[-2:]):
-            assert update.bpu_update_valid is True
-            assert (
-                update.bpu_update_bb_idx == bb_idx
-            ), f"Update {i}: expected bb_idx={bb_idx}, got {update.bpu_update_bb_idx}"
-            assert update.bpu_update_tid == 0
-
-        # Verify: BAC remains Running (training is non-squash signal)
+        # BAC remains Running after the resolve-time promotions.
         assert fe.bac.get_status(0) == BACStatus.Running
 
         # Restore
@@ -2072,32 +2041,32 @@ class TestEndToEndBTBMissAndTraining:
 
 
 class TestBPUSquashInPlaceholder:
-    """BAC issues PlaceholderOnly squash on decode-detected BTB miss.
+    """BAC no longer sends PlaceholderOnly (type-2) squashes.
 
-    Spec reference: BAC Block Spec Section 3.4.3, BPredUnit Block Spec Section 3.6.
-    After a BTB miss, BAC sends a PlaceholderOnly (type=2) squash request to
-    the BPU so the BPU can allocate a placeholder history entry and update
-    the BTB.  The current CL interface is unidirectional (bpu_squash_req);
-    there is no bpu_squash_resp port.
+    B1 summary (ADR-0015 §1): the decode-time type-2 placeholder allocation was
+    REMOVED. A BTB-miss conditional that resolves TAKEN is now owned by the
+    resolve-time type-1 promotion on an invalid/anchor-missing entry (asserted
+    at the block level in test_bpred_unit_cl.py). At the frontend level we
+    assert the removal contract: zero type-2 squashes are emitted for the
+    BTB-miss decode path, and BAC stays Running.
     """
 
     def test_bpu_placeholder_squash_issued(self):
-        """After decode BTB miss, BAC issues PlaceholderOnly squash."""
+        """After decode BTB miss, NO type-2 placeholder squash is issued."""
         fe = make_frontend()
 
-        # Intercept bpu_squash_req to verify PlaceholderOnly type
+        # Intercept bpu_squash_req to confirm the placeholder type is absent
         squash_calls = []
         original_squash = fe.bac.bpu_squash_req.method
 
         def mock_squash(req):
             squash_calls.append(req)
-            original_squash(req)
 
         fe.bac.bpu_squash_req.method = mock_squash
 
-        # Run the BTB miss flow (same approach as test_btb_miss_placeholder_detection)
         # Cycle 1: BAC Idle → Running
         _tick_frontend(fe, tick_req=make_tick_req())
+        assert fe.bac.get_status(0) == BACStatus.Running
 
         # Cycle 2: BAC generates FTQ entries
         _tick_frontend(fe, tick_req=make_tick_req())
@@ -2105,7 +2074,7 @@ class TestBPUSquashInPlaceholder:
         # Cycle 3: FTQ head pushed to Fetch
         _tick_frontend(fe, tick_req=make_tick_req())
 
-        # Push BEQ directly to shared FQ as in test_btb_miss_placeholder_detection
+        # Push BEQ directly to shared FQ (BTB miss).
         from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode
 
         inst = DynInstFetchDecode(
@@ -2125,25 +2094,28 @@ class TestBPUSquashInPlaceholder:
         # Cycle 4: Drain to Decode
         from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
 
-        drain_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
-        fe.fetch.decode_drain_sel(drain_req)
+        fe.fetch.decode_drain_sel(
+            FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
+        )
         _tick_frontend(fe, tick_req=make_tick_req())
 
-        # Cycle 5: Decode detects BTB miss, buffers correction
+        # Cycle 5: Decode processes the BEQ — no placeholder squash is issued.
+        _tick_frontend(fe, tick_req=make_tick_req())
         _tick_frontend(fe, tick_req=make_tick_req())
 
-        # Cycle 6: BAC processes correction → PlaceholderOnly squash
-        _tick_frontend(fe, tick_req=make_tick_req())
-
-        # Verify: PlaceholderOnly squash was issued
+        # Verify: zero type-2 (placeholder-only) squashes.
         placeholder_calls = [
             c
             for c in squash_calls
             if c.bpu_squash_valid and c.bpu_squash_type == 2
         ]
-        assert (
-            len(placeholder_calls) > 0
-        ), "PlaceholderOnly squash should have occurred"
+        assert len(placeholder_calls) == 0, (
+            f"Expected NO type-2 placeholder squash, got {len(placeholder_calls)}; "
+            "decode-time placeholder allocation was removed per ADR-0015 §1"
+        )
+
+        # Verify: BAC stays Running.
+        assert fe.bac.get_status(0) == BACStatus.Running
 
         # Restore
         fe.bac.bpu_squash_req.method = original_squash

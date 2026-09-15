@@ -513,9 +513,16 @@ class TestTickBasic:
         active = pt._pending_fetch_buf_active
         pt._pending_fetch_buf_valid[active] = True
         pt._pending_fetch_buf_pc[active] = 0x1000  # Aligned to cache block
-        req = make_per_thread_tick_req()
+        # ADR-0023 item 8: fetch requires a valid FTQ head. Provide a head
+        # covering the fetch PC so the Running-with-valid-buffer flow extracts.
+        req = make_per_thread_tick_req(
+            pt_ftq_head_valid=True,
+            pt_ftq_start_pc=0x1000,
+            pt_ftq_end_pc=0x2000,
+        )
         resp = pt.tick(req)
         # Should extract instructions
+        assert resp.pt_new_fetch_status == FetchStatus.Running
         assert resp.pt_new_num_inst > 0
         assert resp.pt_activity is True
 
@@ -524,7 +531,14 @@ class TestTickBasic:
         pt = make_per_thread_fetch()
         pt._pending_status = FetchStatus.IcacheAccessComplete
         pt._pending_pc = 0x1000
-        req = make_per_thread_tick_req()
+        # ADR-0023 item 8: fetch requires a valid FTQ head. Provide a head
+        # covering the fetch PC so IcacheAccessComplete resolves to Running
+        # (FETCH-N1) inside _fetch rather than head-invalid-stalling to FtqWait.
+        req = make_per_thread_tick_req(
+            pt_ftq_head_valid=True,
+            pt_ftq_start_pc=0x1000,
+            pt_ftq_end_pc=0x2000,
+        )
         resp = pt.tick(req)
         # FETCH-N1: IcacheAccessComplete resolves to Running at next cycle
         assert resp.pt_new_fetch_status == FetchStatus.Running
@@ -787,7 +801,14 @@ class TestSquashHandling:
         pt._pending_pc = 0x1000
         pt._state_interrupt_pending = True
         pt._pending_delayed_commit = False
-        req = make_per_thread_tick_req()
+        # ADR-0023 item 8: fetch requires a valid FTQ head to reach _fetch
+        # (where the interrupt -> TrapPending check lives); without a head it
+        # head-invalid-stalls to FtqWait instead. Provide a covering head.
+        req = make_per_thread_tick_req(
+            pt_ftq_head_valid=True,
+            pt_ftq_start_pc=0x1000,
+            pt_ftq_end_pc=0x2000,
+        )
         resp = pt.tick(req)
         assert resp.pt_new_fetch_status == FetchStatus.TrapPending
 
@@ -937,9 +958,17 @@ class TestPredictedBranch:
         pt._pending_fetch_buf_valid[active] = True
         pt._pending_fetch_buf_pc[active] = 0x1000
         pt._pending_predicted_branch = True
-        req = make_per_thread_tick_req()
+        # ADR-0023 item 8: fetch requires a valid FTQ head (head-invalid
+        # stall -> FtqWait, no extraction). Provide a head covering the
+        # fetch PC so the predicted-branch stop is exercised.
+        req = make_per_thread_tick_req(
+            pt_ftq_head_valid=True,
+            pt_ftq_start_pc=0x1000,
+            pt_ftq_end_pc=0x2000,
+        )
         resp = pt.tick(req)
         # Should fetch exactly 1 instruction then stop
+        assert resp.pt_new_fetch_status == FetchStatus.Running
         assert resp.pt_new_num_inst == 1
 
     def test_pt291_predicted_branch_cleared_after(self):
@@ -951,7 +980,14 @@ class TestPredictedBranch:
         pt._pending_fetch_buf_valid[active] = True
         pt._pending_fetch_buf_pc[active] = 0x1000
         pt._pending_predicted_branch = True
-        req = make_per_thread_tick_req()
+        # ADR-0023 item 8: fetch requires a valid FTQ head. Provide a head
+        # covering the fetch PC so the predicted-branch stop runs (and clears
+        # _pending_predicted_branch after emitting the single instruction).
+        req = make_per_thread_tick_req(
+            pt_ftq_head_valid=True,
+            pt_ftq_start_pc=0x1000,
+            pt_ftq_end_pc=0x2000,
+        )
         pt.tick(req)
         assert pt._pending_predicted_branch is False
 

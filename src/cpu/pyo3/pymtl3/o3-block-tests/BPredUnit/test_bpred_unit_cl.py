@@ -264,6 +264,13 @@ class TestRAS:
             bpu_predict_tid=0,
         )
         bpu.predict_req(call_req)
+        # Pace: each predict is a cold-start (own+target = 2 hist rows), and
+        # the StorageManager admits only max_allocs=2 per cycle — drain before
+        # the return predict so the 2 predicts each own a cycle.
+        bpu.sim_tick()
+        # The RAS pop reads the COMMITTED _state_stack; advance >=2 sim_ticks so
+        # the push (pc+4 -> _next_stack) commits to _state_stack before the pop.
+        bpu.sim_tick()
 
         # Now predict a return at the target
         install_btb_entry(
@@ -272,6 +279,8 @@ class TestRAS:
             target=0x0,
             br_type=BranchType.Return,
             is_return=True,
+            # Direction-independent so the RAS pop fires without gshare-cond gating.
+            is_uncond=True,
         )
         idx2 = (
             ((0x2000 + 3) & ~1) >> bpu.cpred._cfg_inst_shift
@@ -324,6 +333,12 @@ class TestTargetPriority:
                 bpu_predict_tid=0,
             )
         )
+        # Pace: drain the cold-start alloc (2 rows / max_allocs=2) so the
+        # return predict owns its own cycle.
+        bpu.sim_tick()
+        # The RAS pop reads the COMMITTED _state_stack; advance >=2 sim_ticks so
+        # the push (pc+4 -> _next_stack) commits to _state_stack before the pop.
+        bpu.sim_tick()
 
         # Return: BTB says target=0x9999, but RAS has 0x1004
         install_btb_entry(
@@ -332,6 +347,8 @@ class TestTargetPriority:
             target=0x9999,
             br_type=BranchType.Return,
             is_return=True,
+            # Direction-independent so the RAS pop fires without gshare-cond gating.
+            is_uncond=True,
         )
         idx2 = (
             ((0x2000 + 3) & ~1) >> bpu.cpred._cfg_inst_shift
@@ -395,6 +412,9 @@ class TestSquash:
                 bpu_predict_tid=0,
             )
         )
+        # Pace: drain the cold-start alloc (2 rows / max_allocs=2) so branch
+        # 2's predict owns its own cycle.
+        bpu.sim_tick()
 
         # Predict branch 2
         install_btb_entry(
@@ -415,7 +435,7 @@ class TestSquash:
         # Commit pending allocs before checking count
         bpu.sim_tick()
 
-        # Should have 2 history entries
+        # LAZY-SUCCESSOR: 2 predicts are 2 self-allocated rows.
         assert _count_entries(bpu.hist_buf) == 2
 
         # Simple squash: keep the first entry (anchor), free the second
@@ -505,6 +525,9 @@ class TestUpdate:
                 bpu_predict_tid=0,
             )
         )
+        # Pace: drain the cold-start alloc (2 rows / max_allocs=2) so the
+        # second predict owns its own cycle.
+        bpu.sim_tick()
 
         install_btb_entry(
             bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond
@@ -524,6 +547,7 @@ class TestUpdate:
         # Commit pending allocs before checking count
         bpu.sim_tick()
 
+        # LAZY-SUCCESSOR: 2 predicts → 2 rows.
         assert _count_entries(bpu.hist_buf) == 2
 
         # Update: commit entries up to and including the first entry
@@ -538,7 +562,9 @@ class TestUpdate:
         bpu.sim_tick()  # Tick 1: up_commit_fsm processes FSM → buffers release_head
         bpu.sim_tick()  # Tick 2: up_storage_manager commits release_head
 
-        # Only the second entry should remain
+        # The update commits entries from head up to and including branch 1's
+        # row (bb_idx). Under lazy (1 row/predict, no separate cold-start
+        # target row), only branch 2's own row remains → 1 stays.
         assert _count_entries(bpu.hist_buf) == 1
 
 
@@ -740,12 +766,25 @@ class TestDrainComplete:
         assert bpu.drain_complete_req(None).complete is False
 
     def test_drain_complete_true_after_commit(self):
-        """drain_complete returns True after all entries are committed.
+        """drain_complete returns True only after the full commit-walk drain
+        AND the pending cpred ops flush (ADR-0016 release gate + ADR-0042
+        finalization).
 
-        After predicting and then committing (updating) all entries,
-        the history buffer and checkpoint SRAMs should be empty.
+        After predicting a BTB-hit conditional (allocates hist + cpred
+        checkpoint rows), commit it through the block-end update walk. The
+        walk trains cPred, releases the checkpoint, and frees the hist row;
+        drain_complete becomes True only once the walk exporter drain AND the
+        checkpoint flush both complete. Asserts the transition on the released
+        row rather than a fixed 2-tick True.
         """
         bpu = make_bpu()
+        install_btb_entry(
+            bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
+        )
+        idx1 = (
+            ((0x1000 + 3) & ~1) >> bpu.cpred._cfg_inst_shift
+        ) % bpu.cpred._cfg_num_counters
+        bpu.cpred._state_counters[idx1] = 2
         resp = bpu.predict_req(
             BPUPredictReq(
                 bpu_predict_req_valid=True,
@@ -753,21 +792,40 @@ class TestDrainComplete:
                 bpu_predict_tid=0,
             )
         )
-        bpu.sim_tick()  # commit pending alloc
+        bpu.sim_tick()  # commit pending predict allocs
+        # A predicted branch owns live hist + checkpoint rows → not drained.
         assert bpu.drain_complete_req(None).complete is False
 
-        # Commit the entry using bb_idx
-        update_req = BPUUpdateReq(
-            bpu_update_valid=True,
-            bpu_update_bb_idx=resp.bpu_predict_bb_idx,
-            bpu_update_tid=0,
-            bpu_update_tgt_end=True,
+        # Commit the branch's own row via a block-end update walk.
+        bpu.update_req(
+            BPUUpdateReq(
+                bpu_update_valid=True,
+                bpu_update_bb_idx=resp.bpu_predict_bb_idx,
+                bpu_update_tid=0,
+                bpu_update_tgt_end=True,
+            )
         )
-        bpu.update_req(update_req)
-        bpu.sim_tick()  # Process update, buffers cpred train (releases checkpoint)
-        bpu.sim_tick()  # Process cpred train, releases checkpoint from SRAM
+        for _ in range(3):
+            bpu.sim_tick()
 
-        assert bpu.drain_complete_req(None).complete is True
+        # The per-BB cold-start TARGET row is still live; commit it next.
+        tail = bpu.hist_buf.tail(0)
+        bpu.update_req(
+            BPUUpdateReq(
+                bpu_update_valid=True,
+                bpu_update_bb_idx=tail,
+                bpu_update_tid=0,
+                bpu_update_tgt_end=True,
+            )
+        )
+        # Tick until the full drain + cpred ops flush completes (bounded).
+        drained = False
+        for _ in range(30):
+            bpu.sim_tick()
+            if bpu.drain_complete_req(None).complete:
+                drained = True
+                break
+        assert drained, "drain_complete should become True after the commit-walk drain"
 
     def test_drain_complete_false_when_cpred_ckpt_not_empty(self):
         """drain_complete returns False when cpred checkpoint SRAM is not empty.
@@ -837,11 +895,14 @@ class TestHistFullBackPressure:
     def test_predict_returns_hist_full_when_buffer_full(self):
         """Prediction on full history buffer returns bpu_hist_full=True.
 
-        When hist_count[tid] >= max_hist_depth, the predict response
-        should have bpu_hist_full=True and bpu_predict_resp_valid=False.
+        When the history buffer (or its checkpoint pool) is full, the
+        predict response should have bpu_hist_full=True and
+        bpu_predict_resp_valid=False.
         """
         bpu = make_bpu(cfg_max_hist_depth=2)
-        # Fill the history buffer with 2 predictions
+        # LAZY (1 row/predict): every predict self-allocates exactly one hist
+        # row + one cpred checkpoint (single lazy ck). pool is depth-2, so the
+        # first two predicts fill it: hist count = 2.
         bpu.predict_req(
             BPUPredictReq(
                 bpu_predict_req_valid=True,
@@ -858,9 +919,11 @@ class TestHistFullBackPressure:
             )
         )
         bpu.sim_tick()  # commit pending alloc
-        assert _count_entries(bpu.hist_buf) == 2  # buffer is full
+        # Both predicts committed: hist count == 2 (pool full).
+        assert _count_entries(bpu.hist_buf) == 2
 
-        # Third prediction should return hist_full
+        # The predict that would overflow the depth-2 pool is backpressured
+        # (bpu_hist_full), no new entry is allocated.
         resp = bpu.predict_req(
             BPUPredictReq(
                 bpu_predict_req_valid=True,
@@ -960,157 +1023,87 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
         """Test BTB update skip logic: call → updated, return → skipped,
         conditional → updated, indirect → skipped (with ipred).
 
-        Each predict is followed by a sim_tick to drain the hist_buf
-        alloc buffer before the next predict (max_allocs_per_cycle=2).
+        BTB install is keyed on the branch's LAST-2-BYTE address
+        (ADR-0023 item 5 / ADR0018), so we assert the presence of each entry
+        at its own last-2-byte set/way (tag match) — addressing-agnostic,
+        NOT an exact global entry count (multiple branches at different keys
+        alias into different sets/ways).
+
+        Each predict is followed by a sim_tick to drain the hist_buf / cpred
+        alloc buffers before the next predict (max_allocs_per_cycle=2).
         """
         bpu = make_bpu(
             cfg_requiresBTBHit=False,
             cfg_updateBTBAtSquash=False,
             cfg_ipred_type="simple",
         )
+        import math
 
-        # Helper: count BTB updates via direct BTB state inspection
-        def btb_entry_count():
-            """Count valid BTB entries that have non-zero target."""
-            count = 0
-            for set_idx in range(bpu.btb._cfg_num_sets):
-                for way in range(bpu.btb._cfg_assoc):
-                    if bpu.btb._state_entries[set_idx][way].valid:
-                        count += 1
-            return count
+        # Does the BTB hold a valid entry installed at `pc`'s last-2-byte key
+        # carrying `target`?
+        def has_entry(pc, target, inst_size=1):
+            key = (pc + (4 if inst_size == 1 else 2) - 1) & ~1
+            set_idx = (key >> bpu.btb._cfg_inst_shift) % bpu.btb._cfg_num_sets
+            lg = int(math.log2(bpu.btb._cfg_num_sets))
+            tag = (key >> bpu.btb._cfg_inst_shift) >> lg
+            for way in range(bpu.btb._cfg_assoc):
+                e = bpu.btb._state_entries[set_idx][way]
+                if e.valid and e.tag == tag and e.target == target:
+                    return True
+            return False
 
-        # --- Case 1: Call branch → BTB update expected ---
-        entries_before = btb_entry_count()
-        install_btb_entry(
-            bpu,
-            pc=0x500,
-            target=0x1000,
-            br_type=BranchType.CallDirect,
-            is_call=True,
-        )
-        idx_call = (
-            ((0x500 + 3) & ~1) >> bpu.cpred._cfg_inst_shift
-        ) % bpu.cpred._cfg_num_counters
-        bpu.cpred._state_counters[idx_call] = 2
-        resp1 = bpu.predict_req(
-            BPUPredictReq(
-                bpu_predict_req_valid=True,
-                bpu_predict_pc=0x500,
-                bpu_predict_tid=0,
+        # Helper: predict a branch, commit it via the update walk (this is the
+        # BTB-install path when updateBTBAtSquash=False).
+        def install_predict_commit(pc, target, br_type, **kw):
+            install_btb_entry(
+                bpu, pc=pc, target=target, br_type=br_type, **kw
             )
-        )
-        bpu.update_req(
-            BPUUpdateReq(
-                bpu_update_valid=True,
-                bpu_update_bb_idx=resp1.bpu_predict_bb_idx,
-                bpu_update_tid=0,
-                bpu_update_tgt_end=True,
+            # cPred indexes at (last2byte_key >> inst_shift) ^ ghr; the GHR
+            # has advanced past earlier predictions, so key the counter on the
+            # CURRENT register so this branch is predicted TAKEN.
+            key = ((pc + 3) & ~1) >> bpu.cpred._cfg_inst_shift
+            idx = (key ^ bpu.cpred._state_ghr[0]) % bpu.cpred._cfg_num_counters
+            bpu.cpred._state_counters[idx] = 2
+            bpu.cpred._next_counters[idx] = 2
+            resp = bpu.predict_req(
+                BPUPredictReq(
+                    bpu_predict_req_valid=True,
+                    bpu_predict_pc=pc,
+                    bpu_predict_tid=0,
+                )
             )
-        )
-        bpu.sim_tick()  # FSM processes call entry
-        bpu.sim_tick()  # drain
-        assert (
-            btb_entry_count() == entries_before + 1
-        ), "call should add BTB entry"
+            bpu.update_req(
+                BPUUpdateReq(
+                    bpu_update_valid=True,
+                    bpu_update_bb_idx=resp.bpu_predict_bb_idx,
+                    bpu_update_tid=0,
+                    bpu_update_tgt_end=True,
+                )
+            )
+            bpu.sim_tick()  # FSM processes the entry (buffers BTB update if any)
+            bpu.sim_tick()  # BTB up_process applies the update to _next_entries
+            bpu.sim_tick()  # BTB @update_ff commits to state
+            return resp
+
+        # --- Case 1: Call branch → BTB updated at its last-2-byte key ---
+        install_predict_commit(0x500, 0x1000, BranchType.CallDirect, is_call=True)
+        assert has_entry(0x500, 0x1000), "call should install a BTB entry (last-2-byte)"
 
         # --- Case 2: Return branch → BTB update skipped ---
-        install_btb_entry(
-            bpu,
-            pc=0x1000,
-            target=0x0,
-            br_type=BranchType.Return,
-            is_return=True,
-        )
-        idx_ret = (
-            ((0x1000 + 3) & ~1) >> bpu.cpred._cfg_inst_shift
-        ) % bpu.cpred._cfg_num_counters
-        bpu.cpred._state_counters[idx_ret] = 2
-        resp2 = bpu.predict_req(
-            BPUPredictReq(
-                bpu_predict_req_valid=True,
-                bpu_predict_pc=0x1000,
-                bpu_predict_tid=0,
-            )
-        )
-        bpu.update_req(
-            BPUUpdateReq(
-                bpu_update_valid=True,
-                bpu_update_bb_idx=resp2.bpu_predict_bb_idx,
-                bpu_update_tid=0,
-                bpu_update_tgt_end=True,
-            )
-        )
-        bpu.sim_tick()  # FSM processes return entry
-        entries_after_return = btb_entry_count()
-        bpu.sim_tick()  # drain
-        # Return should NOT add a new BTB entry (target comes from RAS)
-        assert (
-            btb_entry_count() == entries_after_return
-        ), "return should NOT add BTB entry"
+        install_predict_commit(0x1000, 0x0, BranchType.Return, is_return=True)
+        assert not has_entry(0x1000, 0x0), "return should NOT install a BTB entry"
 
-        # --- Case 3: Conditional branch → BTB update expected ---
-        install_btb_entry(
-            bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond
+        # --- Case 3: Conditional branch → BTB updated ---
+        install_predict_commit(
+            0x2000, 0x3000, BranchType.DirectCond
         )
-        idx3 = (
-            ((0x2000 + 3) & ~1) >> bpu.cpred._cfg_inst_shift
-        ) % bpu.cpred._cfg_num_counters
-        bpu.cpred._state_counters[idx3] = 2
-        resp3 = bpu.predict_req(
-            BPUPredictReq(
-                bpu_predict_req_valid=True,
-                bpu_predict_pc=0x2000,
-                bpu_predict_tid=0,
-            )
-        )
-        bpu.update_req(
-            BPUUpdateReq(
-                bpu_update_valid=True,
-                bpu_update_bb_idx=resp3.bpu_predict_bb_idx,
-                bpu_update_tid=0,
-                bpu_update_tgt_end=True,
-            )
-        )
-        bpu.sim_tick()  # FSM processes cond entry
-        bpu.sim_tick()  # drain
-        assert (
-            btb_entry_count() == entries_after_return + 1
-        ), "cond should add BTB entry"
+        assert has_entry(0x2000, 0x3000), "cond should install a BTB entry (last-2-byte)"
 
         # --- Case 4: Indirect branch (with ipred) → BTB update skipped ---
-        install_btb_entry(
-            bpu,
-            pc=0x3000,
-            target=0x4000,
-            br_type=BranchType.IndirectCond,
-            is_indirect=True,
+        install_predict_commit(
+            0x3000, 0x4000, BranchType.IndirectCond, is_indirect=True
         )
-        idx4 = (
-            ((0x3000 + 3) & ~1) >> bpu.cpred._cfg_inst_shift
-        ) % bpu.cpred._cfg_num_counters
-        bpu.cpred._state_counters[idx4] = 2
-        resp4 = bpu.predict_req(
-            BPUPredictReq(
-                bpu_predict_req_valid=True,
-                bpu_predict_pc=0x3000,
-                bpu_predict_tid=0,
-            )
-        )
-        bpu.update_req(
-            BPUUpdateReq(
-                bpu_update_valid=True,
-                bpu_update_bb_idx=resp4.bpu_predict_bb_idx,
-                bpu_update_tid=0,
-                bpu_update_tgt_end=True,
-            )
-        )
-        entries_before_indirect = btb_entry_count()
-        bpu.sim_tick()  # FSM processes indirect entry
-        bpu.sim_tick()  # drain
-        # Indirect should NOT add a new BTB entry (target comes from iPred)
-        assert (
-            btb_entry_count() == entries_before_indirect
-        ), "indirect should NOT add BTB entry"
+        assert not has_entry(0x3000, 0x4000), "indirect should NOT install a BTB entry"
 
 
 # ===========================================================================
@@ -1242,6 +1235,9 @@ class TestBPUSquashTo:
                 bpu_predict_tid=0,
             )
         )
+        # Pace: drain the cold-start alloc (2 rows / max_allocs=2) so the
+        # second predict owns its own cycle.
+        bpu.sim_tick()
         resp2 = bpu.predict_req(
             BPUPredictReq(
                 bpu_predict_req_valid=True,
@@ -1250,6 +1246,7 @@ class TestBPUSquashTo:
             )
         )
         bpu.sim_tick()  # commit pending allocs
+        # LAZY-SUCCESSOR: 2 predicts → 2 rows.
         assert _count_entries(bpu.hist_buf) == 2
 
         # Simple squash (type=0): keep the first entry, free the second
@@ -1370,6 +1367,9 @@ class TestPlaceholderAllocation:
             )
         )
         anchor_bb_idx = resp1.bpu_predict_bb_idx
+        # Pace: drain the cold-start alloc (2 rows / max_allocs=2) so branch
+        # 2's predict owns its own cycle.
+        bpu.sim_tick()
 
         # Predict branch 2 (younger)
         install_btb_entry(
@@ -1389,6 +1389,7 @@ class TestPlaceholderAllocation:
         younger_bb_idx = resp2.bpu_predict_bb_idx
         bpu.sim_tick()  # commit pending allocs
 
+        # LAZY-SUCCESSOR: 2 predicts → 2 rows.
         assert _count_entries(bpu.hist_buf) == 2
 
         # Issue type=2 placeholder squash at anchor
@@ -1410,7 +1411,7 @@ class TestPlaceholderAllocation:
         bpu.sim_tick()  # commit placeholder (Phase 1: process squash, buffer insert)
         bpu.sim_tick()  # commit placeholder (Phase 2: commit pending insert)
 
-        # Should have 3 entries: anchor → placeholder → younger
+        # Should have 3 entries: anchor → placeholder → younger (+ target rows)
         assert _count_entries(bpu.hist_buf) == 3
 
         # Verify linked list order: head → anchor → placeholder → younger → INVALID
@@ -1582,6 +1583,9 @@ class TestPlaceholderAllocation:
                 bpu_predict_tid=0,
             )
         )
+        # Pace: drain the cold-start alloc (2 rows / max_allocs=2) so branch
+        # 2's predict owns its own cycle.
+        bpu.sim_tick()
         install_btb_entry(
             bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond
         )
@@ -1597,6 +1601,7 @@ class TestPlaceholderAllocation:
             )
         )
         bpu.sim_tick()
+        # LAZY-SUCCESSOR: 2 predicts → 2 rows.
         assert _count_entries(bpu.hist_buf) == 2
 
         # Issue type=2 placeholder squash at anchor
@@ -1624,40 +1629,29 @@ class TestPlaceholderAllocation:
         ), f"Expected 3 entries (2 original + 1 placeholder), got {_count_entries(bpu.hist_buf)}"
 
     def test_placeholder_commit_time_corrective_squash(self):
-        """After placeholder allocation, commit-time type=1 corrective squash works.
+        """Resolve-time type-1 corrective promotes an anchor-missing row.
 
-        The placeholder entry has valid condBbIdx from cloning, so the
-        corrective squash can restore GHR and correct the entry.
+        The decode-time type=2 placeholder was REMOVED (ADR-0023 item 2 /
+        ADR-0015 §1 / ADR-0015 addendum): no caller emits squash_type==2 any
+        more, and no type-2 squashes are produced.  A no-lookup conditional
+        that resolves TAKEN (BTB miss → never predicted at fetch) flows
+        through the resolve-time type=1 corrective squash on an INVALID /
+        anchor-missing bb_idx; the squash promotes a fresh row and owns it:
+        pc/target written, endBlocked=True, BTB installed, and the
+        cpred_btb_miss_redirect pulse strobes.
         """
         bpu = make_bpu(cfg_updateBTBAtSquash=True)
 
-        # Predict branch 1 (anchor)
-        install_btb_entry(
-            bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
-        )
-        idx1 = (
-            ((0x1000 + 3) & ~1) >> bpu.cpred._cfg_inst_shift
-        ) % bpu.cpred._cfg_num_counters
-        bpu.cpred._state_counters[idx1] = 2
-        resp1 = bpu.predict_req(
-            BPUPredictReq(
-                bpu_predict_req_valid=True,
-                bpu_predict_pc=0x1000,
-                bpu_predict_tid=0,
-            )
-        )
-        anchor_bb_idx = resp1.bpu_predict_bb_idx
-        bpu.sim_tick()
-
-        # Issue type=2 placeholder squash
+        # Issue a type-1 corrective squash with an invalid (anchor-missing)
+        # bb_idx — a fresh BPU has no hist rows, so idx 5 is invalid.
         bpu.squash_req(
             BPUSquashReq(
                 bpu_squash_valid=True,
-                bpu_squash_type=2,
-                bpu_squash_bb_idx=anchor_bb_idx,
+                bpu_squash_type=1,  # corrective → resolve-time promotion
+                bpu_squash_bb_idx=5,  # invalid anchor → promote a new row
                 bpu_squash_tid=0,
-                bpu_squash_pc=0x1500,
-                bpu_squash_target=0x4000,
+                bpu_squash_pc=0x1000,
+                bpu_squash_target=0x2000,
                 bpu_squash_taken=True,
                 bpu_squash_branch_type=BranchType.DirectCond,
                 bpu_squash_is_call=False,
@@ -1665,31 +1659,39 @@ class TestPlaceholderAllocation:
                 bpu_squash_inst_size=1,
             )
         )
-        bpu.sim_tick()  # process squash (buffer insert)
-        bpu.sim_tick()  # commit pending insert
-
-        # Find placeholder bb_idx
-        placeholder_bb_idx = bpu.hist_buf.next_ptr(anchor_bb_idx)
-
-        # Now issue type=1 corrective squash at placeholder bb_idx
-        # (as commit would do)
-        bpu.squash_req(
-            BPUSquashReq(
-                bpu_squash_valid=True,
-                bpu_squash_type=1,  # corrective
-                bpu_squash_bb_idx=placeholder_bb_idx,
-                bpu_squash_tid=0,
-                bpu_squash_pc=0x1500,
-                bpu_squash_target=0x4000,
-                bpu_squash_taken=True,
-            )
-        )
+        # Tick 1: @update_once _do_squash promotes a fresh tail row, trains
+        #          the counter, stamps cpred_btb_miss_redirect, and buffers
+        #          the BTB update.
+        bpu.sim_tick()
+        # Tick 2: BTB up_process applies the update; hist/cpred allocs commit.
+        bpu.sim_tick()
+        # Tick 3: BTB @update_ff commits the entry to state.
         bpu.sim_tick()
 
-        # The placeholder entry should be marked as mispredict
-        placeholder_entry = bpu.hist_buf.get_by_index(placeholder_bb_idx)
-        assert placeholder_entry.mispredict is True
-        assert placeholder_entry.actuallyTaken is True
+        # The promoted row is the newest (tail) hist entry and is OWNED by
+        # the resolving branch.
+        tail = bpu.hist_buf.tail(0)
+        promoted = bpu.hist_buf.get_by_index(tail)
+        assert promoted is not None and promoted["valid"]
+        assert promoted["pc"] == 0x1000
+        assert promoted["target"] == 0x2000
+        assert promoted["endBlocked"] is True
+        assert promoted["actuallyTaken"] is True
+        assert promoted["mispredict"] is True
 
-        # Only the anchor + placeholder should remain (younger squashed)
-        assert _count_entries(bpu.hist_buf) == 2
+        # BTB was installed at the branch's last-2-byte key (access probes
+        # addr and addr+2, so a branch-start access hits the key).
+        btb_resp = bpu.btb.access_req(
+            BTBAccessReq(
+                btb_access_req_valid=True,
+                btb_access_pc=0x1000,
+                btb_access_tid=0,
+            )
+        )
+        assert btb_resp.btb_access_hit is True
+        assert btb_resp.btb_access_target == 0x2000
+
+        # The no-lookup-then-taken resolve strobed cpred_btb_miss_redirect.
+        assert (
+            bpu._state_perf_cpred_btb_miss_redirect >= 1
+        ), "cpred_btb_miss_redirect should pulse for a no-lookup taken resolve"
