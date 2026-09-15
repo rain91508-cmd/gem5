@@ -257,3 +257,32 @@ Known-innocent notes: 27631↔27660 schedule tie-break bimodality; RAS/iPred
 cover over-approximation (conservative rejects = recoverable backpressure);
 promo-tail alloc lives in `_do_squash` (outside the predict transaction) — left
 alone; latent 2-cycle-mode stage-2 cover window → Open Issue.
+
+---
+
+## ROUND 2 (same session) — problem `train-combined`
+
+**Verdict (analyzer, 2026-09-15): MODEL bug — leaked module-level state; tests are
+spec-correct and stay untouched.** The 2 `test_combined_training_pipeline[_commit_mode]`
+reds are NOT stale (H1 refuted: both PASS standalone; 9 seeds + 20 random-schedule runs
+green) and NOT the ADR-0044 gate (H2 refuted: pre-0044 bpred file swapped in → same
+2F/94P). Root cause: `bpred_unit_cl.py:98` keeps the FIXC (ADR-0042 conformance,
+`5b1a6c9882`) resolved-post-squash-GHR hand-off in a **module-level dict `_VFX_PEND`**
+that survives every `BPredUnitCL()` construction. `test_bpred_unit_cl.py::test_perf_mispredicts_increments_on_mispredict_commit` / `::test_placeholder_commit_time_corrective_squash` (the only tests ending on an unresolved corrective squash — alphabetical collection = CI ordering) poison it; the next test's fresh predictor boots with a stale GHR residue (seed `{0:4}` → exact cycle-12 early-taken; `{0:32768}` → exact cycle-2; deterministic — state, not schedule). Decisive probe: an autouse fixture that ONLY clears `_VFX_PEND` → 96/96.
+
+**Authorized mechanism (user decision 2026-09-15: "Model fix + audit issue")** —
+move the FIXC hand-off to component-owned per-thread state on `BPredUnitCL`:
+`_state_vfx_pend[tid]` / valid bit initialized cold in `construct`, written by the
+`_do_squash` FIXC arm, consume-and-clear in `_predict` (same `res>=0` sentinel
+semantics as today's `value+1` encoding), cleared in the reset branch so `sim_reset()`
+yields a cold predictor. Intra-instance behavior byte-for-byte unchanged (single DUT
+per sim; ISA tests unaffected — ADR-0044's own invariant "no submodule state written
+from the parent's @update_once" violated at module scope is what this restores).
+Test-side conftest clearing: NOT the fix (belt-and-suspenders at most; analyzer's
+probe proved the model fix alone suffices).
+
+**Validation:** BPredUnit suite combined 96/0 (the CI-ordering repro: full-suite run);
+standalone 2 tests still green; BAC suite (also constructs BPredUnitCL); guard ISA
+rv64ui-v-and + rv64ui-v-lb@832989866 (ADR-0044 landed today — semantics-preserving
+change must not move them). Audit deliverable: inventory of module-level mutable
+functional containers across o3 blocks → status.md Open Issue (not fixed this round).

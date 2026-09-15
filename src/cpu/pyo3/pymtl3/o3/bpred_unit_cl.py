@@ -89,16 +89,6 @@ class _AttrDict(dict):
         self[name] = value
 
 
-# __VAND_FIXC_BEGIN__
-# FIXC (ADR-0042 conformance, 2026-09-13): a corrective (type=1)
-# squash resolves the post-squash GHR with the ACTUAL direction; the
-# next prediction gives the new BB its OWN row checkpointed with that
-# resolved value (new BB -> new row) instead of adopting the
-# truncated anchor row.  Always on.
-_VFX_PEND = {}
-# __VAND_FIXC_END__
-
-
 def _last2byte_key(pc, inst_size):
     """ADR0018 last-2-byte training key: I = (pc + inst_size - 1) & ~1.
 
@@ -541,6 +531,23 @@ class BPredUnitCL(Component):
         s._pending_squash_prealloc_bb_idx = [
             s._cfg_INVALID
         ] * s.cfg_num_threads
+        # __VAND_FIXC_BEGIN__
+        # FIXC (ADR-0042 conformance, 2026-09-13): a corrective (type=1)
+        # squash resolves the post-squash GHR with the ACTUAL direction; the
+        # next prediction gives the new BB its OWN row checkpointed with that
+        # resolved value (new BB -> new row) instead of adopting the
+        # truncated anchor row.  Always on.  train-combined fix (2026-09-15):
+        # this hand-off used to be a MODULE-level dict that survived every
+        # BPredUnitCL construction and poisoned later tests' "fresh"
+        # predictors with stale GHR residue; it now lives per-component and
+        # per-thread here, cold at construct and at reset, exactly like the
+        # other `_pending_*` method-to-method buffers above.  Encoding keeps
+        # the res>=0 sentinel semantics of the old dict: slot 0 means "no
+        # pending", the _do_squash FIXC arm stores `resolved_ghr + 1`, and
+        # _predict consumes with `res = slot - 1` and clears the slot back to
+        # 0 (same-cycle visibility, same read-modify-write order).
+        s._pending_vfx_pend = [0] * s.cfg_num_threads
+        # __VAND_FIXC_END__
         # Persistent last placeholder bb_idx (committed by @update_ff).
         # Used to REUSE a placeholder for the same branch PC so wrong-path
         # re-fetches of a btb_miss branch do not leak a fresh placeholder
@@ -881,6 +888,7 @@ class BPredUnitCL(Component):
                 s._pending_squash_prealloc_bb_idx = [
                     s._cfg_INVALID
                 ] * s.cfg_num_threads
+                s._pending_vfx_pend = [0] * s.cfg_num_threads
                 s._state_last_placeholder_bb_idx = [
                     s._cfg_INVALID
                 ] * s.cfg_num_threads
@@ -1521,8 +1529,8 @@ class BPredUnitCL(Component):
         # rv64ui-p Testbench ISAs.  `prealloc_target` is no longer consumed
         # by a successor (diag-only reader); `condOwnAlloc` marks the own row.
         # __VAND_FIXC_BEGIN__
-        _vfx_res = _VFX_PEND.get(tid, 0) - 1
-        _VFX_PEND[tid] = 0
+        _vfx_res = s._pending_vfx_pend[tid] - 1
+        s._pending_vfx_pend[tid] = 0
         _vfx_pend = _vfx_res >= 0
         # __VAND_FIXC_END__
         # LAZY one-ck-per-row (2026-09-15, analyzer-confirmed plan-gap fix;
@@ -2218,7 +2226,7 @@ class BPredUnitCL(Component):
                 _vfx_res = (
                     (int(_vfx_base) << 1) | (1 if req.bpu_squash_taken else 0)
                 ) & 0xFFFFF
-            _VFX_PEND[tid] = _vfx_res + 1
+            s._pending_vfx_pend[tid] = _vfx_res + 1
 
             # iPred correct — P3: only for the entry that allocated its OWN
             # iPred checkpoint; an inherited idx is a shared row owned by an
