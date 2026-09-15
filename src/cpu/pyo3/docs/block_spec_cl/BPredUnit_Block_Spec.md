@@ -319,6 +319,11 @@ predict(tid, pc):
     // and retries the same PC; recovery comes from squash releasing SM
     // entries (§3.4 Step 1). Pool-full is TRANSIENT, not a leak: every
     // squash_to truncates younger checkpoint rows back to the free list.
+    // Per-cycle pending-alloc budget (2026-09-14, bclri-alloc fix): the SAME
+    // mid-predict backpressure applies when the per-cycle pending-alloc budget
+    // `cfg_max_allocs` of hist_buf is exhausted — a single cycle never issues
+    // more hist_alloc requests than the pending buffer can hold (reject:
+    // resp_valid=0, bpu_hist_full=1; BAC retries the same PC next cycle).
 
     bb_idx ← hist_buf.alloc(tid)
 
