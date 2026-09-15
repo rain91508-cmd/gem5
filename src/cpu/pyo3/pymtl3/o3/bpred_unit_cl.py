@@ -208,7 +208,7 @@ def _vand_ca_cr(slot, data, site):
             _LD = _vo._LAZY_DIAG = {}
         _LD[site] = _LD.get(site, 0) + 1
         if _vo.environ.get("PYO3_LAZY_DIAG_VERBOSE") == "1":
-            print("LAZYDIAG site=%s cum=%s" % (site, dict(_LD)), flush=True)
+            print(f"LAZYDIAG site={site} cum={dict(_LD)}", flush=True)
 
     if _vo.environ.get("PYO3_VAND_CHKASSERT") != "1":
         return slot
@@ -227,7 +227,11 @@ def _vand_ca_cr(slot, data, site):
     _g = _st["gen"]
     _pc = data.get("pc", 0) if isinstance(data, dict) else 0
     _ck = data.get("condBbIdx", -1) if isinstance(data, dict) else -1
-    _pt = 1 if (isinstance(data, dict) and data.get("prealloc_target", False)) else 0
+    _pt = (
+        1
+        if (isinstance(data, dict) and data.get("prealloc_target", False))
+        else 0
+    )
     _st["rows"][slot] = (_g, _pc, _ck, site)
     _st["log"].write(
         "CR slot=%d gen=%d pc=0x%x ck=%d pt=%d site=%s\n"
@@ -288,7 +292,9 @@ def _vand_ca_scan(s, req):
         except Exception:
             _n_dead += 1
             if len(_viols) < 10:
-                _viols.append("A2 row=%d ck=%d FREED while row alive" % (_i, _ck))
+                _viols.append(
+                    "A2 row=%d ck=%d FREED while row alive" % (_i, _ck)
+                )
             continue
         if _ck in _ck_seen:
             _n_alias += 1
@@ -516,9 +522,9 @@ class BPredUnitCL(Component):
             cfg_num_threads=cfg_num_threads,
             cfg_entry_factory=_make_hist_entry,
             cfg_max_allocs_per_cycle=max(cfg_num_threads * 2, 2),
-# VAND-PAIR-BEGIN
+            # VAND-PAIR-BEGIN
             cfg_pair_tag="hist",
-# VAND-PAIR-END
+            # VAND-PAIR-END
         )
 
         s._cfg_INVALID = StorageManager.INVALID
@@ -1108,6 +1114,61 @@ class BPredUnitCL(Component):
         # ------------------------------------------------------------------
 
     # ------------------------------------------------------------------
+    # ADR-0044 Part 2 (spec §3.1 Phase 0): atomic pre-commit pool gate
+    # ------------------------------------------------------------------
+
+    def _sm_can_cover(s, sm, need=1):
+        """Check whether StorageManager `sm` can grant `need` more allocs THIS
+        cycle WITHOUT mutating anything (read-only).
+
+        Cover has two parts (the gate contract named in _count_free_available's
+        docstring):
+          1. free rows: sm._count_free_available() (storage_manager_cl.py:422 —
+             the ADR-0004 pending-buffer view: walks the live _next_* free list
+             skipping rows reserved by pending alloc/insert/push_back), and
+          2. the per-cycle pending-alloc budget: _pending_pa_count vs
+             _cfg_max_allocs (the fixed _pending_pa_* arrays; alloc_method
+             AssertionError-raises on overflow, see StorageManager.alloc).
+        The SM exposes no public accessor for the pending count, so the gate
+        reads the counters directly (read-only; no private WRITE — CL
+        discipline unaffected).  Freshness of the _next_* view in composition
+        is guaranteed by ADR-0044 Part 1 (U(<SM>.up_process) < U(bac.up_tick)).
+        """
+        if sm._count_free_available() < need:
+            return False
+        if sm._cfg_max_allocs - sm._pending_pa_count < need:
+            return False
+        return True
+
+    def _bpred_atomic_pool_gate(s):
+        """Spec §3.1 Phase 0 (ADR-0044, 2026-09-15, v-lb-timeout): check-all-
+        before-any cover for the WHOLE per-path need of a predict, evaluated
+        BEFORE any allocation is issued.  True = every pool can cover the need.
+
+        Lazy 1:1 need (ADR-0023/0042/0043): 1 hist row + 1 applicable ck.
+        cPred ck: allocated by EVERY valid cpred lookup (_lookup_req_method
+        allocs unconditionally) -> need 1 always.  RAS ck (call/return) and
+        iPred ck (indirect) applicability comes from the BTB entry — but the
+        spec forbids the BTB access inside a rejected predict ("no ... BTB
+        access side effects"), so applicability is NOT decidable before the
+        gate without side effects: per the ADR's never-under-count rule we
+        OVER-APPROXIMATE and require cover on all applicable pools.  A
+        conservative reject against an unrelated full pool is recoverable
+        backpressure (§1.1 rejected-predict protocol: BAC retries the same
+        PC next cycle), whereas an under-count orphans the cpred ck — the
+        exact leak that deadlocked rv64ui-v-lb at perm 832989866.
+        """
+        if not s._sm_can_cover(s.hist_buf, 1):
+            return False
+        if not s._sm_can_cover(s.cpred.chkpt, 1):
+            return False
+        if not s._sm_can_cover(s.ras.ckpt_sram, 1):
+            return False
+        if s.cfg_ipred_enabled and not s._sm_can_cover(s.ipred.ckpt_sram, 1):
+            return False
+        return True
+
+    # ------------------------------------------------------------------
     # predict (combinational — @update_once semantics)
     # ------------------------------------------------------------------
 
@@ -1140,6 +1201,19 @@ class BPredUnitCL(Component):
         # chkpt_alloc raising `StorageManager: no free entries` — removes the
         # hard crash and the schedule-order sensitivity.
         if s.hist_is_full() or not s.cpred_lookup_req.rdy():
+            return BPUPredictResp(
+                bpu_predict_resp_valid=False,
+                bpu_hist_full=True,
+            )
+
+        # ADR-0044 Part 2 / spec §3.1 Phase 0: atomic pre-commit pool gate.
+        # The cheap entry check above is the fast path; this proves the WHOLE
+        # per-path need (1 hist row + every applicable ck) is coverable by all
+        # pools BEFORE issuing any allocation, so a rejected predict allocates
+        # and orphans NOTHING regardless of schedule.  Same response shape as
+        # the entry reject (§1.1 bpu_hist_full backpressure).
+
+        if not s._bpred_atomic_pool_gate():
             return BPUPredictResp(
                 bpu_predict_resp_valid=False,
                 bpu_hist_full=True,
@@ -1446,11 +1520,11 @@ class BPredUnitCL(Component):
         # (cfg_max_allocs_per_cycle=2) overflow that crashed the 4 real
         # rv64ui-p Testbench ISAs.  `prealloc_target` is no longer consumed
         # by a successor (diag-only reader); `condOwnAlloc` marks the own row.
-# __VAND_FIXC_BEGIN__
+        # __VAND_FIXC_BEGIN__
         _vfx_res = _VFX_PEND.get(tid, 0) - 1
         _VFX_PEND[tid] = 0
         _vfx_pend = _vfx_res >= 0
-# __VAND_FIXC_END__
+        # __VAND_FIXC_END__
         # LAZY one-ck-per-row (2026-09-15, analyzer-confirmed plan-gap fix;
         # completes the lazy-successor redesign): ONE predict must allocate
         # EXACTLY ONE cpred checkpoint.  The predict's SINGLE gshare lookup ck
@@ -1481,14 +1555,19 @@ class BPredUnitCL(Component):
                     s.cpred_chkpt_write_entry(tid, _vfx_own, _vfx_res)
         except Exception:
             pass
-        try:
-            bb_idx = _vand_ca_cr(s.hist_alloc(tid, data=hist_entry), hist_entry, "cold-own")
-        except RuntimeError:
-            # Free list exhausted: no-history prediction.
-            return BPUPredictResp(
-                bpu_predict_resp_valid=False,
-                bpu_hist_full=True,
-            )
+        # ADR-0044 Part 2 / spec §3.1 Phase 0: after the atomic pre-commit
+        # gate proved cover at the predict entry, a hist_alloc failure HERE is
+        # structurally unreachable within a covered predict (the pre-ADR-0044
+        # "no-history fallthrough" return would orphan the ck already taken by
+        # the cpred lookup — exactly the v-lb-timeout leak).  Should-never-
+        # fire assert, NOT a legal backpressure return.
+        assert s.hist_alloc.rdy(), (
+            "ADR-0044: hist_alloc not rdy mid-predict despite covered atomic "
+            "pool gate at the predict entry (gate/order bug)"
+        )
+        bb_idx = _vand_ca_cr(
+            s.hist_alloc(tid, data=hist_entry), hist_entry, "cold-own"
+        )
 
         # Step 9: Return BPUPredictResp
         return BPUPredictResp(
@@ -1997,9 +2076,8 @@ class BPredUnitCL(Component):
                 # Guard: a checkpoint-pool failure must not crash the squash
                 # path — fall back to the legacy condBbIdx=-1 row.
                 try:
-                    _promo_ghr = (
-                        (s.cpred_curr_ghr(tid) << 1)
-                        | (1 if req.bpu_squash_taken else 0)
+                    _promo_ghr = (s.cpred_curr_ghr(tid) << 1) | (
+                        1 if req.bpu_squash_taken else 0
                     )
                     _promo_slot = s.cpred_chkpt_alloc_ghr(tid, _promo_ghr)
                     if _promo_slot is not None and _promo_slot >= 0:
@@ -2011,7 +2089,11 @@ class BPredUnitCL(Component):
                 # the same (youngest) end of the hist list as its checkpoint
                 # sits in the ck list — head-insert inverted the (row, ck)
                 # order pairing and made later truncations inconsistent.
-                bb_idx = _vand_ca_cr(s.hist_alloc(tid, data=_promo_data), _promo_data, "promo-tail")
+                bb_idx = _vand_ca_cr(
+                    s.hist_alloc(tid, data=_promo_data),
+                    _promo_data,
+                    "promo-tail",
+                )
                 entry = s.hist_get_by_index(bb_idx)
                 if entry is None or not entry["valid"]:
                     return
@@ -2134,8 +2216,7 @@ class BPredUnitCL(Component):
                 _vfx_res = int(_vfx_base) & 0xFFFFF
             else:
                 _vfx_res = (
-                    (int(_vfx_base) << 1)
-                    | (1 if req.bpu_squash_taken else 0)
+                    (int(_vfx_base) << 1) | (1 if req.bpu_squash_taken else 0)
                 ) & 0xFFFFF
             _VFX_PEND[tid] = _vfx_res + 1
 

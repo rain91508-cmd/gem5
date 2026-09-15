@@ -427,6 +427,24 @@ class O3CoreCL(Component):
             < U(s.iew.lsq.up_bc_contribute),
         )
 
+        # === cpred ckpt-pool liveness (v-lb-timeout, RAW-true edges, 2026-09-15, ADR-0044 Part 1) ===
+        # bac::up_tick's predict gate (bpu_predict_req -> cpred_lookup_req.rdy() =
+        # not chkpt.is_full(), bac_cl.py:904) reads the checkpoint SMs' _next_*
+        # (storage_manager_cl.py _find_free). Order each SM's _compute_next before
+        # the gate consumer so the commit-walk release is visible same-cycle;
+        # without it, perm 832989866 drains the ckpt pool (orphan ratchet 1->47)
+        # -> BAC spec-stall -> FTQ starvation (rv64ui-v-lb TIMEOUT@60K).
+        s.add_constraints(
+            U(s.frontend.bac.bpu.cpred.chkpt.up_process)
+            < U(s.frontend.bac.up_tick),
+            U(s.frontend.bac.bpu.hist_buf.up_process)
+            < U(s.frontend.bac.up_tick),
+            U(s.frontend.bac.bpu.ras.ckpt_sram.up_process)
+            < U(s.frontend.bac.up_tick),
+            U(s.frontend.bac.bpu.ipred.ckpt_sram.up_process)
+            < U(s.frontend.bac.up_tick),
+        )
+
     def line_trace(s):
         # ADR 0010: SB segment moved into IEW's line_trace (Scoreboard is
         # now an IEW sub-component, not an O3Core sub-component).

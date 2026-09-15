@@ -29,7 +29,7 @@ Full prediction pipeline: BTB + cPred + RAS + iPred. Returns taken/not-taken, ta
 | `bpu_predict_taken` | 1 | Branch predicted taken |
 | `bpu_predict_target` | AddrWidth | Predicted target PC |
 | `bpu_predict_bb_idx` | BasicBlockIdxWidth | History anchor index (`bb_idx`) for rollback |
-| `bpu_hist_full` | 1 | Checkpoint buffer full; BAC must not assert `bpu_predict_req_valid`. **2026-08-25 (Part 2, `-v-` cpred-leak fix):** the gate covers ALL BPU storage SMs — `hist_buf` full **and** the cpred/RAS/iPred checkpoint SMs full (`cpred_lookup_req.rdy` = `not chkpt.is_full()`, symmetric for RAS/iPred) — so a full checkpoint SM backpressures BAC instead of `chkpt_alloc` raising. |
+| `bpu_hist_full` | 1 | Checkpoint buffer full; BAC must not assert `bpu_predict_req_valid`. **2026-08-25 (Part 2, `-v-` cpred-leak fix):** the gate covers ALL BPU storage SMs — `hist_buf` full **and** the cpred/RAS/iPred checkpoint SMs full (`cpred_lookup_req.rdy` = `not chkpt.is_full()`, symmetric for RAS/iPred) — so a full checkpoint SM backpressures BAC instead of `chkpt_alloc` raising. **2026-09-15 (ADR-0044, v-lb-timeout):** the gate is an ATOMIC PRE-COMMIT check — it must prove the predict's WHOLE per-path need (1 hist row + 1 applicable ck; lazy 1:1) is coverable by every pool it will touch (free-available rows AND per-cycle `cfg_max_allocs` budget) BEFORE issuing any allocation; a rejected predict allocates and orphans NOTHING regardless of schedule. Fullness is read from each SM's FRESH same-cycle `_next_*` state (ADR-0004 pending-buffer view, via `_count_free_available` / `is_full`), which the composition constrains (`U(<SM>.up_process) < U(bac.up_tick)`, ADR-0044 Part 1). |
 | `bpu_predict_req_ready` | 1 | BPU ready for new request. Tied `1` for single-cycle BPU; deasserted when internal pipeline occupied |
 
 **Protocol:** Valid-driven with back-pressure. BAC asserts `bpu_predict_req_valid`; BPU responds with `bpu_predict_resp_valid`. When `bpu_hist_full` or `!bpu_predict_req_ready`, BAC must not assert request valid.
@@ -302,28 +302,39 @@ Non-participating predictors write `valid=False` at `bb_idx` to keep all SRAMs s
 
 ```
 predict(tid, pc):
-    // Phase 0: Allocate hist_buf entry
-    // No free row in hist_buf OR in any checkpoint SM (cPred/RAS/iPred), or
-    // the multi-cycle pipe is occupied => REJECT: return
-    // (resp_valid=0, bpu_hist_full=1 / bpu_predict_req_ready=0) and allocate
-    // NOTHING — no history row, no checkpoint, no speculative GHR update, no
-    // BTB access side effects. The request is idempotent and BAC retries it
-    // unchanged next cycle (§1.1 rejected-predict protocol, §6.1 Stalled).
-    if no_free_row: return (resp_valid=0)
-    // Pool-full backpressure contract (2026-09-13, v-clz fix): the SAME
-    // backpressure applies to any LATER allocation inside this predict,
-    // including the cold-start own-checkpoint allocation (the cpred lookup
-    // for the target row may fill the pool mid-prediction). A refused
-    // own-ck allocation returns (resp_valid=0, bpu_hist_full=1) — never a
-    // silent degradation to condHistIdx=-1. BAC pushes no FTQ, stays Running,
-    // and retries the same PC; recovery comes from squash releasing SM
-    // entries (§3.4 Step 1). Pool-full is TRANSIENT, not a leak: every
-    // squash_to truncates younger checkpoint rows back to the free list.
-    // Per-cycle pending-alloc budget (2026-09-14, bclri-alloc fix): the SAME
-    // mid-predict backpressure applies when the per-cycle pending-alloc budget
-    // `cfg_max_allocs` of hist_buf is exhausted — a single cycle never issues
-    // more hist_alloc requests than the pending buffer can hold (reject:
-    // resp_valid=0, bpu_hist_full=1; BAC retries the same PC next cycle).
+    // Phase 0: ATOMIC PRE-COMMIT pool check (ADR-0044, 2026-09-15,
+    // v-lb-timeout). BEFORE issuing any allocation, prove the predict's whole
+    // per-path need can be covered by EVERY pool it will touch: the hist_buf
+    // free-row + per-cycle pending-alloc budget, AND each applicable
+    // checkpoint SM's free-row + budget (cPred ck on every BTB-hit predict;
+    // RAS ck on a call; iPred ck on an indirect — an over-approximation that
+    // never under-counts, conservative rejects are recoverable backpressure).
+    // Coverage is evaluated on each SM's FRESH same-cycle _next_* state
+    // (_count_free_available / is_full — the ADR-0004 pending-buffer view; the
+    // composition orders <SM>.up_process before bac.up_tick so "fresh" is
+    // guaranteed, ADR-0044 Part 1). Any pool short => REJECT the entire
+    // predict: return (resp_valid=0, bpu_hist_full=1) and allocate NOTHING —
+    // no history row, no checkpoint, no speculative GHR update, no BTB access
+    // side effects. The request is idempotent and BAC retries it unchanged
+    // next cycle (§1.1 rejected-predict protocol, §6.1 Stalled).
+    //
+    // This REPLACES the former partial-alloc window (pre-ADR-0044: the cpred
+    // lookup allocated its ck BEFORE hist_buf.alloc ran, so a later hist-side
+    // refusal or a schedule-stale fullness read could orphan the already-
+    // allocated ck -> monotonic checkpoint-pool leak -> entry-gate deadlock,
+    // the rv64ui-v-lb TIMEOUT@perm 832989866). The invariant restored is
+    // ADR-0014's exact 1:1 hist<->ck: a ck is allocated if and only if the
+    // hist row that owns it lands in the same predict.
+    //
+    // Consequence for LATER allocations: after a covered pre-commit check, a
+    // mid-predict allocation failure (e.g. hist_alloc raising) is
+    // structurally unreachable within a covered predict — it is a
+    // should-never-fire assertion, NOT a legal backpressure return. (The
+    // 2026-09-13 v-clz and 2026-09-14 bclri pool-full/mid-predict-backpressure
+    // clauses are thereby folded into this single atomic check; their
+    // TRANSIENT-not-a-leak reasoning stands — squash_to truncation remains the
+    // recovery path the backpressured BAC waits on, §3.4 Step 1.)
+    if not all_pools_can_cover(need): return (resp_valid=0)
 
     bb_idx ← hist_buf.alloc(tid)
 
