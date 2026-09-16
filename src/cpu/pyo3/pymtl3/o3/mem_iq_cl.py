@@ -222,7 +222,7 @@ class MemIQCL(Component):
         # DIAGNOSTIC-ONLY (P3 round-5): cycle counter for the §3c single-fire
         # assert message. Declared here (DSL requires construct() declaration);
         # incremented in @update_ff. Never read by functional logic.
-        s._diag_cycle = 0
+        s._state_diag_cycle = 0
         # ADR 0033 §10: pending _wb_wakeup masks (broadcast from other clusters)
         s.pending_wakeups = [None] * s.cfg_max_pending_wakeups
         s.pending_wakeups_count = 0
@@ -1146,10 +1146,10 @@ class MemIQCL(Component):
                 s.state_sre_shadow = [None] * s.cfg_max_threads
                 # DIAGNOSTIC-ONLY (P3 round-5): cycle counter for the §3c
                 # single-fire assert message. Never read by functional logic.
-                s._diag_cycle = 0
+                s._state_diag_cycle = 0
             else:
                 # DIAGNOSTIC-ONLY: increment cycle counter (once per tick).
-                s._diag_cycle += 1
+                s._state_diag_cycle += 1
                 # --- 1. STA/STD dealloc-at-issue; LDA mark issued=True ---
                 # ADR 0020 narrowed: STA/STD deallocate at first-issue (no
                 # phys-reg dest, bypass WriteBack, no consumers — safe).
@@ -1330,7 +1330,7 @@ class MemIQCL(Component):
                     _wakeup_mask, p_idx = s.pending_fu_real_completes[fci]
                     if 0 <= p_idx < s.cfg_iq_size:
                         assert p_idx not in _seen_fire_this_tick, (
-                            f"[MEMIQ_SINGLEFIRE] cyc={s._diag_cycle} "
+                            f"[MEMIQ_SINGLEFIRE] cyc={s._state_diag_cycle} "
                             f"idx={p_idx} double fu_real_complete in one tick"
                         )
                         _seen_fire_this_tick.add(p_idx)

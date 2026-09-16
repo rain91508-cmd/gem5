@@ -541,6 +541,13 @@ class LSQParentCL(Component):
         s.pending_insert_store_is_sc = False
         s.pending_insert_store_is_release = False  # rv64ua
         s.pending_insert_store_dest_phys_reg = 0  # rv64ua SC
+        # R33: AMO-op name is a string protocol token shared across dispatch_cl
+        # (producer `_mnemonic_to_amo_op`) -> this pending slot -> sq_store_cl
+        # (`entry["amo_op"]` / `_amo_compute_new`), crossing the StoreToSQReq
+        # boundary. Enum = 4-file protocol change, user-DECLINED in the 2026-08-11
+        # fv-strict campaign (plan-set 2026-08-11-plan-set-fv-strict-clean.md,
+        # committed 704298a34f) -- same ruling applied here.
+        # cl_check: allow=R33
         s.pending_insert_store_amo_op = ""  # rv64ua
         s.pending_insert_store_is_fence_store = False  # ADR 0029
         # Hypervisor (plan-set 2026-08-13): FORCE_VIRT flag for hlv/hsv —
@@ -1846,10 +1853,7 @@ class LSQParentCL(Component):
                         _fi = (
                             fault_val
                             if isinstance(fault_val, FaultInfo)
-                            else FaultInfo(
-                                fault_valid=(fault_val != 0),
-                                fault_code=fault_val or 0,
-                            )
+                            else _make_fault_info_from_code(fault_val)
                         )
                         s.lsq_execute_resp(
                             LSQExecuteRespBundle.create_load(
@@ -2185,6 +2189,23 @@ class LSQParentCL(Component):
         )
 
         # --- Layer 5: @update_ff ---
+        # R32/R_FV08: construct-local fresh-object FaultInfo factory — the
+        # fault descriptor is stored by reference downstream (LQ/SQ entry
+        # "fault" fields, execute-resp bundles), so a shared pre-allocated
+        # struct would alias across cycles; fresh per call (same idiom as
+        # read_operand_base_cl._make_direct_fault_info).
+        def _make_fault_info():
+            return FaultInfo()
+
+        # R32: construct-local factory for the legacy int-fault → FaultInfo
+        # normalization at the execute-resp boundary (fresh object; the
+        # bundle stores the reference).
+        def _make_fault_info_from_code(fault_val):
+            return FaultInfo(
+                fault_valid=(fault_val != 0),
+                fault_code=fault_val or 0,
+            )
+
         @update_ff
         def up_clear():
             if s.reset:
@@ -2201,6 +2222,7 @@ class LSQParentCL(Component):
                 # R17: reset translate_result_l1_hit to match construct init.
                 s.pending_translate_result_l1_hit = False
                 s.pending_insert_load_seqnum = 0
+                s.pending_insert_load_rob_idx = 0  # R17 (P1: missing reset)
                 s.pending_insert_load_tid = 0
                 s.pending_insert_load_pc = 0
                 s.pending_insert_load_strictly_ordered = False
@@ -2214,6 +2236,9 @@ class LSQParentCL(Component):
                 s.pending_insert_load_is_signed = False
                 s.pending_insert_load_is_data_prefetch = False  # GAP-R3-2
                 s.pending_insert_load_is_fence_load = False  # ADR 0029
+                # R17: reset force_virt (Hypervisor hlv/hsv flag) — construct
+                # init False, never reset before this fix.
+                s.pending_insert_load_force_virt = False
                 # R17: missing reset for dest_phys_reg (Bug 5).
                 s.pending_insert_load_dest_phys_reg = 0
                 s.pending_insert_load_producer_seq = 0  # C2
@@ -2229,6 +2254,7 @@ class LSQParentCL(Component):
                 s.pending_insert_load_dependents_producer_seq = 0
                 s.pending_insert_store = False
                 s.pending_insert_store_seqnum = 0
+                s.pending_insert_store_rob_idx = 0  # R17 (P1: missing reset)
                 s.pending_insert_store_tid = 0
                 s.pending_insert_store_pc = 0
                 s.pending_insert_store_is_atomic = False
@@ -2238,8 +2264,13 @@ class LSQParentCL(Component):
                 s.pending_insert_store_is_sc = False  # N2: ADR 0024 D6
                 s.pending_insert_store_is_release = False  # rv64ua
                 s.pending_insert_store_dest_phys_reg = 0  # rv64ua SC
+                # cl_check: allow=R33 -- reset of the shared string protocol token
+                # (see the declaration waiver above; Enum = 4-file protocol change).
                 s.pending_insert_store_amo_op = ""  # rv64ua
                 s.pending_insert_store_is_fence_store = False  # ADR 0029
+                # R17: reset store force_virt (Hypervisor hsv flag) — construct
+                # init False, never reset before this fix.
+                s.pending_insert_store_force_virt = False
                 s.pending_insert_store_producer_seq = 0  # C2
                 # R17 (P1): reset the store predicted producer sq_idx field.
                 s.pending_insert_store_producer_sq_idx = 0
@@ -2253,7 +2284,7 @@ class LSQParentCL(Component):
                 s.pending_translate_result = False
                 s.pending_translate_result_tag = 0
                 s.pending_translate_result_paddr = 0
-                s.pending_translate_result_fault = FaultInfo()
+                s.pending_translate_result_fault = _make_fault_info()
                 s.pending_translate_result_processed = False
                 s.pending_squash = False
                 s.pending_squash_num = 0

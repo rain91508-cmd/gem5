@@ -192,6 +192,11 @@ class CommitCL(Component):
             """Create a RenameCommitFIPWriteResp (R32: wrap external constructor)."""
             return RenameCommitFIPWriteResp()
 
+        # cl_check: const_func
+        def _make_rob_find_req():
+            """Create a ROBFindReq (R32: wrap external constructor)."""
+            return ROBFindReq()
+
         # ------------------------------------------------------------------
         # State variables (s._state_* — written only by @update_ff)
         # Spec Section 2.1: per-thread state
@@ -242,10 +247,12 @@ class CommitCL(Component):
         s._state_rr_ptr = 0
         s._state_drain_pending = False
         s._state_drain_imminent = False
-        # ANALYZER-DIAG (env-gated, LRSC_DEBUG): commit-stall detector state
-        s._diag_cycle = 0
-        s._diag_last_cmt = -1
-        s._diag_stall = 0
+        # ANALYZER-DIAG (env-gated, LRSC_DEBUG): commit-stall detector state.
+        # fv-strict P6/R_VAR: the real write context is @update_once, so the
+        # counters carry the _next_ prefix (R17 resets added in up_commit_ff).
+        s._next_diag_cycle = 0
+        s._next_diag_last_cmt = -1
+        s._next_diag_stall = 0
         # Perf counters: architecturally-executed loads/stores/LR/SC
         # (extensible perf facility, plan-set 2026-09-02).  An instruction is
         # architecturally executed when it commits; up_commit (@update_once)
@@ -362,10 +369,11 @@ class CommitCL(Component):
         s._pending_bc_in = None
         # Plan-set 2026-08-14 (SSIP delivery, Decision 1): the interrupt
         # controller lives in the TESTBENCH; the TB drives this single-slot
-        # pending buffer via the interrupt_in CalleeIfcCL. up_commit latches
-        # it into _next_interrupt[tid] when the latch is empty. Per-thread
-        # slots (SMT); the bare-metal TB drives slot 0.
-        s._pending_interrupt = [None] * s._cfg_max_threads
+        # pending buffer via the interrupt_in CalleeIfcCL. Per-thread slots
+        # (SMT); the bare-metal TB drives slot 0.  Plan-set 2026-08-25 (G-A)
+        # reworked it to the bare per-thread bool line DECLARED IN THE STATE
+        # SECTION ABOVE (s._pending_interrupt = [False] * ...); R17: one
+        # construct init only, matching the up_commit_ff reset value.
 
         # ------------------------------------------------------------------
         # Pre-allocated request/response objects (reused across calls)
@@ -473,6 +481,11 @@ class CommitCL(Component):
             for _tid in range(s._cfg_max_threads):
                 s._pending_interrupt[_tid] = bool(pending[_tid])
 
+        # R20 WAIVED (user decision, plan-set 2026-09-15 P4a): the
+        # single-slot per-thread line is fully rewritten by the callee on
+        # every call and cleared by up_commit every cycle — an overwrite
+        # is not possible, so rdy() is legitimately always ready.
+        # cl_check: allow=R20
         s.interrupt_in = CalleeIfcCL(
             method=_interrupt_in_method,
             rdy=lambda: True,
@@ -1008,20 +1021,20 @@ class CommitCL(Component):
                                             s.rob_find.rdy.method is not None
                                             and s.rob_find.rdy()
                                         ):
-                                            _find_resp = s.rob_find(
-                                                ROBFindReq(
-                                                    tid=tid,
-                                                    seqnum=(
-                                                        mp.ic_misp_inst_seqnum
-                                                    ),
-                                                    # P1: rob_idx is the
-                                                    # identity match key;
-                                                    # seqnum stays a payload.
-                                                    rob_idx=(
-                                                        mp.ic_misp_rob_idx
-                                                    ),
-                                                )
+                                            # R32: fresh request via the
+                                            # construct-local factory.
+                                            # P1: rob_idx is the identity
+                                            # match key; seqnum stays a
+                                            # diagnostic payload.
+                                            _find_req = _make_rob_find_req()
+                                            _find_req.tid = tid
+                                            _find_req.seqnum = (
+                                                mp.ic_misp_inst_seqnum
                                             )
+                                            _find_req.rob_idx = (
+                                                mp.ic_misp_rob_idx
+                                            )
+                                            _find_resp = s.rob_find(_find_req)
                                             if (
                                                 _find_resp is not None
                                                 and _find_resp.found
@@ -1095,8 +1108,8 @@ class CommitCL(Component):
             # iew) set _next_bc_squash, plus the squash pc/doneSeq/bb_idx that
             # feed BAC's Simple/Corrective. Diagnostic only — no state change.
             if os.environ.get("PYO3_SQUASHORIGIN"):
-                s._diag_cycle = getattr(s, "_diag_cycle", 0) + 1
-                _soc = s._diag_cycle
+                s._next_diag_cycle = s._next_diag_cycle + 1
+                _soc = s._next_diag_cycle
                 for _tid in range(s._cfg_max_threads):
                     if s._next_bc_squash[_tid]:
                         _spc = s._next_bc_commit_pc[_tid]
@@ -1162,7 +1175,7 @@ class CommitCL(Component):
                     squash_rob_tid = tid
                     squash_rob_seqnum = commit_squash_seqnum[tid]
                     if os.environ.get("DF_TRACE_P175"):
-                        s._diag_cycle = getattr(s, "_diag_cycle", 0) + 1
+                        s._next_diag_cycle = s._next_diag_cycle + 1
                         _inc = "?"
                         if s._pending_iew is not None:
                             _inc = (
@@ -1210,7 +1223,7 @@ class CommitCL(Component):
                             else:
                                 _mis = "misp=None(MEM_VIOL?)"
                         print(
-                            f"[CMT_SQUASH] cyc={s._diag_cycle} tid={tid} sq={commit_squash_seqnum[tid]} "
+                            f"[CMT_SQUASH] cyc={s._next_diag_cycle} tid={tid} sq={commit_squash_seqnum[tid]} "
                             f"src={squash_src_txt[tid]} inc={_inc} {_pcs} "
                             f"trap_sq={_trap_sq} trap_pc={_trap_pc} "
                             f"iew_sq={_iew_sq} iew_sn={_iew_sn} {_mis} "
@@ -1272,7 +1285,7 @@ class CommitCL(Component):
                     _DIAG_STALL["n"] = _DIAG_STALL.get("n", 0) + 1
                     if _DIAG_STALL["n"] % 100 == 0:
                         print(
-                            f"[CMT-HEAD] cyc={getattr(s, '_diag_cycle', 0)} "
+                            f"[CMT-HEAD] cyc={s._next_diag_cycle} "
                             f"status={s._next_commit_status[selected_tid]} "
                             f"hvalid={rob_resp.rob_head_valid_per_thread[selected_tid]} "
                             f"hpc=0x{rob_resp.rob_head_inst.robhi_pc:x} "
@@ -1321,7 +1334,7 @@ class CommitCL(Component):
                             ]
                             if _DIAG_STALL["cnt"] % 200 == 100:
                                 print(
-                                    f"[CMT-STALL] cyc={getattr(s, '_diag_cycle', 0)} "
+                                    f"[CMT-STALL] cyc={s._next_diag_cycle} "
                                     f"head_pc=0x{head.robhi_pc:x} seq={head.robhi_seqnum} "
                                     f"ex={head.robhi_executed} st={head.robhi_status} "
                                     f"fv={head.robhi_fault.fault_valid} ready={head_ready} "
@@ -1331,22 +1344,6 @@ class CommitCL(Component):
 
                         # Update PC to head instruction's PC
                         commit_new_pc[selected_tid] = head.robhi_pc
-
-                        # --- ANALYZER-DIAG (env-gated, PYO3_PERITER_AUDIT=1) ---
-                        # round-25: commit stage (C).  A 0x1f8 instruction
-                        # retired at the ROB head.  Confirms whether a 0x1f8
-                        # ROB entry actually commut the head.
-                        import os as _ai_os
-                        if _ai_os.environ.get("PYO3_PERITER_AUDIT") == "1":
-                            try:
-                                with open("/tmp/periter_audit.txt", "a") as _ai_f:
-                                    if (int(head.robhi_pc) & 0xFFFFFFFF) in (0x1F8, 0x800001F8):
-                                        _ai_f.write(
-                                            "COMMIT pc=0x%x bb=%s eob=%s\n"
-                                            % (int(head.robhi_pc), int(head.robhi_bb_idx), int(head.robhi_end_of_bb))
-                                        )
-                            except Exception:
-                                pass
 
                         # Step 6: If head is squashed, silently retire.
                         # Retire up to commitWidth squashed heads per cycle.
@@ -1462,7 +1459,7 @@ class CommitCL(Component):
                                 )
                             # Acknowledge the interrupt and clear the latch.
                             s._next_bc_clear_interrupt[selected_tid] = True
-                            s._next_interrupt[selected_tid] = FaultInfo()
+                            s._next_interrupt[selected_tid] = _make_fault_info()
                         # Step 6: If head is squashed, silently retire.
                         # (Now an elif — interrupt-take has priority over
                         # the squashed drain per the P1 fix above.)
@@ -1582,7 +1579,7 @@ class CommitCL(Component):
                         ):
                             if os.environ.get("PYO3_ILLEGAL_DBG"):
                                 print(
-                                    f"[CMT-NSREL] cyc={getattr(s, '_diag_cycle', 0)} "
+                                    f"[CMT-NSREL] cyc={s._next_diag_cycle} "
                                     f"pc=0x{head.robhi_pc:x} seq={head.robhi_seqnum} "
                                     f"ex={head.robhi_executed} st={head.robhi_status}",
                                     flush=True,
@@ -1629,7 +1626,7 @@ class CommitCL(Component):
                                 ):
                                     if os.environ.get("LRSC_DEBUG"):
                                         print(
-                                            f"[CMT_NSREL] cyc={getattr(s, '_diag_cycle', 0)} "
+                                            f"[CMT_NSREL] cyc={s._next_diag_cycle} "
                                             f"seq={head.robhi_seqnum} pc=0x{head.robhi_pc:x} "
                                             f"is_store={head.robhi_is_store}",
                                             flush=True,
@@ -1647,7 +1644,7 @@ class CommitCL(Component):
                                 0x800000E0 <= head.robhi_pc <= 0x80000100
                             ):
                                 print(
-                                    f"[CMT-FAULT] cyc={getattr(s, '_diag_cycle', 0)} "
+                                    f"[CMT-FAULT] cyc={s._next_diag_cycle} "
                                     f"pc=0x{head.robhi_pc:x} seq={head.robhi_seqnum} "
                                     f"ex={head.robhi_executed} st={head.robhi_status} "
                                     f"rc={rob_req.rob_retire_count} "
@@ -1848,7 +1845,7 @@ class CommitCL(Component):
                                 0x800000E0 <= head.robhi_pc <= 0x80000100
                             ):
                                 print(
-                                    f"[CMT-COMMIT] cyc={getattr(s, '_diag_cycle', 0)} "
+                                    f"[CMT-COMMIT] cyc={s._next_diag_cycle} "
                                     f"pc=0x{head.robhi_pc:x} seq={head.robhi_seqnum} "
                                     f"ex={head.robhi_executed} st={head.robhi_status} "
                                     f"fv={head.robhi_fault.fault_valid} "
@@ -2215,14 +2212,14 @@ class CommitCL(Component):
             # Prints ROB head + non-spec release gate results once the
             # committed seqnum stops advancing. Diagnostic only — no state.
             if os.environ.get("LRSC_DEBUG"):
-                s._diag_cycle = getattr(s, "_diag_cycle", 0) + 1
+                s._next_diag_cycle = s._next_diag_cycle + 1
                 _lcs = s._state_last_committed_seqnum[0]
-                if _lcs != getattr(s, "_diag_last_cmt", -1):
-                    s._diag_last_cmt = _lcs
-                    s._diag_stall = 0
+                if _lcs != s._next_diag_last_cmt:
+                    s._next_diag_last_cmt = _lcs
+                    s._next_diag_stall = 0
                 else:
-                    s._diag_stall = getattr(s, "_diag_stall", 0) + 1
-                if s._diag_stall > 2000 and (s._diag_cycle % 500) == 0:
+                    s._next_diag_stall = s._next_diag_stall + 1
+                if s._next_diag_stall > 2000 and (s._next_diag_cycle % 500) == 0:
                     _tid = s._state_selected_thread
                     _hv = (
                         rob_resp is not None
@@ -2240,7 +2237,7 @@ class CommitCL(Component):
                         and not iew_has_stores[_tid]
                     )
                     print(
-                        f"[CMT_STALL] cyc={s._diag_cycle} last_cmt={_lcs} "
+                        f"[CMT_STALL] cyc={s._next_diag_cycle} last_cmt={_lcs} "
                         f"sel={_tid} status="
                         f"{s._next_commit_status[_tid]} "
                         f"head_valid={_hv} iew_stores="
@@ -2761,6 +2758,14 @@ class CommitCL(Component):
                 s._next_avoid_quiesce_live_lock = [False] * s._cfg_max_threads
                 s._next_trap_squash = [False] * s._cfg_max_threads
                 s._next_tc_squash = [False] * s._cfg_max_threads
+                # round-28 (P1 illegal) / debug15-P1: commit-origin Simple
+                # squash-anchor next-copy — reset to the construct init
+                # ([-1] = no-anchor sentinel, matching _state_cmt_simple_bb_idx).
+                s._next_cmt_simple_bb_idx = [-1] * s._cfg_max_threads
+                # ANALYZER-DIAG counters (R17: _next_* written by @update_once).
+                s._next_diag_cycle = 0
+                s._next_diag_last_cmt = -1
+                s._next_diag_stall = 0
                 s._next_interrupt = _make_fault_info_list()
                 s._next_selected_thread = 0
                 s._next_rr_ptr = 0
@@ -2770,6 +2775,12 @@ class CommitCL(Component):
                 s._next_bc_commit_pc = [0] * s._cfg_max_threads
                 s._next_bc_done_seqnum = [0] * s._cfg_max_threads
                 s._next_bc_branch_taken = [False] * s._cfg_max_threads
+                # R17: bpred arc bb_idx carriers — reset to construct inits
+                # (-1 / None = no-branch sentinel, same as the per-cycle
+                # up_commit clear; ADR 0016 end_of_bb gate defaults False).
+                s._next_bc_bb_idx = [-1] * s._cfg_max_threads
+                s._next_bc_commit_bb_idx = [None] * s._cfg_max_threads
+                s._next_bc_commit_end_of_bb = [False] * s._cfg_max_threads
                 s._next_bc_interrupt_pending = [False] * s._cfg_max_threads
                 s._next_bc_clear_interrupt = [False] * s._cfg_max_threads
                 s._next_bc_trap_pending = [False] * s._cfg_max_threads

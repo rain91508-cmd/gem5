@@ -51,3 +51,6 @@ src/cpu/pyo3/spike-build/
 src/cpu/pyo3/spike-deps/
 src/cpu/pyo3/spike-install/
 src/cpu/pyo3/spike-traces/
+
+# pyo3-debug per-problem working copies (tools/make_pymtl3_copy.sh); ephemeral
+src/cpu/pyo3/sa-*-pymtl3/

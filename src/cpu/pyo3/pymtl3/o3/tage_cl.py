@@ -241,6 +241,9 @@ class TAGECL(Component):
         s.chkpt_squash_to = CallerIfcCL()
         s.chkpt_squash_to //= s.chkpt.squash_to
 
+        s.chkpt_clear = CallerIfcCL()
+        s.chkpt_clear //= s.chkpt.clear
+
         s.chkpt_release_head = CallerIfcCL()
         s.chkpt_release_head //= s.chkpt.release_head
 
@@ -592,7 +595,10 @@ class TAGECL(Component):
         tid = req.cPred_squash_to_tid
         bb_idx = req.cPred_squash_to_bb_idx
         if bb_idx < 0:
-            s.chkpt.clear(tid)
+            # fv-strict R26: route the StorageManager clear through a
+            # CallerIfcCL port.  Same-cycle buffering into the SM's
+            # _pending_pc_* buffer is unchanged — no visibility shift.
+            s.chkpt_clear(tid)
             return
         if bb_idx >= s.chkpt_depth():
             return

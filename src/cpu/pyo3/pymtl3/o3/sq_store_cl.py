@@ -273,6 +273,34 @@ class SQStoreCL(Component):
                 }
             return result
 
+        # R_FV08/R32 (fv-strict, checker advice "use builtins or pure helpers
+        # defined in construct()"): pure const factory for the pending
+        # set_phys_addr fault descriptor.  The reset must produce a FRESH
+        # FaultInfo (the descriptor is stored by reference into the SQ
+        # entry), so this is a factory rather than a pre-allocated struct.
+        # cl_check: const_func
+        def _make_fault_info():
+            return FaultInfo()
+
+        # R32 (fv-strict, checker advice "Use local helper functions defined
+        # in construct()"): construct-local wrappers for the module-level
+        # fault helpers.  Undecorated helpers in construct() are not
+        # themselves R32-checked (merged project idiom —
+        # write_back_cl, csr_file_cl._build_vm_context,
+        # dtlb_probe_cl._extract_translate_fields).
+        def _fault_code(f):
+            return fault_code_of(f)
+
+        def _as_fault_info(f):
+            return as_fault_info(f)
+
+        # R_FV04: diag scratch for the LRSC_BCAST dump.  A per-cycle local
+        # would be a dynamic allocation; a fixed construct-local buffer is
+        # re-entered from scratch every call (count-based).
+        _DIAG_BCAST_BITS = [0] * s.cfg_lq_size
+        _DIAG_DUMP_PARTS = [""] * s.cfg_sq_size
+        _DIAG_DUMP_BITS = [0] * s.cfg_lq_size
+
         s.state_sq = _make_sq_entries()
         # Staged per-writer buffer chain (ADR: R14b single-writer next).
         # Each entry-writer @update_once owns exactly ONE next_sq_* buffer and
@@ -355,6 +383,13 @@ class SQStoreCL(Component):
         # writeback ack. Single slot: TSO allows at most one store_complete
         # per cycle to reach completed_now.
         s.pending_sc_ack_sq_idx = -1
+        # R_VAR/R15 (fv-strict): the SC-ack "wb_done" release mark is
+        # buffered by up_once_store_complete_notify (Layer 4) and applied to
+        # the committed SQ entry in up_clear (@update_ff), so persistent
+        # state_sq is written only from @update_ff.  Single slot: TSO allows
+        # at most one store_complete to reach completed_now per cycle.
+        # Cleared to -1 by @update_ff (matches this construct init).
+        s.pending_sc_ack_wb_done_idx = -1
 
         # C3: TLBI stale re-translation pending (Spec §1.10, ADR 0021 C3)
         # pending_tlbi_inv[tid] is set by tlbi_inv CalleeIfcCL (Layer 1),
@@ -416,7 +451,11 @@ class SQStoreCL(Component):
         s.pending_insert_ssid = 0
 
         s.pending_insert_dest_phys_reg = 0  # rv64ua SC
-        s.pending_insert_amo_op = ""  # rv64ua
+        # cl_check: allow=R33  user-DECLINED Enum conversion (2026-08-11
+        # plan-set 2026-08-11-plan-set-fv-strict-clean.md): amo_op stays a
+        # plain mnemonic string, matching decode_cl.mnemonic_to_amo_op /
+        # dispatch_cl._mnemonic_to_amo_op.  Do NOT convert to an Enum.
+        s.pending_insert_amo_op = ""  # rv64ua  # cl_check: allow=R33
 
         # rv64ua (L1 fix): set_amo_data pending buffer - per-SQ-entry array.
         # Multiple AMOs can complete in the same cycle (one via D-Cache resp,
@@ -471,12 +510,20 @@ class SQStoreCL(Component):
         s.pending_store_data_idx = [0] * s.cfg_sq_size
         s.pending_store_data_data = [0] * s.cfg_sq_size
 
-        s._diag_cycle = 0  # ANALYZER-DIAG (env-gated cycle counter)
-        # ANALYZER-DIAG (env-gated): WB-hold throttle state
-        s._diag_wb_hold_seq = None
-        s._diag_wb_hold_n = 0
-        s._diag_wb_wait_seq = None
-        s._diag_wb_wait_n = 0
+        # ANALYZER-DIAG (env-gated, LRSC_DEBUG): cycle counter, incremented
+        # in up_clear (@update_ff) and reset there — P6/R_VAR: the prefix
+        # reflects the real write context (state_).
+        s._state_diag_cycle = 0
+        # ANALYZER-DIAG (env-gated): WB-hold throttle state.  These two cells
+        # have no writer anywhere in the model (dead scaffolding kept for
+        # symmetry with the wb_wait pair below), so P6 cannot pick a prefix.
+        # cl_check: allow=R_VAR,R14 diag-only cells, LRSC_DEBUG-gated, never written
+        s._diag_wb_hold_seq = None  # cl_check: allow=R_VAR,R14
+        s._diag_wb_hold_n = 0  # cl_check: allow=R_VAR,R14
+        # ANALYZER-DIAG (env-gated): WB-wait throttle state, written only by
+        # up_once_writeback_stores (@update_once) — P6/R_VAR: next_ prefix.
+        s._next_diag_wb_wait_seq = None
+        s._next_diag_wb_wait_n = 0
         s.pending_forward = False
         s.pending_forward_tag = 0
         s.pending_forward_phys_addr = 0
@@ -670,7 +717,7 @@ class SQStoreCL(Component):
                 s.pending_set_phys_addr = True
                 s.pending_set_phys_addr_idx = idx
                 s.pending_set_phys_addr_paddr = phys_addr
-                s.pending_set_phys_addr_fault = as_fault_info(fault)
+                s.pending_set_phys_addr_fault = _as_fault_info(fault)
                 s.pending_set_phys_addr_is_frag1 = is_frag1
                 s.pending_set_phys_addr_processed = False
 
@@ -830,7 +877,7 @@ class SQStoreCL(Component):
                     # data to younger loads (lrsc test_3).
                     if os.environ.get("LRSC_DEBUG") and entry.get("is_sc"):
                         print(
-                            f"[LRSC_FWD] cyc={getattr(s, '_diag_cycle', 0)} lq_tag={tag} load_pa=0x{phys_addr:x} "
+                            f"[LRSC_FWD] cyc={s._state_diag_cycle} lq_tag={tag} load_pa=0x{phys_addr:x} "
                             f"size={size} sq_idx={idx} seq={entry['seqnum']} "
                             f"pc=0x{entry['pc']:x} sc_failed={entry.get('sc_failed')} "
                             f"fsm={entry['fsm']} valid={entry['valid']} "
@@ -996,7 +1043,7 @@ class SQStoreCL(Component):
                             f"fail={_e.get('sc_failed')}"
                         )
                     print(
-                        f"[LRSC_FWDRES] cyc={getattr(s, '_diag_cycle', 0)} "
+                        f"[LRSC_FWDRES] cyc={s._state_diag_cycle} "
                         f"tag={tag} lr_pc_query hit={found_hit} part={found_partial} "
                         f"stall_seq={found_stalling_seq} data=0x{found_data:x} "
                         f"| {' '.join(_snap)}",
@@ -1187,7 +1234,7 @@ class SQStoreCL(Component):
                         should_set = True
                 if os.environ.get("LRSC_DEBUG"):
                     print(
-                        f"[LRSC_SETDEP] cyc={getattr(s, '_diag_cycle', 0)} "
+                        f"[LRSC_SETDEP] cyc={s._state_diag_cycle} "
                         f"prod_sq={producer_sq_idx} prod_seq={producer_seqnum} "
                         f"lq={lq_idx} set={should_set}",
                         flush=True,
@@ -1483,16 +1530,16 @@ class SQStoreCL(Component):
                                 f0 = entry["split"].get("frag0_fault", 0)
                                 f1 = entry["split"]["frag1_fault"]
                                 if (
-                                    fault_code_of(f0) != 0
-                                    or fault_code_of(f1) != 0
+                                    _fault_code(f0) != 0
+                                    or _fault_code(f1) != 0
                                 ):
                                     entry["completed"] = True
                                     entry["committed"] = True
                                     entry["fsm"] = "complete"
                                     entry["fault_info"] = (
                                         fault
-                                        if fault_code_of(fault) != 0
-                                        else as_fault_info(f0)
+                                        if _fault_code(fault) != 0
+                                        else _as_fault_info(f0)
                                     )
                                 else:
                                     entry["eff_addr_valid"] = True
@@ -1554,16 +1601,16 @@ class SQStoreCL(Component):
                                 f0 = entry["split"]["frag0_fault"]
                                 f1 = entry["split"].get("frag1_fault", 0)
                                 if (
-                                    fault_code_of(f0) != 0
-                                    or fault_code_of(f1) != 0
+                                    _fault_code(f0) != 0
+                                    or _fault_code(f1) != 0
                                 ):
                                     entry["completed"] = True
                                     entry["committed"] = True
                                     entry["fsm"] = "complete"
                                     entry["fault_info"] = (
                                         fault
-                                        if fault_code_of(fault) != 0
-                                        else as_fault_info(f1)
+                                        if _fault_code(fault) != 0
+                                        else _as_fault_info(f1)
                                     )
                                 else:
                                     entry["eff_addr_valid"] = True
@@ -1900,7 +1947,7 @@ class SQStoreCL(Component):
                 # to 'executed'; otherwise park in 'waiting_data' until STD.
                 if os.environ.get("LRSC_DEBUG") and entry["is_sc"]:
                     print(
-                        f"[LRSC_TTRANS] cyc={getattr(s, '_diag_cycle', 0)} "
+                        f"[LRSC_TTRANS] cyc={s._state_diag_cycle} "
                         f"sq_idx={idx} seq={entry['seqnum']} "
                         f"data_valid={entry['data_valid']} "
                         f"-> {'executed' if entry['data_valid'] else 'waiting_data'}",
@@ -1987,7 +2034,7 @@ class SQStoreCL(Component):
                 ):
                     if os.environ.get("LRSC_DEBUG") and entry["is_sc"]:
                         print(
-                            f"[LRSC_WRESP] cyc={getattr(s, '_diag_cycle', 0)} "
+                            f"[LRSC_WRESP] cyc={s._state_diag_cycle} "
                             f"sq_idx={idx} seq={entry['seqnum']} "
                             f"fsm={entry['fsm']}",
                             flush=True,
@@ -2109,15 +2156,27 @@ class SQStoreCL(Component):
                     and entry["data_valid"]
                 ):
                     if os.environ.get("LRSC_DEBUG"):
-                        _bits = [
-                            str(_b)
-                            for _b in range(len(entry["dependents"]))
-                            if entry["dependents"][_b]
-                        ]
+                        # R_FV04 (fv-strict): indexed loop + count replaces the
+                        # ListComp.  Bound is the fixed dependents width
+                        # (cfg_lq_size), ascending bit index — same order the
+                        # comprehension produced.
+                        _bit_buf = _DIAG_BCAST_BITS
+                        _bit_n = 0
+                        for _b in range(s.cfg_lq_size):
+                            if entry["dependents"][_b]:
+                                _bit_buf[_bit_n] = _b
+                                _bit_n += 1
+                        _bits_str = ""
+                        for _b in range(s.cfg_lq_size):
+                            if _b >= _bit_n:
+                                break
+                            if _bits_str:
+                                _bits_str += ","
+                            _bits_str += str(_bit_buf[_b])
                         print(
-                            f"[LRSC_BCAST] cyc={getattr(s, '_diag_cycle', 0)} "
+                            f"[LRSC_BCAST] cyc={s._state_diag_cycle} "
                             f"sq_idx={idx} seq={entry['seqnum']} "
-                            f"bits={','.join(_bits) or 'NONE'}",
+                            f"bits={_bits_str or 'NONE'}",
                             flush=True,
                         )
                     s.dependents_broadcast(idx, entry["dependents"])
@@ -2249,18 +2308,18 @@ class SQStoreCL(Component):
                     # EA/data after release — throttled print.
                     if os.environ.get("LRSC_DEBUG"):
                         _hseq2 = entry["seqnum"]
-                        if getattr(s, "_diag_wb_wait_seq", None) != _hseq2:
-                            s._diag_wb_wait_seq = _hseq2
-                            s._diag_wb_wait_n = 0
+                        if s._next_diag_wb_wait_seq != _hseq2:
+                            s._next_diag_wb_wait_seq = _hseq2
+                            s._next_diag_wb_wait_n = 0
                         else:
-                            s._diag_wb_wait_n = (
-                                getattr(s, "_diag_wb_wait_n", 0) + 1
+                            s._next_diag_wb_wait_n = (
+                                s._next_diag_wb_wait_n + 1
                             )
-                        if s._diag_wb_wait_n % 500 == 0:
+                        if s._next_diag_wb_wait_n % 500 == 0:
                             print(
-                                f"[LRSC_WBWAIT] cyc={getattr(s, '_diag_cycle', 0)} "
+                                f"[LRSC_WBWAIT] cyc={s._state_diag_cycle} "
                                 f"sq_idx={idx} seq={_hseq2} pc=0x{entry['pc']:x} "
-                                f"wb_it={local_wb_it} wait_n={s._diag_wb_wait_n} "
+                                f"wb_it={local_wb_it} wait_n={s._next_diag_wb_wait_n} "
                                 f"eff={entry['eff_addr_valid']} "
                                 f"data_valid={entry['data_valid']} "
                                 f"fsm={entry['fsm']} canWB={entry['canWB']}",
@@ -2276,7 +2335,7 @@ class SQStoreCL(Component):
                 # re-executed SC (WAR hazard — lrsc test_2).
                 if os.environ.get("LRSC_DEBUG"):
                     print(
-                        f"[LRSC_SC] cyc={getattr(s, '_diag_cycle', 0)} "
+                        f"[LRSC_SC] cyc={s._state_diag_cycle} "
                         f"sq_idx={idx} seq={entry['seqnum']} pc=0x{entry['pc']:x} "
                         f"is_sc={entry['is_sc']} eff_valid={entry['eff_addr_valid']} "
                         f"data_valid={entry['data_valid']} phys=0x{entry['phys_addr']:x} "
@@ -2452,7 +2511,7 @@ class SQStoreCL(Component):
                     sd_val = entry["store_data"]
                     if os.environ.get("LRSC_DEBUG") and entry.get("is_sc"):
                         print(
-                            f"[LRSC_SC_WRITE] cyc={getattr(s, '_diag_cycle', 0)} "
+                            f"[LRSC_SC_WRITE] cyc={s._state_diag_cycle} "
                             f"sq_idx={idx} seq={entry['seqnum']} pc=0x{entry['pc']:x} "
                             f"pa=0x{pa_val:x} data=0x{sd_val:x}",
                             flush=True,
@@ -2531,7 +2590,7 @@ class SQStoreCL(Component):
                 if _sc_entry["valid"] and _sc_entry["is_sc"]:
                     if os.environ.get("LRSC_DEBUG"):
                         print(
-                            f"[LRSC_SC_ACK] cyc={getattr(s, '_diag_cycle', 0)} "
+                            f"[LRSC_SC_ACK] cyc={s._state_diag_cycle} "
                             f"sq_idx={_sc_idx} seq={_sc_entry['seqnum']} "
                             f"pc=0x{_sc_entry['pc']:x} "
                             f"dest={_sc_entry['dest_phys_reg']}",
@@ -2552,9 +2611,11 @@ class SQStoreCL(Component):
                         _sc_entry["cluster_id"], _sc_entry["iq_local_id"]
                     )
                     s.sb_setReg(_sc_entry["dest_phys_reg"])
-                    # P3 round-5 (G2a): SC-ack releases the mem-IQ slot —
-                    # mark wb_done so the SQ squash walk skips this entry.
-                    _sc_entry["wb_done"] = True
+                    # P3 round-5 (G2a): SC-ack releases the mem-IQ slot.
+                    # R_VAR/R15 (fv-strict): buffer the sq_idx here; up_clear
+                    # (@update_ff) applies the wb_done mark to state_sq, so
+                    # persistent state has a single writer context.
+                    s.pending_sc_ack_wb_done_idx = _sc_idx
                 s.pending_sc_ack_sq_idx = -1
 
         s.up_once_store_complete_notify = up_once_store_complete_notify
@@ -2620,6 +2681,51 @@ class SQStoreCL(Component):
                     entry["stale_retranslate_in_flight"] = True
 
         s.up_once_tlbi_stale_scan = up_once_tlbi_stale_scan
+
+        # ANALYZER-DIAG (env-gated, LRSC_DEBUG): throttled SQ dump.  MOVED
+        # out of up_clear (@update_ff) to a legal @update_once context —
+        # @update_ff must be side-effect-free (R_FV08/R24/R32), and a print
+        # in the transition function is not translatable.  @update_ff runs
+        # before @update_once in the CL schedule, so this block observes the
+        # same freshly committed state_sq / _state_diag_cycle the old code
+        # printed, and the emitted text is byte-identical.
+        @update_once
+        def up_once_diag_sq_dump():
+            if os.environ.get("LRSC_DEBUG"):
+                if (s._state_diag_cycle % 500) == 0:
+                    _dump_parts = _DIAG_DUMP_PARTS
+                    _dump_n = 0
+                    for _i in range(s.cfg_sq_size):
+                        _e = s.state_sq[_i]
+                        if _e["valid"]:
+                            _nb = sum(
+                                1 for _b in _e["dependents"] if _b
+                            )
+                            _dump_parts[_dump_n] = (
+                                f"i{_i}:s{_e['seqnum']}:{_e['fsm']}"
+                                f"{'E' if _e['eff_addr_valid'] else 'e'}"
+                                f"{'D' if _e['data_valid'] else 'd'}"
+                                f"{'W' if _e['canWB'] else 'w'}"
+                                f"{'N' if _e['non_spec'] else ''}"
+                                f"{'B' if _e['dependents_broadcast'] else ''}"
+                                f"bv{_nb}"
+                                f"{'C' if _e['completed'] else ''}"
+                            )
+                            _dump_n += 1
+                    # Original emitted _parts[:12] (first 12 valid entries).
+                    _dump_lim = _dump_n if _dump_n < 12 else 12
+                    print(
+                        f"[SQ_DUMP] cyc={s._state_diag_cycle} "
+                        f"wb_it={s.state_storeWBIt[0]} "
+                        f"sh={s.state_store_head[0]} "
+                        f"stail={s.state_store_tail[0]} "
+                        f"toWB={s.state_storesToWB[0]} "
+                        f"inF={s.state_storeInFlight[0]} "
+                        f"{' '.join(_dump_parts[:_dump_lim])}",
+                        flush=True,
+                    )
+
+        s.up_once_diag_sq_dump = up_once_diag_sq_dump
 
         s.add_constraints(
             # ---- Staged per-writer buffer chain (R14b single-writer next) ----
@@ -2815,6 +2921,11 @@ class SQStoreCL(Component):
                 s.pending_store_complete_notify_seqnum = 0
                 # Revision 6: reset SC write-ack pending slot.
                 s.pending_sc_ack_sq_idx = -1
+                s.pending_sc_ack_wb_done_idx = -1
+                # ANALYZER-DIAG (env-gated) state slots.
+                s._state_diag_cycle = 0
+                s._next_diag_wb_wait_seq = None
+                s._next_diag_wb_wait_n = 0
                 # C3: reset TLBI stale re-translation pending state
                 s.pending_tlbi_inv = [False] * s.cfg_max_threads
                 s.pending_stale_scan = [False] * s.cfg_max_threads
@@ -2834,7 +2945,7 @@ class SQStoreCL(Component):
                 # ADR 0024 D5 (N1): reset ssid pending flag
                 s.pending_insert_ssid = 0
                 s.pending_insert_dest_phys_reg = 0  # rv64ua SC
-                s.pending_insert_amo_op = ""  # rv64ua
+                s.pending_insert_amo_op = ""  # rv64ua  # cl_check: allow=R33
                 # P1 class E: reset the new insert decode fields.
                 s.pending_insert_is_fence_store = False  # ADR 0029
                 s.pending_insert_predicted_producer_seq = 0
@@ -2868,7 +2979,10 @@ class SQStoreCL(Component):
                 s.pending_insert_processed = False
                 s.pending_set_phys_addr_processed = False
                 # P1 class J: reset the extended set_phys_addr fields.
-                s.pending_set_phys_addr_fault = FaultInfo()
+                # R_FV08/R32: fresh descriptor via a pure construct-local
+                # factory (a FaultInfo is stored by reference into the SQ
+                # entry downstream, so the reset must not share one object).
+                s.pending_set_phys_addr_fault = _make_fault_info()
                 s.pending_set_phys_addr_is_frag1 = False
                 s.pending_forward_processed = False
                 s.pending_insert_tail = 0
@@ -2901,38 +3015,21 @@ class SQStoreCL(Component):
                 s.pending_violation_push_pcs = [0] * (s.cfg_sq_size * 2)
                 s.pending_violation_push_tids = [0] * (s.cfg_sq_size * 2)
             else:
-                # ANALYZER-DIAG (env-gated): cycle counter for LRSC debug traces.
+                # ANALYZER-DIAG (env-gated): cycle counter for LRSC debug
+                # traces.  Written here (the sole @update_ff) so the prefix
+                # matches the write context (P6/R_VAR).
                 if os.environ.get("LRSC_DEBUG"):
-                    s._diag_cycle = getattr(s, "_diag_cycle", 0) + 1
+                    s._state_diag_cycle = s._state_diag_cycle + 1
                 s.state_sq = s.next_sq_G  # commit chain tail -> state_
-                # ANALYZER-DIAG (env-gated, LRSC_DEBUG): throttled SQ dump.
-                if os.environ.get("LRSC_DEBUG"):
-                    if (getattr(s, "_diag_cycle", 0) % 500) == 0:
-                        _parts = []
-                        for _i in range(s.cfg_sq_size):
-                            _e = s.state_sq[_i]
-                            if _e["valid"]:
-                                _nb = sum(1 for _b in _e["dependents"] if _b)
-                                _parts.append(
-                                    f"i{_i}:s{_e['seqnum']}:{_e['fsm']}"
-                                    f"{'E' if _e['eff_addr_valid'] else 'e'}"
-                                    f"{'D' if _e['data_valid'] else 'd'}"
-                                    f"{'W' if _e['canWB'] else 'w'}"
-                                    f"{'N' if _e['non_spec'] else ''}"
-                                    f"{'B' if _e['dependents_broadcast'] else ''}"
-                                    f"bv{_nb}"
-                                    f"{'C' if _e['completed'] else ''}"
-                                )
-                        print(
-                            f"[SQ_DUMP] cyc={s._diag_cycle} "
-                            f"wb_it={s.state_storeWBIt[0]} "
-                            f"sh={s.state_store_head[0]} "
-                            f"stail={s.state_store_tail[0]} "
-                            f"toWB={s.state_storesToWB[0]} "
-                            f"inF={s.state_storeInFlight[0]} "
-                            f"{' '.join(_parts[:12])}",
-                            flush=True,
-                        )
+                # P3 round-5 (G2a): apply the SC-ack wb_done release mark
+                # buffered by up_once_store_complete_notify.  Written AFTER
+                # the state_sq rebind so it lands on the committed chain tail
+                # (and on the dict object the parent's squash walk reads).
+                if s.pending_sc_ack_wb_done_idx >= 0:
+                    _sc_wb_idx = s.pending_sc_ack_wb_done_idx
+                    if _sc_wb_idx < s.cfg_sq_size:
+                        s.state_sq[_sc_wb_idx]["wb_done"] = True
+                    s.pending_sc_ack_wb_done_idx = -1
                 # C3: Apply stale markings collected by up_once_tlbi_stale_mark.
                 # By committing here, scan reads committed state (no U(mark)<U(scan)).
                 # R23: bounded for-loop over count, not 'for idx in list'.

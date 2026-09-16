@@ -1,6 +1,6 @@
 # ADR 0034: Squash Range Entry (SRE) for Lazy IQ Squash
 
-**Status:** Draft (design finalized through grill session)
+**Status:** Implemented (verified live 2026-09-16 by the `fv-sre-dup-audit` trace: SRE issue-time checks fire on all ISA runs; see ADR 0045 for the boundary of responsibility vs the ROB free-walk range ledger and the deferred consolidation). Original: Draft (design finalized through grill session)
 **Date:** 2026-07-29
 **Author:** Grill session with Kimi
 **Scope:** O3 Execute — IQ lazy squash detection, ROB squash state management

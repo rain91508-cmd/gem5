@@ -42,6 +42,16 @@ class PendingOpType(Enum):
     SQUASH_TO = auto()
 
 
+class VandPairTag(Enum):
+    """fv-strict R33: VAND-PAIR call-log tags as an Enum instead of bare string
+    literals.  `.value` is passed to StorageManager so the diag call-log content
+    is byte-identical to the previous "chkpt"/"hist" strings.  HIST is consumed
+    by bpred_unit_cl.py (its hist_buf SM), CHKPT by this file."""
+
+    CHKPT = "chkpt"
+    HIST = "hist"
+
+
 from .interfaces.bpu_cpred_ifc import (
     CPredLookupReq,
     CPredLookupResp,
@@ -139,7 +149,7 @@ class GshareCL(Component):
             cfg_max_squashes_per_cycle=2,
             cfg_max_write_entries_per_cycle=cfg_max_pending_updates,
 # VAND-PAIR-BEGIN
-            cfg_pair_tag="chkpt",
+            cfg_pair_tag=VandPairTag.CHKPT.value,
 # VAND-PAIR-END
         )
 
@@ -163,6 +173,9 @@ class GshareCL(Component):
         s.chkpt_squash_to = CallerIfcCL()
         s.chkpt_squash_to //= s.chkpt.squash_to
 
+        s.chkpt_clear = CallerIfcCL()
+        s.chkpt_clear //= s.chkpt.clear
+
         s.chkpt_release_head = CallerIfcCL()
         s.chkpt_release_head //= s.chkpt.release_head
 
@@ -181,16 +194,41 @@ class GshareCL(Component):
         s.chkpt_is_empty = CallerIfcCL(Type=None)
         s.chkpt_is_empty //= s.chkpt.is_empty
 
+        # ------------------------------------------------------------------
+        # fv-strict R34: P1 mechanism accessors moved INSIDE construct() as
+        # closures (were class-level methods).  Bodies byte-identical.  These
+        # three CalleeIfcCL ports below reference the closures; Python needs
+        # the defs to precede the port construction, so they live here right
+        # after the StorageManager forwarding ports.
+        # ------------------------------------------------------------------
+
+        def _counter_at(pc, inst_size, ghr):
+            """Read the 2-bit direction counter at (pc, inst_size, ghr) key."""
+            idx = s._compute_index_keyed(pc, inst_size, ghr)
+            return s._state_counters[idx]
+
+        def _chkpt_ghr_at(tid, bb_idx):
+            """Return the checkpoint GHR snapshot at bb_idx, or None if invalid."""
+            if 0 <= bb_idx < s.chkpt_depth():
+                _centry = s.chkpt_get_by_index(bb_idx)
+                if _centry is not None and _centry.valid:
+                    return _centry.ghr
+            return None
+
+        def _curr_ghr(tid):
+            """Current committed GHR for a thread (combinational read)."""
+            return s._state_ghr[tid]
+
         # P1 mechanism accessors (BPredUnitCL reads them for the BTB-install
         # gating decision): direction counter read + checkpoint GHR read.
         s.counter_at = CalleeIfcCL(
-            method=s._counter_at, rdy=lambda: True, Type=None
+            method=_counter_at, rdy=lambda: True, Type=None
         )
         s.chkpt_ghr_at = CalleeIfcCL(
-            method=s._chkpt_ghr_at, rdy=lambda: True, Type=None
+            method=_chkpt_ghr_at, rdy=lambda: True, Type=None
         )
         s.curr_ghr = CalleeIfcCL(
-            method=s._curr_ghr, rdy=lambda: True, Type=None
+            method=_curr_ghr, rdy=lambda: True, Type=None
         )
         # ADR-0023 point 4 (2026-09-10): allocate a checkpoint with an EXPLICIT
         # GHR.  Used by the resolve-time promotion so the promoted no-lookup
@@ -369,7 +407,12 @@ class GshareCL(Component):
                 )
 
                 if bb_idx < 0:
-                    s.chkpt.clear(tid)
+                    # fv-strict R19/R26: route the StorageManager clear through
+                    # a CallerIfcCL port (same idiom as chkpt_squash_to above).
+                    # The clear is still buffered SAME-CYCLE into the SM's
+                    # _pending_pc_* buffer (applied by the SM's @update_ff) —
+                    # no visibility shift.
+                    s.chkpt_clear(tid)
                 elif 0 <= bb_idx < s.chkpt_depth():
                     entry = s.chkpt_get_by_index(bb_idx)
 
@@ -570,23 +613,6 @@ class GshareCL(Component):
     def _compute_index_keyed(s, pc, inst_size, ghr):
         """Index keyed on the branch's last-2-byte address (ADR0018)."""
         return s._compute_index(s.last2byte_key(pc, inst_size), ghr)
-
-    def _counter_at(s, pc, inst_size, ghr):
-        """Read the 2-bit direction counter at (pc, inst_size, ghr) key."""
-        idx = s._compute_index_keyed(pc, inst_size, ghr)
-        return s._state_counters[idx]
-
-    def _chkpt_ghr_at(s, tid, bb_idx):
-        """Return the checkpoint GHR snapshot at bb_idx, or None if invalid."""
-        if 0 <= bb_idx < s.chkpt_depth():
-            _centry = s.chkpt_get_by_index(bb_idx)
-            if _centry is not None and _centry.valid:
-                return _centry.ghr
-        return None
-
-    def _curr_ghr(s, tid):
-        """Current committed GHR for a thread (combinational read)."""
-        return s._state_ghr[tid]
 
     # ------------------------------------------------------------------
     # @update_once implementations (write to _next_*)

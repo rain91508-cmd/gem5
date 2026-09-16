@@ -764,6 +764,16 @@ class DecodeCL(Component):
         def _make_dr_pop_resp(insts, count):
             return DecodeRenamePopResp(insts=insts, count=count)
 
+        # R32: local wrapper for the externally wired BAC CalleeIfcCL
+        # s._cfg_bac_get_last_valid_bb_idx (bound in frontend_cl.py).
+        # Undecorated construct-local helpers are not checked by R32
+        # (same idiom as write_back_cl._invoke_mispredict_handler).
+        # Returns None when unwired (standalone Decode block tests).
+        def _bac_last_valid_bb_idx(tid):
+            if s._cfg_bac_get_last_valid_bb_idx is None:
+                return None
+            return s._cfg_bac_get_last_valid_bb_idx(tid)
+
         # ===================================================================
         # CalleeIfcCL — incoming interfaces
         # ===================================================================
@@ -2033,14 +2043,12 @@ class DecodeCL(Component):
                             # a loop branch, the previous iteration's
                             # placeholder has the same PC — the corrective
                             # squash trains it, converging in ~2 iterations.
-                            if _bpu_req.dec_bpu_btb_miss and (
-                                s._cfg_bac_get_last_valid_bb_idx is not None
-                            ):
-                                dr_inst.dr_inst_bb_idx = (
-                                    s._cfg_bac_get_last_valid_bb_idx(
-                                        selected_tid
-                                    )
+                            if _bpu_req.dec_bpu_btb_miss:
+                                _last_bb = _bac_last_valid_bb_idx(
+                                    selected_tid
                                 )
+                                if _last_bb is not None:
+                                    dr_inst.dr_inst_bb_idx = _last_bb
                             _dr_push_tail(selected_tid, dr_inst)
                             decoded_insts[count] = dr_inst
                             decoded_valid[count] = True

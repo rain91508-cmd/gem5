@@ -134,6 +134,9 @@ class BimodalCL(Component):
         s.chkpt_squash_to = CallerIfcCL()
         s.chkpt_squash_to //= s.chkpt.squash_to
 
+        s.chkpt_clear = CallerIfcCL()
+        s.chkpt_clear //= s.chkpt.clear
+
         s.chkpt_depth = CallerIfcCL()
         s.chkpt_depth //= s.chkpt.depth
 
@@ -237,7 +240,12 @@ class BimodalCL(Component):
                 # truncate the WHOLE SM via clear(tid) (pending op, applied in
                 # the StorageManager @update_ff). NEVER a no-op.
                 if bb_idx < 0:
-                    s.chkpt.clear(req.cPred_squash_to_tid)
+                    # fv-strict R19/R26: route the StorageManager clear through
+                    # a CallerIfcCL port (same idiom as chkpt_squash_to above).
+                    # The clear is still buffered SAME-CYCLE into the SM's
+                    # _pending_pc_* buffer (applied by the SM's @update_ff) —
+                    # no visibility shift.
+                    s.chkpt_clear(req.cPred_squash_to_tid)
                 elif 0 <= bb_idx < s.chkpt_depth():
                     s.chkpt_squash_to(req.cPred_squash_to_tid, bb_idx)
                 assert s._pending_squash_to_count < len(

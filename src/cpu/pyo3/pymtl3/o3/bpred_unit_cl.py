@@ -12,7 +12,10 @@ from pymtl3 import *
 
 from .bimodal_cl import BimodalCL
 from .btb_cl import BTBCL
-from .gshare_cl import GshareCL
+from .gshare_cl import (
+    GshareCL,
+    VandPairTag,
+)
 from .indirect_pred_cl import SimpleIndirectPredictorCL
 from .interfaces.bpu_btb_ifc import (
     BTBAccessReq,
@@ -513,11 +516,22 @@ class BPredUnitCL(Component):
             cfg_entry_factory=_make_hist_entry,
             cfg_max_allocs_per_cycle=max(cfg_num_threads * 2, 2),
             # VAND-PAIR-BEGIN
-            cfg_pair_tag="hist",
+            # fv-strict R33: pair tag as an Enum value (runtime string is
+            # byte-identical to the previous "hist" literal; consumed only by
+            # the env-gated PYO3_VAND_PAIR diag call log).
+            cfg_pair_tag=VandPairTag.HIST.value,
             # VAND-PAIR-END
         )
 
         s._cfg_INVALID = StorageManager.INVALID
+
+        # fv-strict R32 @648-684: construct-local factory for BPUSquashResp
+        # (same idiom as _make_drain_resp below).  Field values identical.
+        def _make_squash_resp(valid, bb_idx=-1):
+            return BPUSquashResp(
+                bpu_squash_resp_valid=valid,
+                bpu_squash_resp_bb_idx=bb_idx,
+            )
 
         # --- Buffered operations (fixed per-thread slots, written by CalleeIfcCL) ---
         s._pending_update_req = [None] * s.cfg_num_threads
@@ -552,6 +566,19 @@ class BPredUnitCL(Component):
         # Used to REUSE a placeholder for the same branch PC so wrong-path
         # re-fetches of a btb_miss branch do not leak a fresh placeholder
         # each time (bpred arc 2026-08-16).
+        # fv-strict R15 @2406 (plan-set 2026-09-15 fv-bpred): the WRITE of this
+        # value lives in @update_once (_do_squash -> _do_placeholder_alloc) and
+        # the READ lives in a CalleeIfcCL (_buffer_squash, same-cycle REUSE
+        # check).  Moving the write into @update_ff would shift visibility by a
+        # cycle, so this uses the merged fv-ptf working-copy precedent
+        # (per_thread_fetch_cl.py `_pending_next_*`/`_state_*`): the working
+        # copy `s._next_last_placeholder_bb_idx` carries the value with exactly
+        # today's timeline (written by the same @update_once site, read by the
+        # same callee site); @update_ff commits it to the persistent anchor
+        # `s._state_last_placeholder_bb_idx` every cycle (the anchor is the
+        # R15-legal registered state; no reader observes it mid-cycle today, so
+        # zero behavior change).
+        s._next_last_placeholder_bb_idx = [s._cfg_INVALID] * s.cfg_num_threads
         s._state_last_placeholder_bb_idx = [s._cfg_INVALID] * s.cfg_num_threads
 
         # --- Update walk FSM state (committed by @update_ff) ---
@@ -636,7 +663,8 @@ class BPredUnitCL(Component):
                 # every wrong-path re-fetch (and every loop iteration until
                 # the BTB trains); without reuse each re-decode leaks a fresh
                 # placeholder that the squash path may not free.
-                last_idx = s._state_last_placeholder_bb_idx[tid]
+                # fv-strict R15 working-copy read: same value, same cycle.
+                last_idx = s._next_last_placeholder_bb_idx[tid]
                 if 0 <= last_idx < s.cfg_max_hist_depth:
                     _lentry = s.hist_get_by_index(last_idx)
                     if (
@@ -645,10 +673,7 @@ class BPredUnitCL(Component):
                         and _lentry["pc"] == msg.bpu_squash_pc
                     ):
                         s._pending_squash_prealloc_bb_idx[tid] = last_idx
-                        return BPUSquashResp(
-                            bpu_squash_resp_valid=True,
-                            bpu_squash_resp_bb_idx=last_idx,
-                        )
+                        return _make_squash_resp(True, last_idx)
                 # Validate the anchor: it must be a VALID hist_buf entry that
                 # is still in the thread list.  A stale anchor (an already-
                 # released placeholder, or the FTQ's 0/-1 default for a
@@ -671,17 +696,14 @@ class BPredUnitCL(Component):
                 try:
                     new_idx = s.hist_insert_after(tid, anchor, None)
                     s._pending_squash_prealloc_bb_idx[tid] = new_idx
-                    return BPUSquashResp(
-                        bpu_squash_resp_valid=True,
-                        bpu_squash_resp_bb_idx=new_idx,
-                    )
+                    return _make_squash_resp(True, new_idx)
                 except (RuntimeError, AssertionError):
                     # StorageManager full — BAC retries (§3.8)
-                    return BPUSquashResp(bpu_squash_resp_valid=False)
+                    return _make_squash_resp(False)
 
             # Type=0/1 always succeed same-cycle; the response bb_idx is not
             # consumed by the caller (only type=2 reads the response).
-            return BPUSquashResp(bpu_squash_resp_valid=True)
+            return _make_squash_resp(True)
 
         def _buffer_drain_complete(msg):
             # msg intentionally unused: drain_complete is a signal-only interface
@@ -740,7 +762,12 @@ class BPredUnitCL(Component):
         s.update_req = CalleeIfcCL(
             method=_buffer_update, rdy=_update_rdy, Type=None
         )
-        s.squash_req = CalleeIfcCL(
+        # R20 waived per user decision 2026-09-16 (plan-set P4a): _squash_rdy
+        # already checks per-thread slot occupancy (_pending_squash_valid);
+        # _pending_squash_prealloc_bb_idx is written ONLY on that same guarded
+        # slot (per-tid scratch of a reserved insert), so it cannot silently
+        # overflow.  Covers both R20 sites on this declaration.
+        s.squash_req = CalleeIfcCL(  # cl_check: allow=R20
             method=_buffer_squash, rdy=_squash_rdy, Type=BPUSquashResp
         )
         s.drain_complete_req = CalleeIfcCL(
@@ -768,6 +795,10 @@ class BPredUnitCL(Component):
 
         s.ras_checkpoint_empty_req = CallerIfcCL(Type=None)
         s.ras_checkpoint_empty_req //= s.ras.checkpoint_empty_req
+
+        # fv-strict R26 @1468: checkpoint-list head read port.
+        s.ras_checkpoint_head_req = CallerIfcCL(Type=None)
+        s.ras_checkpoint_head_req //= s.ras.checkpoint_head_req
 
         s.cpred_lookup_req = CallerIfcCL(Type=CPredLookupReq)
         s.cpred_lookup_req //= s.cpred.lookup_req
@@ -822,6 +853,10 @@ class BPredUnitCL(Component):
 
         s.ipred_checkpoint_empty_req = CallerIfcCL(Type=None)
         s.ipred_checkpoint_empty_req //= s.ipred.checkpoint_empty_req
+
+        # fv-strict R26 @1471: checkpoint-list head read port.
+        s.ipred_checkpoint_head_req = CallerIfcCL(Type=None)
+        s.ipred_checkpoint_head_req //= s.ipred.checkpoint_head_req
 
         s.hist_is_full = CallerIfcCL(Type=None)
         s.hist_is_full //= s.hist_buf.is_full
@@ -889,6 +924,9 @@ class BPredUnitCL(Component):
                     s._cfg_INVALID
                 ] * s.cfg_num_threads
                 s._pending_vfx_pend = [0] * s.cfg_num_threads
+                s._next_last_placeholder_bb_idx = [
+                    s._cfg_INVALID
+                ] * s.cfg_num_threads
                 s._state_last_placeholder_bb_idx = [
                     s._cfg_INVALID
                 ] * s.cfg_num_threads
@@ -933,6 +971,13 @@ class BPredUnitCL(Component):
                 s._next_pipe_resp = _bpu_empty_resp()
                 s._pending_pipe_stage1 = None
             else:
+                # fv-strict R15 @2406: commit the last-placeholder working copy
+                # to its registered anchor (mirror; see the declaration).
+                for tid in range(s.cfg_num_threads):
+                    s._state_last_placeholder_bb_idx[tid] = (
+                        s._next_last_placeholder_bb_idx[tid]
+                    )
+
                 # Commit next-state pipeline registers
                 s._state_reg_pipe_occupied = s._pending_pipe_occupied
                 s._state_reg_pipe_stage1 = s._pending_pipe_stage1
@@ -1463,12 +1508,16 @@ class BPredUnitCL(Component):
         # several entries may share one recorded idx; that checkpoint row stays
         # OWNED by its newest allocating branch, and a bulk squash_to reads the
         # anchor's recorded idxs to truncate each checkpoint list in O(1).
+        # fv-strict R26: read the checkpoint-list head through CallerIfcCL
+        # ports (s.ras.ckpt_head / s.ipred.ckpt_head were direct sub-component
+        # calls).  The port lands on the identical SM `head` callee, so the
+        # value and the same-cycle visibility are unchanged.
         _ras_cur = -1
         if s.ras_checkpoint_empty_req(tid) is False:
-            _ras_cur = s.ras.ckpt_head(tid)
+            _ras_cur = s.ras_checkpoint_head_req(tid)
         _ind_cur = -1
         if s.cfg_ipred_enabled and s.ipred_checkpoint_empty_req(tid) is False:
-            _ind_cur = s.ipred.ckpt_head(tid)
+            _ind_cur = s.ipred_checkpoint_head_req(tid)
 
         # ADR-0023 point 1/3 (2026-09-10): per-BB hist-row ownership.
         # A predicted branch E at detect ENDS the current BB, creates a NEW
@@ -2402,8 +2451,10 @@ class BPredUnitCL(Component):
             # Pre-allocated by _buffer_squash — fill the entry (no second insert).
             s.hist_write_entry(prealloc_idx, placeholder_data)
             # Record as the last placeholder for this thread (persistent, so a
-            # later re-decode of the same branch PC reuses it).
-            s._state_last_placeholder_bb_idx[tid] = prealloc_idx
+            # later re-decode of the same branch PC reuses it).  fv-strict R15:
+            # write the @update_once-owned working copy; @update_ff commits it
+            # to the _state_ anchor (see the declaration comment).
+            s._next_last_placeholder_bb_idx[tid] = prealloc_idx
         else:
             # Fallback: not pre-allocated (e.g. the StorageManager was full at
             # _buffer_squash time and the BAC is retrying, or a caller bypassed

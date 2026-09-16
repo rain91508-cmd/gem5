@@ -26,10 +26,14 @@ State Invariants:
     (current-cycle callee write).
   - _resp is a per-cycle temporary; stale between ticks
   - _current_ftq_* are per-cycle temporaries; stale between ticks
-  - I-cache linked buffer uses _next_icache_buf_* (combinational working
-    copy) / _state_icache_buf_* (registered): @update_ff commits
-    _next_* -> _state_* and re-seeds _next_* = copy(_state_*) each cycle
-    (plan-set 2026-09-03; the former in-place "known violation" is fixed)
+  - I-cache linked buffer uses _pending_next_icache_buf_* (combinational
+    working copy, written by CalleeIfcCL methods only) / _state_icache_buf_*
+    (registered, written by @update_ff only): @update_ff commits
+    _pending_next_* -> _state_* at each clock edge.  The working copy carries
+    forward across cycles; the former per-cycle re-seed
+    (_next_* = copy(_state_*) right after the commit) was a redundant
+    round-trip of the commit and was removed in the fv-strict rename
+    (plan-set 2026-09-03 -> 2026-09-15); behavior is unchanged.
 """
 
 import os
@@ -219,11 +223,12 @@ class PerThreadFetchCL(Component):
         to guarantee the Squashing transient persists through at least
         one @update_ff commit
       - I-cache linked buffer uses fixed-size arrays with free list,
-        double-buffered: _next_icache_buf_* is the combinational working
-        copy (all mutators/readers), _state_icache_buf_* is the registered
-        persistence anchor; @update_ff commits _next_* -> _state_* and
-        re-seeds _next_* from _state_* each cycle
-        (plan-set 2026-09-03, re-seed design)
+        double-buffered: _pending_next_icache_buf_* is the combinational
+        working copy (all mutators/readers; callee-method-owned, carries
+        forward across cycles), _state_icache_buf_* is the registered
+        persistence anchor; @update_ff commits _pending_next_* -> _state_*
+        each cycle (plan-set 2026-09-03 re-seed design, collapsed to a
+        single commit in the fv-strict rename of 2026-09-15)
       - _fetch_queue uses a fixed-size ring buffer with head/tail/count
         (no dynamic list growth) for CL -> RTL readiness.
     """
@@ -267,32 +272,32 @@ class PerThreadFetchCL(Component):
         # construct body itself).
         s._cfg_num_icache_buf_slots = cfg_max_outstanding + 1
         s._cfg_num_icache_entries = cfg_max_outstanding
-        s._next_icache_buf_vaddr = [0] * s._cfg_num_icache_buf_slots
-        s._next_icache_buf_data = [0] * s._cfg_num_icache_buf_slots
-        s._next_icache_buf_fault = [0] * s._cfg_num_icache_buf_slots
-        s._next_icache_buf_fault_addr = [0] * s._cfg_num_icache_buf_slots
-        s._next_icache_buf_state = [0] * s._cfg_num_icache_buf_slots
-        s._next_icache_buf_next = [
+        s._pending_next_icache_buf_vaddr = [0] * s._cfg_num_icache_buf_slots
+        s._pending_next_icache_buf_data = [0] * s._cfg_num_icache_buf_slots
+        s._pending_next_icache_buf_fault = [0] * s._cfg_num_icache_buf_slots
+        s._pending_next_icache_buf_fault_addr = [0] * s._cfg_num_icache_buf_slots
+        s._pending_next_icache_buf_state = [0] * s._cfg_num_icache_buf_slots
+        s._pending_next_icache_buf_next = [
             0
         ] * s._cfg_num_icache_buf_slots  # next pointer (0 = end)
-        s._next_icache_buf_txn_id = [
+        s._pending_next_icache_buf_txn_id = [
             0
         ] * s._cfg_num_icache_buf_slots  # txn_id stored at each entry
-        s._next_icache_buf_head = 0  # head index (0 = empty)
-        s._next_icache_buf_tail = 0  # tail index (0 = empty)
-        s._next_icache_buf_count = 0  # number of entries
-        s._next_icache_free_list_head = 1  # head of free list (0 = empty)
+        s._pending_next_icache_buf_head = 0  # head index (0 = empty)
+        s._pending_next_icache_buf_tail = 0  # tail index (0 = empty)
+        s._pending_next_icache_buf_count = 0  # number of entries
+        s._pending_next_icache_free_list_head = 1  # head of free list (0 = empty)
         # R_FV12: build chain with explicit literals (avoid list(range()) and
         # const_func helper whose range() bound would violate R_FV02).
         # Inline construct loop is not checked by R_FV02.
-        s._next_icache_free_list_next = [0] * s._cfg_num_icache_buf_slots
+        s._pending_next_icache_free_list_next = [0] * s._cfg_num_icache_buf_slots
         for _i in range(1, s._cfg_num_icache_entries):
-            s._next_icache_free_list_next[_i] = _i + 1
-        s._next_next_txn_id = 0  # Global txn_id counter
+            s._pending_next_icache_free_list_next[_i] = _i + 1
+        s._pending_next_next_txn_id = 0  # Global txn_id counter
         # Registered state for the I-cache linked buffer (plan-set
-        # 2026-09-03, re-seed design): written ONLY in @update_ff
-        # (reset + commit); the persistence anchor for _next_* above.
-        # Separate list objects (no aliasing with _next_*).
+        # 2026-09-03): written ONLY in @update_ff (reset + commit); the
+        # persistence anchor for the _pending_next_* working copy above.
+        # Separate list objects (no aliasing with _pending_next_*).
         s._state_icache_buf_vaddr = [0] * s._cfg_num_icache_buf_slots
         s._state_icache_buf_data = [0] * s._cfg_num_icache_buf_slots
         s._state_icache_buf_fault = [0] * s._cfg_num_icache_buf_slots
@@ -308,7 +313,7 @@ class PerThreadFetchCL(Component):
         s._state_icache_buf_tail = 0  # tail index (0 = empty)
         s._state_icache_buf_count = 0  # number of entries
         s._state_icache_free_list_head = 1  # head of free list (0 = empty)
-        # R_FV12: same inline chain build as the _next_* copy above.
+        # R_FV12: same inline chain build as the _pending_next_* copy above.
         s._state_icache_free_list_next = [0] * s._cfg_num_icache_buf_slots
         for _i in range(1, s._cfg_num_icache_entries):
             s._state_icache_free_list_next[_i] = _i + 1
@@ -328,7 +333,7 @@ class PerThreadFetchCL(Component):
         # is released EXACTLY once.  Set by the redirect, expires after one
         # cycle (cleared at the top of _fetch), so a dropped pop retries.
         s._state_pop_owner_ft = -1
-        s._next_pop_owner_ft = -1
+        s._pending_next_pop_owner_ft = -1
         s._state_fetch_offset = 0
         s._state_fetch_buf = [0, 0]  # Double-buffered cache line data
         s._state_fetch_buf_pc = [0, 0]  # Aligned PC of each buffer
@@ -421,7 +426,7 @@ class PerThreadFetchCL(Component):
                 s._state_status = FetchStatus.Idle  # matches construct
                 s._state_pc = s._cfg_initial_pc
                 s._state_pop_owner_ft = -1
-                s._next_pop_owner_ft = -1
+                s._pending_next_pop_owner_ft = -1
                 s._state_fetch_offset = 0
                 s._state_fetch_buf = [0, 0]
                 s._state_fetch_buf_pc = [0, 0]
@@ -455,6 +460,8 @@ class PerThreadFetchCL(Component):
                 s._pending_fetch_buf = [0, 0]
                 s._pending_fetch_buf_pc = [0, 0]
                 s._pending_fetch_buf_valid = [False, False]
+                s._pending_fetch_buf_fault = [0, 0]
+                s._pending_fetch_buf_fault_addr = [0, 0]
                 s._pending_fetch_buf_active = 0
                 s._pending_fetch_buf_merge = 0
                 s._pending_fetch_buf_merge_valid = False
@@ -480,30 +487,33 @@ class PerThreadFetchCL(Component):
                 # Reset I-cache linked buffer. R17: reset value must exactly
                 # match construct initializer (whole-array assignment).
                 # R_FV12: [val] * cfg_N is a valid const initializer.
-                s._next_icache_buf_vaddr = [0] * s._cfg_num_icache_buf_slots
-                s._next_icache_buf_data = [0] * s._cfg_num_icache_buf_slots
-                s._next_icache_buf_fault = [0] * s._cfg_num_icache_buf_slots
-                s._next_icache_buf_state = [0] * s._cfg_num_icache_buf_slots
-                s._next_icache_buf_next = [0] * s._cfg_num_icache_buf_slots
-                s._next_icache_buf_txn_id = [0] * s._cfg_num_icache_buf_slots
-                s._next_icache_buf_head = 0
-                s._next_icache_buf_tail = 0
-                s._next_icache_buf_count = 0
-                s._next_icache_free_list_head = 1
+                s._pending_next_icache_buf_vaddr = [0] * s._cfg_num_icache_buf_slots
+                s._pending_next_icache_buf_data = [0] * s._cfg_num_icache_buf_slots
+                s._pending_next_icache_buf_fault = [0] * s._cfg_num_icache_buf_slots
+                s._pending_next_icache_buf_fault_addr = [
+                    0
+                ] * s._cfg_num_icache_buf_slots
+                s._pending_next_icache_buf_state = [0] * s._cfg_num_icache_buf_slots
+                s._pending_next_icache_buf_next = [0] * s._cfg_num_icache_buf_slots
+                s._pending_next_icache_buf_txn_id = [0] * s._cfg_num_icache_buf_slots
+                s._pending_next_icache_buf_head = 0
+                s._pending_next_icache_buf_tail = 0
+                s._pending_next_icache_buf_count = 0
+                s._pending_next_icache_free_list_head = 1
                 # R17: match construct initializer (same inline chain build).
                 # R_FV02: range bound s._cfg_num_icache_entries is a valid
                 # compile-time constant (cfg_ variable).
-                s._next_icache_free_list_next = [
+                s._pending_next_icache_free_list_next = [
                     0
                 ] * s._cfg_num_icache_buf_slots
                 for _i in range(1, s._cfg_num_icache_entries):
-                    s._next_icache_free_list_next[_i] = _i + 1
-                s._next_next_txn_id = 0
+                    s._pending_next_icache_free_list_next[_i] = _i + 1
+                s._pending_next_next_txn_id = 0
 
                 # Reset the registered I-cache linked-buffer state to the
-                # same initial values (plan-set 2026-09-03 re-seed design:
-                # @update_ff owns BOTH copies; combinational code owns
-                # only _next_*).  R17: every state var gets a reset.
+                # same initial values (@update_ff owns the registered
+                # _state_* copy; combinational code owns only
+                # _pending_next_*).  R17: every state var gets a reset.
                 s._state_icache_buf_vaddr = [0] * s._cfg_num_icache_buf_slots
                 s._state_icache_buf_data = [0] * s._cfg_num_icache_buf_slots
                 s._state_icache_buf_fault = [0] * s._cfg_num_icache_buf_slots
@@ -535,13 +545,13 @@ class PerThreadFetchCL(Component):
                 # Commit: copy _next_* to _*
                 s._state_status = s._pending_status
                 s._state_pc = s._pending_pc
-                s._state_pop_owner_ft = s._next_pop_owner_ft
+                s._state_pop_owner_ft = s._pending_next_pop_owner_ft
                 # Single-owner FT pop: the ownership window is exactly ONE
                 # committed cycle regardless of whether _fetch runs (the
                 # redirect parks the thread in FtqWait, where _fetch is not
                 # called — an expiry placed in _fetch would never fire and the
                 # stale-head pop would be suppressed forever -> livelock).
-                s._next_pop_owner_ft = -1
+                s._pending_next_pop_owner_ft = -1
                 s._state_fetch_offset = s._pending_fetch_offset
                 s._state_fetch_buf = list(s._pending_fetch_buf)
                 s._state_fetch_buf_pc = list(s._pending_fetch_buf_pc)
@@ -572,49 +582,28 @@ class PerThreadFetchCL(Component):
                 s._state_fetch_queue_tail = s._pending_fetch_queue_tail
                 s._state_fetch_queue_count = s._pending_fetch_queue_count
 
-                # Commit I-cache linked buffer: _next_* -> _state_*
-                # (plan-set 2026-09-03, re-seed design, grill option ii).
-                s._state_icache_buf_vaddr = list(s._next_icache_buf_vaddr)
-                s._state_icache_buf_data = list(s._next_icache_buf_data)
-                s._state_icache_buf_fault = list(s._next_icache_buf_fault)
+                # Commit I-cache linked buffer: _pending_next_* -> _state_*.
+                # The working copy carries forward; the former per-cycle
+                # re-seed _next_* = copy(_state_*) immediately after this
+                # commit was a redundant round-trip (_state_* had just been
+                # set from _pending_next_*), removed in the fv-strict rename.
+                s._state_icache_buf_vaddr = list(s._pending_next_icache_buf_vaddr)
+                s._state_icache_buf_data = list(s._pending_next_icache_buf_data)
+                s._state_icache_buf_fault = list(s._pending_next_icache_buf_fault)
                 s._state_icache_buf_fault_addr = list(
-                    s._next_icache_buf_fault_addr
+                    s._pending_next_icache_buf_fault_addr
                 )
-                s._state_icache_buf_state = list(s._next_icache_buf_state)
-                s._state_icache_buf_next = list(s._next_icache_buf_next)
-                s._state_icache_buf_txn_id = list(s._next_icache_buf_txn_id)
-                s._state_icache_buf_head = s._next_icache_buf_head
-                s._state_icache_buf_tail = s._next_icache_buf_tail
-                s._state_icache_buf_count = s._next_icache_buf_count
-                s._state_icache_free_list_head = s._next_icache_free_list_head
+                s._state_icache_buf_state = list(s._pending_next_icache_buf_state)
+                s._state_icache_buf_next = list(s._pending_next_icache_buf_next)
+                s._state_icache_buf_txn_id = list(s._pending_next_icache_buf_txn_id)
+                s._state_icache_buf_head = s._pending_next_icache_buf_head
+                s._state_icache_buf_tail = s._pending_next_icache_buf_tail
+                s._state_icache_buf_count = s._pending_next_icache_buf_count
+                s._state_icache_free_list_head = s._pending_next_icache_free_list_head
                 s._state_icache_free_list_next = list(
-                    s._next_icache_free_list_next
+                    s._pending_next_icache_free_list_next
                 )
-                s._state_next_txn_id = s._next_next_txn_id
-
-                # Re-seed the combinational working copy from the
-                # committed anchor: at the start of each cycle _next_*
-                # equals the committed queue, so all combinational
-                # mutators/readers keep same-cycle visibility while
-                # _state_* is the only persistence site (CL discipline:
-                # registered state is written only in @update_ff).
-                s._next_icache_buf_vaddr = list(s._state_icache_buf_vaddr)
-                s._next_icache_buf_data = list(s._state_icache_buf_data)
-                s._next_icache_buf_fault = list(s._state_icache_buf_fault)
-                s._next_icache_buf_fault_addr = list(
-                    s._state_icache_buf_fault_addr
-                )
-                s._next_icache_buf_state = list(s._state_icache_buf_state)
-                s._next_icache_buf_next = list(s._state_icache_buf_next)
-                s._next_icache_buf_txn_id = list(s._state_icache_buf_txn_id)
-                s._next_icache_buf_head = s._state_icache_buf_head
-                s._next_icache_buf_tail = s._state_icache_buf_tail
-                s._next_icache_buf_count = s._state_icache_buf_count
-                s._next_icache_free_list_head = s._state_icache_free_list_head
-                s._next_icache_free_list_next = list(
-                    s._state_icache_free_list_next
-                )
-                s._next_next_txn_id = s._state_next_txn_id
+                s._state_next_txn_id = s._pending_next_next_txn_id
 
         s.up_per_thread_fetch = up_per_thread_fetch
 
@@ -707,9 +696,11 @@ class PerThreadFetchCL(Component):
           Phase 2: If Running or IcacheAccessComplete, call _fetch
           Phase 3: Return PerThreadFetchTickResp with all state changes
 
-        Note: _next_* is NOT reinitialised from _* here.  After @update_ff
-        commits _next_* to _*, both have the same values.  Methods that
-        run before tick() (e.g. do_squash) write to _next_* directly.
+        Note: the _pending_next_* icache working copy is NOT reinitialised
+        here.  @update_ff commits it to _state_* at each clock edge and the
+        working copy carries forward, so methods that run before tick()
+        (e.g. do_squash) keep writing it directly with same-cycle
+        visibility.
 
         Args:
             tick_req: PerThreadFetchTickReq with external signals only.
@@ -1360,7 +1351,7 @@ class PerThreadFetchCL(Component):
                         s._pending_pc = s._pending_ftq_pred_target
                         s._pending_redirected = True
                         # Single-owner FT pop (merge-path site).
-                        s._next_pop_owner_ft = s._pending_ftq_end_pc
+                        s._pending_next_pop_owner_ft = s._pending_ftq_end_pc
                         s._pending_resp.pt_ftq_pop_req = True
                         s._pending_resp.pt_ftq_clear_head_history = True
                         s._pending_status = FetchStatus.FtqWait
@@ -1434,7 +1425,7 @@ class PerThreadFetchCL(Component):
                 s._pending_pc = s._pending_ftq_pred_target
                 s._pending_redirected = True
                 # Single-owner FT pop: this redirect owns the pop for this FT.
-                s._next_pop_owner_ft = s._pending_ftq_end_pc
+                s._pending_next_pop_owner_ft = s._pending_ftq_end_pc
                 s._pending_resp.pt_ftq_pop_req = True
                 s._pending_resp.pt_ftq_clear_head_history = True
                 s._pending_status = FetchStatus.FtqWait
@@ -1590,7 +1581,7 @@ class PerThreadFetchCL(Component):
         # fetchBuf, must NOT create a fault DynInst, and must NOT
         # transition the new chain.  The entry frees on its response and
         # the draining chain advances independently of the new head.
-        if s._next_icache_buf_state[idx] == _ICacheBufState.Discarded:
+        if s._pending_next_icache_buf_state[idx] == _ICacheBufState.Discarded:
             s._icache_free_entry(idx)
             return
 
@@ -1609,7 +1600,7 @@ class PerThreadFetchCL(Component):
             # tail 0x5000), NOT the fetch PC — the trap handler must map THE
             # page containing this line.  Fall back to _pending_pc only when
             # the entry has no vaddr (defensive).
-            _fault_addr = s._next_icache_buf_vaddr[idx] or s._pending_pc
+            _fault_addr = s._pending_next_icache_buf_vaddr[idx] or s._pending_pc
 
         if resp_fault != 0:
             # ADR0018 (line-attributed fetch fault): the fault belongs to the
@@ -1621,7 +1612,7 @@ class PerThreadFetchCL(Component):
             # previous line that straddles into it).  This stops a speculative
             # peek over-fetch past the end of loaded code from faulting the
             # CURRENT (valid) instruction.
-            s._next_icache_buf_fault_addr[idx] = _fault_addr
+            s._pending_next_icache_buf_fault_addr[idx] = _fault_addr
             s._icache_buf_write_response(idx, 0, resp_fault)
             return
 
@@ -1647,7 +1638,7 @@ class PerThreadFetchCL(Component):
             # mislabel a prefetched next line as the current line, making
             # _prepare_merge() unable to find the spanning line.
             s._pending_fetch_buf_pc[shadow] = s._cache_line_alignPC(
-                s._next_icache_buf_vaddr[idx]
+                s._pending_next_icache_buf_vaddr[idx]
             )
             s._pending_fetch_buf_valid[shadow] = True
 
@@ -1746,7 +1737,7 @@ class PerThreadFetchCL(Component):
                 and s._pending_fetch_buf_pc[_bi] == peek_line
             ):
                 return
-        if s._next_icache_buf_count >= s._cfg_num_icache_entries - 1:
+        if s._pending_next_icache_buf_count >= s._cfg_num_icache_entries - 1:
             return
         txn_id = s._icache_buf_allocate(peek_line)
         if txn_id != 0:
@@ -2113,8 +2104,8 @@ class PerThreadFetchCL(Component):
         # Bounded by num_icache_entries (small constant, ≤ max_outstanding)
         for idx in range(1, s._cfg_num_icache_entries + 1):
             if (
-                s._next_icache_buf_state[idx] != _ICacheBufState.Free
-                and s._next_icache_buf_txn_id[idx] == txn_id
+                s._pending_next_icache_buf_state[idx] != _ICacheBufState.Free
+                and s._pending_next_icache_buf_txn_id[idx] == txn_id
             ):
                 return idx
         return 0
@@ -2130,36 +2121,36 @@ class PerThreadFetchCL(Component):
         Returns:
             txn_id: Transaction ID for the allocated entry.
         """
-        if s._next_icache_free_list_head == 0:
+        if s._pending_next_icache_free_list_head == 0:
             return 0  # No free entries
 
-        idx = s._next_icache_free_list_head
-        s._next_icache_free_list_head = s._next_icache_free_list_next[idx]
+        idx = s._pending_next_icache_free_list_head
+        s._pending_next_icache_free_list_head = s._pending_next_icache_free_list_next[idx]
 
         # Initialize entry
-        s._next_icache_buf_state[idx] = _ICacheBufState.Allocated
-        s._next_icache_buf_vaddr[idx] = vaddr
-        s._next_icache_buf_data[idx] = 0
-        s._next_icache_buf_fault[idx] = 0
-        s._next_icache_buf_fault_addr[idx] = 0
+        s._pending_next_icache_buf_state[idx] = _ICacheBufState.Allocated
+        s._pending_next_icache_buf_vaddr[idx] = vaddr
+        s._pending_next_icache_buf_data[idx] = 0
+        s._pending_next_icache_buf_fault[idx] = 0
+        s._pending_next_icache_buf_fault_addr[idx] = 0
         # Plan-set 2026-08-28 (v3, kept): the allocated transaction-buffer
         # index IS the txn_id (user-directed index-as-txn_id).  Unique by
         # construction (the index is the entry); no monotonic counter, no
         # squash-reset concerns.  The testbench echoes req.icache_req_txn_id
         # back on the response, so responses match the exact entry.
-        s._next_icache_buf_txn_id[idx] = idx
-        s._next_icache_buf_next[idx] = 0  # No next entry
+        s._pending_next_icache_buf_txn_id[idx] = idx
+        s._pending_next_icache_buf_next[idx] = 0  # No next entry
 
         txn_id = idx
 
         # Update per-thread linked list
-        if s._next_icache_buf_count == 0:
-            s._next_icache_buf_head = idx
-            s._next_icache_buf_tail = idx
+        if s._pending_next_icache_buf_count == 0:
+            s._pending_next_icache_buf_head = idx
+            s._pending_next_icache_buf_tail = idx
         else:
-            s._next_icache_buf_next[s._next_icache_buf_tail] = idx
-            s._next_icache_buf_tail = idx
-        s._next_icache_buf_count += 1
+            s._pending_next_icache_buf_next[s._pending_next_icache_buf_tail] = idx
+            s._pending_next_icache_buf_tail = idx
+        s._pending_next_icache_buf_count += 1
 
         return txn_id
 
@@ -2176,16 +2167,16 @@ class PerThreadFetchCL(Component):
         """
         if idx == 0 or idx > s._cfg_num_icache_entries:
             return
-        if s._next_icache_buf_state[idx] == _ICacheBufState.Discarded:
+        if s._pending_next_icache_buf_state[idx] == _ICacheBufState.Discarded:
             # Entry was squashed; free it
             s._icache_free_entry(idx)
             return
-        s._next_icache_buf_data[idx] = data if data is not None else 0
-        s._next_icache_buf_fault[idx] = fault
-        s._next_icache_buf_state[idx] = _ICacheBufState.DataValid
+        s._pending_next_icache_buf_data[idx] = data if data is not None else 0
+        s._pending_next_icache_buf_fault[idx] = fault
+        s._pending_next_icache_buf_state[idx] = _ICacheBufState.DataValid
 
         # If this is the head entry, bypass to shadow fetchBuf
-        if s._next_icache_buf_head == idx:
+        if s._pending_next_icache_buf_head == idx:
             s._icache_buf_pop_head()
 
     def _icache_buf_pop_head(s):
@@ -2193,12 +2184,12 @@ class PerThreadFetchCL(Component):
 
         Writes data to shadow fetch buffer (via _next_* only).
         """
-        if s._next_icache_buf_count == 0:
+        if s._pending_next_icache_buf_count == 0:
             return
-        head_idx = s._next_icache_buf_head
+        head_idx = s._pending_next_icache_buf_head
         if head_idx == 0:
             return
-        if s._next_icache_buf_state[head_idx] != _ICacheBufState.DataValid:
+        if s._pending_next_icache_buf_state[head_idx] != _ICacheBufState.DataValid:
             return
 
         # Write to shadow fetch buffer (next-state only).  The DataValid
@@ -2207,23 +2198,23 @@ class PerThreadFetchCL(Component):
         # delivered (e.g. a zero-filled page), otherwise the fetch would
         # never fill the shadow and would re-request forever.
         shadow = 1 - s._pending_fetch_buf_active
-        data = s._next_icache_buf_data[head_idx]
+        data = s._pending_next_icache_buf_data[head_idx]
         s._pending_fetch_buf[shadow] = data
         s._pending_fetch_buf_pc[shadow] = s._cache_line_alignPC(
-            s._next_icache_buf_vaddr[head_idx]
+            s._pending_next_icache_buf_vaddr[head_idx]
         )
-        s._pending_fetch_buf_fault[shadow] = s._next_icache_buf_fault[head_idx]
+        s._pending_fetch_buf_fault[shadow] = s._pending_next_icache_buf_fault[head_idx]
         s._pending_fetch_buf_fault_addr[shadow] = (
-            s._next_icache_buf_fault_addr[head_idx]
+            s._pending_next_icache_buf_fault_addr[head_idx]
         )
         s._pending_fetch_buf_valid[shadow] = True
 
         # Advance head
-        next_idx = s._next_icache_buf_next[head_idx]
-        s._next_icache_buf_head = next_idx if next_idx != 0 else 0
+        next_idx = s._pending_next_icache_buf_next[head_idx]
+        s._pending_next_icache_buf_head = next_idx if next_idx != 0 else 0
         if next_idx == 0:
-            s._next_icache_buf_tail = 0
-        s._next_icache_buf_count -= 1
+            s._pending_next_icache_buf_tail = 0
+        s._pending_next_icache_buf_count -= 1
 
         # Free the entry
         s._icache_free_entry(head_idx)
@@ -2234,10 +2225,10 @@ class PerThreadFetchCL(Component):
         Args:
             idx: Array index to free.
         """
-        s._next_icache_buf_state[idx] = _ICacheBufState.Free
-        s._next_icache_buf_next[idx] = 0
-        s._next_icache_free_list_next[idx] = s._next_icache_free_list_head
-        s._next_icache_free_list_head = idx
+        s._pending_next_icache_buf_state[idx] = _ICacheBufState.Free
+        s._pending_next_icache_buf_next[idx] = 0
+        s._pending_next_icache_free_list_next[idx] = s._pending_next_icache_free_list_head
+        s._pending_next_icache_free_list_head = idx
 
     def _icache_buf_squash(s):
         """Mark-Discarded + fresh chain (plan-set 2026-08-28, v3.1).
@@ -2249,7 +2240,7 @@ class PerThreadFetchCL(Component):
         (out-of-order) I-cache response via _icache_buf_write_response's
         Discarded branch (never delivers data).  New allocations start a
         FRESH chain (new independent head) and are never blocked on the
-        old drain.  Do NOT reset _next_next_txn_id (unused; txn_id =
+        old drain.  Do NOT reset _pending_next_next_txn_id (unused; txn_id =
         idx now).
 
         DataValid entries are FREED immediately: their I-cache response
@@ -2261,25 +2252,25 @@ class PerThreadFetchCL(Component):
         """
         # Walk the current chain.  Bounded by num_icache_entries
         # (compile-time constant) for RTL convertibility.
-        idx = s._next_icache_buf_head
+        idx = s._pending_next_icache_buf_head
         for _ in range(s._cfg_num_icache_entries):
             if idx == 0:
                 break
-            next_idx = s._next_icache_buf_next[idx]
-            if s._next_icache_buf_state[idx] == _ICacheBufState.DataValid:
+            next_idx = s._pending_next_icache_buf_next[idx]
+            if s._pending_next_icache_buf_state[idx] == _ICacheBufState.DataValid:
                 # Response already consumed; free now (no pending drain).
                 s._icache_free_entry(idx)
             else:
                 # Allocated (response pending) -> Discarded (drain set).
-                s._next_icache_buf_state[idx] = _ICacheBufState.Discarded
+                s._pending_next_icache_buf_state[idx] = _ICacheBufState.Discarded
             idx = next_idx
 
         # Reset per-thread tracking: new allocations start a FRESH chain.
         # The old (draining) chain self-frees on its responses.
-        s._next_icache_buf_head = 0
-        s._next_icache_buf_tail = 0
-        s._next_icache_buf_count = 0
-        # Do NOT reset _next_next_txn_id (unused; txn_id = idx now).
+        s._pending_next_icache_buf_head = 0
+        s._pending_next_icache_buf_tail = 0
+        s._pending_next_icache_buf_count = 0
+        # Do NOT reset _pending_next_next_txn_id (unused; txn_id = idx now).
 
     def _icache_buf_has_pending(s, vaddr):
         """Check if a request is already pending for this virtual address.
@@ -2295,8 +2286,8 @@ class PerThreadFetchCL(Component):
         """
         for idx in range(1, s._cfg_num_icache_entries + 1):
             if (
-                s._next_icache_buf_state[idx] == _ICacheBufState.Allocated
-                and s._next_icache_buf_vaddr[idx] == vaddr
+                s._pending_next_icache_buf_state[idx] == _ICacheBufState.Allocated
+                and s._pending_next_icache_buf_vaddr[idx] == vaddr
             ):
                 return True
         return False
@@ -2483,21 +2474,21 @@ class PerThreadFetchCL(Component):
         # Reset I-cache linked buffer
         num_slots = s._cfg_num_icache_entries + 1
         for i in range(num_slots):
-            s._next_icache_buf_vaddr[i] = 0
-            s._next_icache_buf_data[i] = 0
-            s._next_icache_buf_fault[i] = 0
-            s._next_icache_buf_fault_addr[i] = 0
-            s._next_icache_buf_state[i] = _ICacheBufState.Free
-            s._next_icache_buf_next[i] = 0
-            s._next_icache_buf_txn_id[i] = 0
-        s._next_icache_buf_head = 0
-        s._next_icache_buf_tail = 0
-        s._next_icache_buf_count = 0
-        s._next_icache_free_list_head = 1
-        s._next_icache_free_list_next = (
+            s._pending_next_icache_buf_vaddr[i] = 0
+            s._pending_next_icache_buf_data[i] = 0
+            s._pending_next_icache_buf_fault[i] = 0
+            s._pending_next_icache_buf_fault_addr[i] = 0
+            s._pending_next_icache_buf_state[i] = _ICacheBufState.Free
+            s._pending_next_icache_buf_next[i] = 0
+            s._pending_next_icache_buf_txn_id[i] = 0
+        s._pending_next_icache_buf_head = 0
+        s._pending_next_icache_buf_tail = 0
+        s._pending_next_icache_buf_count = 0
+        s._pending_next_icache_free_list_head = 1
+        s._pending_next_icache_free_list_next = (
             [0] + list(range(2, s._cfg_num_icache_entries + 1)) + [0]
         )
-        s._next_next_txn_id = 0
+        s._pending_next_next_txn_id = 0
 
         # Also reset non-double-buffered state (CL discipline: callee
         # method writes pending_, @update_ff commits to _state_).

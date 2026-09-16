@@ -171,10 +171,26 @@ class StorageManagerCL(Component):
         import os as _pair_os
         _pair_tag = cfg_pair_tag
         _pair_on = bool(_pair_os.environ.get("PYO3_VAND_PAIR")) and bool(_pair_tag)
-        _pair_cur = []
+        # R24 (fv-strict): pre-allocate the per-cycle call-log buffer to the
+        # worst-case number of appending callee calls in one cycle (alloc +
+        # insert_after + release_head + squash_to + reset + clear), with
+        # _pair_cur_n[0] as the write cursor / occupancy count (valid flag).
+        _pair_cur_max = (
+            cfg_max_allocs_per_cycle
+            + cfg_max_inserts_per_cycle
+            + cfg_max_releases_per_cycle
+            + cfg_max_squashes_per_cycle
+            + cfg_max_resets_per_cycle
+            + cfg_max_clears_per_cycle
+        )
+        _pair_cur = [None] * _pair_cur_max
+        _pair_cur_n = [0]
         _pair_cyc = [0]
-        _pair_prev_out = [None]
-        s._pair_out = _pair_prev_out
+        # R14/R_FV12 fix (P4b diag): per-instance hand-off cell with a
+        # constant init; payload written as s._pair_out[0] in the @update_ff
+        # snapshot below.  Name kept: read by getattr() from bac_cl's
+        # VAND-PAIR checker.
+        s._pair_out = [None]  # cl_check: allow=R_VAR
 # VAND-PAIR-END
 
         # cl_check: const_func
@@ -523,11 +539,17 @@ class StorageManagerCL(Component):
                     # The alloc's reservation already skipped it; advance the
                     # commit's free head past insert-reserved entries so the
                     # popped entry matches the reservation.
-                    while (
-                        s._next_free_head != s.INVALID
-                        and s._is_reserved_by_insert(s._next_free_head)
-                    ):
-                        s._next_free_head = s._next_nxt_ptr[s._next_free_head]
+                    # R21/R_FV01 fix: the free list holds at most depth
+                    # entries, so a constant for-range with an INVALID /
+                    # not-reserved break reproduces the old while exactly.
+                    for _ in range(s._cfg_depth):
+                        if s._next_free_head == s.INVALID:
+                            break
+                        if not s._is_reserved_by_insert(s._next_free_head):
+                            break
+                        s._next_free_head = s._next_nxt_ptr[
+                            s._next_free_head
+                        ]
 
                     # Pop from free list
                     assert (
@@ -615,8 +637,10 @@ class StorageManagerCL(Component):
                     # (slots i+1..) are still in the free chain — skip them so
                     # this insert's reservation matches the free head. Entries
                     # from already-processed inserts (slots 0..i-1) were popped.
-                    for _j in range(i + 1, s._cfg_max_inserts):
-                        if _j < s._pending_pi_count:
+                    # R_FV02 fix: constant range bound + explicit `_j > i`
+                    # guard reproduces the old range(i + 1, max) exactly.
+                    for _j in range(s._cfg_max_inserts):
+                        if _j > i and _j < s._pending_pi_count:
                             if s._pending_pi_idx[_j] == s._next_free_head:
                                 s._next_free_head = s._next_nxt_ptr[
                                     s._next_free_head
@@ -966,11 +990,16 @@ class StorageManagerCL(Component):
             # agree, otherwise a same-cycle reader of a slot written
             # twice (e.g. chkpt_alloc_ghr followed by a payload
             # rewrite) observes the stale pre-overwrite value.
-            i = s._next_data_upd_count - 1
-            while i >= 0:
+            # R21/R_FV01 fix: constant for-range over the fixed buffer,
+            # newest-first index via count-1-_k, break once the index
+            # drops below 0 (i.e. past the valid window) — identical
+            # priority to the old while i >= 0 loop.
+            for _k in range(s._cfg_max_next_data_upd):
+                i = s._next_data_upd_count - 1 - _k
+                if i < 0:
+                    break
                 if s._next_data_upd_idx[i] == idx:
                     return s._next_data_upd_val[i]
-                i -= 1
             return None
 
         s._find_in_next_data_upd = _find_in_next_data_upd
@@ -1122,7 +1151,8 @@ class StorageManagerCL(Component):
         def alloc_method(tid, data=None):
 # VAND-PAIR-BEGIN
             if _pair_on:
-                _pair_cur.append((_pair_tag, "alloc", tid, -1))
+                _pair_cur[_pair_cur_n[0]] = (_pair_tag, "alloc", tid, -1)
+                _pair_cur_n[0] += 1
 # VAND-PAIR-END
             """Reserve a free entry for thread tid's linked list.
 
@@ -1174,7 +1204,8 @@ class StorageManagerCL(Component):
         def insert_after_method(tid, anchor_idx, data=None):
 # VAND-PAIR-BEGIN
             if _pair_on:
-                _pair_cur.append((_pair_tag, "insert", tid, anchor_idx))
+                _pair_cur[_pair_cur_n[0]] = (_pair_tag, "insert", tid, anchor_idx)
+                _pair_cur_n[0] += 1
 # VAND-PAIR-END
             """Reserve a free entry and insert it after anchor_idx.
 
@@ -1234,7 +1265,8 @@ class StorageManagerCL(Component):
         def release_head_method(tid):
 # VAND-PAIR-BEGIN
             if _pair_on:
-                _pair_cur.append((_pair_tag, "release", tid, -1))
+                _pair_cur[_pair_cur_n[0]] = (_pair_tag, "release", tid, -1)
+                _pair_cur_n[0] += 1
 # VAND-PAIR-END
             """Buffer a release_head request for thread tid.
 
@@ -1261,7 +1293,8 @@ class StorageManagerCL(Component):
         def squash_to_method(tid, anchor_idx):
 # VAND-PAIR-BEGIN
             if _pair_on:
-                _pair_cur.append((_pair_tag, "squash", tid, anchor_idx))
+                _pair_cur[_pair_cur_n[0]] = (_pair_tag, "squash", tid, anchor_idx)
+                _pair_cur_n[0] += 1
 # VAND-PAIR-END
             """Buffer a squash_to request for thread tid.
 
@@ -1305,7 +1338,8 @@ class StorageManagerCL(Component):
         def reset_method(tid=None):
 # VAND-PAIR-BEGIN
             if _pair_on:
-                _pair_cur.append((_pair_tag, "reset", tid, -1))
+                _pair_cur[_pair_cur_n[0]] = (_pair_tag, "reset", tid, -1)
+                _pair_cur_n[0] += 1
 # VAND-PAIR-END
             """Buffer a reset request.
 
@@ -1516,7 +1550,8 @@ class StorageManagerCL(Component):
         def clear_method(tid):
 # VAND-PAIR-BEGIN
             if _pair_on:
-                _pair_cur.append((_pair_tag, "clear", tid, -1))
+                _pair_cur[_pair_cur_n[0]] = (_pair_tag, "clear", tid, -1)
+                _pair_cur_n[0] += 1
 # VAND-PAIR-END
             """Buffer a clear request for thread tid.
 
@@ -1573,8 +1608,8 @@ class StorageManagerCL(Component):
 # VAND-PAIR-BEGIN
             if _pair_on:
                 _pair_cyc[0] += 1
-                _pair_prev_out[0] = (list(_pair_cur), _pair_cyc[0])
-                _pair_cur.clear()
+                s._pair_out[0] = (_pair_cur[:_pair_cur_n[0]], _pair_cyc[0])
+                _pair_cur_n[0] = 0
 # VAND-PAIR-END
             if s.reset:
                 # State variables — whole-array reset matching construct initial values
@@ -1609,9 +1644,11 @@ class StorageManagerCL(Component):
                 if s._cfg_enable_peek_port:
                     s._next_peek_head = [s.INVALID] * cfg_num_threads
                     s._next_read_stall = [False] * cfg_num_threads
-                    s._pending_pp2_tid = [0] * s._cfg_max_peek_advances
+                    # R17 fix: reset value must exactly match the construct
+                    # initial value (`[0] * cfg_max_peek_advances`).
+                    s._pending_pp2_tid = [0] * cfg_max_peek_advances
                     s._pending_pp2_count = 0
-                    s._pending_ppr_tid = [0] * s._cfg_max_peek_advances
+                    s._pending_ppr_tid = [0] * cfg_max_peek_advances
                     s._pending_ppr_count = 0
 
                 # Pending buffers — clear during reset (stale pending ops from before
@@ -1653,6 +1690,10 @@ class StorageManagerCL(Component):
 
                 s._pending_prst_tid = [None] * cfg_max_resets_per_cycle
                 s._pending_prst_count = 0
+
+                # R17: VAND-PAIR diag hand-off cell — reset to its construct
+                # initial value (env-gated; no datapath effect).
+                s._pair_out = [None]
             else:
                 # Commit _next_* → _state_* (computed by up_process)
                 s._state_free_head = s._next_free_head

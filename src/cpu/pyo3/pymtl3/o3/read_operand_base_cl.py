@@ -122,6 +122,40 @@ class ReadOperandBaseCL(Component):
         # cl_check: allow=R29
         s.fflags_read = CallerIfcCL(Type=int)
 
+        # R32: construct-local helpers for the direct_complete message
+        # objects (NoNeedFU / pre-exec fault / predicate-false short
+        # circuit).  External @dataclass constructors must not be called
+        # from @update_once (R32); wrapping them in undecorated
+        # construct-local helpers is the established idiom (decode_cl
+        # _make_bpu_req/_make_dr_pop_resp).  Fresh object per call — WB
+        # stores the bundle reference in state_completion_buf, so a
+        # shared pre-allocated bundle would alias across cycles.
+        def _make_direct_fault_info(fault_code, fault_addr):
+            return FaultInfo(
+                fault_valid=True,
+                fault_code=fault_code,
+                fault_addr=fault_addr,
+            )
+
+        def _make_direct_complete_bundle(inst, rob_idx, wbinfo, fault):
+            return FUCompleteBundle(
+                valid=True,
+                seqnum=inst.seqnum if inst else 0,
+                tid=inst.tid if inst else 0,
+                rob_idx=rob_idx,
+                dest_count=inst.numDestRegs if inst else 0,
+                wbinfo=wbinfo,
+                fault_detect=(fault is not None),
+                fault_type=fault if fault is not None else 0,
+                fault_info=(
+                    _make_direct_fault_info(
+                        fault, getattr(inst, "pc", 0)
+                    )
+                    if fault is not None
+                    else None
+                ),
+            )
+
         # --- Layer 1: fromIQ CalleeIfcCL ---
         # Buffers the IQ issue request. Committed to state_fromiq by
         # @update_ff, processed by @update_once in the next tick.
@@ -496,31 +530,16 @@ class ReadOperandBaseCL(Component):
 
             if fu_idx == P.NoNeedFU or (fault is not None) or (not predicate):
                 # Short-circuit: fire direct_complete instead of fu_operand
-                # cl_check: allow=R32
                 # R3a (2026-08-14, plan-set rv64vv): a pre-exec fetch fault
                 # carries mtval = the faulting PC (Spike mmu.cc:64 → mtval=virt;
                 # Rob_insert DECISION 1 already falls back to entry.pc).  Fill
                 # fault_info so WriteBack's F3 path (write_back_cl.py:787-805)
                 # forwards fault_addr=inst.pc (e.g. 0x2a00) instead of the
                 # legacy actual_target=0 zeroing mtval.
-                bundle = FUCompleteBundle(
-                    valid=True,
-                    seqnum=inst.seqnum if inst else 0,
-                    tid=inst.tid if inst else 0,
-                    rob_idx=_rob_idx,
-                    dest_count=inst.numDestRegs if inst else 0,
-                    wbinfo=wbinfo,
-                    fault_detect=(fault is not None),
-                    fault_type=fault if fault is not None else 0,
-                    fault_info=(
-                        FaultInfo(
-                            fault_valid=True,
-                            fault_code=fault,
-                            fault_addr=getattr(inst, "pc", 0),
-                        )
-                        if fault is not None
-                        else None
-                    ),
+                # R32: construction moved to _make_direct_complete_bundle
+                # (construct-local helper).
+                bundle = _make_direct_complete_bundle(
+                    inst, _rob_idx, wbinfo, fault
                 )
                 s.direct_complete(bundle)
                 # plan-set 2026-08-23 Problem 2, Route A (completion-guarantee):

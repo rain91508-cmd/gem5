@@ -230,7 +230,7 @@ class IntIQCL(Component):
         # DIAGNOSTIC-ONLY (P3 round-5): cycle counter for the §3c single-fire
         # assert message. Declared here (DSL requires construct() declaration);
         # incremented in @update_ff. Never read by functional logic.
-        s._diag_cycle = 0
+        s._state_diag_cycle = 0
 
         # -------------------------------------------------------------------
         # Pending ops: @update_once → @update_ff
@@ -1140,10 +1140,10 @@ class IntIQCL(Component):
                 s.state_seqnum_mismatch_error = False
                 # DIAGNOSTIC-ONLY (P3 round-5): cycle counter for the §3c
                 # single-fire assert message. Never read by functional logic.
-                s._diag_cycle = 0
+                s._state_diag_cycle = 0
             else:
                 # DIAGNOSTIC-ONLY: increment cycle counter (once per tick).
-                s._diag_cycle += 1
+                s._state_diag_cycle += 1
                 # --- 1. Mark issued entries (ADR 0033 §9: don't dealloc at issue) ---
                 # Entry is marked issued=True (NOT deallocated). The entry
                 # survives to retain consumer_mask for wakeup broadcast at
@@ -1341,7 +1341,7 @@ class IntIQCL(Component):
                         _wakeup_mask, p_idx = s.pending_fu_real_completes[fci]
                         if 0 <= p_idx < s.cfg_iq_size:
                             assert p_idx not in _seen_fire_this_tick, (
-                                f"[INTIQ_SINGLEFIRE] cyc={s._diag_cycle} "
+                                f"[INTIQ_SINGLEFIRE] cyc={s._state_diag_cycle} "
                                 f"idx={p_idx} double fu_real_complete in one tick"
                             )
                             _seen_fire_this_tick.add(p_idx)

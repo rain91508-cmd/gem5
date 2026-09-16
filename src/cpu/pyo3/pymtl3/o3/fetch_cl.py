@@ -547,7 +547,11 @@ class FetchCL(Component):
         s.ftq_peek_advance = CallerIfcCL(Type=None)
         s.ftq_peek_read_stall = CallerIfcCL(Type=None)  # Returns bool
         s.ftq_peek_valid = CallerIfcCL(Type=None)  # Returns bool
-        s.ftq_peek_reset = CallerIfcCL(Type=None)
+        # Exported for parent-level wiring: FrontEnd connects this to BAC's
+        # FTQ (frontend_cl.py:162 `s.fetch.ftq_peek_reset //= s.bac.ftq.ftq_peek_reset`).
+        # Unused inside FetchCL itself, which is why R29 flags it — the port
+        # exists solely to carry the parent's connection down to the FTQ.
+        s.ftq_peek_reset = CallerIfcCL(Type=None)  # @export
         # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: CSR read port for
         # misa.C (IALIGN). Wired at O3Core to IEW's CSRFile.read; left
         # unwired in Fetch/FrontEnd block tests (guarded — defaults to C set).

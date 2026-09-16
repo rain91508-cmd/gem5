@@ -181,6 +181,15 @@ class BACCL(Component):
         s._cfg_min_inst_size = cfg_min_inst_size
         s._cfg_max_ft_per_cycle = cfg_max_ft_per_cycle
         s._cfg_max_taken_pred_per_cycle = cfg_max_taken_pred_per_cycle
+        # fv-bac: mirror of the cpred checkpoint StorageManager's per-cycle
+        # pending-write capacity — the constant bound for the PYO3_VAND_FTQC
+        # diag scan of _pending_we_* below.  Source: gshare_cl.py
+        # cfg_max_pending_updates = cfg_hist_depth + 4, cfg_hist_depth =
+        # BPredUnitCL cfg_max_hist_depth = P.MaxBPUHistoryDepth (the SM's
+        # cfg_max_write_entries_per_cycle; storage_manager_cl.py caps
+        # _pending_we_count at it).  Trailing iterations of the scan are
+        # exact no-ops; the occupancy guard below clamps to the real count.
+        s._cfg_max_pending_updates = P.MaxBPUHistoryDepth + 4
         s._cfg_initial_pc = cfg_initial_pc
 
         # --- Local helper constructors (for R32 compliance) ---
@@ -240,6 +249,7 @@ class BACCL(Component):
         # --- Instantiate sub-components ---
         s.bpu = BPredUnitCL(cfg_num_threads=cfg_num_threads)
 # VAND-PAIR-BEGIN
+        # cl_check: allow=R_VAR,R14 diag-only violation tally, written only by up_vand_pair_check (env-gated PYO3_VAND_PAIR, off by default)
         s._vand_pair_state = [0, 0]
 # VAND-PAIR-END
 
@@ -1012,7 +1022,15 @@ class BACCL(Component):
                         _ftqc_eff = _ftqc_ck
                         try:
                             _ftqc_sm = s.bpu.cpred.chkpt
-                            for _ftqc_i in range(_ftqc_sm._pending_we_count):
+                            # R_FV02 fix: constant bound (mirror of the SM's own
+                            # per-write cap, declared in construct) + occupancy
+                            # guard so trailing iterations are exact no-ops.
+                            _ftqc_we_n = _ftqc_sm._pending_we_count
+                            if _ftqc_we_n > s._cfg_max_pending_updates:
+                                _ftqc_we_n = s._cfg_max_pending_updates
+                            for _ftqc_i in range(s._cfg_max_pending_updates):
+                                if _ftqc_i >= _ftqc_we_n:
+                                    break
                                 if _ftqc_sm._pending_we_idx[_ftqc_i] == bb_idx:
                                     _ftqc_pe = _ftqc_sm._pending_we_data[_ftqc_i]
                                     _ftqc_pg = getattr(_ftqc_pe, "ghr", None)
@@ -1050,7 +1068,7 @@ class BACCL(Component):
                             if _ftqc_nxt == _ftqc_live:
                                 _ftqc_nxtrel = "eq"
                             else:
-                                for _ftqc_nb in (0, 1):
+                                for _ftqc_nb in (0, 1):  # cl_check: allow=R23 diag-only, env-gated PYO3_VAND_FTQC, off by default
                                     if _ftqc_nxt == (
                                         (_ftqc_live << 1) | _ftqc_nb
                                     ) & 0xFFFFF:
@@ -1060,7 +1078,7 @@ class BACCL(Component):
                         if _ftqc_ck is not None:
                             _ftqc_sig = "eq" if _ftqc_eq else "other"
                             if _ftqc_eq == 0:
-                                for _ftqc_b in (0, 1):
+                                for _ftqc_b in (0, 1):  # cl_check: allow=R23 diag-only, env-gated PYO3_VAND_FTQC, off by default
                                     if _ftqc_ck == (
                                         (_ftqc_live << 1) | _ftqc_b
                                     ) & 0xFFFFF:
@@ -1665,12 +1683,12 @@ class BACCL(Component):
                 print("VANDPAIR-MISMATCH cyc-skew h=%d c=%d" % (hcyc, ccyc), flush=True)
                 return
             hd = {}
-            for _pt, _pk, _ptid, _pa in hcalls:
-                hd.setdefault((_pk, _ptid), []).append(_pa)
+            for _pt, _pk, _ptid, _pa in hcalls:  # cl_check: allow=R23 diag-only, env-gated PYO3_VAND_PAIR, off by default
+                hd.setdefault((_pk, _ptid), []).append(_pa)  # cl_check: allow=R24 diag-only, env-gated PYO3_VAND_PAIR, off by default
             cd = {}
-            for _pt, _pk, _ptid, _pa in ccalls:
-                cd.setdefault((_pk, _ptid), []).append(_pa)
-            for _key in sorted(set(hd) | set(cd)):
+            for _pt, _pk, _ptid, _pa in ccalls:  # cl_check: allow=R23 diag-only, env-gated PYO3_VAND_PAIR, off by default
+                cd.setdefault((_pk, _ptid), []).append(_pa)  # cl_check: allow=R24 diag-only, env-gated PYO3_VAND_PAIR, off by default
+            for _key in sorted(set(hd) | set(cd)):  # cl_check: allow=R23 diag-only, env-gated PYO3_VAND_PAIR, off by default
                 kind = _key[0]
                 tid = _key[1]
                 ha = hd.get(_key, [])
@@ -1684,7 +1702,7 @@ class BACCL(Component):
                 elif len(ha) != len(ca):
                     print("VANDPAIR-MISMATCH cyc=%d kind=%s tid=%d hist=%d%s chk=%d%s" % (hcyc, kind, tid, len(ha), ha, len(ca), ca), flush=True)
             _sqm = 0
-            for _key in sorted(set(hd) | set(cd)):
+            for _key in sorted(set(hd) | set(cd)):  # cl_check: allow=R23 diag-only, env-gated PYO3_VAND_PAIR, off by default
                 if _key[0] == "squash" and len(hd.get(_key, [])) != len(cd.get(_key, [])):
                     _sqm += 1
             if _sqm > 0 and s._vand_pair_state[0] < 12:
@@ -1697,14 +1715,14 @@ class BACCL(Component):
                     he = hb.get_by_index(cur)
                     if he is None:
                         break
-                    hseq.append(he.get("condBbIdx", -1))
+                    hseq.append(he.get("condBbIdx", -1))  # cl_check: allow=R24 diag-only, env-gated PYO3_VAND_PAIR, off by default
                     cur = hb.next_ptr(cur)
                 cseq = []
                 cur = cp.head(0)
                 for _ in range(64):
                     if cur == cp.INVALID or cur < 0:
                         break
-                    cseq.append(cur)
+                    cseq.append(cur)  # cl_check: allow=R24 diag-only, env-gated PYO3_VAND_PAIR, off by default
                     cur = cp.next_ptr(cur)
                 if hseq != cseq:
                     print("VANDPAIR-ALIGN-MISMATCH cyc=%d rows=%s cks=%s" % (hcyc, hseq, cseq), flush=True)

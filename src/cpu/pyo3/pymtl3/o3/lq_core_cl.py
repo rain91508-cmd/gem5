@@ -473,8 +473,23 @@ class LQCoreCL(Component):
         # "store-violation-check squashes" row is this count.
         s._state_perf_store_violation = 0
 
+        # R32/R_FV08: construct-local wrappers for the interfaces/types
+        # helpers (plan-set fv-lsq, checker advice "use local helper
+        # functions defined in construct()").  _make_fault_info returns a
+        # FRESH descriptor per call — the fault object is stored by reference
+        # downstream (same idiom as read_operand_base_cl
+        # ._make_direct_fault_info).
+        def _make_fault_info():
+            return FaultInfo()
+
+        def _fault_code_of(f):
+            return fault_code_of(f)
+
         # Pending requests (Layer 1)
-        s._diag_cycle = 0  # ANALYZER-DIAG (env-gated cycle counter)
+        # ANALYZER-DIAG (env-gated LRSC_DEBUG cycle counter).  R_VAR/R14
+        # advice (plan-set fv-lsq P6): renamed _diag_cycle -> _state_diag_cycle
+        # — its only write context is up_clear (@update_ff).
+        s._state_diag_cycle = 0
         s.pending_insert = False
         s.pending_insert_lq_idx = (
             0  # ADR 0024 D1: passed in from parent (dispatch-time alloc)
@@ -838,7 +853,7 @@ class LQCoreCL(Component):
                                     f0 = entry["split"].get("frag0_fault", 0)
                                     if (
                                         fault.fault_code != 0
-                                        or fault_code_of(f0) != 0
+                                        or _fault_code_of(f0) != 0
                                     ):
                                         outcome = "fault_complete"
                                         fault_val = (
@@ -846,7 +861,7 @@ class LQCoreCL(Component):
                                             if fault.fault_code != 0
                                             else FaultInfo(
                                                 fault_valid=True,
-                                                fault_code=fault_code_of(f0),
+                                                fault_code=_fault_code_of(f0),
                                                 fault_addr=entry["split"].get(
                                                     "frag0_vaddr", 0
                                                 ),
@@ -861,7 +876,7 @@ class LQCoreCL(Component):
                                     f1 = entry["split"].get("frag1_fault", 0)
                                     if (
                                         fault.fault_code != 0
-                                        or fault_code_of(f1) != 0
+                                        or _fault_code_of(f1) != 0
                                     ):
                                         outcome = "fault_complete"
                                         fault_val = (
@@ -869,7 +884,7 @@ class LQCoreCL(Component):
                                             if fault.fault_code != 0
                                             else FaultInfo(
                                                 fault_valid=True,
-                                                fault_code=fault_code_of(f1),
+                                                fault_code=_fault_code_of(f1),
                                                 fault_addr=entry["split"].get(
                                                     "frag1_vaddr", 0
                                                 ),
@@ -1517,8 +1532,8 @@ class LQCoreCL(Component):
                                 f0 = entry["split"].get("frag0_fault", 0)
                                 f1 = entry["split"]["frag1_fault"]
                                 if (
-                                    fault_code_of(f0) != 0
-                                    or fault_code_of(f1) != 0
+                                    _fault_code_of(f0) != 0
+                                    or _fault_code_of(f1) != 0
                                 ):
                                     entry["completed"] = True
                                     entry["fsm"] = "complete"
@@ -1537,8 +1552,8 @@ class LQCoreCL(Component):
                                 f0 = entry["split"]["frag0_fault"]
                                 f1 = entry["split"].get("frag1_fault", 0)
                                 if (
-                                    fault_code_of(f0) != 0
-                                    or fault_code_of(f1) != 0
+                                    _fault_code_of(f0) != 0
+                                    or _fault_code_of(f1) != 0
                                 ):
                                     entry["completed"] = True
                                     entry["fsm"] = "complete"
@@ -1766,7 +1781,7 @@ class LQCoreCL(Component):
                                 "is_lr"
                             ):
                                 print(
-                                    f"[LRSC_LR_DC] cyc={getattr(s, '_diag_cycle', 0)} "
+                                    f"[LRSC_LR_DC] cyc={getattr(s, '_state_diag_cycle', 0)} "
                                     f"lq_idx={lq_idx} seq={entry['seqnum']} pc=0x{entry['pc']:x} "
                                     f"dc_data=0x{s.pending_dcache_resp_data:x}",
                                     flush=True,
@@ -2214,7 +2229,7 @@ class LQCoreCL(Component):
                         entry["fsm"] = "translated"  # re-trigger Stage B
                         if os.environ.get("LRSC_DEBUG"):
                             print(
-                                f"[LRSC_UNSTALL] cyc={getattr(s, '_diag_cycle', 0)} "
+                                f"[LRSC_UNSTALL] cyc={getattr(s, '_state_diag_cycle', 0)} "
                                 f"lq_idx={idx} seq={entry['seqnum']} pc=0x{entry['pc']:x} "
                                 f"notify_seq={notify_seq}",
                                 flush=True,
@@ -2268,7 +2283,7 @@ class LQCoreCL(Component):
                             entry["pending_producers"] -= 1
                             if os.environ.get("LRSC_DEBUG"):
                                 print(
-                                    f"[LRSC_UNSTALDEC] cyc={getattr(s, '_diag_cycle', 0)} "
+                                    f"[LRSC_UNSTALDEC] cyc={getattr(s, '_state_diag_cycle', 0)} "
                                     f"bcast_sq={sq_idx} lq={lq_idx} "
                                     f"lseq={entry['seqnum']} "
                                     f"pp_now={entry['pending_producers']}",
@@ -2530,7 +2545,7 @@ class LQCoreCL(Component):
                     entry["fsm"] = "complete"
                     if os.environ.get("LRSC_DEBUG") and entry.get("is_lr"):
                         print(
-                            f"[LRSC_LR_FWD] cyc={getattr(s, '_diag_cycle', 0)} "
+                            f"[LRSC_LR_FWD] cyc={getattr(s, '_state_diag_cycle', 0)} "
                             f"lq_idx={idx} seq={seqnum} pc=0x{entry['pc']:x} "
                             f"fwd_data=0x{fwd_data:x}",
                             flush=True,
@@ -2586,7 +2601,7 @@ class LQCoreCL(Component):
                     entry["fsm"] = "stalled"
                     if os.environ.get("LRSC_DEBUG"):
                         print(
-                            f"[LRSC_STALL] cyc={getattr(s, '_diag_cycle', 0)} "
+                            f"[LRSC_STALL] cyc={getattr(s, '_state_diag_cycle', 0)} "
                             f"lq_idx={idx} seq={seqnum} pc=0x{entry['pc']:x} "
                             f"on_store_seq={fwd_stalling_seq} fwd_hit={fwd_hit}",
                             flush=True,
@@ -2921,7 +2936,7 @@ class LQCoreCL(Component):
                 s.pending_set_phys_addr_idx = 0
                 s.pending_set_phys_addr_paddr = 0
                 # P1 class K: reset the extended set_phys_addr fields.
-                s.pending_set_phys_addr_fault = FaultInfo()
+                s.pending_set_phys_addr_fault = _make_fault_info()
                 s.pending_set_phys_addr_is_frag1 = False
                 s.pending_set_phys_addr_l1_hit = False
                 # P1 class F/G: reset the execute-field buffer.
@@ -2968,6 +2983,9 @@ class LQCoreCL(Component):
                 s.state_violator_load_seq = [0] * s.cfg_max_threads
                 s.state_violator_load_pc = [0] * s.cfg_max_threads
                 s._state_perf_store_violation = 0
+                # R17: reset the ANALYZER-DIAG cycle counter to its construct
+                # initial value (0).
+                s._state_diag_cycle = 0
                 s.pending_insert_pc = 0
                 s.pending_insert_strictly_ordered = False
                 s.pending_insert_vaddr = 0  # C3: reset vaddr
@@ -3292,33 +3310,55 @@ class LQCoreCL(Component):
                         if 0 <= pp_idx < s.cfg_lq_size:
                             s.state_lq[pp_idx]["pending_producers"] = pp_count
                     s.pending_producer_updates_count = 0
-                # ANALYZER-DIAG (env-gated): cycle counter for LRSC debug traces.
+                # ANALYZER-DIAG (env-gated): cycle counter for LRSC debug
+                # traces.  fv-lsq (plan-set P6): the counter increment stays
+                # in @update_ff (R14 advice — its write context); the
+                # dump/print side effects moved to up_process_lq_dump
+                # (@update_once) because print() in @update_ff is R_FV08.
+                # The counter is now a registered variable (renamed per
+                # R_VAR advice), so plain reads replace the getattr() guards.
                 if os.environ.get("LRSC_DEBUG"):
-                    s._diag_cycle = getattr(s, "_diag_cycle", 0) + 1
-                    if (s._diag_cycle % 500) == 0:
-                        _parts = []
-                        for _i in range(s.cfg_lq_size):
-                            _le = s.state_lq[_i]
-                            if _le.get("valid", False):
-                                _parts.append(
-                                    f"i{_i}:s{_le['seqnum']}:{_le['fsm']}"
-                                    f"{'E' if _le.get('eff_addr_valid') else 'e'}"
-                                    f"{'S' if _le.get('stalled') else ''}"
-                                    f"p{_le.get('youngest_older_store_sq_idx', -1)}"
-                                    f"pp{_le.get('pending_producers', 0)}"
-                                    f"w{_le.get('waiting_sq_idx', -1)}"
-                                    f"sss{_le.get('stalling_store_seq', 0)}"
-                                    f"{'C' if _le.get('completed') else ''}"
-                                )
-                        print(
-                            f"[LQ_DUMP] cyc={s._diag_cycle} "
-                            f"count={s.state_lq_count[0]} "
-                            f"head={s.state_lq_head[0]} tail={s.state_lq_tail[0]} "
-                            f"{' '.join(_parts[:14])}",
-                            flush=True,
-                        )
+                    s._state_diag_cycle = s._state_diag_cycle + 1
 
         s.up_clear = up_clear
+
+        # ANALYZER-DIAG (env-gated LRSC_DEBUG): LQ-dump builder + print site.
+        # fv-lsq (plan-set P6): moved out of up_clear (@update_ff) — print()
+        # is a side effect forbidden in a transition function (R_FV08) — into
+        # a dedicated @update_once.  The dump buffer is PRE-ALLOCATED to the
+        # exact static bound cfg_lq_size (one element per LQ entry, written
+        # append-iff-valid by index + count) instead of _parts.append()
+        # (R24).  Dead in normal runs (env gate); output text is identical to
+        # the pre-move dump.
+        @update_once
+        def up_process_lq_dump():
+            if os.environ.get("LRSC_DEBUG"):
+                if (s._state_diag_cycle % 500) == 0:
+                    _parts = [""] * s.cfg_lq_size
+                    _pn = 0
+                    for _i in range(s.cfg_lq_size):
+                        _le = s.state_lq[_i]
+                        if _le.get("valid", False):
+                            _parts[_pn] = (
+                                f"i{_i}:s{_le['seqnum']}:{_le['fsm']}"
+                                f"{'E' if _le.get('eff_addr_valid') else 'e'}"
+                                f"{'S' if _le.get('stalled') else ''}"
+                                f"p{_le.get('youngest_older_store_sq_idx', -1)}"
+                                f"pp{_le.get('pending_producers', 0)}"
+                                f"w{_le.get('waiting_sq_idx', -1)}"
+                                f"sss{_le.get('stalling_store_seq', 0)}"
+                                f"{'C' if _le.get('completed') else ''}"
+                            )
+                            _pn += 1
+                    print(
+                        f"[LQ_DUMP] cyc={s._state_diag_cycle} "
+                        f"count={s.state_lq_count[0]} "
+                        f"head={s.state_lq_head[0]} tail={s.state_lq_tail[0]} "
+                        f"{' '.join(_parts[:min(_pn, 14)])}",
+                        flush=True,
+                    )
+
+        s.up_process_lq_dump = up_process_lq_dump
 
     def line_trace(s):
         return "LQCoreCL"

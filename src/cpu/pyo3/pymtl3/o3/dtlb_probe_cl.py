@@ -99,6 +99,21 @@ class DTLBProbeCL(Component):
         s.state_in_flight = _make_in_flight()
         s.next_in_flight = _make_in_flight()
 
+        # R32/R_FV08: construct-local wrappers for the external FaultInfo /
+        # VMContext / as_fault_info helpers (interfaces/types.py).  Fresh
+        # object per call — the fault/ctx descriptors are stored by reference
+        # downstream (and DTLBProbe mutates ctx.force_virt on the returned
+        # VMContext), so a shared pre-allocated struct would alias (same
+        # idiom as csr_file_cl._build_vm_context / decode_cl._make_*).
+        def _make_fault_info():
+            return FaultInfo()
+
+        def _make_vm_context():
+            return VMContext()
+
+        def _as_fault_info(f):
+            return as_fault_info(f)
+
         # Pending request flags (Layer 1 → @update_once)
         # GAP-R3-5: list-based for multi-port support
         s.pending_translate_req = False
@@ -285,7 +300,7 @@ class DTLBProbeCL(Component):
                         s.pending_result_valid = True
                         s.pending_result_tag = _i
                         s.pending_result_paddr = _l_entry["paddr"]
-                        s.pending_result_fault = as_fault_info(
+                        s.pending_result_fault = _as_fault_info(
                             _l_entry["fault"]
                         )
                         s.pending_result_l1_hit = _l_entry["l1_hit"]
@@ -318,7 +333,7 @@ class DTLBProbeCL(Component):
                 # read_vm_context; the guarded default keeps DTLBProbe block
                 # tests — where the port is unwired — on the M-mode identity
                 # path.)
-                ctx = VMContext()  # default: M-mode bare (block tests)
+                ctx = _make_vm_context()  # default: M-mode bare (block tests)
                 if (
                     s.vm_context_read.rdy.method is not None
                     and s.vm_context_read.rdy()
@@ -326,7 +341,7 @@ class DTLBProbeCL(Component):
                     try:
                         ctx = s.vm_context_read(s.pending_translate_tid)
                     except Exception:
-                        ctx = VMContext()  # fallback: M-mode bare
+                        ctx = _make_vm_context()  # fallback: M-mode bare
                 # Hypervisor (plan-set 2026-08-13): the per-instruction
                 # FORCE_VIRT flag (hlv/hsv) overrides the CSR-derived context
                 # (read_vm_context hardcodes force_virt=False).  The TB
@@ -415,7 +430,7 @@ class DTLBProbeCL(Component):
                             s.pending_result_valid = True
                             s.pending_result_tag = tag
                             s.pending_result_paddr = s.pending_dtlb_paddr
-                            s.pending_result_fault = FaultInfo()
+                            s.pending_result_fault = _make_fault_info()
                             s.pending_result_l1_hit = False
                             s.pending_result_l1_data = 0
                             entry["result_sent"] = True
@@ -459,7 +474,7 @@ class DTLBProbeCL(Component):
                             s.pending_result_paddr = entry["paddr"]
                             # in-flight fault is the int mcause; wrap for the
                             # fault-descriptor translate_result contract.
-                            s.pending_result_fault = as_fault_info(
+                            s.pending_result_fault = _as_fault_info(
                                 entry["fault"]
                             )
                             s.pending_result_l1_hit = s.pending_l1_hit
@@ -525,7 +540,7 @@ class DTLBProbeCL(Component):
                 s.pending_dtlb_resp = False
                 s.pending_dtlb_tag = 0
                 s.pending_dtlb_paddr = 0
-                s.pending_dtlb_fault = FaultInfo()
+                s.pending_dtlb_fault = _make_fault_info()
                 s.pending_dtlb_miss = False
                 s.pending_l1_resp = False
                 s.pending_l1_tag = 0
@@ -537,12 +552,12 @@ class DTLBProbeCL(Component):
                 # (tag=0, paddr=0, fault=FaultInfo(), l1_hit=False, l1_data=0).
                 s.pending_result_tag = 0
                 s.pending_result_paddr = 0
-                s.pending_result_fault = FaultInfo()
+                s.pending_result_fault = _make_fault_info()
                 s.pending_result_l1_hit = False
                 s.pending_result_l1_data = 0
                 s.state_result_tag = 0
                 s.state_result_paddr = 0
-                s.state_result_fault = FaultInfo()
+                s.state_result_fault = _make_fault_info()
                 s.state_result_l1_hit = False
                 s.state_result_l1_data = 0
             else:

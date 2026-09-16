@@ -428,12 +428,91 @@ for i in 0 .. SquashWidth-1:
 
 #### 3.6.2 Phase 3 — Free Collection + Invalidation (any direction, squashed entries)
 
-- **Range:** `seqNum > SQ`.
+- **Range:** entries member of the **squash-range ledger** (Section 3.6.3, ADR 0045) —
+  i.e. `∃(bound, tail] ∈ ranges[tid] : bound < seqnum ≤ tail` — **or**, for the
+  current squash only, `seqnum > SQ` (the same-cycle NEW-walk window, Section 3.6.3
+  rule R5). *Historical note: this line previously read the unbounded `seqNum > SQ`;
+  revision 6i (plan-set 2026-08-27, USER-AUTHORIZED) moved membership to the
+  range-list model but the amendment was never applied here — closed by ADR 0045.*
 - **Start:** `free_walk_ptr[tid] = (tail_ptr[tid] - 1) mod ROBSize` (youngest squashed entry).
 - **Direction:** ANY (FIP is a set; marking is order-independent). Default youngest→oldest.
 - **Per-cycle streaming:** for each entry, push `newPhysReg` to FIP for each destination where `allocated_new == 1`; mark `is_squashed = 1`.
-- **Completion:** `rob_free_walk_done` when `seqnum <= SQ` is reached.
+- **Completion:** `rob_free_walk_done` when no in-range entry remains not-yet-`reclaimed` (`free_done`).
 - **Back-pressure:** `cmt_fip_full` stalls the walk (ADR 0002).
+
+### 3.6.3 Squash-Range Ledger (ADR 0045; supersedes revision 6i's silent text)
+
+Per-thread **bounded** ledger of `(bound, tail]` seqnum windows — one record per
+outstanding wrong-path epoch still owed dest-register reclaims. It answers
+"which squashed ROB entries still owe a reclaim" (the free-on-complete walk);
+it is DISTINCT from ADR-0034's SRE pool, which answers "is this IQ entry
+wrong-path → NOP" (see ADR 0045 §"Boundary of responsibility" — the two
+structures are coupled only at the shared squash site, where `SRE.boundary ==
+range.bound`).
+
+**State (per thread):** fixed array `squash_ranges[max]` of `(bound, tail)`
+slots, ascending by bound, plus occupancy count (repurposing the formerly-dead
+`_state_squash_ranges_tail`). `cfg_squash_ranges_max` default **8**
+(≥ `InsertWidth` = 8 so a quiet pipeline never stalls on the pool; measured
+live peak ≤ 2 under R4 on branch/trap ELFs).
+
+**Invariants (post-condition of every insert):**
+- I1 bounds strictly ascending; I2 pairwise **non-overlapping**
+  (`bound[k+1] > tail[k]`); I3 tails strictly ascending (no tail regression);
+- I4 every squashed live entry is member of **exactly one** range;
+- I5 a range's `tail` is a snapshot of the thread's committed youngest seqnum at
+  squash time; monotonic per-thread seqnum assignment ⇒ a post-squash redirect
+  entry (`seqnum > tail`) can never fall inside a live range — the ledger is
+  closed under the wrong-path set.
+
+**Rule R1 — Insert (at `rob_squash` handling in `up_rob_ff`, before inserts):**
+`insert(b, t)` with `b = rob_squash_seqnum`, `t = committed youngest`:
+```
+k := first slot with tail ≥ b   (equivalently tail ≥ b OR bound ≥ b)
+if k none and slot free:        append (b, t)                    # NEW-ABOVE
+if k none and pool FULL:        merge into TOPMOST range:
+                                ranges[top] := (bound_top, max(tail_top, t))  # R3
+else:                           ranges[k:] := [( min(b, bound_k),
+                                                max(t, max(tail_j, j ≥ k)) )] # ABSORB-SUBSUME
+```
+*Repair note (ADR 0045, was a defect):* 6i's implementation scanned **bounds
+only** (`_rb >= _bound`), so a bound falling strictly INSIDE the topmost range
+matched nothing and took NEW-ABOVE — appending a range nested in another
+(reproduced on `rv64mi-p-illegal`: `(2818,2824)` + `(2819,2824)`), violating
+I2/I4. The corrected selection predicate is **first tail ≥ b**. The collapse's
+tail is `max`-ed (old code could shrink a covered window; proven unreachable via
+I5 + in-order retirement, but made locally invariant by the max).
+
+**Rule R2 — Empty anchor:** `b == t` (count==0 or single-entry squash) is
+recorded deliberately as an anchor `(b, b)`; kept by the collapse rules.
+
+**Rule R3 — Squash is NEVER rejected:** with the pool full, an insert that finds
+no absorbing slot merges into the topmost range (the covered set still grows
+correctly; count stays at max). Backpressure is NOT on the squash path (user
+decision 2026-09-16).
+
+**Rule R4 — Release (aligned with ROB retirement, user decision):** a range is
+removed when `tail ≤ _state_committed_seqnum[tid]`, evaluated at the retire site
+immediately AFTER the `_state_committed_seqnum` update, **skipping ranges
+created in the same cycle** (their `tail ≥ committed` by construction, and R5
+covers them until then). Occupancy count decrements with the removal.
+
+**Rule R5 — Same-cycle NEW-walk window:** the current squash's range commits one
+cycle after the request (`up_rob_ff` vs O3Control firing the NEW walk), so while
+`rob_squash_walk_req` is active, entries with `seqnum > SQ` are treated as
+in-range directly. This is the only place membership is not solely ledger-derived.
+
+**Rule R6 — Dispatch stall (the pool's backpressure):** while
+`occupancy == cfg_squash_ranges_max`, `rob_insert` returns `ack=False` for new
+instructions (→ Rename `_next_bc_rename_block`/`Blocked` → Dispatch stalls),
+reusing ADR-0034's SRE-exhaustion channel. R4 then drains the pool and insert
+resumes. (The SRE exhaustion path of the same channel never fired in ISA tests —
+peak SRE 2/4 — so this is its first exercised use.)
+
+**Rule R7 — Idempotency:** the per-entry `reclaimed` bit (6i) continues to carry
+free-once (processing→retirement spans ≥1 cycle and membership re-fires while a
+range is live); with R4 in place it is only needed to close the process-vs-retire
+window, not to protect against overlapping ranges.
 
 ```
 free_walk_in_progress[tid] = 1

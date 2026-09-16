@@ -74,6 +74,32 @@ FP_FRM = 0x002
 FP_FCSR = 0x003
 
 
+# Fixed key table for the ADR 0040 trap_write payload (R23: loops iterate
+# range(N) over this table, never a dict iterable).  These are ALL the int
+# (CSR-number / MISCREG-key) keys any producer can place in a trap/return
+# update dict: CommitCL._build_head_trap_dict emits 0x342/0x341/0x300/PRV
+# (+ delegated-S 0x142/0x141/0x143/0x643/0x64A and M-side 0x343/0x34B/0x34A)
+# and the FUPool return-from-trap dict emits PRV + 0x300.  The "_redirect"
+# metadata is a STRING key — never in this table, skipped by construction
+# (same as the old isinstance filter).  Table size must match the loop bound.
+TRAP_WRITE_KEYS = (
+    0x300,  # mstatus (WARL UXL/SXL merge)
+    0x341,  # mepc
+    0x342,  # mcause
+    0x343,  # mtval
+    0x34A,  # mtinst
+    0x34B,  # mtval2
+    0x141,  # sepc (delegated)
+    0x142,  # scause (delegated)
+    0x143,  # stval (delegated)
+    0x643,  # htval (delegated hypervisor)
+    0x64A,  # htinst (delegated hypervisor)
+    MISCREG_PRV_KEY,  # priv_mode (gem5 MISCREG key)
+)
+# R_FV02 forces the loop bound to the literal 12; keep table/bound in sync.
+assert len(TRAP_WRITE_KEYS) == 12
+
+
 # ---------------------------------------------------------------------------
 # Trigger module (RISC-V debug spec §5; Spike trigger_count=4).
 # plan-set Problem 1 (GRILL DECISION 1): FULL MCONTROL hardware-breakpoint
@@ -392,9 +418,12 @@ class CSRFileCL(Component):
         # scope) and therefore read 0 — the two-stage walker extension point.
         # ------------------------------------------------------------------
 
-        def _read_vm_context_method(tid=0):
-            _state = s._state_csr[tid]
-            _mstatus = _state.get(0x300, 0)
+        # R32: construct-local VMContext factory (external dataclass ctor
+        # moved out of the CalleeIfcCL method).  Fresh object per call — the
+        # DTLBProbe caller mutates ctx.force_virt on the returned object, so
+        # a shared pre-allocated struct would alias (same idiom as
+        # decode_cl's _make_* helpers).
+        def _build_vm_context(_state, _mstatus):
             return VMContext(
                 cur_priv=_state.get(MISCREG_PRV_KEY, 3),
                 mprv=bool((_mstatus >> 17) & 0x1),
@@ -415,6 +444,11 @@ class CSRFileCL(Component):
                 hade_h=bool((_state.get(0x60A, 0) >> 61) & 0x1),  # henvcfg
                 size=0,
             )
+
+        def _read_vm_context_method(tid=0):
+            _state = s._state_csr[tid]
+            _mstatus = _state.get(0x300, 0)
+            return _build_vm_context(_state, _mstatus)
 
         s.read_vm_context = CalleeIfcCL(
             method=_read_vm_context_method,
@@ -566,13 +600,15 @@ class CSRFileCL(Component):
             if updates is None:
                 return
             _clean = {}
-            for _csr_num, _val in updates.items():
-                # ADR 0040: string-keyed metadata (e.g. "_redirect" — the
-                # delegated-fault redirect PC consumed by Commit) is NOT a
-                # CSR write — skip it here.
-                if not isinstance(_csr_num, int):
+            # R23: iterate the fixed TRAP_WRITE_KEYS table (range(N)), not
+            # the payload dict.  The "_redirect" string key is not in the
+            # table and is skipped by construction (same net effect as the
+            # old isinstance filter).
+            for _twi in range(12):
+                _csr_num = TRAP_WRITE_KEYS[_twi]
+                if _csr_num not in updates:
                     continue
-                _val = _val & 0xFFFFFFFFFFFFFFFF
+                _val = updates[_csr_num] & 0xFFFFFFFFFFFFFFFF
                 if _csr_num == 0x300:
                     # mstatus: preserve the WARL UXL[33:32]/SXL[35:34]
                     # fields (same idiom as _write_method 0x300 case) — the
@@ -752,8 +788,16 @@ class CSRFileCL(Component):
                     # write() slot is the WB retirement path for a CSR
                     # instruction; the trap path owns the arch update).
                     _ttid, _updates = s._pending_trap_write
-                    for _csr_num, _val in _updates.items():
-                        s._state_csr[_ttid][_csr_num] = _val
+                    # R23: index-loop over the fixed TRAP_WRITE_KEYS table.
+                    # _updates was filtered to table keys by
+                    # _trap_write_method, so this covers exactly the
+                    # entries the old .items() loop applied.
+                    for _twi in range(12):
+                        _csr_num = TRAP_WRITE_KEYS[_twi]
+                        if _csr_num in _updates:
+                            s._state_csr[_ttid][_csr_num] = (
+                                _updates[_csr_num]
+                            )
                     s._pending_trap_write = None
                 if s._pending_write is not None:
                     tid, csr_num, value = s._pending_write

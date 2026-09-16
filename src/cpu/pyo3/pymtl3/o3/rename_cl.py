@@ -1373,15 +1373,36 @@ class RenameCL(Component):
 
             if decode_req is not None:
                 if os.environ.get("TRACE_D2R"):
-                    _dr_sns = [
-                        getattr(i, "dr_inst_seqnum", -1)
-                        for i in decode_req.dr_insts[: decode_req.dr_size]
-                        if i is not None
-                    ]
+                    # R_FV04: list comprehensions replaced by fixed-size
+                    # pre-allocation + element writes (P3 advice). Loop bound
+                    # is the constant dispatch width; _si >= dr_size makes
+                    # trailing iterations no-ops (dr_size <= decode width).
+                    _dr_sns = [0] * s._cfg_rename_width
+                    _dr_n = 0
+                    for _si in range(s._cfg_rename_width):
+                        if _si >= decode_req.dr_size:
+                            break
+                        if _si >= len(decode_req.dr_insts):
+                            break
+                        _di = decode_req.dr_insts[_si]
+                        if _di is not None:
+                            _dr_sns[_dr_n] = getattr(
+                                _di, "dr_inst_seqnum", -1
+                            )
+                            _dr_n += 1
+                    if bc is not None:
+                        _bc_sq = [False] * s._cfg_max_threads
+                        for _t in range(s._cfg_max_threads):
+                            _bc_sq[_t] = bool(bc.bc_rename_squash[_t])
+                    else:
+                        _bc_sq = "nobc"
+                    _st = [0] * s._cfg_max_threads
+                    for _t in range(s._cfg_max_threads):
+                        _st[_t] = int(s._state_rename_status[_t])
                     print(
-                        f"[REN_DECREQ] sns={_dr_sns} "
-                        f"bc_squash={[bool(bc.bc_rename_squash[t]) for t in range(s._cfg_max_threads)] if bc is not None else 'nobc'} "
-                        f"status={[int(s._state_rename_status[t]) for t in range(s._cfg_max_threads)]}",
+                        f"[REN_DECREQ] sns={_dr_sns[:_dr_n]} "
+                        f"bc_squash={_bc_sq} "
+                        f"status={_st}",
                         flush=True,
                     )
                 for i in range(s._cfg_rename_width):
@@ -1569,17 +1590,27 @@ class RenameCL(Component):
                         RenameStatus.Idle,
                     )
                 ):
-                    _inst_sns = []
-                    for _qi in range(min(_insts_count(tid), 12)):
+                    # R24/R_FV02: fixed-size pre-allocation + indexed writes
+                    # + count flag (P3 advice). Bound is the constant 12 (the
+                    # original min() cap); _live guards trailing iterations.
+                    _inst_sns = [0] * 12
+                    _inst_n = 0
+                    _live = _insts_count(tid)
+                    if _live > 12:
+                        _live = 12
+                    for _qi in range(12):
+                        if _qi >= _live:
+                            break
                         _ii = _queue_peek("insts", tid, _qi)
                         if _ii is not None:
-                            _inst_sns.append(
-                                getattr(_ii, "dr_inst_seqnum", -1)
+                            _inst_sns[_inst_n] = getattr(
+                                _ii, "dr_inst_seqnum", -1
                             )
+                            _inst_n += 1
                     print(
                         f"[REN_LOOP] status={int(status)} source={source} "
                         f"insts={_insts_count(tid)} skid={_skid_count(tid)} "
-                        f"insts_sns={_inst_sns} "
+                        f"insts_sns={_inst_sns[:_inst_n]} "
                         f"free_rob={free_rob[tid]} free_iq={free_iq[tid]}",
                         flush=True,
                     )
@@ -1912,12 +1943,20 @@ class RenameCL(Component):
                 if not all_valid:
                     # FreeList empty for some class (Spec Section 3.2)
                     if os.environ.get("TRACE_D2R") and tid == 0:
-                        _bad_sns = []
-                        for _bv_i in range(num_renamed):
+                        # R24/R_FV02: pre-allocated fixed-size array + index
+                        # writes + count (P3 advice). The collected batch is
+                        # bounded by the constant rename width; _bv_i guard
+                        # keeps trailing iterations no-ops.
+                        _bad_sns = [0] * s._cfg_rename_width
+                        _bad_n = 0
+                        for _bv_i in range(s._cfg_rename_width):
+                            if _bv_i >= num_renamed:
+                                break
                             _bv_ri = collected[_bv_i][1]
-                            _bad_sns.append(_bv_ri.ri_inst_seqnum)
+                            _bad_sns[_bad_n] = _bv_ri.ri_inst_seqnum
+                            _bad_n += 1
                         print(
-                            f"[REN_FREELIST_EMPTY] sns={_bad_sns} "
+                            f"[REN_FREELIST_EMPTY] sns={_bad_sns[:_bad_n]} "
                             f"free_rob={free_rob[tid]} free_iq={free_iq[tid]}",
                             flush=True,
                         )

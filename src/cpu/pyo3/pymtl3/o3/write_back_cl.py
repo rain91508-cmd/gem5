@@ -825,7 +825,6 @@ class WriteBackCL(Component):
                             True
                         )
                     if bundle.fault_detect:
-                        # cl_check: allow=R32
                         # DECISION 1 (F3): memory translation faults carry a
                         # full FaultInfo descriptor (mcause/mtval/mtval2/
                         # mtinst) from the LSQ — use it so mtval is the
@@ -835,18 +834,21 @@ class WriteBackCL(Component):
                         # redirect PC for return-from-trap instructions
                         # (mret/sret/mnret). For ecall/ebreak, actual_target
                         # is 0 (redirect uses mtvec instead).
-                        # cl_check: allow=R32 -- message-dataclass constructor
                         _bundle_fi = getattr(bundle, "fault_info", None)
+                        # R32: write the pre-allocated per-slot FaultInfo
+                        # (WBToROBUpdate's default_factory builds one fresh
+                        # FaultInfo per slot for THIS cycle's batch) instead
+                        # of constructing a new object. _wb_slot is unique
+                        # per processed completion within the cycle and the
+                        # slot is never re-written after the fire, so the
+                        # ROB reference stored downstream stays frozen.
+                        _fi = _rob_update.wb_rob_update_fault[_wb_slot]
+                        _fi.fault_valid = True
                         if _bundle_fi is not None and _bundle_fi.fault_valid:
-                            _rob_update.wb_rob_update_fault[_wb_slot] = (
-                                FaultInfo(
-                                    fault_valid=True,
-                                    fault_code=_bundle_fi.fault_code,
-                                    fault_addr=_bundle_fi.fault_addr,
-                                    fault_addr2=_bundle_fi.fault_addr2,
-                                    fault_inst=_bundle_fi.fault_inst,
-                                )
-                            )
+                            _fi.fault_code = _bundle_fi.fault_code
+                            _fi.fault_addr = _bundle_fi.fault_addr
+                            _fi.fault_addr2 = _bundle_fi.fault_addr2
+                            _fi.fault_inst = _bundle_fi.fault_inst
                         else:
                             # FUPool-computed fault (no LSQ FaultInfo):
                             # fault_code = fault_type. fault_addr = actual_target
@@ -861,16 +863,11 @@ class WriteBackCL(Component):
                             # when mtval==0). The misaligned-fetch sentinel
                             # (fault_type=0x100) also carries mtval=0 — accepted
                             # by rv64mi-p-ma_fetch via the same beqz skip.
-                            _rob_update.wb_rob_update_fault[_wb_slot] = (
-                                FaultInfo(
-                                    fault_valid=True,
-                                    fault_code=bundle.fault_type,
-                                    fault_addr=(
-                                        bundle.actual_target
-                                        if bundle.fault_type == 0
-                                        else 0
-                                    ),
-                                )
+                            _fi.fault_code = bundle.fault_type
+                            _fi.fault_addr = (
+                                bundle.actual_target
+                                if bundle.fault_type == 0
+                                else 0
                             )
                     _rob_update.wb_rob_update_branch_taken[_wb_slot] = (
                         bundle.branch_taken

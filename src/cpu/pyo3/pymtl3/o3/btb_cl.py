@@ -67,25 +67,6 @@ def _make_entry():
     return BTBEntry()
 
 
-def _l2b_key(pc, inst_size):
-    """Last-2-byte addressing key (2026-09-10): I = (pc + size - 1) & ~1.
-
-    Matches the cPred/gshare keying (`bpred_unit_cl._last2byte_key`).  The
-    BTB is indexed/tagged at this key; the entry stores the branch START PC
-    (recovered on a hit via `BTBEntry.pc` / `btb_access_pc`).
-
-    inst_size follows the BTB 0/1 convention (1 = 32-bit/4 bytes,
-    0 = 16-bit/2 bytes) and also accepts a raw byte size.
-    """
-    if inst_size == 1:
-        sz = 4
-    elif inst_size == 0:
-        sz = 2
-    else:
-        sz = inst_size
-    return (pc + sz - 1) & ~1
-
-
 class BTBCL(Component):
     """Branch Target Buffer — set-associative with LRU replacement.
 
@@ -125,6 +106,26 @@ class BTBCL(Component):
             s._cfg_num_sets > 0
             and (s._cfg_num_sets & (s._cfg_num_sets - 1)) == 0
         ), f"BTBCL: num_sets={s._cfg_num_sets} is not a power of 2"
+
+        # fv-strict R32 @328: _l2b_key moved inside construct() (was a
+        # module-level function called from up_process).  Body byte-identical.
+        def _l2b_key(pc, inst_size):
+            """Last-2-byte addressing key (2026-09-10): I = (pc + size - 1) & ~1.
+
+            Matches the cPred/gshare keying (`bpred_unit_cl._last2byte_key`).
+            The BTB is indexed/tagged at this key; the entry stores the branch
+            START PC (recovered on a hit via `BTBEntry.pc` / `btb_access_pc`).
+
+            inst_size follows the BTB 0/1 convention (1 = 32-bit/4 bytes,
+            0 = 16-bit/2 bytes) and also accepts a raw byte size.
+            """
+            if inst_size == 1:
+                sz = 4
+            elif inst_size == 0:
+                sz = 2
+            else:
+                sz = inst_size
+            return (pc + sz - 1) & ~1
 
         # Local factory functions for RTL convertibility (R32 fix)
         # cl_check: const_func
@@ -240,7 +241,10 @@ class BTBCL(Component):
             the true branch address, not the probe position.
             """
             addr = req.btb_access_pc
-            for probe in (addr, addr + 2):
+            # fv-strict R23: tuple iteration -> constant-bound range(2) loop;
+            # probe sequence is byte-identical (addr, addr+2).
+            for _probe_i in range(2):
+                probe = addr + _probe_i * 2
                 set_idx = s._index(probe)
                 tag = s._tag(probe)
                 way = s._find_way(set_idx, tag)

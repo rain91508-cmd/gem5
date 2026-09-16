@@ -194,6 +194,9 @@ class SimpleIndirectPredictorCL(Component):
         s.ckpt_squash_to = CallerIfcCL()
         s.ckpt_squash_to //= s.ckpt_sram.squash_to
 
+        s.ckpt_clear = CallerIfcCL()
+        s.ckpt_clear //= s.ckpt_sram.clear
+
         s.ckpt_release_head = CallerIfcCL()
         s.ckpt_release_head //= s.ckpt_sram.release_head
 
@@ -304,6 +307,14 @@ class SimpleIndirectPredictorCL(Component):
         # --- Interfaces ---
         s.checkpoint_empty_req = CalleeIfcCL(
             method=lambda tid: s.ckpt_is_empty(tid),
+            rdy=lambda: True,
+            Type=None,
+        )
+        # fv-strict R26 (bpred_unit 1471): expose the checkpoint-list head as a
+        # CalleeIfcCL so the parent reads it through an interface port instead
+        # of calling s.ipred.ckpt_head(...) directly.
+        s.checkpoint_head_req = CalleeIfcCL(
+            method=lambda tid: s.ckpt_head(tid),
             rdy=lambda: True,
             Type=None,
         )
@@ -577,7 +588,10 @@ class SimpleIndirectPredictorCL(Component):
         tid = req.iPred_squash_to_tid
         bb_idx = req.iPred_squash_to_bb_idx
         if bb_idx < 0:
-            s.ckpt_sram.clear(tid)
+            # fv-strict R26: route the StorageManager clear through a
+            # CallerIfcCL port.  Same-cycle buffering into the SM's
+            # _pending_pc_* buffer is unchanged — no visibility shift.
+            s.ckpt_clear(tid)
             return None
         if bb_idx >= s.ckpt_depth():
             return

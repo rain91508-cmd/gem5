@@ -168,6 +168,9 @@ class RASCL(Component):
         s.ckpt_squash_to = CallerIfcCL()
         s.ckpt_squash_to //= s.ckpt_sram.squash_to
 
+        s.ckpt_clear = CallerIfcCL()
+        s.ckpt_clear //= s.ckpt_sram.clear
+
         s.ckpt_release_head = CallerIfcCL()
         s.ckpt_release_head //= s.ckpt_sram.release_head
 
@@ -401,7 +404,11 @@ class RASCL(Component):
                 # truncate the WHOLE SM via clear(tid) (pending op, applied in
                 # the StorageManager @update_ff). NEVER a no-op.
                 if bb_idx < 0:
-                    s.ckpt_sram.clear(tid)
+                    # fv-strict R19/R26: route the StorageManager clear through
+                    # a CallerIfcCL port (same idiom as ckpt_squash_to above).
+                    # Same-cycle buffering into the SM's _pending_pc_* buffer
+                    # is unchanged — no visibility shift.
+                    s.ckpt_clear(tid)
                 elif 0 <= bb_idx < s.ckpt_depth():
                     entry = s.ckpt_get_by_index(bb_idx)
                     if entry.valid:
@@ -463,6 +470,14 @@ class RASCL(Component):
         # --- Interface ports ---
         s.checkpoint_empty_req = CalleeIfcCL(
             method=lambda tid: s.ckpt_is_empty(tid),
+            rdy=lambda: True,
+            Type=None,
+        )
+        # fv-strict R26 (bpred_unit 1468): expose the checkpoint-list head as a
+        # CalleeIfcCL so the parent reads it through an interface port instead
+        # of calling s.ras.ckpt_head(...) directly.
+        s.checkpoint_head_req = CalleeIfcCL(
+            method=lambda tid: s.ckpt_head(tid),
             rdy=lambda: True,
             Type=None,
         )
