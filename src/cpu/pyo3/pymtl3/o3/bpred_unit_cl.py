@@ -554,13 +554,42 @@ class BPredUnitCL(Component):
         # this hand-off used to be a MODULE-level dict that survived every
         # BPredUnitCL construction and poisoned later tests' "fresh"
         # predictors with stale GHR residue; it now lives per-component and
-        # per-thread here, cold at construct and at reset, exactly like the
-        # other `_pending_*` method-to-method buffers above.  Encoding keeps
-        # the res>=0 sentinel semantics of the old dict: slot 0 means "no
-        # pending", the _do_squash FIXC arm stores `resolved_ghr + 1`, and
-        # _predict consumes with `res = slot - 1` and clears the slot back to
-        # 0 (same-cycle visibility, same read-modify-write order).
-        s._pending_vfx_pend = [0] * s.cfg_num_threads
+        # per-thread here, cold at construct and at reset.
+        # fv-strict (2026-09-16, d1fd45b5db follow-up): the hand-off is
+        # ff-REGISTERED, because a single variable cannot be written by both
+        # an @update_once arm and a CalleeIfcCL clear without violating
+        # R_VAR.  `_do_squash` (an @update_once arm) writes the working copy
+        # `s._next_vfx_pend`; the `up_bpu` @update_ff commits it to the
+        # registered `s._state_vfx_pend`; `_predict` (a CalleeIfcCL) READS
+        # the registered copy.  The armed value therefore becomes visible
+        # to the consumer one tick after the arming squash instead of in the
+        # same tick.  This was measured to re-time an EMPTY class: the
+        # arm -> consume gap had 0 same-tick events across 19 profiling runs
+        # (6 ELFs x 3 seeds; min gap 1 tick), so no consumer ever observed
+        # the armed value in its arming tick.  Encoding keeps the res>=0
+        # sentinel semantics of the old dict: slot 0 means "no pending", the
+        # _do_squash FIXC arm stores `resolved_ghr + 1`, and _predict
+        # consumes with `res = slot - 1`.
+        #
+        # fv-strict (2026-09-17): the clear is now a SEPARATE per-thread
+        # FLAG, so every variable lives in exactly ONE write context and no
+        # R_VAR waiver is needed:
+        #   `_next_vfx_pend`   written ONLY by @update_once (up_bpu_comb:
+        #                      the clear-fold, then the _do_squash arm),
+        #   `_state_vfx_pend`  written ONLY by @update_ff (up_bpu commit),
+        #   `_pending_vfx_clr` written by the _predict CalleeIfcCL (SET, the
+        #                      one write a callee is allowed: R19) and
+        #                      consumed-and-cleared by the SAME @update_once
+        #                      fold that reads it (a clear-to-initial write
+        #                      to a pending_* var, which R_VAR exempts).
+        # A callee may not write `next_*` (R_FV05) and may not write
+        # `state_*` (R15), so before this split the consumer's clear had to
+        # land on the SAME variable the arm wrote -- the two-context shape
+        # the waiver excused.  The consumer now only RAISES a flag; the
+        # @update_once fold applies it.
+        s._next_vfx_pend = [0] * s.cfg_num_threads
+        s._state_vfx_pend = [0] * s.cfg_num_threads
+        s._pending_vfx_clr = [0] * s.cfg_num_threads
         # __VAND_FIXC_END__
         # Persistent last placeholder bb_idx (committed by @update_ff).
         # Used to REUSE a placeholder for the same branch PC so wrong-path
@@ -754,9 +783,12 @@ class BPredUnitCL(Component):
         def _make_drain_resp(complete):
             return _DrainCompleteResp(complete)
 
+        # R20: the method writes the `_pending_vfx_clr` pending buffer, so
+        # the rdy guard must reference it (the hand-off clear must be folded
+        # away before a prediction may consume the slot again).
         s.predict_req = CalleeIfcCL(
             method=(lambda msg: s._predict(msg)),
-            rdy=lambda: True,
+            rdy=lambda: s._pending_vfx_clr[0] == 0,
             Type=BPUPredictResp,
         )
         s.update_req = CalleeIfcCL(
@@ -923,7 +955,9 @@ class BPredUnitCL(Component):
                 s._pending_squash_prealloc_bb_idx = [
                     s._cfg_INVALID
                 ] * s.cfg_num_threads
-                s._pending_vfx_pend = [0] * s.cfg_num_threads
+                s._next_vfx_pend = [0] * s.cfg_num_threads
+                s._state_vfx_pend = [0] * s.cfg_num_threads
+                s._pending_vfx_clr = [0] * s.cfg_num_threads
                 s._next_last_placeholder_bb_idx = [
                     s._cfg_INVALID
                 ] * s.cfg_num_threads
@@ -977,6 +1011,20 @@ class BPredUnitCL(Component):
                     s._state_last_placeholder_bb_idx[tid] = (
                         s._next_last_placeholder_bb_idx[tid]
                     )
+
+                # FIXC: commit the resolved post-squash GHR hand-off (the
+                # @update_once-armed working copy into its registered
+                # anchor).  See the declaration for the arm/commit/consume
+                # timeline.
+                # fv-strict (2026-09-17): this @update_ff MUST NOT clear
+                # `_pending_vfx_clr`.  CL runs @update_ff BEFORE
+                # @update_once in the same sim_tick, so an ff clear here
+                # pre-empts the up_bpu_comb fold (measured: the fold always
+                # observed clr==0, its clear branch was unreachable, and the
+                # hand-off slot never retired).  The flag's clear-to-initial
+                # write belongs to its LAST consumer -- the fold.
+                for tid in range(s.cfg_num_threads):
+                    s._state_vfx_pend[tid] = s._next_vfx_pend[tid]
 
                 # Commit next-state pipeline registers
                 s._state_reg_pipe_occupied = s._pending_pipe_occupied
@@ -1035,6 +1083,31 @@ class BPredUnitCL(Component):
             buffers sub-component operations, and computes next FSM state.
             Squash has priority over update; update extends an active walk.
             """
+
+            # __VAND_FIXC_BEGIN__
+            # FIXC clear-fold (fv-strict 2026-09-17).  The hand-off slot is a
+            # 3-state cell: the @update_once arm (_do_squash, later in THIS
+            # block) drives `_next_vfx_pend` with the resolved GHR + 1; the
+            # registered `_state_vfx_pend` is its committed image; and the
+            # consumer (_predict, a CalleeIfcCL) can neither write `next_*`
+            # (R_FV05) nor `state_*` (R15), so it raises `_pending_vfx_clr`
+            # instead.  This fold is the ONLY place that applies that clear.
+            #
+            # ORDERING (measured, see the block test): the fold runs at the
+            # TOP of up_bpu_comb, i.e. BEFORE the _do_squash arm later in the
+            # same block, so the arm's own write always wins for the cycle it
+            # fires in and the carry-forward can never clobber it.  A clear
+            # raised after this fold is applied at the NEXT tick's fold (the
+            # flag is not cleared by @update_ff, so it cannot be lost to
+            # schedule order).
+            for tid in range(s.cfg_num_threads):
+                if s._pending_vfx_clr[tid] != 0:
+                    s._next_vfx_pend[tid] = 0
+                    # Last consumer clears (R_VAR clear-to-initial write).
+                    s._pending_vfx_clr[tid] = 0
+                else:
+                    s._next_vfx_pend[tid] = s._state_vfx_pend[tid]
+            # __VAND_FIXC_END__
 
             # Reset next-state accumulators
             s._next_perf_mispredicts = 0
@@ -1354,7 +1427,15 @@ class BPredUnitCL(Component):
             return BPUPredictResp(bpu_predict_resp_valid=False)
 
         # --- 1-cycle mode: complete prediction immediately ---
-        return s._complete_prediction(
+        # __VAND_FIXC_BEGIN__
+        # Callee-only body (NOT reachable from the up_bpu_comb @update_once;
+        # _complete_prediction above is the SHARED helper and carries no
+        # write for exactly this reason).  The hand-off slot is consumed by
+        # this one predict, so the clear flag is RAISED here -- the single
+        # write context this variable has.  A CalleeIfcCL may not write
+        # state_ (R15) nor next_ (R_FV05), so the clear is applied later by
+        # the up_bpu_comb @update_once fold from this flag.
+        resp = s._complete_prediction(
             pc,
             tid,
             btb_hit,
@@ -1368,6 +1449,9 @@ class BPredUnitCL(Component):
             cond_bb_idx,
             btb_inst_size,
         )
+        s._pending_vfx_clr[tid] = 1
+        return resp
+        # __VAND_FIXC_END__
 
     def _complete_prediction(
         s,
@@ -1578,8 +1662,17 @@ class BPredUnitCL(Component):
         # rv64ui-p Testbench ISAs.  `prealloc_target` is no longer consumed
         # by a successor (diag-only reader); `condOwnAlloc` marks the own row.
         # __VAND_FIXC_BEGIN__
-        _vfx_res = s._pending_vfx_pend[tid] - 1
-        s._pending_vfx_pend[tid] = 0
+        # Read the REGISTERED hand-off (committed by the up_bpu @update_ff).
+        # This helper is the SHARED body: it is reached from BOTH the
+        # up_bpu_comb @update_once (Stage 2 of the 2-cycle pipeline) and the
+        # _predict CalleeIfcCL (1-cycle mode), so its reachability is
+        # transitive and it must contain NO write that is not legal in BOTH
+        # contexts.  It therefore only READS here.  The clear flag that
+        # retires the hand-off is raised by the CALLEE-ONLY wrapper
+        # (_predict, right at its `_complete_prediction` call site) -- see
+        # there.  The actual clear itself is applied by the up_bpu_comb fold
+        # (a clear-to-initial write, R_VAR-exempt).
+        _vfx_res = s._state_vfx_pend[tid] - 1
         _vfx_pend = _vfx_res >= 0
         # __VAND_FIXC_END__
         # LAZY one-ck-per-row (2026-09-15, analyzer-confirmed plan-gap fix;
@@ -2275,7 +2368,7 @@ class BPredUnitCL(Component):
                 _vfx_res = (
                     (int(_vfx_base) << 1) | (1 if req.bpu_squash_taken else 0)
                 ) & 0xFFFFF
-            s._pending_vfx_pend[tid] = _vfx_res + 1
+            s._next_vfx_pend[tid] = _vfx_res + 1
 
             # iPred correct — P3: only for the entry that allocated its OWN
             # iPred checkpoint; an inherited idx is a shared row owned by an
