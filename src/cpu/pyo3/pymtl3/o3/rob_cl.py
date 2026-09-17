@@ -210,7 +210,6 @@ class ROBCL(Component):
         cfg_smt_rob_threshold=P.smtROBThreshold,
         cfg_num_checkpoints=P.MaxCheckpoints,
         cfg_num_sres=4,
-        cfg_squash_ranges_max=8,
     ):
 
         # ------------------------------------------------------------------
@@ -226,17 +225,24 @@ class ROBCL(Component):
         s._cfg_smt_rob_threshold = cfg_smt_rob_threshold
         s._cfg_num_checkpoints = cfg_num_checkpoints
         # ADR 0034 §2: number of SREs per thread maintained in the ROB.
+        # ADR 0046 §3 (config-coupling guard): the SRE pool is the sole owner
+        # of the insert-side dispatch stall.  That subsumption of the deleted
+        # squash-range ledger's R6 gate assumed the pool is the TIGHTER
+        # constraint, i.e. `cfg_num_sres` < the deleted pool size (8).  The
+        # invariant was verified only for the shipped default `cfg_num_sres=4`
+        # and has NOT been re-derived for any larger value — a larger pool can
+        # hold MORE concurrent SQUASHING epochs than the ledger could, so
+        # raising it invalidates the subsumption and requires re-running the
+        # ADR-0046 validation.  Documented note (not an assert): the coupling is
+        # a review obligation on a config knob, not a structural impossibility,
+        # and a hard assert would reject configurations that merely need
+        # re-validation.
         s._cfg_num_sres = cfg_num_sres
-        # ADR 0045 §2 / ROB spec §3.6.3: per-thread squash-range ledger pool
-        # size.  8 ≥ InsertWidth so a quiet pipeline never stalls on the pool
-        # (measured live peak ≤ 2 under R4); the pool's backpressure is the
-        # rob_insert ack=False path (R6), reusing ADR 0034's SRE-exhaustion
-        # channel.
-        s._cfg_squash_ranges_max = cfg_squash_ranges_max
-        # cfg_ alias for the ledger's empty-slot sentinel (fv-strict range
-        # bound / constant-init recognition): seqnum 0 is never a real
-        # in-flight seqnum, so slot bound==0 marks the slot empty.
-        s._cfg_squash_range_invalid = 0
+        # ADR 0046 §2 (R5 load-bearing comment): the SRE transition commits in
+        # up_rob_ff ONE cycle after O3Control fires the NEW walk request, so on
+        # the NEW-walk cycle the SRE union covers none of the current squash's
+        # entries.  R5 (`rob_squash_walk_req and seqnum > SQ`) is therefore the
+        # walk's ONLY same-cycle coverage, at all four of its sites.
         # cfg_ aliases for P.* constants (fv-strict range bound recognition)
         s._cfg_max_dest_regs = P.MaxDestRegs
         s._cfg_max_misc_regs = P.MaxMiscRegs
@@ -329,46 +335,6 @@ class ROBCL(Component):
         s._state_done_squashing = [True] * s._cfg_max_threads
         s._state_squashed_seqnum = [0] * s._cfg_max_threads
         s._state_squash_it = [0] * s._cfg_max_threads
-        # Revision 6i, repaired by ADR 0045 / ROB spec §3.6.3: per-thread
-        # SQUASH-RANGE LEDGER — a BOUNDED pool of (bound, tail] seqnum windows,
-        # one record per outstanding wrong-path epoch still owed dest-register
-        # reclaims.  Fixed array of `cfg_squash_ranges_max` slots per thread,
-        # ascending by bound, plus an occupancy count.  Replaces 6i's unbounded
-        # Python list (whose `bounds-only` insertion scan appended nested
-        # overlapping ranges — the ADR 0045 defect).
-        #
-        # Slot semantics (spec §3.6.3 "State"):
-        #   bound[k] == 0  => slot EMPTY (seqnum 0 is never an in-flight
-        #                     seqnum, so it is the pool's empty sentinel)
-        #   0 <= k < count => live range (bound[k], tail[k]]
-        #   k >= count     => free
-        # Invariants I1-I4 hold after every insert (R1): bounds strictly
-        # ascending, pairwise non-overlapping, tails strictly ascending, and
-        # every squashed live entry a member of exactly one range.
-        # Element-wise row construction (NOT `[[x]*c]*r`, which aliases the
-        # inner rows across threads).
-        # cl_check: const_func
-        def _make_range_bound():
-            result = [None] * s._cfg_max_threads
-            for t in range(s._cfg_max_threads):
-                result[t] = [s._cfg_squash_range_invalid] * (
-                    s._cfg_squash_ranges_max
-                )
-            return result
-
-        # cl_check: const_func
-        def _make_range_tail():
-            result = [None] * s._cfg_max_threads
-            for t in range(s._cfg_max_threads):
-                result[t] = [0] * s._cfg_squash_ranges_max
-            return result
-
-        s._state_squash_range_bound = _make_range_bound()
-        s._state_squash_range_tail = _make_range_tail()
-        # Repurposed dead field (ADR 0045 §4): occupancy count == number of
-        # live slots [0, count).  Also the R6 dispatch-stall condition
-        # (count == cfg_squash_ranges_max).
-        s._state_squash_ranges_tail = [0] * s._cfg_max_threads
         s._state_replay_walk_in_progress = [False] * s._cfg_max_threads
         s._state_free_walk_in_progress = [False] * s._cfg_max_threads
         s._state_replay_walk_ptr = [0] * s._cfg_max_threads
@@ -388,6 +354,7 @@ class ROBCL(Component):
         s._state_ckpt_restore_seqnum = [0] * s._cfg_max_threads
         s._state_rob_entries = _make_entry_list()
         s._state_entries_changed = [False] * s._cfg_max_threads
+
         # ADR 0040 §4 (FINAL DESIGN 2026-08-21) — Mechanism 2: one shared
         # per-thread fault slot holding the OLDEST NON-SQUASHED faulted
         # entry's info (seqnum + fault + trap_updates). A younger fault
@@ -414,7 +381,9 @@ class ROBCL(Component):
             return FaultInfo()
 
         # cl_check: const_func
-        def _make_fault_info_valid(fault_code, fault_addr, fault_addr2, fault_inst):
+        def _make_fault_info_valid(
+            fault_code, fault_addr, fault_addr2, fault_inst
+        ):
             """R_FV08/R32: fresh populated FaultInfo for the Mechanism-2 slot.
 
             The descriptor is stored by REFERENCE into the slot (and forwarded
@@ -445,39 +414,41 @@ class ROBCL(Component):
         # state: 0=IDLE, 1=DISPATCHING, 2=SQUASHING
         # ------------------------------------------------------------------
         # ------------------------------------------------------------------
-        # ADR 0045 / spec §3.6.3: squash-range ledger read/apply helpers.
-        # Pure reads (no writes, no interface calls, constant-bound loops), so
-        # they are R_FV08-pure and callable from @update_ff, @update_once and
-        # CalleeIfcCL methods alike.  Factoring them out keeps the O(8)
-        # membership scan in ONE place (spec §3.6.2/§3.6.3 apply it at every
-        # in-range test).
+        # ADR 0046 §1 / spec §3.6.2: SRE-union membership read helper — the
+        # free-on-complete walk's range source (replaces the deleted ADR-0045
+        # squash-range ledger predicate).
+        # Pure reads (no writes, no interface calls, constant-bound loop over
+        # range(cfg_num_sres)), so it is R_FV08-pure and callable from
+        # @update_ff, @update_once and CalleeIfcCL methods alike.
         # ------------------------------------------------------------------
 
-        def _in_squash_range(tid, seqnum):
-            """R5/§3.6.2 membership: seqnum in any live (bound, tail] range.
+        def _in_sre_union(tid, seqnum):
+            """§3.6.2 membership: seqnum wrong-path of some SQUASHING SRE.
 
-            Env-gated same-cycle NEW-walk window (R5) is applied by the
-            CALLERS (they own `req.rob_squash_walk_req` / SQ), not here.
-            Slot semantics: live slots are [0, occupancy); bound == 0 is the
-            empty sentinel, so an empty slot can never match a real seqnum
-            (seqnum 0 is never in flight).
+            True iff `∃ sid : SRE[sid].state == SQUASHING (2) ∧
+            SRE[sid].boundary < seqnum <= SRE[sid].youngest`.
+
+            `boundary < seqnum` is the wrong-path test (ADR 0034 §5: entries
+            with `seqnum > boundary` issue as NOPs); `seqnum <= youngest` keeps
+            it a UNION over epochs — an IDLE slot is state 0 and so never
+            matches, and a SQUASHING SRE always carries a real `boundary` (the
+            squash seqnum) plus a real `youngest` (the frozen last-dispatched
+            seqnum), so no empty-slot sentinel is needed here.
+
+            The env-gated same-cycle NEW-walk window (R5) is applied by the
+            CALLERS (they own `req.rob_squash_walk_req` / SQ), not here — R5 is
+            the walk's ONLY same-cycle coverage because this predicate reads
+            committed SRE state, which lags the walk request by one cycle.
             """
-            bound_arr = s._state_squash_range_bound[tid]
-            tail_arr = s._state_squash_range_tail[tid]
-            count = s._state_squash_ranges_tail[tid]
-            for k in range(s._cfg_squash_ranges_max):
-                if k >= count:
-                    break
-                if seqnum > bound_arr[k] and seqnum <= tail_arr[k]:
+            for sid in range(s._cfg_num_sres):
+                sre = s._state_sre_list[tid][sid]
+                if (
+                    sre["state"] == 2
+                    and seqnum > sre["boundary"]
+                    and seqnum <= sre["youngest"]
+                ):
                     return True
             return False
-
-        # R4 eviction scratch: the ledger is released at the retire site, so
-        # the survivor set is rebuilt in place.  Scratch is a construct-local
-        # fixed buffer (not component state), re-entered from scratch on every
-        # retire — the bimodal/sa-fv-sq diag-buffer idiom.
-        _range_rel_b = [0] * s._cfg_squash_ranges_max
-        _range_rel_t = [0] * s._cfg_squash_ranges_max
 
         def _mark_reclaimed(tid, rob_idx):
             """R19/R15: buffer a Phase-3 reclaim stamp for up_rob_ff.
@@ -671,7 +642,9 @@ class ROBCL(Component):
             # is returned combinationally. up_rob_ff inserts at the same
             # state tail (no other pending op moves it), so the computed
             # rob_idx equals the slot the entry actually occupies.
-            work_tail = s._state_tail_ptr[tid] if tid < s._cfg_max_threads else 0
+            work_tail = (
+                s._state_tail_ptr[tid] if tid < s._cfg_max_threads else 0
+            )
             work_max_e = (
                 s._state_max_entries[tid] if tid < s._cfg_max_threads else 0
             )
@@ -712,19 +685,6 @@ class ROBCL(Component):
                         # to a SQUASHING SRE with a stale boundary, causing
                         # them to be incorrectly treated as wrong-path at
                         # issue time and deadlocking the ROB.
-                        resp.rob_insert_ack[i] = False
-                        continue
-                    # ADR 0045 R6 (the squash-range pool's backpressure):
-                    # while the per-thread ledger is FULL, stop accepting new
-                    # instructions into the ROB.  Rename sees ack=False →
-                    # Blocked → Dispatch stalls, so no new wrong-path work is
-                    # created while the saturated pool drains via R4.  The
-                    # SQUASH path itself is never gated (R3: a squash with a
-                    # full pool merges into the topmost range).  Reuses ADR
-                    # 0034's SRE-exhaustion channel (same ack=False form).
-                    if s._state_squash_ranges_tail[tid] >= (
-                        s._cfg_squash_ranges_max
-                    ):
                         resp.rob_insert_ack[i] = False
                         continue
                     resp.rob_insert_ack[i] = True
@@ -1272,7 +1232,7 @@ class ROBCL(Component):
                         if req.rob_squash_walk_req and entry.seqnum > SQ:
                             _in_range = True
                         else:
-                            _in_range = _in_squash_range(tid, entry.seqnum)
+                            _in_range = _in_sre_union(tid, entry.seqnum)
                         # Stop if we've reached the ROB head (oldest entry).
                         is_at_head = free_ptr == s._state_head_ptr[tid]
                         # Free-on-complete: only a WB'd (can_commit) and
@@ -1305,8 +1265,12 @@ class ROBCL(Component):
                             # ANALYZER-DIAG (env-gated): log Phase-3 free beats
                             # for the double-free victim phys reg.
                             if os.environ.get("DF_TRACE_P175"):
-                                s._df_cycle = s._df_cycle + 1  # cl_check: allow=R19 diag-only (DF_TRACE_P175), also written in up_rob_ff
-                                s._df_simcycle = s._df_simcycle + 1  # cl_check: allow=R19 diag-only (DF_TRACE_P175), also written in up_rob_ff
+                                s._df_cycle = (
+                                    s._df_cycle + 1
+                                )  # cl_check: allow=R19 diag-only (DF_TRACE_P175), also written in up_rob_ff
+                                s._df_simcycle = (
+                                    s._df_simcycle + 1
+                                )  # cl_check: allow=R19 diag-only (DF_TRACE_P175), also written in up_rob_ff
                                 for _d in range(s._cfg_max_dest_regs):
                                     if _d >= entry.num_dests:
                                         break
@@ -1364,7 +1328,7 @@ class ROBCL(Component):
                             if req.rob_squash_walk_req and _pe.seqnum > SQ:
                                 _any_pending = True
                                 break
-                            if _in_squash_range(tid, _pe.seqnum):
+                            if _in_sre_union(tid, _pe.seqnum):
                                 _any_pending = True
                                 break
                         free_done = not _any_pending
@@ -1493,8 +1457,8 @@ class ROBCL(Component):
                             break
                         phys_idx = s._phys_index(tid, free_ptr)
                         entry = s._state_rob_entries[phys_idx]
-                        # Ledger membership: entry in some live (bound, tail].
-                        _in_range = _in_squash_range(tid, entry.seqnum)
+                        # SRE-union membership (ADR 0046 §1, spec §3.6.2).
+                        _in_range = _in_sre_union(tid, entry.seqnum)
                         # Stop if we've reached the ROB head (oldest entry).
                         is_at_head = free_ptr == s._state_head_ptr[tid]
                         # Free-on-complete: only a WB'd (can_commit) and
@@ -1554,7 +1518,7 @@ class ROBCL(Component):
                             # _is_reclaimed (this cycle's stamps included).
                             if _is_reclaimed(tid, _pe.rob_idx):
                                 continue
-                            if _in_squash_range(tid, _pe.seqnum):
+                            if _in_sre_union(tid, _pe.seqnum):
                                 _any_pending = True
                                 break
                         free_done = not _any_pending
@@ -1789,11 +1753,6 @@ class ROBCL(Component):
                 s._state_done_squashing = [True] * s._cfg_max_threads
                 s._state_squashed_seqnum = [0] * s._cfg_max_threads
                 s._state_squash_it = [0] * s._cfg_max_threads
-                # ADR 0045 / spec §3.6.3: reset the bounded squash-range
-                # ledger (R_FV04: element writes, no ListComp).
-                s._state_squash_range_bound = _make_range_bound()
-                s._state_squash_range_tail = _make_range_tail()
-                s._state_squash_ranges_tail = [0] * s._cfg_max_threads
                 s._state_replay_walk_in_progress = [False] * s._cfg_max_threads
                 s._state_free_walk_in_progress = [False] * s._cfg_max_threads
                 s._state_replay_walk_ptr = [0] * s._cfg_max_threads
@@ -1856,9 +1815,7 @@ class ROBCL(Component):
                 # R17: pending_set_end_of_bb and the reclaim buffer must be
                 # reset to their construct initial values too.
                 s._pending_set_end_of_bb = None
-                s._pending_reclaim_entries = [None] * (
-                    2 * s._cfg_squash_width
-                )
+                s._pending_reclaim_entries = [None] * (2 * s._cfg_squash_width)
                 s._pending_reclaim_count = 0
                 # ANALYZER-DIAG (env-gated, DF_TRACE_P175) cycle counters (R17).
                 s._df_cycle = 0
@@ -2028,18 +1985,12 @@ class ROBCL(Component):
                         # from processing new entries inserted after the
                         # squash (which also have seqnum > SQ).
                         s._state_walk_tail[stid] = squash_tail
-                        # Revision 6i (USER-AUTHORIZED FINAL): update the
-                        # per-thread squash range-list.  A squash is a
-                        # boundary (squash-up-to): its range is
-                        # (bound, tail] = (seqnum, tail-at-squash].  NEW-ABOVE
-                        # if bound > every existing range's bound → append a
-                        # disjoint range.  SUBSUMES if bound <= a range's
-                        # bound → collapse that range + all above into
-                        # (bound, tail] (older ranges below kept).  This makes
-                        # two same-SQ squashes collapse into one range, so the
-                        # free-on-complete walk reclaims each entry once
-                        # (no re-free → no double-free).
-                        _bound = squash_req.seqnum
+                        # ADR 0046 §1: the per-thread squash-range LEDGER that
+                        # used to be built here (revision 6i, repaired by
+                        # ADR 0045 rules R1-R4) is DELETED.  The free-on-
+                        # complete walk's membership is now the SRE union
+                        # (_in_sre_union, spec §3.6.2) over the SRE state
+                        # frozen by the transition below.
                         # ANALYZER-DIAG (env-gated, TRACE_D2R): the range-insert
                         # trace MOVED out of up_rob_ff (R_FV08: @update_ff may
                         # not call print) to the legal @update_once block
@@ -2054,98 +2005,26 @@ class ROBCL(Component):
                             if _tm_dbg > 0:
                                 _ty_dbg = (squash_tail - 1) % _tm_dbg
                             s._next_diag_range_valid = True
-                            s._state_diag_range_bound = _bound
+                            s._state_diag_range_bound = squash_req.seqnum
                             s._state_diag_range_cnt = s._state_count[stid]
                             s._state_diag_range_tailptr = s._state_tail_ptr[
                                 stid
                             ]
                             s._state_diag_range_squash_tail = squash_tail
-                            s._state_diag_range_tail_seq = s._state_rob_entries[
-                                s._phys_index(stid, _ty_dbg)
-                            ].seqnum
-                            s._state_diag_range_occ = (
-                                s._state_squash_ranges_tail[stid]
+                            s._state_diag_range_tail_seq = (
+                                s._state_rob_entries[
+                                    s._phys_index(stid, _ty_dbg)
+                                ].seqnum
                             )
-                        # Revision 6j (USER-AUTHORIZED): compute the range tail
-                        # from the COMMITTED ROB state at squash-commit time
-                        # (the youngest in-range seqnum = tail-1's seqnum),
-                        # NOT the stale request-time physical squash_tail.
-                        # (squash handling runs before insert in up_rob_ff, so
-                        # _state_tail_ptr is the prior cycle's committed tail.)
-                        _tail_seq = 0
-                        _tm = s._state_max_entries[stid]
-                        if s._state_count[stid] > 0:
-                            _ty = s._state_tail_ptr[stid]
-                            if _tm > 0:
-                                _ty = (s._state_tail_ptr[stid] - 1) % _tm
-                            _ty_phys = s._phys_index(stid, _ty)
-                            _tail_seq = s._state_rob_entries[_ty_phys].seqnum
-                        # Guard the empty-ROB-at-count-1 case: if the youngest
-                        # in-range seqnum equals the bound, the range
-                        # (bound, bound] is empty (no seqnum > bound in flight)
-                        # — still record it (R2 empty anchor) so a later
-                        # SUBSUMES/NEW-ABOVE has a stable anchor, but the walk's
-                        # membership check (strict > bound) yields nothing.
-                        _tail = _tail_seq
-                        # ---- ADR 0045 / spec §3.6.3 R1: ABSORB-SUBSUME insert.
-                        # Select on TAIL-ABSORBABILITY: k := first slot with
-                        # tail >= b (NOT 6i's bounds-only scan, which let a
-                        # bound strictly inside the topmost range fall through
-                        # to NEW-ABOVE and append a nested range — the defect).
-                        _rb_arr = s._state_squash_range_bound[stid]
-                        _rt_arr = s._state_squash_range_tail[stid]
-                        _cnt = s._state_squash_ranges_tail[stid]
-                        _sub_k = -1
-                        for _k in range(s._cfg_squash_ranges_max):
-                            if _k >= _cnt:
-                                break
-                            if _rt_arr[_k] >= _bound or _rb_arr[_k] >= _bound:
-                                _sub_k = _k
-                                break
-                        if _sub_k < 0 and _cnt < s._cfg_squash_ranges_max:
-                            # NEW-ABOVE: b exceeds every live tail and a slot is
-                            # free.  Appending a slot with bound > all tails
-                            # preserves I1/I2/I3 by construction.
-                            _rb_arr[_cnt] = _bound
-                            _rt_arr[_cnt] = _tail
-                            s._state_squash_ranges_tail[stid] = _cnt + 1
-                        elif _sub_k < 0:
-                            # R3: pool FULL and no absorbing slot — MERGE into
-                            # the TOPMOST range (squash is NEVER rejected; the
-                            # pool's backpressure is dispatch-side, R6).
-                            _top_k = s._cfg_squash_ranges_max - 1
-                            if _tail > _rt_arr[_top_k]:
-                                _rt_arr[_top_k] = _tail
-                        else:
-                            # ABSORB-SUBSUME: collapse [sub_k, cnt) into one
-                            # range (min bound, max tail).  The tail max-kills
-                            # the 6i SUBSUMES-shrink latent defect (ADR 0045).
-                            _nb = _bound
-                            if _rb_arr[_sub_k] < _nb:
-                                _nb = _rb_arr[_sub_k]
-                            _nt = _tail
-                            for _j in range(s._cfg_squash_ranges_max):
-                                if _j < _sub_k:
-                                    continue
-                                if _j >= _cnt:
-                                    break
-                                if _rt_arr[_j] > _nt:
-                                    _nt = _rt_arr[_j]
-                            _rb_arr[_sub_k] = _nb
-                            _rt_arr[_sub_k] = _nt
-                            s._state_squash_ranges_tail[stid] = _sub_k + 1
-                        # Env-gated I1-I4 post-condition check (assert-style;
-                        # bare assert is R_FV08-legal — no print here).
-                        if os.environ.get("FV_RANGE_CHECK"):
-                            _cc = s._state_squash_ranges_tail[stid]
-                            for _i in range(s._cfg_squash_ranges_max):
-                                if _i >= _cc:
-                                    break
-                                assert _rb_arr[_i] != s._cfg_squash_range_invalid
-                                assert _rt_arr[_i] >= _rb_arr[_i]
-                                if _i > 0:
-                                    assert _rb_arr[_i] > _rt_arr[_i - 1]
-                                    assert _rt_arr[_i] > _rt_arr[_i - 1]
+                            # ADR 0046: the ledger occupancy counter is gone;
+                            # report the pre-transition SRE occupancy instead
+                            # (same quantity the deleted gate would have
+                            # specialised on).
+                            _occ_dbg = 0
+                            for _sd in range(s._cfg_num_sres):
+                                if s._state_sre_list[stid][_sd]["state"] == 2:
+                                    _occ_dbg += 1
+                            s._state_diag_range_occ = _occ_dbg
                     # ADR 0034 §2: apply squash to SREs for this thread.
                     # Inlined from the module-level _apply_squash_to_sres
                     # (R_FV08: @update_ff may only call builtins or pure
@@ -2229,7 +2108,9 @@ class ROBCL(Component):
                                     s._state_diag_stamp_was_sq = (
                                         _was_already_squashed
                                     )
-                                    s._state_diag_stamp_sq_seq = entry.squash_seq
+                                    s._state_diag_stamp_sq_seq = (
+                                        entry.squash_seq
+                                    )
                                     s._state_diag_stamp_cur_sq = (
                                         s._state_squashed_seqnum[tid]
                                     )
@@ -2586,39 +2467,13 @@ class ROBCL(Component):
                         phys_idx = s._phys_index(rtid, last_lp)
                         last_entry = s._state_rob_entries[phys_idx]
                         s._state_committed_seqnum[rtid] = last_entry.seqnum
-                        # ---- ADR 0045 R4 (release aligned with retirement):
-                        # immediately AFTER the committed_seqnum update, drop
-                        # every range whose tail <= committed.  A retired tail
-                        # certifies each covered entry was already reclaimed:
-                        # in-order retirement cannot pass an in-range entry that
-                        # still awaits reclaim (the `reclaimed` gate above).
-                        # Ranges created this cycle have tail >= the youngest
-                        # in-flight seqnum > committed (the insert reads its
-                        # tail from an unretired ROB entry), so the skip rule is
-                        # automatic — no separate guard needed.
-                        # Compaction keeps I1/I2/I3 (order-preserving).
-                        _rel_b = s._state_squash_range_bound[rtid]
-                        _rel_t = s._state_squash_range_tail[rtid]
-                        _rel_cnt = s._state_squash_ranges_tail[rtid]
-                        _rel_cs = s._state_committed_seqnum[rtid]
-                        _keep = 0
-                        for _k in range(s._cfg_squash_ranges_max):
-                            if _k >= _rel_cnt:
-                                break
-                            if _rel_t[_k] <= _rel_cs:
-                                continue
-                            _range_rel_b[_keep] = _rel_b[_k]
-                            _range_rel_t[_keep] = _rel_t[_k]
-                            _keep += 1
-                        if _keep != _rel_cnt:
-                            for _k in range(s._cfg_squash_ranges_max):
-                                if _k < _keep:
-                                    _rel_b[_k] = _range_rel_b[_k]
-                                    _rel_t[_k] = _range_rel_t[_k]
-                                else:
-                                    _rel_b[_k] = s._cfg_squash_range_invalid
-                                    _rel_t[_k] = 0
-                            s._state_squash_ranges_tail[rtid] = _keep
+                        # ADR 0046 §1: the ADR-0045 R4 ledger release block that
+                        # used to sit here is DELETED with the ledger.  Its job
+                        # is done by the SRE drain (step 7.5 below), which reads
+                        # the SAME post-advance `committed_seqnum` in the SAME
+                        # up_rob_ff pass: for every epoch the ledger's release
+                        # and the SRE's drain coincide same-cycle (measured
+                        # gap_n = 0, ADR-0046 §1).
 
             # 7.5 ADR 0034 §2: SRE drain detection — when
             # committed_seqnum >= sre.youngest for a SQUASHING SRE,

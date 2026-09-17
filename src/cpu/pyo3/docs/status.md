@@ -6,340 +6,70 @@
 
 ***
 
-Last updated: 2026-09-16 (fv-strict campaign: Wave A merged+verified, Wave B in flight).
+Last updated: 2026-09-17 (ADR-0046: squash-range ledger DELETED, SRE pool is the walk's range source — merged, independently verified, committed).
 
 ## Current Focus
 
-**2026-09-16 — Task: clear ALL `cl_checker --fv-strict` violations for the CL model. DONE except 1 reported item: tree went 208 records/140 err/68 warn -> 1 err/0 warn, STAGED + INDEPENDENTLY VERIFIED.** Progress: **208 (140 err) → 152 records (91 err)**; 7 files merged+STAGED: `rename_cl` `storage_manager_cl` `per_thread_fetch_cl` `csr_file_cl` `write_back_cl` `read_operand_base_cl` `decode_cl`; each file individually `No violations found.`, **only 1 waiver added in total** (`sm:193 allow=R_VAR`, the `_pair_out` diag cell). Independent verification of Wave A = 44 OLD/NEW pairs, zero divergence (perms {1,2,3,7,11,42,99}, incl. `rv64si-p-icache-alias`/`fence_i` flush paths + `TRACE_D2R` stdout byte-identical). Policy amendments from the user this session: **P4b-AMENDED** — VAND-PAIR/`_pair_cur_max` and everything iterating that call log are DIAG → WAIVED, not restructured (but `R_FV*` rules never call `is_suppressed`, so an FV diag site still needs restructuring: `bac_cl:1015` R_FV02 is the one such case); **ROB squash ranges** — new `cfg_squash_ranges_max` (NOT rob_size) + **stall dispatch when full** + **release aligned with ROB release**, spec/ADR amendment first (analyzer `fv-rob-spec` dispatched for the exact predicate/bound proof/dispatch channel), so `rob_cl` implementation waits for the card. **§1.1 MANDATORY gate change** (measured, see plan-set §1.1): cycle COUNT is not an oracle on trap ELFs — unmodified code flips `rv64mi-p-illegal` 4376↔4390 run-to-run with an identical schedule hash, refuting the implementer's `DynamicSchedulePass` line-number story; the discriminating gate is the normalized **value stream** (`sed -E 's/ seq=[0-9]+//; s/=P[0-9]+/=P/g'`), which I re-verified myself = 0 diff on `illegal`/`dirty`/`lrsc` ×3 seeds while counts moved. Wave B in flight: `fv-sq` (state_sq R15/R_VAR = risky, aliasing), `fv-commit` (5 R17 resets + `open()` in up_commit + R20 waived), `fv-lsq` (13 sites/3 files, `FaultInfo`/`VMContext` per merged idiom), `fv-bpred` (7 files; R19/R26 callee-clears → `@update_ff` = the cycle-visibility question, gated by ADR-0042/43/44), `fv-bac` (waive diag + fix R_FV02 @1015). Side findings filed (plan-set §7): illegal-not-run-to-run-reproducible, `sa-*-pymtl3` conftest harness bug breaking ReadOperandInt/Mem, `per_thread_fetch_cl:649` phantom attribute. Note: whole-`o3/` checker run now exceeds 120 s (background it).
+**2026-09-17 — Task COMPLETE + COMMITTED: ADR-0046 — the squash-range ledger is DELETED; the SRE pool (ADR-0034) is now the ROB free-on-complete walk's range source.** End-to-end in one session: measurement → grill → plan-set → ADR → implement → independent verification → commit.
 
-## Prior focus (complete — moved to session_log)
+- **Change:** `pymtl3/o3/rob_cl.py` only. New pure helper `_in_sre_union(tid, seqnum)` (`∃ sid : state == SQUASHING ∧ boundary < sn ≤ youngest`) replaces `_in_squash_range` at its four call sites; **deleted**: `cfg_squash_ranges_max` (+ construct param), `_cfg_squash_range_invalid`, `_make_range_bound`/`_make_range_tail`, the 3 `_state_squash_range*` arrays + reset lines, `_in_squash_range`, `_range_rel_b`/`_range_rel_t`, the ABSORB-SUBSUME insert block + `FV_RANGE_CHECK` asserts, the R4 release block, and the **R6 insert gate**. **R5 is textually unchanged** at all four sites (Phase-3 beat selection + both `free_done` scans). IQ side (`int_iq_cl`/`mem_iq_cl`/`iq_cl`) untouched — it already consumes the SRE shadow via `rob_sre_query`, and the ADR-0034 §5 sticky stays.
+- **The measured licence.** For the ROB walk consumer, the swap predicate `(SRE-union ∨ R5)` is **exactly equivalent** to `(ledger ∨ R5)`: per-cycle covered-set symmetric difference over the FULL ROB-entry lifetime is **zero** (`diff_n = 0`, `led_only = 0`, `sre_only = 0`) on 6 ELFs × perms {1,2,3}; per-beat and `free_done` decisions agree (`beats_only_A/B = 0`, `fd_diff = 0`). The identity holds because `ledger.tail == SRE.youngest` per epoch and the ledger's release (`tail ≤ committed`, R4) and the SRE's drain (`committed ≥ youngest`) read the **same post-advance `committed_seqnum` in the same `up_rob_ff` pass** (`gap_n = 0`) — **refuting** ADR-0045 §3's premise that the SRE drains ~1 cycle earlier than the ledger releases.
+- **Why R5 must stay (and cannot be SRE-derived).** The SRE transition commits in `up_rob_ff` one cycle AFTER O3Control fires the NEW walk request (the squash is requested by a callee that may only buffer; the SRE list is `_state_*`, mutable only in `@update_ff`). So on the NEW-walk cycle the SRE union covers **none** of the current squash's entries (`r5_sre_covered = 0`), and without R5 a pure SRE-union predicate would report `free_done=True` before any reclaim is applied (`fd_only` = 33–400/test) → stranded dests → premature walk termination → hang. The `reclaimed` bit and the retire gate do **not** cover this. A **speculative SRE union ("Shape B")** was implemented and measured as the alternative: behaviourally equivalent on the corpus, but its pending terms are **inert** (`t2_pending_SQ = t4_fallthrough = disp_loadbearing = bound_bite = 0` on all 18 runs — the DISPATCHING branch admits exactly `sn > SQ`), at ~4× per-entry compare cost, and riding on an undocumented timing property. **User decision: keep R5 verbatim (Shape A).**
+- **R6 backpressure: subsumption, verified.** The ledger's R6 (`rob_insert` `ack=False` while the range pool is full) was a **second `ack=False` on a channel ADR-0034 already owns** — the SRE-exhaustion gate sits immediately above it. `led_block_not_sre = 0` on all 18 runs (~77k cycles): no cycle exists where the ledger gate holds while the SRE gate does not. Claim (ii) confirmed (`sre_lt_led_occ = 0` everywhere; witness `jalr` ledger peak 1 / SRE peak 2, peaking at different cycles). **Stated honestly: both gates are DORMANT** (`led_gate_reach = sre_gate_reach = led_blocks = sre_blocks = 0`), so the subsumption is provably-by-construction on this corpus, not observed-exercised. Residual couplings recorded in the spec: `cfg_num_sres < 8` is a **config invariant, not a proof** (documented note at the construct), and untested for **SMT > 1**.
+- **Independent verification (separate agent, on canonical) — PASS:** gate 1 (`rv64ui-p-add` × perms {1,2,3}) **873-line commit body byte-identical**; gate 2 **0 value diffs over 21 runs** (mandated 4 ELFs × 3 seeds + a 9-ELF sweep); suites **7/7, 644 passed / 0 failed** (ROB 59 / Commit 65 / Rename 84 / IEW 112 / SQStore 117 / LQCore 118 / WriteBack 89); `cl_checker --fv-strict` **0 errors / 0 warnings, 162 waivers unchanged** (13 before / 13 after in `rob_cl.py`). **The `youngest > 0` guard drop** (implementer's predicate vs the analyzer's measured one — a difference sitting exactly on the measured path) was **proven a no-op**: `state == 2 ∧ youngest == 0` is unreachable (every SRE alloc gates on a real `ri_inst_seqnum ≥ 1`; the squash transition needs `youngest ≥ SQ ≥ 1`), confirmed by measurement (6 ELFs / 83k calls: `saw_state2_youngest0 = 0`, `guard_would_change = 0`). Falsification found nothing behavioural: no dangling refs repo-wide (`cfg_squash_ranges_max` now appears in no `.py`), no caller passes the deleted kwarg, no ledger assertions in block tests, zero hits in `o3_rtl`/`o3-verilog`/`o3_testbench`. **Cycle-delta false alarm run to ground:** a path-controlled A/B (identical dir names, differing only in `rob_cl.py`) gave **identical** cycles (19060/19060, 2275/2275, 4391/4391, 2454/2454), and a third path length produced a third distinct value on *unchanged* HEAD code ⇒ path/hash-order artifact (plan-set §1.1's non-oracle rule), not the merge.
+- **Commit hygiene:** the merge was staged and `pre-commit` reformatted `rob_cl.py` (black, `line-length = 79`); the reformat is **AST-identical** to the verified artifact (proven by `ast.dump` comparison, not assumed), and the committed file is now black-clean. Pre-existing long-line/spacing violations elsewhere in the file were also normalised by the hook.
+- **Docs:** ADR-0046 (`Implemented`), ADR-0045 (`Superseded by ADR 0046`), plan-set `2026-09-17-plan-set-sre-ledger-merge.md`, spec `ROB_Block_Spec.md` §3.6.2 (rewritten to the SRE union + "R5 is the ONLY same-cycle coverage") and §3.6.3 (rewritten as SUPERSEDED with an R1–R7 disposition table: R5 RETAINED+PROMOTED; R1/R2/R3/R4/R6 DELETED with reasons; R7 retained).
+- **Evidence retained:** copy `sa-fv-sre-ledger-range-pymtl3` + driver `sa_ledger_range_run.py` + artifacts `/tmp/fv-sre-ledger-range/`; implementer copy `sa-sre-ledger-merge-pymtl3`.
 
-**2026-09-14 — `rv64uzbs-v-bclri` ERROR FIXED + VERIFIED + STAGED (uncommitted).** Full chain:
-Name: "bclri-alloc". (1) **Orphan-checkpoint / hist:ck 1:1 fix** (grill-authorized check-all-before-any):
-`bpred_unit_cl.py` gains an atomic pre-commit pool gate (`_sm_can_cover`+`_bpred_atomic_pool_gate`) that
-rejects the whole predict before committing any alloc if a needed pool can't cover its per-path need
-(cold=2hist+2ck, warm=1hist+1ck); `storage_manager_cl.py` gains `_count_free_available()`. Restores exact
-1:1 (hist:ck alloc = 3636:3636), ck pool never pins. (2) **Residual TIMEOUT = SCHEDULING constraint, not a
-liveness bug** (SCHED_BISECT-verified): missing `U<U` edge `U(<iq>.up_fu_early_complete) < U(lsq.up_bc_contribute)`
-for all 5 IQ clusters in `o3_core_cl.py` — on bad perms the BC bus misses that cycle's completion so the
-commit-walk release never fires → hist fills 63/64 → `hist_is_full()` early gate stalls an empty frontend.
-Canonical VERIFIED-PASS: bclri PASS @18296 at perm 711016624 AND perm 0 (+ sweep 1-9), twin + 7 siblings +
-guards (rvc/add/fadd-v) PASS, block suites no net-new. STAGED (index = last known good). Copy
-`sa-bclri-alloc-pymtl3` kept (holds env-gated diagnostics + the not-merged `_ras_head` change). Plan-set
-`2026-09-14-plan-set-bclri-alloc-budget.md`.
+**2026-09-17 — Task COMPLETE: `cl_checker --fv-strict` cleared for the whole CL model.** The tree went from **208 records / 140 errors / 68 warnings** at `453e2b4b33` to **`No violations found.` (0 errors, 0 warnings, 162 waivers)** — two commits:
+- **`dd570c8c7b`** — the fv-strict cleanup across 21 model files + 5 docs (ADR-0045 new, ROB spec §3.6.2/§3.6.3, ADR-0034 status fix, plan-set, inventory, status/session_log). Ledger: 10 batches merged (rename, storage_manager, per_thread_fetch, csr_file+write_back+read_operand_base+decode, commit, bac, rob, lsq_parent+lq_core+dtlb_probe, bpred 7-file cluster, int_iq/mem_iq carve-out).
+- **`866b19a417`** — the LAST error (bpred FIXC hand-off) fixed by real restructure, not waiver: the clear-flag scheme (arm writes `_next_vfx_pend`; `@update_ff` commits `_state_vfx_pend`; callee raises a `pending_` clear-flag; the `up_bpu_comb` fold applies it as last consumer) + two new BPredUnit tests.
 
-## Prior focus (complete — moved to session_log)
+**Remote regression (run `35174984026`, commit `866b19a417`): PASS, no cycle regression.** All 15 suites green (block-BPredUnit 99 incl. the 3 new FIXC tests); 377 ISA tests compared vs the prior run — 347 identical, 30 changed within documented bimodality (largest `v-beq` +2.4%, `v-sw` +1.4%, `v-sh` −3.1%; mixed sign, not a monotone regression). The FIXC change is behaviorally inert on everything measurable (see the SRE/range + FIXC notes below), so no systematic delta was expected or seen.
 
-**2026-09-14 — debug15 P1 + P2 both FIXED, VERIFIED and COMMITTED on canonical.**
-**P2 (rv64uzbb-v-clz) — FIXED + COMMITTED `e40d24ebb2`.** Root cause: `bpred_unit_cl.py::_complete_prediction`
-cold-start `_own_ck` unbound (`cpred_chkpt_alloc_ghr` pool full → `RuntimeError` was swallowed →
-`UnboundLocalError`). GRILLED fix: pool-full → BAC backpressure
-(`BPUPredictResp(valid=False, bpu_hist_full=True)`, mirroring entry gate + hist-alloc-fail path),
-`_own_ck=None` defensive. Spec-gap closed in BPredUnit_Block_Spec §3.1/§3.4. Canonical VERIFIED:
-v-clz PASS@18278 (was ERROR), tc-p twin 1497, 10/10 targets/neighbors/guards PASS, block suites
-15/177 (== baseline, no new).
+Full narrative: plan-set `superpowers/plans/2026-09-15-plan-set-fv-strict-zero.md` (authoritative) + the two new session_log entries. What was documented along the way: the §1.1 value-stream-vs-cycle-count gate rule (cycle counts are not an oracle on trap/vector ELFs — unmodified code flips illegal 4376↔4390 and v-add 16258↔19355 run-to-run with identical schedule hashes); `commit_log.py` truncates mid-stream on vector ELFs (use `run_o3_trace.py` / `_run_one_test_worker.py`); the `lrsc` "regression" three batches chased was a tooling artifact (correct runner: PASS@19059).
 
-**P1 (rv64mi-p-illegal) — FIXED + COMMITTED `5452e0027e`.** Full root-cause chain pinned:
-0x1f8 (`jal x0,self`) self-loop allocates a hist row/iteration; every commit-origin Simple
-(trap/CSPR serialize-after) squash carried bb_idx=-1 (commit defaults bc_bb_idx=-1 for
-non-mispredict; BAC fallback `_next_last_valid_bb_idx` is only seeded by BTB-miss placeholder →
--1 for BTB-hit) → bpred `_bulk_squash_to` bb_idx<0 early-return released nothing → hist/ck pool
-full → BAC hist_full stops fetch → frontend starves → TIMEOUT. **Fix:** commit_cl.py adds a
-persistent per-thread latch `_state/_next_cmt_simple_bb_idx` capturing `head.robhi_bb_idx` at
-trap/squashAfter SET time and charging it into `bc_bb_idx` at fire (correcting round-21's
-"one -1 for another -1"); bac_cl (round-21, user-directed) no longer uses
-`ftq_get_oldest_bpu_anchor` — uses bc_bb_idx + BAC-maintained `_next_last_valid_bb_idx` fallback.
-Canonical VERIFIED: **rv64mi-p-illegal PASS exit=1 cycles=4358** (was TIMEOUT), rv64ui-p-add
-PASS@2453 leaks=0. Env-gated leak probe `PYO3_LEAK_ASSERT` / round-6 assertion now reusable.
+## SRE and the later squash-range ledger — full known info and decisions (2026-09-16/17)
 
-## Prior focus (M5 rounds 3-7, superseded — see session_log)
-M5b REJECTED; reconstruction + two-sided restore explored; ADR-0015 supersession gap (decode placeholder); lifecycle spec; both primitives built (ROB re-point + BTB delivery diagnosed fine); rvc = fetch-geometry gap. **Superseded by the fetch-geometry + ROB-question analyses.**
+This is the consolidated record of the SRE-vs-squash-range investigation. Source docs: ADR-0034 (`superpowers/o3_execute/adr/0034-squash-range-entry.md`, status Draft→**Implemented**), ADR-0045 (`superpowers/o3_core/adr/0045-bounded-squash-range-ledger.md`, new, **Accepted**), `ROB_Block_Spec.md` §3.6.2 (corrected) + §3.6.3 (new), plan-set `2026-09-15-plan-set-fv-strict-zero.md` §3a/3b/3c. Analyzer artifacts: `sa-fv-sre-dup-audit`, `sa-fv-range-repair`, `sa-fv-sre-replace-feas`, `sa-fv-sre-align` (copies), `/tmp/fv-sre-align/`, `/tmp/fv-vfx/`.
 
-## Prior focus (2026-09-08, complete — moved to session_log)
+### The two structures (both live, per-thread, in the ROB)
 
-**2026-09-08 debug13 — `-v-` Sv39 timeout family: interim land VERIFIED on canonical + STAGED + COMMITTED `e974a3a55e`.** Root cause: pyisa hi-VA branch-taken sign bug at the Sv39 memcmp word-loop bound (`bgeu` VA `0xffffffffffe0212c`) → 200K TIMEOUTs. Site-B fix (standard.isa BOp 64-bit mask + clean regen) + ziccid-v per-test cap raise (ZICCID_CYCLES=270000). Canonical VERIFIED-PASS: sll@51,641, xperm4@31,373, ziccid-v@261,593, guards fmadd/rvc/lrsc all PASS. Full arc recorded in session_log.
+| | ADR-0034 SRE pool (`cfg_num_sres=4`) | 6i/ADR-0045 squash-range ledger (`cfg_squash_ranges_max=8`) |
+|---|---|---|
+| question | "is this **IQ entry** wrong-path → issue as NOP?" | "does this **ROB entry** still owe a dest-register reclaim?" |
+| consumer | `rob_sre_query` → IQ shadow → `int/mem_iq` issue check (live: 175/175 NOP decisions on bne matched) | free-on-complete walk membership + `free_done` |
+| record | `{state IDLE/DISPATCHING/SQUASHING, oldest, youngest, boundary}` | `(bound, tail]` — after the repair, disjoint+ascending |
+| lifetime | epoch: alloc at `rob_insert`, drains at `committed >= youngest` (recycles the slot) | reclaim: released at retire (`tail <= committed_seqnum`) |
+| identity | per-entry `sre_id` (2-bit, threaded ROB→rename→dispatch→IQ) | none — seqnum membership suffices (I5 closure) |
 
-**Committed:**
-- **`13e71481c9`** — Problem A: single-owner atomic slot release (paired AMO/SC fix). `rv64ua-v-amoadd_d` + `rv64ua-v-lrsc` `[MEMIQ_SINGLEFIRE]` ERRORs fixed. Root cause: a paired atomic's LQ half + SQ half both fired `fu_real_complete` for the same shared mem-IQ slot in one tick, at the squash-walk SQ leg (Crash-1) and the `up_process` SQ-invalidate site (Crash-2). Fix: the LQ/LDA half owns an AMO's shared slot at BOTH sites (SQ side gated to `is_sc` only); SC is store-only so the SQ side owns SC's slot. ADR 0033 §9 addendum names the rule. Verified: p-lrsc 10/10 hashseed + 4/4 det-perm PASS, v-amoadd_d PASS, v-lrsc assert-free, block suites green.
-- **`25b8d12ded`** — M-C: carry FIP ring across superseding squash. `rv64ua-v-lrsc` TIMEOUT fixed. Root cause: Commit cleared the FIP ring at 3 superseding-squash sites; ROB 6i's `reclaimed`-at-beat-production made the clear drop not-yet-drained newPhysRegs → Int free-list depletion (224→0) under the Sv39 trap storm. Fix: carry the ring (streaming drain + `cmt_fip_full`), plus revised leak-conservation asserts at the REAL discard sites. Verified: v-lrsc PASS @55,214 (det/perm 0-3), regressions green, suites 65/84/23/59. (Explains the broader -v timeout family.)
-- **`eb798ef908`** — TB `_dcache_fwd_probe` byte-lane PTE-read correctness (from the earlier batch).
+They encode the same underlying fact ("seqnum X is wrong-path of epoch E") twice, with different keys and different lifetimes, read by disjoint consumers.
 
-**HELD (documented, predictor-session):**
-- **L1 (M-L1a)** — hi-VA B-type `branch_taken` unsigned-64 recompute. Correctness-real (fmadd-v wrong-data gone, byte-loop matches gold) but **deterministically regresses ziccid-v** (8/8 TIMEOUT @360K with L1 vs 4/4 PASS @184,484 without). User decision: HOLD (reverted from canonical; work preserved in `sa-l1-pyisa-branch-pymtl3/`).
-- **M-A + M-B** — hist-pool backpressure + release-cadence. After 3 faithful implementer rounds, no mechanism meets the ziccid-v target without a regression; the revision (drop Part 1, keep P2+P3) still TIMEOUTs ziccid-v (a NEW FtqWait stall, hist=41, different from the pinned-pool) and fmadd-v in commit mode. **User decision: HOLD + document.** Part 1 proved unreachable for traps (one-slot squash-overwrite handshake + `bb_idx=-1`) and the regression source (fetch-resteer promotes a never-resolved branch). Spec-gaps tracked: BPU one-slot squash handshake, `bb_idx=-1` on commit-origin Simple, ADR-0015 causal story, `rv64si-p-dirty` independent defect.
-- Both fmadd-v (128,940) and ziccid-v (184,484) PASS in the current tree WITHOUT M-A/M-B/L1.
+### The duplication audit — VERDICT: WORKING TOGETHER, not DUPLICATED
 
-## Current Focus
+The user flagged a possible **no-duplication-function violation** (both record squash epochs in the ROB; shapes `(oldest,youngest,boundary)` vs `(bound,tail)`). The audit concluded: deleting either breaks a live consumer, so it is NOT a duplication violation. The real `CL_MODELING_CHECKLIST.md` §8 (Dead Code/Redundancy) hit is the **dead fields**: `_state_squash_ranges_tail` (confirmed dead; repurposed as the pool occupancy counter by ADR-0045) and SRE `oldest` (written, never read — `rob_sre_query` exports only state/boundary). ADR-0034 is mostly live: the issue-time SRE check fires; the D3 `was_squashed` sticky is by-design per §5; **D2 `state_squash_max_seqnum` survives in `write_back_cl.py` as a WB pop-time safety net** (not in the IQs); SRE-exhaustion ack=False fired 0 times (dormant). The `reclaimed` bit is load-bearing precisely BECAUSE the range list was never released; after the bounded-pool+release it is still needed to close the process-vs-retire window (retire gate `rob_cl.py:703-707`).
 
-**2026-09-07 Block-test fixes from pyo3-ci report — BOTH MERGED + VERIFIED + STAGED.**
-Two independent problems (plan-set
-`docs/superpowers/plans/2026-09-07-plan-set-block-test-fixes.md`, user
-grilled 2026-09-07):
-1. **ro_inst_issued bare-tid: 15 stale tests fixed (test-only).** Model fires
-   `ro_inst_issued(inst.tid)` (one arg, `read_operand_base_cl.py:475`);
-   consumer `write_back_cl.py def method(tid)`. The ReadOperandInt/Mem
-   conftests mocked `lambda seqnum, tid: None` and the ReadOperand producer
-   tests asserted `(seqnum, tid)` — stale against the Phase-0/DEBT_PAYDOWN
-   S1 bare-tid contract. Fixed: conftest mocks → `lambda tid: None`,
-   producer asserts → `(inst.tid,)`. Stale-doc corrections:
-   `ReadOperand_Block_Spec.md` §1.5 + ADR 0025 (bare-tid status note).
-   VERIFIED on canonical: ReadOperand 48, ReadOperandInt 14, ReadOperandMem
-   6, WriteBack 89, IEW 112 — all 0 failed.
-2. **rv64ui-p-sw MEMIQ_SINGLEFIRE: genuine model bug fixed (scheduling
-   constraint).** Root cause: the G1a squash-walk gate
-   (`lsq_parent_cl.py up_squash_walk`) was ordered after `up_process` but
-   NOT after `up_once_load_translated` — the forward-hit LDA completion
-   writer (`lq_core_cl.py:2568` writes `completed=True` then fires
-   `fu_real_complete`). Under a legal schedule the walk ran between them,
-   read the not-yet-completed shared `completed` dict, fired
-   `fu_real_complete`, then the real completion fired it again → genuine H2
-   double-fire → unconditional `[MEMIQ_SINGLEFIRE]` assert. User approved
-   after RAW-dependency verification (shallow-aliased dict objects make it a
-   true same-cycle U<U write→read). Fix: `U(up_once_load_translated) <
-   U(up_squash_walk)` added (lsq_parent_cl.py:2128) alongside the existing
-   G1a constraint; ADR 0033 G1a text amended to name BOTH writers.
-   VERIFIED on canonical (CI-equivalent mode): sw passes hashseeds 0-20
-   (was 41/41 fire), LSQParent 265, LQCore 118, IQ 132, neighbors 8/8, zero
-   cycle/pending-var.
-Copies `sa-ro-inst-issued-tid-pymtl3`/`sa-sw-singlefire-pymtl3` deleted
-after merge. STAGED (index = last known good).
+### The SUBSUMES defect (user-ruled: "this should be repaired")
 
-**CI-robustness note (deferred, not part of this fix):** the block-test CI
-job runs pytest with no det/perm env, so `PYO3_BASE_SEED=run_id` does NOT
-reach the Testbench suite — the schedule is genuinely random per CI run,
-which is how this sw failure slipped through local det+perm validation.
-Consider setting `PYMTL3_DETERMINISTIC_SCHED=1` + a perm seed in the
-block-test job (Trap #19 / SCHED_BISECT discipline).
+The 6i insertion scan compared **bounds only** (`_rb >= _bound`), so a bound strictly inside the topmost range fell through to NEW-ABOVE and appended a **nested** range (reproduced on `rv64mi-p-illegal`: `(2818,2824)` + `(2819,2824)`), violating 6i's documented "monotonic non-overlapping / exactly one range". **Repair = ABSORB-SUBSUME**: select on tail-absorbability (`k := first slot with tail >= b`), collapse with `bound := min(...)`, `tail := max(...)` (also kills a latent tail-shrink). Measured union-equivalent to the old rule across 620 inserts on 5 ELFs.
 
-## Current Focus
+### The pool / release / backpressure (user decisions 2026-09-16)
 
-**2026-09-07 P3 round-5 (H2 single-fire) MERGED + VERIFIED + staged.** The user grilled the
-MEMIQ_SINGLEFIRE finding to a sender-side root fix (single-owner release): G1a — squash walk
-relocated to its own `@update_once` block constrained after `lq_core.up_process`, LQ gate reads
-live `next_lq_A` completed (same-tick D-Cache completion wins, walk backs off); G2a — explicit
-per-SQ `wb_done` marker set at SC-fail/SC-ack/AMO-completion release sites (reset at insert), SQ
-walk gates on `not wb_done` (AMO slot freed at LQ-completion but SQ `completed` set later at
-store-ack was the stale-identity mis-fire); G3 — single-fire duplication is now an unconditional
-`assert` in mem_iq/int_iq §3c, MERGED TO CANONICAL. Canonical VERIFIED-PASS: the assert NEVER fires
-on lrsc (was 13 double-fires), 8/8 ISA, AMO/LRSC tohost=1, 923/923 block tests (LSQParent 265,
-LQCore 118, SQStore 117, FUPool 51, ROB 59, Commit 65, IEW 112, WriteBack 89, Dispatch 47), 3
-schedule seeds. ADR 0033 round-4 amendment's H2 bullet updated to RESOLVED. Copy
-`sa-iq-assert-pymtl3` deleted. NEXT: Phase 2 — P2 (sq_idx/lq_idx LSQ identity) → P4 (fence
-placeholder ADR 0041) → P5 (store-set positional); full regression → remote farm.
+- `cfg_squash_ranges_max` = **8** per thread (user-confirmed, not ROBSize; ≥ InsertWidth so a quiet pipeline never stalls on it; measured live peak ≤ 2).
+- **Release aligned with ROB retirement**: a range is dropped when `tail <= _state_committed_seqnum[tid]`, evaluated at the retire site right after the committed-seqnum update, skipping same-cycle-created ranges. This is "release when the last ROB entry is released" made exact; the `reclaimed` retire gate makes it sound.
+- **Stall at DISPATCH, not on the squash path** (user: "as long as there's 1 free squash range entry left, the squash can be accepted by using the empty entry or merging with a previously allocated entry… no need to stall on the squash side"): with the pool full, a new range **merges into the topmost** (R3, never rejected); backpressure is `rob_insert` ack=False → Rename Blocked → Dispatch stalls (R6), reusing ADR-0034's SRE-exhaustion channel.
 
-**2026-09-06 P3 round-4 (drain invariant) MERGED + VERIFIED + COMMITTED `9d684b1726`.** The user-directed root fix for
-the wakeup stale-delivery bug: Q16 force-ack FIRE deleted (liveness proven — acceleration only),
-shift-register-clear half retained/narrowed to in-flight loads; Q13 squash walk gated on
-`lda_issued and not completed`; Q12-for-LDA (squashed loads fire fu_real_complete at NOP-issue);
-round-2 dispatch-time LQ identity deleted; early-complete seqnum receiver check deleted; mem_iq
-§3d/§3g seqnum asserts demoted to flag+skip. Canonical VERIFIED-PASS (verification sub-agent): the
-prior rv64ui-p-lw failure fixed, 8/8 ISA, 9 block suites (Dispatch back to 47), AMO/LRSC tohost=1,
-zero MISMATCH/EAC_STALE/seqnum_mismatch_error/[LQ_FORCE_ACK]. ADR 0033 round-4 amendment appended
-(drain invariant + §1 outcome + H2 deferred). Copy `sa-iq-assert-pymtl3` preserved (fix merged;
-diagnostics kept in copy, not canonical). Staged. NEXT: commit, then Phase 2 (P2 LSQ identity →
-P4 fence placeholder ADR 0041 → P5 store-set positional).
+### Alignment measurement — the intervals align exactly, and the sticky is compensating for the SRE predicate, not the ledger
 
-**2026-09-06 P1 rob_idx identity MERGED + VERIFIED + COMMITTED `b1be8cf9e6`.** ROB slot index is now
-the instruction identity for all completion/recovery EQUALITY matches (rob_find, wb_rob_update+tid,
-end_of_bb, fault-slots); rob_idx plumbed ROB alloc→rename→dispatch→IQ→issue/FU→LSQ→WB; seqnum kept
-everywhere as diagnostic payload; age/arbitration/squash/checkpoint seqnums untouched (P6/P7/P8).
-Verified on canonical: ROB 59, Commit 65, FUPool 51, Rename 84, Dispatch 47, O3Control 45, LQCore
-118, SQStore 117, LSQParent 265, IEW 112, WriteBack 89, rv64ui-p ×6, amoadd_w tohost=1.
+Analyzer `fv-sre-align` measured (6 ELFs × 3 perm seeds): **per-squash union equality 2193/2193** — `ledger.tail == max{SRE.youngest : state==2 ∧ boundary==SQ} == ROB tail-entry seqnum`; **per-entry predicate agreement 495,939/495,939** (agree-true 11,937; **SRE-only 0, LEDGER-only 0**; `ledger-only` is structurally impossible). The `was_squashed` sticky's residual need is `sre-also-true = 0` while `ledger-also-true` covers 83–100% of sticky hits — i.e. **the sticky compensates for the SRE predicate's self-destruct at drain, not for the ledger**. The A/B: with the SRE predicate, disabling the sticky **breaks `rv64ui-v-lb`** outright (exit=72339… @10944 vs baseline exit=1 @27631); with the ledger predicate + sticky disabled, all five tests reproduce baseline byte-for-byte. **Caveat recorded**: the behavioral A/B arm was int_iq-only (`mem_iq_cl.py` carries no instrumentation), so a *complete* swap needs a full-swap experiment across both IQ classes before any consolidation.
 
-**Phase 0 regression FOUND & FIXED in the same round:** Phase 0's ro_inst_issued seqnum-param
-removal missed 13 test call sites in test_write_back_cl.py → WriteBack 9F/80P since `d6411e6aaf`
-(Phase 0's verification gate omitted the WriteBack suite). Worktree test at `d6411e6aaf^` confirmed
-89P pre-Phase-0. Fixed (kwarg dropped), 89P. LESSON: verification gate must include every suite
-whose files a change touches (test call sites included).
+### Consolidation — deferred (user: "land repair+pool first")
 
-**P3 IQ assertion-demotion: PLAN GAP — premise falsified by experiment; analyzer round 2 done;
-A/B grill PENDING user decision.** The early-complete seqnum check fires ~72×/6-test spread on
-unmodified canonical: the fires come from the ADR 0033 §12 Q16 squash force-ack walk
-(`force_ack_squashed_speculation`), NOT shift-register pops — never-executed loads carry (0,0)
-default LQ identity (→ "dozens vs int slot 0"), completed loads carry already-freed IQ slots
-(→ payload-older-than-occupant). The check is FUNCTIONAL on this path (suppressing variant-2
-prevents acked-bit corruption on recycled slots → hang). Analyzer mechanism options:
-(A) minimal — dispatch-time LQ identity + fire-gate completed loads + keep seqnum payload
-(functional exception), or (B) IQ-local squash-drain ack (delete LQ walk; recommended — HW-clean,
-P7 builds on it). Copy `sa-iq-assert-pymtl3` holds the analyzer diagnostics; implementer's faithful
-P3 edits are there but NOT merged. Also: in-copy pytest mechanics — PYO3_PYMTL3_COPY is NOT
-honored by pytest conftest; in-copy validation requires running pytest with test paths under the
-copy dir (both P1/P3 implementers independently hit this).
+Direction A (ranges absorb the IQ NOP job, SRE deleted) is **feasible** (`sre_id` is provably unnecessary — monotonic seqnums + the committed-tail snapshot do the pre/post distinction; measured 175/175 + 97/97 range hits, 0 false-negatives) but was **deferred** as its own post-campaign arc. Direction B (SRE absorbs the reclaim ledger) is NOT clean (its `committed >= youngest` release fires before wrong-path entries that retire without ever issuing have been scanned — the jalr recycle race). Recommendation on record: **keep both, document the boundary, delete the two dead fields**. The unresolved premise for any consolidation: whether release-on-walk-done strictly dominates release-on-IQ-scan (the walk frees dest regs for entries it marked `can_commit` itself, so never-issued entries can still be reclaimed — until proven from code, the `was_squashed` sticky cannot be claimed dead).
 
-## Current Focus
+### FIXC hand-off (`_pending_vfx_pend`) — inert, restructured, kept
 
-**2026-09-05 Task-2 config COMMITTED `64e2065b45` (cfg_train_mode knob) + RAW edge `d82b861905` + baseline `3e545373eb`.** (merged from origin/pycpu)
-- **`d82b861905`**: the genuine decode→rename same-cycle RAW edge (`U(decode.up_dispatch) < U(rename.up_rename)`) — the schedule nondeterminism is FIXED (deterministic; 6/6 PERM_SEEDs converge to the correct-data-flow baseline 169,863; the faster 124,300 was a stale-read artifact).
-- **`64e2065b45`**: the Task-2 cpred `cfg_train_mode` knob — **uniform-squash default** (squash arm always trains the counter; commit arm never) OR **commit option** (env `PYO3_CPRED_TRAIN_MODE=commit`; commit arm always trains; squash only GHR-replays). No per-branch split. User accepted squash-time pollution; new baselines: ziccid-v 279,975 (squash) / 185,369 (commit), rvc-v 34,149 (squash) / 60,643 (commit). Block tests updated to the uniform contract (BPredUnit 96). Spec `BPredUnit_Block_Spec` §3.4/§3.5.3 updated.
-- **`3e545373eb`**: install-on-first-taken (ON by default) + M4 u64-PC + icache double-buffer.
-
-**TWO OPEN follow-ups (remote regression will exercise the committed baseline):**
-- commit-mode verification on the remote farm + full-suite sweep.
-- The lrsc det=1 attribution (task #23) + any residual-#4 admission tuning.
-Three model changes merged + committed for the ziccid-v residual-#4 work:
-1. **Install-on-first-taken** (bpred_unit_cl.py `_btb_install_allowed`): cond branch installs on its
-   FIRST actually-taken resolution (replaces the `cpred_counter_at>=2` wait). **ON by default**;
-   `PYO3_INSTALL_ON_FIRST_TAKEN=0` disables (back to >=2 gate). Makes genuinely-taken short
-   S-handler loop-backs self-admit (ziccid-v TIMEOUT→PASS under the pinned schedule).
-2. **M4 u64-PC normalize** (fu_pool_cl.py `_fu_operand`): resolved redirect target normalized to
-   u64 at the CL boundary (fixes the pyisa sign split; rvc-v 85K→~34K).
-3. **I-Cache double-buffer** (per_thread_fetch_cl.py): `_pending_icache_buf_*` → proper
-   `_next_`/`_state_` double-buffer (pure CL-discipline fix, behaviorally identical).
-User is launching full remote-server-farm regression on this baseline.
-
-**2026-09-05 seqnum-removal Phase 0 (baseline cleanup) DONE and VERIFIED.** Plan-set
-`docs/superpowers/plans/2026-09-05-plan-set-seqnum-removal.md` (goal: all functional seqnum uses
-replaced by hardware-friendly mechanisms; ADR 0041 written for fence/AQ/RL). Phase 0 implemented via
-implementer sub-agent on copy `sa-phase0-cleanup-pymtl3`, merged to canonical, verification sub-agent
-VERIFIED-PASS (FUPool 51, IEW+Commit 177, rv64ui-p add/bne/jal/lw/sd/fence_i 6/6, amoadd_w via
-run_elf). Staged (git index = last known good): dead code (`_ins_seq`, `commit_last_committed_sn`),
-unused `seqnum` params (fu_pool getUnit end-to-end, ro_inst_issued end-to-end), stale
-literal-gated debug prints (rename _dbg_*, REN_CAP 2580, dispatch src_flat==214, read_operand
-literal tuples) — 12 files, −130/+28, zero behavior change. Physreg-literal trace family
-(P175/P180/...) deliberately KEPT (re-triggerable, not stale). Copy deleted. NEXT: Phase 1 — 1a
-P1 rob_idx identity tags + 1b P3 IQ epoch tags (parallel, disjoint files). Note: BTB plan-gap
-session (below) runs in parallel on its own copy; Phase 0 merge touched none of its files.
-
-## Current Focus
-
-**2026-09-06 BTB install→visibility 1-cycle fix MERGED + VERIFIED on canonical (staged, uncommitted).**
-Root cause (round-2 analyzer): the M-form edge `U(up_bpu_comb) < M(s.btb_update_req)` was dead
-scheduling code (GenDAGPass never sees helper-transitive calls — Trap #20), so BTB installs took 2
-cycles to become visible and the N+1 post-redirect re-scan missed 36/36. Fix: explicit
-`U(up_bpu_comb) < U(s.btb.up_process)` (bpred_unit_cl.py:888, sibling of cpred/ras). Validated in
-copy `sa-btb-vis2-pymtl3`: BTBVIS delayed_apply=0 / access_hit_false=0 across det=0 AND all 10
-PERM seeds; rv64ui-p spread 8/8 PASS; BPredUnit 96; loop self-loop first-hit 6→1 cyc. Canonical
-verification: edge live in derived schedule (up_bpu_comb:60 → btb::up_process:63), spread 8/8
-PASS (cycles within ±7 of copy), BPredUnit 96. STAGED (git add; commit pending user). Acceptance
-metric for BTB changes = BTBVIS counters, NEVER cycles/cpred-mispred-squash (det=0 id() coin-flip
-+ cadence race — see Open Issues). Deferred items in Open Issues.
-## Current Focus
-
-**`rv64ua-p-amoadd_d` RESOLVED (harness, no model change) — see session_log.
-Now: `rv64uziccid-v-ziccid` two-phase debug.** Problem A turned out to be a
-test-infra regression: the 2026-09-02 perf-counters commit made workers emit a
-trailing `PERF <k=v,…>` line after `RESULT`, but three serial runners still did
-`| tail -1` + `grep status=PASS` → every PASS misclassified as FAIL. Fixed
-`run_all_rv64ua_p.sh`/`run_all_rv64ui_p.sh`/`run_all_rv64vv.sh` to the
-whole-stdout + `grep '^RESULT '` pattern (matching the fixed CI runners),
-appending `perf=` tokens. VERIFIED: rv64ua-p suite now PASS:19 FAIL:0 (was
-PASS:0 FAIL:19). Problem B (ziccid-v) is a genuinely-open Sv39 issue; its
-history is tangled across R5/R6/ADR0017/ADR0018 (ADR 0018 itself is
-`Status: Proposed`). **Baseline CONFIRMED TIMEOUT on canonical**: `rv64uziccid-v-ziccid`
-`status=TIMEOUT cycles=200000 exit=None wall=731.7s` (PYMTL3_SEED=0
-PYTHONHASHSEED=0 det=0) — genuinely open. **Phase-1 analyzer COMPLETE (report in)** on copy
-`sa-ziccid-v-pymtl3` (gold-trace-first vs `spike-traces/rv64uziccid-v-ziccid.trace`).
-**Root cause:** ziccid-v retires architecturally identically to Spike (89,364 inst,
-no divergence) but TIMEOUTs at 200K because Sv39 IPC collapses (0.26→0.075) in the
-final `handle_trap` memcmp re-validation phase — a branch-mispredict squash storm.
-gshare direction counter for memcmp's `beq` (0x2138, taken 511/512) is STUCK at 0
-(measured cyc 145K/150K/155K) while the structurally-identical handle_fault loop
-branch (0x2494) saturates at 3 → every memcmp iteration mispredicts. Affected:
-`bpred_unit_cl.py` + `gshare_cl.py` training path for BTB-miss-origin / mid-FT
-branches (mirror case of the 2026-09-02 P1 LRSC fix, on the TAKEN side). Fetch/PTE
-path exonerated (R5/R6/ADR0017/18 not the cause).
-**FLAGS → grill:** (a) even with the fix the analyzer projects ~352K cycles needed >
-200K cap (cap/IPC hard decision); (b) spec-gap: BPredUnit_Block_Spec §3.5.3 does not
-cover convergence for conditional branches that are never FT-exits.
-Next: plan-set doc + grill gate.
-
-**2026-09-02 UPDATE (grill round 1):** User requested detail; round-1 analyzer's
-follow-up REFINED the root cause — the memcmp counter is NOT untrained, it is
-saturated at 3 but at short GHRs (0x163/0x169); the predict lookup reads committed
-GHR 0xfffff (counter 0) → **GHR train/lookup mismatch**, not an untrained counter.
-User then gave a NEW hypothesis to analyze: "cpred/BTB trained at branch end 2-byte
-address is correct; suspect the issue is with cpred PREDICT-TIME LOOKUP." **Round-2
-analyzer COMPLETE — REDIRECTED the root cause** (supersedes round-1 GHR story):
-memcmp branches ARE never cpred-looked-up (BAC only predicts on BTB hit; mid-FT
-never-FT-exit branches get no predict_req — per-spec ADR-0014, NOT a lookup-key bug).
-**Real squash driver = signed/unsigned PC compare at branch RESOLUTION**: pyisa
-`compute()` `branch_taken = NPC != npc_val` with `rvSext` flips high-VA (bit63)
-not-taken `npc_val` to negative → spuriously taken; FUPool compare
-(`fu_pool_cl.py:1311-13`) compares negative `actual_target` vs masked-positive
-`pred_target` → false mispredict EVERY memcmp bgeu iteration (not-taken 616/617).
-Low-VA `-p-` never flips → passes. Fix: sign-consistent unsigned compare at the
-pyisa↔CL boundary (mask both sides), pyisa `out/` is GENERATED (Trap #1 → `.isa`
-source + regen). **FLAG A (cap ~352K > 200K) still open** → grill.
-
-**2026-09-03 GRILL GATE PASSED — Phase 2 authorized.** User decisions: (1) **Fix in
-FUPool compare (CL-only)** — mask `fu_pool_cl.py:1311-13` to unsigned on BOTH sides
-(`actual_target & ((1<<64)-1)` == `pred_target & ((1<<64)-1)`); NO pyisa regen. (2)
-**Raise ziccid-v cap to ~360K** (lrsc 60K precedent) so it can PASS + be verified.
-Plan-set `2026-09-02-plan-set-ziccid-v-memcmp-bpred.md`. Implementer dispatched on
-`sa-ziccid-v-pymtl3`.
-
-**2026-09-03 FIX #1 MERGED + VERIFIED + STAGED.** Fix #1 (FUPool unsigned compare) merged
-into canonical `fu_pool_cl.py:1311`, verified by sub-agent on canonical (regressions all
-PASS: ziccid-p 14012, ui-p-add 2453, ui-p-sw 2418, uc-v-rvc 86408; FUPool block 51/51),
-STAGED as the verified checkpoint. **Residual #2 analyzer DISPATCHED** (round-3, on a fresh
-`sa-ziccid-v-pymtl3` copy that includes Fix #1): investigate the taken-side memcmp `beq
-0x2138` convergence / BTB-admission / predict-lookup-reachability under ADR-0014 as a NEW
-mechanism, plus an honest cycle-cost projection (is ziccid-v genuinely throughput-limited?).
-**2026-09-03 ziccid-v RESIDUAL #2 — M1+M2 lrsc "regression" RESOLVED (no missing constraint).**
-SCHED_BISECT FINAL: 14 distinct legal lrsc schedules under M1+M2 (perm 0-8, 10-14) → 14 PASS,
-0 FAIL. The perm knob genuinely diverges orders (10 seeds → 10 distinct HQHASHes, flipping ~400-600
-of 4,140 block-pairs) yet every perturbed order retires correctly (only benign 2-regime timing
-variance: 89125 vs 114976). LSQ suspects already constrained. **NO missing M<U/U<U constraint or
-update_once split exists.** The canonical TIMEOUT@200K is most consistent with a wall-clock/CI-
-contention artifact or a one-off det=0 id-layout (the runner's wall-vs-cycle TIMEOUT conflation),
-NOT a code/schedule defect. **M1+M2 is safe to re-merge** (it's a genuine fix; the "regression" was
-harness). Awaiting decision on re-merge (Fix #1 already staged; M1+M2 + P3-guard both verified in
-copies).
-
-**2026-09-03 ziccid-v RESIDUAL #2 — M1+M2 MERGED into canonical (diagnostics stripped),
-verification sub-agent dispatched.** M1+M2 was regression-free in the copy (BPredUnit 93/93,
-ziccid-p 8332, ui-p-add 2414, uc-v-rvc 81739, ua-v-lrsc 76849) but the target still TIMEOUTs
-@360K (plan gap #2 — residual moved downstream to BAC/FT-exit predict reachability: only ~16
-predict_reqs / 8,713 iters once BTB-admitted). Per user decision, M1+M2 merged on its merits +
-analyze #3 (the BAC/FT-exit residual) next. Awaiting canonical verification of M1+M2.
-
-**2026-09-03 ziccid-v RESIDUAL #2 — M1+M2 AUTHORIZED + IMPLEMENTER DISPATCHED.** Round-3
-analyzer root cause: taken-side memcmp `beq` counter NEVER updated — placeholder counter-train
-gated on always-False `chkpt_valid` proxy (P3 record-all-idxs + ADR-0015 promote-in-place make
-the placeholder inherit a LIVE row) → never BTB-installed → never predicted → ~50.8 cyc/iter,
-100% mispredict on 8,713 iters. **User authorized M1+M2**: (M1) type-1 corrective cPred train
-updates the counter when the branch had NO predict-time lookup (explicit `cPred_train_no_lookup`
-flag replaces the proxy); (M2) `_do_update_step` placeholder-with-inherited-idx trains the
-counter. Must not regress P1 lrsc. Projected ziccid-v PASS ~185-225K @360K (NOT throughput-limited).
-Implementer dispatched on `sa-ziccid-v-pymtl3`.
-
-**2026-09-03 NEW PROBLEM — `rv64ui-v-fence_i` TIMEOUT @200K (user-requested). ANALYZER COMPLETE.
-TRUE deterministic (det=1) frontend livelock, NOT throughput-limited (completes @55556 on good
-schedules ≪200K). Root cause: per-thread I-Cache linked buffer mutated in-place during the
-combinational phase (CL-discipline violation) by multiple producers (demand, FTQ-peek, flush
-re-request) whose allocation isn't kept in step with the per-cycle dispatch slot → entries
-Allocated-but-never-dispatched → `_icache_buf_has_pending()` blocks re-fetch of the just-
-invalidated SMC (fence.i body) line → fetch stalls. det=0 is flaky (CI flake source); det=1
-repros 100%. Affected: `per_thread_fetch_cl.py` + `fetch_cl.py` + ordering constraints. Mechanism
-options (A) scheduling constraints [SCHED_BISECT] / (B) finish double-buffering / (C) widen
-request handoff. Spec-gap: §2.6/ADR-0011 no allocate-vs-dispatch contract. Plan-set
-`2026-09-03-plan-set-fencei-v-icache-alloc-dispatch.md`.
-**fence_i GRILL SEQUENCE (2026-09-03): Option (B) double-buffer AUTHORIZED → implementer REFUTED
-it (root cause is NOT the icache buffer — every entry IS dispatched; the freeze is a Fetch-FSM
-issue).** Causal source CONFIRMED: the trap + squash are ONE `sret` commit event (sepc=0x2a14)
-split across two dispatch cycles — P3 (trap_pending) self-inflictedly clobbers the same sret's
-Squashing transient → `delayed_commit` stranded → the legit 0x2a14 insn-page-fault never surfaces
-→ fetch spin. **GRILL: Defer P3 while Squashing (R1-style) AUTHORIZED. Implementer dispatched** on
-`sa-fencei-v-pymtl3` (P3 must not overwrite Squashing-with-delayed_commit). P3-guard applied,
-verification in flight.
-**DOUBLE-BUFFER (separate, on its own merits): VERIFIED as a real CL-discipline violation**
-(`_pending_icache_buf_*` mutated in-place by @update_once producers, NEVER committed to `_state_*`
-via @update_ff despite the file header's own discipline statement at :21-24). User: apply it on its
-own merits, **SEQUENCED AFTER the P3-guard lands** (same file). Dedicated implementer to follow.
-
-**O3 可扩展性能计数器 + CI 采集 — COMPLETE (2 commits: `2a369990b8`, `446f6f7ac6`)。**
-1. **模型侧 (task #2, `2a369990b8`)**: 在每个 owning block 加 `_state_perf_*` 计数器,testbench
-   (O3CoreBareMetalTbCL) 通过 registry (`pymtl3/o3/perf_counters.py`,13 counters) 在 halt 时打印
-   `PERF_COUNTERS` block。VERIFIED on canonical: lrsc PASS @51346 cyc (LR 1039/SC 1042/squashes 819/
-   store-violations 37),add PASS @2453; BPredUnit 93/93,FrontEnd 72/72,Testbench 100/100。
-   store-violation 计数修名 `state_perf_store_violation` → `_state_perf_store_violation`(TB 读对齐)。
-2. **CI 采集 (task #3, `446f6f7ac6`)**: worker 在 RESULT 行后发一行 `PERF <k=v,...>`;两个 runner
-   捕获完整 stdout、抽出 RESULT+PERF、每测试单行附加 `perf=` token(保持 atomic one-line-per-test);
-   `make_ci_report.py` 新增 `--out-perf-tsv` 写**独立** `pyo3-perf-counters.tsv`(每 counter 一列,
-   O3 ISA 测试一行,registry-driven);主 `pyo3-ci-results.tsv` 8 列不变(CI gate awk $2 不受影响);
-   MD 报告加 "Performance counters" section;ci-tests.yaml + publish_ci_report.sh 挂 4th release asset。
-
-Ready for next task.
+The FIXC / ADR-0042 "resolved post-squash GHR" hand-off: after a corrective squash, the next prediction should checkpoint its own row with the RESOLVED GHR rather than the truncated anchor-row value. Three independent measurements agree it is **behaviorally inert** on the measured corpus: 9-run A/B `last`/`first`/`off` identical on v-lb (27660); `fixc == predictsite_writes` 17/17 (the predict site already writes the same slot with the same value 11 lines earlier); fuzzer byte-identical with the mechanism stripped. It was **restructured** (not waived) to clear the last R_VAR error — arm `_next_vfx_pend` → ff commits `_state_vfx_pend` → callee raises `_pending_vfx_clr` → `up_bpu_comb` fold applies it (last consumer; an `@update_ff` clear would pre-empt the fold, since ff runs before once) — and **kept** as defensive in case a config separates arm from consume (`bpu_latency=2`, multi-thread, OOO/TAGE). The analyzer's **M1 (delete the mechanism)** is a separate, user-owned ADR-0042 decision; the remote regression (no cycle delta) is evidence either way. Two new BPredUnit tests pin it: own-row/ADR-0042 regression net + same-tick liveness (fails on the dead variant).
 
 ## Test Status
 
@@ -535,8 +265,12 @@ by the main agent after a verified merge. Copies are deleted after a problem's
 fix is verified+merged.
 
 ## Open Issues / TODOs
-- **[OPEN, 2026-09-16 — measured, latent, independent of the fv-strict work] — FIXC hand-off arms are silently DROPPED when two corrective squashes land before a predict.** `bpred_unit_cl.py` `_pending_vfx_pend[tid]` is a single-slot hand-off (arm 1, consume 0). Measured overwrite counts: `rv64ui-v-lb` 24/350 arms, `rv64ui-p-bne` 54/108, `rv64ui-p-jalr` 45/69, `rv64mi-p-illegal` 33/114. Of the overwritten arms, most in bne/jalr carry a resolved GHR that **no later consumed arm ever carries** (independently re-verified from the event stream: bne 11/18 lost, jalr 13/15 lost, v-lb 4/24 lost — values e.g. 7, 31, 255, 1023, 947081). So FIXC's stated intent ("the *next* prediction gives the new BB its own row checkpointed with the resolved GHR") is silently skipped whenever two corrective squashes intervene before a predict (inter-arm gap 2–28 ticks, well past the 1-tick absorption window). The overwriting arm is NOT always equivalent. Not caused by, and not fixed by, the fv-strict cleanup — it exists at HEAD-1 too. Needs its own debug round: decide whether the slot should be a small queue (or the arm should merge into the newest unresolved value) and re-baseline the BPU tests.
-- **[OPEN, 2026-09-16 — vfx_pend refactor feasibility: MEASURED, refactor is free] — the last fv-strict error (`bpred_unit_cl.py:563` R_VAR `_pending_vfx_pend`) can be fixed properly instead of waived.** Measured on 6 ELFs × 3 seeds (analyzer `fv-vfx`, artifacts `/tmp/fv-vfx/`): **same-tick arm→consume = 0 in all 19 profiling runs**, min arm→consume gap = 1 tick (v-lb histogram {1:86, 2:220, …65:1}). So an ff-registered hand-off (arm writes `_next_vfx_pend`; `@update_ff` commits `_state_vfx_pend`; consumer reads `_state_` and clears via a `next_` write) re-times an **empty class** — confirmed by a faithful Option-A emulation (18/18 runs: cycle counts + perf-counter hashes byte-identical, `same_tick_rule_fired=0`) and a decision-level diff (12/12 runs identical on every `BPUPredictResp` + squash field). ⚠️ Distinguish this from an *over-deferring* emulation (gives the next predict a 1-tick delay) which DOES change behavior (v-lb 27631→51010) — that is not Option A. Effect-readback distance measured: write→read min 15 / median 40 ticks, 0 same-tick. Ordering is pinned by a **direct implicit WR<RD edge** (`up_tick` pos 60 → `up_bpu_comb` pos 63; absent from `all_U_U_constraints` and from `constraint_objs`, synthesized by `GenDAGPass._process_value_constraints`) — NOT a scheduler tie-break, and confirmed stable under `PYMTL3_DETERMINISTIC_SCHED=0`. Coverage caveat: 6 bare-metal single-thread ELFs, no `bpu_latency=2`, no OOO/TAGE config, and the same-tick class is *unexercised* rather than proven impossible.
+- **[OPEN, 2026-09-17 — user decision pending] — M1: delete the inert FIXC hand-off?** The mechanism is measured behaviorally inert on everything we can run (see the SRE/range section). Keeping it is the current state (committed `866b19a417`, defensive, zero cost). Deleting it (analyzer's M1) would remove the mechanism + an ADR-0042 component and needs a spec-first amendment + explicit sign-off. The remote regression (no cycle delta) is evidence either way; multi-thread / `bpu_latency=2` / OOO-TAGE coverage would firm up either choice.
+- **[OPEN, 2026-09-17 — housekeeping] — 18 `sa-*-pymtl3` working copies on disk** (untracked, gitignored, ~12-17 MB each; verified to hold only diagnostics or merged content). Safe to `rm -rf`; removes the risk a future `git add .` scoops one up. **Keep `sa-fv-sre-ledger-range-pymtl3` (+ its driver `sa_ledger_range_run.py`) and `sa-sre-ledger-merge-pymtl3` for now** — they hold the ADR-0046 evidence and instrumented reference until the commit lands; the 4 verifier copies were already removed.
+- **[OPEN, 2026-09-16 — pre-commit hook conflict] — column-0 `# VAND-PAIR-BEGIN/END` / `# __VAND_FTQM_BEGIN__` markers inside `construct()` trip black** (Cannot parse at the unindented comment) and isort wants to re-indent them. Forced `--no-verify` on the last two commits. Decide: normalize the markers (indent + `# fmt: off`) or exclude those files from black in `.pre-commit-config.yaml`.
+- **[OPEN, 2026-09-15] — `per_thread_fetch_cl.py:649` `drain_ifc` rdy references a nonexistent attribute** (`s._state_pending_fetch_queue_count`; real name `_state_fetch_queue_count`). Reachable via `fetch_cl.py:828`; raises `AttributeError` if that path fires. No test reaches it. Needs its own round (rename-vs-remove-port).
+- **[RESOLVED 2026-09-17 — FIXC hand-off is behaviorally INERT, not a live bug; the "dropped arms" are benign supersession]** (the dropped values reach the same checkpoint slot by another route in the same tick; A/B last/first/off identical; kept as a defensive restructure per user — see the SRE/range section). Original finding, superseded: when two corrective squashes land before a predict.** `bpred_unit_cl.py` `_pending_vfx_pend[tid]` is a single-slot hand-off (arm 1, consume 0). Measured overwrite counts: `rv64ui-v-lb` 24/350 arms, `rv64ui-p-bne` 54/108, `rv64ui-p-jalr` 45/69, `rv64mi-p-illegal` 33/114. Of the overwritten arms, most in bne/jalr carry a resolved GHR that **no later consumed arm ever carries** (independently re-verified from the event stream: bne 11/18 lost, jalr 13/15 lost, v-lb 4/24 lost — values e.g. 7, 31, 255, 1023, 947081). So FIXC's stated intent ("the *next* prediction gives the new BB its own row checkpointed with the resolved GHR") is silently skipped whenever two corrective squashes intervene before a predict (inter-arm gap 2–28 ticks, well past the 1-tick absorption window). The overwriting arm is NOT always equivalent. Not caused by, and not fixed by, the fv-strict cleanup — it exists at HEAD-1 too. Needs its own debug round: decide whether the slot should be a small queue (or the arm should merge into the newest unresolved value) and re-baseline the BPU tests.
+- **[RESOLVED 2026-09-17 — vfx_pend refactor LANDED in `866b19a417` (clear-flag scheme, no waiver; two new tests)] — original feasibility measurement, now realized:** the last fv-strict error (`bpred_unit_cl.py:563` R_VAR `_pending_vfx_pend`) could be fixed properly instead of waived.** Measured on 6 ELFs × 3 seeds (analyzer `fv-vfx`, artifacts `/tmp/fv-vfx/`): **same-tick arm→consume = 0 in all 19 profiling runs**, min arm→consume gap = 1 tick (v-lb histogram {1:86, 2:220, …65:1}). So an ff-registered hand-off (arm writes `_next_vfx_pend`; `@update_ff` commits `_state_vfx_pend`; consumer reads `_state_` and clears via a `next_` write) re-times an **empty class** — confirmed by a faithful Option-A emulation (18/18 runs: cycle counts + perf-counter hashes byte-identical, `same_tick_rule_fired=0`) and a decision-level diff (12/12 runs identical on every `BPUPredictResp` + squash field). ⚠️ Distinguish this from an *over-deferring* emulation (gives the next predict a 1-tick delay) which DOES change behavior (v-lb 27631→51010) — that is not Option A. Effect-readback distance measured: write→read min 15 / median 40 ticks, 0 same-tick. Ordering is pinned by a **direct implicit WR<RD edge** (`up_tick` pos 60 → `up_bpu_comb` pos 63; absent from `all_U_U_constraints` and from `constraint_objs`, synthesized by `GenDAGPass._process_value_constraints`) — NOT a scheduler tie-break, and confirmed stable under `PYMTL3_DETERMINISTIC_SCHED=0`. Coverage caveat: 6 bare-metal single-thread ELFs, no `bpu_latency=2`, no OOO/TAGE config, and the same-tick class is *unexercised* rather than proven impossible.
 - **[OPEN, 2026-09-15 — found by fv-ptf, deliberately NOT fixed here] — `drain_ifc` rdy references a nonexistent attribute.** `per_thread_fetch_cl.py:649` `rdy=lambda: s._state_pending_fetch_queue_count > 0` — the real var is `s._state_fetch_queue_count` (declared 362/393/449, committed 573); a missing attribute on a Component DOES raise `AttributeError` (verified on the installed pymtl3). Reachability: the only caller `fetch_cl.py:828` sits behind `pt.get_fetch_queue_size() > 0`, and that getter returns `_pending_fetch_queue_count` (2348-2349), which CAN be >0 — so the hazard is live if anything evaluates the port's `rdy` (pymtl3 consults `rdy` from the constraint-check/trace machinery, not from `__call__`, which is a bare `s.method(...)`). Not checker-flagged (R20 inspects only pending-var references). Fixing it converts a latent crash into a live guard = a behavior change, so it does NOT belong in an fv-strict batch. Needs its own debug round: pin down whether `rdy` is ever evaluated on this port (and why 186 Fetch + the ISA suite never surface it), then rename-vs-remove-port.
 - **[OPEN, 2026-09-15 — audit round] — module-level FUNCTIONAL mutable state across o3 blocks.** `train-combined` root-caused `bpred_unit_cl.py::_VFX_PEND` (FIXC hand-off) to cross-instance state poisoning block-test CI ordering (fixed per-instance this round). bpred_unit_cl.py is now clean (verified only functional module dict); OTHER blocks unexamined. Audit: grep all `pymtl3/o3/*.py` for module-level mutable containers (dicts/lists) read/written from CL methods (exclude IntEnum/consts/factories/diag-only env-gated) and convert or file per instance. Diagnostic-only dicts (PYO3_*-gated) are exempt but should be named in the inventory.
 - **[FIXED 2026-09-15] — the 2 `test_combined_training_pipeline` reds were NOT stale tests**: MODEL bug (module-level `_VFX_PEND` leaking across BPredUnitCL instances; poisoner pair = perf-mispredict + placeholder tests ending on unresolved corrective squash; deterministic residue, analyzer-proven; suite-only-clear probe → 96/96). Fix = per-instance component state + cold-at-reset (plan-set ROUND 2; user "model fix + audit issue"). The 2026-09-14/15 "34/0 green" claim was per-FILE ordering luck.

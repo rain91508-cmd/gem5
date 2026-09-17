@@ -1,6 +1,14 @@
 # ADR 0045: Bounded squash-range ledger — ABSORB-SUBSUME repair, retire-aligned release, dispatch-side pool backpressure (SRE boundary of responsibility)
 
-- **Status:** Accepted (2026-09-16, user decisions during the fv-strict campaign)
+- **Status:** **Superseded by ADR 0046** (2026-09-17) — the ledger is deleted; the SRE
+  pool becomes the ROB free-walk's range source and sole owner of the insert-side
+  dispatch stall. The measured equivalence that licensed the deletion (and that
+  refuted this ADR's §3 "not clean" premise about drain-vs-release timing) is in
+  ADR-0046 §1–§3 and plan-set `2026-09-17-plan-set-sre-ledger-merge.md`. Retained
+  below as historical context: the ABSORB-SUBSUME repair (§1) was correct and its
+  equivalence proof stands; §3's "Boundary of responsibility" ruling is what
+  ADR-0046 reverses. Original: Accepted (2026-09-16, user decisions during the
+  fv-strict campaign)
 - **Supersedes:** revision **6i**'s implementation of the squash range list
   (`docs/superpowers/plans/2026-08-27-plan-set-vv-lrsc-ziccid.md`, 2026-08-30,
   USER-AUTHORIZED FINAL: "NEW-ABOVE / SUBSUMES, monotonic non-overlapping,

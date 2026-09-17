@@ -428,91 +428,88 @@ for i in 0 .. SquashWidth-1:
 
 #### 3.6.2 Phase 3 — Free Collection + Invalidation (any direction, squashed entries)
 
-- **Range:** entries member of the **squash-range ledger** (Section 3.6.3, ADR 0045) —
-  i.e. `∃(bound, tail] ∈ ranges[tid] : bound < seqnum ≤ tail` — **or**, for the
-  current squash only, `seqnum > SQ` (the same-cycle NEW-walk window, Section 3.6.3
-  rule R5). *Historical note: this line previously read the unbounded `seqNum > SQ`;
-  revision 6i (plan-set 2026-08-27, USER-AUTHORIZED) moved membership to the
-  range-list model but the amendment was never applied here — closed by ADR 0045.*
+- **Range:** entries member of the **SRE union** (ADR 0046 §1; ADR 0034's Squash
+  Range Entry pool) — i.e.
+  `∃ sid : SRE[sid].state == SQUASHING ∧ SRE[sid].boundary < seqnum ≤ SRE[sid].youngest`
+  — **or**, for the current squash only, `seqnum > SQ` (**rule R5**, the same-cycle
+  NEW-walk window; see §3.6.3). *History: this line read the unbounded `seqNum > SQ`;
+  revision 6i (plan-set 2026-08-27, USER-AUTHORIZED) moved membership to a range-list
+  model but the amendment was never applied here; ADR 0045 closed that with a bounded
+  ledger; **ADR 0046 deleted the ledger** and made the SRE pool the range source — the
+  definition above.*
+- **Membership predicate (implemented as `ROBCL._in_sre_union(tid, seqnum)`):** a
+  pure, constant-bound scan over `range(cfg_num_sres)` reading only
+  `SRE[sid] = {state, oldest, youngest, boundary}`. `boundary < seqnum` is the
+  wrong-path test (ADR 0034 §5: entries with `seqnum > boundary` issue as NOPs);
+  `seqnum ≤ youngest` keeps the scan a **union over epochs**. An IDLE slot is
+  `state == 0` and so never matches, and **a SQUASHING SRE always carries a real
+  `boundary`** (the squash seqnum) and a real frozen `youngest` — unlike the deleted
+  ledger there is **no empty-slot sentinel** to reason about.
+- **R5 is the ONLY same-cycle coverage.** The SRE transition to `SQUASHING` is
+  **committed in `up_rob_ff`, one cycle after** O3Control fires the NEW walk request
+  (the squash is *requested* on cycle N via `rob_squash` — a callee that may only
+  buffer — and *committed* on cycle N+1, because the SRE list is `_state_*`,
+  mutable only in `@update_ff`). So on the NEW-walk cycle the SRE union covers
+  **none** of the current squash's entries, and rule R5 (`rob_squash_walk_req and
+  seqnum > SQ`) is what carries them. It is applied at all four of its sites
+  verbatim (the Phase-3 beat selection and both `free_done` scans); it is **not**
+  folded into the membership predicate. **A pure SRE-union predicate without R5
+  would report `free_done=True` before any reclaim is applied** — stranding
+  un-reclaimed destinations and terminating the walk early. The per-entry
+  `reclaimed` bit and the retire gate do **not** cover this: they gate retirement,
+  not the walk's completion test.
 - **Start:** `free_walk_ptr[tid] = (tail_ptr[tid] - 1) mod ROBSize` (youngest squashed entry).
 - **Direction:** ANY (FIP is a set; marking is order-independent). Default youngest→oldest.
 - **Per-cycle streaming:** for each entry, push `newPhysReg` to FIP for each destination where `allocated_new == 1`; mark `is_squashed = 1`.
 - **Completion:** `rob_free_walk_done` when no in-range entry remains not-yet-`reclaimed` (`free_done`).
 - **Back-pressure:** `cmt_fip_full` stalls the walk (ADR 0002).
 
-### 3.6.3 Squash-Range Ledger (ADR 0045; supersedes revision 6i's silent text)
+### 3.6.3 Phase-3 membership rules — **SUPERSEDED** (ADR 0046; was: the Squash-Range Ledger)
 
-Per-thread **bounded** ledger of `(bound, tail]` seqnum windows — one record per
-outstanding wrong-path epoch still owed dest-register reclaims. It answers
-"which squashed ROB entries still owe a reclaim" (the free-on-complete walk);
-it is DISTINCT from ADR-0034's SRE pool, which answers "is this IQ entry
-wrong-path → NOP" (see ADR 0045 §"Boundary of responsibility" — the two
-structures are coupled only at the shared squash site, where `SRE.boundary ==
-range.bound`).
+> **Status:** the bounded squash-range ledger described here was **deleted by
+> ADR 0046** (2026-09-17), which supersedes ADR 0045 in full. The Phase-3 range is
+> now the **SRE union** (§3.6.2) plus the retained **R5** same-cycle window. This
+> section is kept as the historical record of the ledger's rules, with each rule's
+> disposition below. **Do not implement any rule marked DELETED.**
 
-**State (per thread):** fixed array `squash_ranges[max]` of `(bound, tail)`
-slots, ascending by bound, plus occupancy count (repurposing the formerly-dead
-`_state_squash_ranges_tail`). `cfg_squash_ranges_max` default **8**
-(≥ `InsertWidth` = 8 so a quiet pipeline never stalls on the pool; measured
-live peak ≤ 2 under R4 on branch/trap ELFs).
+**What replaced the ledger.** `_in_squash_range` (the ledger's membership scan over
+`squash_ranges[max]`) is replaced by `ROBCL._in_sre_union(tid, seqnum)` — the same
+pure, constant-bound, `range(cfg_num_sres)`-scoped read contract, now over
+`_state_sre_list[tid]` (`state == SQUASHING ∧ boundary < sn ≤ youngest`). The
+"boundary of responsibility" between the two structures (ADR 0045 §3) is **gone by
+construction**: the SRE pool *is* the range source, so there is no second structure to
+keep aligned. The measured licence is in ADR 0046 §1: per-cycle covered-set symmetric
+difference over the full ROB-entry lifetime was **zero** (`diff_n = 0`, `led_only = 0`,
+`sre_only = 0`) because `ledger.tail == SRE.youngest` per epoch, and the ledger's
+release (`tail ≤ committed`, R4) and the SRE's drain (`committed ≥ youngest`, §3.5
+step 7.5) read the **same post-advance `committed_seqnum` in the same `up_rob_ff`
+pass** — so they coincide **same-cycle** (`gap_n = 0`), refuting ADR 0045 §3's premise
+that the SRE drains ~1 cycle earlier.
 
-**Invariants (post-condition of every insert):**
-- I1 bounds strictly ascending; I2 pairwise **non-overlapping**
-  (`bound[k+1] > tail[k]`); I3 tails strictly ascending (no tail regression);
-- I4 every squashed live entry is member of **exactly one** range;
-- I5 a range's `tail` is a snapshot of the thread's committed youngest seqnum at
-  squash time; monotonic per-thread seqnum assignment ⇒ a post-squash redirect
-  entry (`seqnum > tail`) can never fall inside a live range — the ledger is
-  closed under the wrong-path set.
+**Rule disposition (R1–R7):**
 
-**Rule R1 — Insert (at `rob_squash` handling in `up_rob_ff`, before inserts):**
-`insert(b, t)` with `b = rob_squash_seqnum`, `t = committed youngest`:
-```
-k := first slot with tail ≥ b   (equivalently tail ≥ b OR bound ≥ b)
-if k none and slot free:        append (b, t)                    # NEW-ABOVE
-if k none and pool FULL:        merge into TOPMOST range:
-                                ranges[top] := (bound_top, max(tail_top, t))  # R3
-else:                           ranges[k:] := [( min(b, bound_k),
-                                                max(t, max(tail_j, j ≥ k)) )] # ABSORB-SUBSUME
-```
-*Repair note (ADR 0045, was a defect):* 6i's implementation scanned **bounds
-only** (`_rb >= _bound`), so a bound falling strictly INSIDE the topmost range
-matched nothing and took NEW-ABOVE — appending a range nested in another
-(reproduced on `rv64mi-p-illegal`: `(2818,2824)` + `(2819,2824)`), violating
-I2/I4. The corrected selection predicate is **first tail ≥ b**. The collapse's
-tail is `max`-ed (old code could shrink a covered window; proven unreachable via
-I5 + in-order retirement, but made locally invariant by the max).
+| Rule | Disposition under ADR 0046 |
+|---|---|
+| **R1** ABSORB-SUBSUME insert (tail-absorbability scan, collapse with `min` bound / `max` tail) | **DELETED** with the ledger. *What it did:* build one `(bound, tail]` window per wrong-path epoch, collapsing several into one. *Why safe to delete:* the SRE transition (ADR 0034 §3) *is* the collapse — several epochs are already distinct SREs and the Phase-3 predicate is a **union** over them, so no collapsing step is required to answer "does this entry owe a reclaim". The defect R1 was written to repair (6i's bounds-only scan appending nested ranges) cannot recur: the SRE transition has no ordering scan over accumulating windows. |
+| **R2** Empty anchor (`b == t` recorded as `(b, b)`) | **DELETED.** A no-op for membership under R1's strict `> bound`; it existed only to give a later SUBSUMES/NEW-ABOVE a stable anchor. With no insert structure there is no anchor to keep. |
+| **R3** Squash is NEVER rejected (pool full ⇒ merge into topmost) | **DELETED, and no longer meaningful.** It was a constraint on the ledger's insert path. The SRE transition always lands (boundary lowered by `min`, ADR 0034 §3) and is never gated — the squash path remains ungated, exactly as R3 required. |
+| **R4** Release at retire (`tail ≤ _state_committed_seqnum`, at the retire site right after the `committed_seqnum` update, skipping same-cycle ranges) | **DELETED.** *Its job is now done by the SRE drain* (§3.5 step 7.5, `committed_seqnum ≥ youngest` → IDLE), which reads the **same post-advance `committed_seqnum` in the same `up_rob_ff` pass**. ADR 0046 §1 measured the two as same-cycle (`gap_n = 0`), so deleting R4 removes no coverage. **Load-bearing:** the walk's membership now depends on `state == SQUASHING`, so the drain rule is load-bearing for walk **liveness** in a way it was not when the ledger outlived the SREs — any future change to the drain rule must re-run the ADR-0046 covered-set gate. |
+| **R5** Same-cycle NEW-walk window (`rob_squash_walk_req and seqnum > SQ`) | **RETAINED VERBATIM and PROMOTED.** Not a footnote to a ledger rule any more: it is the walk's **only** same-cycle coverage, because the SRE transition commits one cycle after the walk request. Its text is unchanged at all four sites. See §3.6.2 for the full statement. |
+| **R6** Dispatch stall on pool exhaustion (`rob_insert` `ack=False` while `occupancy == cfg_squash_ranges_max`) | **DELETED, NOT re-implemented.** Per ADR 0046 §3 it was a **second `ack=False` condition on a channel ADR-0034 already owns** — the SRE-exhaustion gate at the same site (`sre_id < 0` after the IDLE scan ⇒ `ack=False`), which is the sole owner of the insert-side stall now. The subsumption was verified per-cycle on the corpus (`led_block_not_sre = 0` on all 18 runs; occupancy ordering `#SQUASHING SREs ≥ #live ledger ranges` on every cycle, `cfg_num_sres = 4 < 8`). **Stated accurately — this is a dormancy-for-dormancy swap, not a demonstrated dominance:** both gates were **dormant** on the measured corpus (`led_gate_reach = 0`, `sre_gate_reach = 0`, `led_blocks = 0`, `sre_blocks = 0`), so the subsumption is *provably-by-construction on the measured corpus, not observed-exercised*. Residual couplings: (i) `cfg_num_sres < 8` is a **config invariant, not a proof** — raising `cfg_num_sres` above the deleted pool size invalidates the subsumption and requires re-deriving it (recorded as a documented note at the ROB construct in `rob_cl.py`, not an assert); (ii) the occupancy ordering is untested for **SMT > 1** (per-thread, so apples-to-apples, but only `MaxThreads=1` is covered). |
+| **R7** Idempotency carried by the per-entry `reclaimed` bit | **RETAINED (unchanged, and still required).** ADR 0046 §4 keeps both the `reclaimed` bit and the retire gate: membership **re-fires** while an SRE stays SQUASHING, so free-once must still be carried by the bit, and the bit still closes the process-vs-retire window. It never depended on the ledger's shape. |
 
-**Rule R2 — Empty anchor:** `b == t` (count==0 or single-entry squash) is
-recorded deliberately as an anchor `(b, b)`; kept by the collapse rules.
+**Also deleted with the ledger (ADR 0046 §5):** the construct parameter
+`cfg_squash_ranges_max`, the `_cfg_squash_range_invalid` empty-slot sentinel, the
+`_make_range_bound` / `_make_range_tail` initializers, the three
+`_state_squash_range_bound` / `_state_squash_range_tail` / `_state_squash_ranges_tail`
+arrays (and their reset lines), the `_range_rel_b` / `_range_rel_t` R4 scratch, the
+insert block with its `FV_RANGE_CHECK` I1–I4 assertions, the R4 release block, and the
+R6 gate. Note this also removes ADR-0045 §4's **repurposing** of the formerly-dead
+`_state_squash_ranges_tail` as the pool occupancy counter — the SRE pool's occupancy,
+if ever needed, is derivable from `_state_sre_list` itself.
 
-**Rule R3 — Squash is NEVER rejected:** with the pool full, an insert that finds
-no absorbing slot merges into the topmost range (the covered set still grows
-correctly; count stays at max). Backpressure is NOT on the squash path (user
-decision 2026-09-16).
-
-**Rule R4 — Release (aligned with ROB retirement, user decision):** a range is
-removed when `tail ≤ _state_committed_seqnum[tid]`, evaluated at the retire site
-immediately AFTER the `_state_committed_seqnum` update, **skipping ranges
-created in the same cycle** (their `tail ≥ committed` by construction, and R5
-covers them until then). Occupancy count decrements with the removal.
-
-**Rule R5 — Same-cycle NEW-walk window:** the current squash's range commits one
-cycle after the request (`up_rob_ff` vs O3Control firing the NEW walk), so while
-`rob_squash_walk_req` is active, entries with `seqnum > SQ` are treated as
-in-range directly. This is the only place membership is not solely ledger-derived.
-
-**Rule R6 — Dispatch stall (the pool's backpressure):** while
-`occupancy == cfg_squash_ranges_max`, `rob_insert` returns `ack=False` for new
-instructions (→ Rename `_next_bc_rename_block`/`Blocked` → Dispatch stalls),
-reusing ADR-0034's SRE-exhaustion channel. R4 then drains the pool and insert
-resumes. (The SRE exhaustion path of the same channel never fired in ISA tests —
-peak SRE 2/4 — so this is its first exercised use.)
-
-**Rule R7 — Idempotency:** the per-entry `reclaimed` bit (6i) continues to carry
-free-once (processing→retirement spans ≥1 cycle and membership re-fires while a
-range is live); with R4 in place it is only needed to close the process-vs-retire
-window, not to protect against overlapping ranges.
+**Not in scope here:** ADR-0034's `oldest` field (written, never read) remains the
+separate cleanup item ADR-0045 §4 left open; ADR-0046 does not claim it.
 
 ```
 free_walk_in_progress[tid] = 1
