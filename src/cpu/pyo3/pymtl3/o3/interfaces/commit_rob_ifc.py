@@ -6,6 +6,7 @@ from typing import (
     Any,
     Dict,
     List,
+    Optional,
 )
 
 from ..params import O3Params as P
@@ -493,8 +494,12 @@ class ROBHeadInst:
     robhi_seqnum: int = 0
     robhi_tid: int = 0
     robhi_pc: int = 0
-    robhi_bb_idx: int = (
-        -1  # Basic block index (bpred training anchor) — added 2026-08-16
+    # --- I6 (plan-set 2026-09-22, Fix 3): `None` = absent ------------------
+    # `0` is a LEGAL allocated row index (BasicBlockIdxWidth=8), so it cannot
+    # stand for "absent".  `None` is the out-of-band guard (same convention as
+    # `bc_commit_bb_idx` in bac_ctrl_ifc.py); it must survive to_dict/from_dict.
+    robhi_bb_idx: Optional[int] = (
+        None  # Basic block index (bpred training anchor) — added 2026-08-16
     )
     robhi_end_of_bb: bool = (
         False  # This instruction is the block's terminal (release discriminator, ADR 0016)
@@ -550,7 +555,10 @@ class ROBHeadInst:
             "robhi_seqnum": _u48(self.robhi_seqnum),
             "robhi_tid": self.robhi_tid,
             "robhi_pc": _u64(self.robhi_pc),
-            "robhi_bb_idx": _u8(self.robhi_bb_idx),
+            # `_u8(None)` raises; guard before masking (types.py:35).
+            "robhi_bb_idx": (
+                None if self.robhi_bb_idx is None else _u8(self.robhi_bb_idx)
+            ),
             "robhi_end_of_bb": bool(self.robhi_end_of_bb),
             "robhi_inst_size": _u8(self.robhi_inst_size),
             "robhi_fault": self.robhi_fault.to_dict(),
@@ -595,7 +603,8 @@ class ROBHeadInst:
             robhi_seqnum=d.get("robhi_seqnum", 0),
             robhi_tid=d.get("robhi_tid", 0),
             robhi_pc=d.get("robhi_pc", 0),
-            robhi_bb_idx=d.get("robhi_bb_idx", -1),
+            # I6: an absent index stays `None`; never silently -1 or 0.
+            robhi_bb_idx=d.get("robhi_bb_idx", None),
             robhi_end_of_bb=d.get("robhi_end_of_bb", False),
             robhi_inst_size=d.get("robhi_inst_size", 4),
             robhi_fault=FaultInfo.from_dict(

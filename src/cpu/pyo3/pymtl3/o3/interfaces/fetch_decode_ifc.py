@@ -6,6 +6,7 @@ from typing import (
     Any,
     Dict,
     List,
+    Optional,
 )
 
 from ..params import O3Params as P
@@ -27,9 +28,22 @@ class DynInstFetchDecode:
     fd_inst_pc: int = 0
     fd_inst_pred_pc: int = 0
     fd_inst_is_macroop: bool = False
-    fd_inst_bb_idx: int = (
-        0  # Basic block index for BPU correction (Spec Section 1.5)
+    # --- I6 (plan-set 2026-09-22, Fix 3): `None` = absent ------------------
+    # `0` is a LEGAL allocated row index (BasicBlockIdxWidth=8), so it cannot
+    # stand for "absent".  `None` is the out-of-band guard (same convention as
+    # `bc_commit_bb_idx` in bac_ctrl_ifc.py); it must survive to_dict/from_dict.
+    fd_inst_bb_idx: Optional[int] = (
+        None  # Basic block index for BPU correction (Spec Section 1.5)
     )
+    # --- v2 delta (FTQ_Fetch_Decode_CL_v2_Delta_Spec.md §2.1) ---
+    # The two per-instruction facts Fetch derives from the FTQ entry's
+    # window fields.  `slot` is the ABSOLUTE window slot
+    # `(pc - window_base) >> 1`, NOT the FT-relative index; `is_member` is
+    # "this instruction starts a BTB-resident member of the combined FT".
+    # No `k_cnt` field rides with them: it is derived at the BPU from the
+    # retained BB row (delta §2.1, "confirm by absence").
+    fd_inst_slot: int = 0
+    fd_inst_is_member: bool = False
     fd_inst_end_of_bb: bool = (
         False  # This instruction is the block terminal (ADR 0016)
     )
@@ -80,6 +94,8 @@ class DynInstFetchDecode:
             "fd_inst_pred_pc": _u64(self.fd_inst_pred_pc),
             "fd_inst_is_macroop": bool(self.fd_inst_is_macroop),
             "fd_inst_bb_idx": self.fd_inst_bb_idx,
+            "fd_inst_slot": self.fd_inst_slot & 0x1F,
+            "fd_inst_is_member": bool(self.fd_inst_is_member),
             "fd_inst_end_of_bb": bool(self.fd_inst_end_of_bb),
             "fd_inst_static_opcode": _u32(self.fd_inst_static_opcode),
             # BUGFIX: mask must match OpClassWidth=5 (IprAccessOp=16 is 5 bits).
@@ -124,7 +140,10 @@ class DynInstFetchDecode:
             fd_inst_pc=d.get("fd_inst_pc", 0),
             fd_inst_pred_pc=d.get("fd_inst_pred_pc", 0),
             fd_inst_is_macroop=d.get("fd_inst_is_macroop", False),
-            fd_inst_bb_idx=d.get("fd_inst_bb_idx", 0),
+            # I6: an absent index stays `None`; never silently 0.
+            fd_inst_bb_idx=d.get("fd_inst_bb_idx", None),
+            fd_inst_slot=d.get("fd_inst_slot", 0),
+            fd_inst_is_member=d.get("fd_inst_is_member", False),
             fd_inst_end_of_bb=d.get("fd_inst_end_of_bb", False),
             fd_inst_static_opcode=d.get("fd_inst_static_opcode", 0),
             fd_inst_op_class=d.get("fd_inst_op_class", 0),

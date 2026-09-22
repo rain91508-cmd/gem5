@@ -1424,6 +1424,32 @@ def run_elf(
     """
     from pymtl3 import DefaultPassGroup
 
+    # ------------------------------------------------------------------
+    # F-42 COST GATE (env-gated, OFF by default).  `O3CoreCL` now composes
+    # `FrontendV2` (F-41 fixed), and F-42 — `BPredUnitV2CL` never setting
+    # `ftq_is_branch=1`, so the head hist row is never released and
+    # `predict_ft` holds its TRUE-backpressure `hist_full` flag forever —
+    # means EVERY ELF on the v2 core STALLS, never halting.  `run_elf`
+    # would then burn the full `max_cycles` (200 000 at the Testbench
+    # default, ~7 min per ELF at the measured ~380 cyc/s) for all 24
+    # `rv64ui-p` parametrisations, turning a real, honest FAILURE into a
+    # ~3-hour one with nothing extra learned.
+    #
+    # PYO3_V1_FRONTEND=1 restores v1's `FrontendCL` as the core's frontend,
+    # which is what the pre-F-41 Testbench baseline (108 passed) was
+    # measured on.  It is a DIAGNOSTIC/MEASUREMENT switch, not a fix, and it
+    # does not weaken the v2 acceptance gate: `Testbench/test_o3_core_v2.py`
+    # constructs its own core too, so it would go red-to-green the wrong way
+    # under the gate — which is exactly why the default is OFF and the
+    # canonical v2 run stays the default.  Delete this gate (and the F-42
+    # record in docs/status.md) once F-42 is fixed in `btb_v2_cl.py`.
+    # ------------------------------------------------------------------
+    if os.environ.get("PYO3_V1_FRONTEND") == "1":
+        import o3.o3_core_cl as _o3c
+        from o3.frontend_cl import FrontendCL as _FrontendCL
+
+        _o3c.FrontendV2 = _FrontendCL
+
     # Read ELF entry point BEFORE constructing the pipeline so we can pass
     # cfg_initial_pc to O3CoreCL.  All sub-components (BAC, Fetch, Commit)
     # reset their PC to this value during sim_reset().

@@ -2,7 +2,7 @@
 
 ADR 0001 (o3_core): Composes 3 sub-components (ADR 0010 moved Scoreboard
 inside IEW):
-  - FrontendCL  (BAC + Fetch + Decode)
+  - FrontendV2  (BAC v2 + BPU v2 + FTQ + Fetch + Decode)
   - O3ControlCL (Rename + Commit + ROB)
   - IEWCL       (Dispatch + IQ + FUPool + LSQ + WriteBack + PhysRegFile
                  + ScoreboardCL per ADR 0010)
@@ -40,7 +40,7 @@ from pymtl3 import (
     U,
 )
 
-from .frontend_cl import FrontendCL
+from .frontend_cl import FrontendV2
 from .iew_cl import IEWCL
 from .o3_control_cl import O3ControlCL
 from .params import O3Params as P
@@ -79,7 +79,7 @@ class O3CoreCL(Component):
         # ------------------------------------------------------------------
 
         # cl_check: allow=R30
-        s.frontend = FrontendCL(
+        s.frontend = FrontendV2(
             cfg_max_threads=cfg_max_threads,
             cfg_fetch_width=cfg_fetch_width,
             cfg_decode_width=cfg_decode_width,
@@ -334,23 +334,33 @@ class O3CoreCL(Component):
         # Scheduling constraints (root-cause fix, bisection sweep 2026-07-30,
         # perm seed 1 hang after ADR 0034 R_VAR refactor)
         #
-        # bpu::up_bpu_comb consumes squash/update requests buffered same-cycle
+        # bpu::up_process consumes squash/update requests buffered same-cycle
         # by the branch-resolution path.  That path is anchored to the IQ
         # up_fu_nack markers via M(fu_nack) < U(up_fu_nack) constraints inside
-        # the IQs.  If up_bpu_comb runs before the nack chain completes, it
+        # the IQs.  If up_process runs before the nack chain completes, it
         # misses a buffered squash and the BPU update-walk FSM stalls the
         # frontend forever (hang reproduced on perm seed 1).  Enforce
-        # nack-before-bpu-comb for all IQs (symmetric instances).
+        # nack-before-BPU-comb for all IQs (symmetric instances).
         # ------------------------------------------------------------------
+        # The same-cycle BPU block the nack chain must precede DIFFERS between
+        # the two frontends: v1's `BPredUnitCL` exposes `up_bpu_comb`, v2's
+        # `BPredUnitV2CL` exposes `up_process` (its only `@update_once`; it has
+        # no `up_bpu_comb`).  Resolved dynamically so the `PYO3_V1_FRONTEND=1`
+        # cost gate in `o3_core_bare_metal_tb_cl.run_elf` (a diagnostic
+        # measurement switch, see the F-42 note there) can put v1's
+        # `FrontendCL` back and still elaborate.  With the default v2 frontend
+        # this always resolves to `up_process`.
+        _u_bpu = getattr(
+            s.frontend.bac.bpu,
+            "up_process",
+            getattr(s.frontend.bac.bpu, "up_bpu_comb", None),
+        )
         s.add_constraints(
-            U(s.iew.iq.int_iq.up_fu_nack) < U(s.frontend.bac.bpu.up_bpu_comb),
-            U(s.iew.iq.mem_iq.up_fu_nack) < U(s.frontend.bac.bpu.up_bpu_comb),
-            U(s.iew.iq.float_iq.up_fu_nack)
-            < U(s.frontend.bac.bpu.up_bpu_comb),
-            U(s.iew.iq.branch_iq.up_fu_nack)
-            < U(s.frontend.bac.bpu.up_bpu_comb),
-            U(s.iew.iq.vector_iq.up_fu_nack)
-            < U(s.frontend.bac.bpu.up_bpu_comb),
+            U(s.iew.iq.int_iq.up_fu_nack) < U(_u_bpu),
+            U(s.iew.iq.mem_iq.up_fu_nack) < U(_u_bpu),
+            U(s.iew.iq.float_iq.up_fu_nack) < U(_u_bpu),
+            U(s.iew.iq.branch_iq.up_fu_nack) < U(_u_bpu),
+            U(s.iew.iq.vector_iq.up_fu_nack) < U(_u_bpu),
         )
 
         # ------------------------------------------------------------------
@@ -358,13 +368,13 @@ class O3CoreCL(Component):
         #
         # up_icache_resp (testbench) calls s.core.icache_resp (CalleeIfcCL)
         # which forwards to Frontend's icache handler. The handler writes
-        # _pending_* buffers consumed by bpu.up_bpu_comb, fetch.up_dispatch,
+        # _pending_* buffers consumed by bpu.up_process, fetch.up_dispatch,
         # and decode.up_dispatch in the same cycle. The scheduler infers
         # U(up_icache_resp) < M(icache_resp) but cannot trace through the
         # CalleeIfcCL body to the consumers. Explicit M<U constraints
         # complete the chain.
         #
-        # sw fix: M(icache_resp) < U(bpu.up_bpu_comb) [bisection-verified]
+        # sw fix: M(icache_resp) < U(bpu.up_process) [bisection-verified]
         #
         # NOTE (review 2026-08-09): These are scheduler-cycle-break
         # constraints, NOT same-cycle data dependencies. The data path
@@ -378,7 +388,7 @@ class O3CoreCL(Component):
         # ------------------------------------------------------------------
         s.add_constraints(
             # scheduler-cycle-break: BPU has no data dep on icache data
-            M(s.icache_resp) < U(s.frontend.bac.bpu.up_bpu_comb),
+            M(s.icache_resp) < U(_u_bpu),
             # scheduler-cycle-break: data crosses register boundary
             M(s.icache_resp) < U(s.frontend.fetch.up_dispatch),
             # scheduler-cycle-break: data crosses register boundary

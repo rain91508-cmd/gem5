@@ -6,6 +6,7 @@ from typing import (
     Any,
     Dict,
     List,
+    Optional,
 )
 
 from ..params import O3Params as P
@@ -32,8 +33,12 @@ class DynInstRename:
     ri_inst_seqnum: int = 0  # Global sequence number (from decode)
     ri_inst_tid: int = 0  # Thread ID
     ri_inst_pc: int = 0  # PC
-    ri_inst_bb_idx: int = (
-        0  # Basic block index (ROB training anchor) — added 2026-08-16
+    # --- I6 (plan-set 2026-09-22, Fix 3): `None` = absent ------------------
+    # `0` is a LEGAL allocated row index (BasicBlockIdxWidth=8), so it cannot
+    # stand for "absent".  `None` is the out-of-band guard (same convention as
+    # `bc_commit_bb_idx` in bac_ctrl_ifc.py); it must survive to_dict/from_dict.
+    ri_inst_bb_idx: Optional[int] = (
+        None  # Basic block index (ROB training anchor) — added 2026-08-16
     )
     ri_inst_end_of_bb: bool = (
         False  # This instruction is the block terminal (ADR 0016)
@@ -117,7 +122,10 @@ class DynInstRename:
             "ri_inst_seqnum": _u48(self.ri_inst_seqnum),
             "ri_inst_tid": self.ri_inst_tid,
             "ri_inst_pc": _u64(self.ri_inst_pc),
-            "ri_inst_bb_idx": _u8(self.ri_inst_bb_idx),
+            # `_u8(None)` raises; guard before masking (types.py:35).
+            "ri_inst_bb_idx": (
+                None if self.ri_inst_bb_idx is None else _u8(self.ri_inst_bb_idx)
+            ),
             "ri_inst_end_of_bb": bool(self.ri_inst_end_of_bb),
             "ri_inst_num_srcs": self.ri_inst_num_srcs,
             "ri_inst_num_dests": self.ri_inst_num_dests,
@@ -180,7 +188,8 @@ class DynInstRename:
             ri_inst_seqnum=d.get("ri_inst_seqnum", 0),
             ri_inst_tid=d.get("ri_inst_tid", 0),
             ri_inst_pc=d.get("ri_inst_pc", 0),
-            ri_inst_bb_idx=d.get("ri_inst_bb_idx", 0),
+            # I6: an absent index stays `None`; never silently 0.
+            ri_inst_bb_idx=d.get("ri_inst_bb_idx", None),
             ri_inst_end_of_bb=d.get("ri_inst_end_of_bb", False),
             ri_inst_num_srcs=d.get("ri_inst_num_srcs", 0),
             ri_inst_num_dests=d.get("ri_inst_num_dests", 0),

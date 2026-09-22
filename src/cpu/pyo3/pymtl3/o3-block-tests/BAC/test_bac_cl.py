@@ -7,6 +7,8 @@ Decoupled frontend mode only, RISC-V 64-bit, requiresBTBHit=true.
 import os
 import sys
 
+import pytest
+
 # Ensure conftest is loaded for real pymtl3 setup
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -496,6 +498,7 @@ class TestTickBehavior:
 class TestUpdatePC:
     """Group 8: updatePC() combinational interface."""
 
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY (BAC v2 spec 1.7): the `updatepc` and `update_predecode` ports, `_update_pre_decode`, `update_pc` and their helper factories were DELETED from bac_cl.py. `updatepc` was wired to nothing in the composed model (no CallerIfcCL connects to it), and Case 1's clear existed only to enable a pop this path never issues -- a no-op in v2 since `bb_idx` must survive and the pop clears `bpu_history_valid` itself (delta 1.3/5.3, F-34). Archived, NOT deleted: strict=True fails if this machinery ever returns.")
     def test_non_branch_advance(self):
         """Non-control instruction -> advancePC."""
         bac = make_bac()
@@ -512,6 +515,7 @@ class TestUpdatePC:
         assert resp.updatepc_next_pc == 0x1004
         assert resp.updatepc_pred_taken is False
 
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY (BAC v2 spec 1.7): the `updatepc` and `update_predecode` ports, `_update_pre_decode`, `update_pc` and their helper factories were DELETED from bac_cl.py. `updatepc` was wired to nothing in the composed model (no CallerIfcCL connects to it), and Case 1's clear existed only to enable a pop this path never issues -- a no-op in v2 since `bb_idx` must survive and the pop clears `bpu_history_valid` itself (delta 1.3/5.3, F-34). Archived, NOT deleted: strict=True fails if this machinery ever returns.")
     def test_pred_taken_return(self):
         """Returns taken prediction result for branches."""
         bac = make_bac()
@@ -529,6 +533,8 @@ class TestUpdatePC:
         resp = bac.update_pc(req)
         # Placeholder assumes not-taken
         assert resp.updatepc_pred_taken is False
+
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY: BAC v2 spec 1.7 removes the `update_predecode` port and 1.5 removes the PlaceholderOnly path; `bac.updatepc` is wired to nothing in the composed model (no CallerIfcCL connects to it). The v1 chain update_pc -> _update_pre_decode -> ftq_get_by_bb_idx is therefore dead, and ftq_get_by_bb_idx now asserts by design (delta 1.2: a BB's FTs share one bb_idx). Archived here, NOT deleted, so v1 BAC keeps its coverage until bac_v2_cl.py lands (L6), which drops this machinery and this file's section with it.")
 
     def test_ft_consumed_exit_inst(self):
         """Exit instruction reached -> ft_consumed=True."""
@@ -760,6 +766,8 @@ class TestGenerateFetchTargets:
 class TestUpdatePreDecode:
     """Group 7: updatePreDecode() reconciliation."""
 
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY: BAC v2 spec 1.7 removes the `update_predecode` port and 1.5 removes the PlaceholderOnly path; `bac.updatepc` is wired to nothing in the composed model (no CallerIfcCL connects to it). The v1 chain update_pc -> _update_pre_decode -> ftq_get_by_bb_idx is therefore dead, and ftq_get_by_bb_idx now asserts by design (delta 1.2: a BB's FTs share one bb_idx). Archived here, NOT deleted, so v1 BAC keeps its coverage until bac_v2_cl.py lands (L6), which drops this machinery and this file's section with it.")
+
     def test_normal_match_exit_branch(self):
         """Pre-decoded branch matches FTQ exit -> use FTQ prediction."""
         from o3.interfaces.update_predecode_ifc import UpdatePreDecodeReq
@@ -791,6 +799,7 @@ class TestUpdatePreDecode:
         assert resp.updatepd_target == 0x2000
         assert resp.updatepd_hist_assigned is True
 
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY (BAC v2 spec 1.7): the `updatepc` and `update_predecode` ports, `_update_pre_decode`, `update_pc` and their helper factories were DELETED from bac_cl.py. `updatepc` was wired to nothing in the composed model (no CallerIfcCL connects to it), and Case 1's clear existed only to enable a pop this path never issues -- a no-op in v2 since `bb_idx` must survive and the pop clears `bpu_history_valid` itself (delta 1.3/5.3, F-34). Archived, NOT deleted: strict=True fails if this machinery ever returns.")
     def test_no_ftq_entry_creates_placeholder(self):
         """No FTQ entry -> create BPU placeholder (not-taken)."""
         from o3.interfaces.update_predecode_ifc import UpdatePreDecodeReq
@@ -807,6 +816,8 @@ class TestUpdatePreDecode:
         # Placeholder assumes not-taken
         assert resp.updatepd_taken is False
         assert resp.updatepd_hist_assigned is True
+
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY: BAC v2 spec 1.7 removes the `update_predecode` port and 1.5 removes the PlaceholderOnly path; `bac.updatepc` is wired to nothing in the composed model (no CallerIfcCL connects to it). The v1 chain update_pc -> _update_pre_decode -> ftq_get_by_bb_idx is therefore dead, and ftq_get_by_bb_idx now asserts by design (delta 1.2: a BB's FTs share one bb_idx). Archived here, NOT deleted, so v1 BAC keeps its coverage until bac_v2_cl.py lands (L6), which drops this machinery and this file's section with it.")
 
     def test_non_exit_branch_creates_placeholder(self):
         """Branch not at FTQ exit -> create placeholder (not-taken)."""
@@ -837,6 +848,8 @@ class TestUpdatePreDecode:
         assert resp.updatepd_taken is False
         assert resp.updatepd_hist_assigned is True
 
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY: BAC v2 spec 1.7 removes the `update_predecode` port and 1.5 removes the PlaceholderOnly path; `bac.updatepc` is wired to nothing in the composed model (no CallerIfcCL connects to it). The v1 chain update_pc -> _update_pre_decode -> ftq_get_by_bb_idx is therefore dead, and ftq_get_by_bb_idx now asserts by design (delta 1.2: a BB's FTs share one bb_idx). Archived here, NOT deleted, so v1 BAC keeps its coverage until bac_v2_cl.py lands (L6), which drops this machinery and this file's section with it.")
+
     def test_exit_branch_no_history_creates_placeholder(self):
         """Exit branch with no bpred_hist -> BTB miss, create placeholder."""
         from o3.interfaces.update_predecode_ifc import UpdatePreDecodeReq
@@ -863,6 +876,8 @@ class TestUpdatePreDecode:
 
         assert resp.updatepd_taken is False
         assert resp.updatepd_hist_assigned is True
+
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY: BAC v2 spec 1.7 removes the `update_predecode` port and 1.5 removes the PlaceholderOnly path; `bac.updatepc` is wired to nothing in the composed model (no CallerIfcCL connects to it). The v1 chain update_pc -> _update_pre_decode -> ftq_get_by_bb_idx is therefore dead, and ftq_get_by_bb_idx now asserts by design (delta 1.2: a BB's FTs share one bb_idx). Archived here, NOT deleted, so v1 BAC keeps its coverage until bac_v2_cl.py lands (L6), which drops this machinery and this file's section with it.")
 
     def test_multi_branch_microop_locks_ftq(self):
         """Multi-branch microop (not last) -> locks FTQ, fresh prediction."""
@@ -908,6 +923,7 @@ class TestUpdatePreDecode:
         assert resp.updatepd_target == 0x3000
         assert resp.updatepd_ft_locked is True
 
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY (BAC v2 spec 1.7): the `updatepc` and `update_predecode` ports, `_update_pre_decode`, `update_pc` and their helper factories were DELETED from bac_cl.py. `updatepc` was wired to nothing in the composed model (no CallerIfcCL connects to it), and Case 1's clear existed only to enable a pop this path never issues -- a no-op in v2 since `bb_idx` must survive and the pop clears `bpu_history_valid` itself (delta 1.3/5.3, F-34). Archived, NOT deleted: strict=True fails if this machinery ever returns.")
     def test_invalid_request_returns_default(self):
         """Invalid request -> returns default response."""
         from o3.interfaces.update_predecode_ifc import UpdatePreDecodeReq
@@ -918,6 +934,8 @@ class TestUpdatePreDecode:
 
         assert resp.updatepd_taken is False
         assert resp.updatepd_target == 0
+
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY: BAC v2 spec 1.7 removes the `update_predecode` port and 1.5 removes the PlaceholderOnly path; `bac.updatepc` is wired to nothing in the composed model (no CallerIfcCL connects to it). The v1 chain update_pc -> _update_pre_decode -> ftq_get_by_bb_idx is therefore dead, and ftq_get_by_bb_idx now asserts by design (delta 1.2: a BB's FTs share one bb_idx). Archived here, NOT deleted, so v1 BAC keeps its coverage until bac_v2_cl.py lands (L6), which drops this machinery and this file's section with it.")
 
     def test_type_mismatch_squashes_and_locks(self):
         """Case 2: exit branch with BTB type mismatch -> squash + lock FTQ.
@@ -1220,6 +1238,7 @@ class TestDoPredictForPredecode:
     and non-exit branch cases in updatePreDecode.
     """
 
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY (BAC v2 spec 1.7): the `updatepc` and `update_predecode` ports, `_update_pre_decode`, `update_pc` and their helper factories were DELETED from bac_cl.py. `updatepc` was wired to nothing in the composed model (no CallerIfcCL connects to it), and Case 1's clear existed only to enable a pop this path never issues -- a no-op in v2 since `bb_idx` must survive and the pop clears `bpu_history_valid` itself (delta 1.3/5.3, F-34). Archived, NOT deleted: strict=True fails if this machinery ever returns.")
     def test_do_predict_for_predecode_taken(self):
         """_do_predict_for_predecode returns (taken=True, target) from predict."""
         from o3.interfaces.bpu_predict_ifc import BPUPredictResp
@@ -1242,6 +1261,7 @@ class TestDoPredictForPredecode:
         assert taken is True
         assert target == 0x3000
 
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY (BAC v2 spec 1.7): the `updatepc` and `update_predecode` ports, `_update_pre_decode`, `update_pc` and their helper factories were DELETED from bac_cl.py. `updatepc` was wired to nothing in the composed model (no CallerIfcCL connects to it), and Case 1's clear existed only to enable a pop this path never issues -- a no-op in v2 since `bb_idx` must survive and the pop clears `bpu_history_valid` itself (delta 1.3/5.3, F-34). Archived, NOT deleted: strict=True fails if this machinery ever returns.")
     def test_do_predict_for_predecode_not_taken(self):
         """_do_predict_for_predecode returns (taken=False, target=0) for not-taken."""
         from o3.interfaces.bpu_predict_ifc import BPUPredictResp
@@ -1264,6 +1284,7 @@ class TestDoPredictForPredecode:
         assert taken is False
         assert target == 0
 
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY (BAC v2 spec 1.7): the `updatepc` and `update_predecode` ports, `_update_pre_decode`, `update_pc` and their helper factories were DELETED from bac_cl.py. `updatepc` was wired to nothing in the composed model (no CallerIfcCL connects to it), and Case 1's clear existed only to enable a pop this path never issues -- a no-op in v2 since `bb_idx` must survive and the pop clears `bpu_history_valid` itself (delta 1.3/5.3, F-34). Archived, NOT deleted: strict=True fails if this machinery ever returns.")
     def test_update_pre_decode_calls_predict_for_no_entry(self):
         """updatePreDecode with no FTQ entry calls predict directly.
 
@@ -1298,6 +1319,8 @@ class TestDoPredictForPredecode:
         assert resp.updatepd_hist_assigned is True
         assert resp.updatepd_taken is True
         assert resp.updatepd_target == 0x5000
+
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY: BAC v2 spec 1.7 removes the `update_predecode` port and 1.5 removes the PlaceholderOnly path; `bac.updatepc` is wired to nothing in the composed model (no CallerIfcCL connects to it). The v1 chain update_pc -> _update_pre_decode -> ftq_get_by_bb_idx is therefore dead, and ftq_get_by_bb_idx now asserts by design (delta 1.2: a BB's FTs share one bb_idx). Archived here, NOT deleted, so v1 BAC keeps its coverage until bac_v2_cl.py lands (L6), which drops this machinery and this file's section with it.")
 
     def test_update_pre_decode_calls_predict_for_non_exit(self):
         """updatePreDecode Case 5: non-exit branch calls predict directly.
@@ -1563,6 +1586,8 @@ class TestUpdatePreDecodeTypeMismatch:
     + lock FTQ.
     """
 
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY: BAC v2 spec 1.7 removes the `update_predecode` port and 1.5 removes the PlaceholderOnly path; `bac.updatepc` is wired to nothing in the composed model (no CallerIfcCL connects to it). The v1 chain update_pc -> _update_pre_decode -> ftq_get_by_bb_idx is therefore dead, and ftq_get_by_bb_idx now asserts by design (delta 1.2: a BB's FTs share one bb_idx). Archived here, NOT deleted, so v1 BAC keeps its coverage until bac_v2_cl.py lands (L6), which drops this machinery and this file's section with it.")
+
     def test_type_mismatch_squashes_and_locks_ftq(self):
         """BTB type=DirectCond, pre-decode type=DirectUncond -> squash + lock.
 
@@ -1597,6 +1622,8 @@ class TestUpdatePreDecodeTypeMismatch:
 
         # Case 2: squash + hist assigned
         assert resp.updatepd_hist_assigned is True
+
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY: BAC v2 spec 1.7 removes the `update_predecode` port and 1.5 removes the PlaceholderOnly path; `bac.updatepc` is wired to nothing in the composed model (no CallerIfcCL connects to it). The v1 chain update_pc -> _update_pre_decode -> ftq_get_by_bb_idx is therefore dead, and ftq_get_by_bb_idx now asserts by design (delta 1.2: a BB's FTs share one bb_idx). Archived here, NOT deleted, so v1 BAC keeps its coverage until bac_v2_cl.py lands (L6), which drops this machinery and this file's section with it.")
 
     def test_type_match_normal_path(self):
         """BTB type=DirectCond, pre-decode type=DirectCond -> Case 1 normal.
@@ -1896,6 +1923,8 @@ class TestBACSpecGapsRound2:
             "transition does not occur"
         )
 
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY: BAC v2 spec 1.7 removes the `update_predecode` port and 1.5 removes the PlaceholderOnly path; `bac.updatepc` is wired to nothing in the composed model (no CallerIfcCL connects to it). The v1 chain update_pc -> _update_pre_decode -> ftq_get_by_bb_idx is therefore dead, and ftq_get_by_bb_idx now asserts by design (delta 1.2: a BB's FTs share one bb_idx). Archived here, NOT deleted, so v1 BAC keeps its coverage until bac_v2_cl.py lands (L6), which drops this machinery and this file's section with it.")
+
     def test_case5_is_uncond_from_branch_type(self):
         """GAP M3: Case 5 calls predict with correct PC and tid.
 
@@ -1952,6 +1981,8 @@ class TestBACSpecGapsRound2:
         assert (
             pred_req.bpu_predict_tid == 0
         ), f"predict should be for tid=0, got {pred_req.bpu_predict_tid}"
+
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY: BAC v2 spec 1.7 removes the `update_predecode` port and 1.5 removes the PlaceholderOnly path; `bac.updatepc` is wired to nothing in the composed model (no CallerIfcCL connects to it). The v1 chain update_pc -> _update_pre_decode -> ftq_get_by_bb_idx is therefore dead, and ftq_get_by_bb_idx now asserts by design (delta 1.2: a BB's FTs share one bb_idx). Archived here, NOT deleted, so v1 BAC keeps its coverage until bac_v2_cl.py lands (L6), which drops this machinery and this file's section with it.")
 
     def test_case3_squash_before_predict(self):
         """GAP M4: Case 3 calls squashBpuHistories before prediction.
@@ -2109,6 +2140,8 @@ class TestRound3Gaps:
             f"got {len(update_calls)}"
         )
 
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY: BAC v2 spec 1.7 removes the `update_predecode` port and 1.5 removes the PlaceholderOnly path; `bac.updatepc` is wired to nothing in the composed model (no CallerIfcCL connects to it). The v1 chain update_pc -> _update_pre_decode -> ftq_get_by_bb_idx is therefore dead, and ftq_get_by_bb_idx now asserts by design (delta 1.2: a BB's FTs share one bb_idx). Archived here, NOT deleted, so v1 BAC keeps its coverage until bac_v2_cl.py lands (L6), which drops this machinery and this file's section with it.")
+
     def test_case2_type_mismatch_calls_predict_with_tid(self):
         """GAP-2: Case 2 type mismatch calls predict with correct tid.
 
@@ -2170,6 +2203,8 @@ class TestRound3Gaps:
             f"Case 2 predict should have bpu_predict_pc=0x1010, "
             f"got {pred_req.bpu_predict_pc}"
         )
+
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY: BAC v2 spec 1.7 removes the `update_predecode` port and 1.5 removes the PlaceholderOnly path; `bac.updatepc` is wired to nothing in the composed model (no CallerIfcCL connects to it). The v1 chain update_pc -> _update_pre_decode -> ftq_get_by_bb_idx is therefore dead, and ftq_get_by_bb_idx now asserts by design (delta 1.2: a BB's FTs share one bb_idx). Archived here, NOT deleted, so v1 BAC keeps its coverage until bac_v2_cl.py lands (L6), which drops this machinery and this file's section with it.")
 
     def test_update_pre_decode_uses_bb_idx_lookup(self):
         """GAP-3: updatePreDecode uses bb_idx-based FTQ lookup, not read_head.
@@ -2239,6 +2274,7 @@ class TestRound3MediumGaps:
 
     # --- GAP-5: updatePC forwards is_call/is_return/is_uncond ---
 
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY (BAC v2 spec 1.7): the `updatepc` and `update_predecode` ports, `_update_pre_decode`, `update_pc` and their helper factories were DELETED from bac_cl.py. `updatepc` was wired to nothing in the composed model (no CallerIfcCL connects to it), and Case 1's clear existed only to enable a pop this path never issues -- a no-op in v2 since `bb_idx` must survive and the pop clears `bpu_history_valid` itself (delta 1.3/5.3, F-34). Archived, NOT deleted: strict=True fails if this machinery ever returns.")
     def test_update_pc_forwards_is_call(self):
         """GAP-5: updatePC forwards is_call to UpdatePreDecodeReq.
 
@@ -2278,6 +2314,7 @@ class TestRound3MediumGaps:
         assert captured_req[0].updatepd_is_return is False
         assert captured_req[0].updatepd_is_uncond is False
 
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY (BAC v2 spec 1.7): the `updatepc` and `update_predecode` ports, `_update_pre_decode`, `update_pc` and their helper factories were DELETED from bac_cl.py. `updatepc` was wired to nothing in the composed model (no CallerIfcCL connects to it), and Case 1's clear existed only to enable a pop this path never issues -- a no-op in v2 since `bb_idx` must survive and the pop clears `bpu_history_valid` itself (delta 1.3/5.3, F-34). Archived, NOT deleted: strict=True fails if this machinery ever returns.")
     def test_update_pc_forwards_is_return(self):
         """GAP-5: updatePC forwards is_return to UpdatePreDecodeReq.
 
@@ -2315,6 +2352,7 @@ class TestRound3MediumGaps:
         assert captured_req[0].updatepd_is_call is False
         assert captured_req[0].updatepd_is_uncond is False
 
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY (BAC v2 spec 1.7): the `updatepc` and `update_predecode` ports, `_update_pre_decode`, `update_pc` and their helper factories were DELETED from bac_cl.py. `updatepc` was wired to nothing in the composed model (no CallerIfcCL connects to it), and Case 1's clear existed only to enable a pop this path never issues -- a no-op in v2 since `bb_idx` must survive and the pop clears `bpu_history_valid` itself (delta 1.3/5.3, F-34). Archived, NOT deleted: strict=True fails if this machinery ever returns.")
     def test_update_pc_forwards_is_uncond(self):
         """GAP-5: updatePC forwards is_uncond to UpdatePreDecodeReq.
 
@@ -2378,6 +2416,7 @@ class TestRound3MediumGaps:
             f"got {captured_req[0].updatepd_is_uncond}"
         )
 
+    @pytest.mark.xfail(strict=True, reason="v2 DELETED MACHINERY (BAC v2 spec 1.7): the `updatepc` and `update_predecode` ports, `_update_pre_decode`, `update_pc` and their helper factories were DELETED from bac_cl.py. `updatepc` was wired to nothing in the composed model (no CallerIfcCL connects to it), and Case 1's clear existed only to enable a pop this path never issues -- a no-op in v2 since `bb_idx` must survive and the pop clears `bpu_history_valid` itself (delta 1.3/5.3, F-34). Archived, NOT deleted: strict=True fails if this machinery ever returns.")
     def test_update_pc_flags_default_false_for_conditional(self):
         """GAP-5: is_call/is_return/is_uncond are False for DirectCond."""
         bac = make_bac()
