@@ -4,6 +4,16 @@ Per-thread StorageManager linked-list storage with shared SRAM.
 Buffers fetch targets from BAC for the Fetch stage.
 
 Spec reference: FTQ Block Spec Sections 2-3, 9.
+v2 delta: docs/block_spec_cl/FTQ_Fetch_Decode_CL_v2_Delta_Spec.md §1 — the FTQ
+is edited in place (not rebuilt), so the v1 spec above remains authoritative for
+everything the delta does not list.  The delta changes:
+  §1.1 three new entry fields (`window_base`, `slots_valid`, `slot_size`) and
+       `is_branch` redefined as "this FT ENDS THE BB";
+  §1.2 the bb_idx inheritance machinery and both propagation branches DELETED
+       (every FT carries the index the BPU returned for it), so `bb_idx` is
+       shared across a BB's FTs and is NOT a unique-row anchor;
+  §1.3 `clear_head_history` clears ONLY `bpu_history_valid` — never `bb_idx`;
+  §1.4 both insert paths copy the three fields verbatim.
 Design decisions: Grilling session (see ADR).
 
 State Invariants:
@@ -17,14 +27,17 @@ State Invariants:
 Interface Contract:
   - CalleeIfcCL (read): read_head, is_full, is_ready,
     is_head_ready, size, num_free_entries, is_empty,
-    get_oldest_bpu_anchor, get_by_bb_idx_ifc
+    get_oldest_bpu_anchor (mechanism kept, squash-anchor role retired — §1.2),
+    get_by_bb_idx_ifc (v1-dead; raises — §1.2)
   - CalleeIfcCL (write): insert, pop_head, squash, reset_state,
-    clear_head_history, invalidate_ifc
+    clear_head_history (must be paired with a same-cycle pop_head — §5.3),
+    invalidate_ifc
 """
 
 import os
 import sys
 from dataclasses import dataclass
+from typing import Optional
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
@@ -69,6 +82,9 @@ class FTQEntry:
       bb_idx:           log2(ftq_entries) bits
       bpu_history_valid: 1 bit
       valid:            1 bit
+      window_base:      AddrWidth
+      slots_valid:      16 bits (2B slot granularity, absolutely indexed)
+      slot_size:        32 bits (2 bits x 16 slots)
     """
 
     tid: int = 0
@@ -77,9 +93,18 @@ class FTQEntry:
     pred_target: int = 0
     is_branch: bool = False
     branch_taken: bool = False
-    bb_idx: int = 0
+    # I6 (plan-set 2026-09-22, Fix 3): `None` = no known BB row.  The FTQ's
+    # own `-1` sentinel collides with a legal index once masked
+    # (`_u8(-1) & 0xFF == 255`), so validity rides out of band.
+    bb_idx: Optional[int] = None
     bpu_history_valid: bool = False
     valid: bool = False
+    # --- v2 delta (FTQ_Fetch_Decode_CL_v2_Delta_Spec.md §1.1) ---
+    # `slots[]` is immutable after insert (§1.4): no field of the entry is
+    # mutated post-insert except the `clear_head_history` targets.
+    window_base: int = 0  # align_down(start_pc, FT_SIZE)
+    slots_valid: int = 0  # 16-bit ABSOLUTE member bitmap (== BPU ft_bitmap)
+    slot_size: int = 0  # 2 bits x 16 slot instruction sizes
 
 
 # ---------------------------------------------------------------------------
@@ -174,11 +199,12 @@ class FTQCL(Component):
             False
         ] * cfg_max_threads  # SRAM read bubble after popHead
 
-        # --- Per-thread most-recent branch bb_idx (FTQ §1.1 propagation) ---
-        # Non-branch FT entries inherit the most recent branch entry's bb_idx
-        # so get_oldest_bpu_anchor() = head entry's bb_idx (O(1) lookup).
-        s._state_last_anchor_bb_idx = [-1] * cfg_max_threads
-        s._next_last_anchor_bb_idx = [-1] * cfg_max_threads
+        # --- bb_idx (v2 delta §1.2) ---
+        # The v1 inheritance machinery (`_state_last_anchor_bb_idx` /
+        # `_next_last_anchor_bb_idx`) is DELETED: every FT carries the index
+        # the BPU returned for it, so a branch-less FT's `bb_idx` is the open
+        # BB's row and needs no propagation.  Consequence: a BB's FTs share
+        # one `bb_idx`, so it is NOT a unique-row anchor (BAC v2 §1.3).
 
         # --- Next-cycle shadow registers (CL discipline) ---
         # @update_once writes _next_*; @update_ff commits to _state_*
@@ -201,11 +227,11 @@ class FTQCL(Component):
         s._pending_clear_head_history = [False] * cfg_max_threads  # tid buffer
         s._pending_invalidate = [False] * cfg_max_threads
 
-        # --- Per-thread entry lookup by bb_idx (for get_by_bb_idx) ---
-        # Dict mapping bb_idx -> entry dict for each thread.
-        # Updated on insert/pop/squash/reset for O(1) bb_idx-based lookup.
-        s._state_entries_by_bb_idx = [None] * cfg_max_threads
-        s._next_entries_by_bb_idx = [None] * cfg_max_threads
+        # --- bb_idx-keyed entry lookup: DELETED (v2 delta §1.2) ---
+        # `_state_entries_by_bb_idx` / `_next_entries_by_bb_idx` are gone.  In
+        # v2 a BB's FTs share one `bb_idx`, so such a dict collides across
+        # them (last insert wins) and nothing in v2 may key an FTQ lookup on
+        # `bb_idx`.  The head read is served by the head register.
 
         # ------------------------------------------------------------------
         # Internal helpers
@@ -225,28 +251,13 @@ class FTQCL(Component):
                 is_branch=entry.is_branch,
                 branch_taken=entry.branch_taken,
                 bpu_history_valid=entry.bpu_history_valid,
+                # v2 delta §1.1: carried to Fetch for slot computation.
+                window_base=entry.window_base,
+                slots_valid=entry.slots_valid,
+                slot_size=entry.slot_size,
             )
 
         s._entry_to_head_entry = _entry_to_head_entry
-
-        def _ftq_entry_to_dict(entry):
-            """Convert an FTQEntry to a dict for get_by_bb_idx lookup.
-
-            Returns a dict with all FTQEntry fields.
-            """
-            return {
-                "tid": entry.tid,
-                "start_pc": entry.start_pc,
-                "end_pc": entry.end_pc,
-                "pred_target": entry.pred_target,
-                "is_branch": entry.is_branch,
-                "branch_taken": entry.branch_taken,
-                "bb_idx": entry.bb_idx,
-                "bpu_history_valid": entry.bpu_history_valid,
-                "valid": entry.valid,
-            }
-
-        s._ftq_entry_to_dict = _ftq_entry_to_dict
 
         def _make_ftq_entry(req, bpu_history_valid=True, valid=True):
             """Create an FTQEntry from an FTQInsertReq request."""
@@ -260,6 +271,12 @@ class FTQCL(Component):
                 bb_idx=req.ftq_bb_idx,
                 bpu_history_valid=bpu_history_valid,
                 valid=valid,
+                # v2 delta §1.4: copied VERBATIM from the request — no
+                # derivation, no filtering (BAC pre-filters sub-`start_pc`
+                # slots, BAC A-1).
+                window_base=req.ftq_window_base,
+                slots_valid=req.ftq_slots_valid,
+                slot_size=req.ftq_slot_size,
             )
 
         s._make_ftq_entry = _make_ftq_entry
@@ -508,9 +525,21 @@ class FTQCL(Component):
         def clear_head_history_method(tid):
             """Buffer a clear_head_history request for @update_ff processing.
 
-            Clears bb_idx and bpu_history_valid on the head entry for tid.
-            Called by Fetch before popHead() on a correctly-predicted fetch target.
-            Spec reference: Section 4.6.
+            Clears ONLY bpu_history_valid on the head entry for tid.
+
+            v2 delta §1.3 (behaviour change, load-bearing): `bb_idx` is NOT
+            cleared.  v1 cleared both; in v1 that was benign because a
+            non-branch FT re-derived its index by inheritance and nothing
+            downstream re-read the head's field.  In v2 Fetch reads
+            `head.ft_bb_idx` on EVERY FT to stamp every instruction (§2.1), so
+            clearing it would stamp `bb_idx = 0` and make commit-walk training
+            target row 0 -- a silent, systemic wrong-row train.
+
+            The caller MUST also issue `pop_head` for the same tid in the same
+            cycle (delta §5.3 / F-30); the FTQ asserts this rather than
+            silently leaving a readable entry behind.  Called by Fetch before
+            popHead() on a correctly-predicted fetch target.
+            Spec reference: Section 4.6 + delta §1.3/§5.3.
             """
             s._pending_clear_head_history[tid] = True
 
@@ -522,18 +551,33 @@ class FTQCL(Component):
         )
 
         def get_oldest_bpu_anchor_method(tid):
-            """Return bb_idx of oldest entry with bpu_history_valid=True.
+            """Return the head entry's `bb_idx` (the queue's oldest BB row).
 
-            Uses FTQ's own head register (_head_valid/_head_reg) instead of
-            SM's head pointer, because SM state (head, peek_front) is
-            committed 1 cycle after @update_once SM operations. The head
-            register is updated immediately by up_ftq_sm on insert, so it
-            reflects the current state without 1-cycle staleness.
+            **v2 delta §1.2 — DO NOT USE THIS AS A SQUASH ANCHOR.**  The
+            mechanism is unchanged (head entry's `bb_idx`, -1 when empty), but
+            it is **no longer a unique-row anchor**: every FT carries the index
+            the BPU returned for it, so a BB's branch-less FTs and its ending
+            FT all carry the **same** `bb_idx`.  The returned index therefore
+            identifies a *BB*, not a unique FTQ row, and a `squash_to()` driven
+            from it can over- or under-squash relative to the FT the caller
+            meant.  BAC v2 §1.3 deletes that read and sources type-0 squash
+            from `BPU.cur_bb_idx` instead.  It survives only for callers that
+            want "the oldest BB still queued".
 
-            Non-branch entries inherit the most recent branch entry's bb_idx,
-            so head entry's bb_idx is always the oldest anchor.
+            Implementation note (unchanged): reads FTQ's own head register
+            (_head_valid/_head_reg) rather than the SM's head pointer, because
+            SM state (head, peek_front) is committed 1 cycle after the
+            @update_once SM operations; the head register is written
+            immediately by up_ftq_sm on insert, so it has no 1-cycle staleness.
+
             Returns INVALID (-1) if no valid head entry.
-            Spec reference: Section 2.11 - get_oldest_bpu_anchor.
+
+            I6 note (plan-set 2026-09-22, Fix 3): this `-1` is the only
+            correct sentinel in the frontend, but it is NOT expressible on
+            the wire — `_u8(-1) & 0xFF == 255` is also a legal allocated
+            index.  Consumers that need "absent" across an interface must
+            use the `None` guard, not this value.  No v2 caller remains.
+            Spec reference: FTQ §2.11 (mechanism) + delta §1.2 (role retired).
             """
             if s._state_head_valid[tid] and s._state_head_reg[tid] is not None:
                 return s._state_head_reg[tid].ft_bb_idx
@@ -621,15 +665,27 @@ class FTQCL(Component):
             method=invalidate_method, rdy=invalidate_rdy
         )
 
-        def get_by_bb_idx_method(bb_idx, tid):
-            """Find FTQ entry by bb_idx via per-thread lookup dict.
+        def _bb_idx_lookup_is_v1_dead_do_not_use(bb_idx, tid):
+            """REMOVED PATH (v2 delta §1.2).
 
-            Returns the entry dict or None if not found.
+            `ftq_get_by_bb_idx` is deleted from v2 (BAC v2 §1.2 lists it as
+            removed-as-v1-dead; `bac_cl.py` no longer carries a caller).  It
+            was keyed on `bb_idx`, which in v2 is **shared by every FT of a
+            BB** — a BB's branch-less FTs and its ending FT all carry the same
+            index — so the dict collapsed them (last insert wins) and no FTQ
+            lookup may be keyed on `bb_idx`.
+
+            Raising here (rather than returning a stale dict entry) makes any
+            resurrected caller loud.  The `_entries_by_bb_idx` state and its
+            maintenance are deleted with this method.
             """
-            return (s._state_entries_by_bb_idx[tid] or {}).get(bb_idx)
+            assert False, (
+                "get_by_bb_idx_ifc is deleted in v2 (delta §1.2): an FTQ "
+                "lookup must not be keyed on bb_idx, which a BB's FTs share"
+            )
 
         s.get_by_bb_idx_ifc = CalleeIfcCL(
-            method=get_by_bb_idx_method, rdy=lambda: True
+            method=_bb_idx_lookup_is_v1_dead_do_not_use, rdy=lambda: True
         )
 
         # ------------------------------------------------------------------
@@ -650,14 +706,12 @@ class FTQCL(Component):
                 s._state_head_reg = [None] * cfg_max_threads
                 s._state_head_valid = [False] * cfg_max_threads
                 s._state_sram_read_pending = [False] * cfg_max_threads
-                s._state_last_anchor_bb_idx = [-1] * cfg_max_threads
                 # Reset shadow registers to match
                 s._next_ftq_status = [1] * cfg_max_threads
                 s._next_ftq_count = [0] * cfg_max_threads
                 s._next_head_reg = [None] * cfg_max_threads
                 s._next_head_valid = [False] * cfg_max_threads
                 s._next_sram_read_pending = [False] * cfg_max_threads
-                s._next_last_anchor_bb_idx = [-1] * cfg_max_threads
                 # Reset pending flags
                 s._pending_squash = [False] * cfg_max_threads
                 s._pending_reset_state = [False] * cfg_max_threads
@@ -665,8 +719,6 @@ class FTQCL(Component):
                 s._pending_invalidate = [False] * cfg_max_threads
                 s._pending_push_to_fetch = [False] * cfg_max_threads
                 # Reset entry lookup dict
-                s._state_entries_by_bb_idx = [None] * cfg_max_threads
-                s._next_entries_by_bb_idx = [None] * cfg_max_threads
                 s._pending_insert = None
                 s._pending_bac_insert = None
                 s._pending_pop_tid = None
@@ -680,15 +732,6 @@ class FTQCL(Component):
                     s._state_head_valid[tid] = s._next_head_valid[tid]
                     s._state_sram_read_pending[tid] = (
                         s._next_sram_read_pending[tid]
-                    )
-                    s._state_last_anchor_bb_idx[tid] = (
-                        s._next_last_anchor_bb_idx[tid]
-                    )
-                    # Commit entry lookup dict (copy to avoid aliasing)
-                    s._state_entries_by_bb_idx[tid] = (
-                        dict(s._next_entries_by_bb_idx[tid])
-                        if s._next_entries_by_bb_idx[tid] is not None
-                        else None
                     )
                 s._process_update_ff()
 
@@ -726,15 +769,6 @@ class FTQCL(Component):
                 s._next_sram_read_pending[tid] = s._state_sram_read_pending[
                     tid
                 ]
-                s._next_last_anchor_bb_idx[tid] = s._state_last_anchor_bb_idx[
-                    tid
-                ]
-                # Initialize lookup dict from state (copy to avoid aliasing)
-                s._next_entries_by_bb_idx[tid] = (
-                    dict(s._state_entries_by_bb_idx[tid])
-                    if s._state_entries_by_bb_idx[tid] is not None
-                    else None
-                )
 
             # --- Phase 1: Resolve SRAM read bubble ---
             # SM's @update_ff (up_storage_manager) has already run this
@@ -782,10 +816,6 @@ class FTQCL(Component):
                     s._next_sram_read_pending[tid] = False
                     s._next_head_reg[tid] = None
                     s._pending_push_to_fetch[tid] = True
-                    # Clear entry lookup dict
-                    s._next_entries_by_bb_idx[tid] = {}
-                    # Reset the propagated anchor (no prior branch after squash)
-                    s._next_last_anchor_bb_idx[tid] = -1
                     if s._pending_reset_state[tid]:
                         s._pending_reset_state[tid] = False
                     if s._pending_squash[tid]:
@@ -796,14 +826,32 @@ class FTQCL(Component):
             _cleared_bits = 0
             for tid in range(s._cfg_max_threads):
                 if s._pending_clear_head_history[tid]:
+                    # F-30 (delta §5.3): a `clear_head_history` without a
+                    # same-cycle `pop_head` leaves the head entry READABLE with
+                    # `bb_idx` present, and it would be popped later by a
+                    # different cycle.  The pairing is what makes the clear
+                    # safe, so an unpaired clear is a PROTOCOL VIOLATION
+                    # (R15's assert-no-fallback posture) -- never a silent
+                    # no-op.  All six landed Fetch clear sites set
+                    # `pt_ftq_pop_req` in the same response
+                    # (`per_thread_fetch_cl.py:1141/1162/1356/1406/1430/1464`).
+                    assert s._pending_pop_tid == tid, (
+                        "clear_head_history without a same-cycle pop_head is a "
+                        "protocol violation (delta §5.3 / F-30): the clear is "
+                        "only safe because the entry never survives to be read"
+                    )
                     _cleared_bits |= 1 << tid
                     if s.sm_count(tid) > 0:
                         idx = s.sm_head(tid)
                         # Read current entry, modify fields, write back via CalleeIfcCL
                         entry = s.sm_peek_front(tid)
                         if entry is not None:
+                            # v2 delta §1.3: clear ONLY `bpu_history_valid`.
+                            # `bb_idx` MUST NOT be cleared -- Fetch reads
+                            # `head.ft_bb_idx` on every FT to stamp every
+                            # instruction (delta §2.1), so zeroing it here
+                            # would stamp bb_idx=0 and silently train row 0.
                             entry.bpu_history_valid = False
-                            entry.bb_idx = 0
                             s.sm_write_entry(idx, entry)
                         if (
                             s._state_head_valid[tid]
@@ -813,7 +861,6 @@ class FTQCL(Component):
                                 tid
                             ].__class__(**s._state_head_reg[tid].__dict__)
                             s._next_head_reg[tid].bpu_history_valid = False
-                            s._next_head_reg[tid].ft_bb_idx = 0
                     s._pending_clear_head_history[tid] = False
             # Process pop_head: pop_front(tid) on success path
             # Skip pop when squash/reset is pending — the squash already
@@ -840,15 +887,6 @@ class FTQCL(Component):
                         s._next_head_valid[tid] = False
                         s._next_sram_read_pending[tid] = True
                         s._pending_push_to_fetch[tid] = True
-                        # Remove popped entry from lookup dict
-                        if (
-                            s._next_entries_by_bb_idx[tid] is not None
-                            and head_entry.bb_idx
-                            in s._next_entries_by_bb_idx[tid]
-                        ):
-                            s._next_entries_by_bb_idx[tid][
-                                head_entry.bb_idx
-                            ] = None
                     elif head_entry is not None and bpu_valid:
                         s._next_ftq_status[tid] = FTQCL.INVALID
                         s._next_head_valid[tid] = False
@@ -882,27 +920,13 @@ class FTQCL(Component):
                         s._next_ftq_count[tid] = s._next_ftq_count[tid] + 1
                         # Use write_entry CalleeIfcCL instead of direct s.sm.data[idx]
                         entry = _make_ftq_entry(req)
-                        # FTQ §1.1: non-branch entries inherit the most recent
-                        # branch entry's bb_idx (propagated forward). This keeps
-                        # get_oldest_bpu_anchor() = head entry's bb_idx. When no
-                        # prior branch exists (anchor<0), fall back to the
-                        # request's bb_idx (standalone/test compatibility).
-                        if not req.ftq_is_branch:
-                            if s._next_last_anchor_bb_idx[tid] >= 0:
-                                entry.bb_idx = s._next_last_anchor_bb_idx[tid]
-                        else:
-                            s._next_last_anchor_bb_idx[tid] = req.ftq_bb_idx
+                        # v2 delta §1.2: no inheritance — the entry carries
+                        # exactly the bb_idx the BPU returned for this FT.
                         s.sm_write_entry(idx, entry)
                         if head_was_empty:
                             s._next_head_reg[tid] = _entry_to_head_entry(entry)
                             s._next_head_valid[tid] = True
                             s._pending_push_to_fetch[tid] = True
-                        # Add to entry lookup dict
-                        if s._next_entries_by_bb_idx[tid] is None:
-                            s._next_entries_by_bb_idx[tid] = {}
-                        s._next_entries_by_bb_idx[tid][entry.bb_idx] = (
-                            _ftq_entry_to_dict(entry)
-                        )
             # Process bac_to_ftq insert (after regular insert)
             # bac_to_ftq inserts are gated by the squash/reset bitmask to prevent
             # stale entries from being re-inserted after a squash.  When a
@@ -928,24 +952,12 @@ class FTQCL(Component):
                     if idx != StorageManagerCL.INVALID:
                         s._next_ftq_count[tid] = s._next_ftq_count[tid] + 1
                         entry = _make_ftq_entry(req)
-                        # FTQ §1.1: propagate the last branch bb_idx to
-                        # non-branch entries (see regular insert above).
-                        if not req.ftq_is_branch:
-                            if s._next_last_anchor_bb_idx[tid] >= 0:
-                                entry.bb_idx = s._next_last_anchor_bb_idx[tid]
-                        else:
-                            s._next_last_anchor_bb_idx[tid] = req.ftq_bb_idx
+                        # v2 delta §1.2: no propagation (see regular insert).
                         s.sm_write_entry(idx, entry)
                         if head_was_empty:
                             s._next_head_reg[tid] = _entry_to_head_entry(entry)
                             s._next_head_valid[tid] = True
                             s._pending_push_to_fetch[tid] = True
-                        # Add to entry lookup dict
-                        if s._next_entries_by_bb_idx[tid] is None:
-                            s._next_entries_by_bb_idx[tid] = {}
-                        s._next_entries_by_bb_idx[tid][entry.bb_idx] = (
-                            _ftq_entry_to_dict(entry)
-                        )
             # Process pending invalidate status changes
             for tid in range(s._cfg_max_threads):
                 if s._pending_invalidate[tid] and not (
@@ -954,7 +966,25 @@ class FTQCL(Component):
                     s._pending_invalidate[tid] = False
                     s._next_ftq_status[tid] = FTQCL.INVALID
             for tid in range(s._cfg_max_threads):
-                if s._pending_push_to_fetch[tid]:
+                # Idempotent head re-push.  `_pending_push_to_fetch` is armed by
+                # the five HEAD-CHANGE events (squash, reset, clear_head_history,
+                # pop, insert-into-empty), but a consumer that drops its cached
+                # copy AFTER the one push would be left with an empty cache while
+                # the FTQ holds a perfectly good head -- and never re-supplied
+                # (measured: a decode-squash redirect leaves Fetch parked in
+                # `FtqWait` with `_next_head_reg` valid and the count climbing).
+                #
+                # So ALSO push whenever a valid head is available.  The push is
+                # idempotent: Fetch caches the entry, and its `ftq_from_method`
+                # already discards the invalid-head pushes (head_valid=False or
+                # head_entry=None), so this adds no spurious state change.
+                #
+                # The `_next_ftq_count > 0` guard keeps the push off a genuinely
+                # empty FTQ; `_next_head_valid` keeps it off a cleared cache.
+                if s._pending_push_to_fetch[tid] or (
+                    s._next_head_valid[tid]
+                    and s._next_ftq_count[tid] > 0
+                ):
                     s._pending_push_to_fetch[tid] = False
                     _push_ftq_to_fetch(tid)
 

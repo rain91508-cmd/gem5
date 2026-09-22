@@ -39,8 +39,8 @@ from .interfaces.fetch_icache_ifc import (
     FetchToICacheReq,
     ICacheToFetchResp,
 )
-from .interfaces.ftq_fetch_ifc import (
-    FtqHeadEntry,
+from .interfaces.ftq_read_head_ifc import (
+    FTQHeadEntry,
 )
 from .interfaces.ftq_pop_head_ifc import (
     PopHeadReq,
@@ -1215,13 +1215,40 @@ class FetchCL(Component):
                     if s._state_ftq_head[tid] is not None
                     else False
                 ),
+                # I6 (plan-set 2026-09-22, Fix 3): no FTQ head means NO
+                # known BB row — `None`, not `0`.  `0` is a legal allocated
+                # index, so `0` here would stamp every headless instruction
+                # with row 0's identity (the req-4 defect).  The FTQ's own
+                # sentinel is `-1` (ftq_cl.py:573) and it is discarded here;
+                # `_u8(-1) & 0xFF == 255` is ALSO a legal index, which is why
+                # the guard has to be out of band.
                 pt_ftq_bb_idx=(
                     s._state_ftq_head[tid].ft_bb_idx
                     if s._state_ftq_head[tid] is not None
-                    else 0
+                    else None
                 ),
                 pt_ftq_pred_target=(
                     s._state_ftq_head[tid].pred_target
+                    if s._state_ftq_head[tid] is not None
+                    else 0
+                ),
+                # v2 window facts (FTQ/Fetch/Decode delta spec 2.1): per-thread
+                # fetch derives `slot = (pc - window_base) >> 1` (ABSOLUTE
+                # window slot) and `is_member = (slots_valid >> slot) & 1` to
+                # attach the member identity.  Without these the fields default
+                # to 0 and `is_member` is structurally always false.
+                pt_ftq_window_base=(
+                    s._state_ftq_head[tid].window_base
+                    if s._state_ftq_head[tid] is not None
+                    else 0
+                ),
+                pt_ftq_slots_valid=(
+                    s._state_ftq_head[tid].slots_valid
+                    if s._state_ftq_head[tid] is not None
+                    else 0
+                ),
+                pt_ftq_slot_size=(
+                    s._state_ftq_head[tid].slot_size
                     if s._state_ftq_head[tid] is not None
                     else 0
                 ),

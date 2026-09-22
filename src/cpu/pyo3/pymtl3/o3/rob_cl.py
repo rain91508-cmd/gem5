@@ -139,7 +139,8 @@ class ROBEntry:
         self.rob_idx = 0
         self.tid = 0
         self.pc = 0
-        self.bb_idx = 0
+        # I6: `None` = this entry carries no known BB row (was `0`).
+        self.bb_idx = None
         self.end_of_bb = False
         self.inst_size = 4
         self.is_squashed = False
@@ -2732,7 +2733,10 @@ class ROBCL(Component):
         entry.seqnum = inst.get("ri_inst_seqnum", inst.get("seqnum", 0))
         entry.tid = inst.get("ri_inst_tid", inst.get("tid", 0))
         entry.pc = inst.get("ri_inst_pc", inst.get("pc", 0))
-        entry.bb_idx = inst.get("ri_inst_bb_idx", inst.get("bb_idx", 0))
+        # I6 (plan-set 2026-09-22, Fix 3): `None`-preserving.  The old `0`
+        # fallback stamped an unstamped instruction with the identity of
+        # whatever BB row 0 happened to be (the req-4 defect).
+        entry.bb_idx = inst.get("ri_inst_bb_idx", inst.get("bb_idx", None))
         entry.end_of_bb = inst.get(
             "ri_inst_end_of_bb", inst.get("end_of_bb", False)
         )

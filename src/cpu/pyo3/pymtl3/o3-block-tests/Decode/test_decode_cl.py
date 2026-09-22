@@ -2156,7 +2156,11 @@ class TestBPUCorrectionSignals:
         assert bpu_req.dec_bpu_squash is True
         assert bpu_req.dec_bpu_branch_mispredict is False
         assert bpu_req.dec_bpu_tid == 0
-        assert bpu_req.dec_bpu_bb_idx == 0
+        # I6 (plan-set 2026-09-22, Fix 3): this instruction carries no BB row
+        # (the helper sets none), so the correction carries `None` — an
+        # ABSENT index, not the legal row 0.  Defaulting to 0 here is the
+        # req-4 defect: it names a real row the instruction does not belong to.
+        assert bpu_req.dec_bpu_bb_idx is None
 
     def test_branch_mispredict_sets_both_squash_and_mispredict(self):
         """Branch mispredict sets both dec_bpu_squash and dec_bpu_branch_mispredict."""

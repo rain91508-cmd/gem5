@@ -2,6 +2,14 @@
 
 **Status: Proposed (2026-09-06)**
 
+> **Re-anchor (2026-09-19):** ADR-0019/0020 were superseded by **ADR-0047**
+> (merged, written against the landed 0023/0042/0043/0044/0046 stack). Every
+> "ADR-0020 substrate" / "ADR-0019 §N" reference below resolves to ADR-0047
+> (interfaces §3, formation §2, rows/training §4, FTQ §5). Where this ADR says
+> members predict/vet "against the shared **pre-FT** image", read it per
+> ADR-0047 §4: the row stores the **advanced** (next-FT-start) image and the
+> one-pass-delayed train convention of ADR-0023/0042 extends unchanged.
+
 ## Context
 
 The one-cycle configuration (ADR-0019 phase 2 on the ADR-0020 substrate)

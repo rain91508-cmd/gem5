@@ -35,6 +35,10 @@ def _u8(val: int) -> int:
     return int(val) & 0xFF
 
 
+def _u1(val: int) -> int:
+    return int(val) & 0x1
+
+
 REG_CLASS_INT = 0
 REG_CLASS_FLOAT = 1
 REG_CLASS_VEC = 2

@@ -40,10 +40,8 @@ from o3.interfaces.backward_ctrl_ifc import (
     BcMispredictInst,
     CommitInfo,
 )
-from o3.interfaces.ftq_fetch_ifc import (
-    FtqHeadEntry,
-    FtqToFetchReq,
-)
+from o3.interfaces.ftq_fetch_ifc import FtqToFetchReq
+from o3.interfaces.ftq_read_head_ifc import FTQHeadEntry
 
 from .conftest import (
     make_backward_ctrl_bus,
@@ -1170,12 +1168,10 @@ class TestFTQToFetchDataPath:
         """
         fe = make_frontend()
         # Simulate FTQ pushing head entry to Fetch via ftq_from
-        from o3.interfaces.ftq_fetch_ifc import (
-            FtqHeadEntry,
-            FtqToFetchReq,
-        )
+        from o3.interfaces.ftq_fetch_ifc import FtqToFetchReq
+        from o3.interfaces.ftq_read_head_ifc import FTQHeadEntry
 
-        head_entry = FtqHeadEntry(ft_bb_idx=1, start_pc=0x1000, end_pc=0x1020)
+        head_entry = FTQHeadEntry(ft_bb_idx=1, start_pc=0x1000, end_pc=0x1020)
         req = FtqToFetchReq(
             ftq_head_valid=True,
             ftq_head_entry=head_entry,
@@ -1201,12 +1197,10 @@ class TestFTQToFetchDataPath:
         """
         fe = make_frontend()
         # Inject FTQ head entry via Fetch's ftq_from CalleeIfcCL
-        from o3.interfaces.ftq_fetch_ifc import (
-            FtqHeadEntry,
-            FtqToFetchReq,
-        )
+        from o3.interfaces.ftq_fetch_ifc import FtqToFetchReq
+        from o3.interfaces.ftq_read_head_ifc import FTQHeadEntry
 
-        head_entry = FtqHeadEntry(ft_bb_idx=1, start_pc=0x1000, end_pc=0x1020)
+        head_entry = FTQHeadEntry(ft_bb_idx=1, start_pc=0x1000, end_pc=0x1020)
         req = FtqToFetchReq(
             ftq_head_valid=True,
             ftq_head_entry=head_entry,
@@ -1449,12 +1443,10 @@ class TestFetchToDecodeDrain:
         fe.fetch._cfg_per_thread[0]._state_pc = 0x1000
 
         # Inject FTQ head entry to give Fetch a fetch target
-        from o3.interfaces.ftq_fetch_ifc import (
-            FtqHeadEntry,
-            FtqToFetchReq,
-        )
+        from o3.interfaces.ftq_fetch_ifc import FtqToFetchReq
+        from o3.interfaces.ftq_read_head_ifc import FTQHeadEntry
 
-        head_entry = FtqHeadEntry(ft_bb_idx=1, start_pc=0x1000, end_pc=0x1020)
+        head_entry = FTQHeadEntry(ft_bb_idx=1, start_pc=0x1000, end_pc=0x1020)
         req = FtqToFetchReq(
             ftq_head_valid=True,
             ftq_head_entry=head_entry,

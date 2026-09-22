@@ -1245,3 +1245,230 @@ class TestDesignParameters:
         from o3.params import O3Params
 
         assert O3Params.maxTakenPredPerCycle == 1
+
+
+# ======================================================================
+# Mark ① must not depend on BTB residency (BAC v2 §0 OPEN DECISION,
+# resolved 2026-09-22; requirement 4)
+# ======================================================================
+
+
+class TestEndOfBBMarkFromPreDecode:
+    """Mark ① was `is_exit ∧ ftq_is_branch`, and `ftq_is_branch` is set from
+    **BTB membership** — so a BB whose branch the BTB has no record for gets
+    no mark at all: its hist row is never released and the pools saturate
+    (`rv64ui-p-add`: 20 of 28 BB transitions unmarked, 32/32 both pools, core
+    stalls at 306 commits).
+
+    Chosen fix (BAC v2 §0 candidate (c), the group-exit path): Fetch marks on
+    the FT's **exit instruction** when that instruction is itself a control
+    transfer, a fact Fetch already computes from its own pyisa pre-decode
+    (`is_branch`, set for every instruction in `build_inst`).  No new
+    information path is needed — the pre-decode is already in hand at the
+    mark site, one line above it.
+    """
+
+    # `c.j 0` — a 16-bit compressed unconditional jump (all-immediate-zero).
+    C_J = 0xA001
+    # `addi x1, x1, 0` — a plain non-control instruction (0x00008093).
+    ADDI = 0x00008093
+
+    def _inst_at_ft_exit(self, pt, insn, **kw):
+        """Build the FT's EXIT instruction from real encoding bytes."""
+        return pt.build_inst(
+            pc=0x1000, next_pc=0x1002, machInst=insn, inst_size=2,
+            ftq_end_pc=0x1002, **kw
+        )
+
+    def test_a_non_resident_control_transfer_at_the_ft_exit_marks_eob(self):
+        """RED first: `ftq_is_branch=0` (the BTB has no record) but the exit
+        instruction IS a control transfer ⇒ `end_of_bb` must be set."""
+        fetch = make_fetch()
+        pt = fetch._cfg_per_thread[0]
+        inst = self._inst_at_ft_exit(pt, self.C_J, ftq_is_branch=False)
+        assert inst.fd_inst_is_branch is True, (
+            "pre-decode must see a control transfer in c.j"
+        )
+        assert inst.fd_inst_end_of_bb is True, (
+            "a control transfer the BTB has no record for must still carry "
+            "the BB-end mark, else its row is never released"
+        )
+
+    def test_a_plain_instruction_at_the_ft_exit_is_not_marked(self):
+        """The negative control: the same FT shape with a non-control exit
+        must leave `end_of_bb` clear."""
+        fetch = make_fetch()
+        pt = fetch._cfg_per_thread[0]
+        inst = self._inst_at_ft_exit(pt, self.ADDI, ftq_is_branch=False)
+        assert inst.fd_inst_is_branch is False
+        assert inst.fd_inst_end_of_bb is False
+
+    def test_a_non_exit_control_transfer_is_not_marked(self):
+        """Exit-scoping is preserved: a control transfer that is NOT the FT's
+        exit (`is_exit` false) must not carry the mark."""
+        fetch = make_fetch()
+        pt = fetch._cfg_per_thread[0]
+        inst = pt.build_inst(
+            pc=0x1000, next_pc=0x1002, machInst=self.C_J, inst_size=2,
+            ftq_end_pc=0x1008, ftq_is_branch=False,
+        )
+        assert inst.fd_inst_is_branch is True
+        assert inst.fd_inst_end_of_bb is False, (
+            "a mid-FT control transfer must not end the BB"
+        )
+
+
+# ======================================================================
+# Assertion A — no BB is left unmarked (BAC v2 §0.1 requirement 4)
+# ======================================================================
+
+
+def _rv64ui_p_add_elf():
+    import os
+
+    # Fetch/ -> o3-block-tests/ -> pymtl3/ -> pyo3/
+    pyo3 = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "..")
+    )
+    elf = os.path.join(pyo3, "riscv-tests", "isa", "rv64ui-p-add")
+    return elf if os.path.isfile(elf) else None
+
+
+class TestAssertionANoBBLeftUnmarked:
+    """**Assertion A (BAC v2 §0.1 req 4):** every row the commit stream
+    supersedes must have had its own **marked** commit -- no BB is left
+    unmarked, so the §3.3 `!=` release rule (req 2) is safe.
+
+    This is the end-to-end (whole-core) form of the claim the BPU's
+    `assertion_a_violation` counter makes per event: it is the only form that
+    sees a row which the commit stream supersedes after the pool has already
+    recycled it.
+
+    **REPAIRED 2026-09-22 (review §11 F-61; corrects F-55).**  The guard used
+    to `break` its loop on `dut.halted` while the BPU's `_pending_update` slot
+    drains only at `sim_tick`, so the entire tail after the halt -- where most
+    of the row transitions happen -- was never observed.  Measured:
+
+        no post-halt flush : 470 events, distinct rows [0, 1, 2]   <- 3 rows
+        flush of 200 cycles: 575 events, distinct rows [0..3, 9..16] <- 12
+
+    So the old guard's horizon was an artifact of the PROBE, not a property of
+    the design, and "every superseded row was marked" was trivially satisfied
+    on a 3-row premise.  `POST_HALT_FLUSH` closes that gap: the guard now
+    measures the same quantity the counter does, over a horizon that reaches
+    more than three rows.
+
+    **Both of the numbers this class used to quote are WITHDRAWN** (review §11
+    F-58/F-59): "22 of 31" / "18 of 32" rested on `assertion_a_unmarked`, whose
+    mark register was never assigned, and on the row-transition form's index
+    proxy, which the pool's slot reuse makes unsound.  The `xfail(strict)`
+    marker is gone with them: it claimed XPASS while describing a plan (Part 1)
+    that rulings I2/I3 had already DELETED, so it was wrong in both directions.
+    What survives is the `marked` set this guard computes from its own probe --
+    a direct measurement, independent of both withdrawn counters.
+    """
+
+    MAX_CYCLES = 12000
+    #: Post-halt cycles to keep ticking.  The BPU's `_pending_update` slot
+    #: drains at `sim_tick`, so the halt boundary must not truncate the
+    #: observation window (F-61).  Measured: 200 takes the horizon from 3
+    #: distinct rows to 12; the row set is already closed by ~60.
+    POST_HALT_FLUSH = 200
+
+    def test_rv64ui_p_add_leaves_no_bb_unmarked(self):
+        elf = _rv64ui_p_add_elf()
+        if elf is None:
+            pytest.skip("riscv-tests ELF rv64ui-p-add not built")
+
+        import os
+        import sys
+
+        # The core tree this block-test dir's conftest already put on sys.path.
+        from o3_testbench.o3_core_bare_metal_tb_cl import (  # noqa: E402
+            O3CoreBareMetalTbCL,
+            read_elf_entry,
+        )
+        from pymtl3 import DefaultPassGroup  # noqa: E402
+
+        os.environ.pop("PYO3_V1_FRONTEND", None)
+        dut = O3CoreBareMetalTbCL(
+            exit_addr=0x80001000, max_threads=1, mem_latency=0,
+            tlb_latency=0, max_cycles=self.MAX_CYCLES,
+            cfg_initial_pc=read_elf_entry(elf),
+        )
+        dut.apply(DefaultPassGroup())
+        bac = dut.core.frontend.bac
+        rob = dut.core.control.rob
+        commit = dut.core.control.commit
+
+        ev = []
+        orig_tick = bac.tick_req_ifc.method.method
+
+        def wrapped(req):
+            bb = req.bc_commit_bb_idx[0]
+            if bb is not None:
+                ev.append((bb, bool(req.bc_commit_end_of_bb[0])))
+            return orig_tick(req)
+
+        bac.tick_req_ifc.method.method = wrapped
+        dut.sim_reset()
+        dut.wire_handlers()
+        dut.load_elf(elf)
+
+        commits = []
+        prev = commit._state_last_committed_seqnum[0]
+
+        def sample():
+            """The retiring head ROB entry, if one retired this cycle."""
+            if rob._state_count[0] <= 0:
+                return None
+            hp = rob._state_head_ptr[0] % rob._cfg_rob_size
+            e = rob._state_rob_entries[hp]
+            return (e.pc, e.bb_idx)
+
+        last_sn = prev
+        for _ in range(self.MAX_CYCLES):
+            if dut.halted:
+                break
+            head = sample()
+            dut.sim_tick()
+            sn = commit._state_last_committed_seqnum[0]
+            if sn != last_sn and head is not None:
+                commits.append(head)
+                last_sn = sn
+
+        # F-61: the halt does NOT end the observation window -- `_pending_update`
+        # drains at `sim_tick`, so keep ticking and keep sampling.
+        for _ in range(self.POST_HALT_FLUSH):
+            head = sample()
+            dut.sim_tick()
+            sn = commit._state_last_committed_seqnum[0]
+            if sn != last_sn and head is not None:
+                commits.append(head)
+                last_sn = sn
+
+        marked = set(bb for bb, m in ev if m)
+        violations = []
+        for i in range(1, len(commits)):
+            if commits[i][1] != commits[i - 1][1]:
+                row = commits[i - 1][1]
+                if row not in marked:
+                    violations.append(
+                        (i, row, hex(commits[i - 1][0]))
+                    )
+        assert commits, "the core committed nothing"
+        # F-61 non-degeneracy: a 3-row premise trivially satisfies "every
+        # superseded row was marked", so the guard must prove its horizon.
+        distinct = sorted(set(c[1] for c in commits))
+        assert len(distinct) > 3, (
+            f"the guard's horizon is degenerate: only {len(distinct)} distinct "
+            f"rows ({distinct}) reached the commit stream -- the post-halt "
+            f"flush is not doing its job (F-61)"
+        )
+        assert not violations, (
+            f"ASSERTION A violated: {len(violations)} of "
+            f"{len(distinct)} BB transitions left a row "
+            f"unmarked (requirement 4: every ROB commit must carry a valid "
+            f"bb_idx and no BB may be left unmarked). First: "
+            f"{violations[:5]}"
+        )

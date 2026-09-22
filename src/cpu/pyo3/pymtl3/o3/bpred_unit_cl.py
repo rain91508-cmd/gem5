@@ -1147,7 +1147,16 @@ class BPredUnitCL(Component):
                 if s._pending_update_valid[tid]:
                     req = s._pending_update_req[tid]
                     if req.bpu_update_valid:
-                        s._next_update_fsm_target[tid] = req.bpu_update_bb_idx
+                        # I6: `None` (absent) maps onto v1's EXISTING
+                        # no-target sentinel `_cfg_INVALID` (-1).  v1 is not
+                        # in the I6 dispatch; this keeps its semantics
+                        # exactly as they were (`-1` was the default field
+                        # value until Fix 3 made the field `None`).
+                        s._next_update_fsm_target[tid] = (
+                            s._cfg_INVALID
+                            if req.bpu_update_bb_idx is None
+                            else req.bpu_update_bb_idx
+                        )
                         s._next_update_fsm_target_end[tid] = (
                             req.bpu_update_tgt_end
                         )

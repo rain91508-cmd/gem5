@@ -1179,7 +1179,9 @@ class DecodeCL(Component):
                 dr_inst_seqnum=inst.fd_inst_seqnum,
                 dr_inst_tid=inst.fd_inst_tid,
                 dr_inst_pc=inst.fd_inst_pc,
-                dr_inst_bb_idx=getattr(inst, "fd_inst_bb_idx", 0),
+                # I6 (plan-set 2026-09-22, Fix 3): `None`-preserving.  An
+                # absent index must not become a legal `0` row.
+                dr_inst_bb_idx=getattr(inst, "fd_inst_bb_idx", None),
                 dr_inst_end_of_bb=getattr(inst, "fd_inst_end_of_bb", False),
                 dr_inst_pred_pc=inst.fd_inst_pred_pc,
                 dr_inst_is_macroop=inst.fd_inst_is_macroop,
@@ -2692,6 +2694,18 @@ class DecodeCL(Component):
 
         # Expose _pb_push_tail for testing (direct preload buffer push)
         s._pb_push_tail = _pb_push_tail
+
+        # Expose the (D)-population and early-mispredict decision helpers for
+        # testing.  Both are self-contained (no state mutation, no interface
+        # calls): _populate_d_fields fills the (D) fields of a
+        # DynInstFetchDecode and returns its BranchFlags; _check_early_mispredict
+        # evaluates the §3.3 Case-1/Case-2 predicates against the caller's
+        # squash/BPU-correction accumulators.  Exposing them lets a test assert
+        # the DECISION directly, without round-tripping through the
+        # preload-buffer / pull-model plumbing that the decision does not
+        # depend on.
+        s._populate_d_fields = _populate_d_fields
+        s._check_early_mispredict = _check_early_mispredict
 
         # --- Pull model accessors ---
 

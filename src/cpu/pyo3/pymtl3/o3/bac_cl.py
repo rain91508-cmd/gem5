@@ -8,8 +8,6 @@ interfaces.
 
 Interface Contract:
   - tick_req_ifc: Buffer a single BACBackwardCtrlBus covering all threads
-  - updatepc: Called by Fetch for each instruction
-  - update_predecode: Called by updatepc for branches
   - bac_resteer_from_fetch: Called by Fetch on redirect
   - deactivate_thread_ifc: Called to deactivate a thread
   - get_resteer_ack(tid): Returns True one cycle after bac_resteer
@@ -50,14 +48,6 @@ from .interfaces.fetch_bac_ifc import (
 )
 from .interfaces.ftq_ctrl_ifc import (
     FTQInsertReq,
-)
-from .interfaces.update_predecode_ifc import (
-    UpdatePreDecodeReq,
-    UpdatePreDecodeResp,
-)
-from .interfaces.updatepc_ifc import (
-    UpdatePCReq,
-    UpdatePCResp,
 )
 from .params import O3Params as P
 
@@ -137,8 +127,6 @@ class BACCL(Component):
         for processing during sim_tick(). Call before sim_tick().
         Processed by @update_once up_tick.
       - _tick_resp[tid]: Per-thread BACTickResp after sim_tick().
-      - updatepc: Called by Fetch for each instruction. Returns UpdatePCResp.
-      - update_predecode: Called by updatepc for branches. Returns UpdatePreDecodeResp.
       - bac_resteer_from_fetch: Called by Fetch on redirect. Returns BACToFetchResteerResp.
       - deactivate_thread_ifc: Called to deactivate a thread. No return value.
       - get_resteer_ack(tid): Returns True one cycle after bac_resteer request.
@@ -198,53 +186,6 @@ class BACCL(Component):
 
         def _make_bac_to_fetch_resteer_resp(ack=False):
             return BACToFetchResteerResp(bac_resteer_ack=ack)
-
-        def _make_update_pc_resp(
-            pred_taken=False, next_pc=0, pred_target=0, ft_consumed=False
-        ):
-            return UpdatePCResp(
-                updatepc_pred_taken=pred_taken,
-                updatepc_next_pc=next_pc,
-                updatepc_pred_target=pred_target,
-                updatepc_ft_consumed=ft_consumed,
-            )
-
-        def _make_update_pre_decode_req(
-            valid=True,
-            tid=0,
-            bb_idx=0,
-            inst_pc=0,
-            branch_type=0,
-            is_call=False,
-            is_return=False,
-            is_uncond=False,
-            is_microop=False,
-            is_last_microop=False,
-            inst_size=4,
-        ):
-            return UpdatePreDecodeReq(
-                updatepd_req_valid=valid,
-                updatepd_tid=tid,
-                updatepd_bb_idx=bb_idx,
-                updatepd_inst_pc=inst_pc,
-                updatepd_branch_type=branch_type,
-                updatepd_is_call=is_call,
-                updatepd_is_return=is_return,
-                updatepd_is_uncond=is_uncond,
-                updatepd_is_microop=is_microop,
-                updatepd_is_last_microop=is_last_microop,
-                updatepd_inst_size=inst_size,
-            )
-
-        def _make_update_pre_decode_resp(
-            taken=False, target=0, ft_locked=False, hist_assigned=False
-        ):
-            return UpdatePreDecodeResp(
-                updatepd_taken=taken,
-                updatepd_target=target,
-                updatepd_ft_locked=ft_locked,
-                updatepd_hist_assigned=hist_assigned,
-            )
 
         # --- Instantiate sub-components ---
         s.bpu = BPredUnitCL(cfg_num_threads=cfg_num_threads)
@@ -1353,218 +1294,6 @@ class BACCL(Component):
 
         s.update_bac_status = update_bac_status
 
-        # --- updatePC() — BAC Block Spec Section 2.6, 3.7 ---
-        def update_pc(req):
-            """Combinational interface for Fetch to advance PC.
-
-            Spec reference: BAC Block Spec Section 2.6 PC Update, BAC Block Spec Section 3.7 interface.
-            Decoupled mode: calls updatePreDecode for branches.
-            """
-            if not req.updatepc_req_valid:
-                return _make_update_pc_resp()
-
-            tid = req.updatepc_tid
-            next_pc = req.updatepc_fetch_pc
-            pred_taken = False
-            pred_target = 0
-            ft_consumed = False
-
-            if req.updatepc_inst_is_control:
-                # Branch instruction — call updatePreDecode (BAC Block Spec Section 2.6)
-                upd_req = _make_update_pre_decode_req(
-                    valid=True,
-                    tid=tid,
-                    bb_idx=req.updatepc_inst_bb_idx,
-                    inst_pc=req.updatepc_inst_pc,
-                    branch_type=req.updatepc_inst_branch_type,
-                    is_call=req.updatepc_is_call,
-                    is_return=req.updatepc_is_return,
-                    is_uncond=req.updatepc_is_uncond,
-                    is_microop=req.updatepc_inst_is_microop,
-                    is_last_microop=req.updatepc_inst_is_last_microop,
-                    inst_size=req.updatepc_inst_size,
-                )
-                upd_resp = s._update_pre_decode(upd_req)
-                pred_taken = upd_resp.updatepd_taken
-                if pred_taken:
-                    next_pc = upd_resp.updatepd_target
-                    pred_target = upd_resp.updatepd_target
-                else:
-                    next_pc = req.updatepc_fetch_pc + req.updatepc_inst_size
-                    # BAC Block Spec Section 3.7: pred_target always carries the branch
-                    # target regardless of taken/not-taken.
-                    pred_target = upd_resp.updatepd_target
-            else:
-                # Non-branch: advance PC
-                next_pc = req.updatepc_fetch_pc + req.updatepc_inst_size
-
-            # Check if FT is consumed (BAC Block Spec Section 2.6 decoupled mode)
-            if req.updatepc_ft_ptr != 0:
-                # Check if this instruction is the exit of the current FT
-                # or if FTQ became invalid
-                # read_head scans StorageManager linked list — OK for small FTQ (N<=64)
-                ft_entry = s.ftq_read_head(tid).head_entry
-                if ft_entry is not None:
-                    is_exit = req.updatepc_inst_pc == ft_entry.end_pc and (
-                        not req.updatepc_inst_is_microop
-                        or req.updatepc_inst_is_last_microop
-                    )
-                    if is_exit or not s.ftq_is_ready(tid):
-                        ft_consumed = True
-
-            return _make_update_pc_resp(
-                pred_taken=pred_taken,
-                next_pc=next_pc,
-                pred_target=pred_target,
-                ft_consumed=ft_consumed,
-            )
-
-        s.update_pc = update_pc
-
-        # --- updatePreDecode() — BAC Block Spec Section 2.5 ---
-        def _update_pre_decode(req):
-            """Reconcile pre-decoded branch with BPU prediction in FTQ.
-
-            Spec reference: BAC Block Spec Section 2.5 Pre-Decode Reconciliation.
-            All cases use predict_req for BTB-miss/non-exit branches.
-
-            Cases (in spec order):
-              1. Normal match: exit branch with valid history
-              2. Type mismatch: exit branch but BTB type != pre-decoded type
-              3. Multi-branch microcoded: non-last microop needs fresh prediction
-              4. No history at exit: BTB miss, predict directly
-              5. Non-exit branch: branch within FT but not the predicted exit
-            """
-            if not req.updatepd_req_valid:
-                return _make_update_pre_decode_resp()
-
-            tid = req.updatepd_tid
-            taken = False
-            target = 0
-            ft_locked = False
-            hist_assigned = False
-
-            # Find the FTQ entry for this branch
-            # Use bb_idx-based lookup (direct StorageManager access)
-            if req.updatepd_bb_idx != 0:
-                ft_entry = s.ftq_get_by_bb_idx(req.updatepd_bb_idx, tid)
-            else:
-                ft_entry = None
-            if ft_entry is None:
-                # Fall back to read_head
-                head_resp = s.ftq_read_head(tid)
-                if head_resp.head_valid and head_resp.head_entry is not None:
-                    ft_entry = s.ftq_get_by_bb_idx(
-                        head_resp.head_entry.ft_bb_idx, tid
-                    )
-            if ft_entry is None or not ft_entry.get("valid", False):
-                # No FTQ entry — predict directly (BAC Block Spec Section 2.5 no history)
-                taken, target = _do_predict_for_predecode(
-                    tid, req.updatepd_inst_pc, req.updatepd_branch_type
-                )
-                hist_assigned = True
-                return _make_update_pre_decode_resp(
-                    taken=taken,
-                    target=target,
-                    ft_locked=ft_locked,
-                    hist_assigned=hist_assigned,
-                )
-
-            # Check if this branch is the exit branch of the FT
-            is_exit = req.updatepd_inst_pc == ft_entry.get("end_pc", 0)
-
-            # --- Case 1: Normal match (BAC Block Spec Section 2.5 Case 1) ---
-            # Exit branch with valid history AND BTB type matches pre-decoded type.
-            # hist_buf entry already exists from predict() time. Just clear FTQ's bb_idx/bpu_history_valid.
-            if (
-                is_exit
-                and ft_entry.get("bpu_history_valid", False)
-                and ft_entry.get("branch_type", 0) == req.updatepd_branch_type
-            ):
-                taken = ft_entry.get("branch_taken", False)
-                target = ft_entry.get("pred_target", 0)
-                hist_assigned = True
-                # Clear bpred_hist after consumption (prevent stale references)
-                s.ftq_clear_bpu_history(tid)
-
-            # --- Case 2: Type mismatch (BAC Block Spec Section 2.5 Case 2) ---
-            # Exit branch with valid history BUT BTB type differs from
-            # pre-decoded type. Must squash histories.
-            elif (
-                is_exit
-                and ft_entry.get("bpu_history_valid", False)
-                and ft_entry.get("branch_type", 0) != req.updatepd_branch_type
-            ):
-                # Type mismatch detected: squash histories
-                s._squash_bpu_histories(tid)
-                ft_locked = True
-                hist_assigned = True
-                # Fresh prediction for the branch
-                taken, target = _do_predict_for_predecode(
-                    tid, req.updatepd_inst_pc, req.updatepd_branch_type
-                )
-
-            # --- Case 3: Multi-branch microcoded (BAC Block Spec Section 2.5 Case 3) ---
-            # Must be checked before Case 4 to prevent misrouting.
-            # A non-last microop at the exit with no history needs
-            # a fresh prediction.
-            elif req.updatepd_is_microop and not req.updatepd_is_last_microop:
-                # Step 1: squashBpuHistories
-                s._squash_bpu_histories(tid)
-
-                ft_locked = True
-                hist_assigned = True
-
-                # Step 3: Fresh prediction for multi-branch uOp
-                taken, target = _do_predict_for_predecode(
-                    tid, req.updatepd_inst_pc, req.updatepd_branch_type
-                )
-
-            # --- Case 4: No history at exit — BTB miss (BAC Block Spec Section 2.5 Case 4) ---
-            elif is_exit and not ft_entry.get("bpu_history_valid", False):
-                # Predict directly for BTB-miss branches
-                taken, target = _do_predict_for_predecode(
-                    tid, req.updatepd_inst_pc, req.updatepd_branch_type
-                )
-                hist_assigned = True
-
-            # --- Case 5: Non-exit branch (BAC Block Spec Section 2.5 Case 5) ---
-            elif not is_exit:
-                # Branch within FT but not the predicted exit
-                # Predict directly for non-exit branches
-                taken, target = _do_predict_for_predecode(
-                    tid, req.updatepd_inst_pc, req.updatepd_branch_type
-                )
-                hist_assigned = True
-
-            return _make_update_pre_decode_resp(
-                taken=taken,
-                target=target,
-                ft_locked=ft_locked,
-                hist_assigned=hist_assigned,
-            )
-
-        def _do_predict_for_predecode(tid, pc, branch_type):
-            """Helper: call predict_req for updatePreDecode cases.
-
-            Returns (taken, target) tuple.
-            """
-            pred_req = BPUPredictReq(
-                bpu_predict_req_valid=True,
-                bpu_predict_pc=pc,
-                bpu_predict_tid=tid,
-            )
-            pred_resp = s.bpu_predict_req(pred_req)
-            if pred_resp is not None and pred_resp.bpu_predict_resp_valid:
-                return (
-                    pred_resp.bpu_predict_taken,
-                    pred_resp.bpu_predict_target,
-                )
-            return False, 0
-
-        s._update_pre_decode = _update_pre_decode
-        s._do_predict_for_predecode = _do_predict_for_predecode
-
         # --- Public accessors ---
         def get_status(tid):
             """Get BAC thread status (reads next-state for same-cycle visibility)."""
@@ -1628,18 +1357,6 @@ class BACCL(Component):
                 for tid in range(cfg_num_threads)
             ),
             Type=BACBackwardCtrlBus,
-        )
-
-        # updatePC combinational interface (BAC Block Spec Section 3.7)
-        s.updatepc = CalleeIfcCL(
-            method=s.update_pc, rdy=lambda: True, Type=UpdatePCResp
-        )
-
-        # updatePreDecode interface (BAC Block Spec Section 2.5)
-        s.update_predecode = CalleeIfcCL(
-            method=s._update_pre_decode,
-            rdy=lambda: True,
-            Type=UpdatePreDecodeResp,
         )
 
         # Fetch -> BAC resteering (BAC Block Spec Section 3.6)

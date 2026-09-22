@@ -340,9 +340,9 @@ class TestPopHeadOperations:
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
         tick_commit(ftq)
 
-        # Clear bpu_history_valid so pop can succeed
+        # v2 delta §5.3 (F-30): clear_head_history is only legal paired with a
+        # same-cycle pop_head, which is what Fetch issues.
         ftq.clear_head_history(0)
-        tick_commit(ftq)
         req = make_pop_head_req(tid=0)
         resp = ftq.pop_head(req)
         assert resp.valid is True
@@ -397,11 +397,8 @@ class TestPopHeadOperations:
         )
         tick_commit(ftq)
 
-        # Clear bpu_history_valid on head entry so pop succeeds
+        # v2 delta §5.3 (F-30): clear paired with the same-cycle pop.
         ftq.clear_head_history(0)
-        tick_commit(ftq)
-
-        # Pop first entry
         ftq.pop_head(make_pop_head_req(tid=0))
         # pop_head needs 4 ticks: 2 for commit + 2 for SRAM read bubble
         tick_commit(ftq, n=2)
@@ -433,11 +430,8 @@ class TestPopHeadOperations:
         )
         tick_commit(ftq)
 
-        # Clear bpu_history_valid so pop succeeds
+        # v2 delta §5.3 (F-30): clear paired with the same-cycle pop.
         ftq.clear_head_history(0)
-        tick_commit(ftq)
-
-        # Pop head
         ftq.pop_head(make_pop_head_req(tid=0))
         tick_commit(ftq)  # Commit pop state change
 
@@ -459,10 +453,8 @@ class TestPopHeadOperations:
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
         tick_commit(ftq)
 
-        # Clear bpu_history_valid so pop succeeds
+        # v2 delta §5.3 (F-30): clear paired with the same-cycle pop.
         ftq.clear_head_history(0)
-        tick_commit(ftq)
-
         ftq.pop_head(make_pop_head_req(tid=0))
         tick_commit(ftq)
 
@@ -482,11 +474,11 @@ class TestPopHeadOperations:
             tick_commit(ftq)
 
         for i in range(3):
-            ftq.clear_head_history(0)
-            tick_commit(ftq)
             resp = ftq.read_head(0)
             assert resp.head_valid is True
             assert resp.head_entry.start_pc == 0x1000 + i * 0x100
+            # v2 delta §5.3 (F-30): clear paired with the same-cycle pop.
+            ftq.clear_head_history(0)
             ftq.pop_head(make_pop_head_req(tid=0))
             # pop_head needs 4 ticks: 2 for commit + 2 for SRAM read bubble
             tick_commit(ftq, n=2)
@@ -798,9 +790,8 @@ class TestStatusQueries:
         tick_commit(ftq)
         assert ftq.is_empty(0) is False
 
-        # Clear bpu_history_valid so pop will succeed
+        # v2 delta §5.3 (F-30): clear paired with the same-cycle pop.
         ftq.clear_head_history(0)
-        tick_commit(ftq)
         ftq.pop_head(make_pop_head_req(tid=0))
         tick_commit(ftq)
         # After pop, queue is empty
@@ -881,10 +872,8 @@ class TestHeadRegisterAndBubble:
         )
         tick_commit(ftq)
 
-        # Clear bpu_history_valid so pop succeeds
+        # v2 delta §5.3 (F-30): clear paired with the same-cycle pop.
         ftq.clear_head_history(0)
-        tick_commit(ftq)
-
         ftq.pop_head(make_pop_head_req(tid=0))
         tick_commit(ftq)  # Commit pop state change
 
@@ -987,10 +976,8 @@ class TestSMTMultiThread:
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1100))
         tick_commit(ftq)
 
-        # Clear bpu_history_valid for tid=0
+        # v2 delta §5.3 (F-30): clear paired with the same-cycle pop.
         ftq.clear_head_history(0)
-        tick_commit(ftq)
-
         ftq.pop_head(make_pop_head_req(tid=0))
         tick_commit(ftq)
 
@@ -1242,12 +1229,11 @@ class TestConcurrentOperations:
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x2000))
         tick_commit(ftq)
 
-        # Clear bpu_history_valid so pop succeeds
-        ftq.clear_head_history(0)
-        tick_commit(ftq)
-
-        # Insert and pop in same cycle
+        # Insert and pop in same cycle.  The head carries
+        # bpu_history_valid=True, so the pop needs the same-cycle clear
+        # (v2 delta §5.3 / F-30) -- exactly the pair Fetch issues.
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x3000))
+        ftq.clear_head_history(0)
         pop_resp = ftq.pop_head(make_pop_head_req(tid=0))
         assert pop_resp.success is True  # Pop should succeed
 
@@ -1299,10 +1285,8 @@ class TestEdgeCases:
         assert resp.head_valid is True
         assert resp.head_entry.start_pc == 0x1000
 
-        # Clear bpu_history_valid so pop succeeds
+        # v2 delta §5.3 (F-30): clear paired with the same-cycle pop.
         ftq.clear_head_history(0)
-        tick_commit(ftq)
-
         ftq.pop_head(make_pop_head_req(tid=0))
         tick_commit(ftq)
         assert ftq.size(0) == 0
@@ -1323,7 +1307,6 @@ class TestEdgeCases:
         # Pop all entries (clear head history before each pop)
         for _ in range(4):
             ftq.clear_head_history(0)
-            tick_commit(ftq)
             ftq.pop_head(make_pop_head_req(tid=0))
             tick_commit(ftq)
 
@@ -1404,13 +1387,17 @@ class TestEdgeCases:
         )
         tick_commit(ftq)
 
-        # Clear history via clear_head_history
+        # Clear history via clear_head_history (paired with the same-cycle
+        # pop per v2 delta §5.3 / F-30): the pop now SUCCEEDS where it failed
+        # above.
         ftq.clear_head_history(0)
-        tick_commit(ftq)
-
-        # Now pop should succeed
         resp = ftq.pop_head(make_pop_head_req(tid=0))
-        assert resp.success is True
+        assert resp.success is True, (
+            "clear_head_history must unblock pop (v1 Section 2.3.2 Case 1)"
+        )
+
+        # The paired pop succeeded (bpu_history_valid was cleared first), so
+        # the entry is gone -- the lifecycle's point: clear unblocks pop.
         tick_commit(ftq)
         assert ftq.size(0) == 0
 
@@ -1438,11 +1425,8 @@ class TestEdgeCases:
         resp = ftq.read_head(0)
         assert resp.head_entry.ft_bb_idx == 10
 
-        # Clear bpu_history_valid so pop succeeds
+        # v2 delta §5.3 (F-30): clear paired with the same-cycle pop.
         ftq.clear_head_history(0)
-        tick_commit(ftq)
-
-        # Pop first entry
         ftq.pop_head(make_pop_head_req(tid=0))
         # pop_head needs 4 ticks: 2 for commit + 2 for SRAM read bubble
         tick_commit(ftq, n=2)

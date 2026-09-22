@@ -1,6 +1,21 @@
 # ADR 0016: end_of_bb Release Discriminator for the Shared Hist Row
 
-**Status: Accepted (2026-08-19) — VALIDATED + implemented on the checkpoint side (2026-08-25)**
+**Status: SUPERSEDED (2026-09-22) by the aligned v2 release rule — see BAC v2
+§0.1 and BPredUnit v2 §3.3.** The v2 design **removes `end_of_bb` entirely**
+from the ROB entry and the commit-release interface, and replaces the release
+discriminator with a **`bb_idx`-disagreement rule**: a commit whose `bb_idx`
+differs from the hist head frees the head row, relying on the enforced
+invariant that every commit for a row carries that row's own `bb_idx`
+(assertion A). Rationale and the measurements that forced it are in
+`docs/reviews/review_2026-09-19-adr47-v2-bac-bpu-specs.md` (F-46/F-47) and the
+BAC v2 spec §0 OPEN DECISION: the `end_of_bb`-only discriminator cannot release
+a row whose BB has no BTB-resident branch, which starves the pool and stalls the
+core. **The ADR's original text below is retained unmodified as the historical
+record of the v1 decision.**
+
+---
+
+**Status (v1): Accepted (2026-08-19) — VALIDATED + implemented on the checkpoint side (2026-08-25)**
 
 > **Validation/implementation note (2026-08-25, `-v-` suite cpred-leak arc):** the
 > commit-walk release-starve this ADR anticipates was confirmed and fixed for the

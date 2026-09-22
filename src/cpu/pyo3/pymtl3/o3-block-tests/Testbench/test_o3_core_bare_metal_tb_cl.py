@@ -758,17 +758,25 @@ class TestInitialPC:
         ), f"Expected _state_pc[0]=0x8000, got {hex(dut.core.control.commit._state_pc[0])}"
 
     def test_cfg_initial_pc_sets_bac_pc(self, tmp_path):
-        """cfg_initial_pc=0x9000 sets BAC._state_reg_bacPC[0] to 0x9000 after reset.
+        """cfg_initial_pc=0x9000 sets BAC._state_bacPC[0] to 0x9000 after reset.
 
         Note: _next_bacPC may differ from cfg_initial_pc after sim_reset()
         because sim_reset() fires @update_once blocks which cause BAC to
         advance its PC by one fetch_target_width (0x24 bytes).  The committed
-        state (_state_reg_bacPC) is the canonical post-reset value.
+        state (_state_bacPC) is the canonical post-reset value.
+
+        Name note (2026-09-21): this assertion used v1 `BACCL`'s spelling
+        `_state_reg_bacPC`; BAC v2 (`bac_v2_cl.py`, §2.1) names the same
+        register `_state_bacPC` (its `_next_bacPC`, which this docstring
+        already reasons about, is the v2 name).  With `O3CoreCL` now building
+        `FrontendV2` the v1 name is gone, so the assertion — and only the
+        assertion — was re-spelled.  Its INTENT (cfg_initial_pc reaches BAC's
+        committed PC) is unchanged and still holds on v2.
         """
         dut = make_testbench(cfg_initial_pc=0x9000)
         assert (
-            dut.core.frontend.bac._state_reg_bacPC[0] == 0x9000
-        ), f"Expected _state_reg_bacPC[0]=0x9000, got {hex(dut.core.frontend.bac._state_reg_bacPC[0])}"
+            dut.core.frontend.bac._state_bacPC[0] == 0x9000
+        ), f"Expected _state_bacPC[0]=0x9000, got {hex(dut.core.frontend.bac._state_bacPC[0])}"
 
     def test_get_pc_returns_cfg_initial_pc(self, tmp_path):
         """get_pc(0) returns cfg_initial_pc after reset."""

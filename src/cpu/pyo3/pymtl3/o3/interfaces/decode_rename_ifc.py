@@ -6,6 +6,7 @@ from typing import (
     Any,
     Dict,
     List,
+    Optional,
 )
 
 from ..params import O3Params as P
@@ -28,8 +29,12 @@ class DynInstDecodeRename:
     dr_inst_pc: int = 0
     dr_inst_pred_pc: int = 0
     dr_inst_is_macroop: bool = False
-    dr_inst_bb_idx: int = (
-        0  # Basic block index (ROB training anchor) — added 2026-08-16
+    # --- I6 (plan-set 2026-09-22, Fix 3): `None` = absent ------------------
+    # `0` is a LEGAL allocated row index (BasicBlockIdxWidth=8), so it cannot
+    # stand for "absent".  `None` is the out-of-band guard (same convention as
+    # `bc_commit_bb_idx` in bac_ctrl_ifc.py); it must survive to_dict/from_dict.
+    dr_inst_bb_idx: Optional[int] = (
+        None  # Basic block index (ROB training anchor) — added 2026-08-16
     )
     dr_inst_end_of_bb: bool = (
         False  # This instruction is the block terminal (ADR 0016)
@@ -75,7 +80,10 @@ class DynInstDecodeRename:
             "dr_inst_pc": _u64(self.dr_inst_pc),
             "dr_inst_pred_pc": _u64(self.dr_inst_pred_pc),
             "dr_inst_is_macroop": bool(self.dr_inst_is_macroop),
-            "dr_inst_bb_idx": _u8(self.dr_inst_bb_idx),
+            # `_u8(None)` raises; guard before masking (types.py:35).
+            "dr_inst_bb_idx": (
+                None if self.dr_inst_bb_idx is None else _u8(self.dr_inst_bb_idx)
+            ),
             "dr_inst_end_of_bb": bool(self.dr_inst_end_of_bb),
             "dr_inst_static_opcode": _u32(self.dr_inst_static_opcode),
             # BUGFIX: mask must match OpClassWidth=5 (IprAccessOp=16 is 5 bits).
@@ -123,7 +131,8 @@ class DynInstDecodeRename:
             dr_inst_pc=d.get("dr_inst_pc", 0),
             dr_inst_pred_pc=d.get("dr_inst_pred_pc", 0),
             dr_inst_is_macroop=d.get("dr_inst_is_macroop", False),
-            dr_inst_bb_idx=d.get("dr_inst_bb_idx", 0),
+            # I6: an absent index stays `None`; never silently 0.
+            dr_inst_bb_idx=d.get("dr_inst_bb_idx", None),
             dr_inst_end_of_bb=d.get("dr_inst_end_of_bb", False),
             dr_inst_static_opcode=d.get("dr_inst_static_opcode", 0),
             dr_inst_op_class=d.get("dr_inst_op_class", 0),

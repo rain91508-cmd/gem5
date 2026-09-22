@@ -14,6 +14,7 @@ from typing import (
     Any,
     Dict,
     List,
+    Optional,
 )
 
 from ..params import O3Params as P
@@ -41,10 +42,28 @@ class FTQInsertReq:
     ftq_pred_target: int = (
         0  # Predicted target PC (valid only when is_branch=1)
     )
-    ftq_is_branch: bool = False  # Basic block ends with a branch (BTB hit)
+    ftq_is_branch: bool = False  # v2 delta §1.1: this FT ENDS THE BB (>=1
+    # member; an all-not-taken member set still ends it at the window edge).
+    # `is_branch=1` with `branch_taken=0` is legal and common.
     ftq_branch_taken: bool = False  # Branch predicted taken
-    ftq_bb_idx: int = (
-        0  # Basic block index (StorageManager index), BasicBlockIdxWidth=8
+    # --- I6 (plan-set 2026-09-22, Fix 3): `None` = absent ------------------
+    # `0` is a LEGAL allocated row index (BasicBlockIdxWidth=8), so it cannot
+    # stand for "absent".  `None` is the out-of-band guard (same convention as
+    # `bc_commit_bb_idx` in bac_ctrl_ifc.py); it must survive to_dict/from_dict.
+    ftq_bb_idx: Optional[int] = (
+        None  # The BB row idx from predict_ft; shared across the BB's FTs
+    )
+    # --- v2 delta (FTQ_Fetch_Decode_CL_v2_Delta_Spec.md §1.1/§1.4) ---
+    # Copied verbatim from BAC (no derivation, no filtering; BAC A-1).
+    ftq_window_base: int = (
+        0  # align_down(start_pc, FT_SIZE), AddrWidth=64
+    )
+    ftq_slots_valid: int = (
+        0  # 16-bit member bitmap, ABSOLUTE 2B-slot indexing; the BPU row's
+        # `ft_bitmap` verbatim (one member-set representation, no conversion)
+    )
+    ftq_slot_size: int = (
+        0  # 32 bits = 2 bits x 16 slots: field i = 0 (2B) / 1 (4B)
     )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -55,7 +74,13 @@ class FTQInsertReq:
             "ftq_pred_target": _u64(self.ftq_pred_target),
             "ftq_is_branch": bool(self.ftq_is_branch),
             "ftq_branch_taken": bool(self.ftq_branch_taken),
-            "ftq_bb_idx": _u8(self.ftq_bb_idx),
+            # `_u8(None)` raises; guard before masking (types.py:35).
+            "ftq_bb_idx": (
+                None if self.ftq_bb_idx is None else _u8(self.ftq_bb_idx)
+            ),
+            "ftq_window_base": _u64(self.ftq_window_base),
+            "ftq_slots_valid": self.ftq_slots_valid & 0xFFFF,
+            "ftq_slot_size": self.ftq_slot_size & 0xFFFFFFFF,
         }
 
     @classmethod
@@ -67,7 +92,11 @@ class FTQInsertReq:
             ftq_pred_target=d.get("ftq_pred_target", 0),
             ftq_is_branch=d.get("ftq_is_branch", False),
             ftq_branch_taken=d.get("ftq_branch_taken", False),
-            ftq_bb_idx=d.get("ftq_bb_idx", 0),
+            # I6: an absent index stays `None`; never silently 0.
+            ftq_bb_idx=d.get("ftq_bb_idx", None),
+            ftq_window_base=d.get("ftq_window_base", 0),
+            ftq_slots_valid=d.get("ftq_slots_valid", 0),
+            ftq_slot_size=d.get("ftq_slot_size", 0),
         )
 
 
