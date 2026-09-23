@@ -34,12 +34,15 @@ class BPUSquashReq:
         the bulk history squash), then corrects the entry at bb_idx.
       - type=0 (simple): bb_idx = ftq_anchor_idx (oldest FTQ anchor).
         BPU does squash_to(bb_idx) to restore to pre-FTQ state.
-      - type=2 (placeholder): anchor_bb_idx = FTQ-derived anchor for
-        insert_after. No redirect — only allocates placeholder entries.
+    NOTE: the former `type=2` (placeholder) squash is DELETED — only
+    `type=0` (simple/bulk) and `type=1` (corrective) exist
+    (`bpred_unit_v2_cl.py` SQUASH_TYPE_BULK/SQUASH_TYPE_CORRECTIVE).  A
+    BTB-missed conditional allocates NO decode-time row; it shares the lead
+    row and the resolve-time type=1 corrective owns the promotion.
     """
 
     bpu_squash_valid: bool = False  # squash valid
-    bpu_squash_type: int = 0  # 0=simple, 1=corrective, 2=placeholder (2 bits)
+    bpu_squash_type: int = 0  # 0=simple/bulk, 1=corrective (type=2 deleted)
     bpu_squash_bb_idx: int = 0  # For type=0: oldest FTQ anchor. For type=1: mispredicted branch bb_idx
     bpu_squash_tid: int = 0  # thread ID
     bpu_squash_pc: int = (
@@ -50,7 +53,10 @@ class BPUSquashReq:
     )
     bpu_squash_taken: bool = False  # Actual direction (valid only when type=1)
 
-    # --- Type=2 (PlaceholderOnly) fields ---
+    # --- Corrective-squash branch class metadata (LIVE) ---
+    # (Header corrected 2026-09-22: it read "Type=2 (PlaceholderOnly) fields",
+    # but type=2 is deleted.  These four ARE live -- the corrective path feeds
+    # them to the BTB install, `bpred_unit_v2_cl.py` `_do_btb_install`.)
     bpu_squash_branch_type: int = 0  # BranchType enum (3 bits)
     bpu_squash_is_call: bool = False  # Is call instruction
     bpu_squash_is_uncond: bool = False  # Is unconditional branch
@@ -90,10 +96,10 @@ class BPUSquashReq:
 
 @dataclass
 class BPUSquashResp:
-    """BPU squash response — returns allocated bb_idx for type=2 (PlaceholderOnly)."""
+    """BPU squash response — echoes the anchor bb_idx for a corrective squash."""
 
     bpu_squash_resp_valid: bool = False  # Response valid
-    bpu_squash_resp_bb_idx: int = -1  # Allocated placeholder bb_idx
+    bpu_squash_resp_bb_idx: int = -1  # corrective anchor bb_idx (-1 = none)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -109,7 +115,8 @@ class BPUSquashResp:
         )
 
 
-# Backwards-compatible alias for older CL models that still import the
-# historical squash_to request type. The merged BPUSquashReq now carries
-# the oldest_anchor field that subsumes this interface.
+# Alias kept for models that still import the historical squash_to request
+# type.  (The former note here claimed `BPUSquashReq` carries an
+# `oldest_anchor` field that subsumes this interface -- that field does not
+# exist anywhere in the model, and the note was removed 2026-09-22.)
 BPUSquashToReq = BPUSquashReq

@@ -129,8 +129,6 @@ class O3ControlCL(Component):
         # bpred arc (2026-08-16): rob_find for the IEW-squash path to recover
         # the mispredicted branch's bb_idx (bc_bb_idx for the corrective squash).
         s.commit.rob_find //= s.rob.rob_find
-        # ADR 0016 site (c): mark a taken cond's ROB entry end_of_bb.
-        s.commit.rob_set_end_of_bb //= s.rob.rob_set_end_of_bb
 
         # 5. Commit.cmt_rmap_req -> RenameMap.commit_set_req
         s.commit.cmt_rmap_req //= s.rename.rename_map.commit_set_req
@@ -310,7 +308,6 @@ class O3ControlCL(Component):
                 # buffer index (default 0).
                 bus.bc_bb_idx = [0] * nt
                 bus.bc_commit_bb_idx = [None] * nt
-                bus.bc_commit_end_of_bb = [False] * nt
                 bus.bc_rename_block = [False] * nt
                 bus.bc_rename_unblock = [False] * nt
                 bus.bc_rename_squash = [False] * nt
@@ -395,9 +392,6 @@ class O3ControlCL(Component):
                 bus.bc_commit_bb_idx[tid] = s.commit._next_bc_commit_bb_idx[
                     tid
                 ]
-                bus.bc_commit_end_of_bb[tid] = (
-                    s.commit._next_bc_commit_end_of_bb[tid]
-                )
 
                 # Rename-targeted signals
                 bus.bc_rename_squash[tid] = s.commit._next_bc_rename_squash[

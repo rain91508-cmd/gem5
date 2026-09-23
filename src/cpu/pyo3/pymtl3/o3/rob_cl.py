@@ -85,7 +85,6 @@ class ROBEntry:
         "tid",
         "pc",
         "bb_idx",
-        "end_of_bb",
         "inst_size",
         "is_squashed",
         "squash_seq",
@@ -139,8 +138,8 @@ class ROBEntry:
         self.rob_idx = 0
         self.tid = 0
         self.pc = 0
-        self.bb_idx = 0
-        self.end_of_bb = False
+        # I6: `None` = this entry carries no known BB row (was `0`).
+        self.bb_idx = None
         self.inst_size = 4
         self.is_squashed = False
         # squash_seq: seqnum of the squash that marked this entry is_squashed.
@@ -563,7 +562,6 @@ class ROBCL(Component):
         s._pending_squash_req = None
         s._pending_clear_can_commit_req = None
         s._pending_wb_update = None
-        s._pending_set_end_of_bb = None
         # R19/R15 (fv-strict): the Phase-3 free walk runs inside a CalleeIfcCL
         # method (_rob_squash_walk_method), which may only write pending_*.
         # Its one persistent-state effect — stamping an entry's `reclaimed`
@@ -988,25 +986,6 @@ class ROBCL(Component):
         s.rob_wb_update = CalleeIfcCL(
             method=_rob_wb_update_method,
             rdy=lambda: s._pending_wb_update is None,
-            Type=None,
-        )
-
-        # rob_set_end_of_bb — ADR 0016 site (c): buffered write of a ROB
-        # entry's end_of_bb bit. Uses the same buffered-request +
-        # @update_ff mutation pattern as rob_wb_update, but is scoped to
-        # only the end_of_bb flag (no can_commit/result side effects).
-        # A taken BTB-missed cond marks itself block-end here.
-        # P1 (plan-set 2026-09-05): keyed by (tid, rob_idx) — the ROB slot
-        # index assigned at insert — instead of by seqnum.
-        def _rob_set_end_of_bb_method(tid, rob_idx):
-            s._pending_set_end_of_bb = (tid, rob_idx, True)
-
-        def _rob_set_end_of_bb_rdy():
-            return s._pending_set_end_of_bb is None
-
-        s.rob_set_end_of_bb = CalleeIfcCL(
-            method=_rob_set_end_of_bb_method,
-            rdy=_rob_set_end_of_bb_rdy,
             Type=None,
         )
 
@@ -1812,9 +1791,8 @@ class ROBCL(Component):
                 s._pending_free_walk = None
                 s._pending_ckpt_save_req = None
                 s._pending_ckpt_restore_req = None
-                # R17: pending_set_end_of_bb and the reclaim buffer must be
-                # reset to their construct initial values too.
-                s._pending_set_end_of_bb = None
+                # R17: the reclaim buffer must be reset to its construct
+                # initial value too.
                 s._pending_reclaim_entries = [None] * (2 * s._cfg_squash_width)
                 s._pending_reclaim_count = 0
                 # ANALYZER-DIAG (env-gated, DF_TRACE_P175) cycle counters (R17).
@@ -2289,31 +2267,6 @@ class ROBCL(Component):
                                     break
                 s._pending_wb_update = None
 
-            # ADR 0016 site (c): apply a buffered end_of_bb write.
-            # Marks a taken BTB-missed cond as its block's terminal so the
-            # commit-walk free can gate off it (monotonic OR-accumulated).
-            # P1: keyed by (tid, rob_idx) instead of by seqnum.
-            if s._pending_set_end_of_bb is not None:
-                seg = s._pending_set_end_of_bb
-                s._pending_set_end_of_bb = None
-                set_tid = seg[0]
-                set_idx = seg[1]
-                set_val = seg[2]
-                if set_tid < s._cfg_max_threads:
-                    cnt = s._state_count[set_tid]
-                    for j in range(s._cfg_rob_size):
-                        if j >= cnt:
-                            break
-                        max_e = s._state_max_entries[set_tid]
-                        lp = s._state_head_ptr[set_tid] + j
-                        if max_e > 0:
-                            lp = lp % max_e
-                        phys_idx = s._phys_index(set_tid, lp)
-                        entry = s._state_rob_entries[phys_idx]
-                        if entry.rob_idx == set_idx:
-                            entry.end_of_bb = set_val
-                            break
-
             # 6. Process insert (spec Section 3.1, ADR 0005: allocated_new)
             if s._pending_insert_req is not None:
                 ireq = s._pending_insert_req
@@ -2670,7 +2623,6 @@ class ROBCL(Component):
         head_inst.robhi_tid = entry.tid
         head_inst.robhi_pc = entry.pc
         head_inst.robhi_bb_idx = entry.bb_idx
-        head_inst.robhi_end_of_bb = entry.end_of_bb
         head_inst.robhi_inst_size = entry.inst_size
         head_inst.robhi_can_commit = entry.can_commit
         if entry.is_squashed:
@@ -2732,10 +2684,10 @@ class ROBCL(Component):
         entry.seqnum = inst.get("ri_inst_seqnum", inst.get("seqnum", 0))
         entry.tid = inst.get("ri_inst_tid", inst.get("tid", 0))
         entry.pc = inst.get("ri_inst_pc", inst.get("pc", 0))
-        entry.bb_idx = inst.get("ri_inst_bb_idx", inst.get("bb_idx", 0))
-        entry.end_of_bb = inst.get(
-            "ri_inst_end_of_bb", inst.get("end_of_bb", False)
-        )
+        # I6 (plan-set 2026-09-22, Fix 3): `None`-preserving.  The old `0`
+        # fallback stamped an unstamped instruction with the identity of
+        # whatever BB row 0 happened to be (the req-4 defect).
+        entry.bb_idx = inst.get("ri_inst_bb_idx", inst.get("bb_idx", None))
         entry.inst_size = inst.get("ri_inst_size", inst.get("inst_size", 4))
         entry.num_dests = inst.get(
             "ri_inst_num_dests", inst.get("num_dests", 0)

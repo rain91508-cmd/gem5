@@ -865,3 +865,95 @@ assertions green.
 
 **See** `sa-vand-fixg.py` (the fix), `sa-vand-welog-probe.py` (the diagnostic),
 `sa-vand-refetch-probe.py` (`pw`/`pa`/`eff`/`eqeff` fields); Trap #27 is the same-day companion.
+
+## Trap #30 — A model-tree copy is NOT honored by the block-test conftests (and a run can look green against the wrong tree)
+
+**Symptom.** You set `PYO3_PYMTL3_COPY` to your isolated copy, run pytest from a block-test
+directory, and get results that are inexplicably identical to canonical — including for a fix you
+just made. Or: your fix appears to do nothing, because nothing you changed was ever loaded.
+
+**Cause.** `PYO3_PYMTL3_COPY` is honored by the **pyo3 tools** (`tools/run_o3_trace.py`,
+`sched_bisect/pyo3_run_one.py`, `diag/commit_log.py`), which read the variable and prepend the copy
+to `sys.path`. The **block-test conftests do not read it at all.** Each `o3-block-tests/<Block>/conftest.py`
+resolves the model tree from *its own file location*:
+
+```python
+_o3_dir = os.path.join(os.path.dirname(__file__), "..", "..")   # -> <pyo3>/pymtl3
+```
+
+So `pytest` run from `pymtl3/o3-block-tests/Testbench` loads **`<pyo3>/pymtl3`** — canonical —
+regardless of the environment variable.
+
+**Measured (2026-09-22, req-4 row-release campaign).** With
+`PYO3_PYMTL3_COPY=<pyo3>/sa-btbend-pymtl3`:
+
+```
+conftest _o3_dir   = /home/chenpeng/gem5/src/cpu/pyo3/pymtl3      -> CANONICAL
+import o3.bpred_unit_v2_cl -> .../pyo3/pymtl3/o3/bpred_unit_v2_cl.py   (is copy? False)
+```
+
+`grep -rn PYO3_PYMTL3_COPY pymtl3/o3-block-tests/*/conftest.py` returns **nothing** — no test
+conftest honors the variable.
+
+**Rules.**
+1. **Verify the loaded path, never the environment.** Print the module's `__file__`
+   (`import o3.bpred_unit_v2_cl as m; print(m.__file__)`) — before trusting any test result run
+   against a copy. `run_o3_trace.py`'s `[pymtl3] using COPY :` line is a *tool* guarantee, not a
+   *test* guarantee.
+2. **To test a copy, run pytest from inside the copy** (`<copy>/o3-block-tests/<Block>`), where the
+   conftest's relative resolution lands on the copy's own `o3/`. Never from canonical's test tree.
+3. This is the same class as **Trap #25** (a probe can change behaviour on a different tree) and the
+   fourth probe/tree-binding instance of that campaign: binding a probe to the wrong port produced a
+   confident wrong number three times, and this variant produced a confident *canonical* number while
+   a copy was believed under test.
+
+**See** `pymtl3/o3-block-tests/Testbench/conftest.py:19-25`; `tools/run_o3_trace.py:56-59`.
+
+## Trap #31 — Pairing by PC compares ACROSS dynamic instances; and a `CalleeIfcCL` binds nothing
+
+**Symptom.** You observe `X` at one hop and `Y` at another for "the same
+instruction" and conclude a value was lost in propagation. The probe records
+nothing at all, or records fewer events than the design clearly produces, and you
+conclude the path is dormant.
+
+**Two failures, both hit in one dispatch (2026-09-22, req-4 attribution campaign):**
+
+**1. PC pairing compares different dynamic instructions.** A finding claimed
+instruction `0x800000d0` commits with `bb_idx = 0` while its fetch attribution is
+`1` — a "propagation loss". Both values were real, but they belonged to **two
+different dynamic instructions at the same PC**:
+
+- seq **205** — fetched from FT `[0x800000d0,0x800000e0)`, `bb_idx = 0`, **commits**.
+- seq **41** — fetched from FT `[0x800000c0,0x800000e0)` (an FT that *spans* the
+  branch), `bb_idx = 1`, **squashed at cycle 89, never commits**.
+
+Joined by PC they look like one instruction disagreeing with itself. Joined by
+**seqnum** (dynamic instance) they are two instructions, each internally
+consistent — and a full sweep showed `fd_inst_bb_idx == rob.bb_idx ==
+ftq_bb_idx` **473/473, 0 mismatches**.
+
+**Rule:** pair hop-to-hop observations by **dynamic instance (seqnum)**, never by
+PC. A PC that is re-fetched after a squash (or in a loop) yields multiple
+instances with legitimately different BB attributions. Repeating `bb_idx` per PC
+over time is **correct slot reuse**, not a defect.
+
+**2. A `CalleeIfcCL` is the block's INPUT — hooking it records nothing.** Three
+bindings failed in a row before one worked:
+
+| attempted hook | why nothing was recorded |
+|---|---|
+| `fetch.fetch_to_decode` | it is the **CallerIfcCL**, but the callee body is invoked elsewhere; wrapper not on the call path |
+| `decode.fetch_from` | **CalleeIfcCL** — Decode's input; the caller does not dispatch through the wrapper |
+| `bac.tick_req_ifc` | **CalleeIfcCL** — BAC's input; checking `ftq_insert_valid` on it finds no such field |
+| **`bac.ftq_insert`** | **CallerIfcCL — WORKS** (995 FT inserts recorded) |
+
+**Rule:** to observe what block A sends, hook A's **`CallerIfcCL`** (the egress).
+Hooking the peer's `CalleeIfcCL` (the ingress) does not intercept the call.
+Verify a probe is live by asserting it records a non-zero count *before*
+interpreting any zero.
+
+**See** the F-63 refutation in `docs/reviews/review_2026-09-19-adr47-v2-bac-bpu-specs.md` §11;
+Trap #30 and Trap #25 are the same campaign's tree-binding variants. **Sixth
+binding-class instance in this campaign** — the pattern that keeps recurring is
+"a confident conclusion drawn from a probe that was not measuring what its author
+believed".

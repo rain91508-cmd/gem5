@@ -1,6 +1,8 @@
 # ADR 0020: FT-Structured BTB Access — Window Requests and Whole-FT Prediction
 
-**Status: Proposed (2026-09-06)**
+**Status: Superseded by ADR-0047 (2026-09-19).** Originally Proposed
+(2026-09-06). Window storage, FT access and whole-FT prediction interfaces
+survive inside ADR-0047, re-anchored onto the landed ADR-0023/0042 conventions.
 
 ## Context
 

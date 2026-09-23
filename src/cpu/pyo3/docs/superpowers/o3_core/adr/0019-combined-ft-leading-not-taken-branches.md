@@ -1,6 +1,9 @@
 # ADR 0019: Combined Fetch Targets — Leading Predicted-Not-Taken Branches
 
-**Status: Proposed (2026-09-05)**
+**Status: Superseded by ADR-0047 (2026-09-19).** Originally Proposed
+(2026-09-05). Superseded because the landed 0022/0023/0042/0043/0044/0046
+stack re-anchored the row-payload, GHR-advance, FTQ-attach and commit-walk
+conventions this ADR assumed; formation semantics survive inside ADR-0047.
 
 ## Context
 

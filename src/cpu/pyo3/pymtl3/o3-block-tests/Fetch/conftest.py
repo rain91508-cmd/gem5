@@ -135,10 +135,10 @@ def make_per_thread_fetch(**kwargs):
 
 
 def make_ftq_head_entry(**kwargs):
-    """Create an FtqHeadEntry with default values."""
-    from o3.interfaces.ftq_fetch_ifc import FtqHeadEntry
+    """Create an FTQHeadEntry with default values."""
+    from o3.interfaces.ftq_read_head_ifc import FTQHeadEntry
 
-    return FtqHeadEntry(**kwargs)
+    return FTQHeadEntry(**kwargs)
 
 
 def make_backward_ctrl_bus(**kwargs):

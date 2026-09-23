@@ -368,8 +368,8 @@ class StorageManagerCL(Component):
 
             bpred arc 2026-08-16 (_skip_insert_reserved): the commit
             processes allocs (Step 1) BEFORE inserts (Step 2), but the callee
-            reservation order can interleave them (a type=2 placeholder's
-            insert_after may run before a predict's alloc in the same cycle).
+            reservation order can interleave them (a squash's insert/push may
+            run before a predict's alloc in the same cycle).
             When that happens, the alloc reserves an entry PAST the
             insert-reserved head entry, and the commit's free-head assert
             fails.  The commit skips insert-reserved entries so each popped
@@ -662,11 +662,11 @@ class StorageManagerCL(Component):
 
                     # Tolerant anchor: if the anchor is INVALID, the thread
                     # list is empty, OR the anchor is not reachable in the
-                    # thread list (e.g. it is a free-list entry from a
-                    # placeholder whose FTQ anchor was stale), insert at the
-                    # head.  bpred arc 2026-08-16: a btb_miss branch in a
-                    # non-branch FT has an FTQ anchor (0) that may not be in
-                    # the hist_buf list yet.
+                    # thread list (e.g. a stale anchor naming an already-freed
+                    # row), insert at the head.  On v2 the caller's anchor is
+                    # always `BPU.cur_bb_idx` (a real allocated row), so this
+                    # is a defensive path; the former note here cited a
+                    # btb_miss/placeholder FTQ anchor that no longer exists.
                     _anchor_ok = False
                     if (
                         anchor_idx != s.INVALID
@@ -730,9 +730,9 @@ class StorageManagerCL(Component):
                     # Tolerant squash_to: an anchor that is in the valid
                     # index range but no longer reachable (already released /
                     # committed, or the list was squashed past it) is a no-op —
-                    # there is nothing younger to free.  bpred arc 2026-08-16:
-                    # the decode/commit squash paths can target a stale bb_idx
-                    # (e.g. a btb_miss branch's placeholder that was freed).
+                    # there is nothing younger to free.  The decode/commit
+                    # squash paths can target a stale bb_idx (e.g. a branch
+                    # whose row was already freed).
                     # An OUT-OF-RANGE anchor (>= depth) keeps the assertion
                     # (the StorageManager block test
                     # test_squash_to_invalid_anchor_asserts expects

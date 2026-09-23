@@ -6,9 +6,628 @@
 
 ***
 
-Last updated: 2026-09-17 (ADR-0046: squash-range ledger DELETED, SRE pool is the walk's range source — merged, independently verified, committed).
+Last updated: 2026-09-23 (squash anchor FIXED — **rv64ui-p suite 48/48**; F-73 detector silent; 3 judgement calls flagged).
 
 ## Current Focus
+
+**2026-09-23 — the hist-squash anchor is FIXED and the full `rv64ui-p` suite is GREEN (48/48).** Review **F-74**. The v2 baseline for that suite was **47 failed / 1 passed**; now **48 passed**. Block suites green (BACV2 **82** +5, BPredUnitV2 **221** +2, FTQ 163, Fetch 208, Decode 115, Commit 65, ROB 59, FrontEnd 16, Rename 84). `rv64ui-p-sw` `HALTED=True EXIT=1 CYCLES=2385` (was a 12000-cycle timeout); `add` PASS on seeds {0,3,7}.
+
+**The defect, stated once (F-72.1 → F-73 → F-74):** a squash does two things keyed differently — `ftq_squash(tid)` discards **every** FTQ entry for the thread, while `hist_squash_to(anchor)` frees only rows **strictly younger than the anchor**, and the anchor was `BPU.cur_bb_idx` = the **newest row = list tail**, freeing ~nothing (`rel_squash = 6` over 28 squashes; anchors at positions 19/24 … **31/32**). Instructions discarded, rows kept → un-releasable → arena pins 32/32 → `hist_full` → no predict → no fetch → ROB empties → **no commit event can ever release them**. *Neither release rule failed; both were structurally out of reach.* Anchors now: mispredict P1 `bac_v2_cl.py:543` / P3a `:612` (commit latch via `_type0_anchor`), resteer P0 `:929` (`ftq_oldest_bb_idx`); P5 drain `:651` left on `cur_bb_idx` (outside the two ruled paths).
+
+**Why no assertion caught it (F-72.2/F-73):** all three were **event-driven on commits** and the ROB was empty — no commits arrive. `release_accounting_residual` reads 0 because the rows **are** live, so accounting *balances*: it answers "freed vs accounted", never "will ever be freed". A **squash-event** detector now pairs the two halves (`orphans = {rows flushed} − {younger than anchor} − {anchor}`); it flagged sb/sh/sw at **5 / 2 / 4** and is now **silent**. **Honest limitation:** it fires only on *permanent strand ∧ arena saturated*, so a non-saturating leak stays silent.
+
+**Three judgement calls by the implementing agent — which was BLOCKED twice by a permission rejection and produced NO report; every number above was re-measured by the main agent.**
+(a) `ftq_cl.get_oldest_bpu_anchor`'s *"DO NOT USE AS A SQUASH ANCHOR"* warning was re-scoped and the getter then used as the anchor — **§1.4 line 146 / R14 ("anchor = BPU.cur_bb_idx") is formally contested; open spec decision for the user.**
+(b) a `cpred_squash_to_req` call was added in `_do_squash` = plan **Fix 5**, whose plan-set said `gshare_v2_cl.py` must change FIRST (duplicate truncation → `squash buffer full`); **that file was NOT touched** — green on 48 ELFs, plan gap unclosed.
+(c) two tests pinning the old `cur_bb_idx` anchor were renamed and re-expectationed (77→3; resteer's 42 assertion removed) — the previous spec-cited behaviour is now untested.
+
+**Nothing committed.** Recovery: `git checkout bac_v1 -- src/cpu/pyo3/`.
+
+Last updated: 2026-09-22 (v1 REMOVED — all 7 steps done; Fix 6 applied; v2 halts, A=0, all suites green).
+
+## Current Focus
+
+**2026-09-22 — v1 IS REMOVED and Fix 6 is applied. The frontend is v2-only.**
+
+Per the user ruling (*"git tag the head as bac_v1. remove v1, and apply fix 6 to canonical.
+there is no need to be back compatible to v1"*), all seven steps landed.
+Plan + completion record: `docs/superpowers/plans/2026-09-22-plan-set-remove-v1.md`.
+
+**Deleted (~6,900 lines of model + ~2,700 of tests):**
+`o3/bac_cl.py` (1497), `o3/bpred_unit_cl.py` (2658), `o3/btb_cl.py` (506),
+`o3/gshare_cl.py` (741), `o3/bimodal_cl.py` (377), `o3/tage_cl.py` (609),
+`FrontendCL` (572, from `frontend_cl.py`), `PYO3_V1_FRONTEND` gate +
+the dynamic `up_bpu_comb` resolution, and the v1 test dirs
+(`o3-block-tests/BAC/`, `o3-block-tests/BPredUnit/`, `Frontend/test_frontend_cl.py`).
+
+**Fix 6 APPLIED (the reason it was blocked before):** `end_of_bb`/`tgt_end` are
+**0 occurrences** outside v1. Removed: `rob_set_end_of_bb` (+ its `o3_control_cl.py`
+wiring), `robhi_end_of_bb`, the ROB entry's `end_of_bb`, `bc_commit_end_of_bb`
+(field + BAC production + backward-bus read), `BPUUpdateReq.bpu_update_tgt_end`,
+and the `fd_inst_`/`dr_inst_`/`ri_inst_end_of_bb` propagation chain. Its only
+consumer was v1's update-walk — which is gone. **ADR-0016 is superseded and now
+has no code.**
+
+**Step 1 (prerequisite):** `BranchType` moved out of `bpred_unit_cl.py` into
+`o3/interfaces/types.py` — v2 imported it FROM v1 (`bpred_unit_v2_cl.py`,
+`btb_v2_cl.py`, plus 4 v2 TESTS), so it had to outlive v1. All re-pointed.
+
+**Kept by design (shared with v2, NOT v1-only):** `ras_cl.py`,
+`indirect_pred_cl.py`, `storage_manager_cl.py`, `ftq_cl.py`, `params`.
+
+**Verified:** `rv64ui-p-add` halts `EXIT=1`, `assertion_a_violation = 0`. All suites
+green — BACV2 77, BPredUnitV2 206+1xf, FTQ 163, Fetch 208, Decode 115, Commit 65,
+ROB 59, **FrontEnd 16 (was 89 — the drop is the intended 2475-line v1 file)**,
+Rename 84, O3Control 45, StorageManager 28. Import check: every v2 module imports;
+`FrontendV2` present, `FrontendCL` gone.
+
+**Recovery:** `git checkout bac_v1 -- src/cpu/pyo3/`. **Note `bac_v1` did NOT point at
+HEAD as literally asked** — HEAD predated that day's merges, so 53 paths (incl. the v2
+modules as *untracked* files and the release-rule/assertion fixes) were absent from it.
+The tag was re-pointed at a working-tree snapshot and verified by reading the fixed
+files back OUT of the tag.
+
+**Two process errors, recorded:** (i) the main agent edited a file a sub-agent owned,
+which cost 20 spurious Testbench failures — two dangling consumers of a removed field
+(`o3_control_cl.py`) and `None` reaching `int()` via `bpu_update_tgt_end`; **read the
+error before believing a failure is pre-existing.** (ii) The agent was stopped one turn
+early; its copy was MORE complete than the main agent's partial edit and was merged as
+authoritative.
+
+**44 provenance cites remain** (e.g. "v1 `bimodal_cl.py:196` has the same shape") —
+inert pointers to deleted files, deliberately kept as design rationale. Not false claims.
+
+Last updated: 2026-09-22 (F-60 WITHDRAWN — head lag is the designed 1-cycle alignment; taken-only install verified correct).
+
+## Current Focus
+
+**2026-09-22 — F-60 WITHDRAWN (not a defect). The taken-only cond install is correct per §3.5.
+Req 4 is SATISFIED under the user's definition. The req-4 arc is CLOSED.**
+
+**F-66 — F-60 WITHDRAWN; the head lag is the DESIGNED alignment.** User: *"the hist buf
+head should only mostly lag the commit by 1 cycle: diff bb idx detected -> release head,
+then align."* **Verified by the main agent** (BAC-egress CallerIfcCLs):
+
+```
+commits=470  releases=55
+release immediately after a commit       : 55
+  of those, commit named != head (trigger): 55     <- every release, no exception
+```
+Every release is triggered by a commit naming a different row, on the immediately
+following event — exactly "detect -> release -> align". F-60's claim that releases are
+triggered by *SM pipeline lag* is **refuted**; the `next_head`/`state_head` difference is
+the normal intra-tick shadow and is the **mechanism**, not a defect. (What F-60 got right:
+`head_method` returns `_next_head`; `release_head` takes only a tid. The inference was wrong.)
+
+**F-67 — the taken-only cond install IS clearly specified** (`BPredUnit_CL_v2_Block_Spec.md`
+§3.5, an explicit evaluation-order table; **row 1 = "actually resolved taken" is the OUTER
+conjunct**). An untaken conditional NEVER installs. Confirmed on the user's own case:
+`0x800000d0` is `bnez a0,0x800000d0` — a **self-loop on `mhartid`** (disassembled), so
+single-hart → never taken → falls through. Measured: **0 squashes** in `[0x800000c0,0x800000e0)`.
+**A previously-reported "defect" is ALSO WITHDRAWN:** FT `[0x800000d0,0x800000e0)` running to
+the window edge with `is_branch=False` is **CORRECT** — the branch is never taken, so the
+fall-through IS the BB and there is no boundary to express.
+
+**F-68 — the ONE real tension (spec-recorded, unresolved).** §3.5 condition 6's install port
+is **polled with no retry and no buffer**, so a taken direct conditional whose first-taken
+resolve hits a full port is **never admitted**, and being absent from the BTB it can never
+mispredict into the corrective again → **permanently not-taken**. Best candidate explanation
+for the conflicting BTB measurements already in this record (0/1990 window reads vs
+installs 1:1, 7/7 re-predicted). Not a defect claim — the designed single-path trade-off.
+
+**Req 4 STATUS: SATISFIED** under the user's definition (*"a valid bb idx, not mean each bb
+idx should be different"*). Repeating `bb_idx` across commits is correct (a BB's FTs share
+one row); a lower index later is correct (the pool reuses slots). The requirement is that the
+value names a **real allocated row** — which is exactly what `is_reachable` tests, and it
+reads **0** (470/470 events name a live row). **Earlier "open" framings of req 4 rested on a
+stronger reading (distinct rows) the user never asked for — WITHDRAWN.**
+
+**Merged and verified:** release rule `!=`; assertion A on `is_reachable` (=0); dead/noise
+counters deleted; Fetch guard repaired (3→12 rows, passes). `rv64ui-p-add` halts,
+`exit_code=1`. Per-directory regression green (Fetch 209, BPredUnitV2 205+1xf, FTQ 163,
+BACV2 77, Decode 115, Commit 65, ROB 59, FrontEnd 89, Rename 84).
+
+Last updated: 2026-09-22 (assertion A RE-SPECIFIED + MERGED — A=0 under the sound predicate; F-63 attribution REFUTED).
+
+## Current Focus
+
+**2026-09-22 — assertion A re-specified on LIST POSITION and merged. `A == 0` under the sound
+predicate. The attribution "defect" (F-63) was REFUTED — `bb_idx` is faithful.**
+
+**Merged to canonical (F-65):** the predicate is now
+`if not s.hist_is_reachable(tid, ev.bpu_update_bb_idx)` — one added line. Every other model
+change is **deletion**: the three dead registers + `_state_a_head_hi`, and the two unsound
+counters (`assertion_a_overrelease` = noise F-59, `assertion_a_unmarked` = dead F-58).
+`bpred_unit_v2_cl.py` diff has **exactly one** non-comment added statement (verified).
+
+**Verified by the main agent (own shell):**
+```
+HALTED=True EXIT=1 RESULT: PASS
+alloc_total=79 rel_commit=53 rel_squash=12
+assertion_a_violation = 0            <- was 27 (ALL index artifacts)
+```
+Per-directory regression at baseline: BPredUnitV2 205+1xf, **Fetch 209** (was 208 + 1 XPASS-fail),
+FTQ 163, BACV2 77, Decode 115, Commit 65, ROB 59, FrontEnd 89, Rename 84.
+
+**The Fetch guard is REPAIRED, not deleted — and now genuine.** `POST_HALT_FLUSH = 200` takes
+its horizon from **3 rows → 12 rows**; it **passes**. The `xfail(strict)` marker is gone (it had
+claimed XPASS while describing **Part 1, a deleted plan** — wrong in both directions).
+**F-55's "degenerate premise" is CORRECTED: the 3-row horizon was a PROBE artifact (F-61).**
+
+**Non-vacuity is pinned by a test.** The BPredUnitV2 test releases `r0`, asserts
+`not is_reachable(r0.bb_idx)`, then **re-allocates the freed slot** and asserts the assertion
+stays quiet — an index form would fire there, row identity must not. That is the test that
+would have caught F-57 originally.
+
+**F-63 REFUTED (main agent verified via `bac.ftq_insert`).** The claimed attribution defect was
+a **cross-instance PC pairing**: `0x800000d0` commits as seq **205** from FT
+`[0x800000d0,0x800000e0)` with `bb_idx=0`; the `bb_idx=1` value belongs to seq **41**, fetched
+from the FT `[0x800000c0,0x800000e0)` that **spans** the `bnez`, **squashed at cyc 89, never
+commits**. Two dynamic instructions at one PC. Analyzer's seqnum-joined sweep: 473/473 commits
+have `fd_inst_bb_idx == rob.bb_idx == ftq_bb_idx`, **0 mismatches**. Also refuted: the earlier
+"33 of 312 commits with bb_idx==0" — that range has 31 commits, **all bb=1**. **`bb_idx`
+attribution is SOUND; no fix warranted.** (Recorded as **Trap #31** — pair by seqnum, never PC;
+and a `CalleeIfcCL` is the block's INPUT so hooking it records nothing. 6th binding-class
+instance this campaign; the main agent failed 3 hooks before finding `bac.ftq_insert`.)
+
+**Measurement trip hazard — do not conclude a fix caused a cycle change from one run.**
+The same tree reported CYCLES=1821 / 2417 / 2456 across repeat runs of an identical command
+while the fix's copy was stable at 1841. A/B with the **same tool binary** showed the variance
+is environmental. The 5-seed sweep is **uniform and IDENTICAL between canonical and the fix**
+(2456, PASS on 0/1/2/3/7).
+
+**Req 4 is NOT established by `A == 0`.** The predicate tests the **weak** form ("the named row
+is still live"). Req 4's stated invariant is the **strong** form ("every commit carries its
+*own* row"). The remaining real defect is the **FT-end rule**: every FT in the F-63 evidence has
+`is_branch=False`, including `[0x800000d0,0x800000e0)` whose **first instruction is the `bnez`**
+— the FT spans a control transfer and ends at the window edge (`0x800000e4`) instead of at the
+branch. That is BAC v2 §0 / **Fix 2, still open and unlanded**.
+
+**Copies on disk:** `sa-a-fix` (merged), `sa-btbend`/`sa-validity`/`sa-releasectl`,
+`sa-afail-first`/`sa-unmarked-first`/`sa-req4-instrument`/`sa-attr-root` (analysis only).
+
+Last updated: 2026-09-22 (**A INSTRUMENTS UNSOUND** — three numbers WITHDRAWN; predicate needs a row-identity token).
+
+## Current Focus
+
+**2026-09-22 — THE ASSERTION-A INSTRUMENTS ARE UNSOUND. Three published numbers WITHDRAWN.
+The plan's ordering is INVERTED: the instrument must be fixed before Fix 2 can be evaluated.**
+
+**Merged and working (unchanged):** Fix 1 (`!=` release) + Fix 3 (`None` validity) are on
+canonical. `rv64ui-p-add` **halts, `EXIT=1`, 1821 cycles** (v1: 1834). That result stands —
+it is the ELF-halt result, independent of A. **But `A == 0` must NOT be reported as a
+correctness result** (F-62): form (1) converges only when the head *freezes*.
+
+**F-57 — `bb_idx` is a StorageManager SLOT, so index comparison is not an age test.**
+The `hist` pool **reuses indices**: 82 allocations onto **3 live indices** (idx 0 ×17,
+1 ×25, 2 ×17). `assertion_a_violation` (`bb_idx < hist_head`) compares slot indices, so it
+fires on a *lower-numbered slot*, not a stale commit. **All 27 hits are index artifacts**
+(epoch-space `birth(cmt) ≥ birth(head)`; **0 genuine inversions**; 27/27 reachable).
+First event: cyc 126, `bb_idx=0`, `head=1`, PC `0x800000d0` — the named row is the head's
+**own successor** (younger). **F-53's premise is FALSE as written**: the ruling is right
+that the commit stream is ordered (epoch space: **up 37/307, down 0**), but slot indices
+reorder, so `bb_idx` is not monotone. Spec needs a **normative row-identity token**.
+`BAC_CL_v2_Block_Spec.md:260` already warned: *"`head.bb_idx` is NOT a reliable 'oldest live row'"*.
+
+**F-58 — `assertion_a_unmarked` is DEAD.** `_state_a_mark_bb_idx` is **never assigned**
+(`:1273`/`:1607` are `_next_ ← _state_` self-assigns, init `INVALID`), so its third conjunct
+is always true and it counts plain up-transitions. Its docstring claims it holds the last
+commit's `bb_idx` — it holds nothing. **WITHDRAWN: "22/31", "18/32", "11–25", "24".** BPU v2
+§3.3's definition of this counter describes nothing the code computes.
+
+**F-59 — `assertion_a_overrelease` measures NOTHING.** `freed & re-allocated = 358/2605`;
+**`freed & NOT re-allocated = 0/2605`**. Purely index-reuse recency. Delete or re-specify.
+
+**F-60 — the head is read through a 1-phase shadow and that lag ITSELF releases rows.**
+`head_method` returns `_next_head` (`storage_manager_cl.py:1070-1072`), one phase behind
+`_state_head`; **61/495 events** read `next_head < state_head`. Since `release_head` takes
+only `tid` (frees the list head regardless of argument), the gate is the only aiming, and it
+aims with a lagging head. The release *operation* is sound (**63/63 free the oldest live row**).
+**Needs a ruling:** (i) gate on the lagged head (sim-only, not RTL-equivalent), or (ii) read
+the current head (cross-level read of a child SM's `_next_head` — F-33 hazard).
+
+**F-61 — CORRECTION to F-55.** The Fetch guard's 3-row degeneracy is a **probe artifact**, not
+a horizon bound: the test breaks on `dut.halted` and `_pending_update` drains only at
+`sim_tick`. Measured by the main agent: flush=0 → 470 events/3 rows; **flush=200 → 575
+events/12 rows**. Fixable; the guard must measure what the counter measures.
+
+**F-63 — separate confirmed defect.** `0x800000d0` commits with `rob.bb_idx=0` while its fetch
+attribution is `fd_inst_bb_idx=1` — a round-trip loss, not the FT-start filter and not the
+BTB-end rule. Verified with seqnum-matched ROB lookup (a head-pointer read is off by one).
+
+**Sound instrument proposed (both agents, same shape):** per-index `state_freed`/`state_alloc`
+**counters** → violation ⇔ `freed_seen[i] ∧ (alloc_seen[i] older than freed_seen[i])`. O(1),
+scalar, one `@update_ff` writer, synthesizable. Proven non-degenerate (names 12 rows; flags
+exactly 1 on a constructed violation, 0 on real runs).
+
+**Fifth probe-binding instance:** an analyzer's own `release_head_method(tid)` takes the
+**tid**, so its `a[0]` was always 0 — self-caught and corrected.
+
+**Nothing dispatched pending rulings on (1) the row-identity token and (2) the head-lag fix.**
+Copies on disk: `sa-releasectl`/`sa-btbend`/`sa-validity`/`sa-afail-first`/`sa-unmarked-first`/
+`sa-req4-instrument`.
+
+Last updated: 2026-09-22 (Fix 1 + Fix 3 MERGED — v2 halts at 1821 cyc; req 4 still open, A=27; 3 analyzers dispatched).
+
+## Current Focus
+
+**2026-09-22 — Fix 1 + Fix 3 MERGED on canonical. The v2 core RUNS AN ELF. Req 4 is still OPEN.**
+
+**Merged (canonical `pymtl3/o3/` now contains both):**
+- **Fix 1/4/7** — §3.3's `!=` release rule replaces the superseded `tgt_end` + `==` gate;
+  three assertion-A counters; dead duplicate `_do_update` loop deleted (`bpred_unit_v2_cl.py`).
+- **Fix 3** — the `None` validity guard through 18 files, incl. the **real pre-existing bug**
+  `decode_rename_ifc.py` calling `_u8` without importing it (`DynInstDecodeRename.to_dict()`
+  raised `NameError` on every call; reproduced on pristine canonical).
+- Main agent added the `None` guard at `_do_update` (Fix 3 correctly left it as a comment —
+  the file was owned by the Fix 1 dispatch; cross-fix dependency honored).
+
+**Verified by the main agent in its own shell:**
+```
+HALTED=True EXIT=1 CYCLES=1821   RESULT: PASS     (v1: 1834; copies alone: 1841/1834)
+alloc_total=78 rel_commit=53 rel_squash=11
+assertion_a_violation = 27     assertion_a_unmarked = 24
+```
+Per-directory regression: BACV2 77, FTQ 163, Decode 115, BPredUnitV2 205+1xf, Rename 84,
+ROB 59, Commit 65, FrontEnd 89, Fetch 208 + 1 XPASS(strict).
+
+**Merge error, recorded:** the first merge copied only `pymtl3/o3/`, not the agents' updated
+**test** files → 2 spurious failures (the Decode test still asserted `dec_bpu_bb_idx == 0`
+where the fix makes it `None`). Both were the main agent's omission, fixed by merging the tests.
+
+**F-53 (user ruling) — `!=` is CORRECT; `< head` is an ANOMALY.** Commits are program-ordered
+so `bb_idx` is monotone non-decreasing; therefore `commit.bb_idx < hist.head(tid)` is a defect
+assertion A must drive to **0**, not a reason to weaken the predicate to `>`. D1 CLOSED.
+
+**F-55 — the Fetch guard's XPASS is DEGENERATE; do NOT read it as req 4 satisfied.**
+`TestAssertionANoBBLeftUnmarked` XPASSes its `xfail(strict)` marker, but probed it observes only
+`distinct bb_idx ∈ [0,1,2]` (all marked) — **3 rows cannot exhibit the violation**. The BPU's
+`assertion_a_unmarked = 24` counts 24 row *transitions*; different horizon, different measurement.
+The marker is stale in BOTH directions (it reports XPASS *and* its `reason` text describes the
+Part-1 plan deleted by rulings I2/I3). **Do not flip it to PASS.**
+
+**F-56 — harness facts.** Multi-directory pytest from `o3-block-tests/` is broken (conftest name
+collision, pre-existing) → run **per-directory**. `PYO3_PYMTL3_COPY` is NOT honored by block-test
+conftests → recorded as **Trap #30** in `pyo3-debug/TRAPS.md` (verified empirically). BACV2
+baseline 74 in the plan-set was STALE — measured 77.
+
+**Dispatched (3 analyzers, one question each; first-failure-first per the user):**
+1. **first `assertion_a_violation`** (`sa-afail-first`) — the BB-boundary form.
+2. **first `assertion_a_unmarked`** (`sa-unmarked-first`) — the row-transition form.
+3. **one sound A instrument** (`sa-req4-instrument`) — the three instruments contradict; incl.
+   whether `assertion_a_overrelease = 356` is real or index-reuse noise, and whether
+   `hist_head` is a live head or a monotone high-water mark.
+
+Carried (still open): Fix 2's real mechanism (FT start filter `bac_v2_cl.py:644-647` — a
+hypothesis, not established), Fix 5 (needs a `gshare_v2_cl.py` change the plan did not name),
+Fix 6's v1 consumer (`bpu_update_tgt_end` is still v1's update-walk trigger). Nothing merged
+for those; three prior copies remain on disk (`sa-releasectl`/`sa-btbend`/`sa-validity`).
+
+Last updated: 2026-09-22 (release gate FIXED — v2 ELF halts at 1841 cyc; req 4 still open: A=24).
+
+## Current Focus
+
+**2026-09-22 — Fix 1 (release gate) WORKS and is independently verified; req 4 still NOT satisfied.**
+
+**Fix 1 + Fix 4 landed in `sa-releasectl-pymtl3` (isolated; NOT merged).** §3.3's `!=`
+rule replaces the superseded `tgt_end` + `==` gate; assertion-A counters added.
+**Verified by the main agent in its own shell:**
+`HALTED=True EXIT=1 CYCLES=1841 RESULT: PASS` on `rv64ui-p-add` (v1: 1834 cycles).
+Pools drain (`hist` 32/32→14/32, `is_full=False`). `BPredUnitV2` 205 passed + 1 xf
+(baseline 201+1xf); `PYO3_V1_FRONTEND=1` ELF PASS. Only `bpred_unit_v2_cl.py` differs
+from canonical.
+
+**But req 4 is NOT satisfied — measured by the main agent, perf dump:**
+`alloc_total=79 rel_commit=53 rel_squash=12`, **`assertion_a_unmarked = 24`**,
+**`assertion_a_violation = 27`** (commits naming a row BELOW the head, up to −18).
+The ELF halts while the invariant is still violated. **A test asserting only
+`exit_code == 1` flips green with the defect latent** — the acceptance list is
+corrected to require A = 0.
+
+**D1 (the `!=` overshoot) is now decided by measurement, not inference.** The `<`
+events are real (27). Escalating to `>` also halts (`EXIT=1`), so the overshoot is
+live. Escalation is a user call.
+
+**Fix 8 / BAC §0.2 — the main agent's spec edit was WRONG and is corrected.**
+I had written that `offset` IS the last-2-byte slot and the key is
+`window_base + 2*offset` directly. The btbend agent refused it and measured: the
+landed model is internally consistent on the branch **START** slot at all three
+sites (`btb_v2_cl.py:699-705` `_cell_offset`, `bpred_unit_v2_cl.py:900-905` key,
+`per_thread_fetch_cl.py:1919-1920` Fetch slot). Applying `_last2byte_key` to an
+already-l2b address **double-rounds → key+2 for every 32-bit branch**. Verified.
+§0.2 now reads as the TARGET convention + an **atomic migration** (install + key +
+Fetch slot move together). The address equivalence still holds
+(`2*offset_start + sz == 2*offset_l2b + 2`), so **nothing is broken today**.
+
+**The l2b slot collision is REAL (concrete case found).** A 32-bit branch at window
+offset 30 has `l2b = wbase+32` → **slot 16**, outside the 16-slot window and the
+4-bit `offset` field. Confirmed by enumeration. This is the unruled BTB capacity
+question and it now has a witness.
+
+**Fix 2 is a PLAN GAP — the mechanism I proposed is NOT sufficient.** Measured: no
+BB boundary exists to mark (`end_of_bb=1` rows are `[0, 19..30]`; rows 1–18/31 never
+marked). Blamed on the FT's own start filter (`bac_v2_cl.py:644-647`) interacting
+with slot keying (4/11 of non-empty windows), not on the squash+install cycle. The
+install rate IS 1:1 with correctives (11→11) and those converge (7/7 re-predicted),
+so "the BTB controls allocation" is partially real — just not boundary-producing.
+**Also measured: Fix 8 applied alone regresses the ELF (333→~468 commits), and
+Fix 1 + Fix 8 halts at 1836 cyc while A RISES to 171/465** — the D1 overshoot hazard,
+witnessed. Reverted.
+
+**Fix 5 is a PLAN GAP.** `cpred_squash_to_req` duplicates
+`gshare_v2_cl.py:_train_req_method`'s arm-selected `chkpt_squash_to`, already reached
+by the BPU's step-1 `train_req`; both in one tick kills the run
+(`StorageManager: squash buffer full`). Needs the frozen cPred's own truncation
+removed FIRST — a second site the plan did not name.
+
+**Fix 6 has a SECOND consumer.** `bpu_update_tgt_end` is still v1's update-walk
+trigger (`bpred_unit_cl.py:1152`) and v1 is a required non-regression baseline.
+No replacement named → escalated, not guessed.
+
+**Fix 3 landed in `sa-validity-pymtl3` (isolated).** `None` validity guard through 7
+dataclasses; regression neutral; `rv64ui-p-add` PC-stream byte-identical. Found a
+**real pre-existing bug**: `decode_rename_ifc.py` called `_u8` **without importing
+it** → `DynInstDecodeRename.to_dict()` raised `NameError` on every call (reproduced on
+pristine canonical). Cross-fix dependency left as a comment: the release-gate agent's
+`_row_at(ev.bpu_update_bb_idx)` needs an `is None` guard (latent, not live — the sole
+sender already guards).
+
+**BACV2 baseline in the plan note (74) is STALE — measured 77 on canonical.**
+
+**Measurements in this entry are the main agent's own, except where marked "agent
+measured".** All three copies isolated; canonical `pymtl3/o3/` UNTOUCHED.
+
+Last updated: 2026-09-22 (req-4 ROOT-CAUSED — three independent defects; plan-set written, awaiting go-ahead).
+
+## Current Focus
+
+**2026-09-22 — req 4 (every ROB commit carries a valid `bb_idx`) ROOT-CAUSED: three
+independent defects, and the stall is NOT the one previously documented.**
+Plan-set: `docs/superpowers/plans/2026-09-22-plan-set-req4-row-release.md`. **No
+implementation dispatched; canonical `pymtl3/o3/` unchanged this round.**
+
+**The stall is the RELEASE GATE, not the ending-FT rule (this corrects the prior
+entry).** Measured at the BPU gate on `rv64ui-p-add` (12 000 cyc): BAC drives
+`tgt_end=1` **12×**, BPU receives `tgt_end=1` **12×**, `release_head` fires **1×**.
+11 of 12 reject on `bb_idx != head` with `row_valid=True` throughout; `head` pinned
+at **0**; every rejecting arrival carries `bb_idx` **> head** (19…31), never `<`.
+`alloc=34 rel_commit=1 rel_squash=1` → 32 rows leaked; both pools 32/32, FTQ empty,
+`bacPC` frozen, ~306–314 commits. **`bpred_unit_v2_cl.py:1159-1160` still implements
+the SUPERSEDED rule** (`if ev.bpu_update_tgt_end: if ... == s.hist_head(tid)`) — its
+own comment concedes *"a stale or unmapped target is a NO-OP, not a leak"*, and that
+no-op IS the leak. Spec §3.3 (`!=`) is unimplemented.
+
+**The propagation chain is FAITHFUL — an earlier "every hop defaults to 0" claim is
+RETRACTED.** 0 of 3690 Fetch-stamped instructions mismatch their own FT's
+`ftq_bb_idx`; `commit.bb_idx` names the right FT, 314/314. The value is wrong, not
+defaulted. What is missing is only a way to say "invalid": `fetch_cl.py:1221`
+(`else 0`), `decode_cl.py:1182`, `rename_cl.py:792`, `rob_cl.py:2735` all substitute
+`0`; the FTQ's correct `-1` (`ftq_cl.py:573`) is discarded at `:1221`;
+`_u8(-1) & 0xFF == 255`, also legal.
+
+**Part 1 is DELETED from the plan by user ruling.** I2: a BTB-miss mispredict branch
+promotes and starts a new BB, so the squash creates the new BB and ends the old one
+(`bb_idx` switches → release at commit). I3: the BTB already carries the branch end
+(`offset`+`inst_size` → `bac_v2_cl.py:671-674`), so the BTB controls hist-row
+allocation; D2: the **decode** resteer is the channel (`dec_bpu_branch_type/is_call/
+is_uncond/inst_size`, merged at `frontend_cl.py:309-318` → BAC P3a `:523-551`).
+Verified at source: `_do_squash` re-arms ANB (`:1242`, `:1304`), `_do_btb_install`
+runs from the corrective (`:1393-1394`). **Part 1 + its feed-forward measured as
+non-load-bearing:** Part 1 alone A 18/321 → 16/305; Part 1 + feed-forward 392/775
+(51%) `is_branch` — and still A=16/305, pools still 32/32, still stalled.
+
+**Req 1 confirmed independently:** `cpred_squash_to_req` wired at
+`bpred_unit_v2_cl.py:509-510` with **zero call sites** — the ckpt chain has no squash
+path.
+
+**Two analyzer claims corrected.** (a) "the `bc_commit_end_of_bb` producer never
+assigns" is FALSE — `commit_cl.py:2018` assigns at indent 28, outside the
+`robhi_is_store` body (indent 32); no local shadows it. Retracted by the analyzer.
+(b) "the mark is dropped on 11 of 12 commits" mis-read its own probe — the mark
+arrives intact on all 12; it is evaluated against the wrong row. Withdrawn.
+
+**Unreconciled measurement gap:** assertion A is reported 22/31 (row-transition form)
+vs 22/313 (commit-stream form). Reconcile before quoting either in a spec.
+
+**New trap found (4th probe-binding instance this arc):** running from
+`o3-block-tests/Testbench` silently loads **canonical**, not the `PYO3_PYMTL3_COPY`
+tree. Verify `[pymtl3] using COPY : <path>` prints. → add to `TRAPS.md`.
+
+**Both copies restored pristine; nothing merged.**
+
+Last updated: 2026-09-21 (F-41 FIXED — the v2 core schedules; F-42 root-caused to the BTB v2's missing `ftq_is_branch`, not the squash path).
+
+## Current Focus
+
+**2026-09-21 — F-41 FIXED (the v2 core SCHEDULES); F-42 ROOT-CAUSED to the BTB v2, NOT the squash path.**
+**F-41 fix (landed).** The same-cycle constraint loop is gone. **The leg actually cut is
+leg 2's ordering EDGE, not the sink's existence.** The first attempt went further and
+deleted the sink, binding Decode's `decode_bpu_correction` CallerIfcCL straight to
+`s.backward_ctrl` — that is **wrong**: `backward_ctrl` is a `BackwardCtrlBus` callee whose
+body does `bc.commit_info[tid]`, and a `DecodeBPUCorrectionReq` has no `commit_info`, so
+4 FrontEnd tests (`TestWindowAttach::test_member_bitmap_is_absolute_not_ft_relative` and
+three `TestComposedPathStall` tests) died with `AttributeError: 'DecodeBPUCorrectionReq'
+object has no attribute 'commit_info'`. **Final shape (v1's routing exactly):** the
+`decode_bpu_correction_sink` CalleeIfcCL is **kept** — Decode's correction lands in its
+same-cycle single-slot buffer, which `_forward_bac_bc_from_backward_bus` (the
+`backward_ctrl` body) merges into the BAC bus, v1's merge point verbatim — and
+`s.bac_backward_ctrl` is an **alias of `s.backward_ctrl`**. What was removed is only the
+pair of edges `M(s.decode_bpu_correction_sink) < M(s.backward_ctrl)` /
+`M(...sink.rdy) < M(s.backward_ctrl)`: v1 carries no such edge (its only sink edge names
+the unrelated, externally-driven `bac_backward_ctrl` port), and with them the loop
+`M(sink) < M(backward_ctrl) < U(decode.up_dispatch) < M(decode_bpu_correction) = M(sink)`
+has no leg 2 and cannot close. Losing the same-cycle merge race costs nothing (the slot is
+cleared only by its consumer, so the merge just happens a cycle later) — that tolerance is
+v1's, and it is why v1 is immune. `bac_backward_ctrl` staying a **second name for the same
+object** keeps the FrontEnd tests and the core (which drive the BAC derivation path by that
+name) working. `O3CoreCL` now builds `FrontendV2` and its six former `U(...up_bpu_comb)`
+edges are re-pointed at `s.frontend.bac.bpu.up_process`. `cl_checker --fv-strict` clean;
+`py_compile` clean. **The `Testbench/test_o3_core_v2.py` scaffold's first three tests
+flipped from `xfail` to PASS** (markers removed: `test_core_frontend_is_frontend_v2`,
+`test_core_frontend_carries_the_v2_blocks`; `test_v2_core_exposes_the_testbench_surface`
+is a **plan gap** — its name list includes `decode_to_rename` and `backward_ctrl`, which
+**pristine v1 `O3CoreCL` does not expose either** (`hasattr(core, 'decode_to_rename')` is
+False on v1-`FrontendCL`; neither name appears anywhere in `o3_core_cl.py`), so that
+assertion over-specifies the contract and now carries `xfail(strict=True)` naming that gap);
+the remaining five keep `xfail(strict=True)` with the reason re-pointed at **F-42**.
+**Seed sweep (≥5, required):** `PYMTL3_SCHED_PERM_SEED ∈ {0,1,2,3,7}` all agree exactly
+(`commits=2570`, `halted=0` at a 1200-cycle cap) — the fix is not schedule-dependent, and
+the sweep is demonstrably sensitive (removing the `U(bac.up_tick) < U(bpu.up_process)`
+edge as a negative control aborts every seed with the R15 squash-anchor assertion).
+
+**One pre-existing Testbench test needed a name re-spelling, not a marker.**
+`test_o3_core_bare_metal_tb_cl.py::TestInitialPC::test_cfg_initial_pc_sets_bac_pc`
+asserted v1 `BACCL`'s `_state_reg_bacPC`; BAC v2 (`bac_v2_cl.py` §2.1) names the same
+register `_state_bacPC` (its `_next_bacPC`, which that test's own docstring already reasons
+about, IS the v2 name). With the core on `FrontendV2` the v1 spelling is gone. The assertion
+was re-spelled (INTENT and coverage unchanged — it still measures cfg_initial_pc reaching
+BAC's committed PC, and **it passes on v2**), with a docstring note.
+
+**BASELINE RECONCILIATION — the "Testbench 108 + 8xf" number is no longer reachable on the
+default tree, by construction, and that is F-42's honest consequence.** `O3CoreCL` now
+composes `FrontendV2` (`FrontendCL` stays defined, byte-identical, but nothing instantiates
+it), so **every** ELF — including the 24 `rv64ui-p` parametrisations of
+`Testbench/test_riscv_tests_isa.py` — runs on the v2 core and hits F-42's stall. Two things
+follow, and both are deliberate:
+
+**(1) The stalled runs are capped at `F42_STALL_PROBE_CYCLES = 12 000`, not 200 000.**
+A stall is not a "give it more time" case: v2's last commit lands at #386 / ~2 000 cycles and
+`bacPC` then never moves, so the extra 188 000 cycles buy ~3 hours of suite and exactly zero
+information. 12 000 is >5x the stall onset and still far above every *passing* test's runtime
+(v1 finishes each ELF in ~2 450 cycles), so it cannot mask a real regression. The two ELF
+tests (`test_riscv_tests_smoke_add`, `test_rv64ui_p`) therefore FAIL FAST and honestly —
+this is the `PYO3_V1_FRONTEND=1`-independent default, and it is a *measurement* change only.
+
+**(2) A `PYO3_V1_FRONTEND=1` cost gate is available but OFF by default.**
+`o3_core_bare_metal_tb_cl.run_elf` swaps v1's `FrontendCL` back in when that variable is 1,
+which is what the pre-F-41 "108 passed" number was measured on. **Verified end-to-end:
+`PYO3_V1_FRONTEND=1 pytest test_riscv_tests_isa.py` is `48 passed in 327.57s (0:05:27)`** —
+i.e. the full ELF suite, at the full v1 speed, with the F-42 stall entirely absent. With the
+gate OFF (the default) the same suite is `48 failed in 1311.48s (0:21:51)`, every failure a
+30 s stall timeout. So the gate reproduces the recorded baseline **exactly** and the default
+reports the honest v2 failure — pick per your own rule. It is a
+diagnostic/measurement switch, not a fix, and it does not weaken the v2 acceptance gate:
+`test_o3_core_v2.py` asserts `isinstance(core.frontend, FrontendV2)`, and the sweep scenario
+explicitly pops the variable so it cannot go red for the wrong reason. `o3_core_cl.py`'s five
+`up_fu_nack` edges resolve their BPU block dynamically (`up_process` on v2, `up_bpu_comb` on
+v1) for the same reason. **Delete the gate together with this F-42 record once F-42 is fixed
+in `btb_v2_cl.py`.**
+
+**Testbench status as of this change:** `test_o3_core_bare_metal_tb_cl.py` +
+`test_dcache_fwd_probe_lane.py` + the non-ELF parts are **60 passed**; `test_o3_core_v2.py`
+is **3 passed + 5 `xfail(strict=True)`** (the F-42-blocked acceptance tests); the ELF suite
+is the honest-failure case above. So "Testbench 108 + 8xf" should be read from here on as
+**"108 was the pre-F-41, v1-frontend number"**.
+
+**F-42 [ROOT-CAUSED — NOT a squash/wrong-path bug; it is a BTB v2 MEMBERSHIP bug].**
+1. **It is a STALL, not a wrong-path commit** — and the older description was falsified
+   again. Measured on the **properly fixed** core (no sink-edge patching), v2's commit
+   stream is **byte-identical to v1's through commit #386** (`...0x484 … 0x80000594 →
+   0x80000598`), then stops dead. **384 unique commit events, then 0 further commits across
+   34 000 cycles**; the last commit is `0x80000598`, the loop back-edge
+   `bne tp,t0,0x8000057c`. `0x800005fc` never appears at all. (v1: 473 events, halt
+   `exit=1` at 1837–2453 cycles — the count varies run to run, as the 2026-09-15 yardstick
+   says cycle counts do.)
+2. **First divergence vs the Spike gold trace = `#38`, and it is PRE-EXISTING**: Spike traps
+   `csrwi mnstatus` at `0x800000e0` as an illegal instruction (the model implements no such
+   CSR) and resumes at `0x800000e4`; **v1 diverges at exactly the same instruction in exactly
+   the same way** (`tools/diag/diff_spike.py` on `/tmp/traces_v1/...` == on the v2 log).
+   So it is NOT F-42. F-42 is a pure v1-vs-v2 divergence, and v1 ≡ v2 over the whole
+   pre-stall stream.
+3. **ROOT CAUSE — `BPredUnitV2CL` never sets `ftq_is_branch = 1`.** Measured on this ELF:
+   v1's FTQ head carries `is_branch=1` at **33** FT boundaries; **v2 at 0** — v2 predicts no
+   taken branch at all. The chain, each step traced:
+   (a) BTB v2's window read returns records whose **`valid` is False** (all-zero valid set),
+   so `BAC._generate_fetch_target` sees `n == 0`;
+   (b) `n == 0` ⇒ `predict_ft` takes its `count == 0` early return
+   (`bpred_unit_v2_cl.py:773`, `terminal_idx=-1`, `pred_target=0`) ⇒ BAC takes the
+   **window-edge arm** with `is_branch = n > 0 = False`, so **every** FTQ insert carries
+   `ftq_is_branch=0`;
+   (c) Fetch's mark ① `end_of_bb = is_exit and ftq_is_branch`
+   (`per_thread_fetch_cl.py:1942`) therefore never fires ⇒ **no committed instruction ever
+   carries `end_of_bb`** (v2: 4 eob events, all at `bb_idx == 0` — the reset value — and all
+   suppressed by BAC P1; v1: 158, covering every BB);
+   (d) `_do_update`'s `if ev.bpu_update_tgt_end:` release never runs ⇒ **the head hist row is
+   never released** (`hist_buf._state_head[tid]` stays `0`, `free_head` stays `INVALID`,
+   `_state_rel_commit`/`_state_rel_squash` stay 0);
+   (e) `hist_is_full()` is therefore permanently True (32 allocs == `cfg_depth` 32) ⇒
+   `predict_ft` returns its **TRUE-backpressure** response (`hist_full=1`) forever ⇒ BAC P2
+   re-issues the same `bacPC` and emits nothing ⇒ **livelock** (measured: `bacPC` frozen at
+   `0x8000057c`, `pred_ft=792` frozen, `ANB`=1).
+   **Why the squash path cannot be the release source** (so this is *not* merely an
+   F-40-shaped second self-recovery hole): the release candidate is
+   `ev.bb_idx == hist.head(tid)`, and the only producers of an `end_of_bb`-marked commit
+   event are the normal-commit path (`commit_cl.py:2015-2018`) and the type-1 corrective
+   path (`commit_cl.py:1059`, `rob_set_end_of_bb`). **`BB_0` is only ever committed
+   normally**, in v1 and v2 alike (its FT boundary is `0x80000040`, past the 3 taken
+   `beq`-to-`write_tohost` branches at `0x8000000c/0x14/0x1c`). So the *design* is that
+   `BB_0`'s release comes from a committed `end_of_bb` instruction, and `ftq_is_branch=1` is
+   exactly what v1's BTB supplies and v2's does not.
+   **Fix owner: `btb_v2_cl.py` / `bpred_unit_v2_cl.py`** (BTB v2 membership: `record.valid`
+   / `offset` as read back from the window, or the BAC `count == 0` early return). **NOT
+   another layer's block, NOT the squash range, NOT a Commit-side producer.** **Reported
+   with this evidence, deliberately NOT fixed** (outside this task's scope).
+4. **Acceptance consequence:** `rv64ui-p-add` does **NOT** reach `exit_code == 1` on v2, and
+   because the failure is a *stall* rather than progress each 200k-cycle scaffold test costs
+   ~9 minutes instead of finishing early. **`FrontendCL` is correctly NOT deleted.**
+  - **ALIGNED ON THE RELEASE REDESIGN; REQ 4 DISPATCHED (2026-09-22).** **Agreed change (user), four coordinated requirements — 1–3 worthless without 4.** **Written into the specs:** `BAC_CL_v2_Block_Spec.md` gains **§0.1 Aligned requirements** and an **§0 OPEN DECISION** block; `BPredUnit_CL_v2_Block_Spec.md` §3.3's **Release rule is rewritten** ("REVISED 2026-09-22, supersedes F-2/R2 and ADR-0016's `end_of_bb` discriminator"); **ADR-0016 is marked SUPERSEDED** with its original text retained as the v1 record. **The requirements:** **(1)** the corrective squash truncates younger rows **and frees them** — already true for hist (`hist_squash_to`) and RAS/iPred, but **the cpred ckpt chain is missing**: `cpred_squash_to_req` is wired (`bpred_unit_v2_cl.py:509`) and **never called** on the corrective path, so the 1:1 checkpoint rows are not freed and the ckpt pool exhausts alongside hist. **(2)** The commit path releases **the head row when the commit's `bb_idx` disagrees with the head** — one head per commit; this **replaces** `end_of_bb`/`tgt_end` as the release trigger. **(3)** **`end_of_bb` is removed** from the ROB entry and the commit-release interface (user: "the end_of_bb removal from ROB and commit release interface") — consumers to retire: `rob_set_end_of_bb` + the ADR-0016 site-(c) mark in Commit, `robhi_end_of_bb`, `bc_commit_end_of_bb`, `BPUUpdateReq.bpu_update_tgt_end`, and the BPU's `:1159` gate. **(4)** **Every ROB commit carries a valid `bb_idx` — "a hard requirement" (user).** **A correction I owe:** my earlier claim that "the squash releases nothing" was wrong — I read the *ckpt* path (which the F-2 work made truncation-only) and generalised it to hist. Verified: `squash_to` **does** append the truncated chain to the free list (`storage_manager_cl.py:757-760`) and the corrective **does** call `hist_squash_to` at `:1322`. **Assertion A must be ENFORCED, not assumed** — with the release keyed on `bb_idx` disagreement, a violated A frees a live row, so it is a should-never-fire assertion; requirement 4 is what makes it pass. **Assertion B** (commit `bb_idx` == head) holds **except on the release cycle itself**. **REQ 4 DISPATCHED** (background agent) — the one requirement not currently satisfied, and the measured root cause: **BAC's BB-end rule is gated on BTB residency** (`is_branch = True` on a taken terminal, else `n > 0` where `n` = BTB-member count), so a BB whose branch is not BTB-resident gets **no ending FT** and its row is never stamped on any commit. Measured: **628/633** `predict_ft` calls see `count=0`; **20 of 28** BB transitions unmarked; **`bb_idx = 0` allocated but named by no commit**, head pinned at 0, both pools 32/32, stall at 304 commits. The agent must **resolve the §0 OPEN DECISION with a measured recommendation** (candidates (a) branch at the FT's `end_pc` regardless of BTB, (b) non-empty window record set, (c) decode pre-decode signals it) — **not pick silently** — because BAC currently learns a branch exists only from the BTB. Acceptance: assertion A 28/28, **`hist_buf`/`ckpt` `is_full()` must go False with bounded counts** (a green ELF with a saturated pool is not a fix), and `rv64ui-p-add` reaching `exit_code == 1`. The prompt explicitly scopes out req 1–3 (separate dispatches) and carries the measurement caution earned three times in this arc: **bind probes to the BAC/BPU-side `CallerIfcCL`, not the child SM's callee**, and confirm load-bearing counts at two points.
+
+  - **F-47 ROOT CAUSE IDENTIFIED — RESOURCE EXHAUSTION; `is_branch` PATH DISPATCHED (2026-09-21).** **The user's framing was decisive:** *"prediction stall can only occur by resource — e.g. hist buf, ckpt, or FTQ full."* Measured, and it names the stall exactly: **`hist_buf` `is_full=True` (depth 32) and cpred `chkpt` `is_full=True` (depth 32) — both EXHAUSTED — while `FTQ` is `is_full=False, count=0` (drained, NOT the constraint)**; `bacStatus=Running`, `bacPC` frozen at `0x8000049c`. So `predict_ft` returns `hist_full` backpressure forever and the core stops at **304 commits**. **The release chain, each link measured:** a row is freed by BPU `_do_update`'s `if ev.bpu_update_tgt_end`, which needs a committed instruction carrying **`end_of_bb`**; Fetch sets mark ① as **`end_of_bb = is_exit ∧ ftq_is_branch`**; so it needs **`ftq_is_branch` = BAC's `is_branch`** — and **v2 produces 2 FT heads with `is_branch=1` against v1's 18**. Rows are allocated and never released. **The user's flagged v2/v1 BB-end condition difference, recorded:** v1's `ftq_is_branch = branch_found` — a **pure BTB hit** in the scan (`bac_cl.py:911`); v2's is `is_branch = True` on a predicted-taken **terminal**, else **`n > 0` — the member count** (`bac_v2_cl.py:668`). v2's rule is the **intended** ADR-0047 semantics (an FT ends the BB on ≥1 BTB-resident member or a taken terminal) and is **not** the bug — what follows from it is: **v2's `is_branch` is gated on MEMBERSHIP**, so with few members installed `n = 0` for nearly every FT ⇒ `is_branch = 0` ⇒ no `end_of_bb` ⇒ **no release** ⇒ exhaustion. The two defects compound: install starvation → `is_branch` starvation → resource stall. **CORRECTION to F-46's framing (my measurement error):** I had reported "v1 makes **0** installs and passes with an empty BTB", concluding the corrective-only path "cannot bootstrap". That was a **spy bound to the wrong port**. Re-measured correctly: **v1 populates its BTB normally — 21 live entries, 18 `is_branch=1` — via the SAME `cfg_update_btb_at_squash=true` corrective path**; v2 installs 9. So there is no bootstrap paradox — **v2's version of the same path installs 9 where v1's installs 21**, and that gap is the open question. **v1's counters for comparison:** `branches 54, mispredicts 21, cpred_btb_miss_redirect 22, cpred_predicted 15`; v2's correctives number only ~10. **DISPATCHED** (background agent): fix the `is_branch` path with the **resource check as the acceptance criterion** (`hist_buf`/`ckpt` `is_full()` must go False and their counts stay bounded — a green ELF with a saturated pool is not a fix), `is_branch=1` reaching v1's order of magnitude, and **the user-requested install-origin census** ("print out all resteer install and squash install and find the mismatches") — instrumenting every `btb_update_req` by origin on both v1 and v2 to locate the missing population. The prompt carries the user's pointer that **an uncond branch should be installed at the DECODE resteer**, a distinct event from the resolve-time corrective and a likely source of the 9-vs-21 gap. Constraints: **do not change the FT-formation rule itself** (ADR-0047 R1 is intended — report instead if you think it is wrong), do not touch fetch/decode/FTQ without reporting, `FrontendCL` stays, TDD, ≥5-seed sweep, all block baselines held (BACV2 74, BPredUnitV2 201+1xf, FTQ 153, Fetch 205, Decode 115, FrontEnd 89, BAC 72+24xf).
+
+  - **F-41 FIXED + F-42 ROOT-CAUSED TO A MISSING BTB INSTALL; BTB-INSTALL DISPATCHED; v2 STAYS DEFAULT (2026-09-21).** **F-41 FIXED and verified.** `O3CoreCL` on `FrontendV2` now elaborates **and** `apply()`s (was `UpblkCyclicError`). The fix is more surgical than my recommendation and better for it: the `decode_bpu_correction_sink` is **kept** (v1's merge point verbatim), `s.bac_backward_ctrl` becomes an **alias of the merging `s.backward_ctrl`**, and only leg 2's ordering edge `M(sink) < M(backward_ctrl)` + its `.rdy` twin are **removed** — so the three-leg loop has no leg 2. Its first attempt (deleting the sink and binding decode's CallerIfcCL straight to `backward_ctrl`) was **wrong and it caught it**: `backward_ctrl`'s body reads `bc.commit_info[tid]`, which a `DecodeBPUCorrectionReq` lacks, so 4 FrontEnd tests died with `AttributeError`. The six `up_bpu_comb` edges now resolve their BPU block dynamically (`up_process` on v2, `up_bpu_comb` on v1). **5-seed `PYMTL3_SCHED_PERM_SEED` sweep uniform, with a negative control proving the sweep bites** (removing `U(bac.up_tick) < U(bpu.up_process)` aborts every seed with the R15 squash-anchor assertion). 3 of 8 `xfail` markers removed; 5 retained naming F-42. **F-42 ROOT-CAUSED — and I narrowed it further myself to the actual root.** The agent diagnosed `BPredUnitV2CL` never setting `ftq_is_branch=1` (measured **0** v2 FTQ heads vs **33** on v1) and traced the full 6-link chain. **My own probe found the link above it: the v2 BTB is NEVER TRAINED — `btb_update_req` is declared and wired (`bpred_unit_v2_cl.py:358-359`) but NEVER CALLED: v1 invokes it in 3 places, v2 in ZERO, and a live-record scan after an `rv64ui-p-add` run shows 0 records ever installed.** The chain therefore runs: (1) BTB never trained → 0 records; (2) window reads return no valid members → BAC sees `n == 0`; (3) `predict_ft` takes its `count == 0` return → every FTQ insert has `is_branch = 0`; (4) Fetch's mark ① `end_of_bb = is_exit ∧ ftq_is_branch` never fires; (5) the head hist row is never released → `hist_is_full` latches (32 allocs == depth 32); (6) permanent true-backpressure → **BAC livelocks** on one `bacPC` (`0x8000057c`), 384 commits then zero progress across 34,000 cycles (v1: `exit_code == 1` in 1837–2453 cycles). **This is a MISSING IMPLEMENTATION, not a logic error** — the port exists, is wired to the BTB, and nothing drives it. **The Spike gold trace did its job:** the first divergence (`#38`, `csrwi mnstatus`, an unimplemented CSR) is **pre-existing and v1 shows it identically**, which proved v1 ≡ v2 through the whole pre-stall stream and localized the defect to the *prediction* path rather than shared frontend behaviour. **DISPATCHED: the BTB install implementation** — porting v1's three install sites and its `_btb_install_allowed` gate (§3.5: observed-taken gating; `updateBTBAtSquash=true` ⇒ **corrective path installs, commit path does not**; `PYO3_INSTALL_ON_FIRST_TAKEN` default on). The prompt front-loads that **A-4 slot consumption and the `BranchType` enum are already implemented in L1 and must not be re-derived**, that in v2 **`br_type` is the landed enum** (the earlier private-numbering collision is already fixed), and that the corrective payload (`z_pc`/`z_taken`/`z_size`/`z_bt`/`sq.bpu_squash_target`/`bpu_squash_is_uncond`) is **already present** at `_do_squash` so the install wires straight from there. **Also required: delete the `PYO3_V1_FRONTEND=1` diagnostic gate and restore `DEFAULT_MAX_CYCLES = 200_000`** once the ELF passes on v2 — both exist only to measure during F-42. **USER RULING: v2 STAYS THE DEFAULT** despite the tree being red by construction until F-42 is fixed — the red *is* the true integration state, and flipping the default to v1 would mean the default suite validates a configuration the project is deliberately replacing. `FrontendCL` therefore stays until the ELF passes on v2. **Baselines that hold:** FrontEnd 89, FTQ 153, Fetch 205, Decode 115, BPredUnitV2 183+1xf, BACV2 72, BAC 72+24xf, BPredUnit 99, `cl_checker --fv-strict` clean, `py_compile` clean.
+
+  - **F-41 DISPATCHED (F-42 held for re-measurement); F-42's EXISTING DESCRIPTION FALSIFIED BY MY OWN RE-MEASUREMENT (2026-09-21).** **Before dispatching I re-measured F-42 independently, and the reported finding does NOT reproduce.** The report claimed v2 "commits `0x800005fc`, a wrong-path instruction, at #484, then drifts but keeps progressing". **Measured** (patching `O3CoreCL` to build `FrontendV2` and dropping the sink edges so it could schedule at all): **(1)** `0x800005fc` **NEVER appears in the v2 commit stream** — absent entirely; there is no wrong-path commit. **(2)** The reported v1 sequence is also wrong: v1 goes `0x80000544 → 0x80000548` (the sequential successor, correct for the not-taken assertion branch `bne a4,t2,<fail>`), **not** `→ 0x80000528` (that address is a *different* loop's back-edge target). **(3)** The real signature is a **STALL**: v2 reaches **384 unique commit events then 0 further commits across 34,000 cycles** (I ran to 40,000), while v1 reaches **470 and halts at 2453 cycles**. v2's last commit is **`0x80000598`** — the loop back-edge `bne tp,t0,0x8000057c`. **So F-42 is a hang at a loop back-edge, NOT a wrong-path commit** — the same *class* as F-40 (a stall with no progress), which raises the possibility of a second self-recovery hole rather than a squash-range defect. **Caveat stated honestly:** my measurement used a temporary sink-edge removal to get the core to schedule, so parts may be an artifact of that; F-42 is **uncharacterized** and must be **re-measured on the properly-fixed core**. **F-41 DISPATCHED** with a gold-trace mandate: fix the constraint cycle (**recommended fix: re-route `decode_bpu_correction` to a CallerIfcCL the CORE drives directly, restoring v1's proven routing and removing the sink from the loop**; two alternatives recorded), then **use the Spike gold reference to find F-42's first divergence and root cause**. Tooling confirmed present before dispatch: **`spike-traces/rv64ui-p-add.trace` already exists (12,064 lines, with retired-register values)**, plus `tools/diag/diff_spike.py` and `tools/run_o3_trace.py`. The prompt front-loads the **three-leg cycle** (decode's `M(backward_ctrl) < U(up_dispatch)` + `FrontendV2`'s sink edge + `up_dispatch` calling `decode_bpu_correction`) and explicitly warns that **the prior agent's bisection blamed leg 2 alone and removing it does NOT fix the error** (I reproduced that). It also requires: `FrontendCL` **not** deleted until an ELF passes; TDD; a **≥5 `PYMTL3_SCHED_PERM_SEED` sweep** (a seed-dependent difference is a missing constraint); `cl_checker --fv-strict` clean; all baselines held (Testbench 108+8xf, FrontEnd 89, FTQ 153, Fetch 205, Decode 115, BPredUnitV2 183+1xf, BACV2 72, BAC 72+24xf, BPredUnit 99); any `xfail(strict=True)` marker whose test now passes removed, and any still-failing one kept; and **F-42 reported with evidence rather than fixed if it turns out to be another layer's block**. v1's 2453 cycles / 470 commits is given as the known-good reference for the same ELF.
+
+  - **L9b SCAFFOLD MARKED xfail(strict) — repo green again (2026-09-21).** The full verification sweep after L9b's work showed **Testbench 108 passed + 8 FAILED**: L9b's new `test_o3_core_v2.py` (8 genuine acceptance tests for the not-yet-runnable v2 core) sat in a regression suite as plain failing tests, so the repo was **not green**. Marked all 8 **`xfail(strict=True)`** with a reason naming **F-41** as the blocker and instructing the reader to *remove the marker* once F-41 is fixed (rather than adjust the assertion) — `strict=True` means they will **fail the suite** the moment they start passing, so the scaffold cannot be silently forgotten. `Testbench` is now **116 = 108 passed + 8 xfailed**. **The scaffold is retained deliberately:** it is the acceptance definition for L9b (core builds `FrontendV2`; `rv64ui-p-add` reaches `exit_code == 1`; the nack-chain ordering holds across ≥5 schedule seeds; the sweep actually executed the frontend). **Rest of the sweep green:** FrontEnd 89, FTQ 153, Fetch 205, Decode 115, BPredUnitV2 183+1xf, BACV2 72, BAC 72+24xf, BPredUnit 99.
+
+  - **L9b RESULT: ELF TIMEOUT on v2; F-41 (constraint CYCLE) is the blocker; `FrontendCL` correctly NOT deleted (2026-09-21).** **Headline: `rv64ui-p-add` did NOT pass on v2** — it TIMEOUTs at 200 000 cycles vs **v1's 2453 cycles, exit=1**. **F-41 [BLOCKING, verified independently] — a same-cycle constraint cycle stops the v2 core from scheduling.** `O3CoreCL` on `FrontendV2` **elaborates** but `apply()` raises `UpblkCyclicError: update_once blocks are not allowed to appear in a cycle [up_backward_bus (@update_once in 'top.control'), up_dispatch (@update_once in 'top.frontend.decode')]`. **Why L9a could not see it:** `elaborate()` passes; the failure is raised by `DynamicSchedulePass` at **`apply()`**, and the cycle only closes once `O3ControlCL.up_backward_bus` is in the hierarchy — `FrontendV2` alone elaborates AND applies cleanly. **The agent's bisection was INCOMPLETE and I corrected it:** it suspected `frontend_cl.py:981 M(backward_ctrl) < M(call_decode_bc)` alone; **removing that edge does NOT fix it** (reproduced — the same error persists). The loop needs all three legs: (1) `decode_cl.py:2755 M(s.backward_ctrl) < U(up_dispatch)` (decode's own edge, present in v1 and harmless there); (2) `FrontendV2`'s `s.decode.decode_bpu_correction //= s.decode_bpu_correction_sink` + `M(sink) < M(backward_ctrl)` (`frontend_cl.py:977`); (3) **`DecodeCL.up_dispatch` CALLS `decode_bpu_correction`** (`decode_cl.py:2238-2243`) — the closing leg. **v1 is immune** because `FrontendCL` does not interpose that sink between decode's caller port and BAC's `bac_backward_ctrl` (verified: the same edge injected into v1's `FrontendCL` is harmless). **Fix owners are `FrontendV2` / `decode_cl.py`, NOT the core** — three options recorded in the review, recommendation: **re-route `decode_bpu_correction` to a CallerIfcCL the core drives directly (restoring v1's proven routing)** rather than adding a phase split. **F-42 [found, BLOCKED BEHIND F-41]** — a v1-vs-v2 commit-PC stream diff agrees through **all 483** instructions, then at **#484** v2 commits **`0x800005fc`, a wrong-path instruction that must never commit** (v1: `0x80000544 → 0x80000528`; v2: `0x80000544 → 0x800005fc → 0x80000528`). The stream then drifts while still progressing (~250 instr/1000 cyc) — a wrong-path divergence, **not** a stall. Candidate areas (to be *tested*, not assumed): the decode Case-2/Case-3 correction path, or the wrong-path squash range. **Cannot be diagnosed until F-41 is fixed.** **`FrontendCL` was correctly NOT deleted** — the ELF never passed on v2, so v1 stays green, avoiding the L9a attempt-1 error; `O3CoreCL` was reverted to pristine v1 after probing and the tree is verified restored (`o3_core_cl.py` clean, `frontend_cl.py` `+411/−0` only). **Obstacle 1 resolved with an honest finding:** the five `U(iq.*.up_fu_nack) < U(bpu.up_bpu_comb)` edges were re-pointed to `s.frontend.bac.bpu.up_process` (v2's only BPU `@update_once`); the agent further found the v1 anchor was a **no-op** (`up_fu_nack` is a documented `pass` at `int_iq_cl.py:1085`) and that **`BPredUnitV2CL` has no `fu_nack`/`wb_nack`/`_state_update_fsm_active` at all**, so the documented "update-walk FSM stalls the frontend forever" hang is **structurally absent in v2** — and it correctly reported that **no seed-sweep evidence exists** because the sweep could not run (the core does not schedule) rather than claiming a green sweep. Also noted: `bpred_unit_v2_cl.py:1320-1331` has a **duplicated** `_do_update` drain loop (cosmetic/dead-by-clearing, another layer's file, not touched). Baselines held: FrontEnd 89, Testbench 108 pass + 8 RED (L9b's new `Testbench/test_o3_core_v2.py`), FTQ 153, Fetch 205, Decode 115, BPredUnitV2 183+1xf, BACV2 72, BAC 72+24xf, BPredUnit 99. **Next: fix F-41 (the cycle), then F-42 becomes diagnosable.**
+
+  - **L9b CORE-INTEGRATION DISPATCHED (2026-09-21).** Background agent: install `FrontendV2` into `O3CoreCL` and — **only once an ELF passes on v2** — delete `FrontendCL`, per the user ruling *"simply replace the old model with the v2 model, no back compat is needed."* Now safe because `FrontendV2` composes and flows (F-40 fixed; Fetch leaves `FtqWait`, PC advances). **The prompt front-loads three surveyed obstacles.** **(1) The highest-risk item:** `O3CoreCL`'s constraint set has five edges `U(iq.*.up_fu_nack) < U(s.frontend.bac.bpu.up_bpu_comb)`, and **`BPredUnitV2CL` has no `up_bpu_comb`** (its blocks are `up_process` @update_once and `up_commit` @update_ff). The in-code comment says those edges exist because *"if up_bpu_comb runs before the nack chain completes, it misses a buffered squash and the BPU update-walk FSM stalls the frontend forever (hang reproduced on perm seed 1)"* — so this is **not a rename**: the agent must determine which v2 block carries that responsibility, re-point the edges, and **prove the hang does not return via a ≥5-seed sweep that exercises the squash/nack path**. **(2)** The other `s.frontend.*` couplings the core relies on (`decode_to_rename`, `backward_ctrl`, `icache_req`/`resp`/`flush`, `fetch.csr_read`/`csr_vm_read`, `fetch.up_dispatch`, and the decode/fetch/bac `up_*` names in the constraint blocks) — `FrontendV2` was written to expose the same surface, but each must be **verified to resolve**, and a missing port is a plan gap to report, not to invent. **(3)** `FrontendV2` deliberately does **not** install `s.decode._cfg_bac_get_last_valid_bb_idx` (BAC v2 deleted that accessor); confirm nothing in the core depends on the old behaviour. **Ordering enforced in the prompt:** get the core *elaborating*, then get **one ELF (`rv64ui-p-add`) to `exit_code == 1`**, and only then delete `FrontendCL` — with the explicit instruction that **if step 2 fails, leave `FrontendCL` intact and report the divergence**, since a working v1 core plus a working `FrontendV2` beats a broken core. That is exactly the error the L9a attempt-1 agent made (deleting v1 before v2 worked, costing 70 tests). Baselines to hold: Testbench 48, FrontEnd 89, FTQ 153, Fetch 205, Decode 115, BPredUnitV2 183+1xf, BACV2 72, BAC 72+24xf, BPredUnit 99, plus Rename 84 / ROB 59 / Commit 65. **Note:** the Testbench ELF suite takes ~5.5 min, so a full run is a real time cost — budgeted for in the prompt. **Still open:** the `fd_inst_is_member`/`fd_inst_slot` interface-freeze gap (they exist on `DynInstFetchDecode` but not the frozen `DynInstDecodeRename`, so the delta §2.1 attach facts are unobservable at Decode) — needs a decision: widen the frozen set, or have Decode derive them from `bb_idx` (recommendation: derive, since `bb_idx` + the FTQ entry already determines membership and widening a frozen set adds a field to every instruction).
+
+  - **L9a COMPLETE + F-40 FIXED (2026-09-21) — the v2 frontend composes and FLOWS.** **L9a attempt 2 succeeded:** `frontend_cl.py` **+411/−0 (purely additive)** — `FrontendV2` + `_BACV2WithChildren` added alongside an intact, still-green `FrontendCL`; new `test_frontend_v2_compose.py` (**17 tests**). **FrontEnd 72 → 89.** All eight baselines held, plus a broad downstream check green (Rename 84, ROB 59, Commit 65, Dispatch 47, IQ 132, IEW 112, LSQParent 265, O3Control 45); `cl_checker --fv-strict` clean. The parent constraint edge `U(bac.up_tick) < U(bpu.up_process)` is in and **proven to bite** (removing it makes a 5-seed sweep diverge: seed 11 one cycle ahead of identical seeds 1/2/3/7). **F-40 [FRONTEND BUG, found and fixed] — the FTQ never re-supplied its head.** The FTQ pushed on the five head-change events only (squash / reset / `clear_head_history` / pop / insert-into-empty), so a consumer that dropped its cached copy **after** that one push was never re-supplied: the FTQ held a valid head, its count kept *climbing* (BAC inserting), and Fetch parked in `FtqWait` **forever** (measured: c=7 cache dropped, c=8/c=9 still empty while `ftq_head_valid=True`). **Reachable by any path with that shape — a real hole, not a fixture artifact.** **Fix (user ruling: option A, FTQ-side idempotent re-push):** `push if _pending_push_to_fetch[tid] or (_next_head_valid[tid] and _next_ftq_count[tid] > 0)`. Safe because the push is idempotent — Fetch caches the entry and its `ftq_from_method` **discards** invalid-head pushes, so a repeat of an unchanged head is a no-op on the consumer. **Result: Fetch leaves `FtqWait` the cycle the refilled head appears** (c=7 `FtqWait` → c=8 `Running` → PC `0x1008 → 0x1014 → 0x101c`). Spec written as **delta §1.4**. **Two of MY OWN wrong readings, both from reasoning over code instead of the trace:** (1) "the decode squash doesn't reach the FTQ" — false for v2: P3a → `_squash()` → `ftq_squash(tid)`, and the FTQ arm **does** clear the head reg + `sm_clear`, so your instruction *"a decode squash should clear the FTQ and head"* was **already satisfied** — no spec/model change needed there; (2) "the squash nulls the head and the same-pass push propagates the null" — also false, since Fetch's `ftq_from_method` explicitly does not buffer invalid-head pushes. The **trace** settled it: FTQ valid, Fetch empty, **no push happening**. **Also:** `_next_head_valid` is legitimately `False` for one cycle after a **pop** (the `_next_sram_read_pending` bubble), so the re-push correctly does not fire then and a consumer must not read one cycle of `False` as an empty queue — the new test samples on a settled cycle. L9a attempt 2's `test_frontend_parks_with_a_dropped_head`, which **asserted the bug as expected behaviour**, was replaced by `test_frontend_recovers_from_a_dropped_head` + `test_the_frontend_keeps_making_progress_after_the_redirect` (the latter guards against a fix that un-parks without resuming progress). **Still open after L9a:** the **ELF smoke on the v2 core is unreachable in-scope** — `O3CoreCL` still instantiates `FrontendCL` and its constraints reference v1-only BPU attributes (`AttributeError: 'BPredUnitV2CL' object has no attribute 'up_bpu_comb'`); wiring v2 into the core (and deleting v1) is the next layer. And an **interface-freeze gap**: `fd_inst_is_member`/`fd_inst_slot` exist on `DynInstFetchDecode` but **not** on the frozen `DynInstDecodeRename`, so the delta §2.1 attach facts cannot be observed at Decode — either widen the frozen set or have Decode derive them from `bb_idx` (a decision, not a patch).
+
+  - **L9b — v2 CORE INTEGRATION ATTEMPTED; BLOCKED BY AN OPEN RESIDUAL BUG IN THE v2 FRONTEND; v1 CORE *NOT* REPLACED (2026-09-21).** Per the user ruling ("simply replace the old model with the v2 model, no back compat is needed") the core was re-pointed at `FrontendV2` and driven with a real ELF. **The tree is left in the SAFE state: `o3_core_cl.py` is PRISTINE v1 and `frontend_cl.py` carries ONLY the additive `FrontendV2` (+411) — `FrontendCL` is NOT deleted.** New RED test file `pymtl3/o3-block-tests/Testbench/test_o3_core_v2.py` (8 tests, all watched fail first and all still RED). All baselines re-verified AFTER the probes were rolled back: FrontEnd **89** (72 v1 + 17 v2), Testbench **116 collected / 108 pass + 8 RED (mine)**, FTQ 153, Fetch 205, Decode 115, BPredUnitV2 183+1xf, BACV2 72, BAC 72+24xf, BPredUnit 99; Rename 84, ROB 59, Commit 65; `cl_checker --fv-strict` clean on `o3_core_cl.py`, `frontend_cl.py`, `bac_v2_cl.py`, `bpred_unit_v2_cl.py`. **Obstacle 1 RESOLVED (re-pointed + the finding is that the v1 anchor was a NO-OP):** the five `U(<iq>.up_fu_nack) < U(bac.bpu.up_bpu_comb)` edges and the `M(icache_resp) < U(bac.bpu.up_bpu_comb)` cycle-break edge were re-pointed at **`s.frontend.bac.bpu.up_process`** — v2's only `@update_once` on the BPU, the block that drains `_pending_squash`/`_pending_update`/`_pending_predict` (exposed at `bpred_unit_v2_cl.py:1346`, already constrained at `frontend_cl.py:975`). `BPredUnitV2CL` has no `fu_nack`/`wb_nack`/`_state_update_fsm_active` at all, so the v1 hang mechanism ("the update-walk FSM stalls the frontend forever") is **structurally absent in v2**; and `up_fu_nack` is a documented **no-op marker** (`int_iq_cl.py:1085` `pass`). The sweep test that proves the edge is `TestNackChainOrdering` (5 `PYMTL3_SCHED_PERM_SEED` values). **BLOCKER 1 — a real constraint cycle in `FrontendV2`:** with `O3CoreCL` building `FrontendV2`, `apply()` dies with `UpblkCyclicError: update_once blocks are not allowed to appear in a cycle [up_backward_bus (@update_once in 'top.control'), up_dispatch (@update_once in 'top.frontend.decode')]`. Bisected to **exactly one edge**, `frontend_cl.py:981` `M(s.backward_ctrl) < M(s.call_decode_bc)`. Removing that single edge makes the whole core elaborate; the *same* edge injected into v1's `FrontendCL` is harmless (`ELAB OK`) — so the cycle is a genuine v2-composition incompatibility inside `FrontendV2`, **not** the `up_bpu_comb` re-point (the cycle is still there with both re-pointed groups removed). **BLOCKER 2 — a v2 frontend correctness divergence (the one that stalls the ELF):** with that one edge removed the core elaborates and RUNS, but `rv64ui-p-add` **TIMEOUTs at 200k cycles** (v1: `exit_code==1` in **2453** cycles). First divergence, on a *deterministic* v1-vs-v2 commit-PC stream diff (committed instruction #484): v1 retires 0x80000544 → **0x80000528** (the `bne` back-edge target); v2 retires one spurious extra instruction **0x800005fc** first, then 0x80000528. From there the stream drifts but still makes progress at ~250 instr/1000 cyc (so it is a wrong-path/extra-instruction divergence, not a total stall). `0x80000544` is the `bne` back-edge (`beq/bne` at the loop bottom); `0x800005fc` is a **wrong-path instruction that should never be architecturally committed**. v1/v2 agree through the entire first 483 committed instructions, so the v2 frontend's FT formation / prediction is correct for this ELF's whole straight-line prologue and first 4 loop iterations. **NEXT STEP (for the §8/L7–L8 owner — this is a v2 frontend/Case-2-or-3 residual, NOT the core wiring):** diff the FT that BAC v2 forms around pc 0x80000500–0x80000600 against v1's, and check Decode's Case 2/3 handling of the `bne` back-edge at 0x80000544 (the L9a compose file already documents a v1-inherited decode-squash redirect gap that does not repoint Fetch's cached FTQ head). **NOT TESTED / could not test:** the seed sweep, the `store_committed` sanity check, and every ELF above the smoke test — all blocked behind BLOCKER 2.
+
+  - **L3 + L8 LANDED; F-2 FIXED; XPASS CLEARED; L9a DISPATCHED (2026-09-20).** **L3–L5 (`bpred_unit_v2_cl.py`, ~1290 lines) landed:** surface reconciliation **PASSED** — `BPredUnitV2CL` exposes exactly the `StubBPU` port surface BAC was written against, and **BAC was not changed**, so its 72 tests remain meaningful. 47 + 7 tests; BPredUnitV2 128+2xf → **183 passed + 1 xf**; `cl_checker --fv-strict` clean; stable over 10 seeds. **L8 (Fetch/Decode deltas) landed:** `is_exit` is now `>=` (the F-29 ruling) with the **prediction-attach rule unchanged**; mark ① = `is_exit ∧ is_branch`; the **control-miss re-expression** (the landed `not is_branch` conjunct became always-false under the new `end_of_bb` meaning, so the trigger is now "a predicted-taken FT whose exit is not a control instruction"); Decode gains two test accessors only. Fetch 186 → **205**, Decode 105 → **115**. **§5.4 VERIFIED (the headline):** `fd_inst_is_branch` and its `dr_`/`ri_` successors have **zero consumers outside Fetch/Decode** — no downstream block infers "FT terminal" from `is_branch`, so the analyzer's "zero change" claim holds, now because it was *tested* rather than assumed. **F-2 FIXED — and it took three wrong turns, each corrected by evidence.** v1's `train_req` **selects the StorageManager op by arm** (`gshare_cl.py:368-371`): corrective → `chkpt_squash_to(anchor)` (truncate younger, **keep the anchor**), commit → `release_head`. v2 had collapsed both to `release_head`, which frees the list **head** — on the corrective path that is R itself, so R lost its H₀. My first fix ("the BPU already truncated it at §3.4-5") rested on a **docstring** that listed a `cpred.chkpt.squash_to` the code never issued — disproved by temporarily reverting my own added call and re-running. My second (gate on `not squashed`) protected R but left the younger ckpts to the row-lockstep commit, which the Z-promotion test rejected. The third attempt (calling `_squash_to_req_method` from `_train_req_method`) broke 18 gshare tests — that helper *buffers* for `up_process`, so calling it from another callee double-buffers. **Final: issue the SM op DIRECTLY, arm-selected, exactly as v1 does.** Both previously-conflicting tests now pass together, plus k=1 parity. The pinned test is flipped to assert **R's H₀ survives**, and the BPU docstring now describes the real mechanism. **Item 2 done:** the stale `xfail` on `test_the_bpu_with_bimodal_composes_a_cpred_child` (satisfied by L3) is deleted — BPredUnitV2 **183 passed, 1 xfailed** (the remaining xfail is the parity gate, correctly held for L9). **Full sweep green:** BPredUnitV2 183+1xf, BACV2 72, FTQ 153, Fetch 205, FrontEnd 72, Decode 115, BAC 72+24xf, BPredUnit 99. **L9a DISPATCHED** (background agent): **the v2 frontend composition** — user ruling *"simply replace the old model with the v2 model, no back compat is needed"*, so v2 **becomes** the frontend rather than a parallel tree behind a switch. Its three known gaps: **(1)** BAC child attachment + the parent edge **`U(bac.up_tick) < U(bpu.up_process)`** (L3's F-1 — without it §4.2's H₀ is schedule-dependent, so it must be tested under ≥5 `PYMTL3_SCHED_PERM_SEED`s); **(2)** the FTQ→Fetch window facts are only half-wired end-to-end; **(3)** confirm nothing still referenced the deleted `FtqHeadEntry` duplicate. Tests: composes/elaborates; the constraint edge under schedule variation; a window with members attaching end-to-end (`fd_inst_is_member` at the right slot); a single FT flowing BAC→FTQ→Fetch→Decode; `bb_idx` reaching the ROB; and **a real ELF smoke (`rv64ui-p-add`) — which is EXPECTED to expose gaps, with a precise first-divergence report counting as success** for this layer.
+
+  - **L8 DISPATCHED IN PARALLEL WITH L3 (2026-09-20).** Second background agent, disjoint files (L3 owns `bpred_unit_v2_cl.py`; L8 owns `per_thread_fetch_cl.py` + `decode_cl.py`). **L8's deltas (FTQ/Fetch/Decode delta spec §2–§3):** Fetch attach derives `slot = (pc − window_base) >> 1` (**absolute**, `slots_valid` bit test), `is_member`, `is_exit = (pc + inst_size >= ftq_end_pc)` (**changed from `==`, the F-29 ruling**), and **mark ① = `is_exit ∧ is_branch`**; the **prediction-attach rule is unchanged** (terminal-less FTs carry `pred_taken=0`/`pred_target=0`, so broadening `is_exit` cannot leak a prediction); **no `k_cnt` field anywhere** (derived at the BPU from the retained row — assert its absence); interior members must not inherit the FT-level `pred_taken`/`pred_target`; stop-and-jump predicate unchanged, with the new legal state `is_branch=1 ∧ pred_target=0` (any inherited "`is_branch ⇒ pred_target≠0`" assertion must be retired); and the **control-miss re-expression** — the landed `(not is_branch) ∧ end_of_bb ∧ predicted_taken` has an **always-false conjunct** under the new `end_of_bb = is_exit ∧ is_branch`, so the trigger becomes "a predicted-taken FT whose exit is not a control instruction". Decode: the early-mispredict rule unchanged in substance with predicted-NT leading members now first-class; Case 3/BTB-miss unchanged; `k_cnt` deleted from the correction signals. **The headline test:** delta §5.4's unverified claim that "Rename/ROB/Dispatch/FUPool need zero change" — it came from a 2026-09-19 analyzer and was **never checked against the combined (multi-member) FT**; the agent must **test, not read**, whether any downstream block infers "FT terminal" from `fd_inst_is_branch` alone, which would misclassify an interior member, and must **STOP and report** rather than patch a downstream block. Baselines to hold: Fetch 186, Decode 105, FrontEnd 72, FTQ 153, BPredUnitV2 128+2xf, BACV2 72, BAC 72+24xf — both files are currently green shared files, edited in place (plan D10).
+
+  - **L8 LANDED (2026-09-20) — Fetch/Decode v2 deltas.** Files: `per_thread_fetch_cl.py` (attach + mark ① + control-miss re-expression + window plumbing), `decode_cl.py` (two test accessors only, no behaviour change), `interfaces/per_thread_fetch_ifc.py` (`pt_ftq_window_base`/`pt_ftq_slots_valid`/`pt_ftq_slot_size`), `interfaces/fetch_decode_ifc.py` (`fd_inst_slot`/`fd_inst_is_member`). New tests: `Fetch/test_fetch_v2_window.py` (19) + `Decode/test_decode_v2_members.py` (10), all RED-first and every mechanism bite-proven by revert. **§5.4 HEADLINE — VERIFIED, zero change needed downstream:** `fd_inst_is_branch`/`fd_inst_ftq_is_branch` have **no consumer outside Fetch and Decode**; `dr_inst_is_branch`/`dr_inst_pred_taken` exist at the D→R boundary but **nothing reads them** downstream, and Rename's `dr→ri` mapping does not even carry `is_branch` into `DynInstRename`; `end_of_bb`/`bb_idx` are the only terminal carriers (Commit P2 → `bc_commit_end_of_bb` → `BPUUpdateReq.bpu_update_tgt_end` → BPU release). Proven by driving an interior member through real Rename→ROB (`end_of_bb` stays False, the exit's stays True). **Two spec bugs found (F-38, F-39 in the delta spec's open items):** (a) §3.1's Case-2 claim — a leading member predicted NT whose actual direction is taken is **NOT** caught at Decode (the landed Case 2 is gated `isDirectControl ∧ (isUncondControl ∨ pred_taken)`; Decode has no direction knowledge for a conditional) — the uncond member IS caught; corrected in the spec. (b) §2.3's re-expression is implemented as `inst.fd_inst_pred_taken ∧ ¬inst.fd_inst_is_branch` (a pre-decode fact about the exit, not `(¬is_branch) ∧ end_of_bb ∧ ftq_predicted_taken`, whose middle conjunct is always false under mark ①; and not `ftq_predicted_taken ∧ ¬is_branch`, which additionally fires on a `branch_taken=1, is_branch=0` head and leaves the resteer PC inconsistent). Counts after: Fetch 205 (186 + 19), Decode 115 (105 + 10), FrontEnd 72, FTQ 153, BACV2 72, BAC 72+24xf unchanged; BPredUnitV2 164+1xf+1xp with 3 in-flight L3 REDs (`test_the_bpu_config_gate_accepts_bimodal`, `test_anb_set_allocates_a_row_and_a_checkpoint_with_the_live_ghr`, `test_the_accounting_counter_notices_a_missing_release`) owned by the concurrent L3 agent, not by L8. `cl_checker --fv-strict` clean on all four touched files; `py_compile` clean; no `UpblkCyclicError` (both components elaborate and schedule).
+
+  - **SPECS CLEANED + L3 DISPATCHED (2026-09-20).** **Spec hygiene (user direction: "move them to the review record, keep the spec clean"):** three retraction passages were removed from BPU v2 (§1.3's "No `trained[]` state exists", §3.3's "(This corrects an earlier draft …)", §3.4-1's "(An earlier draft claimed Z was flushed …)") and consolidated as **F-37** in the review record. The specs now state only what **is**; `grep` for retraction phrasing across all three v2 specs returns nothing. Two passages were deliberately **kept** because they are normative rather than narrative: §3.3's "No per-member 'already trained' state exists, and none is needed" (an instruction not to add such state) and §3.4-1's reason the §3.3 gate is mandatory (rewritten from "an earlier draft was wrong" into that positive form). **This was the second time a doc-level question surfaced a defect** (the first being the `br_type` comment falsely claiming it was "shared with the landed v1 BTB") — both were **false provenance claims**, text asserting a property that did not hold, which is what made the real problem invisible. **L3 DISPATCHED** (background agent, TDD-enforced): `bpred_unit_v2_cl.py` (Layers 3–5, one file, three serial sub-layers) — **L3 `predict_ft`** (count=0 returns `cur_bb_idx` with no alloc; ANB entry-alloc with `ckpt.ghr == live _ghr`; **side-effect-free reject asserted on BOTH pool occupancy and `_ghr`**; terminal mux; **the bitmap full-vector write + isolation (I-E)**; k pushes in program order; ANB on an all-NT set; **the I-B formation assert**), **L4 `update`** (release `bb_idx` names the row exactly once; the no-leak no-op; **mode routing with NO `trained[]`** per plan D4; **the F-16 regression test** — a pre-terminal member trained after BB_{n+1} began predicting must read BB_n's image; alloc accounting), **L5 `squash`** (**read `R.ckpt.ghr` never the live register**; `k_cnt` derivation uniform across the three Z cases; `g'` for k∈{0,1,2,16}; the window guard; **`g'` survives the same-pass truncation**; the **reachability assert**; RAS/iPred alloc after truncation; retry-never-drop). **The prompt's first task is the surface reconciliation**: BAC was written against `StubBPU`, so the agent must assert its real `BPredUnitV2CL` exposes **exactly** the stub's port surface (names + request/response types) — a divergence would make BAC's 72 green tests meaningless. Baselines to hold: BPredUnitV2 128+2xf, BACV2 72, FTQ 153, BAC 72+24xf. Plan D11 enforced (commit mode deferred; squash-mode-only landing).
+
+  - **F-36 RESOLVED — the outstanding squash is now REGISTER state (2026-09-20).** **Found by the user reviewing the F-35 fix:** *"the pending vars can't keep value across cycle, an on-going squash need to store in state vars."* Correct — a real defect in the landed L6 code. L6 held the un-issued squash in `s._pending_retry_local`, an `s._`-prefixed list written in `@update_once` and **never committed by `@update_ff`** — in this CL discipline not a register but a per-tick local that merely lived on `s`. Three consequences: (1) **no defined lifetime** — `cl_checker`'s R_VAR prefix complaint was pointing at exactly this, and the value survived only by accident of being a mutable attribute never re-initialised at tick top; (2) **one `_next_`-style refactor from a silent R9 violation** — any reset/shadow conversion unaware of it drops an in-flight squash, and dropping is what §1.4/R9 forbids (v2's corrective writes the register from its own H₀ and cannot be reconstructed); (3) **invisible to fv** — nothing tied it to `bacStatus`, so a permanently stuck pending squash holding `Squashing` would not have been caught. **Fix (user ruling: minimal option incl. `rc_pc`):** `_state_pending_squash`/`_next_pending_squash` = `[tid] = (anchor, squash_type, payload, rc_pc) | None`, committed by `up_commit` with the rest of the state, mirrored exactly in the reset arm (R17), and **seeded `_next_ ← _state_` at the top of `up_tick`** — without the seed a second tick starts from `None` and the latched squash is never retried, the same R9 violation in a new disguise. `cl_checker --fv-strict` clean with **no new waiver** (still 2). **Four test corrections the conversion exposed** (all my incorrect assertions, not code bugs): a stale attribute name; asserting `_state_` on the event cycle when the write is in `_next_` (§2.2); asserting the state *clears* while `squash_rdy` was still False — it correctly could not issue, so it correctly stayed latched (my assertion contradicted its own setup); and the clear committing one tick after the issuing tick. **New test** `test_the_outstanding_squash_survives_many_ticks_of_backpressure`: holds the squash off for **5 consecutive ticks**, asserting each cycle that it is still latched, that no squash issued, and that the status still holds `Squashing`, then releases the BPU and asserts exactly one issue — the register property stated directly, which a local or a `pending_*` buffer fails by losing the squash. **Spec §2.1 updated:** `pending_squash` is listed as **register state** with the reason it cannot be a buffer or a local; `issued_tick` as a plain per-tick local with v1's `num_taken` precedent. **BACV2 final: 72 passed.** Sweep green: BAC 72+24xf, FTQ 153, BPredUnitV2 128+2xf.
+
+  - **L6 COMPLETE + F-35 RESOLVED (2026-09-20) — squash merge, one winner per cycle.** **L6 delivered:** `bac_v2_cl.py` (809 lines) + `BACV2/test_bac_v2_cl.py` (**71 tests**) — FSM (4 states, no placeholder), the entry test, the **normative insert order**, formation cases (A-2 dead at the default cap), `hist_full` retry, squash-cancels-the-cycle, anchor = `BPU.cur_bb_idx` tested against a stub whose value **differs from the FTQ head** (so a wrong source is caught), retry-never-drop, the resteer protocol, **absolute `slots_valid` fill** with a transpose-catcher, `ftq_is_branch` on an all-NT set, and absence-asserts for deleted v1 state. `cl_checker --fv-strict` clean. **F-35 [spec gap, resolved by ruling] — a retried squash held `Squashing` with no spec text.** User ruling: **merge, do not hold — one winner per cycle.** Per tid exactly **one `squash_req` issues per cycle**, the **oldest** outstanding one (the pending slot if occupied, else the oldest chain event); **every other squash that cycle merges into it**, nothing queues and nothing is lost. Why the older dominates: every v2 squash anchors at `BPU.cur_bb_idx` (R14), so a younger anchor is at least as new and frees a **strict subset**. **Three corrections to my own analysis, each caught by a test:** (1) the status **DOES hold `Squashing`** while a squash is un-issued — I had called the hold unnecessary; P8's guard is the pending slot, so the hold is what stops P2 generating through an un-applied redirect (the FSM still has **no retry state**, 4 states, §6). (2) **The per-cycle budget must be an explicit flag, not slot occupancy** — the landed `_squash_this_cycle` checked occupancy, but the retry empties the slot on success *before* the priority chain runs, so a later chain source issued a **second** squash; found by a test asserting one call (`assert 2 == 1`), fixed with a per-tick budget set in the single `_issue_squash` choke point. (3) **The retry must not shorten the latency** — I added a line closing the pending status on landing; it broke `assert 20512 == 20480`, and BPU v2 §4.4 fixes why: "commit 2 cycles (N → N+1 squash+FTQ flush → **N+2 Running**)"; a retried squash restores `Running` the cycle *after* it lands. Reverted. **Implementation notes:** the budget is a **per-tick local mutated in place** — not an `s._` attribute (cl_checker R_VAR; v1 keeps the analogous `num_taken` a plain local, `bac_cl.py:723`) and **not rebound** inside `up_tick` (rebinding shadows the closure cell, so the budget never cleared — caught by the anchor test). **Spec text written** into BAC v2 §3.2 (the merge rule), §1.4 (one winner per cycle), §2.1 (both state rows) and §6 (the hold + §4.4 latency). **Three new tests** pin it. **Full sweep green:** BACV2 **71**, BAC 72+24xf, FTQ 153, BPredUnitV2 128+2xf, Fetch 186, FrontEnd 72, Decode 105; `py_compile` clean.
+
+  - **F-34 RESOLVED BY DELETION + L6 DISPATCHED (2026-09-20).** **F-34 fixed as ruled (delete, no v1 back-compat):** `_update_pre_decode`, `update_pc`, their two port declarations, three helper factories (`_make_update_pc_resp`, `_make_update_pre_decode_req`, `_make_update_pre_decode_resp`), the `_do_predict_for_predecode` helper (unused once `_update_pre_decode` went) and the two now-dead interface files (`o3/interfaces/updatepc_ifc.py`, `update_predecode_ifc.py`) are **deleted from `bac_cl.py`** — **258 lines removed** (1781 → 1570 after the seam collapse). Verified: `py_compile` clean, 0 residual references to the deleted machinery anywhere in `bac_cl.py`, and the two interface files have **no remaining production importer**. **24 additional BAC tests** that exercised that machinery are **archived as `xfail(strict=True)`** with a reason naming the deletion (the 13 from L7 plus 11 more: `TestUpdatePC`'s advance/pred-taken cases, `TestUpdatePreDecode`'s no-entry/invalid-request cases, all of `TestDoPredictForPredecode`, and `TestRound3MediumGaps`' four `update_pc_forwards_*` cases) — archived, **not deleted**, so `strict=True` fails if the machinery ever returns. `BAC` is now **72 passed, 24 xfailed**. **Full sweep green:** BAC 72+24xf, FTQ 153, BPredUnit 99, BPredUnitV2 128+2xf, BACV2 2, Fetch 186, FrontEnd 72, Decode 105, Rename 84, ROB 59, Commit 65. **L6 DISPATCHED** (background agent, TDD-enforced): `bac_v2_cl.py` from scratch against BAC v2 §1–§9 — FSM (4 states, no placeholder), the entry test + **normative insert order** (entry test → window read → predict → INSERT → advance bacPC → FTQFull), formation cases with **A-2 dead at the default cap**, `hist_full` retry, **squash cancels the cycle's prediction**, **anchor = `BPU.cur_bb_idx` tested against a stub BPU whose value DIFFERS from the FTQ head** (so a wrong source is caught), retry-never-drop, the resteer protocol, **absolute `slots_valid` fill** (transpose-catcher), `ftq_is_branch` on an all-NT set, and absence-asserts for the v1 state v2 deletes. **Key constraint on the agent:** `bpred_unit_v2_cl.py` does not exist yet (L3 is unstarted), so it must test against a **stub BPU** honouring the frozen §1.6 surface and **report that stub's shape** so L3 can reconcile it against the real thing — the main risk being that a stub's assumed interface diverges from what L3 builds.
+
+  - **L7 COMPLETE — FTQ v2 delta landed; `br_type` collision was a LIVE BUG, not latent (2026-09-20).** **L7 delivered:** `ftq_cl.py` + `ftq_ctrl_ifc.py` + `ftq_read_head_ifc.py` now carry `window_base`/`slots_valid`/`slot_size`; the **`bb_idx` inheritance machinery and `_entries_by_bb_idx` are DELETED** (every FT carries the BPU's index; a BB's FTs share one `bb_idx`); `clear_head_history` clears `bpu_history_valid` **only** and **asserts** the same-cycle pop pairing (F-30); `get_oldest_bpu_anchor`'s docstring corrected to "the oldest BB still queued — NOT a squash anchor". New `test_ftq_cl_spec_v3_window.py` (**23 tests**), 12 call sites in the three existing FTQ files rewritten to the **paired** clear+pop form, and the one test asserting the *old* clear-`bb_idx` behaviour inverted to `test_clear_head_history_preserves_bb_idx`. **F-32 [LIVE BUG]:** `btb_v2_cl.py:70-80`'s private `br_type` table collided with the landed `BranchType` **on every value** (0=COND vs NoBranch, 1=DIRECT vs Return, 2=CALL vs CallDirect, 3=INDIRECT vs CallIndirect, 4=RETURN vs DirectCond) while its comment falsely claimed it was "shared with the landed v1 BTB and the rest of the O3 bpred family". **It was not latent — 19 of L1's 26 tests broke the instant the encoding was corrected**, because L1's `install()` default `br_type=1` meant "conditional" privately but is `Return` landed, so returns consumed no target slot and every window lost its target (`assert 0 == 40960 … target=0`). Only **1 of 26** tests had coincidentally encoded a landed-correct value. The false comment is what made it invisible — it asserted the one property that would have caught it. **Fixed:** constants are now aliases of `BranchType`, comment points at the normative table (BPU §1.6.2 F-26r), 7 L1 literals rebound with **no assertion weakened**. **F-33 [resolved]:** the 13 BAC `_update_pre_decode` failures were a stale-test artifact, **verified dead in the composed model** — `bac.updatepc` is declared (`bac_cl.py:1634`) but **wired to nothing** (no `CallerIfcCL` connects to it; absent from `frontend_cl.py`/`o3_core_cl.py`), matching BAC v2 §1.7's "deleted (unwired dead in v1)". The 13 tests are **archived as `xfail(strict=True)`** with a reason naming the deletion — not deleted, so `strict=True` fails if the machinery returns or the reason goes stale. **F-34 [open, for L6]:** `bac_cl.py:1488` calls `ftq_clear_bpu_history` → `clear_head_history` **unpaired**, tripping F-30's new assert; v1 tolerated it because nothing read the head's `bb_idx`, v2 Fetch does — the v2 BAC must replace that clear-only protocol, not patch the assert. **FULL SUITE GREEN (one dir per session):** FTQ **153** (was 130, +23, 0 lost), BPredUnitV2 **128 + 2 xf**, BPredUnit (v1) 99, BAC **83 + 13 xf**, BACV2 2, Fetch 186, FrontEnd 72, Decode 105; `cl_checker --fv-strict` 0 errors / 0 warnings / 167 waivers.
+
+  - **THREE SPEC ITEMS APPLIED + L7 DISPATCHED (2026-09-20).** **F-23 (index rule) — written into BPU v2 §1.6.2 as normative:** `key_i = _last2byte_key(pc_i, size_i)`, then `index_i = ((key_i >> cfg_inst_shift) ^ ghr) % N` (gshare) / `(key_i >> cfg_inst_shift) % N` (bimodal) — **byte-identical to landed v1** (`gshare_cl.py:608-615`). Recorded why the shift is *not* redundant with the key normalisation: a 4B branch's key is always even, so `key % N` reaches only even indices and **odd indices become unreachable** (measured: 2048 branches → 1024 indices without the shift vs 2048 with). Also recorded that the **v2 split into `batch_lookup_req` + `set_ghr_req` does not touch the rule** (index is a function of `(key, ghr)` alone), and that the lookup `ghr` is **H₀ the live register** while the train `ghr` is **`row.ckpt.ghr`**. **F-26r (`br_type` encoding + slot consumers) — normative table written into BPU §1.6.2:** `br_type` is **the landed `BranchType` enum** (`bpred_unit_cl.py:63-71`: 0 NoBranch, 1 Return, 2 CallDirect, 3 CallIndirect, 4 DirectCond, 5 DirectUncond, 6 IndirectCond, 7 IndirectUncond); slot consumers = **DirectCond, DirectUncond, CallDirect**; returns and all indirects metadata-only (justified by `requiresBTBHit=true` making the `NoTarget→not-taken` override unreachable, so a return/indirect terminal always has a real RAS/iPred provider). Also recorded the **known flag ambiguity**: the boolean tuple `(is_call, is_indirect, is_return)` cannot separate all eight — `br_type` is authoritative, flags are legacy convenience. **F-26 (pool depth) — BPU §3.6 rewritten:** pool is `cfg_slots + 1` **declared** / **16 usable** with index 0 a reserved NULL never handed out; a set may host `ways × cfg_slots` = 64 consumers, so admission **evicts ways** (invalid first, else LRU) and the assert is `needed ≤ cfg_slots`, not `≤ pool`; the whole-window-rebuild sibling destruction is **intended**; and the **measured density is embedded in the spec** (max 8 in any 32B window; 1br=4341, 2=2664, 3=1660, 4=425, 5=211, 6=4, 7=2, 8=4, 16=0) so future re-sizing is a documented decision. **F-25 (ADR-0047 §5) — the false claim is superseded in the ADR itself:** "bit-identical to today" → **structural parity**, with the measured evidence (same `pc`/register: today indexes 104/106, v2 indexes 1588/1590) and the two consequences (acceptance = value-stream diff; the unit parity test must inject today's advanced image). **L7 DISPATCHED** (background agent, TDD-enforced): the FTQ v2 delta — `window_base` + `slots_valid`/`slot_size`, the `is_branch` flip, **deletion of the `bb_idx` inheritance machinery**, the F-30 clear/pop assertion, the `get_oldest_bpu_anchor` docstring correction — **plus Task 0, a real landmine:** `btb_v2_cl.py:70-80` defines a private `br_type` table whose comment falsely claims it is "shared with the landed v1 BTB and the rest of the O3 bpred family", and **every one of its five values collides with the landed `BranchType`** (0=COND vs NoBranch, 1=DIRECT vs Return, 2=CALL vs CallDirect, 3=INDIRECT vs CallIndirect, 4=RETURN vs DirectCond). The agent must fix it test-first against the now-normative table and report whether any L1 test encoded the wrong numbers.
+
+  - **F-31 RESOLVED — member-set representation unified on the BPU's `ft_bitmap` (2026-09-20).** User ruling: match the BPU. So the member set of a window is a **16-bit absolute bitmap** everywhere — `ft_bitmap` on the BPU's BB row (canonical, BPU v2 §2.1) and **`ftq_slots_valid`** on the FTQ entry (BAC §1.1 + delta §1.1), **the same integer, bit-for-bit, with no conversion at any boundary**. Per-slot `inst_size` cannot be implied by a presence bit, so it rides beside it as `ftq_slot_size` (2 bits × 16). Applied consistently across **three** specs (BPU, BAC, FTQ/Fetch/Decode delta) — including the delta's §0 preamble, which now states the representation normatively for all three blocks, and the §5.5 TDD anchor, which now asserts `ftq_slots_valid == ft_bitmap` for the same FT rather than each against a literal. **I was wrong twice here and both are corrected in the record:** (a) my claim that the landed interface style *cannot* express `List[SlotRecord]` was **false** — `List[Dataclass]` is the landed pattern, used in the same file set (`BTBWindowResp.records`, `BackwardControlBus.commit_info`), so the flattening is a **consistency** choice, not a forced one; (b) I had presented it as forced in the delta. The correction is written into the delta §6 F-31 row and the review. **Verified green:** `BPredUnitV2` 128 passed, 2 xfailed.
+
+  - **F-29 RULED, F-30 RETRACTED (2026-09-20).** **F-29 (ruled):** for a terminal-less FT the ending instruction is the one that **ends at the last byte of the FT's aligned address, or crosses the FT aligned end boundary** — so `is_exit = (pc + inst_size >= end_pc)`, a `>=` test rather than an equality, meaning "the last instruction of this FT". `>=` and `==` select the same instruction whenever the FT has a terminal (contiguous instructions, `end_pc = terminal + inst_size`); they differ **only** for terminal-less FTs, the intended scope. **The prediction-attach rule is unchanged and needs no change**: a terminal-less FT carries `ftq_predicted_taken = 0` and `pred_target = 0`, so broadening `is_exit` cannot leak a prediction onto the crossing instruction; the FT-pop test was already `>=` (only the *mark* lagged). Applied in the delta spec §2.1. **Measurement caveat recorded:** the 1.0 %/0.19 % figure is over the **linear disassembly**, so a window straddling two functions shows a gap the linear layout doesn't fill — it is an **upper bound on how often `==` alone is wrong**, not a leak rate. **F-30 (RETRACTED — not a bug):** my claim that clearing the head's `bb_idx` would train row 0 is over-stated. Measured on the landed FTQ: `bb_idx` does read 0 after a clear (`55 → 0`), but the window is **unobservable by any consumer** — (a) all six landed Fetch sites that clear also set `pt_ftq_pop_req` in the same response (`per_thread_fetch_cl.py:1141/1162/1356/1406/1430/1464`), and FTQ applies the clear in Phase 3 and the pop in Phase 5 of the **same `@update_once` pass**, so `_next_head_valid` ends False; (b) Fetch reads **committed** `_state_ftq_head`, updated only by that pass's `@update_ff`, so it never sees `head_valid=True ∧ bb_idx=0` — exactly the review's "FTQ not valid ⇒ decode stalls" argument. **No behavioural change required.** What v2 owes instead, because the pairing is now load-bearing (v1 never read the head's `bb_idx`; v2 Fetch does, on every FT): **state** the clear-must-be-paired-with-pop convention, **assert** it as a protocol violation, and **keep the consumer-side L7 test**. **Also resolved during the delta work (F-31):** `slots[16]` cannot be a fixed array of structs in the landed interface style (dataclasses of `int`/`bool` scalars with `to_dict`/`from_dict`), so it is encoded as `slots_valid` (16-bit mask) + `slot_inst_size` (2 bits × 16) — the same flattening the house style already uses for `flat_dest_reg`, and the form RTL wants anyway. **Verified green after all edits:** `BPredUnitV2` 128 passed, 2 xfailed.
+
+  - **FTQ/FETCH/DECODE V2 DELTA SPEC AUTHORED + AUDITED (2026-09-20).** `docs/block_spec_cl/FTQ_Fetch_Decode_CL_v2_Delta_Spec.md` (365 lines). Chose a **delta, not a rewrite**, per plan D10 (these three are *edited in place*, so their v1 specs stay authoritative for everything not listed). **Contents:** FTQ entry `window_base` + `slots[16]` (absolute indices, `inst_size` 0=2B/1=4B) and the **`is_branch` semantic flip** ("this FT ends the BB", so `is_branch=1 ∧ branch_taken=0` is legal and common — the all-NT edge FT, a state v1's grammar could not express); **deletion of the `bb_idx` inheritance machinery** (every FT carries the BPU's index, so a BB's FTs share one `bb_idx` — which makes `get_oldest_bpu_anchor` **not** a unique-row anchor and makes `_entries_by_bb_idx` collide, both of which forbid keying any squash or lookup on `bb_idx`); the **`clear_head_history` fix** (F-30); Fetch's absolute-slot attach + **`end_of_bb = is_exit ∧ is_branch`**; the **control-miss predicate re-expression** (v1's `not is_branch` conjunct becomes unreachable under the new meaning, so the trigger must become "a predicted-taken FT whose exit is not a branch"); Decode's early-mispredict rule unchanged in substance with the v2 facts (predicted-NT leading members first-class, Case 1 correct *provided* attach keeps `pred_taken` exit-scoped). **§5 audit: 7 verified-consistent claims + 2 flagged for re-verification rather than assumption** — "Rename/ROB/Dispatch/FUPool need zero change" was never checked against the *combined* FT (risk: any block inferring "is the FT terminal" from `is_branch` alone misclassifies interior members); and the `IndirectCond`/`CallIndirect` record ambiguity (F-26) becomes load-bearing at the RAS/iPred boundary. **TWO NEW BLOCKING FINDINGS:** **F-29** an all-NT edge FT can have **no instruction ending exactly at `end_pc`** (BAC ends terminal-less FTs at the 32B-aligned edge; Fetch's mark ① is an exact-end equality) ⇒ no `end_of_bb` carrier ⇒ **the BB row is never released** (I4 violated, hist leak, `drain_complete` never asserts). **Measured** with objdump over 10101 windows / 132 ELFs: 1.0 % of windows, **0.19 % of branch-containing windows** — and it is **prediction-state-dependent** (the same window leaks or not depending on the direction predictor), which is the worst kind to find later. Recommended fix: mark the FT's **last fetched instruction** (look-ahead on `next_pc >= end_pc`) while keeping the *prediction-attach* exact-end test unchanged; **ruling needed before L8**. **F-30** landed `clear_head_history` clears the head's `bb_idx` (`ftq_cl.py:508-515`) — benign in v1, but v2 Fetch reads `head.ft_bb_idx` on every FT to stamp every instruction, so the FT after a clear would stamp `bb_idx=0` and the commit-walk would train **row 0**; v2 must clear `bpu_history_valid` **only** (fix written into the delta §1.3 + a TDD anchor). **Also carried:** F-26 residual (`br_type` numeric encoding + slot-consumer set), F-23 (index rule), F-25 (ADR-0047 §5 re-wording) — all still spec-text-only. **Next:** apply the carried spec text, then dispatch L3 (`bpred_unit_v2_cl.py`) or L7 (FTQ, now unblocked to the extent F-29's ruling allows).
+
+  - **F-26 CLOSED BY MEASUREMENT (2026-09-20) — BTB_v2 shared target slots verified, no code change needed.** Question: does `btb_v2_cl.py` implement the per-set shared target-slot scheme? **Yes, verified by direct probe** (not from the agent's report, which was wrong about what it built): two windows at the *same* offset get **distinct** slots (1 and 2, so not offset-indexed); a dense window filling the 16-slot pool is **evicted** when a second window in the same set needs a slot (so the pool **is** shared across ways); pool is `cfg_slots + 1` declared / **16 usable** with index 0 a reserved null; occupancy recomputed per call with no refcounts. **The agent's claim of "slots are window-offset-indexed, so the rules are unsatisfiable" describes the opposite of what it shipped.** **The real defect is narrower:** the pool holds 16 but one set can host `ways × cfg_slots` = 64 slot consumers at 4 ways — the spec's `needed ≤ 16` assumed one window per set. **Measured the actual density to decide whether that matters** (`riscv64-unknown-elf-objdump -d --no-show-raw-insn`, **172 ELFs** rv64ui/ua/uc/si/mi × p+v, 9311 windows with ≥1 branch): 1 br=4341, 2=2664, 3=1660, 4=425, 5=211, 6=4, 7=2, **8=4, 16=0**. **Max observed 8 = half the slot count**, so two real-density windows fit one pool and the pathology (an all-branch-dense 32B span) never occurs in the corpus; past the cap, eviction is graceful and survivors never read a foreign target. **Pinned by 3 new tests** in `test_btb_v2_cl.py` (**26 passed** total): measured-worst-case coexistence without eviction, the pool's declared shape/null-slot rule, and the pathological 3×16 case asserting *graceful* (so the test survives either pool-sizing decision). **Also — two of my own probes were misreads and are retracted:** I reported "off-15 lost / count=15" as an L1 bug; the 16th record was in `_next_records` awaiting its commit edge while I read `_state_records`. Same error class as F-27 (attributing a partial-view symptom to the design). No L1 defect. **Still open from F-26:** the slot-consumer set and `br_type`'s numeric encoding need spec text (L1 pinned consumers = conds/direct-unconds/direct-calls, returns+all-indirects metadata-only, parsimonious under `requiresBTBHit=true`); and `IndirectCond` vs `CallIndirect` are indistinguishable from a record — matters at L3's RAS logic.
+
+  - **L1/L2/L2b COMPLETE — 125 passed + 2 xfailed, v1 baselines unchanged (2026-09-20).** All three layers green on canonical: **L1 `btb_v2_cl.py`** (950 lines, 23 tests, seed sweep {0,1,2,3,7,42,99}) — window-organized set-associative BTB, `index = win % num_sets` with the naive-form regression guard, window-offset-indexed shared target slots, occupancy recompute, evict-to-admit, one MRU per read; **L2 `gshare_v2_cl.py`** (27 tests, 8 targeted mutants incl. v1's fused-alloc and register-writing `squash_to`, all 4 port-surface tests); **L2b `bimodal_v2_cl.py`** (419 lines, 33 tests + 1 xfail, 10 seeds; mechanisms reverted to force RED where tests passed first-run). `BPredUnitV2` **125 passed, 2 xfailed**; `BACV2` 2 passed; v1 `BPredUnit` **99 passed** unchanged; `cl_checker --fv-strict` clean on all three. **Four findings, two of them mine to correct:** **F-23 (spec gap, found by L2+L2b diverging)** the v2 counter-index rule was unstated and the two agents made *opposite* choices; L2's `((key >> instShift) ^ ghr) % N` is bit-identical to v1, while L2b's reported *"drop the shift, the key is already normalised"* is **wrong** — a 4B branch's key is always even, so `key % N` addresses only even indices and **odd indices become unreachable** (2048 branches → 1024 indices; one 32B window collapses to {2,6,…,30}). The `>> instShift` is the independent "2 branches per 4 bytes" density factor, not redundant with the 2-byte normalisation. Normative rule written into the review. **F-25 (incorrect spec claim)** ADR-0047 §5's "one-member FTs are bit-identical to today" is **false**: v1's ckpt carries the store-time-**advanced** image, v2's carries **H₀**, so counter indices differ by construction (measured v1 104/106 vs v2 1588/1590 in a 4096-entry table). Both designs are self-consistent (lookup image == train image), so the correct claim is **structural** parity; plan D3 corrected to make the acceptance gate a **value-stream** diff and R12 added — **L5 must explicitly confirm §3.4-2's literal `(H₀ << (k+1)) | taken` is intentional** rather than a one-shift transcription. **F-26 (spec gap)** §3.6's slot pool is self-contradictory (`targets[16]` + "never hard-fails" only consistent if slots are window-offset-indexed, shared across ways — L1's implementation) and the slot-consumer set is underivable from flags alone; L1 pinned consumers = conds/direct-unconds/**direct** calls, returns and all indirects metadata-only, parsimonious given `requiresBTBHit=true`. Also flagged: `IndirectCond` vs `CallIndirect` are indistinguishable from a record — matters at **L3's RAS logic**. **F-27 (L1's claim is FALSE — do NOT propagate)** L1 reported "`@update_ff` blocks execute only partially (a 4-array for-loop commit copied only the last)". I probed this model's pymtl3 three ways — whole-array, elementwise for-loop, and L1's exact reset-arm+return structure — and **all three commit fully**. The 20 red tests had a different, still-unexplained cause; L1's recorded cause must not be relayed to L3–L5 as a pymtl3 constraint. **F-28 (harness bug, fixed by me)** L0's `install_window` poked `btb._state_windows` and the harness read via a test-only `window_read`, both correctly deleted by L1; rewrote the fixture to drive the real `update_req` port and the real `window_req` read — 4 harness tests green. Lesson: **fixtures must use the real interface or they become tests of the hook they were built against.** **Next:** L3–L5 (`bpred_unit_v2_cl.py`, one file, serial) consuming the frozen cPred_v2/BPU ports; L7 still needs the FTQ/Fetch/Decode v2 spec authored first.
+
+  - **L1/L2/L2b DISPATCHED IN PARALLEL (2026-09-20).** Three background implementers, one per file, all TDD-enforced with mandatory RED evidence: **L1 `btb_v2_cl.py`** (12 tests — window read, `index = win % num_sets` with a naive-formula regression guard, tag, 16-member windows, shared target slots, occupancy recompute, evict-to-admit never hard-fails, coalesced trainings, one MRU per window read, 1-cycle visibility, return/indirect metadata-only); **L2 `gshare_v2_cl.py`** (10 tests — pure batch read with occupancy-unchanged, single-`_ghr` image, ordered k-bit pushes, `chkpt_alloc` H₀ snapshot, `set_ghr_req`, **`squash_to` truncation-only with no GHR write** (a deliberate v2 change from v1 `gshare_cl.py:741`), intra-`up_process` order, train index assertion, reset seeds both `_ghr` images, **k=1 trajectory parity against unmodified v1 `GshareCL`**); **L2b `bimodal_v2_cl.py`** (8 tests — the frozen port surface, pure batch read, 2-bit counter saturation, mode routing per D4, truncation-only squash_to, reset). Each prompt carries the TDD Iron Law, `pymtl3-modeling`, the **frozen-interface rule (a needed field change is a plan gap to REPORT, not to patch)**, file-ownership boundaries (they share a directory — run only your own test file), and the two baselines to hold (`test_btb_cl.py`, `test_gshare_cl.py`). Interfaces were frozen at L0 so the three files are disjoint. **Next after they land:** merge to canonical, run L7's FTQ delta (which needs the FTQ/Fetch/Decode v2 spec — the review's §6.4 open item), then L3.
+
+  - **L0 COMPLETE + TWO SPEC BUGS + ONE DESIGN BUG (2026-09-20).** **L0 (harness + interface freeze) landed on canonical:** test dirs `pymtl3/o3-block-tests/{BPredUnitV2,BACV2}/` with the conftest path strategy copied verbatim, `*_ifc_v2.py` frozen from the specs' §1 tables, skeletons `btb_v2_cl.py`/`bpred_unit_v2_cl.py` (harness hooks only — no v2 block logic, no ANB/bitmap/k_cnt). **Result: BPredUnitV2 38 passed + 4 intended-RED (L2/L2b) + 1 xfail; BACV2 2 passed; baselines unchanged (`BPredUnit` 58 passed).** Every test was mutation-checked to prove it bites (adding `k_cnt` → `Extra items in the left set`; accepting `tage` → `DID NOT RAISE`). The **parity harness is real and verified end-to-end**: `python3 tools/run_o3_trace.py <elf> --no-ifc-trace --no-line-trace --seed N -o <dir>` on `rv64ui-p-add` → PASS in 8.8s → **382-entry value stream**; the comparison path was confirmed to bite (v1-stand-in equal → True; truncating one entry → False). L9 flips it required by deleting the `xfail` and pointing `_v2_core_pymtl3_dir()` at the v2 core. **BUG F-21 (spec, fixed):** §1.2 declared `inst_size(2b: bytes)` while §3.6 said `(1b: 2B/4B)` — **a 2-bit field cannot hold 4**, so §1.2 was unimplementable. Resolved to **1 bit, 0 = 2 bytes, 1 = 4 bytes** everywhere (normative in §1.2, cross-referenced from §3.6/BAC §1.1), matching the landed BTB (`btb_cl.py:58`); L0's frozen field updated + a boundary test added. (The agent's "ambiguous value 2" reasoning was wrong — values 0/2 both mean 2B and 1/4 both mean 4B; only the width was broken.) **BUG F-22 (spec, fixed):** §3.1 step 1 read `records[i].pc`, which is not a field (the same spec says `pc = window_base + 2*offset` is derived) → fixed to the derived form with a comment, so L3 does not add a second source of truth. **BUG F-20 (DESIGN, resolved by deferral):** the V2 amendment reduced ADR-0047 §6's FTQ slot from `{slot_valid, br_type, pred_taken, inst_size}` to `{valid, inst_size}` on the reasoning that per-slot pred is redundant (leading members are not-taken by construction) — true for the **predict** path, false for the **train** path, which needs the direction. Compounded by BPU §2.1's "born pointer-only; never filled with branch identity data": v1's row held per-branch `actuallyTaken` (set at predict `bpred_unit_cl.py:1641`, overwritten by the corrective `:2210`, trained at `:1871`), v2's holds none, and `ft_bitmap` is valid-only — so **commit mode has no training direction**. Squash mode is unaffected (the corrective carries `bpu_squash_taken`). **Ruling D11: commit mode is DEFERRED** (BPU §9 already scopes it TAGE-only); the first landing is squash-mode-only with `cfg_cpred_train_mode != "squash"` raising at construct, §3.3's commit arm specified-but-unimplemented, and L4.4 `xfail(strict=True)` so it cannot be silently deleted. **Ruling D10: rebuild scope = new v2 blocks (BTB/cPred/BPU/BAC) + in-place edits to FTQ/Fetch/Decode** — v1 files are not rewritten. Plan updated: D10/D11 added, risk R11 records F-20, L4.4 deferred, L9 squash-only. Review record carries F-20/F-21/F-22.
+
+  - **GRILL RESOLVED + L0 DISPATCHED (2026-09-20).** Four plan questions grilled and closed, one of which overturned a spec error: **(1) `trained[]` — DELETED.** I had written BPU §3.3's commit train arm with **no train-mode gate**, then invented a `trained[16]` row field to suppress the resulting duplicate. Neither is needed: exactly-one-counter-update is enforced by **mode routing** alone — verified in landed v1 (`gshare_cl.py:684/714`: the squashed arm writes counters in `squash` mode, the non-squashed arm only in `commit` mode; `cpredSquashTrained` is bookkeeping only per its own comment). The real defect was the missing gate; my premise was also wrong (a mispredicting branch is **NOT** flushed from the commit stream — commit marks its ROB entry `end_of_bb` at `commit_cl.py:1050-1063`, which *is* R2's mark ②, and it retires). Spec fixed in three places: §2.1 (`trained` row deleted), §3.3 (mode gate + the one-update rule table), §3.4-1 (its *justification* corrected — the gate was right, the reason "Z is flushed from the commit stream" was wrong); §1.3's guard paragraph rewritten. **(2) Commit-side member emit — DERIVED, no new field:** `update_req` already fires per retiring inst (commit retires 1/cycle, `rob_retire_count = 1`); membership comes from `row.ft_bitmap`. Residual risk R2: `bc_inst_size` is currently populated only on the mispredict path — verify in L0.3. **(3) Microbench — follow-up, not first landing:** ship with `assert(not multimember_ft)` as a temporary guard (the folding path is reachable at cap 16 but unexercised composed), flip to `assert(multimember_ft > 0)` when the microbench lands. **(4) Bimodal — IN SCOPE:** new layer **L2b `bimodal_v2_cl.py`** as a second implementation of the frozen cPred_v2 port surface, parallel with L1/L2. Plan updated to 381 lines: D4/D5/D8/D9 added, L2b section written, L4.6/L4.7 reworded to test mode routing, L9 restructured, risks R1/R2/R10/R7 revised, §12 closed. **L0 DISPATCHED** (background agent, canonical, TDD-enforced): `o3-block-tests/{BPredUnitV2,BACV2}/` dirs with the verbatim conftest path strategy, RED→GREEN on the first harness test before any skeleton, `*_ifc_v2.py` interface freeze (one round-trip test per port, **no field added — a missing/inconsistent field is a spec bug to report, not to patch**), the cPred_v2 port-surface contract test (gshare ≡ bimodal), the config-surface test (gshare/bimodal elaborate, others raise), and the **parity harness written at L0 and left `xfail(strict=False)`** as the standing acceptance gate that flips required at L9.
+
+  - **TDD PLAN WRITTEN (2026-09-20) — `docs/superpowers/plans/2026-09-20-plan-v2-tdd.md` (335 lines), awaiting user sign-off.** Layered bottom-up TDD for the whole v2 frontend, one behavior per test, strict RED→GREEN→REFACTOR with a mandatory *verify-RED* step per test. **Layers:** L0 harness + interface freeze (block-test dirs `BPredUnitV2`/`BACV2`, copy of the landed conftest path strategy; port round-trip tests per §1 table; **the v1-vs-v2 parity harness written at L0 and left standing as the acceptance gate**) → **L1 `btb_v2_cl.py`** (12 tests: `win % num_sets` indexing with a naive-formula regression guard, tag, 16-member windows, shared target slots, evict-to-admit, MRU-per-window-read) ∥ **L2 `gshare_v2_cl.py`** (10 tests: pure batch read with occupancy-unchanged, single-image, ordered k-bit pushes, **squash_to truncation-only**, intra-`up_process` order, reset seeds both `_ghr` images) → **L3 `predict_ft`** (11: ANB entry, side-effect-free reject, bitmap full-vector write + isolation, I-B formation assert, all-NT ANB) → **L4 `update`** (9: release `bb_idx` names the row, **pre-terminal member trained after BB_{n+1} began predicting reads BB_n's image** = the F-16 regression test, double-train guard, alloc accounting) → **L5 `squash`** (11: `k_cnt` derivation uniform across the three Z cases, `g'` for k∈{0,1,2,16}, window guard, `g'` survives the same-pass truncation, **reachability assert**, `rdy=False` retried) → **L6 `bac_v2_cl.py`** (13: FSM, entry test + insert order, squash cancels the cycle's prediction, **anchor = `BPU.cur_bb_idx` asserted against a differing FTQ head**, absolute `slots[]` fill with a transpose-catching test) → **L7 FTQ** (reuse the 35 RED tests from `sa-ftq-walk-pymtl3`) → **L8 Fetch/Decode** (NT-member rules; verify the zero-change claim in Rename/ROB/Dispatch/FUPool rather than assuming) → **L9 integration** (smoke, **branch-dense microbench asserting `multimember_ft>0` and `k_cnt_nonzero>0`**, parity gate flipped required, vector ELFs by **value stream**, `PYMTL3_SCHED_PERM_SEED` sweep, remote farm authoritative). **Key plan decisions:** bottom-up one layer at a time; **the k≥2 folding path is tested from L1, not at integration** (F-14 — every new mechanism fires only at k≥2); k=1 parity is a standing acceptance gate; D4 the `trained[]` row field is a **spec gap** for the double-train guard; D5 the Commit-side per-member emit is a **new mechanism** (commit retires 1/cycle, not a re-gating); D7 I-B asserted at formation because a valid-only bitmap makes a violation silent. **Verified baselines before any work:** BPredUnit 40 passed, gshare 18 passed via `/home/chenpeng/gem5/venv/bin/python3 -m pytest` in the block-test dir. 4 open questions for sign-off (§12): `trained[]` field, Commit emit shape, L9 microbench scope, bimodal out-of-scope confirm.
+
+  - **SPEC EDITS APPLIED (2026-09-20) — the punch list is written into the docs.** `BAC_CL_v2_Block_Spec.md` (412 lines) and `BPredUnit_CL_v2_Block_Spec.md` (738 lines) now carry all round-1..3 rulings in place, plus ADR-0047 §5/§9. **BAC:** §0 gains the row fields (`{ft_wbase, ft_bitmap}`), the **H₀ reader rule** ("a retained row supplies its own BB's H₀, never the live register"), the **`ftq_is_branch` restatement** ("this FT ends the BB", validated by `per_thread_fetch_cl.py:1398-1405`), and `k_cnt` as a **BPU-derived local** (5 bits at cap 16, no port); §1.1 `slots[]` **absolute window index** fill rule (required by the bitmap prefix popcount) + duplicate-`bb_idx` note; §1.3 **no FTQ anchor** (`ftq_anchor_idx` deleted) and anchor = `BPU.cur_bb_idx`; §1.4 **R9 retry-never-drop**; §1.5 `bc_k_cnt`/`dec k_cnt` deleted + the `bb_idx ≥ 0` anchor contract; §3.2 squash-cancels-prediction stated as structural (P1→`Squashing` blocks P2); §3.3 **entry test + normative insert order** (entry test → window read → predict → INSERT → advance bacPC → FTQFull) + A-2 dead at the default; §5.4 promotion wording (R2); §7 A-2 marked DEAD, A-4/A-6 added; §8 delta rows; §9 cap 16. **BPU:** §0 adds the **H₀ reader rule** + I1's corrective-path note (the round-2 "residue" claim retracted) + I4's "the marked commit whose `bb_idx` names the row"; §1.1 `records[]` FT-relative vs absolute `offset`; §1.3 **`train_member` + `pc`/`inst_size`/`pred`** (F-3's event source) + the double-train guard; §1.4 `bb_idx = cur_bb_idx`, `k_cnt` row **DELETED**, R9; §1.6.2 `squash_to` = **truncation-only, no GHR write** (F-6 option a) with the normative intra-`up_process` order `update_hist → set_ghr → squash_to → train`; §2.1 the **bitmap** fields + I-A…I-E invariants; §2.2 **`is_reachable` KEPT and load-bearing** (R15 — reverses the round-2 ruling); §2.4 **BB-end + corrective allocation** (R4/R12) with the after-truncation ordering and −1 sentinels; §3.1 step 6 **full-vector bitmap write**; §3.3 release rule + commit-mode member train; §3.4 **`k_cnt` derived from `R.ft_bitmap`**, `ASSERT hist.is_reachable(R)`, RAS alloc after truncation; §3.7 reset seeds both `_ghr` images; §6 no-fallback posture + **8 required TDD anchors** (branch-dense microbench, I-B violation, bitmap isolation, reachability assert, no-drop, per-member train); §1.5 new perf pulses `multimember_ft`/`k_cnt_nonzero`/`i1_violation`; §9 the ADR-0047 §5 supersession. **ADR-0047:** §5 payload sentence marked SUPERSEDED with the reasons; §9 `cfg_ft_max_branches` → 16 with the microbench requirement. Consistency sweep run: no residual `k_cnt`/`ftq_anchor_idx`/terminal-only references left except the intended derived/sentinel statements; code fences balanced.
+
+  - **Grill round 3 (2026-09-20) — review complete; 6 new findings all resolved, 1 erratum.** Rulings **R8** `cfg_ft_max_branches` → `FT_SIZE/min_inst_size = 16` ("all FT slots can be NT") + a **required** branch-dense microbench (two 2B conds in one 32B window) as a TDD anchor — every R7 mechanism is exercised only at k≥2, so without it the whole folding path lands untested; knock-ons: delete the stale `k_cnt`/`bc_k_cnt` interface text (already dropped per R10), rewrite BAC §9's cap row (derived local = 5 bits), mark A-2 dead at the default, and note 16 all-NT members makes `k_cnt=16` live (max I-B exposure). **R9** `rdy=False` ⇒ **retry, never drop** (v2's corrective writes the register from its own H₀, so a dropped corrective is unreconstructable — unlike v1's live-anchor restore). **R11** the bitmap is **row-resident**, reverting C4's register proposal: it is built on the BB's ending FT and written to that FT's row at the ending-FT cycle, so the next cycle's fresh allocation leaves it untouched — snapshot lifetime == row lifetime == through every member's commit. C4's register form fails because BB_{n+1}'s FT overwrites the live bitmap while BB_n's pre-Z members still retire (BPU §3.4's own "may already have predicted … die untrained" note). **R12** RAS/iPred: allocate at the ending-FT cycle for a BB-end call/return/indirect **and** on any corrective needing a RAS/iPred state change — landed v1 behaviour confirmed (`_ras_correct` Case 1 fires a fresh push/pop, `bpred_unit_cl.py:2607-2645`; a BTB-miss jalr is exactly this), with the ordering rule that the fresh alloc lands **after** §3.4-5's truncation. **R13** I-A confirmed (one member-bearing FT per BB), so the prefix-popcount assumption is sound. **R14** type-0 squash anchor = **`BPU.cur_bb_idx`** — resolves F-12 and supersedes R6's "passed down from upstream" for *sourcing*: `bac_resteer` is raised when the PC is **outside the FTQ range** (`per_thread_fetch_cl.py:1130-1142`), i.e. exactly when the head's `bb_idx` is stale, so no producer bundle can supply it. **R15** assert, no fallback — strictness at the **BPU boundary** (the Tolerant no-op is in the *shared* StorageManager, so a global assert would change FTQ/LSQ/ROB too); this **reverses the round-2 `is_reachable` ruling** — the port is needed again as the assertion's input. **Erratum:** the round-2 claim that I1 is "false on the corrective path" is **retracted** — re-derivation shows `row.ckpt.ghr == H₀(BB) == live _ghr` at every predict of every BB, corrective included; what is true (and is what makes §3.4-1 correct) is that the retained row **outlives its BB's predict window**, so the consumer rule is "**the row supplies its own BB's H₀**". **Net: 19 findings, 12 resolved/retired, 7 open** — F-4 (RAS/iPred restatement + allocation rule), F-5 (FTQ insert order), F-6 (intra-`up_process` order), F-7 (reset `_next_ghr`), F-8 (doc: snapshot line + ADR-0047 §5 supersession), F-9 (`slots[]` absolute indexing), F-13 (`update_predecode` justification). **§6 punch list has 17 items**, split into BAC/BPU spec-text edits (5), doc/interface edits (5), owed restatements (2), cross-block work (3: Decode NT-member rules, Commit per-member emit + guard, F-13), then fold-into-specs + re-grill + rewrite the v2 plan-set.
+
 
 **2026-09-17 — Task COMPLETE + COMMITTED: ADR-0046 — the squash-range ledger is DELETED; the SRE pool (ADR-0034) is now the ROB free-on-complete walk's range source.** End-to-end in one session: measurement → grill → plan-set → ADR → implement → independent verification → commit.
 

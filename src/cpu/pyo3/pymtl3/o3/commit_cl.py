@@ -327,9 +327,6 @@ class CommitCL(Component):
         #                    the BAC BPU training walk; Frontend Spec §3.4).
         s._next_bc_bb_idx = [-1] * s._cfg_max_threads
         s._next_bc_commit_bb_idx = [None] * s._cfg_max_threads
-        # ADR 0016: committed head is this block's terminal (gates the hist
-        # release in the BPU walk).
-        s._next_bc_commit_end_of_bb = [False] * s._cfg_max_threads
         # DEBUG: track last committed PC (not +4) for trace comparison
         s._next_bc_committed_pc = [0] * s._cfg_max_threads
         s._next_bc_interrupt_pending = [False] * s._cfg_max_threads
@@ -509,9 +506,6 @@ class CommitCL(Component):
         # entry by seqnum — used by the IEW-squash path to recover the
         # mispredicted branch's bb_idx for bc_bb_idx (corrective squash).
         s.rob_find = CallerIfcCL(Type=ROBFindResp)
-        # rob_set_end_of_bb (ADR 0016 site (c)): buffered by-seqnum write to
-        # mark a taken BTB-missed cond's ROB entry end_of_bb.
-        s.rob_set_end_of_bb = CallerIfcCL(Type=None)
         s.cmt_rmap_req = CallerIfcCL(Type=CommitRenameMapResp)
         s.cmt_fl_req = CallerIfcCL()
         s.cpu_trap = CallerIfcCL()
@@ -876,7 +870,16 @@ class CommitCL(Component):
                     # round-28 (P1 illegal): carry the trap-origin Simple
                     # squash anchor (head's bb_idx captured at trap-set) into
                     # bc_bb_idx so BAC _bulk_squash_to releases younger rows.
-                    s._next_bc_bb_idx[tid] = s._state_cmt_simple_bb_idx[tid]
+                    # I6 (plan-set 2026-09-22, Fix 3): this carrier NAMES a
+                    # row (or is negative = no anchor).  An entry with no
+                    # known row must not become the legal index 0 — map the
+                    # absent case onto the carrier's own no-anchor sentinel
+                    # so bac_cl.py:513's `sq_anchor < 0` stays an int test.
+                    s._next_bc_bb_idx[tid] = (
+                        s._state_cmt_simple_bb_idx[tid]
+                        if s._state_cmt_simple_bb_idx[tid] is not None
+                        else -1
+                    )
                     # Mark this as a trap squash so rename restores spec_map
                     # from arch_map (precise architectural state) instead of
                     # from a stale checkpoint.  Instructions after the most
@@ -914,7 +917,12 @@ class CommitCL(Component):
                     # round-28 (P1 illegal): carry the squashAfter-origin
                     # Simple squash anchor (serialize-after head's bb_idx,
                     # captured when SquashAfterPending was set) into bc_bb_idx.
-                    s._next_bc_bb_idx[tid] = s._state_cmt_simple_bb_idx[tid]
+                    # I6: see the trap-anchor note; absent -> no-anchor (-1).
+                    s._next_bc_bb_idx[tid] = (
+                        s._state_cmt_simple_bb_idx[tid]
+                        if s._state_cmt_simple_bb_idx[tid] is not None
+                        else -1
+                    )
                     s._next_bc_iew_squash[tid] = True
                     s._next_bc_decode_squash[tid] = True
                     s._next_bc_rename_rob_squashing[tid] = True
@@ -1039,27 +1047,21 @@ class CommitCL(Component):
                                                 _find_resp is not None
                                                 and _find_resp.found
                                             ):
+                                                # I6 (plan-set 2026-09-22,
+                                                # Fix 3): the mispredicted
+                                                # branch's OWN row; if the
+                                                # entry carries no known row
+                                                # the carrier must stay a
+                                                # negative "no anchor" (the
+                                                # corrective squash then has
+                                                # no row to name), never the
+                                                # legal index 0.
                                                 s._next_bc_bb_idx[tid] = (
                                                     _find_resp.inst.robhi_bb_idx
+                                                    if _find_resp.inst.robhi_bb_idx
+                                                    is not None
+                                                    else -1
                                                 )
-                                                # ADR 0016 site (c): the taken
-                                                # BTB-missed cond becomes its
-                                                # block's terminal (younger
-                                                # inst are squashed). Mark its
-                                                # ROB entry end_of_bb via the
-                                                # buffered by-seqnum write so
-                                                # the commit-walk free can gate
-                                                # off it.
-                                                if (
-                                                    _find_resp.inst.robhi_bb_idx
-                                                    >= 0
-                                                ):
-                                                    # P1: end_of_bb write is
-                                                    # keyed by (tid, rob_idx).
-                                                    s.rob_set_end_of_bb(
-                                                        tid,
-                                                        mp.ic_misp_rob_idx,
-                                                    )
                                                 # ADR-0015 (c): carry the
                                                 # mispredicted branch's ACTUAL
                                                 # pc (from the ROB) so the
@@ -1408,8 +1410,12 @@ class CommitCL(Component):
                             # bc_bb_idx for _bulk_squash_to; without this it
                             # stays -1 (default) and releases nothing, pinning
                             # the hist/ck pool full (0x1f8 self-loop leak).
+                            # I6 (plan-set 2026-09-22, Fix 3): absent -> -1,
+                            # the carrier's documented no-anchor sentinel.
                             s._next_cmt_simple_bb_idx[selected_tid] = (
                                 head.robhi_bb_idx
+                                if head.robhi_bb_idx is not None
+                                else -1
                             )
                             s._next_no_squash_from_tc[selected_tid] = True
                             _int_fault = s._state_interrupt[selected_tid]
@@ -1514,8 +1520,14 @@ class CommitCL(Component):
                                 # Simple/trap squash anchor from the ROB head's
                                 # OWN bb_idx (captured while head still points at
                                 # the MCE-faulted instruction).
+                                # I6 (plan-set 2026-09-22, Fix 3): the head's
+                                # OWN row; absent -> -1 (the carrier's
+                                # documented no-anchor sentinel, reset
+                                # init) so bac_cl.py's `< 0` test holds.
                                 s._next_cmt_simple_bb_idx[selected_tid] = (
                                     head.robhi_bb_idx
+                                    if head.robhi_bb_idx is not None
+                                    else -1
                                 )
                                 s._next_no_squash_from_tc[selected_tid] = True
                                 _mce_updates = _build_head_trap_dict(
@@ -1671,8 +1683,14 @@ class CommitCL(Component):
                                 # Simple/trap squash anchor from the ROB head's
                                 # OWN bb_idx (captured while head still points at
                                 # the faulting instruction).
+                                # I6 (plan-set 2026-09-22, Fix 3): the head's
+                                # OWN row; absent -> -1 (the carrier's
+                                # documented no-anchor sentinel, reset
+                                # init) so bac_cl.py's `< 0` test holds.
                                 s._next_cmt_simple_bb_idx[selected_tid] = (
                                     head.robhi_bb_idx
+                                    if head.robhi_bb_idx is not None
+                                    else -1
                                 )
                                 # noSquashFromTC: prevent TC squash during
                                 # trap critical section (Spec Section 3.6)
@@ -2012,13 +2030,14 @@ class CommitCL(Component):
                             )
                             # bpred arc: emit the committed head's bb_idx so
                             # BAC fires the BPU training walk (Frontend §3.4).
+                            # I6 (plan-set 2026-09-22, Fix 3): the commit's
+                            # own BB row rides as itself, INCLUDING `None`
+                            # ("no row") — the carrier's documented
+                            # convention (bac_ctrl_ifc.py:45).  It is a row
+                            # index, NOT a seqnum, so no numeric fallback.
                             s._next_bc_commit_bb_idx[selected_tid] = (
                                 head.robhi_bb_idx
                             )
-                            s._next_bc_commit_end_of_bb[selected_tid] = (
-                                head.robhi_end_of_bb
-                            )
-
                             # Store flag
                             commit_committed_stores_flag[selected_tid] = True
 
@@ -2141,8 +2160,14 @@ class CommitCL(Component):
                                 # instr) — NOT at Phase-2 squash-fire, where head
                                 # has advanced past it. Corrigates round-21's
                                 # _next_last_valid_bb_idx (also -1 for BTB-hit).
+                                # I6 (plan-set 2026-09-22, Fix 3): the head's
+                                # OWN row; absent -> -1 (the carrier's
+                                # documented no-anchor sentinel, reset
+                                # init) so bac_cl.py's `< 0` test holds.
                                 s._next_cmt_simple_bb_idx[selected_tid] = (
                                     head.robhi_bb_idx
+                                    if head.robhi_bb_idx is not None
+                                    else -1
                                 )
 
             # --------------------------------------------------------------
@@ -2777,10 +2802,9 @@ class CommitCL(Component):
                 s._next_bc_branch_taken = [False] * s._cfg_max_threads
                 # R17: bpred arc bb_idx carriers — reset to construct inits
                 # (-1 / None = no-branch sentinel, same as the per-cycle
-                # up_commit clear; ADR 0016 end_of_bb gate defaults False).
+                # up_commit clear).
                 s._next_bc_bb_idx = [-1] * s._cfg_max_threads
                 s._next_bc_commit_bb_idx = [None] * s._cfg_max_threads
-                s._next_bc_commit_end_of_bb = [False] * s._cfg_max_threads
                 s._next_bc_interrupt_pending = [False] * s._cfg_max_threads
                 s._next_bc_clear_interrupt = [False] * s._cfg_max_threads
                 s._next_bc_trap_pending = [False] * s._cfg_max_threads

@@ -12,6 +12,7 @@ from typing import (
     Any,
     Dict,
     List,
+    Optional,
 )
 
 from ..params import O3Params as P
@@ -43,9 +44,6 @@ class BACBackwardCtrlBus:
     bc_commit_bb_idx: List[int] = field(
         default_factory=lambda: [None] * P.MaxThreads
     )  # BasicBlockIdxWidth per thread (for training walk boundary); None means not provided
-    bc_commit_end_of_bb: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
-    )  # ADR 0016: committed head is this block's terminal (gates the hist release)
 
     # --- Decode signals (Section 3.3.2) ---
     # Decode squash can only occur for one thread per cycle (scalar + tid)
@@ -63,10 +61,10 @@ class BACBackwardCtrlBus:
     # BTB instruction-size encoding (1=32-bit, 0=16-bit RVC) for the branch
     # discovered at decode — used to train the BTB entry with the correct size.
     dec_bpu_inst_size: int = 1
-    # BTB-miss branch metadata for the type=2 placeholder squash (spec
+    # Decode->BAC branch metadata for the decode-initiated squash (spec
     # BPredUnit §3.6): the branch PC (pc=), the actual target (target=), and
-    # branch type/call/uncond flags. Fixes the compound bug where BAC sent
-    # pc=target (bac_cl P3b swap). Added 2026-08-16 bpred recreation.
+    # branch type/call/uncond flags.  The former `type=2` placeholder squash
+    # is DELETED; these fields drive the type=0/1 squash paths.
     dec_bpu_pc: int = 0  # Branch PC
     dec_bpu_branch_type: int = 0  # BranchType enum (3 bits)
     dec_bpu_is_call: bool = False  # Is call instruction
@@ -91,7 +89,6 @@ class BACBackwardCtrlBus:
                 _u8(v) if v is not None else None
                 for v in self.bc_commit_bb_idx
             ],
-            "bc_commit_end_of_bb": [bool(v) for v in self.bc_commit_end_of_bb],
             "dec_bpu_squash": bool(self.dec_bpu_squash),
             "dec_bpu_tid": self.dec_bpu_tid,
             "dec_bpu_next_pc": _u64(self.dec_bpu_next_pc),
@@ -121,9 +118,6 @@ class BACBackwardCtrlBus:
             ],
             bc_bb_idx=d.get("bc_bb_idx", [0] * P.MaxThreads),
             bc_commit_bb_idx=d.get("bc_commit_bb_idx", [None] * P.MaxThreads),
-            bc_commit_end_of_bb=d.get(
-                "bc_commit_end_of_bb", [False] * P.MaxThreads
-            ),
             dec_bpu_squash=d.get("dec_bpu_squash", False),
             dec_bpu_tid=d.get("dec_bpu_tid", 0),
             dec_bpu_next_pc=d.get("dec_bpu_next_pc", 0),

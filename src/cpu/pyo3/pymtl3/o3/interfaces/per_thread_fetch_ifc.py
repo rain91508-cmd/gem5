@@ -6,6 +6,7 @@ from typing import (
     Any,
     Dict,
     List,
+    Optional,
 )
 
 from ..params import O3Params as P
@@ -37,7 +38,11 @@ class PerThreadFetchTickReq:
     pt_ftq_end_pc: int = 0
     pt_ftq_predicted_taken: bool = False
     pt_ftq_is_branch: bool = False
-    pt_ftq_bb_idx: int = 0
+    # --- I6 (plan-set 2026-09-22, Fix 3): `None` = absent ------------------
+    # `0` is a LEGAL allocated row index (BasicBlockIdxWidth=8), so it cannot
+    # stand for "absent".  `None` is the out-of-band guard (same convention as
+    # `bc_commit_bb_idx` in bac_ctrl_ifc.py); it must survive to_dict/from_dict.
+    pt_ftq_bb_idx: Optional[int] = None
     pt_ftq_pred_target: int = 0
     # Plan-set 2026-08-13 mi-mafetch GRILL DECISION 3: misa.C (bit 2 of
     # misa 0x301), read from the CSRFile by FetchCL each cycle. 1 = RVC
@@ -58,6 +63,16 @@ class PerThreadFetchTickReq:
     # which the start-line probe (addr 0017) skips as a same-line duplicate.
     pt_ftq_peek_end_pc: int = 0
     pt_ftq_peek_read_stall: bool = False
+    # --- v2 delta (FTQ_Fetch_Decode_CL_v2_Delta_Spec.md §1.1 / §2.1) ---
+    # The FTQ head entry's window facts, carried so Fetch can derive, per
+    # instruction: `slot = (pc - window_base) >> 1` (the ABSOLUTE window
+    # slot), `is_member = (slots_valid >> slot) & 1`, and mark ①.  Fetch
+    # needs no FT_SIZE because the base is carried.
+    pt_ftq_window_base: int = 0  # align_down(start_pc, FT_SIZE)
+    pt_ftq_slots_valid: int = 0  # 16-bit absolute member bitmap (== BPU
+    # ft_bitmap); bit i = a BTB-resident member starts at byte offset 2i
+    # from window_base
+    pt_ftq_slot_size: int = 0  # 2 bits x 16, field i = 0 (2B) / 1 (4B)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -70,13 +85,19 @@ class PerThreadFetchTickReq:
             "pt_ftq_end_pc": _u64(self.pt_ftq_end_pc),
             "pt_ftq_predicted_taken": bool(self.pt_ftq_predicted_taken),
             "pt_ftq_is_branch": bool(self.pt_ftq_is_branch),
-            "pt_ftq_bb_idx": _u8(self.pt_ftq_bb_idx),
+            # `_u8(None)` raises; guard before masking (types.py:35).
+            "pt_ftq_bb_idx": (
+                None if self.pt_ftq_bb_idx is None else _u8(self.pt_ftq_bb_idx)
+            ),
             "pt_ftq_pred_target": _u64(self.pt_ftq_pred_target),
             "pt_misa_c": bool(self.pt_misa_c),
             "pt_ftq_peek_valid": bool(self.pt_ftq_peek_valid),
             "pt_ftq_peek_start_pc": _u64(self.pt_ftq_peek_start_pc),
             "pt_ftq_peek_end_pc": _u64(self.pt_ftq_peek_end_pc),
             "pt_ftq_peek_read_stall": bool(self.pt_ftq_peek_read_stall),
+            "pt_ftq_window_base": _u64(self.pt_ftq_window_base),
+            "pt_ftq_slots_valid": self.pt_ftq_slots_valid & 0xFFFF,
+            "pt_ftq_slot_size": self.pt_ftq_slot_size & 0xFFFFFFFF,
         }
 
     @classmethod
@@ -91,13 +112,17 @@ class PerThreadFetchTickReq:
             pt_ftq_end_pc=d.get("pt_ftq_end_pc", 0),
             pt_ftq_predicted_taken=d.get("pt_ftq_predicted_taken", False),
             pt_ftq_is_branch=d.get("pt_ftq_is_branch", False),
-            pt_ftq_bb_idx=d.get("pt_ftq_bb_idx", 0),
+            # I6: an absent index stays `None`; never silently 0.
+            pt_ftq_bb_idx=d.get("pt_ftq_bb_idx", None),
             pt_ftq_pred_target=d.get("pt_ftq_pred_target", 0),
             pt_misa_c=d.get("pt_misa_c", 1),
             pt_ftq_peek_valid=d.get("pt_ftq_peek_valid", False),
             pt_ftq_peek_start_pc=d.get("pt_ftq_peek_start_pc", 0),
             pt_ftq_peek_end_pc=d.get("pt_ftq_peek_end_pc", 0),
             pt_ftq_peek_read_stall=d.get("pt_ftq_peek_read_stall", False),
+            pt_ftq_window_base=d.get("pt_ftq_window_base", 0),
+            pt_ftq_slots_valid=d.get("pt_ftq_slots_valid", 0),
+            pt_ftq_slot_size=d.get("pt_ftq_slot_size", 0),
         )
 
 

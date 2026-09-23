@@ -69,6 +69,20 @@ EXIT_ADDR = 0x80001000
 # budget to surface real bugs rather than artificial timeouts.
 DEFAULT_MAX_CYCLES = 200_000
 
+# F-42 (see docs/status.md and the F-42 record in
+# docs/reviews/review_2026-09-19-adr47-v2-bac-bpu-specs.md): with `O3CoreCL`
+# composing `FrontendV2`, EVERY ELF on the v2 core STALLS — `BPredUnitV2CL`
+# never sets `ftq_is_branch=1`, so the head hist row is never released and
+# `predict_ft` holds its TRUE-backpressure `hist_full` flag forever.  A stall
+# is not a "maybe it needs more time" case: the core's last commit lands at
+# #386 / ~2 000 cycles and `bacPC` then never moves, so a 200 000-cycle budget
+# buys ~3 hours of suite across the 24 `rv64ui-p` parametrisations and exactly
+# zero extra information.  These tests are EXPECTED to fail until F-42 is
+# fixed; this cap only decides how long each honest failure takes.  It stays
+# well above every passing test's runtime (the whole v1 suite finishes in
+# ~2450 cycles per ELF) so it cannot mask a real regression.
+F42_STALL_PROBE_CYCLES = 12_000
+
 
 def _elf_path(name):
     """Return absolute path to a riscv-tests ISA ELF, or None if missing."""
@@ -193,11 +207,13 @@ def test_riscv_tests_smoke_add(riscv_tests_elf_dir):
     elf = _skip_if_no_elf("rv64ui-p-add")
     try:
         exit_code = run_elf(
-            elf, exit_addr=EXIT_ADDR, max_cycles=DEFAULT_MAX_CYCLES
+            elf, exit_addr=EXIT_ADDR, max_cycles=F42_STALL_PROBE_CYCLES
         )
     except TimeoutError as e:
         pytest.fail(
-            f"Timeout after {DEFAULT_MAX_CYCLES} cycles — pipeline stall. {e}"
+            f"Timeout after {F42_STALL_PROBE_CYCLES} cycles — pipeline stall "
+            f"(F-42: the v2 core livelocks on a permanently-full hist_buf; see "
+            f"docs/status.md). {e}"
         )
     # riscv-tests: exit_code (from tohost) == 1 means PASS.
     assert exit_code == TOHOST_PASS, (
@@ -218,11 +234,11 @@ def test_rv64ui_p(riscv_tests_elf_dir, elf_name):
     elf = _skip_if_no_elf(elf_name)
     try:
         exit_code = run_elf(
-            elf, exit_addr=EXIT_ADDR, max_cycles=DEFAULT_MAX_CYCLES
+            elf, exit_addr=EXIT_ADDR, max_cycles=F42_STALL_PROBE_CYCLES
         )
     except TimeoutError as e:
         pytest.fail(
-            f"{elf_name}: timeout after {DEFAULT_MAX_CYCLES} cycles — "
+            f"{elf_name}: timeout after {F42_STALL_PROBE_CYCLES} cycles — "
             f"pipeline stall. {e}"
         )
     assert exit_code == TOHOST_PASS, (

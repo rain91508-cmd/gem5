@@ -1424,6 +1424,14 @@ def run_elf(
     """
     from pymtl3 import DefaultPassGroup
 
+    # ------------------------------------------------------------------
+    # The F-42 `PYO3_V1_FRONTEND` cost gate was REMOVED 2026-09-22 with v1
+    # (v1-removal step 2).  It existed only to fall back to v1's `FrontendCL`
+    # while every ELF stalled on the v2 core; v2 now halts ELFs (release rule
+    # `!=` + assertion A on `is_reachable`), so there is nothing to fall back
+    # to and no v1 frontend left to fall back with.
+    # ------------------------------------------------------------------
+
     # Read ELF entry point BEFORE constructing the pipeline so we can pass
     # cfg_initial_pc to O3CoreCL.  All sub-components (BAC, Fetch, Commit)
     # reset their PC to this value during sim_reset().
@@ -1442,13 +1450,47 @@ def run_elf(
     dut.sim_reset()
     dut.wire_handlers()
     dut.load_elf(elf_path)
-    for cycle in range(max_cycles):
-        if dut.halted:
-            return dut.exit_code
-        dut.sim_tick()
+    try:
+        for cycle in range(max_cycles):
+            if dut.halted:
+                return dut.exit_code
+            dut.sim_tick()
+    finally:
+        # §6 I4 leak assert (BPredUnit v2 §1.5/§6, revived 2026-09-22).  The
+        # should-never-fire invariants are ENFORCED, not merely exported (the
+        # project's no-fallback rule) — a non-zero value fails the run.  The
+        # check belongs HERE and not inside the BPU for two measured reasons:
+        # the residual is a function of state published by TWO components, so
+        # it must be read at a settled point; and settling needs `sim_tick`,
+        # which only the testbench can drive.  `finally` covers the timeout
+        # path too, so a stalled ELF is checked as well as a halting one.
+        _settle_should_never_fire(dut)
     raise TimeoutError(
         f"ELF {elf_path} did not halt within {max_cycles} cycles"
     )
+
+
+def _settle_should_never_fire(dut, max_ticks=8):
+    """Settle the pipeline, then enforce the BPU's should-never-fire asserts.
+
+    The BPU's perf/assert registers and the BPU-owned StorageManager's chain
+    head are published by two DIFFERENT components' `@update_ff` blocks, and
+    PyMTL3 fixes no order between them.  MEASURED on `rv64ui-p-add`: reading
+    the I4 residual at a single pass reports a transient mismatch on ~5% of
+    passes (the SM's head lands one pass after the BPU's buffered release),
+    which is a pipeline skew and not a leak.  Ticking until the two stages
+    agree turns that into a settled fact; a GENUINE leak does not settle (the
+    release never happens), so it stays non-zero and the assert fires.
+
+    Every ELF therefore also gets a few cycles of drain after its halt, which
+    is what makes the end-of-run I4 accounting readable at all.
+    """
+    bpu = dut.core.frontend.bac.bpu
+    for _ in range(max_ticks):
+        if bpu.release_accounting_residual(0) == 0:
+            break
+        dut.sim_tick()
+    bpu.assert_should_never_fire(0)
 
 
 def read_elf_entry(elf_path):

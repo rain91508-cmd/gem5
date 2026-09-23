@@ -186,9 +186,6 @@ class BackwardCtrlBus:
     bc_commit_bb_idx: List[int] = field(
         default_factory=lambda: [None] * P.MaxThreads
     )
-    bc_commit_end_of_bb: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
-    )
     bc_rename_block: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
     )
@@ -294,7 +291,6 @@ class BackwardCtrlBus:
                 _u8(v) if v is not None else None
                 for v in self.bc_commit_bb_idx
             ],
-            "bc_commit_end_of_bb": [bool(v) for v in self.bc_commit_end_of_bb],
             "bc_rename_block": list(self.bc_rename_block),
             "bc_rename_unblock": list(self.bc_rename_unblock),
             "bc_rename_squash": list(self.bc_rename_squash),
@@ -346,9 +342,6 @@ class BackwardCtrlBus:
             stalls_drain=d.get("stalls_drain", [False] * P.MaxThreads),
             bc_bb_idx=d.get("bc_bb_idx", [0] * P.MaxThreads),
             bc_commit_bb_idx=d.get("bc_commit_bb_idx", [None] * P.MaxThreads),
-            bc_commit_end_of_bb=d.get(
-                "bc_commit_end_of_bb", [False] * P.MaxThreads
-            ),
             bc_rename_block=d.get("bc_rename_block", [False] * P.MaxThreads),
             bc_rename_unblock=d.get(
                 "bc_rename_unblock", [False] * P.MaxThreads

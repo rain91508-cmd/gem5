@@ -35,6 +35,10 @@ def _u8(val: int) -> int:
     return int(val) & 0xFF
 
 
+def _u1(val: int) -> int:
+    return int(val) & 0x1
+
+
 REG_CLASS_INT = 0
 REG_CLASS_FLOAT = 1
 REG_CLASS_VEC = 2
@@ -170,6 +174,28 @@ def fault_code_of(f) -> int:
     if isinstance(f, FaultInfo):
         return f.fault_code
     return int(f) if f else 0
+
+
+# ---------------------------------------------------------------------------
+# Branch class enum (moved here 2026-09-22, step 1 of the v1 removal).
+# It lived in `o3/bpred_unit_cl.py` (v1), but v2 imports it
+# (`bpred_unit_v2_cl.py`, `btb_v2_cl.py`), so it must outlive v1 by sitting in
+# the shared interfaces layer.  Values are the ONE convention across all v2
+# blocks (BPU v2 §1.6.2 / F-32: the enum is authoritative and no private
+# numbering exists).
+# ---------------------------------------------------------------------------
+from enum import IntEnum  # noqa: E402
+
+
+class BranchType(IntEnum):
+    NoBranch = 0
+    Return = 1
+    CallDirect = 2
+    CallIndirect = 3
+    DirectCond = 4
+    DirectUncond = 5
+    IndirectCond = 6
+    IndirectUncond = 7
 
 
 def as_fault_info(f) -> "FaultInfo":

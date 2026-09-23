@@ -272,11 +272,15 @@ class TestClearHeadHistory:
 
     def test_clear_head_history_clears_bpu_history_valid(self):
         """After inserting (bpu_history_valid=True by default), calling
-        clear_head_history(0) should set the head entry's
-        bpu_history_valid to False.
+        clear_head_history(0) paired with the same-cycle pop_head should set
+        the head entry's bpu_history_valid to False.
 
         Spec reference: Section 2.11 - clear_head_history clears
         bpu_history_valid on the head entry.
+        v2 delta §5.3 (F-30): the clear is only legal together with a
+        same-cycle pop_head, which is what Fetch always issues.  The cleared
+        entry is therefore observed while still readable *within* the cycle,
+        before the pop removes it.
         """
         ftq = make_ftq()
         # bpu_history_valid is implicit True at insertion (Section 2.1)
@@ -287,19 +291,31 @@ class TestClearHeadHistory:
         resp = ftq.read_head(0)
         assert resp.head_entry.bpu_history_valid is True
 
+        # Same-cycle pair (delta §5.3): the clear is applied by up_ftq_sm
+        # Phase 3, the pop by Phase 4, so the pop succeeds and the entry goes.
         ftq.clear_head_history(0)
+        assert ftq.pop_head(make_pop_head_req(tid=0)).success is True
         tick_commit(ftq)
 
+        assert ftq.size(0) == 0, (
+            "the paired clear+pop must remove the entry"
+        )
         resp = ftq.read_head(0)
-        assert resp.head_entry.bpu_history_valid is False, (
-            "bpu_history_valid should be False after clear_head_history(0)"
+        assert resp.head_valid is False
+        assert not (
+            resp.head_valid
+            and resp.head_entry is not None
+            and resp.head_entry.bpu_history_valid
         )
 
-    def test_clear_head_history_clears_bb_idx(self):
-        """After inserting, clear_head_history(0) should set bb_idx to 0.
+    def test_clear_head_history_preserves_bb_idx(self):
+        """v2 delta §1.3: clear_head_history MUST NOT clear `bb_idx`.
 
-        Spec reference: Section 2.11 - clear_head_history clears bb_idx
-        on the head entry.
+        In v1 the clear zeroed `bb_idx` too; in v2 Fetch reads
+        `head.ft_bb_idx` on every FT to stamp every instruction (§2.1), so
+        zeroing it would stamp bb_idx=0 and make commit-walk training target
+        row 0.  Applied with the same-cycle pop (§5.3), the entry leaves the
+        queue with its `bb_idx` intact -- which is what the SM entry holds.
         """
         ftq = make_ftq()
         ftq.insert(
@@ -308,12 +324,20 @@ class TestClearHeadHistory:
         tick_commit(ftq)
 
         ftq.clear_head_history(0)
-        tick_commit(ftq)
+        assert ftq.pop_head(make_pop_head_req(tid=0)).success is True
 
-        resp = ftq.read_head(0)
-        assert resp.head_entry.ft_bb_idx == 0, (
-            "ft_bb_idx should be 0 after clear_head_history(0)"
+        # Sampled one tick after the pair: the SRAM entry still carries
+        # bb_idx=42, only bpu_history_valid is cleared.  (One more tick and
+        # the pop's SM commit frees the slot, so sample here.)
+        ftq.sim_tick()
+        e = ftq.sm._state_data[0]
+        assert e.bb_idx == 42, (
+            "bb_idx must NOT be cleared by clear_head_history (delta §1.3)"
         )
+        assert e.bpu_history_valid is False
+
+        tick_commit(ftq)
+        assert ftq.size(0) == 0
 
 
 # =====================================================================
@@ -364,7 +388,9 @@ class TestGetOldestBpuAnchor:
         entries have bpu_history_valid=True.
 
         Spec reference: Section 2.11 - returns INVALID (-1) when no
-        anchor found.
+        anchor found.  I6 (plan-set 2026-09-22, Fix 3) leaves this getter
+        alone: the `None` guard applies to INTERFACE fields, where `-1` is
+        not expressible (`_u8(-1) & 0xFF == 255` is a legal index).
         """
         ftq = make_ftq()
         # No entries inserted, so no bpu_history_valid=True

@@ -1,0 +1,989 @@
+# BPredUnit-CL_v2 (Branch Predictor Unit — window BTB, BB-row history, combined-FT prediction) — Block Specification
+
+> **Implements:** [ADR-0047](../superpowers/o3_core/adr/0047-ft-window-btb-combined-ft-prediction.md) (+ V2 amendment). **Replaces:** [BPredUnit_Block_Spec.md](BPredUnit_Block_Spec.md); **no v1 back-compat required.**
+> **Parent:** [Frontend_Block_Spec.md](Frontend_Block_Spec.md) · **Companion:** [BAC_CL_v2_Block_Spec.md](BAC_CL_v2_Block_Spec.md)
+> Self-contained: every rule needed to implement this block is stated here.
+> Sub-blocks specified in this document: **BTB_v2** (§3.6) and **cPred_v2**
+> (gshare first; TAGE/bimodal deferred §9). RAS/iPred interfaces unchanged
+> (§1.6.3/§1.6.4) and restated here in full.
+
+**Model files:** `o3/bpred_unit_v2_cl.py`, `o3/btb_v2_cl.py`,
+`o3/gshare_v2_cl.py`; types `o3/interfaces/bpu_predict_ifc_v2.py`,
+`bpu_btb_ifc_v2.py`, `bpu_cpred_ifc_v2.py`.
+
+## 0. Semantics and invariants (normative)
+
+Concepts (FT / terminal / member / leading member / ending FT / BB / BB row /
+H₀ / k_cnt / ft_wbase / ft_bitmap): BAC v2 spec §0 —
+identical definitions (k_cnt is *derived*, not carried); that
+table is part of this spec by inclusion.
+
+- **alloc_new_bb (ANB)** — per-tid bit; the entire row-allocation policy.
+  Set by: reset seed, an ending-FT `predict_ft` (§3.1-6), or any corrective
+  squash (§3.4-4). Consumed by the next `predict_ft` entry when pools cover:
+  allocate {hist row + cPred ckpt} with the ckpt storing the **live GHR read
+  that same cycle**, set `cur_bb_idx`, clear ANB. Pools short ⇒ `hist_full`
+  reject (§1.1 protocol); formation stalls ⇒ the register cannot drift.
+- **I1 (parity)** `row.ckpt.ghr == H₀(BB)` == live `_ghr` at every predict of
+  the BB ⇒ one image for all lookups *and* all trainings in the BB, members
+  and BTB-miss branches alike. Holds on the corrective path too: the retained
+  row's BB has already finished predicting, and the redirected BB's new row is
+  allocated with the corrected register (§3.4-3/§4.2), so at every *predict*
+  live `_ghr` **is** that BB's H₀.
+- **H₀ reader rule** — the row is **retained past its BB's predict window**
+  (freed at the BB-end commit, §3.3), by which time the register has advanced.
+  A consumer of a *retained* row must therefore read **`row.ckpt.ghr`**, never
+  the live register. This is what makes §3.4-1's corrective train reproduce
+  the corrected branch's own lookup image.
+- **k_cnt (derived, not carried)** — a corrective's advance input is computed
+  at use from the BB row's bitmap (§2.1):
+  `ft_off = (pc − row.ft_wbase) >> 1`, guarded to 0 when
+  `align_down(pc, FT_SIZE) ≠ row.ft_wbase`; then
+  `k_cnt = popcount(row.ft_bitmap[0 : ft_off])`, 5 bits at the default cap of
+  16. No `k_cnt` field exists on any port.
+- **I2 (rate)** ≤1 allocation (row+ckpt) per cycle.
+- **I3 (advance)** `_ghr` advances exactly once per resolved conditional in
+  program order: ending FT issues k ordered 1-bit pushes at N, **committed at
+  N's update pass and visible at N+1** — which is precisely the ANB alloc
+  cycle of the next BB; a corrective overwrites `_next_ghr` with the exact
+  re-advanced image (§3.4-2/3).
+- **I4 (release)** each row frees exactly once: on a marked commit (§3.3) or
+  by squash truncation for wrong-path rows. The release event is the marked
+  commit whose `bb_idx` **names the row** — for a corrected branch the branch
+  itself is promoted to be its BB's end (R2/BAC §5.4), so its own commit
+  releases the row it inherited.
+- **GHR policy** (ADR-0042, unchanged): only BTB-hit **conditionals** push
+  bits. Uncond/call/return/indirect and BTB-invisible branches push nothing.
+
+## 1. Interfaces and Signals
+
+Conventions as v1: `CalleeIfcCL` ports are called inside the caller's tick;
+state effects are buffered and applied by this block's `@update_once`
+(`up_process`)/`@update_ff`; all responses are readable same-cycle.
+Widths: `AddrWidth`, `ThreadIdWidth`, `BBRowIdxWidth = log2(BBRowDepth)`,
+`CkIdxWidth = log2(CkDepth)`, `BranchTypeWidth = 3`, `SlotCount = 16`.
+
+### 1.1 BAC → BPU: `predict_ft` (callee-comb; exactly one call per FT)
+
+**Request `BPUPredictFTReq`:**
+
+| Signal | Width | Description |
+|---|---|---|
+| `valid` | 1 | Always 1 on call |
+| `tid` | ThreadIdWidth | Thread |
+| `start_pc` | AddrWidth | FT start (may be unaligned) |
+| `window_base` | AddrWidth | `align_down(start_pc, FT_SIZE)` |
+| `count` | 5 | Members 0..cap; `records` beyond `count` ignored. `count=0` = branch-less FT (still allocates/returns the BB row). `cap = cfg_ft_max_branches = 16`, so `count ≤ 16` always |
+| `records[16]` | `BTBWindowRecord` (§1.6.1) | BAC-filtered (≥ `start_pc`), capped slice. **FT-relative order 0..count−1**; each record's `offset` is the **absolute** window slot (BAC §1.1) and is what the row bitmap keys on |
+
+**Response `BPUPredictFTResp`:**
+
+| Signal | Width | Description |
+|---|---|---|
+| `valid` | 1 | Prediction produced (1) vs reject (0, with `hist_full=1`) |
+| `hist_full` | 1 | ANB allocation pending and pools short — **true backpressure, side-effect-free**: nothing allocated, no lookup, no push, no BTB/RAS touch; BAC emits no FT, holds `bacPC`, retries unchanged next cycle. (v1 §1.1 rejected-predict protocol carried over verbatim, incl. its deadlock rationale.) |
+| `bb_idx` | BBRowIdxWidth | Current BB row idx (post entry-allocation) — BAC stamps it on the FTQ entry |
+| `taken_mask` | 16 | Per-record direction; forced 1 for always-taken classes; conds from one batch lookup at `H₀` |
+| `terminal_idx` | 5 | First taken record index; `-1` = none |
+| `pred_target` | AddrWidth | Terminal target (§3.1-4 mux); 0 when `terminal_idx = -1` |
+
+`rdy()` = True (backpressure is the `hist_full` flag). Protocol: one call per
+FT per cycle; call-order with `btb_window_req` (§1.2) is fixed by BAC §3.3
+(window read first).
+
+### 1.2 BAC → BTB_v2: `btb_window_req / resp` (callee-comb; routed via BPU, owned by BTB_v2)
+
+| Signal | Width | Direction | Description |
+|---|---|---|---|
+| `req.start_pc`, `req.tid` | AddrWidth, ThreadId | → | Aligned window of `start_pc` is read |
+| `resp.window_base` | AddrWidth | ← | `align_down(start_pc, FT_SIZE)` |
+| `resp.records[16]` | `BTBWindowRecord` | ← | `{valid, offset(4b), target(AddrWidth, slot-resolved), br_type(3b), is_call, is_return, is_indirect, is_uncond, inst_size(1b)}` — **`offset` is the branch's window slot. BAC §0.2 rules it MUST become the LAST-2-BYTE slot (`l2b = window_base + 2*offset`, branch start = `l2b - (sz - 2)`); ; the install address, this key and Fetch's slot must move to the last-2-byte
+  convention **together** (§0.2's atomic migration)**; raw, unfiltered. **`inst_size` encoding (normative, one convention everywhere):** **1 bit — `0` = 2 bytes (16-bit/RVC), `1` = 4 bytes (32-bit)**. **This is the ONLY convention in the v2 model** — `_last2byte_key` and every key/hash/index path consume the enum directly, and the raw-byte-size alternative is **removed**, so a size can no longer be silently reinterpreted at a boundary. Convert to bytes only for address arithmetic (`pc + size`), through one helper. Encoding matches the field the BTB stores; the earlier `2b: bytes` declaration was unimplementable — 4 does not fit in 2 bits. |
+| `resp.count` | 5 | ← | Valid records |
+
+One MRU update per call; `rdy()` = MRU pending free (structurally always,
+§3.6).
+
+### 1.3 BAC → BPU: `update_req` (callee-comb; per marked-or-branch commit event)
+
+| Signal | Width | Description |
+|---|---|---|
+| `valid`, `tid` | 1, Tw | Event |
+| `bb_idx` | BBRowIdxWidth | Retiring inst's BB row |
+| `train_member` | 1 | **commit train-mode only**: this retiring inst is a cpred member of its BB row. Absent ⇒ squash mode |
+| `pc, inst_size` | AddrWidth, 1b | Member identification: the BPU derives `ft_off` from `pc`
+and the row's `ft_wbase`, and the counter key from `_last2byte_key(pc, inst_size)` |
+| `train_taken` | 1 | The member's **ACTUAL** resolved direction (NOT the predicted one) — this is the counter's training target, matching what the resolver observed |
+
+**Member event sourcing.** BAC fires `update_req` once per retiring
+instruction (commit retires 1/cycle in the CL model, `rob_retire_count = 1`),
+carrying that instruction's `bb_idx` and `pc`/`inst_size`/`pred`. The BPU
+decides "is this a member" from the row itself —
+`row.ft_bitmap[(ev.pc − row.ft_wbase) >> 1]` — so **no per-instruction member
+flag exists and no Commit-side change is needed** to identify members.
+
+**Exactly one counter update per occurrence is enforced by MODE ROUTING, not
+by a flag** (§3.3). `cfg_cpred_train_mode` selects which arm writes counters,
+and the arms are mutually exclusive:
+
+- `squash` (**default**): the resolve-time corrective (§3.4-1) writes the
+  counter; the commit arm does **not**.
+- `commit`: the commit arm writes it; §3.4-1 does not.
+
+A mispredicting branch is **not** flushed from the commit stream — it
+retires, so its own `update_req` arrives. The mode gate is what stops that
+event from double-training.
+
+### 1.4 BAC → BPU: `squash_req / squash_resp` (callee-comb; ≤1 outstanding per tid)
+
+**Request:**
+
+| Signal | Width | Description |
+|---|---|---|
+| `valid`, `tid` | 1, Tw | |
+| `type` | 1 | `0` = bulk (resteer/trap/drain), `1` = corrective. (v1 type=2 placeholder: **deleted**) |
+| `bb_idx` | BBRowIdxWidth | **The squash's FLUSH POINT — never the live in-flight row.**
+  - **type 1 (mispredict):** the mispredicting branch's own row, carried by
+    `bc_commit_bb_idx` (the ROB head's row latched when the squash was set);
+    if that value is absent, negative, or not `is_reachable`, fall back to the
+    FTQ's oldest queued row.
+  - **type 0 (bulk: resteer / trap / drain):** the `bb_idx` of the **FT that
+    contains the branch (or resume PC) the resteer refers to**; if no such FT is
+    queued, the oldest queued entry's row.
+  - **Normative rule:** `{rows strictly younger than bb_idx} == {rows whose FTs
+    this squash flushed} − {bb_idx}` — i.e. the anchor frees exactly the rows
+    `ftq_squash(tid)` discards and the predictor will not refetch. Consistent
+    with §3.4's `anchor row R = Z's stamped row`. |
+> 
+> **Normative rule (both types):** `bb_idx` = the row such that
+> ```
+> {rows strictly younger than bb_idx}  ==  {rows whose FTs this squash
+>                                              flushed via ftq_squash(tid)} − {bb_idx}
+> ```
+> 
+> * **type 1 (mispredict)** — the **mispredicting branch's own row**, carried
+>   by `bc_bb_idx` (the ROB head's row latched at trap/squashAfter SET);
+>   if that latch is absent, negative, or not `is_reachable`, fall back to
+>   the FTQ's oldest queued row (R15 pre-filter — a stale latch must never
+>   reach the BPU's assertion). Consistent with §3.4's `anchor row R = Z's
+>   stamped row`.
+> * **type 0 (bulk: resteer / trap / drain)** — the **FTQ's oldest queued
+>   row** (`get_oldest_bpu_anchor`): the oldest row the thread-wide flush
+>   discards. The resteer/drain senders cannot supply a row of their own.
+> 
+> **The anchor's own row survives by design** (§3.4: R's BB is the
+> mispredicting one); it is excluded from the flush set above. |
+| `pc, target, taken` | Addr, Addr, 1 | Corrective payload (type 1) / redirect pc (type 0 informational) |
+| `br_type, is_call, is_uncond, inst_size` | 3,1,1,1b | Corrected branch class (`inst_size` 0/1 per §1.2) |
+| ~~`k_cnt`~~ | — | **DELETED** — derived at use from the row bitmap (§0). No `k_cnt` field on this or any other port |
+
+**Backpressure (R9).** `rdy()=False` ⇒ the caller **retries**; a squash is never
+dropped. The corrective's register write uses its own `H₀`, so a discarded
+corrective cannot be reconstructed later — dropping it is forbidden.
+
+**Response** `squash_resp{valid, bb_idx}`: computed immediately
+(same-tick); `valid=0` only on pool-impossible states (bulk is O(1) and
+always succeeds — v1 §1.3a timing kept). `rdy()` False while a previous
+squash is unprocessed (v1 one-outstanding rule kept).
+
+### 1.5 BPU → controller / PMU (as v1 §1.4/§1.5)
+`drain_complete_req(tid) → 1` when all rows/ckpts empty;
+perf pulses: `predicted_ft`, `mispred_squash`, `btb_window_hit`, plus v2:
+`ft_member_hist` (folding-effectiveness histogram per §7 acceptance),
+`multimember_ft` (proves the folding path is exercised),
+`k_cnt_nonzero` (proves corrections actually fold leading members),
+`i1_violation` / `release_accounting_mismatch` (R15: should-never-fire assert
+counters — a non-zero value fails the run).
+
+### 1.6 Internal sub-block interfaces (BPU ⇄ children; not externally visible)
+
+#### 1.6.1 BTB_v2 — §3.6 owns storage; ports:
+`window_req/resp` (§1.2); `btb_update_req` per-branch install
+`{pc, target, tid, br_type, is_call, is_return, is_indirect, is_uncond,
+inst_size}` — ≤8/cycle pending, coalesced per window; `btb_flush`
+(invalidate-all; called from reset/SMC path as v1).
+
+#### 1.6.2 cPred_v2 (gshare_v2):
+
+| Port | Signature | Semantics |
+|---|---|---|
+| `batch_lookup_req` | `{keys[16], count} → {taken_mask[16]}` | **Pure read** of counters at `(index(key_i, _ghr))`; zero SM touches; no `_next_*` writes (occupancy-unchanged is a §6 test). Replaces v1 fused `lookup_req` (alloc removed). `index()` is normative — see the index rule below |
+| `update_hist_req` | `{taken_bit}` ×k ordered | Buffered into the existing pending array; applied in issue order by `up_process` (1 bit each, program order = records order) |
+| `train_req` | `{key, taken, squashed, ckpt_idx}` | Per-event counter training; image = ckpt at `ckpt_idx` (I1). **The key is `_last2byte_key(pc, inst_size)` with `pc = row.ft_wbase + 2*ft_off`** — derived by the caller (§3.3/§3.4), never carried. Under the BAC §0.2 migration this collapses to the slot directly (`row.ft_wbase + 2*ft_off`, no `inst_size`) once `ft_off` is an l2b slot; until then the double-round form is the correct one. Replaces v1's payload (`pc/uncond/bb_idx/restore_ghr/update_ghr/no_lookup/...` deleted — mode routing per §3.3) |
+| `set_ghr_req` | `{g}` | **v2 new**: overwrite `_next_ghr ← g` (corrective §3.4-3; single writer besides the `update_hist` drain). **Intra-`up_process` order is normative: `update_hist` → `set_ghr` → `squash_to` → `train`** — truncation is last and touches no register state |
+| `squash_to_req` | `{ckpt_idx}` | **Truncate ckpt list strictly younger ONLY — no GHR write**. The register is written solely by `set_ghr_req` (§3.4-3) and by the `update_hist` drain, so §3.4's `g'` cannot be clobbered by a same-pass truncation |
+| `chkpt_alloc` | `{ghr} → idx` | ANB entry-alloc path only (§3.1 entry) |
+| queries | `curr_ghr`, `chkpt_ghr_at(idx)`, `counter_at(idx)`, `checkpoint_empty/head` | Debug/fv/drain, as v1 |
+
+**Counter-index rule (normative — one rule for every cPred implementation).**
+
+```
+key_i   = _last2byte_key(pc_i, inst_size_i) = (pc_i + sz_i - 1) & ~1   # ADR-0018
+index_i = ((key_i >> cfg_inst_shift) ^ ghr) % cfg_num_entries          # gshare
+index_i = ( key_i >> cfg_inst_shift)        % cfg_num_entries          # bimodal
+```
+
+The index is computed by `_compute_index` and the key by
+`_compute_index_keyed` — **one rule for both**.
+
+- **The `>> cfg_inst_shift` is NOT redundant** with the `_last2byte_key`
+  normalisation and **must not be dropped**. A 4B branch's key is always *even*,
+  so `key % N` would address only even indices — **odd indices become
+  unreachable**, halving effective capacity. Measured: 2048 distinct 4B branches
+  map to **1024** indices without the shift vs **2048** with it; one 32B window's
+  8 branches collapse to `{2, 6, 10, …}`. The shift is the independent
+  "2 branches per 4 bytes" density factor.
+- **The v2 split into `batch_lookup_req` + `set_ghr_req` does not touch the
+  index rule** — index is a function of `(key, ghr)` alone, so the "pure read"
+  property and `I1` hold regardless.
+- `ghr` at lookup is **`H₀`, the live register** (§3.1 step 2 carries no
+  `ckpt_idx` argument — that is correct; see the H₀ reader rule in §0). At
+  training it is **`row.ckpt.ghr`**, the retained row's image (§3.3/§3.4-1).
+
+**Branch-type encoding (normative).** `br_type` everywhere in v2 — BTB
+records, `squash_req`, the BTB install port — is **the `BranchType`
+enum**:
+
+| Value | Name | Consumes a BTB target slot? |
+|---|---|---|
+| 0 | `NoBranch` | — (not a BTB record) |
+| 1 | `Return` | **no** — target from RAS |
+| 2 | `CallDirect` | **yes** |
+| 3 | `CallIndirect` | **no** — target from iPred |
+| 4 | `DirectCond` | **yes** |
+| 5 | `DirectUncond` | **yes** |
+| 6 | `IndirectCond` | **no** — target from iPred |
+| 7 | `IndirectUncond` | **no** — target from iPred |
+
+**Slot-consumer rule:** consumers = `DirectCond`, `DirectUncond`,
+`CallDirect`. Returns and **all** indirects (including `CallIndirect`) ride
+record metadata only. Justification: with `requiresBTBHit=true` a predicted
+branch is always a BTB hit, so the `NoTarget → not-taken` override is
+unreachable and a return/indirect **terminal** always has a real provider
+(RAS/iPred) — it never needs a BTB target.
+
+**Known ambiguity:** `IndirectCond(6)` vs `CallIndirect(3)` are distinguishable
+by `br_type`, but the **boolean flag tuple** `(is_call, is_indirect, is_return)`
+cannot separate all eight — a record built from flags alone is ambiguous. `br_type`
+is authoritative; the flags are a legacy convenience (matching L1's
+`_slot_type`, which prefers `br_type` and falls back to flags). This becomes
+load-bearing at the RAS/iPred boundary.
+
+Train-mode knob `cfg_cpred_train_mode ∈ {squash(default), commit}` retained:
+`squash` = counter writes happen only on `train_req(squashed=1)`; `commit` =
+mirror, per `update_req.train_branch` events (§3.3).
+
+#### 1.6.3 RAS (unchanged from v1 §1.6.1 — restated):
+`push{tid, return_addr} → {bb_idx}`, `pop{tid} → {target, empty, bb_idx}`,
+`commit{tid, bb_idx}` (release), `squash_to{tid, bb_idx}`
+(restore+truncate), `checkpoint_empty/head` queries. Speculative always
+(no gate; v1 §4.5 rationale).
+
+#### 1.6.4 iPred — optional, unchanged (restated):
+`lookup{tid, pc} → {hit, target, bb_idx}`, `spec_update{...}`,
+`correct{tid, bb_idx, pc, taken, target}`, `commit`, `squash_to`,
+`checkpoint_empty/head`.
+
+## 2. Internal Data Structures
+
+### 2.1 BB row (hist_buf entry) — fixed record; pointer-only payload
+
+| Field | Width | Written | Read |
+|---|---|---|---|
+| `valid` | 1 | alloc/free | walk, gates |
+| `tid` | ThreadIdWidth | alloc | list |
+| `ckpt_idx` | CkIdxWidth | alloc (§3.1 entry) | §3.3 commit-mode train; §3.4-1 train Z; §3.4/§3.5 restore |
+| `rasCkIdx` | CkIdxWidth | §3.1-5 (terminal; −1 = none since) | §3.4/§3.5 RAS restore/release |
+| `indCkIdx` | CkIdxWidth | same, iPred | same, iPred |
+| `seqnum` | SeqnumWidth | alloc (0) / fill-at-fill | debug only, no logic |
+| `ft_wbase` | AddrWidth | §3.1 step 6, by the **ending FT** | §3.3 commit-mode train; §3.4-1/2 derivation |
+| `ft_bitmap` | 16 bits | §3.1 step 6, by the **ending FT** (`bit_i = 1` iff some record has `offset == i`) | §3.4-2 `k_cnt`; commit-mode member identification. **This is the canonical member-set representation for the whole v2 frontend** — the FTQ's `slots_valid` (BAC §1.1 / delta §1.1) uses the identical bit-per-slot encoding, so the two agree bit-for-bit and no conversion exists at any boundary |
+
+**`{ft_wbase, ft_bitmap}` — the BB member bitmap (R7/R11).** Built on the BB's
+**ending FT** (only an ending FT has BTB-hit cond members) and written into the
+row **at the ending-FT predict cycle**, via the existing `hist_write_entry`
+(SM ordering: allocs before `write_entry`s). The *next* cycle's ANB allocation
+writes a **fresh entry**, so the previous BB's bitmap is untouched —
+snapshot lifetime ≡ row lifetime ≡ through every member's commit. This is why
+the bitmap lives in the row and not in a BPU register: a register is
+overwritten by BB_{n+1}'s FTs while BB_n's pre-terminal members are still
+retiring and still need training at BB_n's image.
+
+**Bitmap invariants (normative).**
+
+| # | Invariant | Why it holds / what it buys |
+|---|---|---|
+| I-A | one member-bearing FT per BB | BAC §0: "BB = its leading branch-less FTs + exactly one ending FT" ⇒ the pushed sequence is that one FT's leading 0s (+ optional terminal 1) |
+| I-B | every member below a branch's `ft_off` pushed 0 | leading members are predicted-NT conds by construction; a taken cond is a **terminal**. **Load-bearing**: with the valid-only bitmap a violation is *silent* — it surfaces as a wrong counter index, not an assert. Enforced at formation, not at consumption |
+| I-C | the bitmap is a **predict-time snapshot**, never re-derived | deriving it from the BTB at commit is wrong whenever the BTB is retrained between predict and commit — the bits *pushed* are what the row must describe |
+| I-D | `align_down(pc, FT_SIZE) ≠ ft_wbase ⇒ k_cnt = 0` | the branch's BB has no members in its window; its pushed bits live in another row |
+| I-E | row reuse is safe | `alloc` writes the entry, so a freed/re-allocated row starts empty; no stale bits survive |
+
+**Born pointer-only otherwise; never filled with branch identity data; no
+member list, no terminal fields, no ownership flags.** Release uniqueness comes
+from the mark sources (§0/BAC §0), not the row: ① attach marks exactly one inst
+of the ending FT (`is_exit ∧ is_branch` — and `is_branch` means "ends the BB",
+so an all-NT FT is covered); ② a retiring corrective branch is marked at commit
+— in-order arbitration ⇒ ≤1 marked commit per live row, and the two sources can
+never coexist on a row. For a corrected branch the row it releases is the one
+it **inherited** (R2), which is why no head-check is needed. v1's per-branch
+ownership trio (`condOwnAlloc/rasOwnAlloc/indOwnAlloc`) is deleted: a row owns
+exactly what it points to, once.
+
+### 2.2 StorageManager lists (shared design, v1 Frontend §2.2 restated)
+`data[N]/next[N]/valid[N]`, per-tid `head/tail/count`; operations used in v2:
+`alloc → idx` (tail, O(1), sync idx + deferred apply), `release_head`,
+`squash_to(idx)` (truncate strictly-younger, O(1) tail + background free),
+`get_by_index`, `write_entry` (row ck pointers only), queries
+`is_full/is_empty/head/tail/next/is_reachable`. **`is_reachable` is KEPT and
+LOAD-BEARING** (R15): the BPU asserts on it **before** calling `squash_to`, so
+an in-range-but-unreleased anchor fails the simulation instead of silently
+no-op'ing. The SM's own tolerant no-op stays as-is (it is shared with
+FTQ/LSQ/ROB etc.); the BPU simply never lets it be reached, and no fallback or
+back-compat exists at the BPU boundary. **Deleted:** `insert_after`
+(placeholder-only user). Checkpoint SRAMs (cPred `{valid,tid,ghr}`, RAS
+`{tos,used,pushed,poped,saved_addr}`, iPred `{ghr,path_hist}`) — same list
+mechanism, allocated/released in lockstep with rows (§0 I4).
+
+### 2.3 BPU-side registers/state
+`_ghr[tid]` (+ `_next_ghr`), `ANB[tid]`, `cur_bb_idx[tid]`,
+per-tid walk latch `{active, target}` (v1 §3.2 M-B FSM structure, simplified
+— §3.3), squash-pending slot, perf accumulators.
+
+### 2.4 Sub-predictor activation — BB-end + corrective (R4/R12)
+
+| Class of the branch | RAS | iPred | cPred batch member? | pushes bit? |
+|---|---|---|---|---|
+| DirectCond | — | — | yes (direction) | yes (1 bit) |
+| DirectUncond / CallDirect | push on call | — | no (forced taken) | no |
+| Return | pop | — | no | no |
+| Indirect* | (call: push) | lookup | no | no |
+
+**The applicable classes are those of the instruction that ENDS the BB**, not
+only of the FT terminal: a taken terminal ends the BB, and an all-NT member set
+ends the BB at its last leading member (which is a cond, so nothing to
+allocate). In the composed model this is the same set — but the rule is
+"BB-end instruction", and the RAS/iPred **allocation** trigger is:
+
+1. **the ending FT's cycle, for the BB-end branch**, when that branch is a
+   call/return/indirect; and
+2. **independently, any corrective that needs a RAS/iPred state change**
+   allocates. Such a corrective fires `_ras_correct` Case 1 with
+   a *fresh* `ras_push_req`/`ras_pop_req`, each
+   allocating a checkpoint — a BTB-miss `jalr` is exactly this case.
+
+**Ordering (normative):** the corrective's fresh alloc (2) happens **after**
+§3.4-5's truncation, so the new checkpoint lands immediately after the anchor.
+That is correct, not a hazard: the correction re-applies the anchor's own
+event, so the slot immediately following the anchor is its proper list
+position. §3.4 step 6 therefore **allocates**, it does not merely re-apply.
+
+**Cardinality/contract per row:** ≤1 `rasCkIdx` and ≤1 `indCkIdx`; **−1 = no
+allocation since**;
+§3.4-5 truncates at the *stored* idx only when it is a real allocation.
+
+Branch-less FTs invoke nothing. `requiresBTBHit=true` unchanged.
+
+### 2.5 Target provider priority (unchanged v1 §2.5): RAS > iPred > BTB
+> fallthrough(pred forced 0).
+
+## 3. Functionalities
+
+### 3.1 `predict_ft` — one call per FT (replaces v1 §3.1)
+
+```
+entry (ANB):
+  if ANB[tid]:
+    # allocation-coverage check (v1 ADR-0044 atomic pre-commit, simplified
+    # by I2: the need is exactly 1 hist row + 1 cPred ck (+RAS/iPred ck if
+    # this FT later ends taken — covered by the same headroom rule below);
+    # evaluate on each SM's FRESH same-cycle pending view (_count_free /
+    # is_full), composition ordering U(<SM>.up_process) < U(bac.up_tick):
+    if not (hist.can_alloc(1) and cpred.ck_can_alloc(1)):
+         return {valid=0, hist_full=1}          # side-effect-free reject
+    idx = hist.alloc(tid); ck = cPred.chkpt_alloc(_ghr[tid])
+    cur_bb_idx[tid] = idx; ANB[tid] = 0
+if count == 0:
+    return {valid=1, bb_idx=cur_bb_idx, terminal_idx=-1, pred_target=0}
+1  # `pc` is DERIVED, not a record field (§1.2/§3.6).
+   keys[i] = _last2byte_key(window_base + 2*records[i].offset,
+                            records[i].inst_size)                 # ADR-0018
+   # MIGRATION (BAC §0.2): this form is correct iff `offset` is the branch
+   # START slot -- §0.2's migration is atomic: the install address, this key
+   # and Fetch's slot must move to the last-2-byte convention TOGETHER, and the
+   # form then collapses to the key directly:
+   #     keys[i] = window_base + 2*records[i].offset
+   # with no `inst_size`.  **Do NOT make that substitution while `offset` is
+   # still the start slot** -- applying `_last2byte_key` to an already-l2b
+   # address double-rounds and yields key+2 for every 32-bit branch.
+2  taken_mask = cPred.batch_lookup_req(keys, count)   # pure reads at H₀ (I1)
+   #    index_i = index(keys[i], H₀)  -- the normative rule below
+   force taken_mask[i]=1 for always-taken classes (§2.4)
+3  terminal_idx = lowest i with taken_mask[i]
+4  # terminal target mux (terminal only; providers as v1 §3.1 Phase 2):
+     call → ras.push(pc+inst_size) → row.rasCkIdx write
+     return → ras.pop → target if !empty
+     indirect&!return → ipred.lookup → target if hit
+     else BTB record target;  fallthrough impossible for a taken terminal
+5  pushes: for records[0..terminal] with cond class in order:
+     cPred.update_hist_req(taken_mask[i])             # k ≤ cap bits, land N+1
+6  if count > 0:                                     # this FT ends a BB
+     # Bitmap build (R7/R11). FULL-VECTOR OVERWRITE, never an OR-merge:
+     # bit_i = 1 iff some record r has r.offset == i, else 0. `row` was
+     # allocated at this BB's first FT (a previous cycle) and is a distinct
+     # entry from BB_{n+1}'s, so overwriting cannot disturb a prior BB.
+     wb    = window_base
+     bmap  = 0
+     for i in 0..count-1: bmap |= 1 << records[i].offset
+     hist_write_entry(cur_bb_idx, ft_wbase=wb, ft_bitmap=bmap)
+     ANB[tid] = 1                                     # next predict allocs BB_{n+1}
+return {valid=1, bb_idx=cur_bb_idx, taken_mask, terminal_idx, pred_target}
+```
+**Note on `count == 0`:** a branch-less FT still returns `cur_bb_idx` and sets
+no ANB (the BB continues). The bitmap is written by the BB's **ending** FT
+only; a branch-less FT is never an ending FT.
+
+**Ordering:** capture (`entry`) reads `_ghr` before this cycle's pushes are
+applied — pushes are buffered and applied by `cPred.up_process`, and the
+`U(cpred.up_process) < U(bac.up_tick)` composition edge plus the
+`M(update_hist) < U(up_process)` constraint make entry-read-before-push-apply
+hold for the *next* BB's allocation cycle (I3). Parallelism: steps 1–2 are
+one batch; RAS/iPred serialize behind terminal select (as v1 with
+`requiresBTBHit=true`).
+
+### 3.2 ANB lifecycle
+```
+reset: ANB=1 ──► PENDING ──predict_ft entry, pools cover──► ALLOCATED
+   BB running: all FTs stamp cur_bb_idx ──ending FT predict──► ANB=1 (PENDING)
+   corrective squash (§3.4-4) ──► ANB=1 (overrides any stale value)
+```
+Lazy-at-entry: allocations happen only when a predict actually needs a row
+(a redirect followed by no FT allocates nothing — no orphans). Pools-full
+pins PENDING; BAC stalls (§1.1 reject protocol).
+
+### 3.3 `update()` — commit-time release (+ optional train)
+
+_pending_update{bb_idx, train_*}` → `up_bpu_comb` steps.
+
+```
+step(tid):
+  ev = pending_update[tid]
+  row = hist_get(ev.bb_idx)
+  if ev.train_member and row.valid:
+      if cfg_cpred_train_mode == "commit":                  # <-- MODE GATE
+          ft_off = (ev.pc - row.ft_wbase) >> 1              # 0 if window differs
+          if row.ft_bitmap[ft_off]:                         # it IS a member
+              key = _last2byte_key(ev.pc, ev.inst_size)
+              cPred.train_req{key, taken=ev.pred, squashed=0,
+                              ckpt_idx=row.ckpt_idx}        # row's own H0 (I1)
+  if row.valid and ev.bb_idx != hist.head(tid):           # names a row ≠ head
+      release row + its ckpts (cpred; RAS/iPred if !=-1)     # I4, exactly once
+```
+
+**One-counter-update rule (normative).** `cfg_cpred_train_mode` is the **single
+routing decision** for which arm writes counters — as the two arms above
+The squashed arm trains in `squash` mode; the non-squashed arm only in
+`commit` mode. Concretely:
+
+| mode | §3.4-1 corrective train (resolve) | §3.3 commit train |
+|---|---|---|
+| `squash` (**default**) | **writes counters** | **does not** |
+| `commit` | does not write | **writes counters** |
+
+**No per-member "already trained" state exists, and none is needed.** Each
+branch resolves once and commits once, and the mode makes the two arms mutually
+exclusive, so every occurrence gets exactly one counter update. A double update
+requires *both* arms to fire, which the gate above forbids.
+
+**Release rule.** A commit whose `bb_idx` **disagrees with the hist head**
+releases the head row:
+
+```
+if row_valid and ev.bb_idx != hist.head(tid):
+    release the head row + the ckpts it points to     # I4, exactly once
+```
+
+Rationale: a row's commits all carry its own `bb_idx` (**assertion A**), so a
+commit naming a *newer* row proves every older row — the head included — is
+complete.
+
+- **One head row per commit.** The head advances one per releasing event.
+- **No end-of-BB discriminator participates.** The release is keyed solely on
+  the disagreement above: no bit on the ROB entry, no mark on the
+  commit-to-BAC interface, and no field on this request takes part.
+
+- **Assertion A is ENFORCED, not assumed** (should-never-fire): every commit
+  for a row carries that row's own `bb_idx` — a violation means the rule can
+  free a row that is still live, so it must fail the run. **Every ROB commit carrying a valid `bb_idx` is a
+  hard requirement** (BAC v2 §0.1 req 4).
+  **Predicate — list position, not index:**
+
+      violation  ⇔  the commit names a row NOT reachable from the hist head
+                    ⇔  not is_reachable(tid, ev.bb_idx)
+
+  - **Why list position.** The `hist` list is in **age order** (head = oldest),
+    so reachability *is* age. `bb_idx` alone is only a pool slot, and a pool that
+    reuses slots means **slot magnitude is never an age test** — only the walk
+    from the head is.
+  - **Should-never-fire:** a violation means the rule can free a row that is
+    still live, so a run must fail. It must be **non-vacuous** (fires on a
+    constructed violation) and **non-degenerate** (covers a horizon reaching more
+    than three rows).
+  - No other assertion counter is normative; `get_perf()` exposes the same
+    predicate and nothing else may stand in for it.
+
+  **The instrument must not be able to clear by itself.** With the release rule
+  adopted the pools drain and the ELF halts (`exit_code == 1`), so a test that
+  merely asserts the halt cannot distinguish "fixed" from "latent". The
+  acceptance criterion is `assertion_a == 0` **with an explicit non-vacuity
+  proof** (a constructed violation must fire it).
+- **Assertion B** (the commit `bb_idx` equals the head) holds **except on the
+  release cycle itself** — the cycle the disagreement is observed and the head
+  is freed.
+- **Wrong-path rows are NOT released here.** They are freed by the corrective's
+  squash truncation (§3.4-5), which is why the squash must **release**, not
+  merely truncate — and why the corrective must also call
+  `cpred_squash_to_req` for the 1:1 checkpoint chain (BAC v2 §0.1 req 1).
+- Default **squash mode:** no `train_member` events; the marked commit only
+  releases. **No commit-time GHR replay** (I1+I3: the retiring register is
+  already the correct advance; v1 `_do_train` Step-3 deleted). Members are
+  trained at resolve (§3.4-1) — including leading members, which v1 never
+  trained (its commit arm fired once per walked row on the terminal's pc).
+- **commit mode** is required for TAGE (per-member path bits live only on
+  the branch event) — §9.
+- v1's `endBlocked`, latched-EOB boundary, and anchor-drain machinery are
+  deleted with the mark-source design (§0/BAC §0).
+- Walk latency: release is O(1) at the event; ≤1 release/cycle.
+
+### 3.4 `squash(type=1)` — corrective (the one path that touches history math)
+
+Z = mispredicting branch (BTB-miss taken, member NT→taken, or terminal
+taken→NT), anchor row R = Z's stamped row:
+
+```
+1  train Z:  cPred.train_req{key_Z=_last2byte_key(Z.pc, Z.size),
+                             taken=Z.taken, squashed=1,
+                             ckpt_idx=R.ckpt_idx}
+     # I1/H0-reader: image = R.ckpt.ghr = H₀ of the BB R bounds = exactly the
+     # image Z would have looked up (Z's BB is the one R bounds — for a
+     # BTB-miss Z that is the BB Z inherits, R2).
+     # Counter write per train-mode: SQUASH mode writes the counter HERE.
+     # COMMIT mode writes it at Z's own commit event instead — Z is NOT
+     # flushed from the commit stream, so it retires and its own `update_req`
+     # arrives and §3.3's commit arm fires there. This is why the §3.3 mode
+     # gate is mandatory: without it both arms would fire for Z.
+2  derive:   ft_off = (Z.pc - R.ft_wbase) >> 1     # guard: align_down(Z.pc) !=
+                                                  #   R.ft_wbase  ⇒  ft_off = 0
+            k_cnt  = popcount(R.ft_bitmap[0 : ft_off])       # 5 bits
+            g' = (R.ckpt.ghr << (k_cnt + 1)) | Z.taken
+     # k_cnt = leading members older than Z; I-B says all pushed 0, so the
+     # shift folds them exactly — I3 with no per-member state and no carried
+     # field. Uniform across cases: Z a leading member, an interior BTB-miss
+     # branch (k_cnt = its BB's member count), or the terminal.
+3  cPred.set_ghr_req(g')                  # visible M+1, wipes younger pollution
+4  ANB[tid] = 1                           # next predict_ft entry allocates the
+                                          # redirected BB's row with ckpt = g'
+5  ASSERT hist.is_reachable(R)                     # R15: no silent fallback
+   hist.squash_to(R) + cPred.chkpt.squash_to(R.ckpt) + RAS/iPred squash_to
+   # truncate strictly-younger rows/ckpts — includes any poisoned successor
+   # row an ending FT already allocated (a false terminal taken-bit):
+   # younger ⇒ truncated; ANB re-armed by step 4 regardless.
+   # cPred.chkpt.squash_to truncates ONLY (no GHR write — §1.6.2): g' survives.
+6  RAS correction after the restore (NORMATIVE — the rule stated in full):
+     only when Z actually resolved TAKEN.  Re-apply Z's OWN event:
+       Z is a call (CallDirect / CallIndirect)  -> ras_push(pc + inst_size)
+       Z is a Return                            -> ras_pop()
+       otherwise                                -> nothing
+     A NOT-taken Z needs no correction: step 5's bulk squash_to already
+     restored the RAS to Z's own pre-prediction checkpoint, which is exactly
+     the state a not-taken Z implies.
+     When it fires THIS ALLOCATES a fresh RAS checkpoint (R12/§2.4).  It lands
+     immediately AFTER the anchor because step 5 truncated there, and the new
+     index is written back to the row's `rasCkIdx` so the row stays the single
+     description of what it owns (§2.1).
+     v2 states this directly rather than tabulating v1's four `rasBbIdx` cases:
+     v2 has no per-branch `rasOwnAlloc` ownership flag — a row owns what it
+     points to (§2.1) — so v1's Cases 2 and 4, which existed only to keep an
+     INHERITED idx from being corrected twice, have no v2 counterpart.
+7  iPred correct (installed target) if indirect; BTB install per §3.5.
+R itself is NOT released here: it frees at Z's marked retire commit (§3.3 ②).
+```
+Z's ending FT may already have predicted (its terminal + post-Z members die
+untrained; pre-Z members retire normally, trained at R's image with R's bitmap)
+or not yet (flushed before predicting; `k_cnt = 0`) — identical flow, no
+special case. **The pre-Z members are why the bitmap must be row-resident**:
+they retire after BB_{n+1} has begun predicting, and a BPU register would have
+been overwritten by then. `R.ckpt.ghr` and `R.ft_bitmap` are both read from the
+retained row (§0 H₀ reader rule).
+
+### 3.5 BTB training policy (NORMATIVE — the admission rule stated in full)
+
+**Install admission is CLASS-ONLY.** There is **no direction-counter gate**:
+the v1 `counter_at(...) >= 2` check and its `PYO3_INSTALL_ON_FIRST_TAKEN`
+knob are **removed**. Admission is a **one-time** decision — a branch that is
+not admitted is never re-considered (the corrective only fires on a mispredict,
+which requires the branch to already be in the BTB), and a branch that *is*
+admitted is trained on **every** subsequent resolve (a correct resolve trains
+through the normal path, a mispredict re-enters the corrective). So admission
+needs no counter image and no snapshot: the two gates answered a question that
+only matters *after* admission.
+
+The complete rule, in evaluation order:
+
+| # | Condition | Effect |
+|---|---|---|
+| 1 | the branch **actually resolved taken** (outer conjunct — §3.4's corrective is observed-taken) | else no install |
+| 2 | `cfg_update_btb_at_squash` is true (composed default) | the **corrective** path installs; the commit/walk path does **not** (`_do_update` installs nothing — a second path would double-train and re-claim a pool slot per commit) |
+| 3 | `is_uncond` or `is_call` | install |
+| 4 | `br_type ∈ {Return, CallIndirect, IndirectCond, IndirectUncond, DirectUncond}` | install |
+| 5 | otherwise a **direct conditional** | install — on its first actually-taken resolve |
+| 6 | the BTB install port is **free this cycle** | else the install is **abandoned** (no retry, no buffer — see the note) |
+
+Conditions 3–4 exist because those classes are taken by definition, so a
+direction gate could only ever mis-reject them. Condition 5 is the deliberate
+policy: a direct conditional is admitted on its first taken resolve, and a
+predominantly-not-taken conditional is kept out of the BTB by **the predictor's
+own behaviour**, not by admission.
+
+**Installs flow through `btb_update_req`** (≤8/cycle pending; same-window
+writes coalesce in BTB_v2 §3.6; visibility 1 cycle after accept). **The port is
+POLLED** — it silently drops a request issued while its pending buffer is full
+(`rdy()` false), so the caller must check `rdy()` and must not assume the install
+was accepted.
+
+**A dropped install is NOT a permanent loss — it RETRIES.** *(Corrected
+2026-09-22; the earlier text claimed permanence and was wrong.)* The retry
+follows from the admission rule's own structure: an unadmitted taken conditional
+is predicted **not-taken**, so it **mispredicts on every execution**. Each
+mispredict enters the corrective (§3.4), and every corrective re-attempts the
+install (§3.5 condition 1 — the *outer conjunct* is "actually resolved taken").
+So while a branch remains unadmitted it presents a fresh install attempt on
+**every execution**, and the port needs to be free on only **one** of them.
+
+the double install is the retry mechanism observed working, not a drop.
+
+**Consequence for §3.5 condition 6:** the port being busy contributes only
+**latency**, never a permanent gap. The bounded, self-healing failure mode is
+"the branch keeps mispredicting until a free cycle arrives", which is exactly the
+behaviour a not-yet-admitted branch already has. There is no unbounded loss and
+no separate retry buffer is required.
+
+**Target-slot consumption per §3.6/A-4.**
+
+**`inst_size` is the 0/1 enum everywhere** (§1.2): `0` = 2 bytes, `1` = 4
+bytes. Convert to bytes **only** for address arithmetic (`pc + size`), through
+one helper; every key / hash / index path consumes the enum directly. There is
+no raw-byte-size alternative anywhere in the v2 model.
+
+### 3.6 BTB_v2 — window-organized storage (self-contained, ADR-0047 §1)
+
+Storage:
+```
+ways/set/index: entries[S_n] × ways W; entry = {valid, tag, records[cfg_slots]}
+  # cfg_slots = FT_SIZE / minInstSize = 16
+record (per 2B slot i): {valid, slot(4b), br_type(3b),
+                         is_call, is_return, is_indirect, is_uncond,
+                         inst_size(1b)}            # pc = base + 2i (derived)
+  # inst_size: 0 = 2B, 1 = 4B (one convention everywhere — see §1.2)
+per SET shared slot pool: targets[cfg_slots + 1] (addresses); record.slot → pool
+  # DECLARED cfg_slots + 1 = 17, of which 16 are USABLE: pool index 0 is a
+  # reserved NULL slot (a record with slot 0 has no target) and is never handed
+  # out.  Occupancy is RECOMPUTED from the live records of every way on each
+  # admission pass — no reference counts exist, so eviction, overwrite and flush
+  # release slots with no bookkeeping.
+  # A set may host `ways` windows, i.e. up to ways * cfg_slots = 64 slot
+  # consumers at 4 ways, against a 16-slot pool.  Admission therefore evicts
+  # ways (invalid way first, else LRU) until free_slots >= needed; a whole-window
+  # rebuild may destroy dense siblings — that is INTENDED, and the assert is
+  # `needed <= cfg_slots`, not `<= pool`.
+  # documented decision, not an assumption.
+```
+Indexing: `win = pc >> log2(FT_SIZE)`; **`index = win % num_sets`** (indexing
+an aligned base with v1's `(base>>1)%sets` collapses all windows to set 0 —
+must index the window number); `tag = (win >> log2(num_sets))` masked to
+`cfg_tag_bits` (enforced; v1 stored it unused).
+
+Admission (all in `up_process`, `_next_*` writes only):
+1. group pending installs by `(set, tag)`; process in pending order; one
+   merged window write per group;
+2. way hit → per-record overwrite/insert (siblings untouched);
+3. else victim = first invalid way; else LRU→MRU accumulate evictions until
+   `free_slots ≥ needed` (may destroy dense siblings);
+4. `needed` = slot-requiring records new/without slot;
+   `needed ≤ 16 = S` ⇒ hard-fail is an assert, never a drop.
+Occupancy = recomputed from live records each pass (OR of `target_slot` over
+valid slot-consuming records); therefore eviction/overwrite/flush release
+slots with no bookkeeping. Random branch-demotion does not exist; v1's
+LRU-tail victim becomes invalid-way-preferred (deliberate way-placement
+delta — cycle counts may move, recorded at merge).
+
+MRU: pending depth 1 (exactly one `window_req` per cycle is structural in
+v2); `access` = pure read + buffered MRU; install visibility next cycle
+(`pending → next → state`, v1 discipline). `flush` = clear all ways.
+
+### 3.7 Reset
+`_ghr ← 0` **in both `_state_ghr` and `_next_ghr`**; `ANB ← 1`;
+`cur_bb_idx ← INVALID`; hist list + all checkpoint
+SRAMs cleared; cPred counters weak-not-taken/weak-taken per table convention;
+RAS zeroed; BTB invalid; walk/update latches cleared. First `predict_ft`
+allocates row₀ with ckpt 0 (BAC §3.5 pairing).
+
+## 4. Timing Information
+
+### 4.1 Prediction Path (Critical, single-cycle BPU)
+
+```
+Cycle N:   BAC up_tick calls, in fixed order (all callee-comb, same tick):
+             btb_window_req   → BTB_v2: aligned-window SRAM read;
+                                MRU update buffered (depth-1)
+             predict_ft       → BPU entry: ANB==1 ? allocate
+                                  (row idx + ckpt idx return synchronously,
+                                   state applied at this pass's update;
+                                   ckpt.ghr := live _ghr read NOW)
+                              → keys[_last2byte] → cPred.batch_lookup_req
+                                  (≤8 pure counter reads at the SAME _ghr, I1)
+                              → terminal select → target mux
+                                  (RAS push/pop, iPred lookup — ck idx
+                                   returned sync; row.rasCkIdx/indCkIdx
+                                   via buffered write_entry)
+                              → cPred.update_hist_req × k (pending array)
+                              → ANB ← 1 (ending FT only)
+                              → resp readable same cycle:
+                                  {bb_idx, taken_mask, terminal_idx, pred_target}
+           BAC → FTQInsertReq (registered)
+Cycle N, later in the SAME tick (composition order, §4.6):
+           <SM>.up_process drains allocs/write/MRU;
+           cPred.up_process drains the k pushes into _next_ghr
+Cycle N @update_ff:  _ghr ← _next_ghr  (= H₀(BB_n)<<k | bits);
+                     row/ckpts become visible state
+```
+
+**Sequencing inside Cycle N:** the window read must precede `predict_ft`
+(its records are the request payload); steps 1–6 of §3.1 are one
+combinational chain with no intermediate latching; RAS/iPred access the
+terminal only, so they serialize behind terminal select (as v1 with
+`requiresBTBHit=true`). No operation in §4.1 spans two cycles except the
+`_ghr`/SM effects described above.
+
+### 4.2 ANB Allocation and H₀ Visibility (normative)
+
+```
+Cycle N+1: first FT of BB_{n+1} calls predict_ft:
+           entry sees ANB=1 and pools cover → allocates row+ckpt;
+           ckpt.ghr = live _ghr — exactly the value N's @update_ff committed
+           above → I1 holds at every attempt;
+           cur_bb_idx := row; ANB := 0; the call then proceeds normally.
+           Pools short → hist_full reject (side-effect-free). No FT forms,
+           so no push occurs, so _ghr is FROZEN; retry at N+2 stores the
+           same, still-correct value. Allocation may be late, never wrong.
+```
+
+### 4.3 Update Path (Commit Release; Non-Critical)
+
+```
+Cycle M:   a retiring instruction whose bb_idx ≠ head → BAC P2 → update_req buffered
+Cycle M, up_bpu_comb step (≤1 event/tid/cycle):
+             commit mode: cPred.train_req{key, pred, ckpt=row.ckpt}
+                          on disagreement: hist.release_head + ckpt releases buffered
+Cycle M+1 @update_ff: row + ckpt slots free → pool headroom
+             (a waiting hist_full reject succeeds at M+1 at the latest)
+```
+
+### 4.4 Squash Path
+
+```
+Cycle S:     squash_req → squash_resp computed immediately (O(1))
+             type=1: train_req(squashed=1), set_ghr_req(g'), ANB←1 buffered
+             type=0/1: hist/cPred/RAS/iPred squash_to buffered (tail update)
+Cycle S, update pass: truncations applied; _next_ghr ← g'
+Cycle S+1 @update_ff: _ghr = g' visible; younger slots enter background free
+             (multi-cycle, non-blocking — v1 behavior)
+Cycle S+1:   first post-redirect FT may call predict_ft; ANB entry-alloc
+             stores g' (i.e. the redirected BB's H₀) — §4.2 pattern
+```
+BAC-visible redirect latencies unchanged from v1 §4.4: commit 2 cycles
+(N signal → N+1 squash+FTQ flush → N+2 Running), decode 1, fetch resteer 2
+(ack pulse rule, BAC v2 §1.4).
+
+### 4.5 Checkpoint Restore Latency
+
+| Operation | Latency |
+|---|---|
+| `squash_to` tail update (all lists) | 1 cycle |
+| sub-predictor state restore (`_ghr` ← ckpt / `set_ghr`) | 1 cycle (visible at next ff) |
+| background entry free | multi-cycle, non-blocking |
+| corrective add-on (train + g' compute) | same tick as S (buffered) |
+
+### 4.6 Scheduling edges (NORMATIVE — the complete list)
+
+**These are the BPU-internal edges in full.** There is no "inherit the rest
+from v1": v1's spec has no scheduling-edge section, so nothing was ever
+tabulated there to inherit. Any edge not listed here does not exist.
+
+```
+# Intra-cPred order (normative): within cPred.up_process —
+#   update_hist → set_ghr → squash_to → train
+# squash_to performs NO register write, so the corrective's g' (set_ghr)
+# cannot be clobbered. truncation-only is the rule, not an ordering accident.
+U(cpred.chkpt.up_process) < U(hist_buf.up_process) < U(ras.ckpt.up_process)
+    < U(bac.up_tick)                       # ADR-0044 Part 1 family
+M(btb.window_req|update|flush)  < U(btb.up_process)
+M(cpred.update_hist|train|squash_to|set_ghr) < U(cPred.up_process)
+U(up_bpu_comb) < U(btb.up_process)         # squash-path BTB installs
+```
+
+The first block is what §4.1–4.2 ordering ("fresh pool view at BAC tick",
+"register frozen while rejected") relies on.
+
+**Parent-level edge — required, not optional.** `up_bpu_comb` above is the
+BPU's `@update_once` (named `up_process` in the v2 model, `up_bpu_comb` in v1).
+The BPU's own `M(<callee>) < U(up_process)` edges are **necessary but not
+sufficient**: a parent composing BAC + BPU **must also add**
+
+```
+U(bac.up_tick) < U(bpu.up_process)
+```
+
+or the same-tick behaviour is schedule-dependent — the register the ANB entry
+reads (`H₀`, §4.2) can be observed pre- or post-commit depending on the seed.
+Verified empirically: **removing that edge makes a multi-seed sweep diverge
+(one seed's allocation trails the others by a cycle)**; with it, the seeds
+agree exactly. This is the one edge a compositor can omit without any local
+symptom, so it is called out here rather than left to the caller.
+
+### 4.7 Speculative History Update Timing
+
+| Structure | Speculative update | Checkpointed | Restored by |
+|---|---|---|---|
+| cPred `_ghr` | k pushes at predict, land N+1 (§4.1) | per row ckpt (H₀) | squash_to / set_ghr |
+| RAS | push/pop at predict (terminal) | per row `rasCkIdx` | squash_to + §3.4-6 re-apply |
+| iPred | spec_update at predict | per row `indCkIdx` | squash_to / correct |
+
+## 5. Major Data Flows
+
+### 5.1 Predict (normal BB boundary) — see BAC §5.1 cycle table; BPU side:
+`entry alloc(row n+1, ck=H₀) → batch lookup → terminal → RAS/iPred →
+row.rasCkIdx write → pushes → ANB`.
+
+### 5.2 Commit release
+`update_req(bb_idx, ①/② mark)` → row free (hist + ckpts) once (I4).
+
+### 5.3 Corrective
+§3.4 in full; register re-advanced exactly via the derived `k_cnt` (from
+`R.ft_bitmap`); ANB re-armed; younger rows (incl. poisoned successor)
+truncated; the corrected branch is promoted to its BB's end (R2), so Z's own
+marked retire releases the row it inherited.
+
+### 5.4 BTB-miss branch lifecycle
+No decode interaction at all (v1 type-2/Case-3 deleted): Z carries
+`{bb_idx=row of its BB, pred=NT}` from attach — no `k_cnt` rides (derived at
+the corrective from the row bitmap); not-taken resolve →
+nothing; taken resolve → §3.4 (trains at I1 image — the bug that motivated
+this session's pivot is structurally impossible: the stored image *is* Z's
+lookup image).
+
+### 5.5 Stall/backpressure
+`hist_full` reject ⇄ formation hold ⇄ release/squash frees a slot ⇄ retry
+succeeds — no other backpressure exists in v2 (v1's per-SM rdy tangles
+collapsed into I2's single pending-check).
+
+## 6. Control (derived) states, transitions, reset
+
+| State | Condition | Behavior |
+|---|---|---|
+| Ready | ANB=0 or pools cover | accepts `predict_ft` |
+| Stalled | ANB=1 ∧ pools short | `hist_full` reject; BAC holds; recovers on any release/truncate |
+| Draining / Drained | rows+ckpts outstanding / all empty | as v1 §6.1–6.2 (transitional semantics identical; Busy state deleted — v2 has no multi-cycle pipe) |
+
+Reset/init table: §3.7. Quiescence: `drain_complete` = hist empty ∧ ckpt
+lists empty ∧ no ANB pending allocated-unreleased row (all-1:1 accounted:
+`alloc_total == rel_commit + rel_squash` — v1 leak assert carried as a §6
+test).
+
+**Required TDD anchors (§6.5).**
+
+| Test | What it pins |
+|---|---|
+| **branch-dense microbench** — two 2B conds inside one aligned 32B window | that a **k≥2** FT is formed at all; every v2 mechanism fires only at k≥2, so without this the folding path lands untested |
+| multi-member all-NT FT | `ft_bitmap` written; `ANB←1`; BB ends at the window edge |
+| `k_cnt` derivation | a corrective's `g'` for Z behind k leading members equals `(H₀ << (k+1)) | taken` |
+| **I-B violation** | a taken cond **must** be a terminal, so no member below an offset may have pushed 1 (assert the property at formation) |
+| bitmap write isolation | BB_{n+1}'s alloc does not disturb BB_n's `ft_bitmap` (I-E), and a pre-Z member trained after BB_{n+1} began predicting still reads BB_n's image |
+| reachability assert | a squash at an in-range-but-unreleased anchor **fails** rather than silently no-op'ing (R15) |
+| no-drop | a `squash_req` under `rdy()=False` is retried (R9), never discarded |
+| per-member train | each member of a multi-member FT is indexed at its own `H₀ << k_i | 0^k_i`; exactly one counter update per occurrence in **both** train modes |
+
+**No-fallback posture (R15).** These are **assertions that fail the
+simulation**, not tolerant paths: `alloc_total == rel_commit + rel_squash`;
+every `squash_to` anchor passes `hist.is_reachable` **before** the call (§2.2);
+`rdy()=False` is always retried and never dropped (§1.4). There is no
+back-compatibility shim and no silent fallback anywhere in v2. The SM's own
+tolerant no-op is left untouched because it is shared with FTQ/LSQ/ROB — the
+BPU's pre-call assert makes it unreachable from this block.
+
+## 7. Design Parameters
+
+| Parameter | Default | Description |
+|---|---|---|
+| `FT_SIZE` | 32 | Window; asserted equal BAC/BTB (single source) |
+| `minInstSize` | 2 | slots = 16 |
+| `cfg_ft_max_branches` | **16** | Slice cap = `FT_SIZE/minInstSize` (all FT slots may be NT members) = max corrective shift; no `k_cnt` field exists — the derived local is **5 bits** = `ceil(log2(cap+1))`. At this default the over-cap split is unreachable |
+| `numThreads` | 1 | per-tid everything |
+| `BBRowDepth` (hist) | ≥ max in-flight BBs ≈ FTQSize + ROB-span/FT…; default 32 | rows, not branches — ≥ 2× cheaper than v1's per-branch depth for the same coverage |
+| `CkDepth` (cPred) | = BBRowDepth | 1:1 with rows (I2/I4) |
+| `RasDepth / RashistDepth / IndHistDepth` | 32 / as v1 | unchanged |
+| `btbWindows` × `ways` | 64 × 4 | = v1 coverage (512B PC tile) at window granularity |
+| `cfg_tag_bits` | 16 | enforced |
+| `requiresBTBHit` | true | unchanged |
+| `updateBTBAtSquash` | true | composed default (§3.5) |
+| `cfg_cpred_train_mode` | squash | §3.3; `commit` required for TAGE (§9) |
+| `bpuLatency` | 1 | **fixed**; multi-cycle config = ADR-0021, out of scope |
+| `instShiftAmt` | 1 (cPred key path) | BTB uses FT_SHIFT=5 window math instead |
+
+Acceptance perf axis (§6): FT/BB counts and row-occupancy vs v1 on the
+**required** branch-dense microbench (§6 test table); correctness =
+riscv-tests + cosim gold traces; schedule = `PYMTL3_SCHED_PERM_SEED` sweep over
+§4 edges. Perf pulses `multimember_ft` and `k_cnt_nonzero` (§1.5) are the
+liveness proof that the folding path actually ran.
+
+## 8. Interface disposition map (v1 → v2, completeness audit)
+
+| v1 port (BPU) | v2 disposition |
+|---|---|
+| `predict_req` | → `predict_ft` (§1.1) |
+| (BAC direct) `btb.access_req` probe | → `btb_window_req` (§1.2) |
+| `update_req` | §1.3 (+optional train fields) |
+| `squash_req` / `bpu_squash_to` (BAC side) | merged `squash_req` (§1.4), type-2 deleted; `bb_idx` = **the flush point** (§1.4 row above) — **NEVER `cur_bb_idx`**; `k_cnt` field **deleted** (derived, §0) |
+| `squash_resp` | §1.4 (anchor echo; placeholder idx deleted) |
+| `drain_complete_req`, perf | §1.5 (+`ft_member_hist`) |
+| `cpred_lookup_req` (fused) | **deleted** → `batch_lookup_req` + `chkpt_alloc` (entry path) |
+| `cpred_update_hist_req` | kept, ×k per FT |
+| `cpred_train_req` | kept, fields reduced (§1.6.2) |
+| `cpred_squash_to_req` | kept |
+| `cpred_chkpt_write_entry`, FIXC (`_state_vfx_pend`) | **deleted** (I1) |
+| `cpred_chkpt_alloc_ghr` | kept as ANB alloc's `chkpt_alloc` |
+| (new) `cpred_set_ghr_req` | §3.4-3; **truncation-only `squash_to`** so it cannot be clobbered (§1.6.2) |
+| `hist_is_reachable` | **kept, load-bearing** (R15): the pre-`squash_to` assert (§2.2) |
+| `cpred_counter_at / chkpt_ghr / curr_ghr / checkpoint_empty / head` | kept (debug/fv/drain) |
+| `ras_*`, `ipred_*` | unchanged (§1.6.3/§1.6.4) |
+| `hist_insert_after` | **deleted** (placeholder gone) |
+| `hist_alloc / release_head / squash_to / get_by_index / head / tail / next / is_full / is_empty / write_entry / is_reachable` | kept (§2.2) |
+| `btb_update_req`, `btb_flush` | kept (§1.6.1) |
+
+## 9. Deleted / deferred vs v1
+**Supersedes ADR-0047 §5's payload wording.** The ADR still states
+`stored = (H₀ << k) | member-bits-in-program-order`. **The rule is
+`ckpt.ghr = H₀(BB)`** (§2.1/§3.1 entry): the advance is *computed* at the
+corrective from the row bitmap (§3.4-2), never stored. `(H₀<<k)|bits` is
+
+**Deleted:** every `k_cnt`/`ft_off` interface field (derived at use from the row
+bitmap, §0); per-branch predict & fused lookup+alloc; successor prealloc
+(`prealloc_target`) & warm tail reuse; predict-time ckpt repurposing
+(`chkpt_write_entry`) + FIXC hand-off; type-2 placeholder + decode Case-3 +
+`endBlocked` + per-branch ownership flags; commit-time GHR replay; probe path
+& `addr+2` double-probe; atomic pool gate (I2 subsumes; trivial pools-cover
+check remains, §3.1 entry); `bpu_predict_req_ready`/Busy (no pipe).
+**Deferred:** ADR-0021 multi-cycle config; TAGE (`commit` mode + per-member
+path bits from slot positions + pending-array port parity); bimodal
+composability (elaboration fails today — unit-level batch tests only);
+`o3_rtl`/FV BTB counterparts (RTL pass after CL lands).

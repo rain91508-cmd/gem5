@@ -96,7 +96,7 @@ class WriteBackCL(Component):
         # R32: Local wrapper for the external handler callable.
         # Undecorated helpers in construct() are not checked by R32.
         # P1: carries the completing branch's rob_idx (ROB slot identity)
-        # so Commit's mispredict recovery keys rob_find/set_end_of_bb on it.
+        # so Commit's mispredict recovery keys rob_find on it.
         def _invoke_mispredict_handler(
             seqnum, tid, actual_target, branch_taken, rob_idx=0
         ):

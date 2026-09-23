@@ -411,8 +411,14 @@ class PerThreadFetchCL(Component):
         s._pending_ftq_is_branch = False
         s._pending_ftq_predicted_taken = False
         s._pending_ftq_pred_target = 0
-        s._pending_ftq_bb_idx = 0
+        # I6: `None` = no FTQ head this cycle (no known BB row).
+        s._pending_ftq_bb_idx = None
         s._pending_ftq_end_pc = 0
+        # v2 delta §1.1/§2.1: the FTQ head's window facts, latched per cycle
+        # alongside the other pt_ftq_* fields so build_inst can derive
+        # `slot = (pc - window_base) >> 1` and `is_member`.
+        s._pending_ftq_window_base = 0
+        s._pending_ftq_slots_valid = 0
 
         # ===================================================================
         # @update_ff --- Next-state commit (replaces latch_state)
@@ -539,8 +545,10 @@ class PerThreadFetchCL(Component):
                 s._pending_ftq_is_branch = False
                 s._pending_ftq_predicted_taken = False
                 s._pending_ftq_pred_target = 0
-                s._pending_ftq_bb_idx = 0
+                s._pending_ftq_bb_idx = None
                 s._pending_ftq_end_pc = 0
+                s._pending_ftq_window_base = 0
+                s._pending_ftq_slots_valid = 0
             else:
                 # Commit: copy _next_* to _*
                 s._state_status = s._pending_status
@@ -1084,6 +1092,10 @@ class PerThreadFetchCL(Component):
         s._pending_ftq_pred_target = tick_req.pt_ftq_pred_target
         s._pending_ftq_bb_idx = tick_req.pt_ftq_bb_idx
         s._pending_ftq_end_pc = tick_req.pt_ftq_end_pc
+        # v2 delta §1.1: the window facts ride the head; latch them here so
+        # every build_inst site in this cycle sees the same base/bitmap.
+        s._pending_ftq_window_base = getattr(tick_req, "pt_ftq_window_base", 0)
+        s._pending_ftq_slots_valid = getattr(tick_req, "pt_ftq_slots_valid", 0)
         if s._pending_status == FetchStatus.IcacheAccessComplete:
             s._pending_status = FetchStatus.Running
             # Fall through to instruction extraction
@@ -1110,6 +1122,8 @@ class PerThreadFetchCL(Component):
                 ftq_pred_target=s._pending_ftq_pred_target,
                 ftq_bb_idx=s._pending_ftq_bb_idx,
                 ftq_end_pc=s._pending_ftq_end_pc,
+                ftq_window_base=s._pending_ftq_window_base,
+                ftq_slots_valid=s._pending_ftq_slots_valid,
             )
             s._pending_fault_pending_valid = False
             s._pending_resp.pt_activity = True
@@ -1242,6 +1256,8 @@ class PerThreadFetchCL(Component):
                     ftq_pred_target=s._pending_ftq_pred_target,
                     ftq_bb_idx=s._pending_ftq_bb_idx,
                     ftq_end_pc=s._pending_ftq_end_pc,
+                    ftq_window_base=s._pending_ftq_window_base,
+                    ftq_slots_valid=s._pending_ftq_slots_valid,
                 )
                 insts_fetched += 1
                 s._pending_resp.pt_activity = True
@@ -1326,6 +1342,8 @@ class PerThreadFetchCL(Component):
                         ftq_pred_target=s._pending_ftq_pred_target,
                         ftq_bb_idx=s._pending_ftq_bb_idx,
                         ftq_end_pc=s._pending_ftq_end_pc,
+                        ftq_window_base=s._pending_ftq_window_base,
+                        ftq_slots_valid=s._pending_ftq_slots_valid,
                         machInst=merge_machInst,
                         inst_size=inst_size,
                     )
@@ -1384,6 +1402,8 @@ class PerThreadFetchCL(Component):
                 ftq_pred_target=s._pending_ftq_pred_target,
                 ftq_bb_idx=s._pending_ftq_bb_idx,
                 ftq_end_pc=s._pending_ftq_end_pc,
+                ftq_window_base=s._pending_ftq_window_base,
+                ftq_slots_valid=s._pending_ftq_slots_valid,
                 machInst=s._extract_inst(current_pc),
                 inst_size=inst_size,
             )
@@ -1392,13 +1412,21 @@ class PerThreadFetchCL(Component):
             s._pending_resp.pt_activity = True
 
             # Fetch pre-decode reconciliation (Spec Section 3.4)
-            # Check: pre-decoded instruction is NOT a branch but FTQ predicted
-            # taken → control miss.  Resteer BAC with fallthrough PC, clear the
-            # stale FTQ head, and stop the fetch loop.
+            # Control miss: the FT was predicted TAKEN but the instruction
+            # carrying that prediction is not a control instruction at all.
+            #
+            # v2 delta §2.3: this trigger is a pre-decode fact about the
+            # EXIT instruction, not a function of the (deleted) block-end
+            # bit:
+            # "a predicted-taken FT whose exit is not a control
+            # instruction".  Only the exit instruction can carry
+            # fd_inst_pred_taken (delta §2.1 keeps the prediction
+            # exit-scoped), so gating on pred_taken + !is_branch is exactly
+            # that trigger and stays correct for interior members, which
+            # never inherit the FT-level prediction.
             if (
-                not inst.fd_inst_is_branch
-                and inst.fd_inst_end_of_bb  # is_exit gating (matches build_inst pred_taken)
-                and s._pending_ftq_predicted_taken
+                inst.fd_inst_pred_taken
+                and not inst.fd_inst_is_branch
             ):
                 s._pending_resp.pt_bac_resteer_req_valid = True
                 s._pending_resp.pt_bac_resteer_req_pc = next_pc
@@ -1475,6 +1503,8 @@ class PerThreadFetchCL(Component):
         s._pending_ftq_is_branch = False
         s._pending_ftq_predicted_taken = False
         s._pending_ftq_pred_target = 0
+        s._pending_ftq_window_base = 0
+        s._pending_ftq_slots_valid = 0
 
     # ==================================================================
     # _fetch_cache_line() --- Section 2.2
@@ -1759,8 +1789,10 @@ class PerThreadFetchCL(Component):
         ftq_is_branch=False,
         ftq_predicted_taken=False,
         ftq_pred_target=0,
-        ftq_bb_idx=0,
+        ftq_bb_idx=None,
         ftq_end_pc=0,
+        ftq_window_base=None,
+        ftq_slots_valid=None,
         machInst=None,
         inst_size=4,
     ):
@@ -1782,9 +1814,18 @@ class PerThreadFetchCL(Component):
                 (branch target if predicted taken, PC+4 if not-taken,
                 0 if no branch). Used as fd_inst_pred_pc.
             ftq_bb_idx: FTQ head entry's bb_idx (the basic-block anchor).
-                For branch FT entries this is the branch's own predicted
-                bb_idx; for non-branch entries it is the propagated most
-                recent branch bb_idx (FTQ §1.1). Carried as fd_inst_bb_idx.
+                v2 delta §1.2: EVERY FT carries the index the BPU returned
+                for it — the v1 inheritance machinery is deleted — so a
+                branch-less FT's index is the OPEN BB's row, and a BB's FTs
+                deliberately share one bb_idx. Carried as fd_inst_bb_idx.
+            ftq_window_base: FTQ head entry's window_base. With
+                ftq_slots_valid it yields the per-instruction v2 facts
+                (delta §2.1): `slot = (pc - window_base) >> 1` (ABSOLUTE
+                window slot) and `is_member`. None = take the per-cycle
+                latched value (_pending_ftq_window_base).
+            ftq_slots_valid: FTQ head entry's 16-bit absolute member
+                bitmap, bit-for-bit the BPU row's ft_bitmap. None = take
+                the per-cycle latched value.
             ftq_end_pc: FTQ head entry's end_pc. The FT's predicted-taken /
                 predicted-target apply ONLY to the EXIT instruction at
                 end_pc (the branch the prediction is about).  Non-exit
@@ -1859,13 +1900,44 @@ class PerThreadFetchCL(Component):
                 # argument types) and must propagate per project hard constraint.
                 pass  # pyisa decode failed; leave fields at defaults
 
-        # The FT's prediction applies ONLY to the exit instruction — the one
-        # whose EXCLUSIVE end coincides with the FT's exclusive end_pc.
-        # Exact match: an instruction is the FT's last iff its end lands
-        # exactly on end_pc (bijective over contiguous, non-overlapping FTs;
-        # width-agnostic, and no premature match by a predecessor).
-        is_exit = (ftq_end_pc != 0) and (pc + inst_size == ftq_end_pc)
+        # --- v2 delta §2.1: per-instruction attach facts ------------------
+        # `slot` is the ABSOLUTE window slot (pc - window_base) >> 1 — NOT
+        # the FT-relative index.  Fetch needs no FT_SIZE because the FTQ
+        # entry carries window_base.  A transposed (FT-relative) index
+        # silently mis-attributes members (delta §2.1).
+        # `is_member` is the slots_valid bit at that slot: this instruction
+        # starts a BTB-resident member of the combined FT.
+        if ftq_window_base is None:
+            ftq_window_base = s._pending_ftq_window_base
+        if ftq_slots_valid is None:
+            ftq_slots_valid = s._pending_ftq_slots_valid
+        slot = (pc - ftq_window_base) >> 1
+        is_member = bool((ftq_slots_valid >> slot) & 1) if slot >= 0 else False
+
+        # The FT's prediction applies ONLY to the exit instruction — the
+        # LAST instruction of this FT.
+        #
+        # v2 delta §5.2 (F-29 ruling): the test is `>=`, not `==`.  For an
+        # FT WITH a terminal, end_pc = terminal + inst_size and the
+        # instructions are contiguous, so `>=` and `==` select the same
+        # instruction.  They differ only for a terminal-less FT, which BAC
+        # ends at the 32B-aligned window edge — an address the instruction
+        # stream need not tile exactly.  Under `==` such an FT would select
+        # NO instruction, so the FT-level prediction would have no carrier
+        # (delta §5.2, F-29).
+        is_exit = (ftq_end_pc != 0) and (pc + inst_size >= ftq_end_pc)
         pred_taken = ftq_predicted_taken and is_exit
+
+        # MARK ① (the per-instruction block-end bit) is DELETED
+        # 2026-09-22 with the block-end chain (plan-set remove-v1 step 3,
+        # Fix 6).  The mark was `is_exit ∧ ftq_is_branch` and existed for
+        # exactly one consumer: the ROB entry's block-end bit, which the
+        # superseded ADR-0016 release discriminator read.  BPredUnit v2
+        # §3.3's release rule keys on the `bb_idx` DISAGREEMENT alone, so
+        # the bit -- and the `fd_inst`/`dr_inst`/`ri_inst` chain carrying
+        # it to the ROB -- is dead on the v2 path.  `ftq_is_branch` is NOT
+        # dead: it still rides the FTQ insert and `fd_inst_ftq_is_branch`;
+        # only the mark computation and its propagation are gone.
 
         # fd_inst_pred_pc = predicted next PC (Decode Block Spec §1.3).
         # For the EXIT branch, use the BPU predicted target from the
@@ -1881,10 +1953,11 @@ class PerThreadFetchCL(Component):
             fd_inst_tid=s._cfg_tid,
             fd_inst_pc=pc,
             fd_inst_bb_idx=ftq_bb_idx,
-            # Site (a) / ADR 0016: the fetched FT-terminal instruction
-            # (is_exit == (pc == ftq_end_pc)) is marked end_of_bb. This is the
-            # monotonic OR-accumulated block-end bit carried to the ROB.
-            fd_inst_end_of_bb=is_exit,
+            # v2 delta §2.1: the per-instruction attach facts.  Interior
+            # members get {bb_idx, is_member, slot}; the FT-level
+            # pred_taken / pred_target stay exit-scoped (see above).
+            fd_inst_slot=slot,
+            fd_inst_is_member=is_member,
             fd_inst_pred_pc=pred_pc,
             fd_inst_is_macroop=False,  # RISC-V: no macro-ops
             fd_inst_static_opcode=machInst if machInst is not None else 0,

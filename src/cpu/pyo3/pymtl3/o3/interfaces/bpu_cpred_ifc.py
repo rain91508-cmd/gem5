@@ -119,8 +119,9 @@ class CPredTrainReq:
     # was already corrected by a squash in a previous cycle.
     cPred_train_update_ghr: bool = True
     # M1 (plan-set 2026-09-03 residual #2): the corrected conditional branch had
-    # NO predict-time cpred lookup (a BTB-miss conditional — type-2 placeholder
-    # or ADR-0015 promote-in-place).  This flag makes the placeholder/no-lookup
+    # NO predict-time cpred lookup (a BTB-miss conditional; the decode-time
+    # type-2 placeholder is DELETED, the resolve-time type=1 corrective owns
+    # the promotion).  This flag makes the no-lookup
     # identity cross the BPU->gshare boundary EXPLICITLY, replacing gshare's
     # "checkpoint row invalid" proxy (dead since P3 record-all-idxs / ADR-0015
     # promote-in-place, which leave a live inherited row -> chkpt_valid=True).
@@ -128,7 +129,7 @@ class CPredTrainReq:
     # branch's direction-counter update" — giving <=1 counter update per
     # occurrence across the squash and commit halves:
     #   * on a squashed train (squashed=True): the counter is updated iff True
-    #     (the spec 3.5.3 placeholder counter-train, now reachable);
+    #     (the no-lookup counter-train, now reachable);
     #   * on a commit train (squashed=False): the counter is skipped iff True
     #     (the squash already trained it), released/GHR replay still happen.
     # A real BTB-hit conditional always has this False (its commit half owns the
