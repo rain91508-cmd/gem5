@@ -29,7 +29,11 @@ table is part of this spec by inclusion.
   and BTB-miss branches alike. Holds on the corrective path too: the retained
   row's BB has already finished predicting, and the redirected BB's new row is
   allocated with the corrected register (§3.4-3/§4.2), so at every *predict*
-  live `_ghr` **is** that BB's H₀.
+  live `_ghr` **is** that BB's H₀. **I1 is observable, not aspirational:**
+  `i1_violation` (§1.5) must evaluate the equality *at each predict*; a check
+  that merely verifies the checkpoint EXISTS is vacuous precisely under the
+  lagged-drain schedule this invariant forbids (measured 2026-09-24: 239
+  stale-`ghr` predicts fired an existence-only check at 0).
 - **H₀ reader rule** — the row is **retained past its BB's predict window**
   (freed at the BB-end commit, §3.3), by which time the register has advanced.
   A consumer of a *retained* row must therefore read **`row.ckpt.ghr`**, never
@@ -193,7 +197,10 @@ perf pulses: `predicted_ft`, `mispred_squash`, `btb_window_hit`, plus v2:
 `multimember_ft` (proves the folding path is exercised),
 `k_cnt_nonzero` (proves corrections actually fold leading members),
 `i1_violation` / `release_accounting_mismatch` (R15: should-never-fire assert
-counters — a non-zero value fails the run).
+counters — a non-zero value fails the run). `i1_violation` is evaluated AT
+EACH `predict_ft` as `row.ckpt.ghr != curr_ghr` (§0 I1 verbatim);
+existence-only checks are explicitly NOT an implementation of it (§0's
+2026-09-24 note).
 
 ### 1.6 Internal sub-block interfaces (BPU ⇄ children; not externally visible)
 
@@ -825,6 +832,11 @@ tabulated there to inherit. Any edge not listed here does not exist.
 #   update_hist → set_ghr → squash_to → train
 # squash_to performs NO register write, so the corrective's g' (set_ghr)
 # cannot be clobbered. truncation-only is the rule, not an ordering accident.
+# NAMING (2026-09-24): `cpred.chkpt.up_process` below is the CHECKPOINT SM's
+# pass (list alloc/free — the ADR-0044 family). cPred's REGISTER drain pass is
+# `cPred.up_process` (the M-edge target two lines below). They sit on OPPOSITE
+# sides of `bac.up_tick`; conflating them puts the register drain before the
+# calls it must drain and makes the corrective's g' miss its own alloc cycle.
 U(cpred.chkpt.up_process) < U(hist_buf.up_process) < U(ras.ckpt.up_process)
     < U(bac.up_tick)                       # ADR-0044 Part 1 family
 M(btb.window_req|update|flush)  < U(btb.up_process)
@@ -835,21 +847,38 @@ U(up_bpu_comb) < U(btb.up_process)         # squash-path BTB installs
 The first block is what §4.1–4.2 ordering ("fresh pool view at BAC tick",
 "register frozen while rejected") relies on.
 
-**Parent-level edge — required, not optional.** `up_bpu_comb` above is the
+**Parent-level edges — required, not optional.** `up_bpu_comb` above is the
 BPU's `@update_once` (named `up_process` in the v2 model, `up_bpu_comb` in v1).
 The BPU's own `M(<callee>) < U(up_process)` edges are **necessary but not
-sufficient**: a parent composing BAC + BPU **must also add**
+sufficient**. TWO composition edges must be added:
 
 ```
-U(bac.up_tick) < U(bpu.up_process)
+U(bac.up_tick)    < U(bpu.up_process)      # by the parent of BAC+BPU (Frontend)
+U(bpu.up_process) < U(cPred.up_process)    # by the parent of cPred (the BPU)
 ```
 
-or the same-tick behaviour is schedule-dependent — the register the ANB entry
-reads (`H₀`, §4.2) can be observed pre- or post-commit depending on the seed.
-Verified empirically: **removing that edge makes a multi-seed sweep diverge
-(one seed's allocation trails the others by a cycle)**; with it, the seeds
-agree exactly. This is the one edge a compositor can omit without any local
-symptom, so it is called out here rather than left to the caller.
+**Edge 1.** Without it the same-tick behaviour is schedule-dependent — the
+register the ANB entry reads (`H₀`, §4.2) can be observed pre- or post-commit
+depending on the seed. Verified empirically: **removing that edge makes a
+multi-seed sweep diverge (one seed's allocation trails the others by a
+cycle)**; with it, the seeds agree exactly.
+
+**Edge 2 (2026-09-24, `rv64ui-v-beq` I1 investigation).** This is what makes
+§4.1's "cycle N, LATER in the SAME tick … `cPred.up_process` drains the k
+pushes", §4.4's "cycle S update pass: `_next_ghr ← g'`; S+1 `_ghr = g'`
+visible", and I3's "committed at N's update pass and visible at N+1" achievable
+at all. The corrective's `set_ghr_req(g')` is issued *from* `bpu.up_process`;
+the `M(cpred.set_ghr) < U(cPred.up_process)` edge does **not** buy the
+caller-before-drain ordering (measured: both M-edges present while the
+composition placed the drain first), so the explicit `U<U` edge is the only
+enforcement. Without it the ANB entry-alloc at S+1 reads a `_state_ghr` one
+corrective behind and the redirected BB's row stores a stale H₀. Measured
+consequence of the free placement (edge absent): 239/888 correctives trained a
+*different counter cell* than the one they predicted from; adding the edge:
+type-1 mispredicts 888→153 and cycles 35220→15508 on `rv64ui-v-beq`, all
+stale-train violations → 0. Edge 2 has no unit-level symptom either (the
+221-test BPredUnitV2 suite passes under both placements), so — like edge 1 —
+it is stated normatively rather than left to the caller.
 
 ### 4.7 Speculative History Update Timing
 
@@ -912,6 +941,7 @@ test).
 | reachability assert | a squash at an in-range-but-unreleased anchor **fails** rather than silently no-op'ing (R15) |
 | no-drop | a `squash_req` under `rdy()=False` is retried (R9), never discarded |
 | per-member train | each member of a multi-member FT is indexed at its own `H₀ << k_i | 0^k_i`; exactly one counter update per occurrence in **both** train modes |
+| **composition-order sweep** (2026-09-24) | across a `PYMTL3_SCHED_PERM_SEED` sweep: `i1_violation == 0` AND seed-identical cycle/commit counts — pins the two §4.6 parent edges. Required because the block suites pass under the WRONG drain placement (unit tests are schedule-blind to edge 2; measured 2026-09-24) |
 
 **No-fallback posture (R15).** These are **assertions that fail the
 simulation**, not tolerant paths: `alloc_total == rel_commit + rel_squash`;

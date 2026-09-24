@@ -2117,6 +2117,117 @@ class TestI4ReleaseAccountingAssert:
         )
 
 
+class TestI1PerPredictCheck:
+    """§0 I1 / §1.5 (2026-09-24 "observable, not aspirational"): the counter is
+    the PER-PREDICT equality `row.ckpt.ghr != curr_ghr`, evaluated at every
+    non-reject `predict_ft` whose BB row is live — NOT an existence probe.
+
+    The existence-only form is exactly what read 0 through the whole §4.6
+    stale-drain window (239 stale trains, counter silent), so the non-vacuity
+    of the replacement has to be pinned at both ends: the real defect class on
+    `rv64ui-v-beq` with the parent edge removed (run out-of-band, see the
+    plan-set P2 section), and THIS synthetic unit case, which reaches the
+    predicate through the block interface alone.
+    """
+
+    def test_a_stale_ckpt_image_at_a_predict_fires_the_counter(self):
+        """Drift the register WITHOUT a re-alloc, then predict on the row."""
+        import pytest
+
+        from o3.interfaces.bpu_cpred_ifc_v2 import CPredUpdateHistReqV2
+
+        def settle(dut):
+            """`quiesce` watches the BPU/hist pendings only; the GHR commit is
+            cPred's own `@update_ff`, one edge behind its `up_process`, so the
+            pushed bit needs a tick or two more before `curr_ghr` shows it."""
+            quiesce(dut)
+            dut.sim_tick()
+            dut.sim_tick()
+
+        b = make_bpu_v2(hist_depth=16, cpred_type="gshare")
+        # BB0 opens on the reset ANB: the entry alloc stores the live GHR as
+        # this BB's H0 image (§3.1 entry / §0).  `count == 0` writes no bitmap
+        # and leaves ANB cleared, so the row STAYS the current BB's row.
+        r0 = predict(b, 0x4000, [])
+        settle(b)
+        assert b.get_perf()["i1_violation"] == 0, (
+            "premise: the allocation-time predict is the checker's own "
+            "trivially-equal case and must not fire"
+        )
+        h0 = ckpt_ghr_of(b, r0.bb_idx)
+        assert h0 == ghr_of(b), (
+            f"premise: image {h0} and live {ghr_of(b)} agree before the drift"
+        )
+        assert b._next_ANB[0] == 0, "premise: ANB is clear, no re-alloc pending"
+
+        # Force the register forward with no matching allocation: a push
+        # issued straight at cPred, bypassing the `predict_ft` path that would
+        # have armed ANB and stored a fresh image.  The row now carries a stale
+        # H0 relative to the live register — the §4.6 defect's shape.
+        b.cpred.update_hist_req(CPredUpdateHistReqV2(taken_bit=True))
+        settle(b)
+        assert ghr_of(b) != h0, (
+            f"premise: the live register did not move ({ghr_of(b)} vs {h0})"
+        )
+        assert ckpt_ghr_of(b, r0.bb_idx) == h0, (
+            "premise: the row's own image did NOT move with it"
+        )
+        # Drift ALONE is not a violation: I1 is a statement about predicts.
+        assert b.get_perf()["i1_violation"] == 0, (
+            "the checker fired on register drift with no predict on the row"
+        )
+
+        # The next FT of the SAME BB reuses the row (ANB=0 ⇒ no alloc), so its
+        # lookup indexes the live register while the row still names the old
+        # image — the two views of §0 I1 disagree, and that is the violation.
+        predict(b, 0x4020, [])
+        settle(b)
+        perf = b.get_perf()
+        assert perf["i1_violation"] == 1, (
+            f"the per-predict I1 predicate did not record the stale-image "
+            f"predict: {perf['i1_violation']}"
+        )
+        # R15 posture: the export is the gate's own expression.
+        with pytest.raises(AssertionError):
+            b.assert_should_never_fire(0)
+
+    def test_a_predict_on_an_allocation_free_path_stays_silent(self):
+        """The negative control, so the case above is not a tautology.
+
+        Back-to-back BBs each allocate their own row through ANB, so every
+        predict compares an image the SAME cycle stored: equal by construction.
+        The register DOES advance between them (a push each iteration) — drift
+        the checker must not see, because the row and its image move together.
+        """
+        from o3.interfaces.bpu_cpred_ifc_v2 import CPredUpdateHistReqV2
+
+        def settle(dut):
+            quiesce(dut)
+            dut.sim_tick()
+            dut.sim_tick()
+
+        b = make_bpu_v2(hist_depth=16, cpred_type="gshare")
+        for i in range(6):
+            # count > 0 ⇒ this FT ends the BB ⇒ ANB armed ⇒ the NEXT predict
+            # re-allocates {row + ckpt} with the then-live register.
+            predict(b, 0x4000 + 0x40 * i, [mk_rec(0, target=0x9000)])
+            settle(b)
+            b.cpred.update_hist_req(CPredUpdateHistReqV2(taken_bit=True))
+            settle(b)
+        perf = b.get_perf()
+        assert perf["predicted_ft"] == 6
+        assert perf["alloc_total"] == 6
+        assert ghr_of(b) != 0, (
+            "premise: the register really did advance, so the equal case is "
+            "not an artifact of an idle run"
+        )
+        assert perf["i1_violation"] == 0, (
+            f"a correct ANB alloc/predict sequence fired the I1 checker: "
+            f"{perf}"
+        )
+        assert b.assert_should_never_fire(0) == 0
+
+
 class TestSquashOrphanGate:
     """F-72.1's DETECTOR — the leak check triggered on EVERY squash event.
 
@@ -2427,4 +2538,103 @@ class TestBulkSquashTruncatesCpredChain:
         assert ckpt_count(b) == 1, (
             f"the corrective's train arm must free r1's ckpt "
             f"(ckpt_count={ckpt_count(b)})"
+        )
+
+
+class TestSec15MispredSquashPulse:
+    """§1.5 `mispred_squash` (plan-set I1 §P3): ONE pulse per ACCEPTED type-1
+    corrective, counted at the BPU's drain — never at BAC's signal time.
+
+    The placement IS the semantics: BAC v2 §3.2 merges a younger corrective
+    into an outstanding one and RETRIES while `squash_req.rdy()` is False (the
+    BPU's §1.4 one-outstanding rule), so the caller-side event is not unique
+    while the accepted issue is.  A pulse taken at BAC's signal, or one per
+    call at the port, would count the same squash twice; the analyzer's
+    `rv64ui-v-beq` anchor (153 type-1 events post-P1 with ZERO invalid anchors
+    and ZERO dropped retried ones) is the run-level half of this pin, and this
+    test is the block-level half.
+    """
+
+    def test_one_accepted_corrective_is_exactly_one_pulse_even_if_reissued(
+        self,
+    ):
+        from o3.interfaces.bpu_squash_ifc import BPUSquashReq
+
+        b = make_bpu_v2(hist_depth=16)
+        r0 = predict(b, 0x4000, [mk_rec(0, target=0x9000)])
+        b.sim_tick()
+        b.sim_tick()
+        assert b.get_perf()["mispred_squash"] == 0, (
+            "premise: no corrective has been issued yet"
+        )
+
+        # Issue ONE type-1 corrective. The helper asserts `rdy()` first, so
+        # this is the accepted call.
+        squash(
+            b, r0.bb_idx, 0x4000, 0x9000, True,
+            br_type=BranchType.DirectCond, inst_size=1,
+        )
+        assert not b.squash_req.rdy(), (
+            "premise: §1.4 one-outstanding — the squash is buffered, so a "
+            "caller that does not honour rdy() is exactly the retry this "
+            "test has to survive"
+        )
+
+        # The retry/merge: the SAME corrective (and any younger one) presented
+        # again while the first is still outstanding. `_buffer_squash` keeps
+        # the oldest (BAC's merge), so the BPU drains ONE squash.  The
+        # different `pc` makes the merge OBSERVABLE below, so the `== 1` is
+        # the drain-site placement doing the work and not a call that simply
+        # never reached the port.
+        accepted_pc = int(b._pending_squash[0].bpu_squash_pc)
+        retried = b.squash_req(
+            BPUSquashReq(
+                bpu_squash_valid=True,
+                bpu_squash_type=SQUASH_TYPE_CORRECTIVE,
+                bpu_squash_bb_idx=r0.bb_idx,
+                bpu_squash_tid=0,
+                bpu_squash_pc=0x6000,
+                bpu_squash_target=0x9000,
+                bpu_squash_taken=True,
+                bpu_squash_branch_type=int(BranchType.DirectCond),
+                bpu_squash_is_call=False,
+                bpu_squash_is_uncond=False,
+                bpu_squash_inst_size=1,
+            )
+        )
+        assert retried is not None, (
+            "premise: the retry reached the port (a second CALL is what the "
+            "pulse must not count twice)"
+        )
+        assert int(b._pending_squash[0].bpu_squash_pc) == accepted_pc, (
+            "premise: the port MERGED it — the oldest squash is still the one "
+            "buffered for the drain (BAC v2 §3.2 / §1.4 one-outstanding)"
+        )
+        b.sim_tick()
+        b.sim_tick()
+        quiesce(b)
+        assert b.get_perf()["mispred_squash"] == 1, (
+            f"two squash_req calls, ONE accepted squash -> the pulse must be "
+            f"1, not {b.get_perf()['mispred_squash']}: it is counted at the "
+            "BPU's drain of the accepted squash, so a retry/merge may not "
+            "duplicate it (§1.5 / BAC v2 §3.2)"
+        )
+
+        # And it is a type-1-only pulse: a bulk (type-0) squash of the same
+        # shape adds nothing.
+        b.sim_tick()
+        before = b.get_perf()["mispred_squash"]
+        r1 = predict(b, 0x4040, [mk_rec(0, target=0x9000)])
+        b.sim_tick()
+        b.sim_tick()
+        squash(
+            b, r1.bb_idx, 0x4040, 0x9000, False,
+            squash_type=SQUASH_TYPE_BULK,
+        )
+        b.sim_tick()
+        b.sim_tick()
+        quiesce(b)
+        assert b.get_perf()["mispred_squash"] == before, (
+            "type-0 bulk squashes are not mispredicts (§1.4): the pulse is "
+            "the type-1 corrective count only"
         )

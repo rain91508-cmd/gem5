@@ -458,6 +458,18 @@ class BPredUnitV2CL(Component):
         s._state_multimember_ft = 0
         s._state_k_cnt_nonzero = 0
         s._state_i1_violation = 0
+        # §1.5 pulses (plan-set I1 §P3 "sec1.5-pulses").  Both are plain
+        # liveness pulses, NOT should-never-fire values:
+        #   mispred_squash   -- one per ACCEPTED type-1 corrective squash,
+        #                       counted at the BPU's DRAIN (`_do_squash`,
+        #                       inside `up_process`), never at BAC's signal
+        #                       time: BAC v2 §3.2 merges/retries a squash, so
+        #                       only the issue the BPU actually accepts is
+        #                       unique (analyzer anchor: 153 on rv64ui-v-beq).
+        #   btb_window_hit   -- one per `btb_window_req` whose response carries
+        #                       `count > 0` (the window read found members).
+        s._state_mispred_squash = 0
+        s._state_btb_window_hit = 0
         # §6 I4: RETAINED as the carried report of the last evaluation.  The
         # value is NOT maintained by the pass; `get_perf()` and
         # `assert_release_accounting()` both recompute it from settled state
@@ -489,6 +501,8 @@ class BPredUnitV2CL(Component):
         s._next_multimember_ft = 0
         s._next_k_cnt_nonzero = 0
         s._next_i1_violation = 0
+        s._next_mispred_squash = 0
+        s._next_btb_window_hit = 0
         s._next_release_accounting_mismatch = 0
 
         # --- F-72.1 squash-orphan detector (the squash-triggered leak check)
@@ -545,9 +559,22 @@ class BPredUnitV2CL(Component):
         s._next_sq_orphan_pending = [0] * cfg_num_threads
 
         # --- Layer 1 buffers (written ONLY by the callee methods) ---------
+        # The `predict` record is `(row_idx, arm_anb, allocated, count,
+        # i1_violation)`; the last slot carries THIS predict's §0 I1 verdict so
+        # the accumulator increment can live in `up_process` (a callee may not
+        # write `_next_*`, R19/R_FV05) without adding a second pending buffer
+        # the `_predict_rdy` guard would then have to account for (R20).
         s._pending_predict = [None] * cfg_num_threads
         s._pending_update = [None] * cfg_num_threads
         s._pending_squash = [None] * cfg_num_threads
+        # §1.5 `btb_window_hit`: the hit VERDICT of this cycle's window reads,
+        # counted by the `btb_window_req` callee (which may not touch `_next_*`,
+        # R19/R_FV05) and folded into the accumulator by `up_process`, which is
+        # its last consumer and therefore its clearer.  A COUNT, not a flag:
+        # with >1 thread the callee can legitimately fire more than once per
+        # pass and a flag would silently drop all but the last (ADR-0019's
+        # defect shape).
+        s._pending_btb_window_hit = 0
 
         # --- Assertion A has NO per-thread observation window --------------
         # The corrected predicate is a pure function of the event and the pool
@@ -916,8 +943,20 @@ class BPredUnitV2CL(Component):
 
             `rdy()` is the BTB's (its depth-1 MRU slot), and the response is
             the BTB's — the BPU adds no behaviour and no state on this path.
+
+            §1.5 `btb_window_hit`: this forwarding method is the ONE choke
+            point every window read passes through exactly once (BAC issues
+            one read per FT through it; the BTB's MRU buffering defers only
+            the LRU PROMOTION inside `_window_req`, never the response, so a
+            second call is a second read).  The verdict is buffered into the
+            pending COUNT here and paid into the accumulator by `up_process`
+            — a callee may not write `_next_*` (R19/R_FV05), the same split
+            `predict_ft` uses for its I1 verdict.
             """
-            return s.btb_window_req_caller(req)
+            resp = s.btb_window_req_caller(req)
+            if resp is not None and resp.count > 0:
+                s._pending_btb_window_hit = s._pending_btb_window_hit + 1
+            return resp
 
         def _can_cover_entry():
             """§3.1 entry: the coverage check is 1 hist row + 1 cPred ckpt.
@@ -952,6 +991,7 @@ class BPredUnitV2CL(Component):
             ckpt_idx = NO_CKPT
             arm_anb = False
             allocated = 0
+            i1_violation = 0
 
             if s._next_ANB[tid]:
                 # --- entry (ANB) -----------------------------------------
@@ -976,12 +1016,44 @@ class BPredUnitV2CL(Component):
                 alloc_row["ckpt_idx"] = ckpt_idx
                 allocated = 1
 
+            # --- §0 I1, evaluated AT THIS PREDICT (§1.5, 2026-09-24) --------
+            # `row.ckpt.ghr != live _ghr` on the SAME two settled views this
+            # predict's own lookup used: the row through the hist list read
+            # (`_row_at`), the image through cPred's `chkpt_ghr_at` query and
+            # the live register through `curr_ghr` — which is `_state_ghr`,
+            # exactly the value `batch_lookup` indexes with
+            # (`gshare_v2_cl.py:202`).  Reading `_next_ghr` instead would
+            # compare the predictor against its own speculative shadow and
+            # could not see the §4.6 stale-drain class at all.
+            #
+            # An ABSENT image (`None`: dangling / never allocated) is by
+            # construction != the live register, so the old existence-only
+            # case stays covered here — now as a SUBSET of the value check,
+            # never as a replacement for it (§0: "existence-only checks are
+            # explicitly NOT an implementation of it").
+            #
+            # Cost: one comparison plus two O(1) reads per predict; no new
+            # persistent state.  The verdict rides in the EXISTING
+            # `_pending_predict` record (the only Layer-1 buffer this callee
+            # writes, and the one `_predict_rdy` already guards, R20) because a
+            # CalleeIfcCL may not write `_next_*` (R19/R_FV05); `up_process`,
+            # which the `M(predict_ft) < U(up_process)` edge already orders
+            # after this call, does the increment.
+            if row_idx >= 0:
+                i1_row = _row_at(row_idx)
+                if i1_row is not None and i1_row["valid"]:
+                    i1_h0 = s.cpred_chkpt_ghr(tid, i1_row["ckpt_idx"])
+                    if i1_h0 != s.cpred_curr_ghr(tid):
+                        i1_violation = 1
+
             count = req.count
 
             if count == 0:
                 # §3.1 note: a branch-less FT returns `cur_bb_idx`, writes no
                 # bitmap and arms no ANB (the BB continues).
-                s._pending_predict[tid] = (row_idx, arm_anb, allocated, 0)
+                s._pending_predict[tid] = (
+                    row_idx, arm_anb, allocated, 0, i1_violation
+                )
                 return _make_predict_resp(
                     True, False, row_idx, 0, -1, NO_PRED_TARGET
                 )
@@ -1095,7 +1167,9 @@ class BPredUnitV2CL(Component):
             s.hist_write_entry(row_idx, wrow)
             arm_anb = True  # this FT ends the BB (§3.1 step 6)
 
-            s._pending_predict[tid] = (row_idx, arm_anb, allocated, count)
+            s._pending_predict[tid] = (
+                row_idx, arm_anb, allocated, count, i1_violation
+            )
             return _make_predict_resp(
                 True, False, row_idx, taken_mask, terminal_idx, pred_target
             )
@@ -1185,6 +1259,12 @@ class BPredUnitV2CL(Component):
             return True
 
         # --- The frozen §1.1-§1.5 port surface ----------------------------
+        # The rdy() guard is the BTB's depth-1 MRU slot, which is what bounds
+        # the READ.  `_pending_btb_window_hit` (§1.5 pulse) is not a slot with
+        # availability — it is an accumulator the consumer (`up_process`)
+        # zeroes every pass, so it is always writable and the guard cannot
+        # cover it.  Same shape as `BTBv2CL.window_req`'s own R20 waiver.
+        # cl_check: allow=R20
         s.btb_window_req = CalleeIfcCL(
             method=_btb_window, rdy=lambda: s.btb_window_req_caller.rdy(),
             Type=BTBWindowReq,
@@ -1432,6 +1512,18 @@ class BPredUnitV2CL(Component):
                 int(sq.bpu_squash_type) == SQUASH_TYPE_CORRECTIVE
             )
 
+            # §1.5 pulse `mispred_squash`: ONE per accepted type-1 corrective.
+            # Counted HERE, at the BPU's drain of this cycle's buffered squash
+            # (`_do_squash` is called once per non-None `_pending_squash[tid]`
+            # by `up_process`, which clears the slot) — never at BAC's signal
+            # time: BAC v2 §3.2 MERGES a younger corrective into an outstanding
+            # one and RETRIES on `rdy()==False`, so the BAC-side event is not
+            # unique while the accepted issue is.  An anchorless/absent-row
+            # corrective still counts (§1.4 type 1 accepted; its `valid=0`
+            # sibling returned above and did not).
+            if is_corrective:
+                s._next_mispred_squash = s._next_mispred_squash + 1
+
             # --- step 5's assert, BEFORE any truncation (R15, §2.2) ------
             # An in-range-but-unreleased anchor FAILS the simulation rather
             # than reaching the StorageManager's tolerant no-op.  (A negative
@@ -1470,6 +1562,16 @@ class BPredUnitV2CL(Component):
                     # stale anchor).  Fall back to the live register as gshare
                     # does (`gshare_v2_cl.py:_do_train`), and record the I1
                     # violation for the §6 assert instead of hiding it.
+                    #
+                    # ADDITIVE, never the normative site: this is the TRAIN-time
+                    # dangling case (§3.4-1's fallback), a different event from
+                    # the per-predict comparison `predict_ft` now performs
+                    # against the live register (§0 I1, §1.5's 2026-09-24
+                    # "observable, not aspirational" clause).  The per-predict
+                    # check already subsumes a missing image (None != the live
+                    # GHR) for every row it can see live; this arm keeps the
+                    # count for a ckpt that vanishes between the last predict
+                    # and the corrective, where no predict happens.
                     h0 = s.cpred_curr_ghr(tid)
                     s._next_i1_violation = s._next_i1_violation + 1
                 if s.cfg_cpred_train_mode == "squash":
@@ -1733,6 +1835,8 @@ class BPredUnitV2CL(Component):
             s._next_multimember_ft = s._state_multimember_ft
             s._next_k_cnt_nonzero = s._state_k_cnt_nonzero
             s._next_i1_violation = s._state_i1_violation
+            s._next_mispred_squash = s._state_mispred_squash
+            s._next_btb_window_hit = s._state_btb_window_hit
             # §6 I4: the report register is a CARRIED value, not a pass
             # counter (see `release_accounting_residual`).  The shadow is
             # still mirrored so the 5-layer invariant holds for it, but no
@@ -1748,11 +1852,21 @@ class BPredUnitV2CL(Component):
             # by the NEXT pass's evaluation.)
             _evaluate_squash_pairs()
 
+            # --- §1.5 `btb_window_hit`: pay this pass's buffered verdicts ----
+            # Written by the `btb_window_req` callee, which is constrained
+            # `M(s.btb_window_req) < U(up_process)` (below): this block is the
+            # verdict's ONLY consumer and therefore its clearer.
+            if s._pending_btb_window_hit:
+                s._next_btb_window_hit = (
+                    s._next_btb_window_hit + s._pending_btb_window_hit
+                )
+                s._pending_btb_window_hit = 0
+
             # --- predict_ft register effects (§3.1 entry / step 6) -------
             for tid in range(s.cfg_num_threads):
                 p = s._pending_predict[tid]
                 if p is not None:
-                    row_idx, arm, allocated, count = p
+                    row_idx, arm, allocated, count, i1_flag = p
                     s._next_cur_bb_idx[tid] = row_idx
                     if arm:
                         s._next_ANB[tid] = 1
@@ -1768,6 +1882,16 @@ class BPredUnitV2CL(Component):
                     s._next_predicted_ft = s._next_predicted_ft + 1
                     if count > 1:
                         s._next_multimember_ft = s._next_multimember_ft + 1
+                    # §0 I1: the PREDICATE is evaluated at the predict itself
+                    # (in `predict_ft`, on the settled views that lookup used);
+                    # only the accumulator write lives here, because a
+                    # CalleeIfcCL may not write `_next_*` (R19/R_FV05).  The
+                    # verdict rode in on this pass's `_pending_predict` record,
+                    # whose last consumer (and therefore clearer) is this block.
+                    if i1_flag:
+                        s._next_i1_violation = (
+                            s._next_i1_violation + 1
+                        )
                     s._pending_predict[tid] = None
 
             # --- update() (§3.3) ----------------------------------------
@@ -1821,6 +1945,14 @@ class BPredUnitV2CL(Component):
             M(s.predict_ft) < U(up_process),
             M(s.update_req) < U(up_process),
             M(s.squash_req) < U(up_process),
+            # §4.6 parent edge 2 (BPU is cPred's parent): the corrective's
+            # set_ghr(g') issued from up_process must drain the SAME cycle so
+            # _state_ghr commits g' at the edge and the S+1 ANB alloc (via
+            # bac.up_tick) stores it — §4.4/I3. cPred's own M(cpred.*)<U edges
+            # do NOT enforce caller-before-drain; without this edge the
+            # redirected BB trains at a stale H0 (rv64ui-v-beq: 239/888 stale
+            # trains; 35215 cycles vs 15508 with the edge).
+            U(up_process) < U(s.cpred.up_process),
         )
 
         # ==================================================================
@@ -1842,6 +1974,8 @@ class BPredUnitV2CL(Component):
                 s._state_multimember_ft = 0
                 s._state_k_cnt_nonzero = 0
                 s._state_i1_violation = 0
+                s._state_mispred_squash = 0
+                s._state_btb_window_hit = 0
                 s._state_release_accounting_mismatch = 0
                 s._state_assertion_a_violation = 0
                 s._state_sq_pair_bits = [0] * cfg_num_threads
@@ -1864,10 +1998,13 @@ class BPredUnitV2CL(Component):
                 s._next_multimember_ft = 0
                 s._next_k_cnt_nonzero = 0
                 s._next_i1_violation = 0
+                s._next_mispred_squash = 0
+                s._next_btb_window_hit = 0
                 s._next_release_accounting_mismatch = 0
                 s._pending_predict = [None] * cfg_num_threads
                 s._pending_update = [None] * cfg_num_threads
                 s._pending_squash = [None] * cfg_num_threads
+                s._pending_btb_window_hit = 0
             else:
                 for tid in range(s.cfg_num_threads):
                     s._state_ANB[tid] = s._next_ANB[tid]
@@ -1879,6 +2016,8 @@ class BPredUnitV2CL(Component):
                 s._state_multimember_ft = s._next_multimember_ft
                 s._state_k_cnt_nonzero = s._next_k_cnt_nonzero
                 s._state_i1_violation = s._next_i1_violation
+                s._state_mispred_squash = s._next_mispred_squash
+                s._state_btb_window_hit = s._next_btb_window_hit
                 s._state_release_accounting_mismatch = (
                     s._next_release_accounting_mismatch
                 )
@@ -2106,16 +2245,21 @@ class BPredUnitV2CL(Component):
             "head on a commit naming a YOUNGER row; a commit naming an "
             "unreachable row would free a row that is still live."
         )
-        # §3.4-1 / I1 — the corrective's anchor row had no live checkpoint, so
-        # its H0 image was taken from the live GHR instead of the row's own
-        # ckpt (the H0-reader rule).  Should never happen: the anchor's ckpt is
-        # released in lockstep with its row (I4).
+        # §0 I1 / §1.5 — the counter is the PER-PREDICT equality
+        # `row.ckpt.ghr != curr_ghr`, evaluated inside `predict_ft` on every
+        # non-reject predict whose BB row is live (the 2026-09-24 "observable,
+        # not aspirational" clause; an existence-only probe is explicitly NOT
+        # an implementation of it).  The §3.4-1 train-time dangling case adds
+        # to the same accumulator.  Should never fire: a non-zero count means a
+        # lookup and its row's H0 image disagreed, i.e. the §4.6 stale-drain
+        # class.
         assert s._state_i1_violation == 0, (
-            "BPredUnitV2CL I1 violation (should-never-fire, §3.4-1/§1.5): "
-            f"{s._state_i1_violation} corrective(s) trained at the LIVE GHR "
-            "because their anchor row had no checkpoint. The H0-reader rule "
-            "requires the row's own ckpt image; its loss means the ckpt chain "
-            "and the row chain have diverged."
+            "BPredUnitV2CL I1 violation (should-never-fire, §0 I1/§1.5): "
+            f"{s._state_i1_violation} predict(s) ran while the BB row's ckpt "
+            "image differed from the live GHR (or a corrective anchored on a "
+            "row whose ckpt was gone). I1 requires one image for every lookup "
+            "AND every training inside a BB; a mismatch trains counters at a "
+            "cell the lookup never consulted."
         )
         # F-72.1 squash-orphan detector — the leak check triggered on EVERY
         # squash event, not only on commits (user ruling: "the assertion is
@@ -2158,6 +2302,11 @@ class BPredUnitV2CL(Component):
             "multimember_ft": s._state_multimember_ft,
             "k_cnt_nonzero": s._state_k_cnt_nonzero,
             "i1_violation": s._state_i1_violation,
+            # §1.5 pulses (plan-set I1 §P3): plain liveness counts, exported
+            # for the TB table. NOT should-never-fire, so they are absent from
+            # `assert_should_never_fire` — like `k_cnt_nonzero` above.
+            "mispred_squash": s._state_mispred_squash,
+            "btb_window_hit": s._state_btb_window_hit,
             "release_accounting_mismatch": s.release_accounting_residual(0),
             # §3.3 assertion A (plan Fix 4, RE-SPECIFIED per F-57):
             # should-never-fire; a non-zero value FAILS the run.

@@ -13,40 +13,64 @@ readable name printed by the TB.
 
 # name -> {"label": str, "owner": str, "desc": str}
 REGISTRY = {
-    "cpred_predicted": {
-        "label": "cpred predicted",
-        "owner": "bpred_unit_cl",
-        "desc": "conditional branches predicted (cpred direction predictor)",
+    # v2 frontend (ADR-0047) BPredUnit_v2 pulses — BPU v2 spec §1.5 + I4
+    # accounting. The v1-era cpred/ras/indirect counters were deleted with v1
+    # (commit "v2 frontend — unified squash, BAC owns BPU/FTQ, v1 removed");
+    # these are read through the BPU's `get_perf()` accessor.
+    "predicted_ft": {
+        "label": "FTs predicted",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "accepted predict_ft calls (FTs formed with a prediction)",
     },
-    "cpred_mispred_squash": {
-        "label": "cpred mispred squash",
-        "owner": "bpred_unit_cl",
-        "desc": "conditional branch mispredict squashes (real type-1 corrective squashes only; promoted/no-lookup rows excluded — grill 2026-09-09)",
+    "multimember_ft": {
+        "label": "FTs with >=2 members",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "member-bearing FTs with count>1 — liveness proof that the k>=2 folding path is exercised",
     },
-    "cpred_btb_miss_redirect": {
-        "label": "cpred BTB-miss redirect",
-        "owner": "bpred_unit_cl",
-        "desc": "real BTB-miss-then-taken fetch redirects (type-1 corrective squashes of promoted rows resolved taken) — the coverage cost the honest mispredict counter must not hide (grill 2026-09-09)",
+    "k_cnt_nonzero": {
+        "label": "correctives with k_cnt>0",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "type-1 correctives whose derived k_cnt>0 — proves corrections actually fold leading members",
     },
-    "ras_predicted": {
-        "label": "return predicted (RAS)",
-        "owner": "bpred_unit_cl",
-        "desc": "function returns predicted by the Return Address Stack",
+    "mispred_squash": {
+        "label": "mispredict squashes",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "BPU v2 §1.5: type-1 corrective squashes ACCEPTED at the BPU's drain (BAC §3.2 merge/retry means only the accepted issue is unique)",
     },
-    "ras_mispred": {
-        "label": "RAS mispredicts",
-        "owner": "bpred_unit_cl",
-        "desc": "return mispredicts (RAS)",
+    "btb_window_hit": {
+        "label": "BTB window hits",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "BPU v2 §1.5: btb_window_req responses with count>0 (window reads that found at least one member)",
     },
-    "indirect_predicted": {
-        "label": "indirect predicted",
-        "owner": "bpred_unit_cl",
-        "desc": "indirect branches predicted",
+    "alloc_total": {
+        "label": "BB rows allocated",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "total hist BB-row allocations (I4 accounting)",
     },
-    "indirect_mispred": {
-        "label": "indirect mispredicts",
-        "owner": "bpred_unit_cl",
-        "desc": "indirect branch mispredicts",
+    "rel_commit": {
+        "label": "BB rows released by commit",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "rows freed by the commit release rule (I4; alloc_total == rel_commit + rel_squash)",
+    },
+    "rel_squash": {
+        "label": "BB rows released by squash",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "rows freed by squash truncation (I4)",
+    },
+    "i1_violation": {
+        "label": "I1 parity violations (want 0)",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "should-never-fire: a predict whose live _ghr != its BB row's checkpoint image",
+    },
+    "release_accounting_mismatch": {
+        "label": "row release residual (want 0)",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "I4 leak assert residual: alloc_total - (rel_commit + rel_squash); evaluated from settled state",
+    },
+    "assertion_a_violation": {
+        "label": "assertion A violations (want 0)",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "should-never-fire: a commit named a BB row not reachable from the hist head",
     },
     "fetch_resteer_to_bac": {
         "label": "fetch resteers to BAC",

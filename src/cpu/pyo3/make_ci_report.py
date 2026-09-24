@@ -50,7 +50,8 @@ def grab(pattern, text):
 
 
 # The runner re-emits the worker's `PERF k=v,...` group line as a `perf=` tail
-# token on a PASS/FAIL result line: e.g. `... status=PASS perf=cpred_predicted=2306,cpred_mispred_squash=697`.
+# token on a PASS/FAIL result line: e.g. `... status=PASS perf=predicted_ft=5197,mispred_squash=153`
+# (v2 frontend keys; pre-2026-09-24 rows carry the v1 `cpred_*`/`ras_*` keys).
 PERF_KEYVAL = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(-?\d+)")
 
 

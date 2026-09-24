@@ -1336,30 +1336,52 @@ class O3CoreBareMetalTbCL(Component):
     # `_state_<name>` (the @update_ff-committed value) on the owning block.
     _PERF_COUNTER_SOURCES = {
         # name -> (component_path, attr_base)
-        "cpred_predicted": (
+        # v2 frontend counters are read through the BPU's get_perf() accessor
+        # (attr syntax "get_perf[<key>]"); two of them are evaluated at read
+        # time (release_accounting_mismatch), not plain registers.
+        "predicted_ft": (
             "core.frontend.bac.bpu",
-            "_state_perf_cpred_predicted",
+            "get_perf[predicted_ft]",
         ),
-        "cpred_mispred_squash": (
+        "multimember_ft": (
             "core.frontend.bac.bpu",
-            "_state_perf_cpred_mispred",
+            "get_perf[multimember_ft]",
         ),
-        "cpred_btb_miss_redirect": (
+        "k_cnt_nonzero": (
             "core.frontend.bac.bpu",
-            "_state_perf_cpred_btb_miss_redirect",
+            "get_perf[k_cnt_nonzero]",
         ),
-        "ras_predicted": (
+        "mispred_squash": (
             "core.frontend.bac.bpu",
-            "_state_perf_ras_predicted",
+            "get_perf[mispred_squash]",
         ),
-        "ras_mispred": ("core.frontend.bac.bpu", "_state_perf_ras_mispred"),
-        "indirect_predicted": (
+        "btb_window_hit": (
             "core.frontend.bac.bpu",
-            "_state_perf_indirect_predicted",
+            "get_perf[btb_window_hit]",
         ),
-        "indirect_mispred": (
+        "alloc_total": (
             "core.frontend.bac.bpu",
-            "_state_perf_indirect_mispred",
+            "get_perf[alloc_total]",
+        ),
+        "rel_commit": (
+            "core.frontend.bac.bpu",
+            "get_perf[rel_commit]",
+        ),
+        "rel_squash": (
+            "core.frontend.bac.bpu",
+            "get_perf[rel_squash]",
+        ),
+        "i1_violation": (
+            "core.frontend.bac.bpu",
+            "get_perf[i1_violation]",
+        ),
+        "release_accounting_mismatch": (
+            "core.frontend.bac.bpu",
+            "get_perf[release_accounting_mismatch]",
+        ),
+        "assertion_a_violation": (
+            "core.frontend.bac.bpu",
+            "get_perf[assertion_a_violation]",
         ),
         "fetch_resteer_to_bac": (
             "core.frontend.fetch",
@@ -1382,6 +1404,11 @@ class O3CoreBareMetalTbCL(Component):
         comp = s
         for part in path.split("."):
             comp = getattr(comp, part)
+        if attr.startswith("get_perf[") and attr.endswith("]"):
+            getter = getattr(comp, "get_perf", None)
+            if getter is None:
+                return 0
+            return getter().get(attr[len("get_perf[") : -1], 0)
         val = getattr(comp, attr, None)
         return val if val is not None else 0
 
