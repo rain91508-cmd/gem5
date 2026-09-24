@@ -1,0 +1,25 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(ls /home/chenpeng/gem5 | head -30; ls -d /home/chenpeng/gem5/*adr* /home/chenpeng/gem5/*ADR* /home/chenpeng/gem5/docs/*adr* /home/chenpeng/gem5/docs/*ADR* 2>/dev/null)",
+      "Bash(ls /home/chenpeng/gem5/docs; find /home/chenpeng/gem5/docs -iname '*adr*' -not -path '*/build/*' | head -50)",
+      "Bash(cd /home/chenpeng/gem5 && git ls-files | grep -i adr | head -50)",
+      "Bash(ls /home/chenpeng/.qoder/skills/ 2>/dev/null; cat /home/chenpeng/.qoder/skills/pyo3-debug/SKILL.md 2>/dev/null | head -80)",
+      "Bash(cd /home/chenpeng/gem5 && git ls-files | grep -E '\\(bac_cl|bpred_unit_cl|btb_cl|ftq_cl|hist_buf|gbp_cl\\)\\\\.py' | head)",
+      "Bash(find /home/chenpeng -maxdepth 5 -name 'SKILL.md' -path '*pyo3*' 2>/dev/null; ls /home/chenpeng/.qoder 2>/dev/null)",
+      "Read(//home/chenpeng/**)",
+      "Bash(ls /home/chenpeng/gem5/.trae/skills/grill-with-docs/ /home/chenpeng/gem5/.trae/skills/pyo3-debug/; head -60 /home/chenpeng/gem5/.trae/skills/pyo3-debug/IMPORTANT.md)",
+      "Bash(ls -la /home/chenpeng/gem5/src/cpu/pyo3/pymtl3/o3/ && echo \"---ADR DIR---\" && ls -la /home/chenpeng/gem5/src/cpu/pyo3/docs/superpowers/o3_core/adr/ 2>/dev/null | tail -40)",
+      "Bash(cd /home/chenpeng/gem5 && git status --porcelain src/cpu/pyo3/docs/superpowers/o3_core/adr/ 2>/dev/null | head -50; echo \"---UNTRACKED---\"; git ls-files --others --exclude-standard src/cpu/pyo3/docs/superpowers/o3_core/adr/ | head -50)",
+      "Bash(cd /home/chenpeng/gem5/src/cpu/pyo3/pymtl3/o3/ && grep -rn \"predict_ft\\\\|BTBWindowReq\\\\|ft_max_branches\\\\|FT_SIZE\\\\|window_req\\\\|WindowReq\" . | head -40; echo \"---count of 'window'---\"; grep -rni \"window\" . | wc -l)",
+      "Bash(cd /home/chenpeng/gem5/src/cpu/pyo3/pymtl3/o3/ && grep -rni \"window\" --include=\"*.py\" . | head -30; echo \"=== interfaces dir ===\"; find interfaces -type f | head -50)",
+      "Bash(cd /home/chenpeng/gem5 && echo \"===TRACKED in adr/===\"; git ls-files src/cpu/pyo3/docs/superpowers/o3_core/adr/; echo \"===is dir ignored?===\"; git check-ignore src/cpu/pyo3/docs/superpowers/o3_core/adr/0042-cond-only-ghr-advance-and-checkpoint-payload.md; echo \"exit:$?\"; echo \"===log for 0019===\"; git log --oneline -5 -- src/cpu/pyo3/docs/superpowers/o3_core/adr/0019-combined-ft-leading-not-taken-branches.md)",
+      "Bash(cd /home/chenpeng/gem5/src/cpu/pyo3/pymtl3/o3/ && grep -n \"_generate_fetch_targets\\\\|btb_access_hit\\\\|def \" bac_cl.py | sed -n '1,200p')",
+      "Bash(cd /home/chenpeng/gem5/src/cpu/pyo3/pymtl3/o3/ && grep -n \"cfg_fetch_target_width\\\\|_cfg_min_inst_size\\\\|cfg_max_ft_per_cycle\\\\|cfg_max_taken_pred_per_cycle\\\\|min_inst_size\\\\|fetch_target_width\" bac_cl.py | head -40; echo \"=== params.py ===\"; grep -n \"fetch_target_width\\\\|min_inst_size\\\\|max_ft_per_cycle\\\\|max_taken_pred\\\\|btb_entries\\\\|btb_ways\\\\|btb_sets\" params.py | head -40)",
+      "Bash(cd /home/chenpeng/gem5 && echo \"===working tree clean?===\"; git status --short src/cpu/pyo3/docs/superpowers/o3_core/adr/ | head; echo \"\\(empty above = clean\\)\"; echo \"===git log full adr dir===\"; git log --oneline -20 -- src/cpu/pyo3/docs/superpowers/o3_core/adr/; echo \"===log 0013===\"; git log --oneline -5 -- src/cpu/pyo3/docs/superpowers/o3_core/adr/0013-taken-only-fdp-ghr-cpred.md; echo \"===log 0042/43/44===\"; git log --oneline -5 -- src/cpu/pyo3/docs/superpowers/o3_core/adr/0042-cond-only-ghr-advance-and-checkpoint-payload.md src/cpu/pyo3/docs/superpowers/o3_core/adr/0043-carry-predict-time-read-ghr-on-squash.md src/cpu/pyo3/docs/superpowers/o3_core/adr/0044-atomic-pool-gate-and-raw-sm-edges.md)",
+      "Bash(cd /home/chenpeng/gem5/src/cpu/pyo3/pymtl3/o3/ && grep -n \"def \\\\|_pending_mru_update\\\\|_pending_update\\\\|_state_entries\\\\|_state_lru\\\\|demot\\\\|random\" btb_cl.py | head -80)",
+      "Bash(cd /home/chenpeng/gem5/src/cpu/pyo3/pymtl3/o3/ && grep -rn \"access_req\\\\|btb\\\\.update_req\\\\|btb_update\\\\|BTBUpdateReq\\(\" --include=\"*.py\" . | grep -v \"^./btb_cl.py\" | head -40; echo \"=== demotion/random in o3 ===\"; grep -rni \"demot\\\\|demote\" --include=\"*.py\" . | head -30)",
+      "Bash(cd /home/chenpeng/gem5/src/cpu/pyo3/pymtl3/o3/ && grep -rni \"random\\\\|rand\\(\" --include=\"*.py\" btb_cl.py bpred_unit_cl.py | head -30)"
+    ]
+  }
+}
