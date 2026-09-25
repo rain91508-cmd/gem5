@@ -492,6 +492,12 @@ class ROBHeadInst:
     """
 
     robhi_seqnum: int = 0
+    # P2 (plan-set 2026-09-05): ROB slot index of the head instruction.
+    # P1-plumbing completion — the head response is a completion-path
+    # message, so it carries rob_idx as the identity key (seqnum stays a
+    # diagnostic payload). Commit fires nonSpecInstReady with this value;
+    # IQ/LSQ consumers match their entries' rob_idx.
+    robhi_rob_idx: int = 0
     robhi_tid: int = 0
     robhi_pc: int = 0
     # --- I6 (plan-set 2026-09-22, Fix 3): `None` = absent ------------------
@@ -550,6 +556,7 @@ class ROBHeadInst:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "robhi_seqnum": _u48(self.robhi_seqnum),
+            "robhi_rob_idx": int(self.robhi_rob_idx),
             "robhi_tid": self.robhi_tid,
             "robhi_pc": _u64(self.robhi_pc),
             # `_u8(None)` raises; guard before masking (types.py:35).
@@ -597,6 +604,7 @@ class ROBHeadInst:
     def from_dict(cls, d: Dict[str, Any]) -> "ROBHeadInst":
         return cls(
             robhi_seqnum=d.get("robhi_seqnum", 0),
+            robhi_rob_idx=d.get("robhi_rob_idx", 0),
             robhi_tid=d.get("robhi_tid", 0),
             robhi_pc=d.get("robhi_pc", 0),
             # I6: an absent index stays `None`; never silently -1 or 0.

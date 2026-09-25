@@ -199,7 +199,10 @@ class MemIQCL(Component):
         # -------------------------------------------------------------------
         s.pending_inserts = [None] * s.cfg_max_pending_inserts
         s.pending_inserts_count = 0
-        s.pending_non_spec_release = 0
+        # P2 (plan-set 2026-09-05): rob_idx-carrying slot, -1 = none (the
+        # MemIQ release consumer is a stub — non-spec ops don't route here —
+        # but the scheduleNonSpec payload is now the ROB slot index).
+        s.pending_non_spec_release = -1
         # ADR 0033 §3: pending add_consumer ops (producer_local_idx, consumer_global_id)
         s.pending_add_consumers = [None] * s.cfg_max_pending_add_consumers
         s.pending_add_consumers_count = 0
@@ -859,8 +862,9 @@ class MemIQCL(Component):
         # Layer 1: scheduleNonSpec CalleeIfcCL (Commit → IQ)
         # MemIQ: non-spec instructions don't route here; stub is a no-op.
         # Referenced by add_constraints below and by iew_cl.py's broadcast.
+        # P2: the payload is the instruction's rob_idx (name kept positional).
         # -------------------------------------------------------------------
-        def _non_spec_method(seqnum):
+        def _non_spec_method(rob_idx):
             pass
 
         def _non_spec_rdy():
@@ -1116,7 +1120,7 @@ class MemIQCL(Component):
                 s.pending_inserts_count = 0
                 s.pending_issues = []
                 s.pending_was_squashed = []
-                s.pending_non_spec_release = 0
+                s.pending_non_spec_release = -1  # P2: -1 = no pending release
                 s.pending_add_consumers = [
                     None
                 ] * s.cfg_max_pending_add_consumers
@@ -1474,8 +1478,10 @@ class MemIQCL(Component):
                 s.pending_nacks_count = 0
 
                 # --- 4. Non-spec release (stub — MemIQ non-spec don't route) ---
-                if s.pending_non_spec_release > 0:
-                    s.pending_non_spec_release = 0
+                # P2: rob_idx-carrying slot; >= 0 means a payload is pending
+                # (rob_idx 0 is a legal slot, hence the -1 empty sentinel).
+                if s.pending_non_spec_release >= 0:
+                    s.pending_non_spec_release = -1
 
                 # --- 7. ADR 0034: Commit SRE shadow ---
                 # pending_sre_shadow (set by set_sre_shadow Layer 1) →

@@ -220,7 +220,8 @@ class TestSCLR:
         run: no reservation → fast-complete without a D-Cache write.
         """
         dut = make_sq_store()
-        dut.insert(0, seqnum=1, size=4, sq_head=0, is_atomic=False, is_sc=True)
+        # P2: the release payload is the entry's rob_idx (identity key).
+        dut.insert(0, seqnum=1, size=4, sq_head=0, is_atomic=False, is_sc=True, rob_idx=1)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
@@ -239,10 +240,11 @@ class TestSCLR:
         # Revision 6 (2026-08-29, rv64ua lrsc): an SC's canWB is RELEASE-ONLY
         # — commit_stores does NOT set it (the SC's D-Cache write must wait
         # for the canonical non-spec release at the ROB head).  Drive the
-        # release explicitly via non_spec_release (the round-6 authorized
-        # path): it clears non_spec, sets canWB, AND transitions the SC to
-        # fsm='executed' (6a-1) so the WB walk can run the reservation check.
-        dut.non_spec_release(seqnum=1)
+        # non_spec_release (the round-6 authorized path): it clears
+        # non_spec, sets canWB, AND transitions the SC to fsm='executed'
+        # (6a-1) so the WB walk can run the reservation check.  P2: the
+        # release targets the entry's rob_idx.
+        dut.non_spec_release(rob_idx=1)
         dut.sim_tick()  # release → canWB=True + fsm='executed'
         dut.sim_tick()  # WB walk: SC reservation check → fast-complete
         assert dut.state_sq[0]["completed"] is True
@@ -962,7 +964,9 @@ class TestFenceOrdering:
         dut.sim_tick()
         dut.sim_tick()
         # rv64ua: SC pc must be > the reservation's LR pc (program-order check).
-        dut.insert(1, seqnum=2, size=4, sq_head=1, is_sc=True, pc=0x2008)
+        dut.insert(
+            1, seqnum=2, size=4, sq_head=1, is_sc=True, pc=0x2008, rob_idx=2
+        )
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
@@ -985,7 +989,8 @@ class TestFenceOrdering:
         dut.commit_stores(youngest_seqnum=2)
         # Release B explicitly (the round-6 authorized path): clears non_spec,
         # sets B's canWB, and transitions B to fsm='executed' (6a-1).
-        dut.non_spec_release(seqnum=2)
+        # P2: the release targets the entry's rob_idx.
+        dut.non_spec_release(rob_idx=2)
         dut.sim_tick()
         dut.sim_tick()  # A fires
         # Set up capture BEFORE store_complete triggers batch-pop

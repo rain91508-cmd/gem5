@@ -186,7 +186,12 @@ class IntIQCL(Component):
         # list of (idx, IQDispatchReq) tuples (ADR 0033 batched)
         s.pending_inserts = [None] * s.cfg_max_pending_inserts
         s.pending_inserts_count = 0
-        s.pending_non_spec_release = 0  # seqnum to unblock (from Commit)
+        # P2 (plan-set 2026-09-05): rob_idx to unblock (from Commit); -1 =
+        # no pending release. The payload is the released instruction's ROB
+        # slot index (the P1 identity key) — the match re-keys from seqnum
+        # to entry["rob_idx"], which is recycle-safe (equality on a live
+        # entry, never compared across an allocation).
+        s.pending_non_spec_release = -1
         # ADR 0033 §3: pending add_consumer ops (producer_local_idx, consumer_global_id)
         s.pending_add_consumers = [None] * s.cfg_max_pending_add_consumers
         s.pending_add_consumers_count = 0
@@ -714,11 +719,11 @@ class IntIQCL(Component):
         # -------------------------------------------------------------------
         # Layer 1: scheduleNonSpec CalleeIfcCL (Commit → IQ)
         # -------------------------------------------------------------------
-        def _non_spec_method(seqnum):
-            s.pending_non_spec_release = seqnum
+        def _non_spec_method(rob_idx):
+            s.pending_non_spec_release = rob_idx
 
         def _non_spec_rdy():
-            return s.pending_non_spec_release == 0
+            return s.pending_non_spec_release < 0
 
         s.scheduleNonSpec = CalleeIfcCL(
             method=_non_spec_method,
@@ -1109,7 +1114,7 @@ class IntIQCL(Component):
                 s.pending_issues = []
                 s.pending_free_indices = []  # R17
                 s.pending_was_squashed = []  # R17
-                s.pending_non_spec_release = 0
+                s.pending_non_spec_release = -1  # P2: -1 = no pending release
                 s.pending_add_consumers = [
                     None
                 ] * s.cfg_max_pending_add_consumers
@@ -1513,18 +1518,22 @@ class IntIQCL(Component):
                 s.pending_nacks_count = 0
 
                 # --- 4. Apply non-spec release (Commit → IQ) ---
-                if s.pending_non_spec_release > 0:
-                    target_seq = s.pending_non_spec_release
+                # P2 (plan-set 2026-09-05): the release targets the entry by
+                # its rob_idx (P1 identity key) instead of seqnum — equality
+                # on a live entry is recycle-safe, and rob_idx 0 is a legal
+                # slot (hence the >= 0 guard / -1 empty sentinel).
+                if s.pending_non_spec_release >= 0:
+                    target_rob_idx = s.pending_non_spec_release
                     for i in range(s.cfg_iq_size):
                         entry = s.state_entries[i]
                         if (
                             entry["valid"]
                             and entry["is_non_spec"]
-                            and entry["seqnum"] == target_seq
+                            and entry["rob_idx"] == target_rob_idx
                         ):
                             entry["is_non_spec"] = False
                             break
-                    s.pending_non_spec_release = 0
+                    s.pending_non_spec_release = -1
 
                 # --- 5. ADR 0034: Commit SRE shadow ---
                 # ADR 0033 §15 lazy squash: eager invalidation is REMOVED.

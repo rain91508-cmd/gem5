@@ -1666,8 +1666,14 @@ class CommitCL(Component):
                                 # completes it at the write ack.
                                 and not iew_has_stores[selected_tid]
                             ):
+                                # P2 (plan-set 2026-09-05): the bc field and
+                                # the nonSpecInstReady payload carry the
+                                # head instruction's ROB SLOT INDEX (the
+                                # P1 identity key) — IQ/LSQ consumers match
+                                # their entries' rob_idx. robhi_seqnum stays
+                                # a diagnostic payload.
                                 s._next_bc_non_spec_seqnum[selected_tid] = (
-                                    head.robhi_seqnum
+                                    head.robhi_rob_idx
                                 )
                                 # ADR 0008/0006: fire nonSpecInstReady
                                 # directly to IEW (fans out to IQ + LSQ).
@@ -1678,11 +1684,11 @@ class CommitCL(Component):
                                     if os.environ.get("LRSC_DEBUG"):
                                         print(
                                             f"[CMT_NSREL] cyc={s._next_diag_cycle} "
-                                            f"seq={head.robhi_seqnum} pc=0x{head.robhi_pc:x} "
+                                            f"seq={head.robhi_seqnum} rob={head.robhi_rob_idx} pc=0x{head.robhi_pc:x} "
                                             f"is_store={head.robhi_is_store}",
                                             flush=True,
                                         )
-                                    s.nonSpecInstReady(head.robhi_seqnum)
+                                    s.nonSpecInstReady(head.robhi_rob_idx)
                                 # Strictly-ordered load handling (Spec 3.5)
                                 # COMMIT-S1: use dedicated robhi_strictly_ordered
                                 # flag (not robhi_is_store proxy).
@@ -3170,6 +3176,9 @@ class CommitCL(Component):
         s.get_bc_iew_rob_squashing = get_bc_iew_rob_squashing
 
         def get_bc_non_spec_seqnum(tid):
+            # P2 (plan-set 2026-09-05): the field is rob_idx-carrying — it
+            # holds the released non-spec instruction's ROB slot index (the
+            # P1 identity key); the historical name stays for the bus field.
             return s._next_bc_non_spec_seqnum[tid]
 
         s.get_bc_non_spec_seqnum = get_bc_non_spec_seqnum

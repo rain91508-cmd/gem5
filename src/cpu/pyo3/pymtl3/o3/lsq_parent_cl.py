@@ -427,7 +427,9 @@ class LSQParentCL(Component):
         # C4: pending flags for nonSpecInstReady / fence_complete CalleeIfcCL
         # methods (Layer 1 buffers; up_clear / up_process consume).
         s.pending_non_spec_ready = False
-        s.pending_non_spec_ready_seqnum = 0
+        # P2 (plan-set 2026-09-05): rob_idx-carrying release target (was
+        # the seqnum) — children match entries on their rob_idx.
+        s.pending_non_spec_ready_rob_idx = 0
         s.pending_fence_complete = False
         s.pending_fence_complete_seqnum = 0
         # C2: StoreSet squash — separate pending flag because up_clear
@@ -512,21 +514,23 @@ class LSQParentCL(Component):
         # LQ entry is retained until this store TRANSLATES.
         s.pending_insert_load_youngest_older_store_sq_idx = -1
         # C3: Two-phase dependents setup (Spec §1.13, ADR 0024 D3).  In
-        # Cycle N, up_process forwards insert to LQCoreCL, snapshots the
-        # producer seqnum from sq[producer_sq_idx].seqnum, and buffers the
+        # Cycle N, up_process forwards insert to LQCoreCL, probes the
+        # producer's liveness at sq[producer_sq_idx], and buffers the
         # dependents setup to pending_insert_load_dependents_setup.  In
         # Cycle N+1, LQCoreCL.up_process processes the insert (resets
         # pending_producers=0 for entry reuse safety), THEN up_process
         # (constrained to run after LQCoreCL.up_process) calls
-        # set_dependent(producer_sq_idx, producer_seqnum, lq_idx) which
-        # returns True only if the producer is still in-flight (not yet
-        # translated); on True, set pending_producers=1 on the LQ entry.
+        # set_dependent(producer_sq_idx, lq_idx) — P2: tagged by the
+        # producer's sq_idx (seqnum tag retired) — which returns True only
+        # if the producer is still in-flight (not yet translated); on True,
+        # set pending_producers=1 on the LQ entry.
         # This avoids the parent's write being clobbered by LQCoreCL's
         # insert handler reset.
         s.pending_insert_load_dependents_setup = False
         s.pending_insert_load_dependents_lq_idx = 0
         s.pending_insert_load_dependents_producer_sq_idx = 0
-        s.pending_insert_load_dependents_producer_seq = 0  # seqnum tag
+        # P2: the producer seqnum tag is retired — the setup is tagged with
+        # the producer sq_idx only (recycle-guard = sq_idx equality).
 
         s.pending_insert_store = False
         s.pending_insert_store_seqnum = 0
@@ -987,11 +991,12 @@ class LSQParentCL(Component):
 
         # --- Layer 1: nonSpecInstReady CalleeIfcCL (Spec §1.3, §1.13) ---
         # Commit signals an atomic/acquire/release is ready.  up_process
-        # CAM-searches the SQ for the matching seqnum and clears non_spec.
+        # forwards the release to SQStoreCL, which finds the SQ entry by its
+        # rob_idx (P2) and clears non_spec.
         def _non_spec_ready_method():
-            def method(seqnum):
+            def method(rob_idx):
                 s.pending_non_spec_ready = True
-                s.pending_non_spec_ready_seqnum = seqnum
+                s.pending_non_spec_ready_rob_idx = rob_idx
 
             return method
 
@@ -1162,20 +1167,21 @@ class LSQParentCL(Component):
             # instead of double-firing fu_real_complete (the H2 window).
             # See up_squash_walk below.
 
-            # C4: Process nonSpecInstReady — CAM search SQ for the entry
-            # matching pending_non_spec_ready_seqnum and clear non_spec
-            # (Spec §1.3, §1.13).  Runs early so a same-cycle
-            # up_once_store_translated (if any) sees the cleared flag.
+            # C4: Process nonSpecInstReady — forward the release to SQStoreCL,
+            # which finds the SQ entry matching pending_non_spec_ready_rob_idx
+            # and clears non_spec (Spec §1.3, §1.13; P2: rob_idx-keyed).
+            # Runs early so a same-cycle up_once_store_translated (if any)
+            # sees the cleared flag.
             # P1 class B: the CAM search + non_spec clear + SC canWB +
             # storesToWB increment moved into SQStoreCL.non_spec_release
             # (buffered, applied in the child's up_process_insert before
             # up_once_store_translated; the storesToWB increment is applied
             # in the child's up_clear @update_ff).
             if s.pending_non_spec_ready:
-                target_seq = s.pending_non_spec_ready_seqnum
-                s.parent_sq_non_spec_release(target_seq)
+                target_rob_idx = s.pending_non_spec_ready_rob_idx
+                s.parent_sq_non_spec_release(target_rob_idx)
                 s.pending_non_spec_ready = False
-                s.pending_non_spec_ready_seqnum = 0
+                s.pending_non_spec_ready_rob_idx = 0
 
             # ADR 0029: Process fence_complete — find LQ/SQ fence entries
             # matching seqnum and mark completed=True (early barrier release).
@@ -1199,12 +1205,13 @@ class LSQParentCL(Component):
             # reset pending_producers=0 for entry reuse safety.
             #
             # ADR 0024 D5 REVERSAL: set_dependent now direct-indexes the producer
-            # SQ entry by producer_sq_idx (tagged by producer_seqnum for recycle-
-            # guard) and returns True ONLY if the producer is still in-flight
-            # (valid + seqnum matches + NOT eff_addr_valid — dispatched but not
-            # yet translated).  pending_producers=1 is set on the LQ entry ONLY
-            # when set_dependent returns True; otherwise the load proceeds via
-            # forward_query + waiting_sq_idx (ADR 0027) for post-translation RAW.
+            # SQ entry by producer_sq_idx (P2: the sq_idx itself is the
+            # recycle-guard tag) and returns True ONLY if the producer is
+            # still in-flight (valid + NOT eff_addr_valid — dispatched but
+            # not yet translated).  pending_producers=1 is set on the LQ
+            # entry ONLY when set_dependent returns True; otherwise the load
+            # proceeds via forward_query + waiting_sq_idx (ADR 0027) for
+            # post-translation RAW.
             #
             # R15/R26 fix: uses CalleeIfcCL methods (parent_sq_set_dependent,
             # parent_lq_set_pending_producers) instead of directly writing
@@ -1215,13 +1222,14 @@ class LSQParentCL(Component):
                 producer_sq_idx = (
                     s.pending_insert_load_dependents_producer_sq_idx
                 )
-                producer_seqnum = s.pending_insert_load_dependents_producer_seq
                 lq_idx = s.pending_insert_load_dependents_lq_idx
                 # Direct-index SQ + in-flight check (delegated to SQStoreCL).
-                # Returns True only if producer still in-flight (not translated).
-                should_set = s.parent_sq_set_dependent(
-                    producer_sq_idx, producer_seqnum, lq_idx
-                )
+                # Returns True only if producer still in-flight (not
+                # translated).  P2 (plan-set 2026-09-05): the recycle-guard
+                # tag is the producer's sq_idx itself — the seqnum tag is
+                # retired (equality on a live entry is recycle-safe per the
+                # P1 argument, plus the child's valid-bit checks).
+                should_set = s.parent_sq_set_dependent(producer_sq_idx, lq_idx)
                 # Set pending_producers=1 on the LQ entry ONLY when the
                 # producer is still in-flight (after LQCoreCL insert handler
                 # reset it to 0 in this cycle).
@@ -1230,7 +1238,6 @@ class LSQParentCL(Component):
                 s.pending_insert_load_dependents_setup = False
                 s.pending_insert_load_dependents_lq_idx = 0
                 s.pending_insert_load_dependents_producer_sq_idx = 0
-                s.pending_insert_load_dependents_producer_seq = 0
 
             # ADR 0024 Decision 1: Process insert_load — forward to LQCoreCL.insert
             # (dispatch-time allocation).  lq_idx was computed combinationally
@@ -1310,21 +1317,25 @@ class LSQParentCL(Component):
                     _youngest_sq_idx
                 )
                 # C2 + ADR 0024 D5 REVERSAL: snapshot the StoreSet predicted
-                # producer seqnum from sq[producer_sq_idx].seqnum — at
-                # dispatch the producer is guaranteed alive (LFST valid ⟺ not
-                # translated), and one cycle later (Cycle N) the slot is still
-                # alive (translation doesn't free it).  Capturing the seqnum
-                # now (vs Cycle N+1) avoids the commit+reuse race that could
-                # recycle the sq_idx slot by N+1.  P1 class D: the snapshot is
-                # passed through the insert ifc (the child persists it).
+                # producer's liveness (valid && not translated) at dispatch —
+                # at dispatch the producer is guaranteed alive (LFST valid ⟺
+                # not translated), and one cycle later (Cycle N) the slot is
+                # still alive (translation doesn't free it).  P2 (plan-set
+                # 2026-09-05): the producer's seqnum is no longer the
+                # recycle-guard tag (the tag IS the sq_idx now, checked by
+                # the child at Cycle N+1); the seqnum is still snapshotted as
+                # a DIAGNOSTIC payload persisted on the LQ entry via the
+                # insert ifc (predicted_producer_seq — no functional readers).
                 producer_sq_idx = s.pending_insert_load_producer_sq_idx
                 producer_seqnum = 0
+                producer_alive = False
                 if producer_sq_idx != 0:
                     producer_entry = s.sq_store.state_sq[producer_sq_idx]
                     if (
                         producer_entry["valid"]
                         and not producer_entry["eff_addr_valid"]
                     ):
+                        producer_alive = True
                         producer_seqnum = producer_entry["seqnum"]
                 s.parent_lq_insert(
                     s.pending_insert_load_lq_idx,
@@ -1360,19 +1371,17 @@ class LSQParentCL(Component):
                 # pending_producers=0 for entry reuse safety; the parent
                 # calls set_dependent (in-flight check) + conditionally sets
                 # pending_producers=1 in Cycle N+1 AFTER the reset (guaranteed
-                # by U(lq_core.up_process) < U(up_process) constraint).  The
-                # producer_seqnum tag is snapshotted above (Cycle N, not N+1)
-                # to avoid the commit+reuse race on the sq_idx slot.
-                if producer_sq_idx != 0 and producer_seqnum != 0:
+                # by U(lq_core.up_process) < U(up_process) constraint).
+                # P2 (plan-set 2026-09-05): the setup is tagged with the
+                # producer's sq_idx only — liveness was probed at Cycle N
+                # (producer_alive) and is re-checked by the child at N+1.
+                if producer_sq_idx != 0 and producer_alive:
                     s.pending_insert_load_dependents_setup = True
                     s.pending_insert_load_dependents_lq_idx = (
                         s.pending_insert_load_lq_idx
                     )
                     s.pending_insert_load_dependents_producer_sq_idx = (
                         producer_sq_idx
-                    )
-                    s.pending_insert_load_dependents_producer_seq = (
-                        producer_seqnum
                     )
                 s.pending_insert_load_processed = True
 
@@ -2251,7 +2260,6 @@ class LSQParentCL(Component):
                 # C3: reset two-phase dependents setup pending state
                 s.pending_insert_load_dependents_setup = False
                 s.pending_insert_load_dependents_lq_idx = 0
-                s.pending_insert_load_dependents_producer_seq = 0
                 s.pending_insert_store = False
                 s.pending_insert_store_seqnum = 0
                 s.pending_insert_store_rob_idx = 0  # R17 (P1: missing reset)
@@ -2313,7 +2321,7 @@ class LSQParentCL(Component):
                 # sets eliminated — FENCE tracked via LQ/SQ entries which
                 # are reset by the sub-blocks' own reset paths).
                 s.pending_non_spec_ready = False
-                s.pending_non_spec_ready_seqnum = 0
+                s.pending_non_spec_ready_rob_idx = 0
                 s.pending_fence_complete = False
                 s.pending_fence_complete_seqnum = 0
                 s.pending_insert_store_non_spec = False

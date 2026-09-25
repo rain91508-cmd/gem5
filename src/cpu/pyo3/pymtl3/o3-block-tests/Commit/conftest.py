@@ -333,19 +333,20 @@ class MockCpuTrap(Component):
 
 
 class MockNonSpecReady(Component):
-    """Mock callee that captures nonSpecInstReady(seqnum) calls.
+    """Mock callee that captures nonSpecInstReady(rob_idx) calls.
 
     Fix 11 (commit e55ce6a059) replaced rob_clear_can_commit with
     nonSpecInstReady as the release signal for non-speculative
     instructions at the ROB head. This mock lets tests verify the
-    new release path.
+    new release path.  P2: the payload is the head's rob_idx (the
+    list keeps its historical name).
     """
 
     def construct(s):
         s.captured_seqnums = []
 
-        def _non_spec_ready_method(seqnum):
-            s.captured_seqnums.append(seqnum)
+        def _non_spec_ready_method(rob_idx):
+            s.captured_seqnums.append(rob_idx)
 
         def _non_spec_ready_rdy():
             return True
@@ -592,6 +593,7 @@ def make_rob_resp(
 
 def make_head_inst(
     seqnum=0,
+    rob_idx=None,
     tid=0,
     pc=0,
     can_commit=True,
@@ -637,6 +639,10 @@ def make_head_inst(
         fault = FaultInfo()
     head = ROBHeadInst(
         robhi_seqnum=seqnum,
+        # P2 (plan-set 2026-09-05): the head carries its ROB slot index;
+        # default it to the seqnum so tests asserting "the release payload
+        # equals the head's identity" keep their expected values.
+        robhi_rob_idx=seqnum if rob_idx is None else rob_idx,
         robhi_tid=tid,
         robhi_pc=pc,
         robhi_can_commit=can_commit,

@@ -1308,6 +1308,7 @@ class TestDedicatedFlagsCOMMIT_S1_S3:
         h, c, _, _, _, _ = make_commit()
         head = ROBHeadInst(
             robhi_seqnum=5,
+            robhi_rob_idx=5,  # P2: the bc non-spec field carries rob_idx
             robhi_pc=0x100,
             robhi_can_commit=False,
             robhi_status=0,

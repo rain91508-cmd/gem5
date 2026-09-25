@@ -2620,6 +2620,10 @@ class ROBCL(Component):
     def _fill_head_inst(s, head_inst, entry):
         """Fill ROBHeadInst from ROBEntry (spec Section 2.2, ADR 0005)."""
         head_inst.robhi_seqnum = entry.seqnum
+        # P2 (plan-set 2026-09-05): carry the ROB slot index on the head
+        # response (P1 identity plumbing — Commit fires nonSpecInstReady
+        # with it; IQ/LSQ consumers re-key their release match on rob_idx).
+        head_inst.robhi_rob_idx = entry.rob_idx
         head_inst.robhi_tid = entry.tid
         head_inst.robhi_pc = entry.pc
         head_inst.robhi_bb_idx = entry.bb_idx

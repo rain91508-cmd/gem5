@@ -485,7 +485,8 @@ class SQStoreCL(Component):
         # The state_storesToWB increment is buffered per-tid and applied in
         # up_clear (@update_ff) — the writeback engine reads committed state.
         s.pending_non_spec_release = False
-        s.pending_non_spec_release_seqnum = 0
+        # P2: rob_idx-carrying release target (was seqnum).
+        s.pending_non_spec_release_rob_idx = 0
         s.pending_non_spec_release_wb_tid = [False] * s.cfg_max_threads
         # P1 class C: fence_complete — marked in up_clear (@update_ff, +1
         # cycle per the grill decision; memory-ordering barrier, not
@@ -729,15 +730,17 @@ class SQStoreCL(Component):
 
         # P1 class B: non_spec_release CalleeIfcCL (Spec §1.3, §1.13).
         # Commit signals an atomic/acquire/release is ready; the child
-        # CAM-searches its SQ for the matching seqnum, clears non_spec, and
-        # (for SC) sets canWB=True + buffers the storesToWB increment.  The
-        # non_spec clear is applied in up_process_insert (BEFORE
-        # up_once_store_translated) so a same-cycle translated transition sees
-        # the cleared flag; the storesToWB increment is applied in up_clear.
+        # CAM-searches its SQ for the matching entry (P2: keyed on rob_idx,
+        # the P1 identity key — equality on a live entry is recycle-safe),
+        # clears non_spec, and (for SC) sets canWB=True + buffers the
+        # storesToWB increment.  The non_spec clear is applied in
+        # up_process_insert (BEFORE up_once_store_translated) so a
+        # same-cycle translated transition sees the cleared flag; the
+        # storesToWB increment is applied in up_clear.
         def _non_spec_release_method():
-            def method(seqnum):
+            def method(rob_idx):
                 s.pending_non_spec_release = True
-                s.pending_non_spec_release_seqnum = seqnum
+                s.pending_non_spec_release_rob_idx = rob_idx
 
             return method
 
@@ -834,7 +837,7 @@ class SQStoreCL(Component):
                 sq_head,
                 tid=0,
                 load_is_atomic=False,
-                load_seqnum=0,
+                load_sq_idx=-1,
             ):
                 # Synchronous CAM scan (Spec §2.4 — combinational read of state_sq)
                 req_s = phys_addr
@@ -886,11 +889,13 @@ class SQStoreCL(Component):
                         )
                     if entry.get("sc_failed"):
                         continue
-                    # H4 (ADR 0024 D3): AMO LQ skips its OWN SQ entry — the AMO
-                    # needs the OLD value from D-Cache, not the new value from
-                    # its paired SQ.  Identified by matching seqnum (the LQ and
-                    # SQ of an AMO share the same seqnum at dispatch).
-                    if load_is_atomic and entry["seqnum"] == load_seqnum:
+                    # H4 (ADR 0024 D3) + P2 (plan-set 2026-09-05): AMO LQ
+                    # skips its OWN SQ entry — the AMO needs the OLD value
+                    # from D-Cache, not the new value from its paired SQ.
+                    # Identity = the paired SQ slot index (the LQ entry's
+                    # sq_idx field, set at dispatch; equality on the live
+                    # paired entry is recycle-safe per the P1 argument).
+                    if load_is_atomic and idx == load_sq_idx:
                         continue
                     # Skip cache_maintenance stores (Spec §3.3 decision matrix)
                     if entry["cache_maintenance"]:
@@ -1198,34 +1203,32 @@ class SQStoreCL(Component):
         # dependents bit setup (Spec §1.13, ADR 0024 D3/C3 + D5 REVERSAL).
         # Called by the parent's up_process (Cycle N+1 of the two-phase
         # dependents setup) to mark LQ entry lq_idx as dependent on the SQ
-        # entry at producer_sq_idx, tagged by producer_seqnum (recycle-guard).
+        # entry at producer_sq_idx, tagged by that sq_idx (recycle-guard).
         #
         # ADR 0024 D5 REVERSAL: replaces set_dependent_by_seq (CAM scan by
         # seqnum) with a direct-index by producer_sq_idx + in-flight check.
         # Sets dependents[lq_idx]=True and returns True ONLY if the producer
-        # is still in-flight (entry.valid AND entry.seqnum == producer_seqnum
-        # AND NOT entry.eff_addr_valid — i.e. dispatched but not yet
-        # translated).  Otherwise returns False (does nothing) — the parent
-        # skips set_pending_producers, and the load proceeds via forward_query
-        # + waiting_sq_idx (ADR 0027) for post-translation RAW.  The seqnum
-        # tag guards against recycled sq_idx slots (producer committed + slot
-        # reused on the STD-before-STA fast path between dispatch and the
-        # Cycle N+1 setup).
+        # is still in-flight (entry.valid at producer_sq_idx AND NOT
+        # entry.eff_addr_valid — i.e. dispatched but not yet translated).
+        # Otherwise returns False (does nothing) — the parent skips
+        # set_pending_producers, and the load proceeds via forward_query
+        # + waiting_sq_idx (ADR 0027) for post-translation RAW.
+        # P2 (plan-set 2026-09-05): the recycle-guard tag is the producer's
+        # sq_idx itself (was the producer seqnum) — equality on a live entry
+        # is recycle-safe by the same argument as P1 (the slot cannot be
+        # recycled while the producer is in flight and the one-cycle setup
+        # message is pending), plus the existing valid-bit checks.
         #
         # Replaces the parent's direct write to s.sq_store.state_sq[sq_idx]
         # ["dependents"][lq_idx] = True (R15/R26 violation — parent writing
         # child state).  Now the child writes its own state via this method,
         # following the same direct-state-write pattern as store_complete.
         def _set_dependent_method():
-            def method(producer_sq_idx, producer_seqnum, lq_idx):
+            def method(producer_sq_idx, lq_idx):
                 should_set = False
                 if 0 <= producer_sq_idx < s.cfg_sq_size:
                     entry = s.state_sq[producer_sq_idx]
-                    if (
-                        entry["valid"]
-                        and entry["seqnum"] == producer_seqnum
-                        and not entry["eff_addr_valid"]
-                    ):
+                    if entry["valid"] and not entry["eff_addr_valid"]:
                         # Producer still in-flight (dispatched, not yet
                         # translated): set the dependents bit so the one-shot
                         # dependents_broadcast at fsm='executed' will un-stall
@@ -1235,7 +1238,7 @@ class SQStoreCL(Component):
                 if os.environ.get("LRSC_DEBUG"):
                     print(
                         f"[LRSC_SETDEP] cyc={s._state_diag_cycle} "
-                        f"prod_sq={producer_sq_idx} prod_seq={producer_seqnum} "
+                        f"prod_sq={producer_sq_idx} "
                         f"lq={lq_idx} set={should_set}",
                         flush=True,
                     )
@@ -1719,14 +1722,21 @@ class SQStoreCL(Component):
                 s.pending_set_phys_addr_processed = True
 
             # P1 class B: Process non_spec_release — CAM-search next_sq_A for
-            # the matching seqnum, clear non_spec, and (SC) set canWB=True.
-            # Runs BEFORE up_once_store_translated (chain order) so the
-            # translated transition in the same cycle sees the cleared flag.
+            # the matching entry and clear non_spec (SC: also canWB=True).
+            # P2 (plan-set 2026-09-05): the match is keyed on the entry's
+            # rob_idx (P1 identity key) instead of seqnum — equality on a
+            # live entry is recycle-safe by the same argument as P1, plus
+            # the valid-bit check. Runs BEFORE up_once_store_translated
+            # (chain order) so the translated transition in the same cycle
+            # sees the cleared flag.
             if s.pending_non_spec_release:
-                target_seq = s.pending_non_spec_release_seqnum
+                target_rob_idx = s.pending_non_spec_release_rob_idx
                 for sq_idx in range(s.cfg_sq_size):
                     sq_entry = s.next_sq_A[sq_idx]
-                    if sq_entry["valid"] and sq_entry["seqnum"] == target_seq:
+                    if (
+                        sq_entry["valid"]
+                        and sq_entry["rob_idx"] == target_rob_idx
+                    ):
                         sq_entry["non_spec"] = False
                         # rv64ua (D2/D5): SC canWB=1 at execute (spec §3.3).
                         # The storesToWB increment is buffered per-tid and
@@ -1758,7 +1768,7 @@ class SQStoreCL(Component):
                             sq_entry["fsm"] = "executed"
                         break
                 s.pending_non_spec_release = False
-                s.pending_non_spec_release_seqnum = 0
+                s.pending_non_spec_release_rob_idx = 0
 
             # P1 class H: Process force_complete — set completed=True on the
             # squashed-store bypass path (Spec §3.11).
@@ -2953,7 +2963,7 @@ class SQStoreCL(Component):
                 s.pending_insert_force_virt = False  # Hypervisor
                 # P1 class B: reset non_spec_release pending state.
                 s.pending_non_spec_release = False
-                s.pending_non_spec_release_seqnum = 0
+                s.pending_non_spec_release_rob_idx = 0
                 s.pending_non_spec_release_wb_tid = [False] * s.cfg_max_threads
                 # P1 class C: reset fence_complete pending state.
                 s.pending_fence_complete = False

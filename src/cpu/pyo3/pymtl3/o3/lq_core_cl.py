@@ -2488,8 +2488,10 @@ class LQCoreCL(Component):
                 # Stage B: SQ CAM forward search (combinational)
                 # ADR 0027: forward_query returns 6-tuple
                 # (hit, partial, data, stalling_seq, found_waiting_data, waiting_sq_idx)
-                # H4 (ADR 0024 D3): pass load_is_atomic + load_seqnum so the SQ
-                # CAM can skip the AMO's own SQ entry (matching seqnum).
+                # H4 (ADR 0024 D3) + P2 (plan-set 2026-09-05): pass
+                # load_is_atomic + load_sq_idx so the SQ CAM can skip the
+                # AMO's own SQ entry — identity is the paired SQ slot index
+                # (entry["sq_idx"], set at dispatch), not the seqnum.
                 fwd_hit = False
                 fwd_partial = False
                 fwd_data = 0
@@ -2506,7 +2508,7 @@ class LQCoreCL(Component):
                         sq_head,
                         tid=entry["tid"],
                         load_is_atomic=entry["is_atomic"],
-                        load_seqnum=entry["seqnum"],
+                        load_sq_idx=entry["sq_idx"],
                     )
                 if result is not None:
                     fwd_hit = result[0] if len(result) > 0 else False

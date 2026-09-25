@@ -62,6 +62,7 @@ def _make_inst_dict(
     pc=0x1000,
     inst_size=4,
     pred_pc=None,
+    rob_idx=None,
 ):
     """Build a RenameToIEWReq entry dict.
 
@@ -73,8 +74,13 @@ def _make_inst_dict(
     target to detect mispredicts. Setting pred_pc here (rather than
     directly on inst.pred_target) matches the real data flow and avoids
     being silently overwritten by dispatch's default (pc+4).
+
+    rob_idx: ROB slot index carried as ri_inst_rob_idx (P2 — the
+    non-spec release payload is rob_idx-carrying). Defaults to the
+    seqnum so existing release call sites keep targeting the entry.
     """
     d = {"seqnum": seqnum, "tid": tid, "op_class": op_class}
+    d["ri_inst_rob_idx"] = seqnum if rob_idx is None else rob_idx
     if phys_src:
         d["phys_src_reg"] = [r.to_dict() for r in phys_src]
     if phys_dest:
@@ -5087,6 +5093,9 @@ class TestE2EPureFenceExecution:
         lq = dut.lsq.lq_core.state_lq[0]
         lq["valid"] = True
         lq["seqnum"] = 42
+        # P2: the nonSpecInstReady payload is rob_idx-carrying — the entries
+        # must carry rob_idx=42 for the release to match them.
+        lq["rob_idx"] = 42
         lq["tid"] = 0
         lq["is_fence_load"] = True
         lq["completed"] = False
@@ -5098,6 +5107,7 @@ class TestE2EPureFenceExecution:
         sq = dut.lsq.sq_store.state_sq[0]
         sq["valid"] = True
         sq["seqnum"] = 42
+        sq["rob_idx"] = 42  # P2: release payload is rob_idx-carrying
         sq["tid"] = 0
         sq["is_fence_store"] = True
         sq["non_spec"] = True

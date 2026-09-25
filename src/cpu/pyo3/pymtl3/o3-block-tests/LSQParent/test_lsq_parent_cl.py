@@ -1992,12 +1992,13 @@ class TestNonSpeculativeHandling:
         insert_store with is_sc=True sets non_spec=True (rv64ua D2: plain
         atomics are speculative; only SC + fences keep non_spec)."""
         dut = make_lsq_parent()
-        dut.insert_store(seqnum=7, tid=0, pc=0x2000, is_sc=True)
+        # P2: the release payload is rob_idx — give the entry rob_idx=7.
+        dut.insert_store(seqnum=7, tid=0, pc=0x2000, is_sc=True, rob_idx=7)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.sq_store.state_sq[0]["non_spec"] is True
         # Commit signals nonSpecInstReady
-        dut.nonSpecInstReady(seqnum=7)
+        dut.nonSpecInstReady(rob_idx=7)
         dut.sim_tick()
         assert dut.sq_store.state_sq[0]["non_spec"] is False
 
@@ -3399,9 +3400,9 @@ class TestN2DecodeInfoAtInsert:
         dead-code path that N2 activates.
         """
         dut = make_lsq_parent()
-        # 1. Insert an SC store (is_sc=True, mem_size=4)
+        # 1. Insert an SC store (is_sc=True, mem_size=4). P2: rob_idx=1.
         sq_idx = dut.insert_store(
-            seqnum=1, tid=0, pc=0x2000, mem_size=4, is_sc=True
+            seqnum=1, tid=0, pc=0x2000, mem_size=4, is_sc=True, rob_idx=1
         )
         dut.sim_tick()
         dut.sim_tick()
@@ -3417,8 +3418,8 @@ class TestN2DecodeInfoAtInsert:
         # 3. Release the store → canWB=True (rv64ua lrsc Revision 6: an SC's
         #    canWB is RELEASE-ONLY — commit_stores does NOT set it; only the
         #    non-spec release at the ROB head does).  Drive the parent-level
-        #    release interface nonSpecInstReady (seqnum of the SC).
-        dut.nonSpecInstReady(seqnum=1)
+        #    release interface nonSpecInstReady (P2: rob_idx of the SC).
+        dut.nonSpecInstReady(rob_idx=1)
         dut.sim_tick()
         dut.sim_tick()
         # 4. Writeback: SC reservation check — no reservation → SC fails fast
@@ -3727,7 +3728,12 @@ class TestEndToEndIntegration:
             seqnum=AMO_SEQNUM, tid=0, pc=0x100, is_atomic=True, mem_size=4
         )
         sq_idx = dut.insert_store(
-            seqnum=AMO_SEQNUM, tid=0, pc=0x100, is_atomic=True, mem_size=4
+            seqnum=AMO_SEQNUM,
+            tid=0,
+            pc=0x100,
+            is_atomic=True,
+            mem_size=4,
+            rob_idx=AMO_SEQNUM,  # P2: release payload is rob_idx
         )
         # Execute store first (so eff_addr_valid set before load's forward CAM)
         dut.execute_store_addr(
@@ -3765,7 +3771,7 @@ class TestEndToEndIntegration:
         assert (
             dut.sq_store.state_sq[sq_idx]["non_spec"] is False
         ), "AMO SQ should be speculative (non_spec=False) per rv64ua D2"
-        dut.nonSpecInstReady(seqnum=AMO_SEQNUM)
+        dut.nonSpecInstReady(rob_idx=AMO_SEQNUM)
         dut.sim_tick()  # clear non_spec
         dut.sim_tick()  # up_once_store_translated -> fsm='executed'
         # Commit -> writeback -> store_complete -> SQ completed
@@ -3799,7 +3805,12 @@ class TestEndToEndIntegration:
         SC_SEQNUM = 1
         SC_ILIDX = 77
         sq_idx = dut.insert_store(
-            seqnum=SC_SEQNUM, tid=0, pc=0x2000, mem_size=4, is_sc=True
+            seqnum=SC_SEQNUM,
+            tid=0,
+            pc=0x2000,
+            mem_size=4,
+            is_sc=True,
+            rob_idx=SC_SEQNUM,  # P2: release payload is rob_idx
         )
         dut.sim_tick()
         dut.sim_tick()  # insert commits
@@ -3815,7 +3826,7 @@ class TestEndToEndIntegration:
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)
         dut.sim_tick()
         dut.sim_tick()  # set_phys_addr -> fsm='executed'
-        dut.nonSpecInstReady(seqnum=SC_SEQNUM)
+        dut.nonSpecInstReady(rob_idx=SC_SEQNUM)
         dut.sim_tick()  # release → canWB=True + fsm='executed' (storesToWB buffered)
         dut.sim_tick()  # up_once_writeback_stores: SC no reservation -> fast-complete
         dut.sim_tick()  # store_complete_notify fires
@@ -4124,7 +4135,12 @@ class TestEndToEndIntegration:
         SC_SEQ = 2
         SC_ILIDX = 77
         sq_idx = dut.insert_store(
-            seqnum=SC_SEQ, tid=0, pc=0x200, mem_size=4, is_sc=True
+            seqnum=SC_SEQ,
+            tid=0,
+            pc=0x200,
+            mem_size=4,
+            is_sc=True,
+            rob_idx=SC_SEQ,  # P2: release payload is rob_idx
         )
         dut.sim_tick()
         dut.sim_tick()
@@ -4137,7 +4153,7 @@ class TestEndToEndIntegration:
         dut.translate_result(sq_tag, PA, 0, False, 0)
         dut.sim_tick()
         dut.sim_tick()  # fsm='executed'
-        dut.nonSpecInstReady(seqnum=SC_SEQ)
+        dut.nonSpecInstReady(rob_idx=SC_SEQ)
         dut.sim_tick()  # release → canWB=True + fsm='executed' (storesToWB buffered)
         dut.sim_tick()  # writeback: reservation valid → D-Cache write
         dut.sim_tick()  # (settle)
@@ -4158,7 +4174,7 @@ class TestEndToEndIntegration:
 
         PA = 0x3000
         sq_idx = dut.insert_store(
-            seqnum=1, tid=0, pc=0x100, is_sc=True, mem_size=4
+            seqnum=1, tid=0, pc=0x100, is_sc=True, mem_size=4, rob_idx=1
         )
         dut.sim_tick()
         dut.sim_tick()
@@ -4180,7 +4196,7 @@ class TestEndToEndIntegration:
         # nonSpecInstReady clears non_spec → store advances.  rv64ua D2-SC:
         # the parent also sets canWB + storesToWB at nonSpecInstReady (canWB
         # at execute), so the SC writes back immediately (fsm='committed').
-        dut.nonSpecInstReady(seqnum=1)
+        dut.nonSpecInstReady(rob_idx=1)
         dut.sim_tick()  # up_process: CAM search clears non_spec + canWB
         dut.sim_tick()  # writeback engine fires (canWB) → 'committed'
         assert dut.sq_store.state_sq[sq_idx]["fsm"] in (

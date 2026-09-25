@@ -675,7 +675,8 @@ class IEWCL(Component):
         # stalls_drain → pending_stalls_drain. Replaces the prior per-signal
         # CalleeIfcCL inputs (bc_iew_squash, stalls_drain, scheduleNonSpec).
         # Note: bc_non_spec_seqnum is NOT the squash boundary — it carries the
-        # non-spec instruction seqnum (handled by the direct nonSpecInstReady
+        # non-spec instruction's ROB slot index (rob_idx-carrying per P2,
+        # plan-set 2026-09-05; handled by the direct nonSpecInstReady
         # CallerIfcCL per ADR 0006/0008). The squash boundary is in
         # bc_rename_squash_seqnum (set alongside bc_iew_squash during squash).
         def _backward_ctrl_in_method(bus):
@@ -760,16 +761,20 @@ class IEWCL(Component):
         # goes through a CallerIfcCL (s.non_spec_lsq) //=-connected to
         # lsq.nonSpecInstReady, so the sub-interface is exposed at IEW level
         # in a checker-recognized form (and the caller is actually used).
+        # P2 (plan-set 2026-09-05): the payload is the released instruction's
+        # ROB slot index (rob_idx) — the identity key IQ entries and SQ
+        # entries match on (both carry it per P1); the seqnum payload is
+        # retired to diagnostics.
         s.non_spec_lsq = CallerIfcCL()
         s.non_spec_lsq //= s.lsq.nonSpecInstReady
 
-        def _non_spec_inst_ready_method(seqnum):
-            s.iq.int_iq.scheduleNonSpec(seqnum)
-            s.iq.branch_iq.scheduleNonSpec(seqnum)
-            s.iq.float_iq.scheduleNonSpec(seqnum)
-            s.iq.vector_iq.scheduleNonSpec(seqnum)
-            s.iq.mem_iq.scheduleNonSpec(seqnum)
-            s.non_spec_lsq(seqnum)
+        def _non_spec_inst_ready_method(rob_idx):
+            s.iq.int_iq.scheduleNonSpec(rob_idx)
+            s.iq.branch_iq.scheduleNonSpec(rob_idx)
+            s.iq.float_iq.scheduleNonSpec(rob_idx)
+            s.iq.vector_iq.scheduleNonSpec(rob_idx)
+            s.iq.mem_iq.scheduleNonSpec(rob_idx)
+            s.non_spec_lsq(rob_idx)
 
         def _non_spec_inst_ready_rdy():
             return (
