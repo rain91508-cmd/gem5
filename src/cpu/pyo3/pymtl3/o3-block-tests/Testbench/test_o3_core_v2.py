@@ -41,13 +41,11 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 # Ensure conftest is loaded for the real-pymtl3 + `o3` shadow-package bootstrap.
 import conftest  # noqa: F401
-
+from conftest import make_testbench  # noqa: E402
 from o3_testbench.o3_core_bare_metal_tb_cl import (  # noqa: E402
     O3CoreBareMetalTbCL,
     run_elf,
 )
-from conftest import make_testbench  # noqa: E402
-
 
 # ---------------------------------------------------------------------------
 # riscv-tests layout (mirrors test_riscv_tests_isa.py)
@@ -124,7 +122,10 @@ class TestCoreBuildsV2Frontend:
         # the core's and the testbench's `core.frontend.*` paths resolve.
         assert hasattr(fe.bac, "ftq")
 
-    @pytest.mark.xfail(strict=True, reason="L9b ACCEPTANCE SCAFFOLD — the v2 core schedules now (F-41 fixed: `FrontendV2` no longer carries the `M(decode_bpu_correction_sink) < M(backward_ctrl)` edge, so the same-cycle loop `M(sink) < M(backward_ctrl) < U(decode.up_dispatch) < M(decode_bpu_correction) = M(sink)` has no leg 2 -- the sink itself stays, and `bac_backward_ctrl` is now an alias of the merging `backward_ctrl` CalleeIfcCL), but `rv64ui-p-add` STALLS at 384 commits: see F-42 in docs/status.md and docs/reviews/review_2026-09-19-adr47-v2-bac-bpu-specs.md. ROOT CAUSE: `BPredUnitV2CL` never sets `ftq_is_branch=1` (`req.records[i].valid` is False for every BTB v2 window read), so Fetch's mark (1) `end_of_bb = is_exit and ftq_is_branch` never fires, the head hist row is never released, and `predict_ft` returns the permanent `hist_full` TRUE-backpressure flag — a livelock in BAC's P2 retry. Removing this marker needs F-42 fixed in `btb_v2_cl.py`/`bpred_unit_v2_cl.py`, NOT an assertion change.")
+    @pytest.mark.xfail(
+        strict=True,
+        reason="L9b ACCEPTANCE SCAFFOLD — the v2 core schedules now (F-41 fixed: `FrontendV2` no longer carries the `M(decode_bpu_correction_sink) < M(backward_ctrl)` edge, so the same-cycle loop `M(sink) < M(backward_ctrl) < U(decode.up_dispatch) < M(decode_bpu_correction) = M(sink)` has no leg 2 -- the sink itself stays, and `bac_backward_ctrl` is now an alias of the merging `backward_ctrl` CalleeIfcCL), but `rv64ui-p-add` STALLS at 384 commits: see F-42 in docs/status.md and docs/reviews/review_2026-09-19-adr47-v2-bac-bpu-specs.md. ROOT CAUSE: `BPredUnitV2CL` never sets `ftq_is_branch=1` (`req.records[i].valid` is False for every BTB v2 window read), so Fetch's mark (1) `end_of_bb = is_exit and ftq_is_branch` never fires, the head hist row is never released, and `predict_ft` returns the permanent `hist_full` TRUE-backpressure flag — a livelock in BAC's P2 retry. Removing this marker needs F-42 fixed in `btb_v2_cl.py`/`bpred_unit_v2_cl.py`, NOT an assertion change.",
+    )
     def test_v2_core_exposes_the_testbench_surface(self):
         """The v2 core elaborates AND keeps the surface the Testbench drives.
 
@@ -181,7 +182,6 @@ class TestCoreBuildsV2Frontend:
 class TestElfOnV2Core:
     """`rv64ui-p-add` end-to-end through the v2 frontend."""
 
-    @pytest.mark.xfail(strict=True, reason="L9b ACCEPTANCE SCAFFOLD — the v2 core schedules now (F-41 fixed: `FrontendV2` no longer carries the `M(decode_bpu_correction_sink) < M(backward_ctrl)` edge, so the same-cycle loop `M(sink) < M(backward_ctrl) < U(decode.up_dispatch) < M(decode_bpu_correction) = M(sink)` has no leg 2 -- the sink itself stays, and `bac_backward_ctrl` is now an alias of the merging `backward_ctrl` CalleeIfcCL), but `rv64ui-p-add` STALLS at 384 commits: see F-42 in docs/status.md and docs/reviews/review_2026-09-19-adr47-v2-bac-bpu-specs.md. ROOT CAUSE: `BPredUnitV2CL` never sets `ftq_is_branch=1` (`req.records[i].valid` is False for every BTB v2 window read), so Fetch's mark (1) `end_of_bb = is_exit and ftq_is_branch` never fires, the head hist row is never released, and `predict_ft` returns the permanent `hist_full` TRUE-backpressure flag — a livelock in BAC's P2 retry. Removing this marker needs F-42 fixed in `btb_v2_cl.py`/`bpred_unit_v2_cl.py`, NOT an assertion change.")
     def test_rv64ui_p_add_passes_on_v2(self):
         from o3.frontend_cl import FrontendV2
 
@@ -202,11 +202,10 @@ class TestElfOnV2Core:
         # Guard against a vacuous pass on the v1 frontend: this test is the
         # FIRST ELF ever run on the v2 frontend, so a green result that came
         # from `FrontendCL` would be a false milestone.
-        assert _frontend_is_v2(), (
-            "rv64ui-p-add passed, but `O3CoreCL` is not built on `FrontendV2`"
-        )
+        assert (
+            _frontend_is_v2()
+        ), "rv64ui-p-add passed, but `O3CoreCL` is not built on `FrontendV2`"
 
-    @pytest.mark.xfail(strict=True, reason="L9b ACCEPTANCE SCAFFOLD — the v2 core schedules now (F-41 fixed: `FrontendV2` no longer carries the `M(decode_bpu_correction_sink) < M(backward_ctrl)` edge, so the same-cycle loop `M(sink) < M(backward_ctrl) < U(decode.up_dispatch) < M(decode_bpu_correction) = M(sink)` has no leg 2 -- the sink itself stays, and `bac_backward_ctrl` is now an alias of the merging `backward_ctrl` CalleeIfcCL), but `rv64ui-p-add` STALLS at 384 commits: see F-42 in docs/status.md and docs/reviews/review_2026-09-19-adr47-v2-bac-bpu-specs.md. ROOT CAUSE: `BPredUnitV2CL` never sets `ftq_is_branch=1` (`req.records[i].valid` is False for every BTB v2 window read), so Fetch's mark (1) `end_of_bb = is_exit and ftq_is_branch` never fires, the head hist row is never released, and `predict_ft` returns the permanent `hist_full` TRUE-backpressure flag — a livelock in BAC's P2 retry. Removing this marker needs F-42 fixed in `btb_v2_cl.py`/`bpred_unit_v2_cl.py`, NOT an assertion change.")
     def test_v2_core_commits_instructions_and_retires_stores(self):
         """Downstream sanity: the ELF's work actually reached Commit.
 
@@ -254,7 +253,7 @@ class TestElfOnV2Core:
 # ---------------------------------------------------------------------------
 
 
-_SWEEP_SCENARIO = r'''
+_SWEEP_SCENARIO = r"""
 import os, sys
 sys.path.insert(0, {tb_dir!r})
 import conftest  # noqa: F401  (real pymtl3 + `o3` shadow package)
@@ -295,7 +294,7 @@ print("RESULT", "halted=%d" % int(dut.halted),
       "cycles=%d" % cycles,
       "predicted_ft=%d" % getattr(fe.bac.bpu, "_state_predicted_ft", -1),
       "alloc=%d" % getattr(fe.bac.bpu, "_state_alloc_total", -1))
-'''
+"""
 
 
 class TestNackChainOrdering:
@@ -326,15 +325,14 @@ class TestNackChainOrdering:
             env=env,
             cwd=tb_dir,
         )
-        assert out.returncode == 0, (
-            f"seed {seed}: the v2 core crashed\n{out.stdout}\n{out.stderr}"
-        )
+        assert (
+            out.returncode == 0
+        ), f"seed {seed}: the v2 core crashed\n{out.stdout}\n{out.stderr}"
         line = next(
             ln for ln in out.stdout.splitlines() if ln.startswith("RESULT ")
         )
-        return line[len("RESULT "):].split()
+        return line[len("RESULT ") :].split()
 
-    @pytest.mark.xfail(strict=True, reason="L9b ACCEPTANCE SCAFFOLD — the v2 core schedules now (F-41 fixed: `FrontendV2` no longer carries the `M(decode_bpu_correction_sink) < M(backward_ctrl)` edge, so the same-cycle loop `M(sink) < M(backward_ctrl) < U(decode.up_dispatch) < M(decode_bpu_correction) = M(sink)` has no leg 2 -- the sink itself stays, and `bac_backward_ctrl` is now an alias of the merging `backward_ctrl` CalleeIfcCL), but `rv64ui-p-add` STALLS at 384 commits: see F-42 in docs/status.md and docs/reviews/review_2026-09-19-adr47-v2-bac-bpu-specs.md. ROOT CAUSE: `BPredUnitV2CL` never sets `ftq_is_branch=1` (`req.records[i].valid` is False for every BTB v2 window read), so Fetch's mark (1) `end_of_bb = is_exit and ftq_is_branch` never fires, the head hist row is never released, and `predict_ft` returns the permanent `hist_full` TRUE-backpressure flag — a livelock in BAC's P2 retry. Removing this marker needs F-42 fixed in `btb_v2_cl.py`/`bpred_unit_v2_cl.py`, NOT an assertion change.")
     def test_elf_reaches_exit_on_every_schedule_seed(self):
         results = {seed: self._run(seed) for seed in self.SEEDS}
         bad = {
@@ -347,7 +345,6 @@ class TestNackChainOrdering:
             f"PYMTL3_SCHED_PERM_SEED (obstacle 1's hang returning): {bad}"
         )
 
-    @pytest.mark.xfail(strict=True, reason="L9b ACCEPTANCE SCAFFOLD — the v2 core schedules now (F-41 fixed: `FrontendV2` no longer carries the `M(decode_bpu_correction_sink) < M(backward_ctrl)` edge, so the same-cycle loop `M(sink) < M(backward_ctrl) < U(decode.up_dispatch) < M(decode_bpu_correction) = M(sink)` has no leg 2 -- the sink itself stays, and `bac_backward_ctrl` is now an alias of the merging `backward_ctrl` CalleeIfcCL), but `rv64ui-p-add` STALLS at 384 commits: see F-42 in docs/status.md and docs/reviews/review_2026-09-19-adr47-v2-bac-bpu-specs.md. ROOT CAUSE: `BPredUnitV2CL` never sets `ftq_is_branch=1` (`req.records[i].valid` is False for every BTB v2 window read), so Fetch's mark (1) `end_of_bb = is_exit and ftq_is_branch` never fires, the head hist row is never released, and `predict_ft` returns the permanent `hist_full` TRUE-backpressure flag — a livelock in BAC's P2 retry. Removing this marker needs F-42 fixed in `btb_v2_cl.py`/`bpred_unit_v2_cl.py`, NOT an assertion change.")
     def test_no_seed_stalls_the_frontend(self):
         """Exactly the failure signature the old comment describes: the BPU
         update-walk FSM stalls the frontend forever.  A stalled run shows a
@@ -360,7 +357,6 @@ class TestNackChainOrdering:
                 f"update-walk FSM never drained.  Fields: {fields}"
             )
 
-    @pytest.mark.xfail(strict=True, reason="L9b ACCEPTANCE SCAFFOLD — the v2 core schedules now (F-41 fixed: `FrontendV2` no longer carries the `M(decode_bpu_correction_sink) < M(backward_ctrl)` edge, so the same-cycle loop `M(sink) < M(backward_ctrl) < U(decode.up_dispatch) < M(decode_bpu_correction) = M(sink)` has no leg 2 -- the sink itself stays, and `bac_backward_ctrl` is now an alias of the merging `backward_ctrl` CalleeIfcCL), but `rv64ui-p-add` STALLS at 384 commits: see F-42 in docs/status.md and docs/reviews/review_2026-09-19-adr47-v2-bac-bpu-specs.md. ROOT CAUSE: `BPredUnitV2CL` never sets `ftq_is_branch=1` (`req.records[i].valid` is False for every BTB v2 window read), so Fetch's mark (1) `end_of_bb = is_exit and ftq_is_branch` never fires, the head hist row is never released, and `predict_ft` returns the permanent `hist_full` TRUE-backpressure flag — a livelock in BAC's P2 retry. Removing this marker needs F-42 fixed in `btb_v2_cl.py`/`bpred_unit_v2_cl.py`, NOT an assertion change.")
     def test_the_sweep_actually_executed_the_frontend(self):
         """Self-check: a sweep whose runs never predicted a fetch target would
         compare nothing.  `rv64ui-p-add` must have formed FTs."""

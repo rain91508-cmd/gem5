@@ -4,11 +4,13 @@ Spec reference:
   docs/block_spec_cl/FTQ_Fetch_Decode_CL_v2_Delta_Spec.md
     §3.1  early mispredict detection — rule unchanged in substance;
           a predicted-NOT-taken leading member is a FIRST-CLASS state,
-          not a control miss; a leading member whose actual direction is
-          taken is caught by Case 2 (target mismatch)
+          not a control miss; a leading member predicted NOT taken whose
+          actual direction is taken is NOT caught here — Case 2 is gated
+          on `isUncondControl ∨ pred_taken`, and Decode has no direction
+          knowledge for a conditional (delta §3.1).  That is resolve-time.
     §3.2  `dec_bpu_*` correction payload — `k_cnt` deleted
-    §3.3  Case 3 / BTB-miss unchanged (no decode-time row, no
-          `dec_bpu_btb_miss` producer from a member)
+    §3.3  Case 3 / BTB-miss unchanged (no decode-time row; the
+          `dec_bpu_btb_miss` field itself is now DELETED)
 
 The landed Decode already satisfies §3.1's substance: Fetch keeps the
 FT-level `pred_taken` exit-scoped (delta §2.1), so an interior member
@@ -19,14 +21,12 @@ attach ever leaked the prediction onto an interior member.
 """
 
 import pytest
-
 from o3.decode_cl import DecodeStatus
 from o3.interfaces.fetch_decode_ifc import DynInstFetchDecode
 
 # conftest.py sets up real pymtl3 before any o3 imports
 from .conftest import make_decode
 from .test_decode_cl import make_fetch_req
-
 
 # ======================================================================
 # Instruction encodings (pyisa-verified)
@@ -39,9 +39,17 @@ C_BEQZ_TAKEN = 0xC081  # C.BEQZ x8, +0 — direct conditional, actual target = p
 
 
 def make_member_inst(
-    seqnum=1, tid=0, pc=0x1000, pred_pc=None, pred_taken=False,
-    size=4, opcode=BEQ, ftq_is_branch=False, bb_idx=7,
-    is_member=True, slot=2,
+    seqnum=1,
+    tid=0,
+    pc=0x1000,
+    pred_pc=None,
+    pred_taken=False,
+    size=4,
+    opcode=BEQ,
+    ftq_is_branch=False,
+    bb_idx=7,
+    is_member=True,
+    slot=2,
 ):
     """A combined-FT member instruction as Fetch attaches it (delta §2.1).
 
@@ -99,8 +107,11 @@ class TestPredictedNotTakenLeadingMember:
         # A leading (interior) direct conditional member: is_member=1,
         # pred_taken=0, pred_pc is its own fallthrough (delta §2.1).
         inst = make_member_inst(
-            pc=0x1000, pred_pc=0x1004, pred_taken=False,
-            opcode=BEQ, bb_idx=7,
+            pc=0x1000,
+            pred_pc=0x1004,
+            pred_taken=False,
+            opcode=BEQ,
+            bb_idx=7,
         )
         drive(dut, [inst])
         assert dut.get_status(0) != DecodeStatus.Squashing, (
@@ -118,26 +129,32 @@ class TestPredictedNotTakenLeadingMember:
         """
         dut = make_decode()
         inst = make_member_inst(
-            pc=0x1008, pred_pc=0x100C, pred_taken=False,
-            opcode=BEQ, bb_idx=55,
+            pc=0x1008,
+            pred_pc=0x100C,
+            pred_taken=False,
+            opcode=BEQ,
+            bb_idx=55,
         )
         drive(dut, [inst])
         assert dut.get_status(0) != DecodeStatus.Squashing
         squash_req = dut._next_caller_decode_squash_to_fetch_req
-        assert squash_req is None or squash_req.dec_squash_valid is False, (
-            "no decode squash may be driven for a predicted-NT member"
-        )
+        assert (
+            squash_req is None or squash_req.dec_squash_valid is False
+        ), "no decode squash may be driven for a predicted-NT member"
 
     def test_predicted_nt_member_still_reaches_rename(self):
         """It is an ordinary instruction: decoded and pushed to DR."""
         dut = make_decode()
         inst = make_member_inst(
-            pc=0x1000, pred_pc=0x1004, pred_taken=False, )
+            pc=0x1000,
+            pred_pc=0x1004,
+            pred_taken=False,
+        )
         drive(dut, [inst])
         dut.sim_tick()  # commit the DR push
-        assert dut.get_dr_count(0) == 1, (
-            "a predicted-NT leading member flows through Decode normally"
-        )
+        assert (
+            dut.get_dr_count(0) == 1
+        ), "a predicted-NT leading member flows through Decode normally"
 
 
 # ======================================================================
@@ -177,7 +194,10 @@ class TestLeadingMemberTakenDetectedByCase2:
         """
         dut = make_decode()
         inst = make_member_inst(
-            pc=0x1000, pred_pc=0x1004, pred_taken=False, opcode=BEQ,
+            pc=0x1000,
+            pred_pc=0x1004,
+            pred_taken=False,
+            opcode=BEQ,
             # NOT the FT exit — an interior member
         )
         branch_flags = dut._populate_d_fields(inst, BEQ)
@@ -187,7 +207,13 @@ class TestLeadingMemberTakenDetectedByCase2:
         squash_req = dut._pre_squash_req
         bpu_req = dut._pre_bpu_req
         mispredict = dut._check_early_mispredict(
-            inst, branch_flags, BEQ, 0, squash_req, bpu_req, False,
+            inst,
+            branch_flags,
+            BEQ,
+            0,
+            squash_req,
+            bpu_req,
+            False,
         )
         assert mispredict is False, (
             "Case 2's landed gate is `isDirectControl and (isUncondControl "
@@ -209,14 +235,23 @@ class TestLeadingMemberTakenDetectedByCase2:
         """
         dut = make_decode()
         inst = make_member_inst(
-            pc=0x1000, pred_pc=0x1004, pred_taken=False, opcode=JAL,
+            pc=0x1000,
+            pred_pc=0x1004,
+            pred_taken=False,
+            opcode=JAL,
             # an interior member, NOT the FT exit
         )
         branch_flags = dut._populate_d_fields(inst, JAL)
         squash_req = dut._pre_squash_req
         bpu_req = dut._pre_bpu_req
         mispredict = dut._check_early_mispredict(
-            inst, branch_flags, JAL, 0, squash_req, bpu_req, False,
+            inst,
+            branch_flags,
+            JAL,
+            0,
+            squash_req,
+            bpu_req,
+            False,
         )
         assert mispredict is True, (
             "an unconditional member always resolves taken; a mismatch with "
@@ -232,8 +267,11 @@ class TestLeadingMemberTakenDetectedByCase2:
         dut = make_decode()
         # A non-control interior member can never be a Case-2 candidate.
         inst = make_member_inst(
-            pc=0x1000, pred_pc=0x1004, pred_taken=False, opcode=ADDI,
-            )
+            pc=0x1000,
+            pred_pc=0x1004,
+            pred_taken=False,
+            opcode=ADDI,
+        )
         drive(dut, [inst])
         assert dut.get_status(0) != DecodeStatus.Squashing
 
@@ -244,34 +282,52 @@ class TestLeadingMemberTakenDetectedByCase2:
 
 
 class TestMemberBtbMissStaysDead:
-    """Delta §3.3: no Case-3, no decode-time row, no `dec_bpu_btb_miss`
-    producer.  A conditional that the FTQ did not flag flows through as a
-    normal instruction."""
+    """Delta §3.3: no Case-3, no decode-time row, and no
+    `dec_bpu_btb_miss` field at all.  A conditional that the FTQ did not flag
+    flows through as a normal instruction."""
 
-    def test_btb_missed_conditional_member_produces_no_btb_miss_correction(self):
+    def test_btb_missed_conditional_member_produces_no_btb_miss_correction(
+        self,
+    ):
         dut = make_decode()
         # A direct conditional with ftq_is_branch=False (the FTQ did not
         # flag it) and no prediction: the BTB-miss shape.
         inst = make_member_inst(
-            pc=0x1000, pred_pc=0x1004, pred_taken=False, opcode=BEQ,
-            ftq_is_branch=False, is_member=False,
+            pc=0x1000,
+            pred_pc=0x1004,
+            pred_taken=False,
+            opcode=BEQ,
+            ftq_is_branch=False,
+            is_member=False,
         )
         drive(dut, [inst])
         assert dut.get_status(0) != DecodeStatus.Squashing, (
             "Case 3 is deferred to resolve: a BTB-missed conditional must "
             "not squash at Decode (delta §3.3)"
         )
+        from dataclasses import fields
+
+        from o3.decode_cl import DecodeBPUCorrectionReq
+
         bpu_req = dut._next_caller_decode_bpu_correction_req
-        assert bpu_req is None or bpu_req.dec_bpu_btb_miss is False, (
-            "no decode-time `dec_bpu_btb_miss` producer exists (ADR-0015)"
+        names = {f.name for f in fields(DecodeBPUCorrectionReq)}
+        assert "dec_bpu_btb_miss" not in names, (
+            "`dec_bpu_btb_miss` is DELETED from the correction payload, not "
+            "merely unproduced (ADR-0015; BAC v2 §1.5)"
         )
+        assert (
+            bpu_req is None or not bpu_req.dec_bpu_squash
+        ), "a BTB-missed conditional issues no decode squash at all"
 
     def test_member_carries_its_slot_and_bitmap_identity_to_decode(self):
         """The attach facts survive the Fetch→Decode boundary (delta §2.1),
         so a downstream consumer can re-derive membership without `k_cnt`."""
         dut = make_decode()
         inst = make_member_inst(
-            pc=0x1008, pred_pc=0x100C, pred_taken=False, slot=4,
+            pc=0x1008,
+            pred_pc=0x100C,
+            pred_taken=False,
+            slot=4,
         )
         drive(dut, [inst])
         dut.sim_tick()  # commit the DR push
@@ -316,7 +372,10 @@ class TestCorrectionPayloadHasNoKcnt:
     def test_case1_correction_payload_has_no_k_cnt(self):
         dut = make_decode()
         inst = make_member_inst(
-            pc=0x1000, pred_pc=0x1004, pred_taken=True, opcode=ADDI,
+            pc=0x1000,
+            pred_pc=0x1004,
+            pred_taken=True,
+            opcode=ADDI,
             ftq_is_branch=True,
         )
         drive(dut, [inst])
@@ -324,6 +383,6 @@ class TestCorrectionPayloadHasNoKcnt:
         assert bpu_req is not None
         assert bpu_req.dec_bpu_squash is True
         assert not hasattr(bpu_req, "dec_bpu_k_cnt")
-        assert bpu_req.dec_bpu_bb_idx == 7, (
-            "dec_bpu_bb_idx is still set from fd_inst_bb_idx (delta §3.2)"
-        )
+        assert (
+            bpu_req.dec_bpu_bb_idx == 7
+        ), "dec_bpu_bb_idx is still set from fd_inst_bb_idx (delta §3.2)"

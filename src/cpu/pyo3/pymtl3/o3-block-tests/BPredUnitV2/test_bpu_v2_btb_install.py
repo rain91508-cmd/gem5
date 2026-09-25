@@ -21,7 +21,11 @@ test in this file is that measurement turned into an assertion.
     `PYO3_INSTALL_ON_FIRST_TAKEN` knob are REMOVED, because admission is a
     one-time decision and post-admission training happens on every resolve;
   * a Return or an Indirect consumes NO target slot (A-4); DirectCond /
-    DirectUncond / CallDirect do.
+    DirectUncond / CallDirect do;
+  * EMISSION is filtered for DirectCond only (§3.5 condition 5b, 2026-09-25):
+    a direct conditional already resident in its predict-time FT — DERIVED
+    from the row's `ft_wbase` + `ft_bitmap` — sends no install request, to
+    spare the BTB's few write ports.  See `TestDirectCondResidencyFilter`.
 
 TDD: every test here was watched FAIL first (RED), for the reason quoted in
 each test, before the production code satisfying it existed.
@@ -33,15 +37,15 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 
 import pytest  # noqa: E402
-
-from o3.interfaces.types import BranchType  # noqa: E402
 from o3.interfaces.bpu_btb_ifc_v2 import BTBWindowReq  # noqa: E402
+from o3.interfaces.types import BranchType  # noqa: E402
 from test_bpred_unit_v2_cl import (  # noqa: E402
     counters_at,
     last2byte_key,
     make_bpu_v2,
     mk_rec,
     predict,
+    row_of,
     set_counter,
 )
 
@@ -65,8 +69,13 @@ def slot_target_of(dut, wbase, offset):
     for r in probe_btb_window(dut, wbase):
         if int(r.offset) == offset:
             set_idx = dut.btb._index(wbase)
-            return int(dut.btb._state_targets[set_idx * dut.btb._cfg_pool + int(r.slot)].target)
+            return int(
+                dut.btb._state_targets[
+                    set_idx * dut.btb._cfg_pool + int(r.slot)
+                ].target
+            )
     raise AssertionError(f"no record at offset {offset} in window {wbase:#x}")
+
 
 #: §1.4: squash type is 1 bit — 0 bulk, 1 corrective.
 SQUASH_TYPE_CORRECTIVE = 1
@@ -80,9 +89,18 @@ WBASE = 0x1000
 # ---------------------------------------------------------------------------
 
 
-def install_req(dut, pc, target, br_type=BranchType.DirectCond, inst_size=1,
-                is_call=False, is_return=False, is_indirect=False,
-                is_uncond=False, tid=0):
+def install_req(
+    dut,
+    pc,
+    target,
+    br_type=BranchType.DirectCond,
+    inst_size=1,
+    is_call=False,
+    is_return=False,
+    is_indirect=False,
+    is_uncond=False,
+    tid=0,
+):
     """Build the `BTBUpdateReqV2` the BPU would emit for this branch.
 
     Mirrors v1's three install sites (`bpred_unit_cl.py:1925-1943` etc.):
@@ -110,8 +128,18 @@ def install_req(dut, pc, target, br_type=BranchType.DirectCond, inst_size=1,
     )
 
 
-def correct(dut, bb_idx, pc, target, taken, br_type=BranchType.DirectCond,
-            inst_size=1, is_call=False, is_uncond=False, tid=0):
+def correct(
+    dut,
+    bb_idx,
+    pc,
+    target,
+    taken,
+    br_type=BranchType.DirectCond,
+    inst_size=1,
+    is_call=False,
+    is_uncond=False,
+    tid=0,
+):
     """One corrective `squash_req` exactly as BAC v2 issues it (§1.4)."""
     from o3.interfaces.bpu_squash_ifc import BPUSquashReq
 
@@ -140,14 +168,22 @@ def correct(dut, bb_idx, pc, target, taken, br_type=BranchType.DirectCond,
     return resp
 
 
-def one_member_bb(dut, pc=0x1000, target=0x9000):
+def one_member_bb(dut, pc=0x1000, target=0x9000, rec_offset=0):
     """Allocate a BB row through a real `predict_ft` and return its response.
 
-    A ONE-record FT whose single record is a conditional: the row is
-    allocated, the record is the terminal, and the row is the corrective's
-    anchor (BAC passes `BPU.cur_bb_idx`, R14).
+    A ONE-record FT whose single record is a conditional at window slot
+    `rec_offset`: the row is allocated and the record is the terminal.  The
+    corrective's anchor is that row (`bpu_squash_bb_idx`), which BAC sources
+    from the causing instruction's own row — never `BPU.cur_bb_idx` (§1.4
+    anchor law, 2026-09-25).
+
+    `rec_offset` exists because §3.5 condition 5b filters a DirectCond install
+    on that branch's BTB RESIDENCY in this FT: a corrective naming the member's
+    own PC is a re-install of a resident record and must be SUPPRESSED, so the
+    install tests put the member elsewhere (slot 8 = PC + 0x10) and correct at
+    a PC the row's bitmap does not mark.
     """
-    resp = predict(dut, pc, [mk_rec(0, target=target)])
+    resp = predict(dut, pc, [mk_rec(rec_offset, target=target)])
     dut.sim_tick()
     dut.sim_tick()
     return resp
@@ -171,7 +207,7 @@ class TestL5BtbInstall:
         returns `count == 0` — `assert 0 == 1`.
         """
         b = make_bpu_v2()
-        r = one_member_bb(b)
+        r = one_member_bb(b, rec_offset=8)
         correct(b, r.bb_idx, 0x1000, 0x9000, True)
 
         recs = probe_btb_window(b, WBASE)
@@ -184,9 +220,9 @@ class TestL5BtbInstall:
             "the installed record's resolved target is not the corrective's "
             "`bpu_squash_target`"
         )
-        assert int(recs[0].br_type) == int(BranchType.DirectCond), (
-            "`br_type` must be the landed BranchType enum (§1.6.2 F-26r)"
-        )
+        assert int(recs[0].br_type) == int(
+            BranchType.DirectCond
+        ), "`br_type` must be the landed BranchType enum (§1.6.2 F-26r)"
 
     def test_the_installed_record_lands_in_the_branchs_own_window(self):
         """§3.6 indexing: the record must be readable at the window its PC
@@ -197,23 +233,101 @@ class TestL5BtbInstall:
         correct(b, r.bb_idx, 0x1044, 0xB000, True)
 
         assert len(probe_btb_window(b, 0x1040)) == 1
-        assert probe_btb_window(b, 0x1000) == [], (
-            "the install landed in the wrong window (0x1000 instead of 0x1040)"
-        )
+        assert (
+            probe_btb_window(b, 0x1000) == []
+        ), "the install landed in the wrong window (0x1000 instead of 0x1040)"
         assert slot_target_of(b, 0x1040, 2) == 0xB000
 
     def test_the_installed_inst_size_uses_the_one_bit_convention(self):
         """§1.2: `inst_size` is 1 bit, 0 = 2B / 1 = 4B, ONE convention
         everywhere.  A 4-byte branch installs with 1; a 2-byte with 0."""
         b = make_bpu_v2()
-        r = one_member_bb(b)
+        r = one_member_bb(b, rec_offset=8)
         correct(b, r.bb_idx, 0x1000, 0x9000, True, inst_size=1)
         assert probe_btb_window(b, WBASE)[0].inst_size == 1
 
         b2 = make_bpu_v2()
-        r2 = one_member_bb(b2)
+        r2 = one_member_bb(b2, rec_offset=8)
         correct(b2, r2.bb_idx, 0x1000, 0x9000, True, inst_size=0)
         assert probe_btb_window(b2, WBASE)[0].inst_size == 0
+
+
+# ---------------------------------------------------------------------------
+# §3.5 condition 5b — the DirectCond residency filter
+# ---------------------------------------------------------------------------
+
+
+class TestDirectCondResidencyFilter:
+    """§3.5 condition 5b (ruled 2026-09-25): a DIRECT CONDITIONAL that was
+    already a BTB-resident member of its own predict-time FT emits NO install
+    request.  The motive is the BTB's few write ports; the predicate is
+    DERIVED from the row (`ft_wbase` + `ft_bitmap`), never signalled (§1.3
+    F-3).  Every other class is in the ending FT by construction and always
+    installs.
+
+    The accepted consequence — recorded in §3.5 as (b), not hidden here — is
+    that a resident record holding a WRONG target can no longer be repaired by
+    an install, because every target-repair case is resident by construction
+    (the taken terminal's offset is in the bitmap).
+    """
+
+    def test_a_resident_directcond_installs_nothing(self):
+        b = make_bpu_v2()
+        r = one_member_bb(b)  # the member IS pc 0x1000
+        assert b.btb_resident(row_of(b, r.bb_idx), 0x1000) is True
+        correct(b, r.bb_idx, 0x1000, 0x9000, True)
+        assert probe_btb_window(b, WBASE) == [], (
+            "condition 5b: a resident DirectCond must emit no install request "
+            f"(got {len(probe_btb_window(b, WBASE))} record(s))"
+        )
+
+    def test_a_nonresident_directcond_installs(self):
+        b = make_bpu_v2()
+        r = one_member_bb(b, rec_offset=8)  # member at 0x1010, not 0x1000
+        assert b.btb_resident(row_of(b, r.bb_idx), 0x1000) is False
+        correct(b, r.bb_idx, 0x1000, 0x9000, True)
+        assert len(probe_btb_window(b, WBASE)) == 1, (
+            "a BTB-missed DirectCond must still install — that is the whole "
+            "point of the record"
+        )
+
+    def test_the_window_test_precedes_the_bitmap_test(self):
+        """The out-of-window guard is not cosmetic.  This PC sits at slot 0 of
+        the NEXT window, where the row's bitmap bit 0 IS set — reading the bit
+        without the `ft_wbase` compare (what `_member_ft_off` would do: it
+        clamps an out-of-window PC to offset 0) would call the branch resident
+        and silently drop the install."""
+        b = make_bpu_v2()
+        r = one_member_bb(b)  # row's window is WBASE; bit 0 set
+        other = WBASE + 0x20
+        assert (
+            b.btb_resident(row_of(b, r.bb_idx), other) is False
+        ), "a PC in another window is never resident in this row's ending FT"
+        correct(b, r.bb_idx, other, 0xC000, True)
+        assert (
+            len(probe_btb_window(b, other)) == 1
+        ), "a misaligned PC is a BTB miss by construction and must install"
+        assert probe_btb_window(b, WBASE) == []
+
+    def test_a_non_directcond_class_ignores_the_filter(self):
+        """Scope check: the filter names DirectCond and nothing else.  A taken
+        DirectUncond that IS resident still installs, because the install is
+        the only writer of the record's target."""
+        b = make_bpu_v2()
+        r = one_member_bb(b)
+        assert b.btb_resident(row_of(b, r.bb_idx), 0x1000) is True
+        correct(
+            b,
+            r.bb_idx,
+            0x1000,
+            0x9000,
+            True,
+            br_type=BranchType.DirectUncond,
+            is_uncond=True,
+        )
+        assert (
+            len(probe_btb_window(b, WBASE)) == 1
+        ), "condition 5b is scoped to DirectCond; this class always installs"
 
 
 # ---------------------------------------------------------------------------
@@ -250,11 +364,18 @@ class TestInstallGateObservedTaken:
         """
         b = make_bpu_v2()
         r = one_member_bb(b)
-        correct(b, r.bb_idx, 0x1000, 0x9000, True,
-                br_type=BranchType.DirectUncond, is_uncond=True)
-        assert len(probe_btb_window(b, WBASE)) == 1, (
-            "an unconditional branch must install (class-only admission)"
+        correct(
+            b,
+            r.bb_idx,
+            0x1000,
+            0x9000,
+            True,
+            br_type=BranchType.DirectUncond,
+            is_uncond=True,
         )
+        assert (
+            len(probe_btb_window(b, WBASE)) == 1
+        ), "an unconditional branch must install (class-only admission)"
 
 
 # §3.5 / A-4 — the non-conditional classes bypass the gate; slot consumption
@@ -291,8 +412,14 @@ class TestInstallClassesAndSlots:
         b = make_bpu_v2()
         r = one_member_bb(b)
         correct(
-            b, r.bb_idx, 0x1000, 0x9000, True, br_type=br_type,
-            is_call=is_call, is_uncond=is_uncond,
+            b,
+            r.bb_idx,
+            0x1000,
+            0x9000,
+            True,
+            br_type=br_type,
+            is_call=is_call,
+            is_uncond=is_uncond,
         )
         recs = probe_btb_window(b, WBASE)
         assert len(recs) == 1, (
@@ -304,19 +431,28 @@ class TestInstallClassesAndSlots:
             f"BranchType enum, §1.6.2 F-26r)"
         )
 
-    def test_a_direct_uncond_consumes_a_target_slot_and_stores_its_target(self):
+    def test_a_direct_uncond_consumes_a_target_slot_and_stores_its_target(
+        self,
+    ):
         """A-4: `DirectUncond` is a slot consumer, so the record's `is_valid`
         is set and its `slot` is a REAL pool index whose address is the
         corrective's target."""
         b = make_bpu_v2()
         r = one_member_bb(b)
-        correct(b, r.bb_idx, 0x1000, 0x9000, True,
-                br_type=BranchType.DirectUncond, is_uncond=True)
+        correct(
+            b,
+            r.bb_idx,
+            0x1000,
+            0x9000,
+            True,
+            br_type=BranchType.DirectUncond,
+            is_uncond=True,
+        )
         recs = probe_btb_window(b, WBASE)
         assert len(recs) == 1
-        assert recs[0].is_valid is True, (
-            "a DirectUncond must claim a per-set target slot (A-4)"
-        )
+        assert (
+            recs[0].is_valid is True
+        ), "a DirectUncond must claim a per-set target slot (A-4)"
         assert int(recs[0].slot) > 0, "pool index 0 is the reserved NULL slot"
         assert slot_target_of(b, WBASE, 0) == 0x9000
 
@@ -329,37 +465,50 @@ class TestInstallClassesAndSlots:
         claim a slot and read back 0x9000."""
         b = make_bpu_v2()
         r = one_member_bb(b)
-        correct(b, r.bb_idx, 0x1000, 0x9000, True,
-                br_type=BranchType.Return)
+        correct(b, r.bb_idx, 0x1000, 0x9000, True, br_type=BranchType.Return)
         recs = probe_btb_window(b, WBASE)
         assert len(recs) == 1, "a Return still INSTALLS (metadata-only)"
-        assert recs[0].is_valid is False, (
-            "a Return must NOT claim a per-set target slot (A-4)"
-        )
+        assert (
+            recs[0].is_valid is False
+        ), "a Return must NOT claim a per-set target slot (A-4)"
         assert int(recs[0].slot) == 0, "slot 0 is the reserved NULL slot"
-        assert slot_target_of(b, WBASE, 0) == 0, (
-            "a Return's target is not stored in the pool"
-        )
+        assert (
+            slot_target_of(b, WBASE, 0) == 0
+        ), "a Return's target is not stored in the pool"
 
     def test_an_indirect_consumes_no_target_slot(self):
         """A-4: ALL indirects (including indirect calls) ride metadata only."""
         b = make_bpu_v2()
         r = one_member_bb(b)
-        correct(b, r.bb_idx, 0x1000, 0x9000, True,
-                br_type=BranchType.CallIndirect, is_call=True)
+        correct(
+            b,
+            r.bb_idx,
+            0x1000,
+            0x9000,
+            True,
+            br_type=BranchType.CallIndirect,
+            is_call=True,
+        )
         recs = probe_btb_window(b, WBASE)
         assert len(recs) == 1
-        assert recs[0].is_valid is False, (
-            "an indirect call must NOT claim a target slot (A-4)"
-        )
+        assert (
+            recs[0].is_valid is False
+        ), "an indirect call must NOT claim a target slot (A-4)"
 
     def test_a_direct_call_consumes_a_target_slot(self):
         """A-4: `CallDirect` IS a slot consumer (its callee target is a direct
         immediate) even though `is_call` is set."""
         b = make_bpu_v2()
         r = one_member_bb(b)
-        correct(b, r.bb_idx, 0x1000, 0x9000, True,
-                br_type=BranchType.CallDirect, is_call=True)
+        correct(
+            b,
+            r.bb_idx,
+            0x1000,
+            0x9000,
+            True,
+            br_type=BranchType.CallDirect,
+            is_call=True,
+        )
         recs = probe_btb_window(b, WBASE)
         assert len(recs) == 1
         assert recs[0].is_valid is True
@@ -385,7 +534,7 @@ class TestInstallPathGating:
         from o3.interfaces.bpu_update_ifc import BPUUpdateReq
 
         b = make_bpu_v2()
-        r = one_member_bb(b)
+        r = one_member_bb(b, rec_offset=8)
         correct(b, r.bb_idx, 0x1000, 0x9000, True)
         assert len(probe_btb_window(b, WBASE)) == 1
 
@@ -417,7 +566,9 @@ class TestInstallPathGating:
         (type 2, deleted in BAC v2) are training paths."""
         b = make_bpu_v2()
         r = one_member_bb(b)
-        correct(b, r.bb_idx, 0x1000, 0x9000, True, br_type=BranchType.DirectCond)
+        correct(
+            b, r.bb_idx, 0x1000, 0x9000, True, br_type=BranchType.DirectCond
+        )
         before = len(probe_btb_window(b, WBASE))
 
         from o3.interfaces.bpu_squash_ifc import BPUSquashReq
@@ -436,9 +587,9 @@ class TestInstallPathGating:
         b.sim_tick()
         b.sim_tick()
         b.sim_tick()
-        assert len(probe_btb_window(b, WBASE)) == before, (
-            "a bulk squash installed a record (it carries no branch payload)"
-        )
+        assert (
+            len(probe_btb_window(b, WBASE)) == before
+        ), "a bulk squash installed a record (it carries no branch payload)"
 
 
 # ---------------------------------------------------------------------------
@@ -449,7 +600,8 @@ class TestInstallPathGating:
 class TestInstallPortDiscipline:
     """§3.5: "Installs flow through `btb_update_req` <=8/cycle".  The port's
     `rdy()` is the BTB's pending-slot availability, so an install issued while
-    `rdy()` is False would be SILENTLY DROPPED by the BTB's `_buffer_update`."""
+    `rdy()` is False would be SILENTLY DROPPED by the BTB's `_buffer_update`.
+    """
 
     def test_the_install_is_issued_through_the_update_port(self):
         """ONE corrective issues AT MOST one install, and it checks `rdy()`.
@@ -458,7 +610,7 @@ class TestInstallPortDiscipline:
         installed by it, which proves the BPU consults the port rather than
         reaching around it into the BTB's storage."""
         b = make_bpu_v2()
-        r = one_member_bb(b)
+        r = one_member_bb(b, rec_offset=8)
 
         # The port must be idle before the corrective (nothing pending).
         assert b.btb_update_req.rdy() is True

@@ -30,15 +30,14 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 
 from conftest import tick
-from pymtl3 import DefaultPassGroup
-
-from o3.interfaces.types import BranchType
 from o3.btb_v2_cl import BTBv2CL
 from o3.interfaces.bpu_btb_ifc_v2 import (
     BTBFlushReq,
     BTBUpdateReqV2,
     BTBWindowReq,
 )
+from o3.interfaces.types import BranchType
+from pymtl3 import DefaultPassGroup
 
 FT_SIZE = 32
 SLOTS = FT_SIZE // 2  # 16: FT_SIZE / minInstSize (§7)
@@ -50,7 +49,11 @@ SLOTS = FT_SIZE // 2  # 16: FT_SIZE / minInstSize (§7)
 
 
 def make_btb(
-    cfg_num_sets=16, cfg_ways=4, cfg_tag_bits=16, cfg_ft_size=FT_SIZE, cfg_num_threads=1
+    cfg_num_sets=16,
+    cfg_ways=4,
+    cfg_tag_bits=16,
+    cfg_ft_size=FT_SIZE,
+    cfg_num_threads=1,
 ):
     """Construct a BTBv2CL DUT with real pymtl3 simulation setup."""
     dut = BTBv2CL(
@@ -75,7 +78,9 @@ def install(
     pc,
     target=0,
     tid=0,
-    br_type=int(BranchType.DirectUncond),  # F-26r: the landed BranchType encoding
+    br_type=int(
+        BranchType.DirectUncond
+    ),  # F-26r: the landed BranchType encoding
     is_call=False,
     is_return=False,
     is_indirect=False,
@@ -112,7 +117,9 @@ def install_many(dut, base, members):
     """
     n = 0
     for off, kwargs in members:
-        assert dut.update_req.rdy(), "install port not ready (<=8/cycle, §1.6.1)"
+        assert (
+            dut.update_req.rdy()
+        ), "install port not ready (<=8/cycle, §1.6.1)"
         install(dut, base + 2 * off, **kwargs)
         n = n + 1
         if n % 8 == 0:
@@ -310,7 +317,12 @@ def test_records_of_one_set_read_their_targets_from_the_shared_pool():
     resp = read(btb, base)
     assert resp.count == 4
     # Every record resolved to its own address out of the one pool...
-    assert sorted(r.target for r in resp.records) == [0xA000, 0xA001, 0xA002, 0xA003]
+    assert sorted(r.target for r in resp.records) == [
+        0xA000,
+        0xA001,
+        0xA002,
+        0xA003,
+    ]
     # ...and each of them holds a distinct slot in the 16-deep pool.
     slots = sorted(r.slot for r in resp.records)
     assert len(set(slots)) == 4
@@ -334,6 +346,54 @@ def test_a_later_install_overwrites_the_pool_slot_it_reuses():
 
 
 # ---------------------------------------------------------------------------
+# L1.6b — corrective re-install at a slot-holding cell is IN PLACE (TDD for
+# plan-set 2026-09-24 GRILL CONSENSUS item 4 / P3 `rv64uziccid-p-ziccid`).
+# ---------------------------------------------------------------------------
+
+
+def test_same_address_slot_consuming_reinstall_reuses_its_slot():
+    """ADR-0047 §6/§8: a corrective update of a slot-holding record must NOT
+    claim a second per-set pool slot.
+
+    `_group_need`/`_holds_slot` already count an already-slotted cell as
+    needing nothing (§3.6 admission 4), so a full pool plus a same-address
+    re-install is NOT an overrun — it is an in-place target write.  Claiming a
+    fresh slot anyway is what broke the §3.6 `needed <= cfg_slots` bound and
+    raised "target-slot pool exhausted" on `rv64uziccid-p-ziccid`.
+    """
+    btb = make_btb(cfg_num_sets=1)
+    base = 0x7000
+    # Exactly fill the one set's 16-deep pool: one window, 16 slot consumers.
+    install_many(
+        btb,
+        base,
+        [(off, {"target": 0x2000 + 4 * off}) for off in range(SLOTS)],
+    )
+    resp = read(btb, base)
+    assert resp.count == SLOTS
+    slot_before = {int(r.offset): int(r.slot) for r in resp.records}
+    assert len(set(slot_before.values())) == SLOTS  # pool is exactly full
+    assert btb._free_slot_count(0) == 0
+
+    # Same-address, slot-consuming re-install at a FULL pool: must land.
+    install(btb, base + 2 * 5, target=0x9999)
+    settle(btb)
+    after = read(btb, base)
+    assert after.count == SLOTS
+    got = {int(r.offset): (int(r.slot), int(r.target)) for r in after.records}
+    # The re-installed record keeps ITS slot and carries the new target...
+    assert got[5] == (slot_before[5], 0x9999), got[5]
+    # ...and no sibling moved slot (nothing was stolen or double-claimed).
+    for off in range(SLOTS):
+        assert got[off][0] == slot_before[off], (
+            off,
+            got[off],
+            slot_before[off],
+        )
+    assert btb._free_slot_count(0) == 0
+
+
+# ---------------------------------------------------------------------------
 # L1.7 — slot occupancy is recomputed from live records
 # ---------------------------------------------------------------------------
 
@@ -348,7 +408,9 @@ def test_evicting_a_slot_consumer_frees_its_slot():
     """
     btb = make_btb(cfg_num_sets=1, cfg_ways=2)
     a, b = 0x000, 0x020  # one set (num_sets=1), tags 0 and 1
-    install_many(btb, a, [(off, {"target": 0xA000 + off}) for off in range(SLOTS)])
+    install_many(
+        btb, a, [(off, {"target": 0xA000 + off}) for off in range(SLOTS)]
+    )
     assert read(btb, a).count == SLOTS
 
     install(btb, b, target=0xBEEF)
@@ -401,11 +463,15 @@ def test_evict_to_admit_never_hard_fails_a_whole_window_replacement():
     """§3.6 admission 4: `needed <= 16 = S`, so admission never hard-fails."""
     btb = make_btb(cfg_num_sets=1, cfg_ways=2)
     a, c = 0x000, 0x040  # tags 0 and 2, one set
-    install_many(btb, a, [(off, {"target": 0xA000 + off}) for off in range(SLOTS)])
+    install_many(
+        btb, a, [(off, {"target": 0xA000 + off}) for off in range(SLOTS)]
+    )
     assert read(btb, a).count == SLOTS
 
     # A second whole window replaces the first: 16 slots need 16 slots.
-    install_many(btb, c, [(off, {"target": 0xC000 + off}) for off in range(SLOTS)])
+    install_many(
+        btb, c, [(off, {"target": 0xC000 + off}) for off in range(SLOTS)]
+    )
     rc = read(btb, c)
     assert rc.count == SLOTS
     assert sorted(r.target for r in rc.records) == [
@@ -477,7 +543,9 @@ def test_window_read_promotes_the_hit_way_to_mru():
     install(btb, c, target=0xC000)
     settle(btb)
     assert read(btb, c).records[0].target == 0xC000
-    assert read(btb, a).records[0].target == 0xA000  # the just-read window survives
+    assert (
+        read(btb, a).records[0].target == 0xA000
+    )  # the just-read window survives
     assert read(btb, b).count == 0  # B was the LRU and paid for it
 
 
@@ -576,12 +644,32 @@ def test_return_and_indirect_records_consume_no_target_slot():
     install_many(
         btb,
         a,
-        [(off, {"target": 0xFFFF, "br_type": int(BranchType.Return), "is_return": True}) for off in range(SLOTS)],
+        [
+            (
+                off,
+                {
+                    "target": 0xFFFF,
+                    "br_type": int(BranchType.Return),
+                    "is_return": True,
+                },
+            )
+            for off in range(SLOTS)
+        ],
     )
     install_many(
         btb,
         a,
-        [(off, {"target": 0xEEEE, "br_type": int(BranchType.CallIndirect), "is_indirect": True}) for off in range(SLOTS)],
+        [
+            (
+                off,
+                {
+                    "target": 0xEEEE,
+                    "br_type": int(BranchType.CallIndirect),
+                    "is_indirect": True,
+                },
+            )
+            for off in range(SLOTS)
+        ],
     )
     ra = read(btb, a)
     assert ra.count == SLOTS
@@ -589,7 +677,9 @@ def test_return_and_indirect_records_consume_no_target_slot():
     assert all(r.slot == 0 for r in ra.records)
     assert all(r.target == 0 for r in ra.records)
 
-    install_many(btb, b, [(off, {"target": 0xB000 + off}) for off in range(SLOTS)])
+    install_many(
+        btb, b, [(off, {"target": 0xB000 + off}) for off in range(SLOTS)]
+    )
     rb = read(btb, b)
     assert rb.count == SLOTS
     assert sorted(r.target for r in rb.records) == [
@@ -606,8 +696,21 @@ def test_direct_call_records_consume_a_slot_and_return_call_records_do_not():
     """
     btb = make_btb(cfg_num_sets=1, cfg_ways=1)
     base = 0xC000
-    install(btb, base, target=0xD000, br_type=int(BranchType.CallDirect), is_call=True)
-    install(btb, base + 2, target=0xE000, br_type=int(BranchType.CallIndirect), is_call=True, is_indirect=True)
+    install(
+        btb,
+        base,
+        target=0xD000,
+        br_type=int(BranchType.CallDirect),
+        is_call=True,
+    )
+    install(
+        btb,
+        base + 2,
+        target=0xE000,
+        br_type=int(BranchType.CallIndirect),
+        is_call=True,
+        is_indirect=True,
+    )
     settle(btb)
 
     resp = read(btb, base)
@@ -662,12 +765,20 @@ def test_pool_covers_a_real_dense_window_resident_plus_one():
     btb = make_btb(cfg_num_sets=1, cfg_ways=4)
     a, b = 0x000, 0x020  # same set (num_sets=1), different tags
 
-    install_many(btb, a, [(off, {"target": 0xA000 + off}) for off in range(MEASURED_MAX_DENSE)])
+    install_many(
+        btb,
+        a,
+        [(off, {"target": 0xA000 + off}) for off in range(MEASURED_MAX_DENSE)],
+    )
     ra = read(btb, a)
     assert ra.count == MEASURED_MAX_DENSE
 
     # A second window at the same real density must coexist.
-    install_many(btb, b, [(off, {"target": 0xB000 + off}) for off in range(MEASURED_MAX_DENSE)])
+    install_many(
+        btb,
+        b,
+        [(off, {"target": 0xB000 + off}) for off in range(MEASURED_MAX_DENSE)],
+    )
 
     ra2, rb = read(btb, a), read(btb, b)
     assert ra2.count == MEASURED_MAX_DENSE, (
@@ -696,7 +807,9 @@ def test_pool_depth_is_the_documented_null_plus_slots():
     # A slot-consuming record never claims the null slot.
     install_many(btb, 0x000, [(0, {"target": 0xDEAD})])
     r = read(btb, 0x000)
-    assert r.records[0].slot >= 1, "slot 0 is the null slot and is never handed out"
+    assert (
+        r.records[0].slot >= 1
+    ), "slot 0 is the null slot and is never handed out"
     assert r.records[0].target == 0xDEAD
 
 
@@ -712,7 +825,14 @@ def test_pool_exhaustion_across_ways_is_reached_only_past_the_measured_max():
     btb = make_btb(cfg_num_sets=1, cfg_ways=4)
     # 3 dense windows = 48 slot consumers > 16-slot pool.
     for w in range(3):
-        install_many(btb, w * 0x20, [(off, {"target": 0xC000 + w * 0x100 + off}) for off in range(SLOTS)])
+        install_many(
+            btb,
+            w * 0x20,
+            [
+                (off, {"target": 0xC000 + w * 0x100 + off})
+                for off in range(SLOTS)
+            ],
+        )
 
     # Every install succeeded (admission never hard-fails) and every window
     # that survives reads back its OWN targets — never another window's.
@@ -729,3 +849,201 @@ def test_pool_exhaustion_across_ways_is_reached_only_past_the_measured_max():
                 f"{r.records[k].target:#x}"
             )
     assert live >= 1, "at least one window must survive the pool cap"
+
+
+# ---------------------------------------------------------------------------
+# L1.13 — WAY EXCLUSIVITY (TDD for plan-set 2026-09-24 §"RESOLVED (2026-09-25
+# grill) — P4 v-mode ghost record", ruling 1).
+#
+# A way is addressed by its TAG, but the 16 per-offset record cells live at
+# `(set*ways + way)*16` and are therefore shared by EVERY window that ever
+# occupies the way.  Assigning a new window tag without destroying those cells
+# leaves the previous tenant's records readable under the new tag — the "ghost
+# record" that produced `rv64uzba-v-sh{1,2,3}add_uw` / `rv64ui-v-and`.
+# Ruling 1: re-tag ALWAYS destroys the cells and their pool-slot claims in the
+# SAME cycle, whether or not admission needed an eviction for slot pressure.
+# ---------------------------------------------------------------------------
+
+
+def _way_of(btb, pc):
+    """The committed way currently carrying `pc`'s window tag."""
+    return btb._find_way(btb._index(pc), btb._tag(pc))
+
+
+def test_retagging_a_way_without_slot_pressure_hides_the_previous_tenant():
+    """Ruling 1: a way assigned a NEW window tag exposes ONLY the new window's
+    records, even when admission needed no eviction for slot pressure.
+
+    Construction (one set, four ways, 16-slot pool):
+
+      * window A = 0x000 gets two slot-consuming members (2 slots used),
+      * ways 1..3 are filled by 0x020/0x040/0x060 (3 more slots),
+      * pool occupancy is therefore 5 of 16 — the install of window
+        0x080 finds `free >= needed` and evicts NOTHING for pressure, so
+        `_choose_victim_next` falls through to the LRU way, which is A's.
+
+    Before the fix the fall-through path called `_mark_way_live` only: A's two
+    record cells stayed in the way and were read back as if installed for
+    0x080 (count 3, with A's targets 0xA001/0xA002).
+    """
+    btb = make_btb(cfg_num_sets=1, cfg_ways=4)
+    a = 0x000
+    install(btb, a + 2 * 1, target=0xA001)
+    settle(btb)
+    install(btb, a + 2 * 2, target=0xA002)
+    settle(btb)
+    for i, w in enumerate([0x020, 0x040, 0x060]):
+        install(btb, w, target=0xB000 + i)
+        settle(btb)
+
+    # No slot pressure at all: 11 of 16 slots are still free.
+    assert btb._free_slot_count(0) == 11, btb._free_slot_count(0)
+
+    b = 0x080
+    way_a = _way_of(btb, a)
+    install(btb, b, target=0xC000)
+    settle(btb)
+    assert (
+        _way_of(btb, b) == way_a
+    ), "the test must actually land window B on the way window A occupied"
+
+    resp = read(btb, b)
+    assert resp.count == 1, (
+        f"way re-tag leaked the previous tenant's records: read "
+        f"{[(int(r.offset), int(r.target)) for r in resp.records[: resp.count]]}"
+    )
+    assert resp.records[0].offset == 0
+    assert resp.records[0].target == 0xC000
+    # Window A is gone (it lost the way), so it must read empty rather than
+    # resolve to B's tag.
+    assert read(btb, a).count == 0
+    # ...and B owns the way's records: every other window still reads itself.
+    for i, w in enumerate([0x020, 0x040, 0x060]):
+        assert read(btb, w).records[0].target == 0xB000 + i
+
+
+def test_retag_without_pressure_releases_the_destroyed_tenants_slots():
+    """Ruling 1 corollary: destroying the cells IS the slot release (§3.6 —
+    occupancy is recomputed from live records, so there is no second
+    accounting structure to update).
+
+    One set, two ways, a 16-deep pool:
+
+      * window A = 0x000 takes 12 slot consumers  -> 4 slots free,
+      * window B = 0x020 takes 1                  -> 3 slots free, both ways live,
+      * window C = 0x040 needs 3 and 3 are free, so admission evicts NOTHING
+        for pressure and `_choose_victim_next` falls through to the LRU way —
+        A's.
+
+    A's way is therefore re-tagged with zero pressure.  Its 12 cells must be
+    destroyed, returning 12 slots: `free` goes 3 -> 12.  Before the fix C's
+    three members merely overwrote three of A's cells (reusing A's slots via
+    the in-place path) and the other nine stayed readable as C's window.
+    """
+    btb = make_btb(cfg_num_sets=1, cfg_ways=2)
+    a, b, c = 0x000, 0x020, 0x040  # tags 0, 1, 2 — all in set 0
+    install_many(
+        btb, a, [(off, {"target": 0xA000 + off}) for off in range(12)]
+    )
+    install_many(btb, b, [(0, {"target": 0xB000})])
+    assert btb._free_slot_count(0) == 3, btb._free_slot_count(0)
+    assert read(btb, a).count == 12
+    way_a = _way_of(btb, a)
+    assert _way_of(btb, b) != way_a
+
+    install_many(btb, c, [(off, {"target": 0xC000 + off}) for off in range(3)])
+    assert (
+        _way_of(btb, c) == way_a
+    ), "C must land on the LRU (A) way with no pressure"
+
+    # Only C's own three members are visible through C's tag...
+    resp = read(btb, c)
+    assert resp.count == 3, (
+        f"the re-tag exposed A's cells as C's window: "
+        f"{[(int(r.offset), int(r.target)) for r in resp.records[: resp.count]]}"
+    )
+    assert sorted(r.target for r in resp.records) == [0xC000, 0xC001, 0xC002]
+    # ...and A's destroyed cells returned their 12 slots: 16 - 1 (B) - 3 (C).
+    assert btb._free_slot_count(0) == 12, btb._free_slot_count(0)
+    # B is untouched by the rebuild of its sibling way.
+    assert read(btb, b).count == 1
+    assert read(btb, b).records[0].target == 0xB000
+
+
+def test_slot_consuming_record_without_a_slot_claim_fails_the_run():
+    """Ruling 2 (should-never-fire assertion): a record whose class consumes a
+    target slot but which holds NO slot claim must abort the run instead of
+    being read as a taken terminal with no target.
+
+    The exact shape is the ghost that drove the four `-v-` failures:
+    `valid=1 br_type=IndirectUncond is_valid=0 slot=0 target=0`.  It is
+    fabricated here by rewriting a committed record in place, because with
+    ruling 1 in force no legal interface sequence can produce it — which is
+    precisely what makes this a should-never-fire check.
+
+    The gate is on the CLASS consuming a slot, so the metadata-only records of
+    test_return_and_indirect_records_consume_no_target_slot (slot 0 by design)
+    must NOT trip it; that test is the negative control.
+    """
+    import pytest
+
+    btb = make_btb(cfg_num_sets=1, cfg_ways=2)
+    a = 0x000
+    install(btb, a + 2 * 3, target=0xA000)
+    settle(btb)
+    assert read(btb, a).records[0].slot >= 1
+
+    # Fabricate the ghost: a slot-consuming class holding no slot claim.
+    way = _way_of(btb, a)
+    idx = (0 * btb._cfg_ways + way) * SLOTS + 3
+    rec = btb._state_records[idx]
+    rec.valid = True
+    rec.is_valid = False
+    rec.slot = 0
+    rec.target = 0
+    rec.br_type = int(BranchType.IndirectUncond)
+
+    with pytest.raises(AssertionError):
+        read(btb, a)
+
+
+def test_metadata_only_records_do_not_trip_the_slot_claim_assertion():
+    """Ruling 2 negative control at the SAME call site: a Return / indirect
+    record legitimately holds no slot claim and must read back cleanly.
+    """
+    btb = make_btb(cfg_num_sets=1, cfg_ways=2)
+    a = 0x000
+    install_many(
+        btb,
+        a,
+        [
+            (
+                0,
+                {
+                    "target": 0,
+                    "br_type": int(BranchType.Return),
+                    "is_return": True,
+                },
+            ),
+            (
+                1,
+                {
+                    "target": 0,
+                    "br_type": int(BranchType.CallIndirect),
+                    "is_indirect": True,
+                },
+            ),
+            (
+                2,
+                {
+                    "target": 0,
+                    "br_type": int(BranchType.IndirectUncond),
+                    "is_indirect": True,
+                    "is_uncond": True,
+                },
+            ),
+        ],
+    )
+    resp = read(btb, a)
+    assert resp.count == 3
+    assert all(r.slot == 0 and r.is_valid is False for r in resp.records)

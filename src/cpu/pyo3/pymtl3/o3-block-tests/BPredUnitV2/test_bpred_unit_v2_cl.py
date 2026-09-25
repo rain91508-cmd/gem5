@@ -18,13 +18,14 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from pymtl3 import DefaultPassGroup  # noqa: E402
-
-from o3.interfaces.types import BranchType  # noqa: E402
+#: BPU v2 §1.1/A-3 `pred_target = 0` sentinel for a terminal-less FT.
+from o3.bpred_unit_v2_cl import NO_PRED_TARGET  # noqa: E402
 from o3.interfaces.bpu_btb_ifc_v2 import BTBWindowRecord  # noqa: E402
 from o3.interfaces.bpu_predict_ifc_v2 import (  # noqa: E402
     BPUPredictFTReq,
 )
+from o3.interfaces.types import BranchType  # noqa: E402
+from pymtl3 import DefaultPassGroup  # noqa: E402
 
 FT_SIZE = 32
 MIN_INST_SIZE = 2
@@ -77,9 +78,16 @@ def make_bpu_v2(
     return dut
 
 
-def mk_rec(offset, target=0, br_type=BranchType.DirectCond, inst_size=1,
-           is_call=False, is_return=False, is_indirect=False,
-           is_uncond=False):
+def mk_rec(
+    offset,
+    target=0,
+    br_type=BranchType.DirectCond,
+    inst_size=1,
+    is_call=False,
+    is_return=False,
+    is_indirect=False,
+    is_uncond=False,
+):
     """One BTB window record at an ABSOLUTE window slot (§1.2).
 
     `offset` is the absolute 2B slot, NOT the FT-relative index.
@@ -217,31 +225,31 @@ class TestL3EntryAllocation:
 
         # The checkpoint's stored image IS the live register read this cycle
         # (§3.1 entry / I1) -- not 0, not an advanced image.
-        assert ckpt_ghr_of(b, resp.bb_idx) == 0b1011, (
-            "the checkpoint's image must be the LIVE GHR (H0)"
-        )
+        assert (
+            ckpt_ghr_of(b, resp.bb_idx) == 0b1011
+        ), "the checkpoint's image must be the LIVE GHR (H0)"
 
         # The register effect lands in `up_process`, which runs in this tick's
         # update phase (§4.1 "state applied at this pass's update") and is
         # committed by the NEXT tick's `@update_ff` (CL: ff -> flip -> update).
         b.sim_tick()
-        assert b._next_cur_bb_idx[0] == resp.bb_idx, (
-            "cur_bb_idx must be updated to the allocated row"
-        )
-        assert b._next_ANB[0] == 1, (
-            "count>0 is an ending FT, so it re-arms ANB for BB_{n+1}"
-        )
+        assert (
+            b._next_cur_bb_idx[0] == resp.bb_idx
+        ), "cur_bb_idx must be updated to the allocated row"
+        assert (
+            b._next_ANB[0] == 1
+        ), "count>0 is an ending FT, so it re-arms ANB for BB_{n+1}"
         b.sim_tick()
-        assert b._state_cur_bb_idx[0] == resp.bb_idx, (
-            "the allocation did not commit to the register"
-        )
+        assert (
+            b._state_cur_bb_idx[0] == resp.bb_idx
+        ), "the allocation did not commit to the register"
         assert b._state_ANB[0] == 1
         # ...and the ANB is CONSUMED by the next entry, i.e. a second BB
         # allocates its own row rather than reusing this one.
         resp2 = predict(b, 0x2000, [mk_rec(0, target=0x3000)])
-        assert resp2.bb_idx != resp.bb_idx, (
-            "the second BB did not allocate a fresh row (ANB never took effect)"
-        )
+        assert (
+            resp2.bb_idx != resp.bb_idx
+        ), "the second BB did not allocate a fresh row (ANB never took effect)"
 
     def test_no_anb_means_no_allocation(self):
         """§3.1 entry is ANB-gated: with ANB clear a predict allocates nothing."""
@@ -254,9 +262,9 @@ class TestL3EntryAllocation:
         ck_after_first = ckpt_count(b)
         predict(b, 0x1004, [])
         b.sim_tick()
-        assert b.hist_count_entries(0) == rows_after_first, (
-            "an ANB-clear predict allocated a row"
-        )
+        assert (
+            b.hist_count_entries(0) == rows_after_first
+        ), "an ANB-clear predict allocated a row"
         assert ckpt_count(b) == ck_after_first
         assert b._state_ANB[0] == 0
 
@@ -280,9 +288,9 @@ class TestL3BranchlessFT:
         # The NEXT branch-less FT is ANB-clear: it duplicates its BB's row.
         resp = predict(b, 0x1008, [])
         assert resp.valid is True
-        assert resp.bb_idx == r1.bb_idx, (
-            "a branch-less FT duplicates its BB's row idx (BAC §1.1)"
-        )
+        assert (
+            resp.bb_idx == r1.bb_idx
+        ), "a branch-less FT duplicates its BB's row idx (BAC §1.1)"
         assert resp.terminal_idx == -1
         assert resp.pred_target == 0
         b.sim_tick()
@@ -344,7 +352,9 @@ class TestL3TakenMaskAndTerminal:
         `(key_i, H0)` for cond members."""
         b = make_bpu_v2(num_counters=256)
         recs = [mk_rec(0), mk_rec(4)]
-        keys = [last2byte_key(0x1000 + 2 * r.offset, r.inst_size) for r in recs]
+        keys = [
+            last2byte_key(0x1000 + 2 * r.offset, r.inst_size) for r in recs
+        ]
         set_counter(b, keys[1], 0, 3)  # second member: taken
         set_counter(b, keys[0], 0, 0)  # first member: not taken
         resp = predict(b, 0x1000, recs)
@@ -356,10 +366,15 @@ class TestL3TakenMaskAndTerminal:
         whatever the counters say (they are never looked up)."""
         b = make_bpu_v2(num_counters=256)
         recs = [
-            mk_rec(0, target=0x3000, br_type=BranchType.DirectUncond,
-                   is_uncond=True),
-            mk_rec(4, target=0x4000, br_type=BranchType.Return,
-                   is_return=True),
+            mk_rec(
+                0,
+                target=0x3000,
+                br_type=BranchType.DirectUncond,
+                is_uncond=True,
+            ),
+            mk_rec(
+                4, target=0x4000, br_type=BranchType.Return, is_return=True
+            ),
         ]
         resp = predict(b, 0x1000, recs)
         assert resp.taken_mask & 0b01 == 1, "DirectUncond forced taken"
@@ -368,8 +383,14 @@ class TestL3TakenMaskAndTerminal:
     def test_terminal_is_the_lowest_taken_record(self):
         """§3.1 step 3: `terminal_idx` = lowest i with `taken_mask[i]`."""
         b = make_bpu_v2(num_counters=256)
-        recs = [mk_rec(0), mk_rec(4), mk_rec(8)]
-        keys = [last2byte_key(0x1000 + 2 * r.offset, r.inst_size) for r in recs]
+        # The taken terminal carries a real BTB target: `{terminal, target=0}`
+        # is outlaws by the prediction-record law (plan-set 2026-09-24
+        # §"RESOLVED (2026-09-25 grill)" ruling 3) and is demoted — see
+        # test_targetless_taken_terminal_is_demoted_at_the_producer.
+        recs = [mk_rec(0), mk_rec(4, target=0xABCD0), mk_rec(8)]
+        keys = [
+            last2byte_key(0x1000 + 2 * r.offset, r.inst_size) for r in recs
+        ]
         set_counter(b, keys[0], 0, 0)
         set_counter(b, keys[1], 0, 3)  # lowest taken
         set_counter(b, keys[2], 0, 3)
@@ -389,27 +410,89 @@ class TestL3TakenMaskAndTerminal:
         record's slot-resolved target."""
         b = make_bpu_v2(num_counters=256)
         recs = [mk_rec(0), mk_rec(4, target=0xABCD0)]
-        keys = [last2byte_key(0x1000 + 2 * r.offset, r.inst_size) for r in recs]
+        keys = [
+            last2byte_key(0x1000 + 2 * r.offset, r.inst_size) for r in recs
+        ]
         set_counter(b, keys[1], 0, 3)
         resp = predict(b, 0x1000, recs)
         assert resp.terminal_idx == 1
         assert resp.pred_target == 0xABCD0
 
+    def test_targetless_taken_terminal_is_demoted_at_the_producer(self):
+        """PREDICTION-RECORD LAW (plan-set 2026-09-24 §"RESOLVED (2026-09-25
+        grill) — P4 v-mode ghost record", ruling 3): `predict_ft` never emits
+        `{terminal_idx >= 0, pred_target = NO_PRED_TARGET}`.
+
+        A taken terminal with no target is not a prediction — it says the FT
+        leaves its window and gives no address to leave to.  Downstream that
+        pair was manufactured into `{pred_taken=True, pred_pc=pc+size}` and
+        turned by Decode into an architectural resteer to the statically
+        decoded target, which `_initiate_decode_squash` then TRAINED as taken,
+        self-perpetuating the phantom.  Such an FT is now reported exactly as a
+        not-taken FT: `terminal_idx = -1`, sequential next_pc at BAC, and the
+        §1.1/A-3 sentinel legitimately paired with `terminal_idx < 0`.
+
+        The direction the counter/opinion reported is untouched
+        (`taken_mask` still records it); only the terminal — the thing that
+        steers fetch — is withdrawn.
+        """
+        b = make_bpu_v2(num_counters=256)
+        recs = [mk_rec(0), mk_rec(4)]  # index 1 taken by its counter, target 0
+        keys = [
+            last2byte_key(0x1000 + 2 * r.offset, r.inst_size) for r in recs
+        ]
+        set_counter(b, keys[1], 0, 3)
+        resp = predict(b, 0x1000, recs)
+        assert (
+            resp.terminal_idx == -1
+        ), "a taken terminal with no target must not be emitted as a terminal"
+        assert resp.pred_target == NO_PRED_TARGET
+        assert (
+            resp.taken_mask >> 1
+        ) & 1 == 1, (
+            "the demote withdraws the TERMINAL, not the recorded direction"
+        )
+
+    def test_empty_ras_return_terminal_is_demoted_too(self):
+        """The same law covers the OTHER legal producer of the sentinel that
+        BPredUnit v2 §1.1/A-3 + §2.4 currently permit: a Return whose RAS pop
+        is empty falls back to the BTB record, and a record with no target
+        makes that the forbidden pair.  It is demoted, not emitted.
+        """
+        b = make_bpu_v2(num_counters=256)
+        recs = [
+            mk_rec(0),
+            mk_rec(4, target=0, br_type=BranchType.Return, is_return=True),
+        ]
+        resp = predict(b, 0x1000, recs)
+        assert (
+            resp.taken_mask >> 1
+        ) & 1 == 1, "Return is a forced-taken class"
+        assert (
+            resp.terminal_idx == -1
+        ), "an empty-RAS Return with no BTB target must not steer fetch"
+        assert resp.pred_target == NO_PRED_TARGET
+
     def test_only_records_up_to_the_terminal_push_history(self):
         """§3.1 step 5: pushes are issued for `records[0..terminal]` — a
         record after the terminal is dead (its FT is truncated)."""
         b = make_bpu_v2(ghr_width=8, num_counters=256)
-        recs = [mk_rec(0), mk_rec(4), mk_rec(8)]
-        keys = [last2byte_key(0x1000 + 2 * r.offset, r.inst_size) for r in recs]
+        # The terminal carries a target so it survives the prediction-record-law
+        # demote (see test_targetless_taken_terminal_is_demoted_at_the_producer);
+        # this test is about the PUSH RANGE, not the target.
+        recs = [mk_rec(0), mk_rec(4, target=0xABCD0), mk_rec(8)]
+        keys = [
+            last2byte_key(0x1000 + 2 * r.offset, r.inst_size) for r in recs
+        ]
         set_counter(b, keys[1], 0, 3)  # terminal at index 1
         set_counter(b, keys[2], 0, 3)  # after the terminal: must NOT push
         predict(b, 0x1000, recs)
-        b.sim_tick()   # up_process drains the pushes into _next_ghr
-        b.sim_tick()   # up_gshare commits _next_ghr -> _state_ghr
+        b.sim_tick()  # up_process drains the pushes into _next_ghr
+        b.sim_tick()  # up_gshare commits _next_ghr -> _state_ghr
         # pushes: member 0 (0) then terminal 1 (1) => ghr = 0b01
-        assert b.cpred._state_ghr[0] == 0b01, (
-            "pushes did not land, or a post-terminal record pushed"
-        )
+        assert (
+            b.cpred._state_ghr[0] == 0b01
+        ), "pushes did not land, or a post-terminal record pushed"
 
 
 class TestL3Bitmap:
@@ -446,9 +529,9 @@ class TestL3Bitmap:
         # BB_{n+1} starts at its own first FT; predict the SAME window again.
         r1 = predict(b, 0x1000, [mk_rec(2)])
         b.sim_tick()
-        assert bitmap_of(b, r1.bb_idx) == (1 << 2), (
-            "an OR-merge would have left bits 0 and 6 set here"
-        )
+        assert bitmap_of(b, r1.bb_idx) == (
+            1 << 2
+        ), "an OR-merge would have left bits 0 and 6 set here"
 
     def test_bb_n_plus_1_allocation_does_not_disturb_bb_n_row(self):
         """L3.7 / I-E: BB_{n+1}'s alloc writes a FRESH entry, so BB_n's
@@ -464,9 +547,9 @@ class TestL3Bitmap:
         b.sim_tick()
         assert r_n1.bb_idx != r_n.bb_idx, "a fresh row was not allocated"
         assert wbase_of(b, r_n.bb_idx) == wbase_n
-        assert bitmap_of(b, r_n.bb_idx) == bitmap_n, (
-            "BB_{n+1}'s bitmap write disturbed BB_n's row"
-        )
+        assert (
+            bitmap_of(b, r_n.bb_idx) == bitmap_n
+        ), "BB_{n+1}'s bitmap write disturbed BB_n's row"
         assert bitmap_of(b, r_n1.bb_idx) == (1 << 1) | (1 << 9)
 
 
@@ -577,6 +660,7 @@ class TestL3WriteEntryOrdering:
 def dut_ckpt_ghr(dut, ckpt_idx):
     return dut.cpred_chkpt_ghr(0, ckpt_idx)
 
+
 # ---------------------------------------------------------------------------
 # L4 — update() (§3.3): commit-time release, and the DEFERRED commit train
 # ---------------------------------------------------------------------------
@@ -612,7 +696,9 @@ class TestL4Release:
     `test_a_commit_matching_the_head_does_not_release` states the other half:
     a commit naming the head names a row still live, so nothing is freed."""
 
-    def test_a_commit_naming_a_newer_row_releases_the_head_row_and_its_ckpt(self):
+    def test_a_commit_naming_a_newer_row_releases_the_head_row_and_its_ckpt(
+        self,
+    ):
         """L4.1 / I4: the release is exactly one hist row plus its cPred
         checkpoint, and the ckpt count drops by exactly one.  The releasing
         event is the commit NAMING THE NEWER ROW (§3.3 REVISED)."""
@@ -692,9 +778,9 @@ class TestL4Release:
         assert rows(b) == 1
         assert b.hist_head(0) == r1.bb_idx, "the head did not advance to r1"
         # r0 is now unreachable -- the row-identity fact the assertion keys on.
-        assert not b.hist_is_reachable(0, r0.bb_idx), (
-            "the released row is still reachable from the head"
-        )
+        assert not b.hist_is_reachable(
+            0, r0.bb_idx
+        ), "the released row is still reachable from the head"
 
         # A LATER allocation takes the FREED slot r0 back (the pool reuses
         # indices).  Two allocations carry bb_idx 1 and 2, so a commit naming
@@ -705,9 +791,9 @@ class TestL4Release:
         # and must stay quiet.
         r2 = predict(b, 0x3000, [mk_rec(0, target=0x4000)])
         b.sim_tick()
-        assert r2.bb_idx == r0.bb_idx, (
-            "harness premise: the freed slot was not recycled"
-        )
+        assert (
+            r2.bb_idx == r0.bb_idx
+        ), "harness premise: the freed slot was not recycled"
         assert b.hist_is_reachable(0, r0.bb_idx)
 
         a_before = b.get_perf()["assertion_a_violation"]
@@ -717,9 +803,9 @@ class TestL4Release:
         # The commit names the YOUNGEST live row, so it proves the OLDER head
         # (r1) complete and releases exactly that one row -- the release rule
         # is sound; what must NOT happen is assertion A firing on the name.
-        assert rows(b) == 1, (
-            "a commit naming the reused (live) row did not release the head"
-        )
+        assert (
+            rows(b) == 1
+        ), "a commit naming the reused (live) row did not release the head"
         assert ckpt_count(b) == 1
         assert b.hist_head(0) == r2.bb_idx, "the head did not advance to r2"
         assert b.get_perf()["assertion_a_violation"] == a_before, (
@@ -734,12 +820,12 @@ class TestL4Release:
         commit(b, r1.bb_idx)
         b.sim_tick()
         b.sim_tick()
-        assert rows(b) == 1, (
-            "a stale commit double-freed (released the next live row)"
-        )
-        assert b.get_perf()["assertion_a_violation"] == a_before2 + 1, (
-            "the stale commit was not counted as an assertion A violation"
-        )
+        assert (
+            rows(b) == 1
+        ), "a stale commit double-freed (released the next live row)"
+        assert (
+            b.get_perf()["assertion_a_violation"] == a_before2 + 1
+        ), "the stale commit was not counted as an assertion A violation"
 
     def test_releasing_a_row_whose_ckpt_was_never_allocated_is_safe(self):
         """§2.4: `rasCkIdx`/`indCkIdx` are `-1` when nothing was allocated, and
@@ -769,7 +855,9 @@ class TestL4ModeRouting:
         byte-identical across the commit event."""
         b = make_bpu_v2(num_counters=256)
         recs = [mk_rec(0), mk_rec(4, target=0x9000)]
-        keys = [last2byte_key(0x1000 + 2 * r.offset, r.inst_size) for r in recs]
+        keys = [
+            last2byte_key(0x1000 + 2 * r.offset, r.inst_size) for r in recs
+        ]
         set_counter(b, keys[1], 0, 3)  # terminal taken
         resp = predict(b, 0x1000, recs)
         b.sim_tick()
@@ -777,15 +865,14 @@ class TestL4ModeRouting:
         commit(b, resp.bb_idx)
         b.sim_tick()
         b.sim_tick()
-        assert counters_snapshot(b) == before, (
-            "squash mode trained a counter at commit"
-        )
+        assert (
+            counters_snapshot(b) == before
+        ), "squash mode trained a counter at commit"
 
     def test_commit_mode_raises_at_construct(self):
         """L4.4 (D11): commit mode is DEFERRED, so the config raises at
         construct rather than shipping an untested routing arm."""
         import pytest
-
         from o3.bpred_unit_v2_cl import BPredUnitV2CL
         from pymtl3 import DefaultPassGroup
 
@@ -824,21 +911,22 @@ class TestL4BitmapResidency:
         assert ghr_of(b) != n_ghr, "the live register must have moved on"
 
         # BB_n's pre-terminal member retires NOW, after BB_{n+1} began.
-        assert wbase_of(b, r_n.bb_idx) == n_wbase, (
-            "BB_n's ft_wbase was overwritten by BB_{n+1}"
-        )
-        assert bitmap_of(b, r_n.bb_idx) == n_bitmap, (
-            "BB_n's ft_bitmap was overwritten by BB_{n+1} (F-16)"
-        )
-        assert ckpt_ghr_of(b, r_n.bb_idx) == n_ghr, (
-            "BB_n's ckpt image must still be BB_n's H0, not the live register"
-        )
+        assert (
+            wbase_of(b, r_n.bb_idx) == n_wbase
+        ), "BB_n's ft_wbase was overwritten by BB_{n+1}"
+        assert (
+            bitmap_of(b, r_n.bb_idx) == n_bitmap
+        ), "BB_n's ft_bitmap was overwritten by BB_{n+1} (F-16)"
+        assert (
+            ckpt_ghr_of(b, r_n.bb_idx) == n_ghr
+        ), "BB_n's ckpt image must still be BB_n's H0, not the live register"
         # The member IS identified from the row: ft_off = (pc - wbase) >> 1.
         ft_off = (0x1000 - wbase_of(b, r_n.bb_idx)) >> 1
-        assert (n_bitmap >> ft_off) & 1 == 1, (
+        assert (
+            n_bitmap >> ft_off
+        ) & 1 == 1, (
             "the pre-terminal member is not identified by the row bitmap"
         )
-
 
 
 class TestAssertionA:
@@ -886,9 +974,9 @@ class TestAssertionA:
             b.predict_ft(ft_req(0x4000 + 0x40 * i, [mk_rec(0, target=0x9000)]))
             b.sim_tick()
         perf = b.get_perf()
-        assert "assertion_a_violation" in perf, (
-            "assertion A is not enforced: the run cannot see its verdict"
-        )
+        assert (
+            "assertion_a_violation" in perf
+        ), "assertion A is not enforced: the run cannot see its verdict"
         assert perf["assertion_a_violation"] == 0
         # The two deleted instruments must NOT be reported: their absence is
         # part of the fix (F-58/F-59 -- they were dead and pure noise).
@@ -943,9 +1031,9 @@ class TestAssertionA:
         # The pool hands r0's freed slot to the NEXT allocation.
         r2 = predict(b, 0x4080, [mk_rec(0, target=0x9000)])
         b.sim_tick()
-        assert r2.bb_idx == r0.bb_idx, (
-            "harness premise: the freed slot was not recycled"
-        )
+        assert (
+            r2.bb_idx == r0.bb_idx
+        ), "harness premise: the freed slot was not recycled"
         # `r0.bb_idx < hist.head(0)` holds (0 < 1) -- the index form's trigger
         # -- while the named row is on the list and YOUNGER than the head.
         assert r0.bb_idx < b.hist_head(0)
@@ -978,11 +1066,25 @@ class TestL4ReleaseNonDegeneracy:
     mechanism: the `bb_idx` DISAGREEMENT alone.
     """
 
-    def test_a_commit_naming_a_gap_row_releases_the_row_at_the_head_only(self):
-        """A commit naming the YOUNGEST of live rows releases the OLDEST
-        only.  Five rows are live, so the release is not a one-row artifact;
-        and the head advances by exactly one, proving the rule cannot
-        overshoot into a still-live row."""
+    def test_a_commit_naming_a_gap_row_walks_the_head_up_to_it(self):
+        """A commit naming the YOUNGEST of five live rows frees the FOUR older
+        rows and stops at the named one.  Five rows are live, so the walk is
+        not a one-row artifact, and `L`'s own row surviving is what proves it
+        cannot overshoot into a row that is still under commit.
+
+        **PRE-EXISTING ASSERTION REVISED 2026-09-25** (plan-set 2026-09-24 §P2,
+        grill ruling 2).  This test previously read
+        `test_a_commit_naming_a_gap_row_releases_the_row_at_the_head_only` and
+        asserted `rows(b) == 4` with the message "a commit naming a younger row
+        must release exactly ONE row".  That pinned BPredUnit_CL_v2 §3.3's
+        one-head-row-per-releasing-event rate, which the grill SUPERSEDED
+        precisely because that rate is what fell behind 113 vs 67+14 and
+        deadlocked `rv64ua-p-lrsc`.  The non-degeneracy the class exists for --
+        "a head-naming commit and a gap-jumping commit behave DIFFERENTLY, and
+        the release never touches a row still under commit" -- is unchanged and
+        is now pinned by the `head == live[-1]` / `rows == 1` pair below
+        against `test_the_head_naming_commit_is_inert_while_rows_are_live`.
+        """
         b = make_bpu_v2(hist_depth=16)
         live = []
         for i in range(5):
@@ -992,25 +1094,29 @@ class TestL4ReleaseNonDegeneracy:
         assert rows(b) == 5, "harness premise: five rows must be live"
 
         head_before = b.hist_head(0)
-        assert head_before == live[0], (
-            "harness premise: the head must be the OLDEST live row"
-        )
+        assert (
+            head_before == live[0]
+        ), "harness premise: the head must be the OLDEST live row"
         perf_before = b.get_perf()
         # Names the NEWEST row -- a disagreement of four allocation epochs.
         commit(b, live[-1])
-        b.sim_tick()
-        b.sim_tick()
-        assert rows(b) == 4, (
-            "a commit naming a younger row must release exactly ONE row"
+        for _ in range(len(live) + 4):
+            b.sim_tick()
+        assert rows(b) == 1, (
+            f"the walk did not catch up: {rows(b)} rows still live, all of "
+            f"them strictly older than the commit's own row {live[-1]}"
         )
-        assert b.hist_head(0) == live[1], (
-            "the head did not advance by exactly one row"
+        assert b.hist_head(0) == live[-1], (
+            "the walk did not stop AT the commit's row -- it either stopped "
+            "short or overshot into the row still under commit"
         )
         perf = b.get_perf()
-        assert perf["rel_commit"] == perf_before["rel_commit"] + 1
-        assert perf["assertion_a_violation"] == 0, (
-            "a younger-row commit is the rule's TRIGGER, not a violation"
-        )
+        assert (
+            perf["rel_commit"] == perf_before["rel_commit"] + 4
+        ), "four rows were strictly older than the named row"
+        assert (
+            perf["assertion_a_violation"] == 0
+        ), "a younger-row commit is the rule's TRIGGER, not a violation"
 
     def test_the_head_naming_commit_is_inert_while_rows_are_live(self):
         """The negative control, on the SAME multi-row premise: a commit
@@ -1039,6 +1145,355 @@ class TestL4ReleaseNonDegeneracy:
         assert perf["assertion_a_violation"] == 0
 
 
+# ---------------------------------------------------------------------------
+# L4 — the COMMIT CATCH-UP RELEASE (plan-set 2026-09-24 §P2, grill 2026-09-25)
+# ---------------------------------------------------------------------------
+
+
+class TestL4CatchupRelease:
+    """Rulings 2-4 and 6 of `RESOLVED (2026-09-25 grill) — P2 lrsc row-strand`.
+
+    The §3.3 "one head row per commit" rate is SUPERSEDED: it is the rule that
+    fell behind (measured `alloc=113` vs `rel_commit=67 + rel_squash=14` frozen
+    at `live_rows=32` with `rob_count=0` on `rv64ua-p-lrsc`) and deadlocked.
+    The commit release is now a BOUNDED, RESUMABLE CATCH-UP WALK driven by a
+    retained per-tid latch `L` (the last commit's `bb_idx`):
+
+      * `L` is invalid on reset and the release path is INERT until the first
+        commit establishes it;                                  (ruling 2)
+      * each commit carrying a valid `bb_idx` sets `L := bb_idx`, then the walk
+        frees head rows WHILE `head != L`, stopping at `L` (the row still under
+        commit) and terminating early on an empty arena;        (ruling 2)
+      * `L` belongs to the commit path alone — the squash path never reads or
+        writes it;                                    (ruling 2, test below)
+      * at most `max_releases_per_cycle` rows per cycle, resuming from the
+        RETAINED `L` on later cycles; the latch is what makes the walk
+        re-entrant;                                              (ruling 4)
+      * a valid `L` must be REACHABLE from the head: unreachable means stale
+        slot aliasing (F-57) and must fail the run, never drain. (ruling 3)
+    """
+
+    def alloc(self, b, n, base=0x4000):
+        """`n` ANB allocations, one FT per cycle, all-not-taken (arms ANB)."""
+        live = []
+        for i in range(n):
+            resp = predict(b, base + 0x40 * i, [mk_rec(0, target=0x9000)])
+            assert resp.valid is True
+            b.sim_tick()
+            live.append(resp.bb_idx)
+        return live
+
+    # --- (iii) reset state: the release path is INERT ----------------------
+
+    def test_the_release_path_is_inert_until_the_first_commit(self):
+        """Ruling 2: `L` resets to invalid and NOTHING releases until the first
+        commit establishes it.  Rows therefore survive an arbitrary number of
+        cycles with no commit — and the very first commit arms the walk."""
+        b = make_bpu_v2(hist_depth=16)
+        assert (
+            b.last_commit_bb_idx(0) is None
+        ), "reset must leave the commit-release latch INVALID (`None`)"
+        live = self.alloc(b, 8)
+        assert rows(b) == 8
+        for _ in range(20):
+            b.sim_tick()
+        assert (
+            rows(b) == 8
+        ), "the release path fired before any commit established `L`"
+        assert b.get_perf()["rel_commit"] == 0
+        assert (
+            b.last_commit_bb_idx(0) is None
+        ), "a cycle without a commit must not manufacture a latch"
+        # The first commit arms `L` (on its drain pass, one edge after the
+        # `update_req`) and the walk starts from there.
+        commit(b, live[-1])
+        b.sim_tick()
+        assert b.last_commit_bb_idx(0) == live[-1]
+        for _ in range(len(live) + 4):
+            b.sim_tick()
+        assert (
+            rows(b) == 1
+        ), "the first commit did not start a catch-up walk to its own row"
+        assert b.hist_head(0) == live[-1]
+
+    # --- (i) every strictly-older row is freed; L's row survives -----------
+
+    def test_a_commit_frees_every_strictly_older_row_and_spares_its_own(self):
+        """Ruling 2, the headline law: allocate several rows, commit naming a
+        LATER one -> EVERY row strictly older than `L` is freed, and `L`'s own
+        row SURVIVES (it is the row still under commit — "continue until commit
+        and head agree")."""
+        b = make_bpu_v2(hist_depth=16)
+        live = self.alloc(b, 5)
+        assert rows(b) == 5, "harness premise: five rows live"
+        assert b.hist_head(0) == live[0], "harness premise: head is oldest"
+
+        commit(b, live[-1])  # names the NEWEST of five
+        for _ in range(len(live) + 4):
+            b.sim_tick()
+
+        assert rows(b) == 1, (
+            f"the catch-up walk stopped early: {rows(b)} rows still live, but "
+            f"every row strictly older than L={live[-1]} must be freed"
+        )
+        assert (
+            b.hist_head(0) == live[-1]
+        ), "the walk freed past `L` — the row still under commit must survive"
+        assert (
+            ckpt_count(b) == 1
+        ), "each freed row must release its own cPred checkpoint head"
+        perf = b.get_perf()
+        assert perf["rel_commit"] == 4, (
+            "four rows were strictly older than `L`; the accounting counts "
+            "releases, so exactly four must be recorded"
+        )
+        assert (
+            perf["assertion_a_violation"] == 0
+        ), "a younger-row commit is the walk's TRIGGER, not a violation"
+        assert (
+            b.release_accounting_residual(0) == 0
+        ), "I4 accounting must stay balanced across a catch-up walk"
+
+    # --- (ii) the bound, and re-entrancy from the retained L ---------------
+
+    def test_the_walk_is_bounded_per_cycle_and_resumes_from_the_retained_latch(
+        self,
+    ):
+        """Ruling 4 — the re-entrancy proof.
+
+        `max_releases_per_cycle` is ONE, so a backlog of five rows cannot be
+        drained in one cycle (an unbounded drain is rejected as not
+        RTL-translatable).  What makes the bound survivable is that the walk is
+        DRIVEN BY THE RETAINED LATCH, not by a fresh commit event: ONE commit
+        is issued below, five rows are reclaimed, and the cycles after the
+        first carry NO commit event at all.
+        """
+        b = make_bpu_v2(hist_depth=16)
+        live = self.alloc(b, 6)
+        assert rows(b) == 6
+        backlog = len(live) - 1  # five rows are strictly older than `L`
+
+        commit(b, live[-1])  # THE ONLY COMMIT EVENT IN THIS TEST
+        b.sim_tick()
+        sizes = [rows(b)]
+        for _ in range(2):
+            b.sim_tick()
+            sizes.append(rows(b))
+
+        drops = [sizes[i] - sizes[i + 1] for i in range(len(sizes) - 1)]
+        assert max(drops) <= 1, (
+            f"the walk freed {max(drops)} rows in one cycle: the per-cycle "
+            "bound is `max_releases_per_cycle` = 1"
+        )
+        assert min(drops) >= 0, "the arena grew — a row was re-allocated"
+        assert sizes[0] > sizes[-1], (
+            "no progress across cycles that carried no commit event: the walk "
+            "is not resumable from the retained latch"
+        )
+
+        for _ in range(backlog + 4):
+            b.sim_tick()
+        assert rows(b) == 1, (
+            f"the resumable walk did not retire the whole backlog "
+            f"({rows(b)} rows live, {backlog} were older than L)"
+        )
+        assert b.hist_head(0) == live[-1]
+        perf = b.get_perf()
+        assert (
+            perf["rel_commit"] == backlog
+        ), "ONE commit event must still account for every row the walk freed"
+        assert b.release_accounting_residual(0) == 0
+
+    # --- ruling 2's exclusivity: the squash path must not touch L ----------
+
+    def test_a_squash_never_reads_or_writes_the_latch(self):
+        """Ruling 2: "`L` belongs to the commit release path only ... the
+        squash release path must never read or write `L`", and "a new commit
+        always overrides it".
+
+        The latch is armed by a commit naming `live[2]`, a BULK squash anchored
+        at the TAIL (it therefore truncates nothing and cannot strand `L`) runs
+        across the walk, and the walk still finishes AT `L`.  A later commit
+        then overrides the latch and the walk resumes from the new value.
+        """
+        b = make_bpu_v2(hist_depth=16)
+        live = self.alloc(b, 5)
+        commit(b, live[2])
+        b.sim_tick()
+        assert b.last_commit_bb_idx(0) == live[2]
+        squash(b, live[4], 0x4100, 0x9000, True, squash_type=SQUASH_TYPE_BULK)
+        for _ in range(len(live) + 4):
+            b.sim_tick()
+        assert (
+            b.last_commit_bb_idx(0) == live[2]
+        ), "the squash path read or wrote the commit-release latch"
+        assert (
+            b.hist_head(0) == live[2]
+        ), "the walk did not stop at the retained latch across a squash"
+        assert (
+            rows(b) == 3
+        ), f"expected live[2..4] to survive, got {rows(b)} rows"
+        # A NEW commit overrides the latch unconditionally.
+        commit(b, live[4])
+        b.sim_tick()
+        assert b.last_commit_bb_idx(0) == live[4]
+        for _ in range(4):
+            b.sim_tick()
+        assert rows(b) == 1
+        assert b.hist_head(0) == live[4]
+
+    # --- (iv) ruling 3: an unreachable L must FAIL, never drain ------------
+
+    def test_an_unreachable_latch_asserts_instead_of_draining_the_list(self):
+        """Ruling 3: a valid `L` must be REACHABLE from the head.  Pool slots
+        are recycled (F-57), so the magnitude of an index is not an age test and
+        `is_reachable` on a reused slot is not validity.  When the latch names
+        a row that is NOT on the list, the walk must fail the run rather than
+        free its way down a list that no longer contains the row it was told to
+        stop at.
+
+        The illegal state is installed directly (the same white-box convention
+        `set_counter` uses): a walk that has reached agreement leaves `L` live,
+        and the only way to strand it is a squash anchored strictly older than
+        `L`, whose own R15 anchor assert would fire first.
+        """
+        import pytest
+
+        b = make_bpu_v2(hist_depth=16)
+        live = self.alloc(b, 2)
+        commit(b, live[1])
+        for _ in range(4):
+            b.sim_tick()
+        assert rows(b) == 1
+        assert b.last_commit_bb_idx(0) == live[1]
+
+        # A free-list slot is by construction NOT reachable from the head.
+        gone = b.hist_free_head()
+        assert (
+            gone != b._cfg_INVALID
+        ), "harness premise: the pool has a free slot"
+        assert not b.hist_is_reachable(
+            0, gone
+        ), "harness premise: a free slot must not be on the live list"
+        head_before = b.hist_head(0)
+        rel_before = b.get_perf()["rel_commit"]
+
+        # cl_check: the test installs the guarded state directly.
+        b._state_last_commit_bb_idx[0] = gone
+        b._next_last_commit_bb_idx[0] = gone
+
+        with pytest.raises(AssertionError, match="commit-release latch"):
+            b.sim_tick()
+
+        assert (
+            b.hist_head(0) == head_before
+        ), "the walk freed a row on the way to an unreachable latch"
+        assert (
+            b.get_perf()["rel_commit"] == rel_before
+        ), "the walk accounted a release while `L` was unreachable"
+
+    # --- ruling 6: the cycle-driven forward-progress detector --------------
+
+    def drive_refused(self, b, n):
+        """Hold BAC's retry shape: one refused `predict_ft` per cycle."""
+        for _ in range(n):
+            predict(b, 0x5000, [mk_rec(0, target=0x9000)])
+            b.sim_tick()
+
+    def test_the_stall_detector_fires_after_a_bounded_number_of_cycles(self):
+        """Ruling 6: a CYCLE-DRIVEN forward-progress assert.  All three existing
+        instruments are structurally blind to the `rv64ua-p-lrsc` strand:
+        `release_accounting_residual` is an identity, `squash_orphan_residual`
+        needs the FTQ flush set to contain the row and is gated on
+        `live_n >= depth`, and the F-72.1 orphan assert is sampled only AFTER
+        halt — which a deadlock never reaches.  So the state
+        `arena saturated AND predict refused AND ROB empty AND no pending
+        squash` must fail the run on a CYCLE budget, not on an event."""
+        import pytest
+        from o3.bpred_unit_v2_cl import FORWARD_PROGRESS_STALL_LIMIT
+
+        b = make_bpu_v2(hist_depth=4)
+        b.attach_forward_progress_views(_StubRob(0), _StubBac(False))
+        self.alloc(b, 4)
+        assert rows(b) == 4, "harness premise: the arena is saturated"
+
+        ticks = 0
+        with pytest.raises(AssertionError, match="forward-progress"):
+            while True:
+                predict(b, 0x5000, [mk_rec(0, target=0x9000)])
+                b.sim_tick()
+                ticks += 1
+        # `ticks` is the number of COMPLETED cycles, so the cycle that tripped
+        # the assert is `ticks + 1`.  The bound is a BUDGET, not an immediate
+        # trip: nothing fires while legal transient stalls are still possible,
+        # and the deadlocked state still fails the run instead of hanging.
+        fired_cycle = ticks + 1
+        assert (
+            FORWARD_PROGRESS_STALL_LIMIT
+            <= fired_cycle
+            <= FORWARD_PROGRESS_STALL_LIMIT + 2
+        ), (
+            f"the detector fired on cycle {fired_cycle}; the budget is "
+            f"{FORWARD_PROGRESS_STALL_LIMIT}"
+        )
+
+    def test_the_stall_detector_stays_quiet_while_any_conjunct_is_false(self):
+        """Non-degeneracy for ruling 6: the SAME saturated-and-refused arena
+        must NOT fire while the ROB still holds instructions (the commit supply
+        can still drain it), nor while a squash is outstanding, nor while the
+        arena has room.  Each of those is a legal transient."""
+        from o3.bpred_unit_v2_cl import FORWARD_PROGRESS_STALL_LIMIT
+
+        # ROB non-empty.
+        b = make_bpu_v2(hist_depth=4)
+        b.attach_forward_progress_views(_StubRob(7), _StubBac(False))
+        self.alloc(b, 4)
+        self.drive_refused(b, FORWARD_PROGRESS_STALL_LIMIT + 4)
+        assert rows(b) == 4, "a ROB-full stall was misread as a deadlock"
+
+        # A squash is outstanding.
+        b2 = make_bpu_v2(hist_depth=4)
+        b2.attach_forward_progress_views(_StubRob(0), _StubBac(True))
+        self.alloc(b2, 4)
+        self.drive_refused(b2, FORWARD_PROGRESS_STALL_LIMIT + 4)
+        assert rows(b2) == 4, "an outstanding squash was misread as a deadlock"
+
+        # Arena not saturated (no refusal is possible either).
+        b3 = make_bpu_v2(hist_depth=4)
+        b3.attach_forward_progress_views(_StubRob(0), _StubBac(False))
+        self.alloc(b3, 2)
+        for _ in range(FORWARD_PROGRESS_STALL_LIMIT + 4):
+            b3.sim_tick()
+        assert rows(b3) == 2
+
+    def test_the_detector_is_inert_without_attached_views(self):
+        """The block-level DUT has no ROB and no BAC: the two control-side
+        conjuncts are then UNKNOWN and the detector must stay silent (the same
+        "unattached => silent" convention as the F-72.1 squash-pair evaluator).
+        Without this, every standalone BPredUnitV2 test that fills the pool
+        would abort."""
+        from o3.bpred_unit_v2_cl import FORWARD_PROGRESS_STALL_LIMIT
+
+        b = make_bpu_v2(hist_depth=4)
+        self.alloc(b, 4)
+        self.drive_refused(b, FORWARD_PROGRESS_STALL_LIMIT + 4)
+        assert rows(b) == 4
+
+
+class _StubRob:
+    """Minimal settled-view stand-in for the ROB (`_state_count[tid]`)."""
+
+    def __init__(self, count):
+        self._state_count = [count]
+
+
+class _StubBac:
+    """Minimal settled-view stand-in for BAC (`_state_pending_squash[tid]`)."""
+
+    def __init__(self, pending):
+        self._state_pending_squash = [None if not pending else object()]
+
+
 class TestL4Accounting:
     """L4.9 / §6: `alloc_total == rel_commit + rel_squash` over a long run."""
 
@@ -1058,7 +1513,7 @@ class TestL4Accounting:
             # NEXT allocation's commit -- keep one row in flight behind.
             if i >= 3:
                 commit(b, live[-1])  # names the newer row
-                live.pop(0)                          # ...releases live[0]
+                live.pop(0)  # ...releases live[0]
                 b.sim_tick()
                 b.sim_tick()
         # Drain: walk the remaining rows, each commit naming the newest.
@@ -1093,23 +1548,23 @@ class TestL4Accounting:
         NOT balance, so a run that leaked cannot report balance."""
         b = make_bpu_v2()
         predict(b, 0x1000, [mk_rec(0, target=0x2000)])
-        b.sim_tick()   # up_process records this tick's alloc
-        b.sim_tick()   # up_commit publishes it to the state counters
+        b.sim_tick()  # up_process records this tick's alloc
+        b.sim_tick()  # up_commit publishes it to the state counters
         perf = b.get_perf()
         assert perf["alloc_total"] == 1
         assert perf["rel_commit"] == 0
-        assert perf["alloc_total"] != perf["rel_commit"] + perf["rel_squash"], (
-            "the accounting reported balance while a row is still live"
-        )
+        assert (
+            perf["alloc_total"] != perf["rel_commit"] + perf["rel_squash"]
+        ), "the accounting reported balance while a row is still live"
         # §3.3 REVISED: a commit naming the HEAD (the only live row) releases
         # nothing, so the check stays unbalanced...
         commit(b, b._state_cur_bb_idx[0])
         b.sim_tick()
         b.sim_tick()
         perf2 = b.get_perf()
-        assert perf2["rel_commit"] == 0, (
-            "a head-naming commit released under the REVISED rule"
-        )
+        assert (
+            perf2["rel_commit"] == 0
+        ), "a head-naming commit released under the REVISED rule"
         # ...and a commit naming a NEWER row does release it, restoring the
         # balance -- so the check is not vacuous.
         r1 = predict(b, 0x2000, [mk_rec(0, target=0x3000)])
@@ -1123,14 +1578,25 @@ class TestL4Accounting:
             perf3["rel_commit"] + perf3["rel_squash"] + rows(b)
         )
 
+
 # ---------------------------------------------------------------------------
 # L5 — squash(type=1): the corrective (§3.4)
 # ---------------------------------------------------------------------------
 
 
-def squash(dut, bb_idx, pc, target, taken, br_type=BranchType.DirectCond,
-           inst_size=1, tid=0, squash_type=SQUASH_TYPE_CORRECTIVE,
-           is_call=False, is_uncond=False):
+def squash(
+    dut,
+    bb_idx,
+    pc,
+    target,
+    taken,
+    br_type=BranchType.DirectCond,
+    inst_size=1,
+    tid=0,
+    squash_type=SQUASH_TYPE_CORRECTIVE,
+    is_call=False,
+    is_uncond=False,
+):
     """One `squash_req` exactly as BAC issues it (§1.4).
 
     NOTE the field names are the FROZEN v1 bundle's
@@ -1160,7 +1626,9 @@ def squash(dut, bb_idx, pc, target, taken, br_type=BranchType.DirectCond,
 class TestL5CorrectiveTrain:
     """§3.4-1: train Z at `R.ckpt.ghr` — NEVER the live register."""
 
-    def test_the_corrective_trains_at_the_rows_ckpt_image_not_the_live_ghr(self):
+    def test_the_corrective_trains_at_the_rows_ckpt_image_not_the_live_ghr(
+        self,
+    ):
         """L5.1 / the H0 reader rule (§0): by the time Z resolves, the live
         register has advanced past Z's BB, so the training image MUST come from
         the retained row's checkpoint.  The test makes the two images DIFFER so
@@ -1187,15 +1655,15 @@ class TestL5CorrectiveTrain:
         # Clear any prior counter opinion so the delta is unambiguous.
         b.cpred._state_counters[idx_h0] = 0
         b.cpred._state_counters[idx_live] = 0
-        assert idx_h0 != idx_live, (
-            "the test needs the two images to index differently"
-        )
+        assert (
+            idx_h0 != idx_live
+        ), "the test needs the two images to index differently"
         before_h0 = b.cpred._state_counters[idx_h0]
         before_live = b.cpred._state_counters[idx_live]
 
         squash(b, r_n.bb_idx, z_pc, 0x9000, True)
-        b.sim_tick()   # up_process: the train writes _next_counters
-        b.sim_tick()   # up_gshare commits _next_counters -> _state_counters
+        b.sim_tick()  # up_process: the train writes _next_counters
+        b.sim_tick()  # up_gshare commits _next_counters -> _state_counters
         b.sim_tick()
         after_h0 = b.cpred._state_counters[idx_h0]
         after_live = b.cpred._state_counters[idx_live]
@@ -1220,24 +1688,25 @@ class TestL5Kcnt:
         # formula, applied uniformly whether Z is a leading member, an interior
         # BTB-miss branch (one that has no bit of its own) or the terminal.
         cases = [
-            (0b0000, 0, 0),                       # Z is the only member
-            (0b0001, 1, 1),                       # one leading member
+            (0b0000, 0, 0),  # Z is the only member
+            (0b0001, 1, 1),  # one leading member
             (0b0011, 2, 2),
             (0b0101, 3, 2),
-            (0b0010, 1, 0),                       # the only member is ABOVE Z
-            (0b0110, 2, 1),                       # interior BTB-miss: 1 below
-            (0b0101, 4, 2),                       # terminal, 2 below
+            (0b0010, 1, 0),  # the only member is ABOVE Z
+            (0b0110, 2, 1),  # interior BTB-miss: 1 below
+            (0b0101, 4, 2),  # terminal, 2 below
         ]
         b = make_bpu_v2()
         for bmap, ft_off, expect in cases:
             row = {"ft_wbase": 0x1000, "ft_bitmap": bmap}
-            assert b.kcnt_of(row, 0x1000 + 2 * ft_off) == expect, (
-                f"bitmap={bmap:#06b} ft_off={ft_off}: want k_cnt={expect}"
-            )
+            assert (
+                b.kcnt_of(row, 0x1000 + 2 * ft_off) == expect
+            ), f"bitmap={bmap:#06b} ft_off={ft_off}: want k_cnt={expect}"
 
     def test_g_prime_is_h0_shifted_by_k_plus_one_or_the_taken_bit(self):
         """L5.3 / §3.4-2: `g' = (R.ckpt.ghr << (k_cnt + 1)) | taken`, for
-        k in {0, 1, 2, 16} — the literal spec formula, verified as arithmetic."""
+        k in {0, 1, 2, 16} — the literal spec formula, verified as arithmetic.
+        """
         b = make_bpu_v2(ghr_width=20, num_counters=256)
         h0 = 0b1011
         for k in (0, 1, 2, 16):
@@ -1247,9 +1716,9 @@ class TestL5Kcnt:
                 row = {"ft_wbase": 0x1000, "ft_bitmap": bmap}
                 got = b.gprime_of(row, h0, k, taken)
                 want = ((h0 << (k + 1)) | taken) & ((1 << 20) - 1)
-                assert got == want, (
-                    f"k={k} taken={taken}: got {got:#b}, want {want:#b}"
-                )
+                assert (
+                    got == want
+                ), f"k={k} taken={taken}: got {got:#b}, want {want:#b}"
 
     def test_the_window_guard_forces_k_cnt_to_zero(self):
         """L5.4 / I-D: `align_down(Z.pc) != R.ft_wbase => k_cnt = 0` — the
@@ -1260,9 +1729,9 @@ class TestL5Kcnt:
         # Same window: the popcount applies.
         assert b.kcnt_of(row, 0x1000 + 2 * 3) == 3
         # A DIFFERENT window: the guard forces 0, not 0xFFFF's popcount.
-        assert b.kcnt_of(row, 0x1020 + 2 * 3) == 0, (
-            "the window guard did not fire (k_cnt = a foreign row's popcount)"
-        )
+        assert (
+            b.kcnt_of(row, 0x1020 + 2 * 3) == 0
+        ), "the window guard did not fire (k_cnt = a foreign row's popcount)"
 
     def test_a_corrective_uses_the_derived_k_cnt_for_g_prime(self):
         """L5.2/L5.3 end-to-end: with k leading members below Z's slot, the
@@ -1283,22 +1752,22 @@ class TestL5Kcnt:
 
         # Z = the member at slot 2.  ONE member (slot 0) is below it, so
         # k_cnt = 1 and the spec formula gives g' = (H0 << 2) | taken.
-        assert b.kcnt_of(row, 0x1004) == 1, (
-            "the row bitmap did not give k_cnt = 1 for the slot-2 branch"
-        )
+        assert (
+            b.kcnt_of(row, 0x1004) == 1
+        ), "the row bitmap did not give k_cnt = 1 for the slot-2 branch"
         # `h0` is 0b101 = 5, so a k_cnt=1 shift with taken=1 is 5<<2|1 = 21.
         want = ((h0 << 2) | 1) & 0xFF
         squash(b, r_n.bb_idx, 0x1004, 0x9000, True)
-        b.sim_tick()   # up_process: set_ghr -> _next_ghr; squash_to truncates
-        b.sim_tick()   # up_gshare commits _next_ghr -> _state_ghr
+        b.sim_tick()  # up_process: set_ghr -> _next_ghr; squash_to truncates
+        b.sim_tick()  # up_gshare commits _next_ghr -> _state_ghr
         b.sim_tick()
         assert b.cpred._state_ghr[0] == want, (
             f"g' for k_cnt=1 must be (H0 << 2) | taken = {want:#b}; "
             f"got {b.cpred._state_ghr[0]:#b}"
         )
-        assert b.get_perf()["k_cnt_nonzero"] == 1, (
-            "the k_cnt_nonzero pulse must fire for a folding corrective"
-        )
+        assert (
+            b.get_perf()["k_cnt_nonzero"] == 1
+        ), "the k_cnt_nonzero pulse must fire for a folding corrective"
 
 
 class TestL5TruncationAndAnb:
@@ -1317,9 +1786,9 @@ class TestL5TruncationAndAnb:
         r_n = predict(b, 0x1000, [mk_rec(0), mk_rec(2)])
         b.sim_tick()
         b.sim_tick()
-        assert ckpt_ghr_of(b, r_n.bb_idx) == h0, (
-            "the anchor's stored image is h0, so a restore would give h0"
-        )
+        assert (
+            ckpt_ghr_of(b, r_n.bb_idx) == h0
+        ), "the anchor's stored image is h0, so a restore would give h0"
 
         # Z = the terminal at slot 2 (k_cnt = 1, taken=0).
         squash(b, r_n.bb_idx, 0x1004, 0x0, False)
@@ -1366,9 +1835,9 @@ class TestL5TruncationAndAnb:
         squash(b, r_n.bb_idx, 0x1000, 0x9000, True)
         b.sim_tick()
         b.sim_tick()
-        assert rows(b) == 1, (
-            f"the truncation kept {rows(b)} rows; the anchor alone must remain"
-        )
+        assert (
+            rows(b) == 1
+        ), f"the truncation kept {rows(b)} rows; the anchor alone must remain"
         assert dut_head_row_is(b, r_n.bb_idx)
         for _ in range(4):
             b.sim_tick()
@@ -1458,13 +1927,12 @@ class TestL5ReachabilityAssert:
         b.sim_tick()
         assert rows(b) == 1, "the head row r0 was not released"
         assert b.hist_is_reachable(0, r0.bb_idx) is False
-        assert b.hist_is_reachable(0, r0.bb_idx) is False, (
-            "the fixture needs an in-range-but-unreleased anchor"
-        )
+        assert (
+            b.hist_is_reachable(0, r0.bb_idx) is False
+        ), "the fixture needs an in-range-but-unreleased anchor"
         with pytest.raises(AssertionError, match="reachable"):
             squash(b, r0.bb_idx, 0x1000, 0x9000, True)
             b.sim_tick()
-
 
 
 class TestOneOwnerBothPoolsSameAnchor:
@@ -1551,7 +2019,10 @@ class TestOneOwnerBothPoolsSameAnchor:
         b.sim_tick()
         b.sim_tick()
 
-        assert (0, r_n.bb_idx) in hist_seen, (
+        assert (
+            0,
+            r_n.bb_idx,
+        ) in hist_seen, (
             "the BPU never issued hist_squash_to for the corrective"
         )
         assert [req.ckpt_idx for (req,) in cpred_seen] == [anchor_ckpt], (
@@ -1563,9 +2034,9 @@ class TestOneOwnerBothPoolsSameAnchor:
         )
         # ...and both effects: anchor survives in BOTH pools, younger gone.
         assert rows(b) == 1, "hist pool: the two younger rows must be freed"
-        assert ckpt_count(b) == 1, (
-            "ckpt pool: the two younger ckpts must be freed in lockstep"
-        )
+        assert (
+            ckpt_count(b) == 1
+        ), "ckpt pool: the two younger ckpts must be freed in lockstep"
         assert dut_ckpt_alive(b, anchor_ckpt) is True, (
             "the ANCHOR's ckpt must survive (both pools key to the same "
             "anchor — neither may outlive the other)"
@@ -1587,7 +2058,10 @@ class TestOneOwnerBothPoolsSameAnchor:
         b.sim_tick()
         b.sim_tick()
 
-        assert (0, r_n.bb_idx) in hist_seen, (
+        assert (
+            0,
+            r_n.bb_idx,
+        ) in hist_seen, (
             "the BPU never issued hist_squash_to for the bulk squash"
         )
         assert [req.ckpt_idx for (req,) in cpred_seen] == [anchor_ckpt], (
@@ -1596,9 +2070,9 @@ class TestOneOwnerBothPoolsSameAnchor:
             f"seen={[req.ckpt_idx for (req,) in cpred_seen]}"
         )
         assert rows(b) == 1, "hist pool: the two younger rows must be freed"
-        assert ckpt_count(b) == 1, (
-            "ckpt pool: the two younger ckpts must be freed in lockstep"
-        )
+        assert (
+            ckpt_count(b) == 1
+        ), "ckpt pool: the two younger ckpts must be freed in lockstep"
         assert dut_ckpt_alive(b, anchor_ckpt) is True
 
     def test_a_tail_anchor_frees_zero_rows(self):
@@ -1628,18 +2102,17 @@ class TestOneOwnerBothPoolsSameAnchor:
             "a TAIL anchor must free ZERO rows (no row is strictly younger "
             f"than the tail {tail}); got {rows(b)} live"
         )
-        assert b.get_perf()["rel_squash"] == 0, (
-            "a tail-anchor squash must count NO squash releases"
-        )
+        assert (
+            b.get_perf()["rel_squash"] == 0
+        ), "a tail-anchor squash must count NO squash releases"
         # The ckpt pool is keyed to the same anchor — equally nothing.
-        assert ckpt_count(b) == 3, (
-            "a tail anchor must free ZERO ckpts (same anchor, same nothing)"
-        )
+        assert (
+            ckpt_count(b) == 3
+        ), "a tail anchor must free ZERO ckpts (same anchor, same nothing)"
         assert [req.ckpt_idx for (req,) in cpred_seen] == [
             row_of(b, tail)["ckpt_idx"]
-        ], (
-            "the port is still issued (it truncates strictly-younger only)"
-        )
+        ], "the port is still issued (it truncates strictly-younger only)"
+
 
 class TestL5Promotion:
     """R2 / §3.4: Z is promoted to its BB's end, so its OWN commit frees R."""
@@ -1679,9 +2152,9 @@ class TestL5Promotion:
         commit(b, r_n.bb_idx)
         b.sim_tick()
         b.sim_tick()
-        assert b.hist_head(0) == head_before, (
-            "Z's own commit (naming the live head) advanced the head"
-        )
+        assert (
+            b.hist_head(0) == head_before
+        ), "Z's own commit (naming the live head) advanced the head"
         assert b.get_perf()["rel_commit"] == 0
         # The successor commit releases R: the newer row names it.
         r_next = predict(b, 0x3000, [mk_rec(0)])
@@ -1723,9 +2196,9 @@ class TestL5Backpressure:
         b.sim_tick()
         assert b.squash_req.rdy() is True
         squash(b, r_n.bb_idx, 0x1000, 0x9000, True)
-        assert b.squash_req.rdy() is False, (
-            "the port advertised ready while a squash is outstanding"
-        )
+        assert (
+            b.squash_req.rdy() is False
+        ), "the port advertised ready while a squash is outstanding"
         b.sim_tick()
         assert b.squash_req.rdy() is True
 
@@ -1758,15 +2231,17 @@ class TestL5Backpressure:
         b.sim_tick()
         b.sim_tick()
         b.sim_tick()
-        assert b.cpred._state_ghr[0] == (h0 << 1) | 1, (
-            "the younger bulk squash displaced the older corrective's g'"
-        )
+        assert (
+            b.cpred._state_ghr[0] == (h0 << 1) | 1
+        ), "the younger bulk squash displaced the older corrective's g'"
 
 
 class TestL5BulkSquash:
     """§1.4 type 0: truncate + redirect, no corrective train, no GHR write."""
 
-    def test_a_type_zero_squash_truncates_without_training_or_writing_ghr(self):
+    def test_a_type_zero_squash_truncates_without_training_or_writing_ghr(
+        self,
+    ):
         """L5.11: a bulk squash truncates strictly younger and writes no
         register and no counter."""
         b = make_bpu_v2(ghr_width=8, num_counters=256)
@@ -1779,20 +2254,21 @@ class TestL5BulkSquash:
         ghr_before = b.cpred._state_ghr[0]
         counters_before = counters_snapshot(b)
 
-        squash(b, r_n.bb_idx, 0x1000, 0x9000, False,
-               squash_type=SQUASH_TYPE_BULK)
+        squash(
+            b, r_n.bb_idx, 0x1000, 0x9000, False, squash_type=SQUASH_TYPE_BULK
+        )
         b.sim_tick()
         b.sim_tick()
         assert rows(b) == 1, "the bulk squash did not truncate younger rows"
-        assert b.cpred._state_ghr[0] == ghr_before, (
-            "a type-0 squash wrote the GHR"
-        )
-        assert counters_snapshot(b) == counters_before, (
-            "a type-0 squash trained a counter"
-        )
-        assert b._state_ANB[0] == 1, (
-            "the bulk squash must still re-arm ANB (§3.4-4 applies to both)"
-        )
+        assert (
+            b.cpred._state_ghr[0] == ghr_before
+        ), "a type-0 squash wrote the GHR"
+        assert (
+            counters_snapshot(b) == counters_before
+        ), "a type-0 squash trained a counter"
+        assert (
+            b._state_ANB[0] == 1
+        ), "the bulk squash must still re-arm ANB (§3.4-4 applies to both)"
 
     def test_a_type_zero_squash_never_trains_even_when_taken(self):
         """The corrective train is gated on the TYPE, not on the payload: a
@@ -1803,14 +2279,14 @@ class TestL5BulkSquash:
         b.sim_tick()
         b.sim_tick()
         counters_before = counters_snapshot(b)
-        squash(b, r_n.bb_idx, 0x1000, 0x9000, True,
-               squash_type=SQUASH_TYPE_BULK)
-        b.sim_tick()
-        b.sim_tick()
-        assert counters_snapshot(b) == counters_before, (
-            "a type-0 squash trained a counter (type gate missing)"
+        squash(
+            b, r_n.bb_idx, 0x1000, 0x9000, True, squash_type=SQUASH_TYPE_BULK
         )
-
+        b.sim_tick()
+        b.sim_tick()
+        assert (
+            counters_snapshot(b) == counters_before
+        ), "a type-0 squash trained a counter (type gate missing)"
 
 
 # ---------------------------------------------------------------------------
@@ -1840,6 +2316,14 @@ def quiesce(b, limit=16):
             and b._pending_update[0] is None
             and b._pending_predict[0] is None
             and b._pending_squash[0] is None
+            # 2026-09-25 (plan-set §P2 ruling 4): the commit release is now a
+            # walk that issues a FRESH `release_head` on every pass in which the
+            # retained latch still disagrees with the head, so an EMPTY pending
+            # buffer does not imply "no release is coming".  Wait until the
+            # release counter and the chain head have both been published by
+            # their `@update_ff` (i.e. the walk has landed) instead.
+            and b._next_rel_commit == b._state_rel_commit
+            and h._next_head[0] == h._state_head[0]
         )
         b.sim_tick()
         if idle:
@@ -1920,11 +2404,11 @@ class TestI4ReleaseAccountingAssert:
         for i in range(4):
             predict(b, 0x5000 + 0x40 * i, [mk_rec(0, target=0x9000)])
             quiesce(b)
-        assert b.release_accounting_residual(0) == 0, (
-            "premise: the sequence balances before the leak"
-        )
+        assert (
+            b.release_accounting_residual(0) == 0
+        ), "premise: the sequence balances before the leak"
 
-        b.hist_release_head(0)   # an uncounted release
+        b.hist_release_head(0)  # an uncounted release
         quiesce(b)
         residual = b.release_accounting_residual(0)
         assert residual != 0, (
@@ -1948,15 +2432,15 @@ class TestI4ReleaseAccountingAssert:
         assert perf["alloc_total"] == 1
         assert perf["rel_commit"] == 0 and perf["rel_squash"] == 0
         assert rows(b) == 1, "premise: the row is live"
-        assert perf["alloc_total"] != perf["rel_commit"] + perf["rel_squash"], (
-            "premise: the live-free form IS unbalanced on a correct pass"
-        )
+        assert (
+            perf["alloc_total"] != perf["rel_commit"] + perf["rel_squash"]
+        ), "premise: the live-free form IS unbalanced on a correct pass"
         assert perf["alloc_total"] == (
             perf["rel_commit"] + perf["rel_squash"] + rows(b)
         )
-        assert perf["release_accounting_mismatch"] == 0, (
-            "the revived instrument called a live row a leak"
-        )
+        assert (
+            perf["release_accounting_mismatch"] == 0
+        ), "the revived instrument called a live row a leak"
         assert b.assert_release_accounting(0) == 0
 
     def test_a_squash_truncation_is_counted_as_a_release(self):
@@ -1976,8 +2460,13 @@ class TestI4ReleaseAccountingAssert:
         # A corrective anchored at the OLDEST row truncates the four younger
         # ones: four releases, counted in `rel_squash`.
         squash(
-            b, idx[0], 0x8000, 0x9000, True,
-            br_type=BranchType.DirectCond, inst_size=1,
+            b,
+            idx[0],
+            0x8000,
+            0x9000,
+            True,
+            br_type=BranchType.DirectCond,
+            inst_size=1,
         )
         quiesce(b)
         perf = b.get_perf()
@@ -2020,15 +2509,15 @@ class TestI4ReleaseAccountingAssert:
         b.sim_tick()
         r1 = predict(b, 0x4040, [mk_rec(0, target=0x9000)])
         b.sim_tick()
-        commit(b, r1.bb_idx)          # releases r0
+        commit(b, r1.bb_idx)  # releases r0
         b.sim_tick()
         b.sim_tick()
-        commit(b, r0.bb_idx)          # a late commit for the freed row
+        commit(b, r0.bb_idx)  # a late commit for the freed row
         b.sim_tick()
         b.sim_tick()
-        assert b.get_perf()["assertion_a_violation"] == 1, (
-            "harness premise: the constructed A violation was not counted"
-        )
+        assert (
+            b.get_perf()["assertion_a_violation"] == 1
+        ), "harness premise: the constructed A violation was not counted"
         with pytest.raises(AssertionError):
             b.assert_should_never_fire(0)
 
@@ -2042,9 +2531,9 @@ class TestI4ReleaseAccountingAssert:
         r0 = predict(b, 0x4000, [mk_rec(0, target=0x9000)])
         b.sim_tick()
         b.sim_tick()
-        assert b.get_perf()["i1_violation"] == 0, (
-            "premise: no I1 violation yet"
-        )
+        assert (
+            b.get_perf()["i1_violation"] == 0
+        ), "premise: no I1 violation yet"
         # Take the anchor row's checkpoint out from under it, then resolve a
         # corrective on that anchor.  The row is still live (the release rule
         # has not freed it) but its ckpt image is gone -- exactly the situation
@@ -2052,21 +2541,26 @@ class TestI4ReleaseAccountingAssert:
         # through its public callee interface, so the effect lands the way a
         # real release would.
         row = b.hist_get_by_index(r0.bb_idx)
-        assert row["ckpt_idx"] is not None and row["ckpt_idx"] >= 0, (
-            f"harness premise: the row has a checkpoint ({row['ckpt_idx']})"
-        )
-        assert b.cpred_chkpt_ghr(0, row["ckpt_idx"]) is not None, (
-            "harness premise: the checkpoint image is live before the release"
-        )
+        assert (
+            row["ckpt_idx"] is not None and row["ckpt_idx"] >= 0
+        ), f"harness premise: the row has a checkpoint ({row['ckpt_idx']})"
+        assert (
+            b.cpred_chkpt_ghr(0, row["ckpt_idx"]) is not None
+        ), "harness premise: the checkpoint image is live before the release"
         b.cpred.chkpt_release_head(0)
         b.sim_tick()
         b.sim_tick()
-        assert b.cpred_chkpt_ghr(0, row["ckpt_idx"]) is None, (
-            "harness premise: the checkpoint image is gone"
-        )
+        assert (
+            b.cpred_chkpt_ghr(0, row["ckpt_idx"]) is None
+        ), "harness premise: the checkpoint image is gone"
         squash(
-            b, r0.bb_idx, 0x4000, 0x9000, True,
-            br_type=BranchType.DirectCond, inst_size=1,
+            b,
+            r0.bb_idx,
+            0x4000,
+            0x9000,
+            True,
+            br_type=BranchType.DirectCond,
+            inst_size=1,
         )
         b.sim_tick()
         b.sim_tick()
@@ -2087,9 +2581,9 @@ class TestI4ReleaseAccountingAssert:
         for i in range(3):
             predict(b, 0xB000 + 0x40 * i, [mk_rec(0, target=0xC000)])
             quiesce(b)
-        assert b.assert_should_never_fire(0) == 0, (
-            "the gate rejected a balanced run"
-        )
+        assert (
+            b.assert_should_never_fire(0) == 0
+        ), "the gate rejected a balanced run"
         # No folding corrective has run here, so the pulse is 0 -- and it
         # must not be asserted on in either direction.
         assert b.get_perf()["k_cnt_nonzero"] == 0
@@ -2109,9 +2603,9 @@ class TestI4ReleaseAccountingAssert:
 
         b.hist_release_head(0)
         quiesce(b)
-        assert b.get_perf()["release_accounting_mismatch"] != 0, (
-            "the exported counter is blind to a leak: it is DEAD (F-71)"
-        )
+        assert (
+            b.get_perf()["release_accounting_mismatch"] != 0
+        ), "the exported counter is blind to a leak: it is DEAD (F-71)"
         assert b.get_perf()["release_accounting_mismatch"] == (
             b.release_accounting_residual(0)
         )
@@ -2133,7 +2627,6 @@ class TestI1PerPredictCheck:
     def test_a_stale_ckpt_image_at_a_predict_fires_the_counter(self):
         """Drift the register WITHOUT a re-alloc, then predict on the row."""
         import pytest
-
         from o3.interfaces.bpu_cpred_ifc_v2 import CPredUpdateHistReqV2
 
         def settle(dut):
@@ -2155,10 +2648,12 @@ class TestI1PerPredictCheck:
             "trivially-equal case and must not fire"
         )
         h0 = ckpt_ghr_of(b, r0.bb_idx)
-        assert h0 == ghr_of(b), (
-            f"premise: image {h0} and live {ghr_of(b)} agree before the drift"
-        )
-        assert b._next_ANB[0] == 0, "premise: ANB is clear, no re-alloc pending"
+        assert h0 == ghr_of(
+            b
+        ), f"premise: image {h0} and live {ghr_of(b)} agree before the drift"
+        assert (
+            b._next_ANB[0] == 0
+        ), "premise: ANB is clear, no re-alloc pending"
 
         # Force the register forward with no matching allocation: a push
         # issued straight at cPred, bypassing the `predict_ft` path that would
@@ -2166,16 +2661,16 @@ class TestI1PerPredictCheck:
         # H0 relative to the live register — the §4.6 defect's shape.
         b.cpred.update_hist_req(CPredUpdateHistReqV2(taken_bit=True))
         settle(b)
-        assert ghr_of(b) != h0, (
-            f"premise: the live register did not move ({ghr_of(b)} vs {h0})"
-        )
-        assert ckpt_ghr_of(b, r0.bb_idx) == h0, (
-            "premise: the row's own image did NOT move with it"
-        )
+        assert (
+            ghr_of(b) != h0
+        ), f"premise: the live register did not move ({ghr_of(b)} vs {h0})"
+        assert (
+            ckpt_ghr_of(b, r0.bb_idx) == h0
+        ), "premise: the row's own image did NOT move with it"
         # Drift ALONE is not a violation: I1 is a statement about predicts.
-        assert b.get_perf()["i1_violation"] == 0, (
-            "the checker fired on register drift with no predict on the row"
-        )
+        assert (
+            b.get_perf()["i1_violation"] == 0
+        ), "the checker fired on register drift with no predict on the row"
 
         # The next FT of the SAME BB reuses the row (ANB=0 ⇒ no alloc), so its
         # lookup indexes the live register while the row still names the old
@@ -2306,9 +2801,9 @@ class TestSquashOrphanGate:
             f"the flush record is not the distinct discarded bb_idx set: "
             f"bits={ftq._state_sq_flush_bits[0]:#x}"
         )
-        assert ftq._state_sq_flush_seq[0] == 1, (
-            "the flush record carries no event sequence for pairing"
-        )
+        assert (
+            ftq._state_sq_flush_seq[0] == 1
+        ), "the flush record carries no event sequence for pairing"
 
     def test_the_gate_fires_when_a_strand_saturates_the_arena(self):
         """NON-VACUITY, firing direction — the `rv64ui-p-sw` defect class.
@@ -2327,9 +2822,9 @@ class TestSquashOrphanGate:
         self._tick(b, ftq)
         r1 = predict(b, 0x2000, [mk_rec(0, target=0x3000)])
         self._tick(b, ftq)
-        assert rows(b) == 2 == b._cfg_hist_depth, (
-            "harness premise: arena SATURATED (2/2)"
-        )
+        assert (
+            rows(b) == 2 == b._cfg_hist_depth
+        ), "harness premise: arena SATURATED (2/2)"
         squash(b, r1.bb_idx, 0x2000, 0x9000, True)
         # Flush discarded entries for r0 (OLDER — the orphan) and r1
         # (anchor, kept by design).  r1 is the tail: no younger rows.
@@ -2372,17 +2867,17 @@ class TestSquashOrphanGate:
             ftq, (1 << r0.bb_idx) | (1 << r2.bb_idx) | (1 << r3.bb_idx)
         )
         self._tick(b, ftq, 3)
-        assert b._state_sq_orphan_pending[0] & (1 << r0.bb_idx), (
-            "harness premise: r0 IS tracked as a pending strand"
-        )
+        assert b._state_sq_orphan_pending[0] & (
+            1 << r0.bb_idx
+        ), "harness premise: r0 IS tracked as a pending strand"
         assert rows(b) == 3, "harness premise: arena has room (3/4)"
         assert b.get_perf()["assertion_squash_orphan"] == 0, (
             "a strand with room in the arena was counted fatal: "
             f"perf={b.get_perf()}"
         )
-        assert b.assert_should_never_fire(0) == 0, (
-            "the gate rejected an absorbable (non-saturating) strand"
-        )
+        assert (
+            b.assert_should_never_fire(0) == 0
+        ), "the gate rejected an absorbable (non-saturating) strand"
 
     def test_the_anchor_and_strictly_younger_rows_are_excluded(self):
         """NON-VACUITY of the EXCLUSIONS (pre-clause, pending-level).
@@ -2411,9 +2906,9 @@ class TestSquashOrphanGate:
             f"pending set: {b._state_sq_orphan_pending[0]:#x}"
         )
         assert b.get_perf()["assertion_squash_orphan"] == 0
-        assert b.assert_should_never_fire(0) == 0, (
-            "the gate rejected a clean squash pairing"
-        )
+        assert (
+            b.assert_should_never_fire(0) == 0
+        ), "the gate rejected a clean squash pairing"
         assert b.get_perf()["assertion_a_violation"] == 0
         assert b.get_perf()["release_accounting_mismatch"] == 0
 
@@ -2437,9 +2932,9 @@ class TestSquashOrphanGate:
         self._tick(b, ftq)
         r1 = predict(b, 0x2000, [mk_rec(0, target=0x3000)])
         self._tick(b, ftq)
-        assert rows(b) == 2 == b._cfg_hist_depth, (
-            "harness premise: arena SATURATED (2/2)"
-        )
+        assert (
+            rows(b) == 2 == b._cfg_hist_depth
+        ), "harness premise: arena SATURATED (2/2)"
         squash(b, r1.bb_idx, 0x2000, 0x9000, True)
         self._poke_flush(ftq, (1 << r0.bb_idx) | (1 << r1.bb_idx))
         self._tick(b, ftq, 3)
@@ -2460,9 +2955,9 @@ class TestSquashOrphanGate:
             "a flushed row freed by a later release still counts: "
             f"perf={b.get_perf()}"
         )
-        assert b.assert_should_never_fire(0) == 0, (
-            "the gate rejected a run whose transient flush was released"
-        )
+        assert (
+            b.assert_should_never_fire(0) == 0
+        ), "the gate rejected a run whose transient flush was released"
 
 
 # ---------------------------------------------------------------------------
@@ -2499,18 +2994,19 @@ class TestBulkSquashTruncatesCpredChain:
         r1 = predict(b, 0x2000, [mk_rec(0, target=0x3000)])
         b.sim_tick()
         assert rows(b) == 2, "harness premise: two live rows"
-        assert ckpt_count(b) == 2, (
-            f"harness premise: 1:1 row/ckpt (got {ckpt_count(b)})"
-        )
+        assert (
+            ckpt_count(b) == 2
+        ), f"harness premise: 1:1 row/ckpt (got {ckpt_count(b)})"
         # Bulk (type-0) squash anchored at r0: frees r1's row strictly
         # younger — r1's checkpoint must go with it.
-        squash(b, r0.bb_idx, 0x1000, 0x9000, False,
-               squash_type=SQUASH_TYPE_BULK)
-        b.sim_tick()
-        b.sim_tick()
-        assert rows(b) == 1, (
-            f"the bulk squash should free r1's row (rows={rows(b)})"
+        squash(
+            b, r0.bb_idx, 0x1000, 0x9000, False, squash_type=SQUASH_TYPE_BULK
         )
+        b.sim_tick()
+        b.sim_tick()
+        assert (
+            rows(b) == 1
+        ), f"the bulk squash should free r1's row (rows={rows(b)})"
         assert ckpt_count(b) == 1, (
             "the bulk squash freed r1's ROW but stranded its cPred "
             f"checkpoint (ckpt_count={ckpt_count(b)}, rows={rows(b)}) — "
@@ -2530,8 +3026,14 @@ class TestBulkSquashTruncatesCpredChain:
         r1 = predict(b, 0x2000, [mk_rec(0, target=0x3000)])
         b.sim_tick()
         assert rows(b) == 2 and ckpt_count(b) == 2
-        squash(b, r0.bb_idx, 0x1000, 0x9000, True,  # type-1 corrective
-               squash_type=SQUASH_TYPE_CORRECTIVE)
+        squash(
+            b,
+            r0.bb_idx,
+            0x1000,
+            0x9000,
+            True,  # type-1 corrective
+            squash_type=SQUASH_TYPE_CORRECTIVE,
+        )
         b.sim_tick()
         b.sim_tick()
         assert rows(b) == 1
@@ -2564,15 +3066,20 @@ class TestSec15MispredSquashPulse:
         r0 = predict(b, 0x4000, [mk_rec(0, target=0x9000)])
         b.sim_tick()
         b.sim_tick()
-        assert b.get_perf()["mispred_squash"] == 0, (
-            "premise: no corrective has been issued yet"
-        )
+        assert (
+            b.get_perf()["mispred_squash"] == 0
+        ), "premise: no corrective has been issued yet"
 
         # Issue ONE type-1 corrective. The helper asserts `rdy()` first, so
         # this is the accepted call.
         squash(
-            b, r0.bb_idx, 0x4000, 0x9000, True,
-            br_type=BranchType.DirectCond, inst_size=1,
+            b,
+            r0.bb_idx,
+            0x4000,
+            0x9000,
+            True,
+            br_type=BranchType.DirectCond,
+            inst_size=1,
         )
         assert not b.squash_req.rdy(), (
             "premise: §1.4 one-outstanding — the squash is buffered, so a "
@@ -2628,7 +3135,11 @@ class TestSec15MispredSquashPulse:
         b.sim_tick()
         b.sim_tick()
         squash(
-            b, r1.bb_idx, 0x4040, 0x9000, False,
+            b,
+            r1.bb_idx,
+            0x4040,
+            0x9000,
+            False,
             squash_type=SQUASH_TYPE_BULK,
         )
         b.sim_tick()

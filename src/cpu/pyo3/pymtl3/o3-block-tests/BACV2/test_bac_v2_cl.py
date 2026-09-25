@@ -33,12 +33,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from pymtl3 import (
-    CalleeIfcCL,
-    Component,
-    DefaultPassGroup,
-)
-
+import pytest  # noqa: E402  (after the path bootstrap above)
 from o3.interfaces.bpu_btb_ifc_v2 import (
     BTBWindowRecord,
     BTBWindowResp,
@@ -51,12 +46,17 @@ from o3.interfaces.bpu_squash_ifc import (
     BPUSquashReq,
     BPUSquashResp,
 )
+from pymtl3 import (
+    CalleeIfcCL,
+    Component,
+    DefaultPassGroup,
+)
 
 FT_SIZE = 32  # BAC v2 §9: one aligned window = 32 bytes
 
 # Local aliases so a formation test reads like the spec's status table.
-FTP_RUNNING = 1   # BACStatusV2.Running
-FTP_FTQFULL = 3   # BACStatusV2.FTQFull
+FTP_RUNNING = 1  # BACStatusV2.Running
+FTP_FTQFULL = 3  # BACStatusV2.FTQFull
 
 
 # ---------------------------------------------------------------------------
@@ -162,8 +162,9 @@ class StubBPU:
         idx = s.squash_resp_bb_idx
         if idx is None:
             idx = s.cur_bb_idx
-        return BPUSquashResp(bpu_squash_resp_valid=True,
-                             bpu_squash_resp_bb_idx=idx)
+        return BPUSquashResp(
+            bpu_squash_resp_valid=True, bpu_squash_resp_bb_idx=idx
+        )
 
 
 class StubFTQ:
@@ -185,9 +186,6 @@ class StubFTQ:
         s.squash_calls = []
         s.reset_state_calls = []
         s.invalidate_calls = []
-        # Scriptable "oldest FTQ row" for BAC's type-0 resteer anchor
-        # (F-73 / user ruling 2026-09-23): -1 (INVALID) = empty queue.
-        s.oldest_bb_idx = -1
         # Scriptable "bb_idx of the FTQ entry covering a pc" (type-0 decode
         # anchor rung 2): None = no queued entry covers the pc.
         s.covering_bb_idx = None
@@ -217,8 +215,9 @@ def _alias_harness(child, harness):
     child.script = _script
 
 
-def make_bac_v2(bpu=None, ftq=None, bpu_script=None, ftq_script=None,
-                **kwargs):
+def make_bac_v2(
+    bpu=None, ftq=None, bpu_script=None, ftq_script=None, **kwargs
+):
     """Construct a BACV2 (which OWNS its real BPU/FTQ children), install the
     port-interception harness, DefaultPassGroup + sim_reset.
 
@@ -322,10 +321,7 @@ def make_bac_v2(bpu=None, ftq=None, bpu_script=None, ftq_script=None,
     dut.ftq_is_full.method.method = lambda tid: ftq.full
     dut.ftq_is_ready.method.method = lambda tid: ftq.ready
     dut.ftq_read_head.method.method = lambda tid: None
-    dut.ftq_oldest_bb_idx.method.method = lambda tid: ftq.oldest_bb_idx
-    dut.ftq_bb_idx_covering.method.method = (
-        lambda tid, pc: ftq.covering_bb_idx
-    )
+    dut.ftq_bb_idx_covering.method.method = lambda tid, pc: ftq.covering_bb_idx
     dut.bpu_drain_complete.method.method = lambda tid: bpu.drain
 
     # BAC reads reachability on the child as a PLAIN attribute call
@@ -360,9 +356,19 @@ def make_tick_req(**kwargs):
     return BACBackwardCtrlBus(**kwargs)
 
 
+#: The anchor a synthetic resteer carries unless the test says otherwise
+#: (§1.4 anchor law, 2026-09-25: `bac_resteer_req_bb_idx` is mandatory, so an
+#: anchor-less request FAILS in BAC rather than degrading).  The resteer tests
+#: here are about the protocol — ack timing, FTQ flush, bacPC redirect — so
+#: they ride a valid anchor; a test that wants the negative case passes
+#: `bac_resteer_req_bb_idx=None` or a value its `reachable_hook` rejects.
+RESTEER_ANCHOR = 7
+
+
 def make_resteer_req(**kwargs):
     from o3.interfaces.fetch_bac_ifc import FetchToBACResteerReq
 
+    kwargs.setdefault("bac_resteer_req_bb_idx", RESTEER_ANCHOR)
     return FetchToBACResteerReq(**kwargs)
 
 
@@ -481,19 +487,27 @@ class TestBACV2StatusEnum:
             "_state_reg_bacStatus",
             "_next_placeholder_squash",
         ):
-            assert not hasattr(dut, name), f"deleted v1 state {name} reappeared"
+            assert not hasattr(
+                dut, name
+            ), f"deleted v1 state {name} reappeared"
 
     def test_no_deleted_ports_exist(self):
-        """§1.2/§1.5/§1.7: `ftq_get_by_bb_idx`, `update_predecode` and
-        `get_last_valid_bb_idx` are deleted, not merely unused."""
+        """§1.2/§1.5/§1.7: these ports are deleted, not merely unused.
+
+        `ftq_oldest_bb_idx` and `ftq_invalidate` went on 2026-09-25: the first
+        lost its last consumer with the anchor law, the second was the drain
+        leg's flush channel and v1's `invalidate_ftq` resteer flag never landed
+        in v2."""
         dut = make_bac_v2()
         for name in (
             "ftq_get_by_bb_idx",
             "update_predecode",
             "get_last_valid_bb_idx",
             "ftq_get_oldest_bpu_anchor",
+            "ftq_oldest_bb_idx",
+            "ftq_invalidate",
         ):
-            assert not hasattr(dut, name), f"deleted v1 port {name} reappeared"
+            assert not hasattr(dut, name), f"deleted port {name} reappeared"
 
 
 # ---------------------------------------------------------------------------
@@ -562,32 +576,6 @@ class TestBACV2StatusFSM:
         cycle(dut, make_tick_req())
         assert dut.get_status(0) == BACStatusV2.Idle
 
-    def test_drain_stall_squashes_and_goes_idle(self):
-        """§3.2 P5: drain stall -> type-0 squash + FTQ flush -> Idle.
-
-        The anchor is the FTQ's OLDEST queued row (user ruling 2026-09-23 /
-        PART 2: P5 carries no branch and no resume PC, so it takes the oldest
-        row the thread-wide `ftq_squash` discards) — NEVER `BPU.cur_bb_idx`
-        (the list tail, which frees nothing; `cur_bb_idx` is scripted to a
-        distractor value so a regression to the tail source is caught).
-        """
-        from o3.bac_v2_cl import BACStatusV2
-
-        bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, bpu_script={"cur_bb_idx": 99},
-                          ftq_script={"oldest_bb_idx": 21})
-        dut.set_status(0, BACStatusV2.Running)
-        cycle(dut, make_tick_req(bc_drain_stall=[True]))
-        assert dut.get_status(0) == BACStatusV2.Idle
-        assert ftq.squash_calls == [0]
-        assert bpu.squash_calls[-1].bpu_squash_type == 0
-        assert bpu.squash_calls[-1].bpu_squash_bb_idx == 21, (
-            "P5 (type 0, no branch/resume PC) must anchor at the FTQ's "
-            f"oldest queued row (21), got "
-            f"{bpu.squash_calls[-1].bpu_squash_bb_idx} "
-            "(cur_bb_idx=99 is the list tail — frees nothing)"
-        )
-
     def test_commit_trap_squash_enters_squashing(self):
         """§3.2 P1 (simple/trap leg): bc_commit_squash with a null
         mispredict_inst is a type-0 squash -> Squashing, bacPC <- bc_pc."""
@@ -595,20 +583,21 @@ class TestBACV2StatusFSM:
         from o3.interfaces.backward_ctrl_ifc import CommitInfo
 
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, bpu_script={"cur_bb_idx": 99},
-                          ftq_script={"oldest_bb_idx": 88})
+        dut = make_bac_v2(bpu=bpu, ftq=ftq, bpu_script={"cur_bb_idx": 99})
         dut.set_status(0, BACStatusV2.Running)
         dut.set_pc(0, 0x1000)
-        cycle(dut, make_tick_req(
-            bc_commit_squash=[True],
-            commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
-            bc_bb_idx=[5],
-        ))
+        cycle(
+            dut,
+            make_tick_req(
+                bc_commit_squash=[True],
+                commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
+                bc_bb_idx=[5],
+            ),
+        )
         assert dut.get_status(0) == BACStatusV2.Squashing
         assert dut.get_pc(0) == 0x2000
         assert bpu.squash_calls[-1].bpu_squash_type == 0
-        # type-0 commit leg: the latched head row (2026-09-23 ruling),
-        # not cur=99 and not the ftq_oldest=88
+        # type-0 commit leg: the latched row, never `cur_bb_idx` (99).
         assert bpu.squash_calls[-1].bpu_squash_bb_idx == 5
 
     def test_reject_stall_is_not_a_state(self):
@@ -618,11 +607,15 @@ class TestBACV2StatusFSM:
         from o3.interfaces.bpu_predict_ifc_v2 import BPUPredictFTResp
 
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, bpu_script={
-            "predict_hook": lambda req: BPUPredictFTResp(
-                valid=False, hist_full=True
-            ),
-        })
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            bpu_script={
+                "predict_hook": lambda req: BPUPredictFTResp(
+                    valid=False, hist_full=True
+                ),
+            },
+        )
         dut.set_status(0, BACStatusV2.Running)
         cycle(dut, make_tick_req())
         assert dut.get_status(0) == BACStatusV2.Running
@@ -694,16 +687,24 @@ def mk_rec(offset, target=0, inst_size=1, br_type=4, is_uncond=False):
 def term_at(idx, target):
     """A predict hook returning a terminal at FT-relative index `idx`."""
     return lambda req: BPUPredictFTResp(
-        valid=True, hist_full=False, bb_idx=7, taken_mask=1 << idx,
-        terminal_idx=idx, pred_target=target,
+        valid=True,
+        hist_full=False,
+        bb_idx=7,
+        taken_mask=1 << idx,
+        terminal_idx=idx,
+        pred_target=target,
     )
 
 
 def not_taken(bb_idx=7):
     """A predict hook accepting the FT with no taken member."""
     return lambda req: BPUPredictFTResp(
-        valid=True, hist_full=False, bb_idx=bb_idx, taken_mask=0,
-        terminal_idx=-1, pred_target=0,
+        valid=True,
+        hist_full=False,
+        bb_idx=bb_idx,
+        taken_mask=0,
+        terminal_idx=-1,
+        pred_target=0,
     )
 
 
@@ -720,21 +721,29 @@ class TestBACV2InsertOrder:
 
         def make_full_after_insert(req):
             ftq.script(full=True)  # fullness observed only AFTER the insert
-            return BPUPredictFTResp(valid=True, hist_full=False, bb_idx=3,
-                                    taken_mask=0, terminal_idx=-1,
-                                    pred_target=0)
+            return BPUPredictFTResp(
+                valid=True,
+                hist_full=False,
+                bb_idx=3,
+                taken_mask=0,
+                terminal_idx=-1,
+                pred_target=0,
+            )
 
         bpu.script(predict_hook=make_full_after_insert)
         cycle(dut, make_tick_req())
-        assert len(ftq.inserts) == 1, "the FT was dropped by a post-insert full"
+        assert (
+            len(ftq.inserts) == 1
+        ), "the FT was dropped by a post-insert full"
         assert dut.get_status(0) == FTP_FTQFULL
 
     def test_insert_precedes_the_ftqfull_latch(self):
         """The FTQFull latch is evaluated POST-insert: a full FTQ observed at
         entry must NOT also produce an insert."""
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq,
-                          ftq_script={"full": True}, cfg_initial_pc=0x1000)
+        dut = make_bac_v2(
+            bpu=bpu, ftq=ftq, ftq_script={"full": True}, cfg_initial_pc=0x1000
+        )
         dut.set_status(0, FTP_RUNNING)
         cycle(dut, make_tick_req())
         assert ftq.inserts == []
@@ -808,8 +817,10 @@ class TestBACV2FTFormation:
         dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
         dut.set_status(0, FTP_RUNNING)
         # window_base 0x1000; member at byte offset 12 => slot 6, 4B wide
-        bpu.script(window_records=[mk_rec(6, target=0x9000, inst_size=1)],
-                   predict_hook=term_at(0, 0x9000))
+        bpu.script(
+            window_records=[mk_rec(6, target=0x9000, inst_size=1)],
+            predict_hook=term_at(0, 0x9000),
+        )
         cycle(dut, make_tick_req())
         ins = ftq.inserts[0]
         assert ins.ftq_start_pc == 0x1000
@@ -824,8 +835,10 @@ class TestBACV2FTFormation:
         bpu, ftq = make_stubs()
         dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
         dut.set_status(0, FTP_RUNNING)
-        bpu.script(window_records=[mk_rec(4, target=0x8000, inst_size=0)],
-                   predict_hook=term_at(0, 0x8000))
+        bpu.script(
+            window_records=[mk_rec(4, target=0x8000, inst_size=0)],
+            predict_hook=term_at(0, 0x8000),
+        )
         cycle(dut, make_tick_req())
         assert ftq.inserts[0].ftq_end_pc == 0x1000 + 8 + 2
 
@@ -835,8 +848,9 @@ class TestBACV2FTFormation:
         bpu, ftq = make_stubs()
         dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1008)
         dut.set_status(0, FTP_RUNNING)
-        bpu.script(window_records=[mk_rec(6), mk_rec(10)],
-                   predict_hook=not_taken())
+        bpu.script(
+            window_records=[mk_rec(6), mk_rec(10)], predict_hook=not_taken()
+        )
         cycle(dut, make_tick_req())
         ins = ftq.inserts[0]
         assert ins.ftq_end_pc == 0x1020, "all-NT must end at the window edge"
@@ -866,8 +880,10 @@ class TestBACV2FTFormation:
         bpu, ftq = make_stubs()
         dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
         dut.set_status(0, FTP_RUNNING)
-        bpu.script(window_records=[mk_rec(1, target=0x3000, inst_size=0)],
-                   predict_hook=term_at(0, 0x3000))
+        bpu.script(
+            window_records=[mk_rec(1, target=0x3000, inst_size=0)],
+            predict_hook=term_at(0, 0x3000),
+        )
         cycle(dut, make_tick_req())
         # start 0x1000, member at byte 2, 2B => end 0x1004: both inside the
         # 0x1000 window, and no FT's span crosses 0x1020.
@@ -890,8 +906,11 @@ class TestBACV2FTFormation:
         bpu, ftq = make_stubs()
         dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
         dut.set_status(0, FTP_RUNNING)
-        bpu.script(predict_hook=lambda req: BPUPredictFTResp(
-            valid=False, hist_full=True))
+        bpu.script(
+            predict_hook=lambda req: BPUPredictFTResp(
+                valid=False, hist_full=True
+            )
+        )
         cycle(dut, make_tick_req())
         assert ftq.inserts == []
         assert dut.get_pc(0) == 0x1000
@@ -910,9 +929,14 @@ class TestBACV2FTFormation:
             state["n"] += 1
             if state["n"] == 1:
                 return BPUPredictFTResp(valid=False, hist_full=True)
-            return BPUPredictFTResp(valid=True, hist_full=False, bb_idx=9,
-                                    taken_mask=0, terminal_idx=-1,
-                                    pred_target=0)
+            return BPUPredictFTResp(
+                valid=True,
+                hist_full=False,
+                bb_idx=9,
+                taken_mask=0,
+                terminal_idx=-1,
+                pred_target=0,
+            )
 
         bpu.script(predict_hook=hook)
         cycle(dut, make_tick_req())
@@ -1013,7 +1037,7 @@ class TestBACV2SlotsAbsoluteIndexing:
         )
         cycle(dut, make_tick_req())
         req = bpu.predict_calls[0]
-        assert [r.offset for r in req.records[:req.count]] == [2, 9, 15]
+        assert [r.offset for r in req.records[: req.count]] == [2, 9, 15]
         assert req.window_base == 0x1000
         assert req.start_pc == 0x1004
 
@@ -1046,10 +1070,13 @@ class TestBACV2SquashCancelsPrediction:
         dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
         dut.set_status(0, FTP_RUNNING)
         bpu.script(predict_hook=not_taken())
-        cycle(dut, make_tick_req(
-            bc_commit_squash=[True],
-            commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
-        ))
+        cycle(
+            dut,
+            make_tick_req(
+                bc_commit_squash=[True],
+                commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
+            ),
+        )
         assert ftq.inserts == []
         assert bpu.window_calls == []
         assert bpu.predict_calls == []
@@ -1064,10 +1091,13 @@ class TestBACV2SquashCancelsPrediction:
         dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
         dut.set_status(0, FTP_RUNNING)
         bpu.script(predict_hook=not_taken())
-        cycle(dut, make_tick_req(
-            bc_commit_squash=[True],
-            commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
-        ))
+        cycle(
+            dut,
+            make_tick_req(
+                bc_commit_squash=[True],
+                commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
+            ),
+        )
         assert dut.get_pc(0) == 0x2000
         assert ftq.inserts == []
         cycle(dut, make_tick_req())
@@ -1080,10 +1110,15 @@ class TestBACV2SquashCancelsPrediction:
         dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
         dut.set_status(0, FTP_RUNNING)
         bpu.script(predict_hook=not_taken())
-        cycle(dut, make_tick_req(
-            dec_bpu_squash=True, dec_bpu_tid=0, dec_bpu_next_pc=0x3000,
-            dec_bpu_bb_idx=4,
-        ))
+        cycle(
+            dut,
+            make_tick_req(
+                dec_bpu_squash=True,
+                dec_bpu_tid=0,
+                dec_bpu_next_pc=0x3000,
+                dec_bpu_bb_idx=4,
+            ),
+        )
         assert ftq.inserts == []
         assert bpu.predict_calls == []
         assert dut.get_pc(0) == 0x3000
@@ -1094,22 +1129,31 @@ class TestBACV2SquashCancelsPrediction:
         dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
         dut.set_status(0, FTP_RUNNING)
         bpu.script(predict_hook=not_taken())
-        cycle(dut, make_tick_req(
-            dec_bpu_squash=True, dec_bpu_tid=0, dec_bpu_next_pc=0x3000,
-        ))
+        cycle(
+            dut,
+            make_tick_req(
+                dec_bpu_squash=True,
+                dec_bpu_tid=0,
+                dec_bpu_next_pc=0x3000,
+            ),
+        )
         cycle(dut, make_tick_req())
         assert ftq.inserts[0].ftq_start_pc == 0x3000
 
     def test_squash_flushes_the_ftq_in_the_same_cycle(self):
-        """§3.2 P1/P3a/P5: each squash source issues `ftq_squash(tid)`."""
+        """§3.2 P1/P3a: each squash source issues `ftq_squash(tid)` in the
+        cycle it squashes.  (P5 drain is deleted, 2026-09-25; its
+        no-effect contract is pinned by
+        `TestType0AnchorSourcing.test_bc_drain_stall_has_no_effect_on_bac`.)"""
         from o3.interfaces.backward_ctrl_ifc import CommitInfo
 
         for req in (
-            make_tick_req(bc_commit_squash=[True],
-                          commit_info=[CommitInfo(pc=0x2000)]),
-            make_tick_req(dec_bpu_squash=True, dec_bpu_tid=0,
-                          dec_bpu_next_pc=0x3000),
-            make_tick_req(bc_drain_stall=[True]),
+            make_tick_req(
+                bc_commit_squash=[True], commit_info=[CommitInfo(pc=0x2000)]
+            ),
+            make_tick_req(
+                dec_bpu_squash=True, dec_bpu_tid=0, dec_bpu_next_pc=0x3000
+            ),
         ):
             dut = make_bac_v2(ftq_script={"full": True})
             dut.set_status(0, FTP_RUNNING)
@@ -1118,68 +1162,83 @@ class TestBACV2SquashCancelsPrediction:
 
 
 class TestType0AnchorSourcing:
-    """§1.4 flush-point rule (user ruling 2026-09-23, PART 2): every type-0
-    source anchors so that
-        {rows strictly younger than bb_idx} == {rows whose FTs this squash
-                                                flushed} − {bb_idx}.
-    `BPU.cur_bb_idx` (the list TAIL) frees nothing and is NEVER a source;
-    each type-0 path sources from its own flush point:
+    """§1.4 anchor law (2026-09-25, absolute): every type-0 source names the
+    row of ITS OWN causing instruction, and BAC never substitutes one.
 
-      * COMMIT-ORIGIN (P1 trap/squashAfter): the round-28 latch
-        (`bc_bb_idx`) via `_type0_anchor`, FTQ-oldest fallback — unchanged
-        (pinned in `TestSquashAnchorFreesTheFlushedRows`).
-      * RESTEER (P0): the FTQ's oldest queued row — unchanged.
-      * DECODE (P3a type 0): the `bb_idx` of the FT that contains the
-        resteer branch — carried as `dec_bpu_bb_idx` when it names a live
-        row; else the FTQ entry covering the branch PC; else FTQ-oldest.
-      * DRAIN (P5): the FTQ's oldest queued row (no branch, no resume PC).
+        {rows strictly younger than bb_idx} == {rows whose FTs this squash
+                                                flushed} − {bb_idx}
+
+    `hist_squash_to` frees only rows strictly younger than the anchor, so a
+    newest-row anchor frees the empty set — the mechanism that stranded the
+    `rv64ua-p-lrsc` rows.  Both values that could be mistaken for one are
+    forbidden as sources: `BPU.cur_bb_idx` (the list tail) and
+    `FTQ.get_oldest_bpu_anchor()` (a near-tail row on a wrong-path burst; that
+    caller port is deleted).  An absent, negative or unreachable anchor is a
+    FAILURE, not a condition to paper over — `_anchor_or_fail` raises.
+
+    Sources, in the order the code consults them:
+      * RESTEER (P0): `bac_resteer_req_bb_idx`, stamped by the producing FT
+        (`per_thread_fetch_cl`'s control-miss leg).  No other resteer producer
+        exists: fetch's PC-below-range arm turned out to be a *duplicate* of
+        the squash BAC had already taken and now merely waits.
+      * COMMIT-ORIGIN (P1 trap / squashAfter): the round-28 latch `bc_bb_idx`.
+      * DECODE (P3a type 0): rung 1 `dec_bpu_bb_idx` (the FT that contains the
+        resteer branch) when it names a live row; rung 2 the `bb_idx` of the
+        FTQ entry covering the branch PC; otherwise it fails.
     Type-1 anchors at Z's stamped row (BPredUnit §3.4, unchanged).
     """
 
     def test_type0_commit_anchor_ignores_cur_bb_idx(self):
-        """2026-09-23 ruling (moved out of the cur_bb_idx pin): the type-0
-        COMMIT leg anchors at the LATCHED HEAD row (`bc_bb_idx`, reachable),
-        with the FTQ oldest as fallback — NEVER `BPU.cur_bb_idx` (the list
-        tail; BAC §3.2 P1's "else BPU.cur_bb_idx" is FLAGGED DEFECTIVE).
-        All other candidates are scripted different so a wrong source is
-        caught: cur=77 (the tail), ftq_oldest=30 (fresher than the latch
-        domain), and a BAC register (none exists)."""
+        """The type-0 COMMIT leg anchors at the LATCHED row (`bc_bb_idx`),
+        never `BPU.cur_bb_idx`.  `cur_bb_idx` is scripted to a different value
+        so a regression to the tail source is caught."""
         from o3.interfaces.backward_ctrl_ifc import CommitInfo
 
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, bpu_script={"cur_bb_idx": 77},
-                          ftq_script={"oldest_bb_idx": 30},
-                          cfg_initial_pc=0x1000)
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            bpu_script={"cur_bb_idx": 77},
+            cfg_initial_pc=0x1000,
+        )
         dut.set_status(0, FTP_RUNNING)
-        cycle(dut, make_tick_req(
-            bc_commit_squash=[True],
-            commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
-            bc_bb_idx=[3],
-        ))
+        cycle(
+            dut,
+            make_tick_req(
+                bc_commit_squash=[True],
+                commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
+                bc_bb_idx=[3],
+            ),
+        )
         assert bpu.squash_calls[-1].bpu_squash_bb_idx == 3
 
     def test_decode_type0_anchor_is_the_ft_stamped_row(self):
-        """User ruling 3: the resteer branch's row comes from the FT that
-        contains it — carried on the decode bundle as `dec_bpu_bb_idx`.
-        When it names a live row it IS the anchor (rung 1), never
-        `BPU.cur_bb_idx` (the tail; frees nothing)."""
+        """Rung 1: the resteer branch's row rides the decode bundle as
+        `dec_bpu_bb_idx`.  When it names a live row it IS the anchor."""
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq,
-                          bpu_script={"cur_bb_idx": 5},
-                          ftq_script={"oldest_bb_idx": 3,
-                                      "covering_bb_idx": 7},
-                          cfg_initial_pc=0x1000)
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            bpu_script={"cur_bb_idx": 5},
+            ftq_script={"covering_bb_idx": 7},
+            cfg_initial_pc=0x1000,
+        )
         dut.set_status(0, FTP_RUNNING)
-        cycle(dut, make_tick_req(
-            dec_bpu_squash=True, dec_bpu_tid=0, dec_bpu_next_pc=0x3000,
-            dec_bpu_pc=0x2800, dec_bpu_bb_idx=9,
-        ))
+        cycle(
+            dut,
+            make_tick_req(
+                dec_bpu_squash=True,
+                dec_bpu_tid=0,
+                dec_bpu_next_pc=0x3000,
+                dec_bpu_pc=0x2800,
+                dec_bpu_bb_idx=9,
+            ),
+        )
         assert bpu.squash_calls[-1].bpu_squash_bb_idx == 9, (
             "P3a type 0 must anchor at the FT-stamped row of the resteer "
             f"branch (dec_bpu_bb_idx=9), got "
             f"{bpu.squash_calls[-1].bpu_squash_bb_idx} "
-            "(cur=5, covering=7, oldest=3 — none of them may win while "
-            "the stamped row is live)"
+            "(cur=5 and covering=7 must not win while the stamped row is live)"
         )
 
     def test_decode_type0_absent_latch_falls_to_the_ft_covering_the_pc(
@@ -1187,143 +1246,159 @@ class TestType0AnchorSourcing:
     ):
         """Rung 2: `None` means ABSENT (Fix 3 convention — never coerced to
         0, which is a legal row).  With no stamped row the anchor is the
-        `bb_idx` of the FTQ entry covering the resteer branch's PC."""
+        `bb_idx` of the FTQ entry covering the resteer branch's PC — a row
+        derived from the branch, which is what the law requires."""
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq,
-                          bpu_script={"cur_bb_idx": 5},
-                          ftq_script={"oldest_bb_idx": 3,
-                                      "covering_bb_idx": 7},
-                          cfg_initial_pc=0x1000)
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            bpu_script={"cur_bb_idx": 5},
+            ftq_script={"covering_bb_idx": 7},
+            cfg_initial_pc=0x1000,
+        )
         dut.set_status(0, FTP_RUNNING)
-        cycle(dut, make_tick_req(
-            dec_bpu_squash=True, dec_bpu_tid=0, dec_bpu_next_pc=0x3000,
-            dec_bpu_pc=0x2800, dec_bpu_bb_idx=None,
-        ))
+        cycle(
+            dut,
+            make_tick_req(
+                dec_bpu_squash=True,
+                dec_bpu_tid=0,
+                dec_bpu_next_pc=0x3000,
+                dec_bpu_pc=0x2800,
+                dec_bpu_bb_idx=None,
+            ),
+        )
         assert bpu.squash_calls[-1].bpu_squash_bb_idx == 7, (
             "with an absent latch the anchor must come from the FTQ entry "
             f"covering the branch PC (7), got "
-            f"{bpu.squash_calls[-1].bpu_squash_bb_idx} "
-            "(cur=5 and oldest=3 must not win while the covering entry exists)"
+            f"{bpu.squash_calls[-1].bpu_squash_bb_idx} (cur=5 must not win)"
         )
 
-    def test_decode_type0_unreachable_latch_and_no_covering_entry_falls_to(
+    def test_decode_type0_unreachable_latch_with_no_covering_entry_raises(
         self,
     ):
-        """Rung 3: an in-range-but-unreachable latch (R15 pre-filter — a
-        stale anchor must never reach the BPU's assertion) AND no queued
-        entry covering the PC both fall through to the FTQ's oldest queued
-        row — never `BPU.cur_bb_idx`."""
+        """No rung answers: the latch names a row that is already gone AND no
+        queued entry covers the PC.  Under the withdrawn rule this fell back to
+        the FTQ's oldest queued row, which freed nothing; now it FAILS."""
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq,
-                          bpu_script={"cur_bb_idx": 5},
-                          ftq_script={"oldest_bb_idx": 3,
-                                      "covering_bb_idx": None},
-                          cfg_initial_pc=0x1000)
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            bpu_script={"cur_bb_idx": 5},
+            ftq_script={"covering_bb_idx": None},
+            cfg_initial_pc=0x1000,
+        )
         dut.set_status(0, FTP_RUNNING)
         bpu.script(reachable_hook=lambda tid, row: False)
-        cycle(dut, make_tick_req(
-            dec_bpu_squash=True, dec_bpu_tid=0, dec_bpu_next_pc=0x3000,
-            dec_bpu_pc=0x2800, dec_bpu_bb_idx=9,
-        ))
-        assert bpu.squash_calls[-1].bpu_squash_bb_idx == 3, (
-            "an unreachable latch with no covering FT entry must fall back "
-            f"to the FTQ-oldest row (3), got "
-            f"{bpu.squash_calls[-1].bpu_squash_bb_idx} (cur=5)"
-        )
+        with pytest.raises(AssertionError, match="not reachable from head"):
+            cycle(
+                dut,
+                make_tick_req(
+                    dec_bpu_squash=True,
+                    dec_bpu_tid=0,
+                    dec_bpu_next_pc=0x3000,
+                    dec_bpu_pc=0x2800,
+                    dec_bpu_bb_idx=9,
+                ),
+            )
+        assert bpu.squash_calls == [], "a rejected anchor must not squash"
 
-    def test_drain_type0_anchor_is_the_ftq_oldest_row(self):
-        """P5 (drain) carries no branch and no resume PC: the anchor is the
-        oldest row the thread-wide `ftq_squash(tid)` discards — the FTQ's
-        oldest queued row.  NEVER `BPU.cur_bb_idx` (the tail, frees nothing)."""
-        bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, bpu_script={"cur_bb_idx": 31},
-                          ftq_script={"oldest_bb_idx": 12},
-                          cfg_initial_pc=0x1000)
-        dut.set_status(0, FTP_RUNNING)
-        cycle(dut, make_tick_req(bc_drain_stall=[True]))
-        assert bpu.squash_calls[-1].bpu_squash_bb_idx == 12, (
-            "P5 (drain, type 0) must anchor at the FTQ's oldest queued row "
-            f"(12), got {bpu.squash_calls[-1].bpu_squash_bb_idx} "
-            "(cur_bb_idx=31 is the list tail — frees nothing)"
-        )
+    def test_commit_type0_no_anchor_sentinel_raises(self):
+        """A commit-origin type-0 squash with the no-anchor sentinel must
+        fail rather than free nothing.  This is the fresh-thread case the
+        withdrawn rule answered with `valid=0`/FTQ-oldest."""
+        from o3.interfaces.backward_ctrl_ifc import CommitInfo
 
-    def test_the_anchor_is_re_read_every_squash_not_latched(self):
-        """§2.1: "No row state either" — BAC never *maintains* a row idx, so
-        a changed FTQ-oldest row must be picked up on the next squash."""
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, bpu_script={"cur_bb_idx": 99},
-                          ftq_script={"oldest_bb_idx": 1},
-                          cfg_initial_pc=0x1000)
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            bpu_script={"cur_bb_idx": 99},
+            cfg_initial_pc=0x1000,
+        )
         dut.set_status(0, FTP_RUNNING)
-        cycle(dut, make_tick_req(bc_drain_stall=[True]))
+        with pytest.raises(AssertionError, match="no-anchor sentinel"):
+            cycle(
+                dut,
+                make_tick_req(
+                    bc_commit_squash=[True],
+                    commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
+                    bc_bb_idx=[-1],
+                ),
+            )
+        assert bpu.squash_calls == []
+
+    def test_the_anchor_is_read_from_each_request_not_latched(self):
+        """§2.1: "No row state either" — BAC never *maintains* a row idx, so a
+        changed anchor must be picked up by the next squash.  Driven through
+        the resteer, whose anchor rides each request."""
+        bpu, ftq = make_stubs()
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            bpu_script={"cur_bb_idx": 99},
+            cfg_initial_pc=0x1000,
+        )
+        dut.set_status(0, FTP_RUNNING)
+        dut.bac_resteer_from_fetch(
+            make_resteer_req(
+                bac_resteer_req_valid=True,
+                bac_resteer_req_pc=0x5000,
+                bac_resteer_req_tid=0,
+                bac_resteer_req_bb_idx=1,
+            )
+        )
+        cycle(dut, make_tick_req())
         assert bpu.squash_calls[-1].bpu_squash_bb_idx == 1
-        ftq.script(oldest_bb_idx=2)
         dut.set_status(0, FTP_RUNNING)
-        cycle(dut, make_tick_req(bc_drain_stall=[True]))
+        dut.bac_resteer_from_fetch(
+            make_resteer_req(
+                bac_resteer_req_valid=True,
+                bac_resteer_req_pc=0x6000,
+                bac_resteer_req_tid=0,
+                bac_resteer_req_bb_idx=2,
+            )
+        )
+        cycle(dut, make_tick_req())
         assert bpu.squash_calls[-1].bpu_squash_bb_idx == 2
 
-    def test_a_fresh_thread_with_no_live_row_sends_the_invalid_anchor(self):
-        """§1.5 anchor contract: `valid=0` only when no row is live anywhere
-        (fresh thread, no FT issued).  The FTQ is empty, so its oldest row is
-        INVALID (-1) and there is nothing to truncate.  BAC asserts nothing
-        and falls back to nothing: the value is forwarded verbatim (the BPU
-        guards).  `cur_bb_idx` is a distractor — the tail source must not win
-        even here."""
+    def test_bc_drain_stall_has_no_effect_on_bac(self):
+        """P5 (drain) is DELETED (2026-09-25): no producer sets `stalls_drain`
+        in any composed run and the leg carried no anchor of its own, so BAC
+        does not read the signal at all.  This pins the deletion — a silently
+        reintroduced drain leg would squash or change state here."""
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, bpu_script={"cur_bb_idx": 99})
+        dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
         dut.set_status(0, FTP_RUNNING)
         cycle(dut, make_tick_req(bc_drain_stall=[True]))
-        assert bpu.squash_calls[-1].bpu_squash_bb_idx == -1, (
-            "a fresh thread's empty FTQ must forward the INVALID anchor "
-            f"(-1), got {bpu.squash_calls[-1].bpu_squash_bb_idx} "
-            "(cur_bb_idx=99 must not be sourced as an anchor)"
-        )
+        assert dut.get_status(0) == FTP_RUNNING
+        assert bpu.squash_calls == []
+        assert ftq.squash_calls == []
 
 
 class TestBACV2RetryNeverDrop:
     """§1.4 R9: `rdy() == False` means RETRY, never drop (plan §7 test 6.9)."""
-
-    def test_drain_squash_under_backpressure_is_retried(self):
-        """P5's Idle transition and the R9 squash retry are separate effects:
-        the FTQ flush and Idle happen now, the BPU truncation is re-issued.
-
-        The anchor rides the retry slot from the FTQ's oldest queued row
-        (P5's type-0 source, user ruling 2026-09-23); `cur_bb_idx` is a
-        distractor so a regression to the tail source is caught."""
-        bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000,
-                          bpu_script={"squash_rdy": False, "cur_bb_idx": 99},
-                          ftq_script={"oldest_bb_idx": 6})
-        dut.set_status(0, FTP_RUNNING)
-        cycle(dut, make_tick_req(bc_drain_stall=[True]))
-        assert bpu.squash_calls == [], "no squash can be issued under rdy=0"
-        assert dut.get_status(0) == 0, "P5 still reaches Idle"
-        assert ftq.squash_calls == [0], "the FTQ flush is not deferred"
-        # next cycle the squash lands, from the retry slot
-        bpu.script(squash_rdy=True)
-        cycle(dut, make_tick_req())
-        assert len(bpu.squash_calls) == 1
-        assert bpu.squash_calls[0].bpu_squash_type == 0
-        assert bpu.squash_calls[0].bpu_squash_bb_idx == 6, (
-            "the retried P5 squash must carry the FTQ-oldest anchor (6), "
-            f"got {bpu.squash_calls[0].bpu_squash_bb_idx} (cur=99)"
-        )
 
     def test_a_squash_under_backpressure_is_not_discarded(self):
         """Cycle N: `rdy()=False`; cycle N+1: the same squash is issued."""
         from o3.interfaces.backward_ctrl_ifc import CommitInfo
 
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000,
-                          bpu_script={"cur_bb_idx": 99},
-                          ftq_script={"oldest_bb_idx": 88})
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            cfg_initial_pc=0x1000,
+            bpu_script={"cur_bb_idx": 99},
+        )
         dut.set_status(0, FTP_RUNNING)
         bpu.script(squash_rdy=False)
-        cycle(dut, make_tick_req(
-            bc_commit_squash=[True],
-            commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
-            bc_bb_idx=[13],
-        ))
+        cycle(
+            dut,
+            make_tick_req(
+                bc_commit_squash=[True],
+                commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
+                bc_bb_idx=[13],
+            ),
+        )
         assert bpu.squash_calls == []
         bpu.script(squash_rdy=True)
         cycle(dut, make_tick_req())
@@ -1336,25 +1411,38 @@ class TestBACV2RetryNeverDrop:
         """§1.4: "BAC buffers (`_pending_bac_resteer` for resteer ...) until
         `rdy()` returns".
 
-        The anchor rides the retry slot from the FTQ's oldest row (user
-        ruling 2026-09-23) — scripted here; `cur_bb_idx` is deliberately
-        different so a regression to the tail source is caught."""
+        The anchor rides the retry slot from the REQUEST (anchor law 2026-09-25
+        — the producer stamps the row, BAC never substitutes); `cur_bb_idx` is
+        deliberately different so a regression to the tail source is caught.
+        The FTQ flush is NOT deferred with the truncation: it happens in the
+        cycle the resteer is consumed."""
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000,
-                          bpu_script={"cur_bb_idx": 99},
-                          ftq_script={"oldest_bb_idx": 8})
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            cfg_initial_pc=0x1000,
+            bpu_script={"cur_bb_idx": 99},
+        )
         dut.set_status(0, FTP_RUNNING)
         bpu.script(squash_rdy=False)
-        dut.bac_resteer_from_fetch(make_resteer_req(
-            bac_resteer_req_valid=True, bac_resteer_req_pc=0x5000,
-            bac_resteer_req_tid=0,
-        ))
+        dut.bac_resteer_from_fetch(
+            make_resteer_req(
+                bac_resteer_req_valid=True,
+                bac_resteer_req_pc=0x5000,
+                bac_resteer_req_tid=0,
+                bac_resteer_req_bb_idx=8,
+            )
+        )
         dut.sim_tick()
         assert bpu.squash_calls == []
+        assert ftq.squash_calls == [0], "the FTQ flush is not deferred"
         bpu.script(squash_rdy=True)
         dut.sim_tick()
         assert len(bpu.squash_calls) == 1
-        assert bpu.squash_calls[0].bpu_squash_bb_idx == 8
+        assert bpu.squash_calls[0].bpu_squash_bb_idx == 8, (
+            "the retried squash must re-issue the request's anchor (8), got "
+            f"{bpu.squash_calls[0].bpu_squash_bb_idx} (cur=99)"
+        )
 
     def test_the_resteer_buffer_is_the_retry_mechanism(self):
         """The retry is a re-issue of the SAME request (same pc), not a new
@@ -1364,10 +1452,13 @@ class TestBACV2RetryNeverDrop:
         dut.set_status(0, FTP_RUNNING)
         bpu.script(squash_rdy=False)
         assert dut.bac_resteer_from_fetch.rdy()
-        dut.bac_resteer_from_fetch(make_resteer_req(
-            bac_resteer_req_valid=True, bac_resteer_req_pc=0x5000,
-            bac_resteer_req_tid=0,
-        ))
+        dut.bac_resteer_from_fetch(
+            make_resteer_req(
+                bac_resteer_req_valid=True,
+                bac_resteer_req_pc=0x5000,
+                bac_resteer_req_tid=0,
+            )
+        )
         # the buffer is occupied, so a second resteer cannot be accepted
         assert dut.bac_resteer_from_fetch.rdy() is False
         dut.sim_tick()
@@ -1390,14 +1481,22 @@ class TestBACV2ResteerProtocol:
     def test_resteer_is_buffered_unconditionally(self):
         """No drop-guard: even in Squashing and even with the FTQ full, the
         request is accepted (dropping deadlocks the FTQ drain)."""
-        for status in (FTP_RUNNING, 2, FTP_FTQFULL, 0):  # Running/Squashing/FTQFull/Idle
+        for status in (
+            FTP_RUNNING,
+            2,
+            FTP_FTQFULL,
+            0,
+        ):  # Running/Squashing/FTQFull/Idle
             dut = make_bac_v2(ftq_script={"full": True})
             dut.set_status(0, status)
             assert dut.bac_resteer_from_fetch.rdy(), f"slot busy at {status}"
-            dut.bac_resteer_from_fetch(make_resteer_req(
-                bac_resteer_req_valid=True, bac_resteer_req_pc=0x5000,
-                bac_resteer_req_tid=0,
-            ))
+            dut.bac_resteer_from_fetch(
+                make_resteer_req(
+                    bac_resteer_req_valid=True,
+                    bac_resteer_req_pc=0x5000,
+                    bac_resteer_req_tid=0,
+                )
+            )
             assert dut._pending_bac_resteer[0] is not None
 
     def test_resteer_ack_is_a_registered_single_cycle_pulse(self):
@@ -1406,10 +1505,13 @@ class TestBACV2ResteerProtocol:
         dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
         dut.set_status(0, FTP_RUNNING)
         assert dut.get_resteer_ack(0) is False
-        dut.bac_resteer_from_fetch(make_resteer_req(
-            bac_resteer_req_valid=True, bac_resteer_req_pc=0x5000,
-            bac_resteer_req_tid=0,
-        ))
+        dut.bac_resteer_from_fetch(
+            make_resteer_req(
+                bac_resteer_req_valid=True,
+                bac_resteer_req_pc=0x5000,
+                bac_resteer_req_tid=0,
+            )
+        )
         dut.sim_tick()  # N: buffered + consumed
         assert dut.get_resteer_ack(0) is False, "not visible in cycle N"
         dut.sim_tick()  # N+1: the registered pulse reaches the output
@@ -1419,17 +1521,24 @@ class TestBACV2ResteerProtocol:
 
     def test_resteer_redirects_bacpc_and_flushes_the_ftq(self):
         """§1.4: the resteer issues a type-0 squash + FTQ flush and sets
-        `bacPC <- pc`.  Its anchor is the FTQ's oldest row (2026-09-23
-        ruling); `cur_bb_idx` is scripted different to pin the source."""
+        `bacPC <- pc`.  Its anchor is the row the request carries (anchor law
+        2026-09-25); `cur_bb_idx` is scripted different to pin the source."""
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, bpu_script={"cur_bb_idx": 99},
-                          ftq_script={"oldest_bb_idx": 17},
-                          cfg_initial_pc=0x1000)
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            bpu_script={"cur_bb_idx": 99},
+            cfg_initial_pc=0x1000,
+        )
         dut.set_status(0, FTP_RUNNING)
-        dut.bac_resteer_from_fetch(make_resteer_req(
-            bac_resteer_req_valid=True, bac_resteer_req_pc=0x5000,
-            bac_resteer_req_tid=0,
-        ))
+        dut.bac_resteer_from_fetch(
+            make_resteer_req(
+                bac_resteer_req_valid=True,
+                bac_resteer_req_pc=0x5000,
+                bac_resteer_req_tid=0,
+                bac_resteer_req_bb_idx=17,
+            )
+        )
         dut.sim_tick()
         assert dut.get_pc(0) == 0x5000
         assert ftq.squash_calls == [0]
@@ -1437,7 +1546,9 @@ class TestBACV2ResteerProtocol:
         assert bpu.squash_calls[0].bpu_squash_type == 0
         assert bpu.squash_calls[0].bpu_squash_bb_idx == 17
 
-    def test_resteer_is_consumed_after_the_auto_transition_and_overrides_it(self):
+    def test_resteer_is_consumed_after_the_auto_transition_and_overrides_it(
+        self,
+    ):
         """§1.4: "consumes in tick **after** the Squashing->Running
         auto-transition (resteer overrides)".  So a resteer arriving while
         Squashing leaves the thread Squashing again, not Running."""
@@ -1445,10 +1556,13 @@ class TestBACV2ResteerProtocol:
         dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
         dut.set_status(0, 2)  # Squashing
         dut.sim_tick()  # commit the Squashing status
-        dut.bac_resteer_from_fetch(make_resteer_req(
-            bac_resteer_req_valid=True, bac_resteer_req_pc=0x5000,
-            bac_resteer_req_tid=0,
-        ))
+        dut.bac_resteer_from_fetch(
+            make_resteer_req(
+                bac_resteer_req_valid=True,
+                bac_resteer_req_pc=0x5000,
+                bac_resteer_req_tid=0,
+            )
+        )
         dut.sim_tick()
         assert dut.get_status(0) == 2, "the resteer must override the auto-tx"
         assert dut.get_pc(0) == 0x5000
@@ -1459,10 +1573,13 @@ class TestBACV2ResteerProtocol:
         bpu, ftq = make_stubs()
         dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
         dut.set_status(0, FTP_RUNNING)
-        dut.bac_resteer_from_fetch(make_resteer_req(
-            bac_resteer_req_valid=True, bac_resteer_req_pc=0x5000,
-            bac_resteer_req_tid=0,
-        ))
+        dut.bac_resteer_from_fetch(
+            make_resteer_req(
+                bac_resteer_req_valid=True,
+                bac_resteer_req_pc=0x5000,
+                bac_resteer_req_tid=0,
+            )
+        )
         dut.sim_tick()
         assert dut.get_status(0) == 2
         dut.sim_tick()
@@ -1474,10 +1591,13 @@ class TestBACV2ResteerProtocol:
         dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
         dut.set_status(0, FTP_RUNNING)
         bpu.script(predict_hook=not_taken())
-        dut.bac_resteer_from_fetch(make_resteer_req(
-            bac_resteer_req_valid=True, bac_resteer_req_pc=0x5000,
-            bac_resteer_req_tid=0,
-        ))
+        dut.bac_resteer_from_fetch(
+            make_resteer_req(
+                bac_resteer_req_valid=True,
+                bac_resteer_req_pc=0x5000,
+                bac_resteer_req_tid=0,
+            )
+        )
         dut.sim_tick()
         assert ftq.inserts == []
         dut.sim_tick()
@@ -1489,10 +1609,13 @@ class TestBACV2ResteerProtocol:
         bpu, ftq = make_stubs()
         dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
         dut.set_status(0, FTP_RUNNING)
-        dut.bac_resteer_from_fetch(make_resteer_req(
-            bac_resteer_req_valid=False, bac_resteer_req_pc=0x5000,
-            bac_resteer_req_tid=0,
-        ))
+        dut.bac_resteer_from_fetch(
+            make_resteer_req(
+                bac_resteer_req_valid=False,
+                bac_resteer_req_pc=0x5000,
+                bac_resteer_req_tid=0,
+            )
+        )
         dut.sim_tick()
         assert dut.get_resteer_ack(0) is False
         assert dut.get_pc(0) != 0x5000, "no redirect"
@@ -1502,14 +1625,18 @@ class TestBACV2ResteerProtocol:
     def test_resteer_ack_is_per_thread(self):
         """BAC v2 §2.1: `_next_resteer_ack[tid]` — the ack is per-thread."""
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_num_threads=2,
-                          cfg_initial_pc=0x1000)
+        dut = make_bac_v2(
+            bpu=bpu, ftq=ftq, cfg_num_threads=2, cfg_initial_pc=0x1000
+        )
         dut.set_status(0, FTP_RUNNING)
         dut.set_status(1, FTP_RUNNING)
-        dut.bac_resteer_from_fetch(make_resteer_req(
-            bac_resteer_req_valid=True, bac_resteer_req_pc=0x5000,
-            bac_resteer_req_tid=1,
-        ))
+        dut.bac_resteer_from_fetch(
+            make_resteer_req(
+                bac_resteer_req_valid=True,
+                bac_resteer_req_pc=0x5000,
+                bac_resteer_req_tid=1,
+            )
+        )
         dut.sim_tick()  # N: tid 1's resteer is consumed
         assert dut.get_pc(1) == 0x5000, "only tid 1 is redirected"
         assert dut.get_pc(0) != 0x5000, "tid 0 is untouched"
@@ -1523,28 +1650,51 @@ class TestBACV2ResteerProtocol:
         bpu, ftq = make_stubs()
         dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
         dut.set_status(0, FTP_RUNNING)
-        dut.bac_resteer_from_fetch(make_resteer_req(
-            bac_resteer_req_valid=True, bac_resteer_req_pc=0x5000,
-            bac_resteer_req_tid=0,
-        ))
+        dut.bac_resteer_from_fetch(
+            make_resteer_req(
+                bac_resteer_req_valid=True,
+                bac_resteer_req_pc=0x5000,
+                bac_resteer_req_tid=0,
+            )
+        )
         dut.sim_tick()
         dut.sim_tick()
         assert dut.get_resteer_ack(0) is True
 
-    def test_resteer_does_not_carry_a_bb_idx(self):
-        """§1.4: "No `bb_idx` is carried on this request — the sender cannot
-        supply one."  A frozen-port assertion: the request type has no such
-        field, so BAC cannot be reading one."""
+    def test_resteer_carries_a_bb_idx_and_bac_requires_it(self):
+        """§1.4 anchor law (2026-09-25) — the INVERSE of the old frozen-port
+        assertion, which pinned the request as having no `bb_idx` at all.
+
+        The resteer must carry the row of its causing instruction (the live
+        producer is `per_thread_fetch_cl`'s control-miss leg, which stamps the
+        FT that carried the bogus prediction), and BAC rejects a resteer that
+        arrives without a reachable one rather than substituting an FTQ- or
+        BPU-derived stand-in."""
         req = make_resteer_req(
-            bac_resteer_req_valid=True, bac_resteer_req_pc=0x5000,
+            bac_resteer_req_valid=True,
+            bac_resteer_req_pc=0x5000,
             bac_resteer_req_tid=0,
         )
-        assert not hasattr(req, "bb_idx")
-        assert not hasattr(req, "bac_resteer_req_bb_idx")
-        assert set(req.to_dict()) == {
-            "bac_resteer_req_valid", "bac_resteer_req_pc",
-            "bac_resteer_req_tid",
-        }
+        assert req.bac_resteer_req_bb_idx == RESTEER_ANCHOR, (
+            "the harness must default to a valid anchor; the protocol tests "
+            "are about ack/flush/PC, not about the anchor"
+        )
+        assert "bac_resteer_req_bb_idx" in req.to_dict()
+
+        bpu, ftq = make_stubs()
+        dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
+        dut.set_status(0, FTP_RUNNING)
+        dut.bac_resteer_from_fetch(
+            make_resteer_req(
+                bac_resteer_req_valid=True,
+                bac_resteer_req_pc=0x5000,
+                bac_resteer_req_tid=0,
+                bac_resteer_req_bb_idx=None,
+            )
+        )
+        with pytest.raises(AssertionError, match="NO bb_idx"):
+            dut.sim_tick()
+        assert bpu.squash_calls == [], "a rejected resteer must not squash"
 
 
 # ---------------------------------------------------------------------------
@@ -1567,42 +1717,51 @@ class TestSquashMergeOldestWins:
         from o3.interfaces.backward_ctrl_ifc import CommitInfo
 
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000,
-                          bpu_script={"cur_bb_idx": 99},
-                          ftq_script={"oldest_bb_idx": 88})
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            cfg_initial_pc=0x1000,
+            bpu_script={"cur_bb_idx": 99},
+        )
         dut.set_status(0, FTP_RUNNING)
 
         bpu.script(squash_rdy=False)
-        cycle(dut, make_tick_req(
-            bc_commit_squash=[True],
-            commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
-            bc_bb_idx=[21],
-        ))
+        cycle(
+            dut,
+            make_tick_req(
+                bc_commit_squash=[True],
+                commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
+                bc_bb_idx=[21],
+            ),
+        )
         assert bpu.squash_calls == []
         # The outstanding squash is REGISTER state, not a per-tick local: the
         # write lands in `_next_*` this cycle and is committed to `_state_*` at
         # the tick boundary (§2.2's shadow pattern).  A `pending_*` buffer
         # would not survive into the next cycle at all.
-        assert dut._next_pending_squash[0] is not None, (
-            "the un-issued squash must be latched into the state shadow"
-        )
+        assert (
+            dut._next_pending_squash[0] is not None
+        ), "the un-issued squash must be latched into the state shadow"
         # Still back-pressured: the retry cannot issue, so the state must STAY
         # latched across the tick — this is the property a per-tick local could
         # not have.  (The old local survived only by accident of being a
         # mutable attribute, with no defined lifetime.)
         cycle(dut, make_tick_req())
         assert bpu.squash_calls == []
-        assert dut._state_pending_squash[0] is not None, (
-            "a still-blocked squash must remain latched in state for the retry"
-        )
+        assert (
+            dut._state_pending_squash[0] is not None
+        ), "a still-blocked squash must remain latched in state for the retry"
 
         # Second, younger squash arrives while the slot is occupied, and the
         # port is now ready — it must STILL be dropped (oldest wins).
         bpu.script(squash_rdy=True)
-        cycle(dut, make_tick_req(
-            bc_commit_squash=[True],
-            commit_info=[CommitInfo(pc=0x3000, mispredictInst=None)],
-        ))
+        cycle(
+            dut,
+            make_tick_req(
+                bc_commit_squash=[True],
+                commit_info=[CommitInfo(pc=0x3000, mispredictInst=None)],
+            ),
+        )
         # exactly one issue: the retried oldest, not the younger
         assert len(bpu.squash_calls) == 1
         assert bpu.squash_calls[0].bpu_squash_bb_idx == 21
@@ -1616,15 +1775,22 @@ class TestSquashMergeOldestWins:
         from o3.interfaces.backward_ctrl_ifc import CommitInfo
 
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000,
-                          bpu_script={"cur_bb_idx": 5})
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            cfg_initial_pc=0x1000,
+            bpu_script={"cur_bb_idx": 5},
+        )
         dut.set_status(0, FTP_RUNNING)
 
         bpu.script(squash_rdy=False)
-        cycle(dut, make_tick_req(
-            bc_commit_squash=[True],
-            commit_info=[CommitInfo(pc=0x4000, mispredictInst=None)],
-        ))
+        cycle(
+            dut,
+            make_tick_req(
+                bc_commit_squash=[True],
+                commit_info=[CommitInfo(pc=0x4000, mispredictInst=None)],
+            ),
+        )
         # back-pressured on the BPU side, but the redirect already happened
         assert bpu.squash_calls == []
         assert dut.get_pc(0) == 0x4000, (
@@ -1645,15 +1811,22 @@ class TestSquashMergeOldestWins:
         from o3.interfaces.backward_ctrl_ifc import CommitInfo
 
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000,
-                          bpu_script={"cur_bb_idx": 5})
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            cfg_initial_pc=0x1000,
+            bpu_script={"cur_bb_idx": 5},
+        )
         dut.set_status(0, FTP_RUNNING)
 
         bpu.script(squash_rdy=False)
-        cycle(dut, make_tick_req(
-            bc_commit_squash=[True],
-            commit_info=[CommitInfo(pc=0x4000, mispredictInst=None)],
-        ))
+        cycle(
+            dut,
+            make_tick_req(
+                bc_commit_squash=[True],
+                commit_info=[CommitInfo(pc=0x4000, mispredictInst=None)],
+            ),
+        )
         assert dut.get_status(0) == 2, "Squashing on the event cycle"
 
         # Still back-pressured: the slot stays occupied, so P8 must NOT run.
@@ -1671,8 +1844,9 @@ class TestSquashMergeOldestWins:
         cycle(dut, make_tick_req())
         assert len(bpu.squash_calls) == 1, "issued exactly once"
         cycle(dut, make_tick_req())
-        assert dut.get_status(0) == 1, "Running one cycle after it lands (§4.4)"
-
+        assert (
+            dut.get_status(0) == 1
+        ), "Running one cycle after it lands (§4.4)"
 
     def test_the_outstanding_squash_survives_many_ticks_of_backpressure(self):
         """The register property, stated directly: an un-issued squash is held
@@ -1686,25 +1860,31 @@ class TestSquashMergeOldestWins:
         from o3.interfaces.backward_ctrl_ifc import CommitInfo
 
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000,
-                          bpu_script={"cur_bb_idx": 99},
-                          ftq_script={"oldest_bb_idx": 88})
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            cfg_initial_pc=0x1000,
+            bpu_script={"cur_bb_idx": 99},
+        )
         dut.set_status(0, FTP_RUNNING)
 
         bpu.script(squash_rdy=False)
-        cycle(dut, make_tick_req(
-            bc_commit_squash=[True],
-            commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
-            bc_bb_idx=[34],
-        ))
+        cycle(
+            dut,
+            make_tick_req(
+                bc_commit_squash=[True],
+                commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
+                bc_bb_idx=[34],
+            ),
+        )
         # Hold it off for several ticks: the squash must persist, and the
         # status must stay Squashing the whole time (P2 must not generate).
         for _ in range(5):
             cycle(dut, make_tick_req())
             assert bpu.squash_calls == []
-            assert dut._state_pending_squash[0] is not None, (
-                "the squash was lost during backpressure (§1.4 R9 violation)"
-            )
+            assert (
+                dut._state_pending_squash[0] is not None
+            ), "the squash was lost during backpressure (§1.4 R9 violation)"
             assert dut.get_status(0) == 2, "must still hold Squashing"
 
         bpu.script(squash_rdy=True)
@@ -1713,7 +1893,9 @@ class TestSquashMergeOldestWins:
         assert bpu.squash_calls[0].bpu_squash_bb_idx == 34
         # The clear is written to `_next_` on the issuing tick and commits at
         # the boundary, so `_state_` reflects it one tick later (§2.2).
-        assert dut._next_pending_squash[0] is None, "cleared on the issuing tick"
+        assert (
+            dut._next_pending_squash[0] is None
+        ), "cleared on the issuing tick"
         cycle(dut, make_tick_req())
         assert dut._state_pending_squash[0] is None, "committed one tick later"
 
@@ -1727,7 +1909,7 @@ def _misp_inst(nbytes):
         bc_misp_inst_seqnum=1,
         bc_misp_inst_tid=0,
         bc_misp_inst_pc=0x1000,
-        bc_misp_inst_branch_type=4,   # DirectCond
+        bc_misp_inst_branch_type=4,  # DirectCond
         bc_misp_inst_is_uncond=False,
         bc_misp_inst_size=nbytes,
     )
@@ -1749,15 +1931,24 @@ class TestInstSizeConventionBoundary:
         from o3.interfaces.backward_ctrl_ifc import CommitInfo
 
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000,
-                          bpu_script={"cur_bb_idx": 7})
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            cfg_initial_pc=0x1000,
+            bpu_script={"cur_bb_idx": 7},
+        )
         dut.set_status(0, FTP_RUNNING)
 
         # A 4-byte branch: the ROB reports 4, the enum must be 1.
-        cycle(dut, make_tick_req(
-            bc_commit_squash=[True],
-            commit_info=[CommitInfo(pc=0x2000, mispredictInst=_misp_inst(4))],
-        ))
+        cycle(
+            dut,
+            make_tick_req(
+                bc_commit_squash=[True],
+                commit_info=[
+                    CommitInfo(pc=0x2000, mispredictInst=_misp_inst(4))
+                ],
+            ),
+        )
         assert bpu.squash_calls, "no corrective issued"
         got = bpu.squash_calls[-1].bpu_squash_inst_size
         assert got == 1, (
@@ -1769,17 +1960,26 @@ class TestInstSizeConventionBoundary:
         from o3.interfaces.backward_ctrl_ifc import CommitInfo
 
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000,
-                          bpu_script={"cur_bb_idx": 7})
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            cfg_initial_pc=0x1000,
+            bpu_script={"cur_bb_idx": 7},
+        )
         dut.set_status(0, FTP_RUNNING)
 
-        cycle(dut, make_tick_req(
-            bc_commit_squash=[True],
-            commit_info=[CommitInfo(pc=0x2000, mispredictInst=_misp_inst(2))],
-        ))
-        assert bpu.squash_calls[-1].bpu_squash_inst_size == 0, (
-            "a 2-byte (RVC) branch must carry the enum 0"
+        cycle(
+            dut,
+            make_tick_req(
+                bc_commit_squash=[True],
+                commit_info=[
+                    CommitInfo(pc=0x2000, mispredictInst=_misp_inst(2))
+                ],
+            ),
         )
+        assert (
+            bpu.squash_calls[-1].bpu_squash_inst_size == 0
+        ), "a 2-byte (RVC) branch must carry the enum 0"
 
 
 # ---------------------------------------------------------------------------
@@ -1805,7 +2005,9 @@ class TestBACV2CommitEventSurvivesCommitSquash:
     these tests pin is the EVENT surviving P1, not a mark riding it.
     """
 
-    def _drive_commit(self, dut, bpu, pt, *, squash, bb_idx, known=True):  # noqa: D401
+    def _drive_commit(
+        self, dut, bpu, pt, *, squash, bb_idx, known=True
+    ):  # noqa: D401
         """Present one backward-control bus with a commit event."""
         from o3.interfaces.backward_ctrl_ifc import CommitInfo
 
@@ -1828,9 +2030,9 @@ class TestBACV2CommitEventSurvivesCommitSquash:
         dut.set_status(0, FTP_RUNNING)
         bpu.script(cur_bb_idx=3)
         self._drive_commit(dut, bpu, ftq, squash=True, bb_idx=3)
-        assert bpu.update_calls, (
-            "the commit's update_req was swallowed by P1's return"
-        )
+        assert (
+            bpu.update_calls
+        ), "the commit's update_req was swallowed by P1's return"
         assert bpu.update_calls[-1].bpu_update_bb_idx == 3
 
     def test_an_unknown_bb_idx_on_a_squash_cycle_dispatches_nothing(self):
@@ -1884,18 +2086,29 @@ class TestSquashAnchorFreesTheFlushedRows:
         from o3.interfaces.backward_ctrl_ifc import CommitInfo
 
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, bpu_script={"cur_bb_idx": 9},
-                          cfg_initial_pc=0x1000)
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            bpu_script={"cur_bb_idx": 9},
+            cfg_initial_pc=0x1000,
+        )
         dut.set_status(0, FTP_RUNNING)
-        cycle(dut, make_tick_req(
-            bc_commit_squash=[True],
-            commit_info=[CommitInfo(pc=0x2000, mispredictInst=_misp_inst(4))],
-            bc_bb_idx=[4],           # Z's stamped row — must anchor
-            bc_commit_bb_idx=[9],    # training-walk row — must NOT anchor
-        ))
+        cycle(
+            dut,
+            make_tick_req(
+                bc_commit_squash=[True],
+                commit_info=[
+                    CommitInfo(pc=0x2000, mispredictInst=_misp_inst(4))
+                ],
+                bc_bb_idx=[4],  # Z's stamped row — must anchor
+                bc_commit_bb_idx=[9],  # training-walk row — must NOT anchor
+            ),
+        )
         assert bpu.squash_calls, "no squash issued for the commit mispredict"
         req = bpu.squash_calls[-1]
-        assert req.bpu_squash_type == 1, "a mispredict is a corrective (type 1)"
+        assert (
+            req.bpu_squash_type == 1
+        ), "a mispredict is a corrective (type 1)"
         assert req.bpu_squash_bb_idx == 4, (
             "BPredUnit §3.4: the corrective anchors at Z's stamped row "
             f"(bc_bb_idx=4), got bpu_squash_bb_idx={req.bpu_squash_bb_idx}"
@@ -1906,14 +2119,25 @@ class TestSquashAnchorFreesTheFlushedRows:
         mispredict carries Z's stamped row as `dec_bpu_bb_idx` — that, not
         `BPU.cur_bb_idx`, is the §3.4 anchor."""
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, bpu_script={"cur_bb_idx": 9},
-                          cfg_initial_pc=0x1000)
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            bpu_script={"cur_bb_idx": 9},
+            cfg_initial_pc=0x1000,
+        )
         dut.set_status(0, FTP_RUNNING)
-        cycle(dut, make_tick_req(
-            dec_bpu_squash=True, dec_bpu_tid=0, dec_bpu_next_pc=0x3000,
-            dec_bpu_branch_mispredict=True, dec_bpu_bb_idx=6,
-            dec_bpu_pc=0x2800, dec_bpu_branch_taken=True,
-        ))
+        cycle(
+            dut,
+            make_tick_req(
+                dec_bpu_squash=True,
+                dec_bpu_tid=0,
+                dec_bpu_next_pc=0x3000,
+                dec_bpu_branch_mispredict=True,
+                dec_bpu_bb_idx=6,
+                dec_bpu_pc=0x2800,
+                dec_bpu_branch_taken=True,
+            ),
+        )
         assert bpu.squash_calls, "no squash issued for the decode mispredict"
         req = bpu.squash_calls[-1]
         assert req.bpu_squash_type == 1, "decode mispredict is type 1"
@@ -1922,25 +2146,34 @@ class TestSquashAnchorFreesTheFlushedRows:
             f"(dec_bpu_bb_idx=6), got bpu_squash_bb_idx={req.bpu_squash_bb_idx}"
         )
 
-    def test_resteer_anchors_at_the_oldest_ftq_row(self):
-        """Type-0 resteer (user ruling): the anchor is the oldest FTQ row —
-        the first row this squash's thread-wide ftq_squash discards — NOT
-        `BPU.cur_bb_idx` (the tail, which frees nothing)."""
+    def test_resteer_anchors_at_the_row_it_carries(self):
+        """Type-0 resteer (anchor law, 2026-09-25): the anchor is the row the
+        PRODUCER stamped on the request — the FT whose prediction caused the
+        redirect — NOT `BPU.cur_bb_idx` (the tail, which frees nothing) and not
+        any FTQ-derived stand-in.  The old version of this test expected the
+        FTQ's oldest queued row, a value the law now forbids as a source."""
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, bpu_script={"cur_bb_idx": 9},
-                          ftq_script={"oldest_bb_idx": 2},
-                          cfg_initial_pc=0x1000)
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            bpu_script={"cur_bb_idx": 9},
+            cfg_initial_pc=0x1000,
+        )
         dut.set_status(0, FTP_RUNNING)
         assert dut.bac_resteer_from_fetch.rdy()
-        dut.bac_resteer_from_fetch(make_resteer_req(
-            bac_resteer_req_valid=True, bac_resteer_req_pc=0x5000,
-            bac_resteer_req_tid=0,
-        ))
+        dut.bac_resteer_from_fetch(
+            make_resteer_req(
+                bac_resteer_req_valid=True,
+                bac_resteer_req_pc=0x5000,
+                bac_resteer_req_tid=0,
+                bac_resteer_req_bb_idx=2,
+            )
+        )
         dut.sim_tick()
         assert ftq.squash_calls == [0], "the resteer must flush the FTQ"
         assert len(bpu.squash_calls) == 1
         assert bpu.squash_calls[0].bpu_squash_bb_idx == 2, (
-            "the resteer anchor must be the oldest FTQ row (2), not "
+            "the resteer anchor must be the row on the request (2), not "
             f"BPU.cur_bb_idx; got {bpu.squash_calls[0].bpu_squash_bb_idx}"
         )
 
@@ -1965,15 +2198,21 @@ class TestSquashAnchorFreesTheFlushedRows:
         from o3.interfaces.backward_ctrl_ifc import CommitInfo
 
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, bpu_script={"cur_bb_idx": 13},
-                          ftq_script={"oldest_bb_idx": 12},
-                          cfg_initial_pc=0x1000)
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            bpu_script={"cur_bb_idx": 13},
+            cfg_initial_pc=0x1000,
+        )
         dut.set_status(0, FTP_RUNNING)
-        cycle(dut, make_tick_req(
-            bc_commit_squash=[True],
-            commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
-            bc_bb_idx=[1],
-        ))
+        cycle(
+            dut,
+            make_tick_req(
+                bc_commit_squash=[True],
+                commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
+                bc_bb_idx=[1],
+            ),
+        )
         assert bpu.squash_calls, "no squash issued for the type-0 commit"
         req = bpu.squash_calls[-1]
         assert req.bpu_squash_type == 0, "trap/squashAfter is type 0"
@@ -1983,75 +2222,77 @@ class TestSquashAnchorFreesTheFlushedRows:
             "(cur=13, ftq_oldest=12)"
         )
 
-    def test_type0_falls_back_to_the_ftq_oldest_when_the_latch_is_absent(
-        self,
-    ):
-        """R15 no-fallback guard: an absent (-1) or unreachable latch must
-        not be forwarded (the BPU would assert).  The FTQ head is always
-        live (it has a queued entry), so it is the fallback anchor — still
-        NOT `BPU.cur_bb_idx`."""
+    def test_commit_type0_unreachable_latch_raises(self):
+        """An in-index but UNREACHABLE latch (stale after a truncating squash)
+        must fail the run, not be answered with a stand-in.
+
+        The withdrawn rule fell back to the FTQ's oldest queued row here —
+        "the FTQ head is always live" — which is exactly the substitution the
+        anchor law bans: on a wrong-path burst that row sits near the arena's
+        tail, so `hist_squash_to` freed nothing and the rows the flush
+        discarded were stranded.  (The absent/-1 sibling is
+        `test_commit_type0_no_anchor_sentinel_raises`.)"""
         from o3.interfaces.backward_ctrl_ifc import CommitInfo
 
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, bpu_script={"cur_bb_idx": 13},
-                          ftq_script={"oldest_bb_idx": 12},
-                          cfg_initial_pc=0x1000)
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            bpu_script={"cur_bb_idx": 13},
+            cfg_initial_pc=0x1000,
+        )
         dut.set_status(0, FTP_RUNNING)
-        cycle(dut, make_tick_req(
-            bc_commit_squash=[True],
-            commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
-            bc_bb_idx=[-1],
-        ))
-        assert bpu.squash_calls, "no squash issued for the type-0 commit"
-        assert bpu.squash_calls[-1].bpu_squash_bb_idx == 12, (
-            "with no latch the anchor must fall back to the FTQ oldest (12), "
-            f"got {bpu.squash_calls[-1].bpu_squash_bb_idx}"
-        )
-
-        # ...and an IN-INDEX but unreachable latch (stale after a truncating
-        # squash) must also fall back, never reach the BPU as an R15 death.
-        bpu.squash_calls.clear()
         bpu.script(reachable_hook=lambda tid, row: False)
-        cycle(dut, make_tick_req(
-            bc_commit_squash=[True],
-            commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
-            bc_bb_idx=[7],
-        ))
-        assert bpu.squash_calls, "no squash issued for the second event"
-        assert bpu.squash_calls[-1].bpu_squash_bb_idx == 12, (
-            "an unreachable latch must fall back to the FTQ oldest, got "
-            f"{bpu.squash_calls[-1].bpu_squash_bb_idx}"
-        )
+        with pytest.raises(AssertionError, match="not reachable from head"):
+            cycle(
+                dut,
+                make_tick_req(
+                    bc_commit_squash=[True],
+                    commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
+                    bc_bb_idx=[7],
+                ),
+            )
+        assert bpu.squash_calls == [], "a rejected anchor must not squash"
 
-    def test_constructed_squash_freed_younger_equals_flushed_minus_anchor(self):
+    def test_constructed_squash_freed_younger_equals_flushed_minus_anchor(
+        self,
+    ):
         """The user's equality, pinned at the anchor-choosing site.
 
         Constructed squash: the hist list (allocation order) is [2, 5, 9],
         the FTQ holds one entry per row, `cur_bb_idx` is the tail 9.  The
-        resteer's ftq_squash discards every FT of the thread (flushed = all
-        three rows) and hist_squash_to frees the rows strictly younger than
+        resteer carries row 2 — the oldest, the only choice that satisfies the
+        equality — its ftq_squash discards every FT of the thread (flushed =
+        all three rows) and hist_squash_to frees the rows strictly younger than
         the issued anchor.  Those two sets — minus the anchor — must be EQUAL
         (that IS the F-73 detector's pairing: orphans = flushed minus younger
         minus anchor)."""
         rows = [2, 5, 9]
         bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, bpu_script={"cur_bb_idx": rows[-1]},
-                          ftq_script={"oldest_bb_idx": rows[0]},
-                          cfg_initial_pc=0x1000)
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            bpu_script={"cur_bb_idx": rows[-1]},
+            cfg_initial_pc=0x1000,
+        )
         dut.set_status(0, FTP_RUNNING)
-        dut.bac_resteer_from_fetch(make_resteer_req(
-            bac_resteer_req_valid=True, bac_resteer_req_pc=0x5000,
-            bac_resteer_req_tid=0,
-        ))
+        dut.bac_resteer_from_fetch(
+            make_resteer_req(
+                bac_resteer_req_valid=True,
+                bac_resteer_req_pc=0x5000,
+                bac_resteer_req_tid=0,
+                bac_resteer_req_bb_idx=rows[0],
+            )
+        )
         dut.sim_tick()
         assert ftq.squash_calls == [0], "ftq_squash must pair with the squash"
         assert bpu.squash_calls, "no squash issued"
         anchor = bpu.squash_calls[-1].bpu_squash_bb_idx
         flushed = set(rows)  # thread-wide ftq_squash discards every entry
-        assert anchor in flushed, (
-            f"anchor {anchor} is not one of the flushed rows {sorted(flushed)}"
-        )
-        younger = set(rows[rows.index(anchor) + 1:])  # hist_squash_to's walk
+        assert (
+            anchor in flushed
+        ), f"anchor {anchor} is not one of the flushed rows {sorted(flushed)}"
+        younger = set(rows[rows.index(anchor) + 1 :])  # hist_squash_to's walk
         assert younger == flushed - {anchor}, (
             f"anchor={anchor}: strictly-younger frees {sorted(younger)} but "
             f"the flush discarded {sorted(flushed)}; freed-younger must equal "
