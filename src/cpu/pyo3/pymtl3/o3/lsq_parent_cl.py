@@ -282,12 +282,12 @@ class LSQParentCL(Component):
         # canWB + storesToWB increment all owned by SQStoreCL).
         s.parent_sq_non_spec_release = CallerIfcCL()
         s.parent_sq_non_spec_release //= s.sq_store.non_spec_release
-        # P1 class C: fence_complete routed through the children's
-        # fence_complete CalleeIfcCLs (marked in child @update_ff, +1 cycle).
-        s.parent_lq_fence_complete = CallerIfcCL()
-        s.parent_lq_fence_complete //= s.lq_core.fence_complete
-        s.parent_sq_fence_complete = CallerIfcCL()
-        s.parent_sq_fence_complete //= s.sq_store.fence_complete
+        # ADR 0041: the fence_complete caller chain is DELETED (the seqnum
+        # CAM is removed; the placeholder is disabled by its trigger's
+        # completion event).  The aq disable is routed through the child's
+        # disable_barrier CalleeIfcCL instead (sq_idx-keyed).
+        s.parent_sq_disable_barrier = CallerIfcCL()
+        s.parent_sq_disable_barrier //= s.sq_store.disable_barrier
         # P1 class L: L1/L2 speculation shift-register pushes routed through
         # the child's push_l1_spec / push_l2_spec CalleeIfcCLs (+1 cycle).
         s.parent_lq_push_l1_spec = CallerIfcCL()
@@ -419,19 +419,20 @@ class LSQParentCL(Component):
         s.state_draining = False
         s.pending_drain = False
         s.pending_drain_tid = 0
-        # ADR 0029: FENCE tracks via LSQ entries — no separate barrier SN
-        # sets.  FENCE allocates LQ/SQ entries with is_fence_load/
-        # is_fence_store flags (set via insert_load/insert_store kwargs).
-        # is_load_barred / is_store_barred scan LQ/SQ entries; fence_complete
-        # marks entries completed=True (early barrier release).
-        # C4: pending flags for nonSpecInstReady / fence_complete CalleeIfcCL
-        # methods (Layer 1 buffers; up_clear / up_process consume).
+        # ADR 0029: FENCE tracks via LSQ entries — SUPERSEDED by ADR 0041.
+        # FENCE and plain-aq loads allocate ONE SQ barrier PLACEHOLDER
+        # (is_fence_store=True, barrier=True) via insert_store; the dummy LQ
+        # fence entry is removed.  The is_load_barred / is_store_barred
+        # seqnum scans and the fence_complete CAM are deleted: younger loads
+        # are held by the Revision-6b youngest-older-store mechanism (the
+        # active placeholder is their youngest-older-store) and released at
+        # the placeholder's disable event (FENCE: commit; aq: execute).
+        # C4: pending flags for the nonSpecInstReady CalleeIfcCL method
+        # (Layer 1 buffer; up_process consumes).
         s.pending_non_spec_ready = False
         # P2 (plan-set 2026-09-05): rob_idx-carrying release target (was
         # the seqnum) — children match entries on their rob_idx.
         s.pending_non_spec_ready_rob_idx = 0
-        s.pending_fence_complete = False
-        s.pending_fence_complete_seqnum = 0
         # C2: StoreSet squash — separate pending flag because up_clear
         # (@update_ff) clears pending_squash before up_process
         # (@update_once) can read it to call store_set.squash.  This flag
@@ -489,7 +490,8 @@ class LSQParentCL(Component):
         s.pending_insert_load_sq_idx = -1  # rv64ua
         s.pending_insert_load_is_signed = False  # sign-extend lb/lh/lw
         s.pending_insert_load_is_data_prefetch = False  # GAP-R3-2
-        s.pending_insert_load_is_fence_load = False  # ADR 0029
+        # ADR 0041: pending_insert_load_is_fence_load (ADR 0029) is DELETED
+        # with the dummy LQ fence entry.
         # Hypervisor (plan-set 2026-08-13): FORCE_VIRT flag for hlv/hsv —
         # forwarded to the LQ entry so the DTLB request selects the TB
         # two-stage walker.
@@ -554,6 +556,9 @@ class LSQParentCL(Component):
         # cl_check: allow=R33
         s.pending_insert_store_amo_op = ""  # rv64ua
         s.pending_insert_store_is_fence_store = False  # ADR 0029
+        # ADR 0041: barrier bit for the SQ anchor — True for FENCE/aq
+        # placeholders and rl stores (set via insert_store's barrier kwarg).
+        s.pending_insert_store_is_barrier = False
         # Hypervisor (plan-set 2026-08-13): FORCE_VIRT flag for hlv/hsv —
         # forwarded to the SQ entry so the DTLB request selects the TB
         # two-stage walker.
@@ -742,11 +747,14 @@ class LSQParentCL(Component):
                 mem_size=0,
                 is_lr=False,
                 is_data_prefetch=False,
-                is_fence_load=False,
+                # ADR 0041: is_fence_load (ADR 0029) removed — FENCE no
+                # longer allocates an LQ entry at all.
                 dest_phys_reg=0,
                 is_signed=False,
                 is_acquire=False,  # rv64ua: aq acquire barrier (Tier-2)
-                sq_idx=-1,  # rv64ua: paired AMO SQ entry (for set_amo_data)
+                sq_idx=-1,  # rv64ua: paired AMO SQ entry / ADR 0041: for a
+                # plain aq load, the SQ barrier placeholder's sq_idx (the
+                # AMO-pair analogy — the disable fires from this handle).
                 force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
                 rob_idx=0,  # P1: ROB slot index (identity key for WB/ROB)
             ):
@@ -780,7 +788,7 @@ class LSQParentCL(Component):
                 s.pending_insert_load_is_data_prefetch = (
                     is_data_prefetch  # GAP-R3-2
                 )
-                s.pending_insert_load_is_fence_load = is_fence_load  # ADR 0029
+                # ADR 0041: pending_insert_load_is_fence_load removed.
                 s.pending_insert_load_force_virt = force_virt  # Hypervisor
                 s.pending_insert_load_dest_phys_reg = dest_phys_reg  # Bug 5
                 s.pending_insert_load_is_acquire = is_acquire  # rv64ua
@@ -823,6 +831,9 @@ class LSQParentCL(Component):
                 cache_maintenance=False,
                 cbo_type=0,
                 is_release=False,  # rv64ua: aq/rl release barrier (Tier-2)
+                barrier=False,  # ADR 0041: SQ barrier anchor bit (FENCE/aq
+                # placeholder: with is_fence_store=True; rl store: on the
+                # real entry — no extra placeholder).
                 dest_phys_reg=0,  # rv64ua: SC result dest (0/1) writeback
                 amo_op="",  # rv64ua: AMO op (from mnemonic at dispatch)
                 force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
@@ -867,6 +878,7 @@ class LSQParentCL(Component):
                 s.pending_insert_store_is_fence_store = (
                     is_fence_store  # ADR 0029
                 )
+                s.pending_insert_store_is_barrier = barrier  # ADR 0041
                 s.pending_insert_store_force_virt = force_virt  # Hypervisor
                 s.pending_insert_store_rob_idx = rob_idx  # P1
                 s.pending_insert_store_sq_idx = sq_idx
@@ -984,9 +996,10 @@ class LSQParentCL(Component):
 
         s.tlbi_inv = CalleeIfcCL(method=_tlbi_inv_method(), rdy=lambda: True)
 
-        # ADR 0029: insert_fence CalleeIfcCL ELIMINATED.  FENCE now allocates
-        # dummy LQ/SQ entries via insert_load(is_fence_load=True) /
-        # insert_store(is_fence_store=True).  A full FENCE (rw,rw) calls BOTH.
+        # ADR 0029: insert_fence CalleeIfcCL ELIMINATED.  ADR 0041: FENCE and
+        # plain-aq loads allocate ONE SQ barrier placeholder via
+        # insert_store(is_fence_store=True, barrier=True); FENCE allocates no
+        # LQ entry, and an rl store anchors on its own real SQ entry.
 
         # --- Layer 1: nonSpecInstReady CalleeIfcCL (Spec §1.3, §1.13) ---
         # Commit signals an atomic/acquire/release is ready.  up_process
@@ -1004,72 +1017,20 @@ class LSQParentCL(Component):
             rdy=lambda: True,
         )
 
-        # --- Layer 1: fence_complete CalleeIfcCL (Spec §1.3, §1.13, ADR 0029) ---
-        # Commit signals a FENCE has reached commit.  up_clear (@update_ff)
-        # finds LQ/SQ fence entries matching seqnum and marks completed=True
-        # (early barrier release — younger ops immediately unblock).
-        def _fence_complete_method():
-            def method(seqnum):
-                s.pending_fence_complete = True
-                s.pending_fence_complete_seqnum = seqnum
-
-            return method
-
-        s.fence_complete = CalleeIfcCL(
-            method=_fence_complete_method(),
-            rdy=lambda: True,
-        )
-
-        # ADR 0029: is_load_barred / is_store_barred — plain methods (not
-        # CalleeIfcCL), like check_inst / has_stale.  Scan LQ/SQ entries for
-        # an older UN-completed fence entry (entry.seqnum < seqnum).  A
-        # completed fence entry no longer bars younger ops.
-        def _is_load_barred(seqnum):
-            # rv64ua (D3): an older un-completed ACQUIRE LQ entry also bars
-            # younger loads (Tier-2 acquire ordering), alongside fence-loads.
-            for i in range(s.cfg_lq_size):
-                entry = s.lq_core.state_lq[i]
-                if (
-                    entry["valid"]
-                    and (entry["is_fence_load"] or entry["is_acquire"])
-                    and not entry["completed"]
-                    and entry["seqnum"] < seqnum
-                ):
-                    return True
-            return False
-
-        s.is_load_barred = _is_load_barred
-
-        def _is_store_barred(seqnum):
-            # rv64ua (D3): an older un-completed RELEASE SQ entry OR ACQUIRE LQ
-            # entry bars younger stores (Tier-2 acquire/release ordering),
-            # alongside fence-stores.
-            for i in range(s.cfg_sq_size):
-                entry = s.sq_store.state_sq[i]
-                if (
-                    entry["valid"]
-                    and (entry["is_fence_store"] or entry["is_release"])
-                    and not entry["completed"]
-                    and entry["seqnum"] < seqnum
-                ):
-                    return True
-            for i in range(s.cfg_lq_size):
-                entry = s.lq_core.state_lq[i]
-                if (
-                    entry["valid"]
-                    and entry["is_acquire"]
-                    and not entry["completed"]
-                    and entry["seqnum"] < seqnum
-                ):
-                    return True
-            return False
-
-        s.is_store_barred = _is_store_barred
+        # ADR 0041: the fence_complete CalleeIfcCL and the is_load_barred /
+        # is_store_barred seqnum scans (ADR 0029) are DELETED.  Ordering is
+        # anchored by SQ barrier placeholders: younger loads are held through
+        # the Revision-6b youngest-older-store mechanism (the active
+        # placeholder IS their youngest-older-store, regardless of address)
+        # and released by the placeholder's disable event (FENCE: commit;
+        # aq: execute).  Younger stores need no extra gating — SQ program
+        # order + the commit boundary (canWB set by commit_stores) already
+        # serialize them behind the placeholder's commit.
 
         # M2 (Spec §1.4): ldstq_count(tid) — combinational read of sub-block
         # state_* (per spec §1.4 "combinational reads of state_*").  Returns
         # total LSQ occupancy (LQ + SQ) for the Fetch SMT LSQCount policy.
-        # Plain method (not CalleeIfcCL), like is_load_barred / is_store_barred.
+        # Plain method (not CalleeIfcCL), like check_inst / has_stale.
         def _ldstq_count(tid):
             return (
                 s.lq_core.state_lq_count[tid]
@@ -1182,19 +1143,11 @@ class LSQParentCL(Component):
                 s.pending_non_spec_ready = False
                 s.pending_non_spec_ready_rob_idx = 0
 
-            # ADR 0029: Process fence_complete — find LQ/SQ fence entries
-            # matching seqnum and mark completed=True (early barrier release).
-            # Younger ops' is_load_barred/is_store_barred (called below in
-            # this same up_process) skip completed fence entries, unblocking.
-            # P1 class C: moved into the children's fence_complete CalleeIfcCLs
-            # (applied in child @update_ff) — ACCEPT +1 cycle (grill decision
-            # 2026-08-11: memory-ordering barrier, not timing-critical).
-            if s.pending_fence_complete:
-                fseq = s.pending_fence_complete_seqnum
-                s.parent_lq_fence_complete(fseq)
-                s.parent_sq_fence_complete(fseq)
-                s.pending_fence_complete = False
-                s.pending_fence_complete_seqnum = 0
+            # ADR 0041: the fence_complete forwarding (ADR 0029) is DELETED —
+            # the placeholder is disabled by its trigger's completion event
+            # (FENCE: the skip-writeback commit path in SQStoreCL; aq: the
+            # parent's execute processing firing disable_barrier), not by
+            # seqnum CAM matching.
 
             # C3: Two-phase dependents setup — Cycle N+1 phase (Spec §1.13,
             # ADR 0024 D3 + D5 REVERSAL).  Runs BEFORE insert_load processing so
@@ -1309,6 +1262,20 @@ class LSQParentCL(Component):
                         _se = s.sq_store.state_sq[_base_young + _li]
                         if not _se.get("valid", False):
                             continue
+                        # ADR 0041: a barrier PLACEHOLDER (is_fence_store)
+                        # is a real store-order entry for this walk ONLY
+                        # while ACTIVE (barrier=True) — it never translates,
+                        # so an active placeholder is counted as the load's
+                        # youngest-older-store (the unconditional ld→ld /
+                        # st→ld edge, positional, regardless of address).  A
+                        # DISABLED placeholder (barrier=False, awaiting its
+                        # pop) is transparent — skip it and keep scanning
+                        # (an older un-translated store may still need the
+                        # hold).
+                        if _se.get("is_fence_store", False) and not _se.get(
+                            "barrier", False
+                        ):
+                            continue
                         if not _se.get("eff_addr_valid", False):
                             _youngest_sq_idx = _base_young + _li
                             break
@@ -1356,7 +1323,7 @@ class LSQParentCL(Component):
                     is_data_prefetch=(
                         s.pending_insert_load_is_data_prefetch  # GAP-R3-2
                     ),
-                    is_fence_load=s.pending_insert_load_is_fence_load,  # ADR 0029
+                    # ADR 0041: is_fence_load kwarg removed (no LQ fence entry).
                     dest_phys_reg=s.pending_insert_load_dest_phys_reg,  # Bug 5
                     predicted_producer_sq_idx=producer_sq_idx,  # ADR 0024 D5
                     predicted_producer_seq=producer_seqnum,  # ADR 0024 D5
@@ -1413,6 +1380,7 @@ class LSQParentCL(Component):
                     # dest_phys_reg/amo_op/size/is_sc/is_release direct writes
                     # are deleted since the child already handles them).
                     is_fence_store=s.pending_insert_store_is_fence_store,  # ADR 0029
+                    barrier=s.pending_insert_store_is_barrier,  # ADR 0041
                     predicted_producer_seq=(
                         s.pending_insert_store_producer_seq  # C2 / ADR 0024 D5
                     ),
@@ -1431,7 +1399,13 @@ class LSQParentCL(Component):
                 # possible).  This is the missing dispatch-time populate that
                 # replaces the removed up_once_store_executed → issue_store
                 # firing at fsm='executed'.
-                if s.pending_insert_store_ssid != 0:
+                # ADR 0041: barrier PLACEHOLDERS (is_fence_store) never
+                # populate LFST — they never translate, so a dependent tagged
+                # with the placeholder's sq_idx would dangle forever.
+                if (
+                    s.pending_insert_store_ssid != 0
+                    and not s.pending_insert_store_is_fence_store
+                ):
                     s.parent_ss_populate_lfst(
                         s.pending_insert_store_ssid,
                         s.pending_insert_store_sq_idx,
@@ -1445,15 +1419,14 @@ class LSQParentCL(Component):
             # already populated with dispatch fields (valid, seqnum, pc, tid,
             # strictly_ordered, sq_head) by insert_load → LQCoreCL.insert.
             # Split/unaligned per ADR 0005.
-            # C4: FENCE barrier gating — if is_load_barred(seqnum), SKIP
-            # processing (leave pending — polling pattern).  When
-            # fence_complete clears the barrier, the next cycle's up_process
-            # proceeds.  seqnum is read from the LQ entry (set by
-            # LQCoreCL.up_process, constrained to run before this block).
+            # ADR 0041: the C4 is_load_barred execute-skip is DELETED —
+            # younger loads now proceed at execute (they occupy LSQ slots and
+            # wait via the Revision-6b youngest-older-store hold on the
+            # active placeholder; released at its disable event).
             # H2 (Spec §1.2): iterate all per-port load slots.  Each non-None,
             # non-processed slot is processed independently — up to LoadPorts
-            # loads may be issued per cycle.  Barred slots stay for the next
-            # cycle; processed slots are cleared by up_clear.
+            # loads may be issued per cycle.  Processed slots are cleared by
+            # up_clear.
             for p in range(s.cfg_load_ports):
                 slot = s.pending_exec_load_slots[p]
                 if slot is None or slot["processed"]:
@@ -1519,8 +1492,6 @@ class LSQParentCL(Component):
                     # A1+B1 fix: use force_complete (same reason as squashed path)
                     s.parent_lq_force_complete(lq_idx)
                     slot["processed"] = True
-                elif _is_load_barred(load_seqnum):
-                    pass  # barred — leave slot for next cycle
                 else:
                     tid = slot["tid"]
                     vaddr = slot["vaddr"]
@@ -1555,6 +1526,19 @@ class LSQParentCL(Component):
                             )
                         slot["processed"] = True
                         continue  # skip DTLB translate_req for the squashed load
+                    # ADR 0041: aq-load EXECUTE disable event.  A plain
+                    # acquire load's LQ entry carries its SQ barrier
+                    # placeholder's sq_idx (the AMO-pair handle; dispatch
+                    # allocates the placeholder before the load).  At the aq
+                    # load's execute the placeholder is DISABLED: the child
+                    # clears barrier + fires clear_youngest_pointer, releasing
+                    # younger loads held on it.  AMOs share the handle shape
+                    # (sq_idx = their own store-half anchor) and disable at
+                    # their load-leg execute too; plain loads carry sq_idx=-1
+                    # and never fire.  Idempotent on re-execution.
+                    _aq_sq_idx = entry.get("sq_idx", -1)
+                    if entry.get("is_acquire", False) and _aq_sq_idx >= 0:
+                        s.parent_sq_disable_barrier(_aq_sq_idx)
                     size = entry[
                         "size"
                     ]  # N2: read insert-time value for split detection
@@ -1643,10 +1627,11 @@ class LSQParentCL(Component):
             # to the pre-allocated SQ entry and triggers DTLB.  The entry was
             # already populated with dispatch fields by insert_store → SQStoreCL.insert.
             # Split/unaligned per ADR 0005.
-            # C4: FENCE barrier gating — if is_store_barred(seqnum), SKIP
-            # processing (leave pending — polling pattern).  seqnum is read
-            # from the SQ entry (set by SQStoreCL.up_process, which runs
-            # before this block via the constraint graph).
+            # ADR 0041: the C4 is_store_barred execute-skip is DELETED —
+            # younger stores proceed at execute; their memory writes are
+            # already serialized behind the placeholder's commit by SQ
+            # program order + the commit boundary (canWB set by
+            # commit_stores), so no extra gating is needed.
             # H2 (Spec §1.2): iterate all per-port store slots — same loop
             # pattern as execute_load above.  Up to StorePorts stores may be
             # issued per cycle.
@@ -1693,8 +1678,6 @@ class LSQParentCL(Component):
                             slot["cluster_id"], slot["iq_local_id"]
                         )
                     slot["processed"] = True
-                elif _is_store_barred(store_seqnum):
-                    pass  # barred — leave slot for next cycle
                 else:
                     tid = slot["tid"]
                     vaddr = slot["vaddr"]
@@ -2144,9 +2127,8 @@ class LSQParentCL(Component):
             # C4: nonSpecInstReady buffers before up_process consumes it
             # (CAM search + clear non_spec).
             M(s.nonSpecInstReady) < U(up_process),
-            # ADR 0029: fence_complete buffers before up_process reads the
-            # fence entry completed state (via is_load_barred / is_store_barred).
-            M(s.fence_complete) < U(up_process),
+            # ADR 0041: the M(s.fence_complete) < U(up_process) constraint is
+            # removed with the fence_complete CalleeIfcCL.
             # A1+B1 (Cycle A/B fix): Replaced parent-child ordering with
             # data-flow-accurate constraints. The old
             # U(s.lq_core.up_process) < U(up_process) is DROPPED.
@@ -2263,7 +2245,7 @@ class LSQParentCL(Component):
                 s.pending_insert_load_sq_idx = -1  # rv64ua
                 s.pending_insert_load_is_signed = False
                 s.pending_insert_load_is_data_prefetch = False  # GAP-R3-2
-                s.pending_insert_load_is_fence_load = False  # ADR 0029
+                # ADR 0041: pending_insert_load_is_fence_load reset removed.
                 # R17: reset force_virt (Hypervisor hlv/hsv flag) — construct
                 # init False, never reset before this fix.
                 s.pending_insert_load_force_virt = False
@@ -2295,6 +2277,7 @@ class LSQParentCL(Component):
                 # (see the declaration waiver above; Enum = 4-file protocol change).
                 s.pending_insert_store_amo_op = ""  # rv64ua
                 s.pending_insert_store_is_fence_store = False  # ADR 0029
+                s.pending_insert_store_is_barrier = False  # ADR 0041
                 # R17: reset store force_virt (Hypervisor hsv flag) — construct
                 # init False, never reset before this fix.
                 s.pending_insert_store_force_virt = False
@@ -2334,14 +2317,15 @@ class LSQParentCL(Component):
                 s.pending_update_next_cycle = False
                 s.state_sq_head_last = [0] * s.cfg_max_threads
                 s.pending_next_sq_head_last = [None] * s.cfg_max_threads
-                # ADR 0029: reset non-spec/fence pending flags (barrier SN
-                # sets eliminated — FENCE tracked via LQ/SQ entries which
-                # are reset by the sub-blocks' own reset paths).
+                # ADR 0029: reset non-spec pending flags.  ADR 0041: the
+                # fence_complete pending flags are removed (CAM chain deleted;
+                # the barrier placeholders are reset by the sub-blocks' own
+                # reset paths).
                 s.pending_non_spec_ready = False
                 s.pending_non_spec_ready_rob_idx = 0
-                s.pending_fence_complete = False
-                s.pending_fence_complete_seqnum = 0
                 s.pending_insert_store_non_spec = False
+                # ADR 0041: reset the barrier insert pending flag.
+                s.pending_insert_store_is_barrier = False
             else:
                 # H2 (Spec §1.2): clear processed per-port execute slots so
                 # they are free for the next call.  ADR 0024 D1: execute_load/
@@ -2375,9 +2359,8 @@ class LSQParentCL(Component):
                 if s.pending_translate_result_processed:
                     s.pending_translate_result = False
                     s.pending_translate_result_processed = False
-                # ADR 0029: fence_complete is processed in up_process
-                # (@update_once), not here (@update_ff), because it modifies
-                # sub-block entry state (completed flag).  See up_process.
+                # ADR 0041: the fence_complete comment block is removed with
+                # the fence_complete chain.
                 # LSQP-2: Squash walk moved to up_process (@update_once)
                 # because CalleeIfcCL calls are not allowed in @update_ff.
                 # up_clear just clears the one-cycle pulse.

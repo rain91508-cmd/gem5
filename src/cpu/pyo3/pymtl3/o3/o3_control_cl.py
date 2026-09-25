@@ -252,12 +252,13 @@ class O3ControlCL(Component):
         # Wire Rename's CallerIfcCL → O3Control's intercept CalleeIfcCL
         s.rename.rename_to_iew //= s.rename_to_iew
 
-        # ADR 0008: 5 LSQ pass-through CallerIfcCLs aliased from Commit.
+        # ADR 0008: LSQ pass-through CallerIfcCLs aliased from Commit.
         # O3CoreCL wires each to IEW's matching CalleeIfcCL input via //=.
+        # ADR 0041: the fence_complete pass-through is DELETED with the
+        # fence_complete chain (port was declared but never fired).
         s.commit_stores = s.commit.commit_stores
         s.commit_loads = s.commit.commit_loads
         s.nonSpecInstReady = s.commit.nonSpecInstReady
-        s.fence_complete = s.commit.fence_complete
         s.violation_ack = s.commit.violation_ack
         # D9: Commit → IEW/CSRFile architectural fflags write at retirement.
         s.cmt_csr_write = s.commit.cmt_csr_write

@@ -543,11 +543,8 @@ class CommitCL(Component):
         # reaches commit head (ADR 0006: replaces the prior scheduleNonSpec
         # + aliased LSQ nonSpecInstReady pattern).
         s.nonSpecInstReady = CallerIfcCL(Type=None)
-        # fence_complete(seqnum): fire when a FENCE reaches commit. TODO:
-        # needs a robhi_is_fence flag on ROBHeadInst — for now, this port is
-        # declared but not fired (placeholder for future work).
-        # cl_check: allow=R29
-        s.fence_complete = CallerIfcCL(Type=None)
+        # ADR 0041: the fence_complete CallerIfcCL declaration (never fired —
+        # dead TODO port) is DELETED with the fence_complete chain.
         # violation_ack(tid): fire after processing an IEW squash that was
         # triggered by a memory-ordering violation (ic_mispredict_inst empty).
         s.violation_ack = CallerIfcCL(Type=None)

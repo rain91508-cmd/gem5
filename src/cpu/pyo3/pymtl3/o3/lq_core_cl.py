@@ -162,15 +162,11 @@ class LQCoreCL(Component):
                     # GAP-R3-2: data-prefetch load skips SQ forward CAM
                     # (still accesses D-Cache to warm the cache).
                     "is_data_prefetch": False,
-                    # ADR 0029: FENCE load-barrier entry. Set by parent
-                    # insert_load(is_fence_load=True).  A full FENCE allocates
-                    # both an LQ fence entry and an SQ fence entry (same seqnum).
-                    # Fence entries never execute (no execute_load), so
-                    # eff_addr_valid stays False — naturally skipped by
-                    # forward_query/violation/commit_loads (no data/PA).
-                    # is_load_barred scans for is_fence_load && !completed.
-                    # fence_complete marks completed=True (early barrier release).
-                    "is_fence_load": False,
+                    # ADR 0029: FENCE load-barrier entry — REMOVED by ADR 0041.
+                    # The dummy LQ fence entry is gone entirely (a FENCE
+                    # allocates NO LQ entry; its anchor is the SQ barrier
+                    # placeholder).  The is_load_barred LQ scan this flag fed
+                    # is deleted with it.
                     # Hypervisor (plan-set 2026-08-13): FORCE_VIRT flag for
                     # hlv/hsv — set at insert; carried to the DTLB request so
                     # the TB two-stage walker translates this access.
@@ -512,7 +508,8 @@ class LQCoreCL(Component):
         # P1 class D: decode fields now set by the child's insert handler
         # (parent no longer writes them directly to state_lq).
         s.pending_insert_is_data_prefetch = False  # GAP-R3-2
-        s.pending_insert_is_fence_load = False  # ADR 0029
+        # ADR 0041: pending_insert_is_fence_load (ADR 0029) is DELETED with
+        # the dummy LQ fence entry.
         s.pending_insert_dest_phys_reg = 0  # Bug 5
         s.pending_insert_predicted_producer_sq_idx = 0  # ADR 0024 D5
         s.pending_insert_predicted_producer_seq = 0  # ADR 0024 D5
@@ -539,10 +536,9 @@ class LQCoreCL(Component):
         s.pending_execute_fields_cluster_id = [0] * s.cfg_lq_size
         s.pending_execute_fields_iq_local_id = [0] * s.cfg_lq_size
         s.pending_execute_fields_split = [None] * s.cfg_lq_size
-        # P1 class C: fence_complete — marked in up_clear (@update_ff, +1
-        # cycle per the grill decision; memory-ordering barrier).
-        s.pending_fence_complete = False
-        s.pending_fence_complete_seqnum = 0
+        # ADR 0041: the fence_complete pending buffer (ADR 0029) is DELETED —
+        # the placeholder is disabled by its trigger's completion event
+        # (sq_idx-keyed), not by seqnum CAM matching.
         # P1 class L: L1/L2 speculation shift-register push.  Buffered here,
         # applied in up_clear (@update_ff) — ACCEPT +1 cycle (grill decision).
         s.pending_push_l1_spec_valid = False
@@ -779,7 +775,8 @@ class LQCoreCL(Component):
                 # P1 class D: decode fields now passed through the insert ifc
                 # (parent no longer writes them directly to state_lq).
                 is_data_prefetch=False,  # GAP-R3-2
-                is_fence_load=False,  # ADR 0029
+                # ADR 0041: is_fence_load (ADR 0029) removed with the dummy
+                # LQ fence entry.
                 dest_phys_reg=0,  # Bug 5
                 predicted_producer_sq_idx=0,  # ADR 0024 D5 REVERSAL
                 predicted_producer_seq=0,  # ADR 0024 D5 REVERSAL
@@ -805,7 +802,7 @@ class LQCoreCL(Component):
                 s.pending_insert_is_acquire = is_acquire  # rv64ua
                 s.pending_insert_sq_idx = sq_idx  # rv64ua
                 s.pending_insert_is_data_prefetch = is_data_prefetch  # P1 D
-                s.pending_insert_is_fence_load = is_fence_load  # P1 D
+                # ADR 0041: pending_insert_is_fence_load removed.
                 s.pending_insert_dest_phys_reg = dest_phys_reg  # P1 D
                 s.pending_insert_predicted_producer_sq_idx = (  # P1 D
                     predicted_producer_sq_idx
@@ -941,19 +938,10 @@ class LQCoreCL(Component):
             rdy=lambda: s.pending_execute_fields_count < s.cfg_lq_size,
         )
 
-        # P1 class C: fence_complete CalleeIfcCL (ADR 0029).  Marks the LQ
-        # fence entry with the matching seqnum completed=True.  Applied in
-        # up_clear (@update_ff) — ACCEPT +1 cycle (grill decision 2026-08-11).
-        def _fence_complete_method():
-            def method(seqnum):
-                s.pending_fence_complete = True
-                s.pending_fence_complete_seqnum = seqnum
-
-            return method
-
-        s.fence_complete = CalleeIfcCL(
-            method=_fence_complete_method(), rdy=lambda: True
-        )
+        # ADR 0041: the fence_complete CalleeIfcCL (ADR 0029) is DELETED —
+        # the placeholder is disabled by its trigger's completion event
+        # (sq_idx-keyed), not by seqnum CAM matching.  The port chain
+        # (parent/iew caller wiring) is removed with it.
 
         # P1 class L: push_l1_spec CalleeIfcCL (ADR 0033 §12 Q15) — push
         # (cluster_id, iq_local_id, seqnum) to the L1 speculation shift
@@ -1423,7 +1411,8 @@ class LQCoreCL(Component):
                 # P1 class D: decode fields now set by the child's insert
                 # handler (parent no longer writes them directly to state_lq).
                 entry["is_data_prefetch"] = s.pending_insert_is_data_prefetch
-                entry["is_fence_load"] = s.pending_insert_is_fence_load
+                # ADR 0041: entry["is_fence_load"] write removed (field is
+                # deleted from the entry struct).
                 entry["dest_phys_reg"] = s.pending_insert_dest_phys_reg
                 entry["predicted_producer_sq_idx"] = (
                     s.pending_insert_predicted_producer_sq_idx
@@ -2952,9 +2941,8 @@ class LQCoreCL(Component):
                 s.pending_execute_fields_cluster_id = [0] * s.cfg_lq_size
                 s.pending_execute_fields_iq_local_id = [0] * s.cfg_lq_size
                 s.pending_execute_fields_split = [None] * s.cfg_lq_size
-                # P1 class C: reset fence_complete pending state.
-                s.pending_fence_complete = False
-                s.pending_fence_complete_seqnum = 0
+                # ADR 0041: fence_complete pending state reset removed (the
+                # seqnum CAM chain is deleted).
                 # P1 class L: reset L1/L2 spec push pending state.
                 s.pending_push_l1_spec_valid = False
                 s.pending_push_l1_spec_cluster_id = 0
@@ -3001,7 +2989,7 @@ class LQCoreCL(Component):
                 s.pending_insert_sq_idx = -1  # rv64ua
                 # P1 class D: reset the new insert decode fields.
                 s.pending_insert_is_data_prefetch = False  # GAP-R3-2
-                s.pending_insert_is_fence_load = False  # ADR 0029
+                # ADR 0041: pending_insert_is_fence_load reset removed.
                 s.pending_insert_dest_phys_reg = 0  # Bug 5
                 s.pending_insert_predicted_producer_sq_idx = 0
                 s.pending_insert_predicted_producer_seq = 0
@@ -3097,23 +3085,9 @@ class LQCoreCL(Component):
                 if s.pending_force_complete_processed:
                     s.pending_force_complete = False
                     s.pending_force_complete_processed = False
-                # P1 class C: Process fence_complete — mark the LQ fence entry
-                # with the matching seqnum completed=True (early barrier
-                # release).  Applied here (@update_ff) — ACCEPT +1 cycle
-                # (grill decision 2026-08-11); is_load_barred (parent
-                # @update_once) sees the committed flag next cycle.
-                if s.pending_fence_complete:
-                    fseq = s.pending_fence_complete_seqnum
-                    for f_idx in range(s.cfg_lq_size):
-                        fe = s.state_lq[f_idx]
-                        if (
-                            fe["valid"]
-                            and fe["is_fence_load"]
-                            and fe["seqnum"] == fseq
-                        ):
-                            fe["completed"] = True
-                    s.pending_fence_complete = False
-                    s.pending_fence_complete_seqnum = 0
+                # ADR 0041: the fence_complete LQ CAM (ADR 0029) is DELETED —
+                # the placeholder is disabled by its trigger's completion
+                # event (sq_idx-keyed), not by seqnum matching.
                 # P1 class L: apply L1/L2 speculation shift-register pushes.
                 # Buffered by push_l1_spec/push_l2_spec CalleeIfcCL; applied
                 # here (@update_ff) — ACCEPT +1 cycle (grill decision

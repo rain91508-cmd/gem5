@@ -790,9 +790,8 @@ class IEWCL(Component):
             method=_non_spec_inst_ready_method,
             rdy=_non_spec_inst_ready_rdy,
         )
-        s.fence_complete = s.lsq.fence_complete
-        s.fence_complete_caller = CallerIfcCL()
-        s.fence_complete_caller //= s.lsq.fence_complete
+        # ADR 0041: the fence_complete wiring (s.lsq.fence_complete alias +
+        # exposure vehicle) is DELETED with the fence_complete chain.
         s.violation_ack = s.lsq.violation_ack
         s.violation_ack_caller = CallerIfcCL()
         s.violation_ack_caller //= s.lsq.violation_ack

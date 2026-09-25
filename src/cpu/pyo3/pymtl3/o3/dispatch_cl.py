@@ -754,8 +754,39 @@ class DispatchCL(Component):
                         "ri_inst_is_store", head_inst.get("IsStore", False)
                     )
 
+                    # ADR 0041: build iq_req EARLY so the barrier-anchor
+                    # classification (fence op_class / aq bit — the aq bit
+                    # lives only on the re-decoded inst object) is available
+                    # for the LSQ-port rdy checks below.  _build_iq_req is a
+                    # pure constructor (no pipeline side effects); the LSQ
+                    # inserts later still run only after all checks pass.
+                    iq_req = _build_iq_req(head_inst)
+                    _inst_early = iq_req.inst
+                    _op_class_early = (
+                        _inst_early.op_class
+                        if _inst_early is not None
+                        and hasattr(_inst_early, "op_class")
+                        else head_inst.get("op_class", "IntAluOp")
+                    )
+                    # ADR 0041: the FENCE family (fence / fence.i — both
+                    # op_class strings start with "SYSTEM_FENCE") allocates
+                    # ONE SQ barrier placeholder (is_fence_store + barrier).
+                    # SFENCE.VMA (SYSTEM_PRIV) is NOT a FENCE variant.
+                    _is_fence = _op_class_early.startswith("SYSTEM_FENCE")
+                    # ADR 0041: a PLAIN acquire load (no store half — e.g.
+                    # LR.aq) also allocates the SQ barrier placeholder.  An
+                    # aq AMO has its own store half and anchors on it
+                    # (barrier on the real entry — the rl rule).
+                    _is_aq_plain_load = (
+                        is_load
+                        and not is_store
+                        and bool(getattr(_inst_early, "IsAcquire", False))
+                    )
+
                     load_blocked = is_load and not s.lsq_insert_load.rdy()
-                    store_blocked = is_store and not s.lsq_insert_store.rdy()
+                    store_blocked = (
+                        is_store or _is_fence or _is_aq_plain_load
+                    ) and not s.lsq_insert_store.rdy()
                     # ADR 0033 §2: iq_dispatch.rdy() is batched-level —
                     # check ONCE before starting the batch (not per inst).
                     # If we've already started collecting, keep going; the
@@ -775,7 +806,8 @@ class DispatchCL(Component):
                     if cur_fsm == FSM_BLOCKED:
                         s.pending_fsm_next[tid] = FSM_RUNNING
 
-                    iq_req = _build_iq_req(head_inst)
+                    # iq_req was built above (ADR 0041: moved before the rdy
+                    # checks); reuse it here.
                     # rv64ua: LQ/SQ allocation + MemIQ entry-type are chosen
                     # STRICTLY from the rename-carried memory classification
                     # (is_load/is_store), which Decode populates correctly for
@@ -994,6 +1026,12 @@ class DispatchCL(Component):
                             mem_size=head_mem_size,
                             is_sc=_is_sc,
                             is_release=_is_release,
+                            # ADR 0041: a store-half SQ entry at an aq/rl
+                            # position anchors the barrier on itself (the rl
+                            # rule, generalized to aq AMOs whose own SQ entry
+                            # occupies the aq load's dispatch position — no
+                            # extra placeholder).
+                            barrier=(_is_release or _is_acquire),
                             cache_maintenance=(_cbo_type != 0),
                             cbo_type=_cbo_type,
                             force_virt=_force_virt,
@@ -1003,6 +1041,24 @@ class DispatchCL(Component):
                                 else 0
                             ),
                             amo_op=_amo_op,
+                        )
+                        iq_req.sq_idx = sq_idx
+                    if _is_fence:
+                        # ADR 0041: FENCE (any variant) allocates ONE SQ
+                        # barrier placeholder (is_fence_store=True +
+                        # barrier=True).  NO LQ entry (the ADR 0029 dummy LQ
+                        # fence entry is removed).  The placeholder is
+                        # commit-gated (non_spec derived in the LSQ parent)
+                        # and commits through the skip-D-cache-writeback path;
+                        # younger loads are held on it (youngest-older-store
+                        # positional scheme) and released at its commit.
+                        sq_idx = s.lsq_insert_store(
+                            head_seqnum,
+                            tid,
+                            head_pc,
+                            rob_idx=head_rob_idx,
+                            is_fence_store=True,
+                            barrier=True,
                         )
                         iq_req.sq_idx = sq_idx
                     if _is_load:
@@ -1015,6 +1071,20 @@ class DispatchCL(Component):
                             if iq_req.phys_dest_reg
                             else 0
                         )
+                        # ADR 0041: a PLAIN acquire load (no store half)
+                        # allocates the SQ barrier placeholder FIRST and hands
+                        # its sq_idx to the LQ entry (the AMO-pair analogy:
+                        # the aq-disable at execute fires from this handle).
+                        _aq_placeholder_sq_idx = -1
+                        if _is_aq_plain_load:
+                            _aq_placeholder_sq_idx = s.lsq_insert_store(
+                                head_seqnum,
+                                tid,
+                                head_pc,
+                                rob_idx=head_rob_idx,
+                                is_fence_store=True,
+                                barrier=True,
+                            )
                         lq_idx = s.lsq_insert_load(
                             head_seqnum,
                             tid,
@@ -1026,7 +1096,11 @@ class DispatchCL(Component):
                             dest_phys_reg=dest_phys_reg,
                             is_signed=head_is_signed,
                             is_acquire=_is_acquire,
-                            sq_idx=sq_idx,
+                            sq_idx=(
+                                _aq_placeholder_sq_idx
+                                if _aq_placeholder_sq_idx >= 0
+                                else sq_idx
+                            ),
                             force_virt=_force_virt,
                         )
                         iq_req.lq_idx = lq_idx

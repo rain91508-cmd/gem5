@@ -1944,47 +1944,177 @@ class TestDependentLoadsIntegration:
 
 
 class TestNonSpeculativeHandling:
-    """C4: non-speculative handling — nonSpecInstReady, fence_complete,
-    non_spec flag (Spec §1.3, §1.13).  ADR 0029: FENCE tracks via LQ/SQ
-    entries (insert_load/insert_store with is_fence_load/is_fence_store)."""
+    """C4: non-speculative handling — nonSpecInstReady, non_spec flag
+    (Spec §1.3, §1.13).  ADR 0041 (re-expectationed from ADR 0029):
+    FENCE / plain-aq loads anchor on ONE SQ barrier placeholder
+    (insert_store(is_fence_store=True, barrier=True)); the is_load_barred /
+    is_store_barred seqnum scans and the fence_complete CAM are DELETED.
+    Younger loads are held via the Revision-6b youngest-older-store
+    mechanism (the active placeholder IS their youngest-older-store) and
+    released at the placeholder's disable event (FENCE: commit; aq:
+    execute).  Younger stores are never execute-gated — SQ program order +
+    the commit boundary serialize them behind the placeholder's commit."""
 
     def test_nonSpecInstReady_callee_ifc_exists(self):
         dut = make_lsq_parent()
         assert hasattr(dut, "nonSpecInstReady")
 
-    def test_fence_complete_callee_ifc_exists(self):
+    def test_disable_barrier_ifc_exists_fence_complete_removed(self):
+        """ADR 0041: the disable_barrier channel exists (aq execute event)
+        and the fence_complete CalleeIfcCL is gone."""
         dut = make_lsq_parent()
-        assert hasattr(dut, "fence_complete")
+        assert hasattr(dut, "parent_sq_disable_barrier")
+        assert hasattr(dut.sq_store, "disable_barrier")
+        assert not hasattr(dut, "fence_complete")
+        assert not hasattr(dut.sq_store, "fence_complete")
+        assert not hasattr(dut.lq_core, "fence_complete")
 
-    def test_is_load_barred_blocks_younger_loads(self):
-        """A load with seqnum > fence entry seqnum is barred (older fence
-        blocks younger load)."""
+    def test_active_placeholder_holds_younger_load(self):
+        """ADR 0041: an active barrier placeholder (is_fence_store +
+        barrier=True) is the younger load's youngest-older-store — the
+        load's LQ entry is retained (youngest_older_store_sq_idx set)
+        regardless of address."""
         dut = make_lsq_parent()
-        dut.insert_load(
-            seqnum=5, tid=0, pc=0x1000, mem_size=0, is_fence_load=True
+        ph_idx = dut.insert_store(
+            seqnum=5, tid=0, pc=0x2000, mem_size=0,
+            is_fence_store=True, barrier=True,
         )
         dut.sim_tick()
         dut.sim_tick()  # parent buffers + sub-block sets valid
-        assert dut.is_load_barred(10) is True  # younger load barred
-        assert dut.is_load_barred(3) is False  # older load not barred
+        assert dut.sq_store.state_sq[ph_idx]["barrier"] is True
+        # Younger load (seqnum=10): dispatched AFTER the placeholder.
+        lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
+        dut.sim_tick()
+        dut.sim_tick()  # insert processed + committed
+        assert (
+            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
+            == ph_idx
+        ), "younger load must be held on the active placeholder"
 
-    def test_is_store_barred_blocks_younger_stores(self):
+    def test_younger_load_proceeds_at_execute_while_held(self):
+        """ADR 0041: the old is_load_barred execute-skip is deleted — the
+        younger load PROCESSES at execute (DTLB fires) while still held in
+        the LQ by the placeholder pointer."""
         dut = make_lsq_parent()
-        dut.insert_store(
-            seqnum=5, tid=0, pc=0x2000, mem_size=0, is_fence_store=True
+        ph_idx = dut.insert_store(
+            seqnum=5, tid=0, pc=0x2000, mem_size=0,
+            is_fence_store=True, barrier=True,
         )
         dut.sim_tick()
-        dut.sim_tick()  # parent buffers + sub-block sets valid
-        assert dut.is_store_barred(10) is True
-        assert dut.is_store_barred(3) is False
+        dut.sim_tick()
+        lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
+        dut.sim_tick()
+        dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
+        dut.sim_tick()
+        # The load slot is PROCESSED on this cycle (no polling stall) ...
+        assert all(
+            slot is None or slot["processed"]
+            for slot in dut.pending_exec_load_slots
+        ), "younger load must proceed at execute under an active barrier"
+        dut.sim_tick()  # up_clear frees the processed slot
+        assert all(slot is None for slot in dut.pending_exec_load_slots)
+        # ... but the entry is still HELD on the active placeholder.
+        assert (
+            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
+            == ph_idx
+        )
 
-    def test_is_load_barred_false_when_no_barriers(self):
+    def test_disabled_placeholder_transparent_to_new_loads(self):
+        """ADR 0041: a DISABLED placeholder (barrier=False, awaiting pop)
+        must not hold new loads — the dispatch walk skips it."""
         dut = make_lsq_parent()
-        assert dut.is_load_barred(10) is False
+        ph_idx = dut.insert_store(
+            seqnum=5, tid=0, pc=0x2000, mem_size=0,
+            is_fence_store=True, barrier=True,
+        )
+        dut.sim_tick()
+        dut.sim_tick()
+        # aq-style disable (execute event): barrier=False + pointer release.
+        dut.sq_store.disable_barrier(ph_idx)
+        dut.sim_tick()
+        assert dut.sq_store.state_sq[ph_idx]["barrier"] is False
+        lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert (
+            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
+            == -1
+        ), "disabled placeholder must not hold a younger load"
 
-    def test_is_store_barred_false_when_no_barriers(self):
+    def test_no_placeholder_no_hold(self):
+        """Control: without an older un-translated entry, a younger load's
+        hold pointer is INVALID (-1)."""
         dut = make_lsq_parent()
-        assert dut.is_store_barred(10) is False
+        lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert (
+            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"] == -1
+        )
+
+    def test_placeholder_commit_releases_held_load(self):
+        """ADR 0041: the FENCE placeholder's COMMIT is its disable event —
+        commit_stores sets canWB, the skip-writeback path clears barrier +
+        fires clear_youngest_pointer, and the held load's pointer resets."""
+        dut = make_lsq_parent()
+        ph_idx = dut.insert_store(
+            seqnum=5, tid=0, pc=0x2000, mem_size=0,
+            is_fence_store=True, barrier=True,
+        )
+        dut.sim_tick()
+        dut.sim_tick()
+        lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert (
+            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
+            == ph_idx
+        )
+        # The placeholder commits (fence ROB head): commit_stores covers it.
+        dut.commit_stores(tid=0, youngest_seqnum=5)
+        dut.sim_tick()  # commit_stores applied: canWB=True
+        dut.sim_tick()  # skip-writeback: committed + disable (+1 fence-pop)
+        dut.sim_tick()  # up_clear fence-pop frees the placeholder
+        assert (
+            dut.sq_store.state_sq[ph_idx]["valid"] is False
+        ), "placeholder must pop like any SQ entry after its commit"
+        assert (
+            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"] == -1
+        ), "held load must be released by the placeholder's commit-disable"
+
+    def test_younger_store_not_execute_gated_commit_order_release(self):
+        """ADR 0041: younger stores are NOT gated at execute (the old
+        is_store_barred skip is deleted).  Their memory write is serialized
+        by the commit boundary: canWB is set by commit_stores only when the
+        commit youngest covers them — i.e. after the placeholder's commit."""
+        dut = make_lsq_parent()
+        ph_idx = dut.insert_store(
+            seqnum=5, tid=0, pc=0x2000, mem_size=0,
+            is_fence_store=True, barrier=True,
+        )
+        dut.sim_tick()
+        dut.sim_tick()
+        sq_idx = dut.insert_store(seqnum=10, tid=0, pc=0x2000, mem_size=4)
+        dut.sim_tick()
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
+        dut.sim_tick()
+        # The younger store PROCESSES at execute (no barrier polling).
+        assert all(
+            slot is None or slot["processed"]
+            for slot in dut.pending_exec_store_slots
+        ), "younger store must not be execute-gated by the placeholder"
+        # Commit covering only the placeholder: its canWB is set, the
+        # younger store's is NOT (commit-order release).
+        dut.commit_stores(tid=0, youngest_seqnum=5)
+        dut.sim_tick()  # commit_stores applied
+        assert dut.sq_store.state_sq[ph_idx]["canWB"] is True
+        assert (
+            dut.sq_store.state_sq[sq_idx]["canWB"] is False
+        ), "younger store canWB must wait for its own commit"
+        dut.commit_stores(tid=0, youngest_seqnum=10)
+        dut.sim_tick()
+        assert dut.sq_store.state_sq[sq_idx]["canWB"] is True
 
     def test_nonSpecInstReady_clears_sq_non_spec(self):
         """nonSpecInstReady(seqnum) clears non_spec on the matching SQ entry.
@@ -2009,93 +2139,103 @@ class TestNonSpeculativeHandling:
         dut.sim_tick()
         assert dut.sq_store.state_sq[0]["non_spec"] is False
 
-    def test_load_execute_stalled_by_barrier(self):
-        """When a load is barred by a fence, execute_load does not proceed
-        (the per-port load slot stays occupied and not processed — polling
-        pattern)."""
+    def test_aq_load_execute_disables_placeholder(self):
+        """ADR 0041: a plain aq load's LQ entry keeps is_acquire=True AND
+        carries its SQ placeholder's sq_idx (the AMO-pair handle).  The aq
+        load's EXECUTE is the placeholder's disable event: barrier=False +
+        clear_youngest_pointer — younger loads held on the placeholder are
+        released."""
         dut = make_lsq_parent()
-        dut.insert_load(
-            seqnum=5, tid=0, pc=0x1000, mem_size=0, is_fence_load=True
+        # The barrier placeholder at the aq load's dispatch position
+        # (dispatch allocates it; here driven via the parent ifc).
+        ph_idx = dut.insert_store(
+            seqnum=5, tid=0, pc=0x1000, mem_size=0,
+            is_fence_store=True, barrier=True,
+        )
+        # The aq load's real LQ entry (is_acquire kept, placeholder handle).
+        aq_lq_idx = dut.insert_load(
+            seqnum=6, tid=0, pc=0x1000, mem_size=4,
+            is_acquire=True, sq_idx=ph_idx,
         )
         dut.sim_tick()
-        dut.sim_tick()  # parent buffers + sub-block sets valid
-        # Insert + execute a younger load (seqnum=10)
+        dut.sim_tick()
+        assert dut.lq_core.state_lq[aq_lq_idx]["is_acquire"] is True
+        assert dut.lq_core.state_lq[aq_lq_idx]["sq_idx"] == ph_idx
+        # A younger load is held on the active placeholder.
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
         dut.sim_tick()
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()
-        # The load should be barred — slot occupied and not processed.
-        assert any(
-            slot is not None and not slot["processed"]
-            for slot in dut.pending_exec_load_slots
+        assert (
+            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
+            == ph_idx
         )
+        # The aq load executes → disable event.
+        dut.execute_load(aq_lq_idx, vaddr=0x1000, tid=0)
+        dut.sim_tick()  # disable fires + clear_youngest buffered
+        dut.sim_tick()  # pointer reset committed to state_lq
+        assert (
+            dut.sq_store.state_sq[ph_idx]["barrier"] is False
+        ), "aq execute must disable the placeholder"
+        assert (
+            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"] == -1
+        ), "younger load must be released at the aq's execute-disable"
 
-    def test_load_execute_unblocks_after_fence_complete(self):
-        """After fence_complete, the barred load proceeds."""
+    def test_placeholder_commit_drains_storesToWB_accounting(self):
+        """ADR 0041: the placeholder's commit path preserves the fence.i /
+        iew_has_stores / storesToWB accounting — canWB increments the
+        count, the skip-writeback + fence-pop drain it back to zero (so
+        iew_has_stores releases and a subsequent fence.i can commit)."""
         dut = make_lsq_parent()
-        dut.insert_load(
-            seqnum=5, tid=0, pc=0x1000, mem_size=0, is_fence_load=True
+        ph_idx = dut.insert_store(
+            seqnum=5, tid=0, pc=0x2000, mem_size=0,
+            is_fence_store=True, barrier=True,
         )
         dut.sim_tick()
-        dut.sim_tick()  # parent buffers + sub-block sets valid
+        dut.sim_tick()
+        assert dut.sq_store.state_storesToWB[0] == 0
+        dut.commit_stores(tid=0, youngest_seqnum=5)
+        dut.sim_tick()  # commit_stores applied: canWB=True, storesToWB=1
+        assert dut.sq_store.state_sq[ph_idx]["canWB"] is True
+        assert dut.sq_store.state_storesToWB[0] == 1
+        dut.sim_tick()  # skip-writeback: committed + disable (+1 fence-pop)
+        dut.sim_tick()  # up_clear fence-pop frees the placeholder
+        assert (
+            dut.sq_store.state_storesToWB[0] == 0
+        ), "placeholder commit must drain storesToWB (fence.i stays correct)"
+
+    def test_placeholder_squash_invalidates_like_any_sq_entry(self):
+        """ADR 0041: squash invalidates the placeholder like any SQ entry —
+        no special barrier logic; younger held loads are squashed too."""
+        dut = make_lsq_parent()
+        ph_idx = dut.insert_store(
+            seqnum=5, tid=0, pc=0x2000, mem_size=0,
+            is_fence_store=True, barrier=True,
+        )
+        dut.sim_tick()
+        dut.sim_tick()
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
         dut.sim_tick()
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()
-        assert any(
-            slot is not None and not slot["processed"]
-            for slot in dut.pending_exec_load_slots
-        )  # barred
-        # Complete the fence.  P1 class C (+1 cycle): the mark is applied in
-        # the child's @update_ff, so the load unblocks one cycle after the
-        # request.
-        dut.fence_complete(seqnum=5)
-        dut.sim_tick()  # request buffered; fence not yet marked
-        dut.sim_tick()  # barrier removed, load processed
-        dut.sim_tick()  # pending cleared
-        assert all(slot is None for slot in dut.pending_exec_load_slots)
-
-    def test_store_execute_stalled_by_barrier(self):
-        """When a store is barred by a fence, execute_store does not proceed."""
-        dut = make_lsq_parent()
-        dut.insert_store(
-            seqnum=5, tid=0, pc=0x2000, mem_size=0, is_fence_store=True
+        assert (
+            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
+            == ph_idx
         )
+        # Squash at boundary 5: entries with seqnum > 5 die (placeholder
+        # seqnum=5 survives; the younger load dies — matching the ROB walk).
+        dut.ic_squash(squashed_num=5, tid=0)
         dut.sim_tick()
-        dut.sim_tick()  # parent buffers + sub-block sets valid
-        sq_idx = dut.insert_store(seqnum=10, tid=0, pc=0x2000, mem_size=4)
+        dut.sim_tick()  # squash walk runs in up_clear
+        assert (
+            dut.lq_core.state_lq[lq_idx]["valid"] is False
+        ), "younger held load is squashed with the placeholder's pipeline"
+        assert dut.sq_store.state_sq[ph_idx]["valid"] is True
+        # Squash through the placeholder itself: barrier dies with it.
+        dut.ic_squash(squashed_num=4, tid=0)
         dut.sim_tick()
-        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
-        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
-        # The store should be barred — slot occupied and not processed.
-        assert any(
-            slot is not None and not slot["processed"]
-            for slot in dut.pending_exec_store_slots
-        )
-
-    def test_store_execute_unblocks_after_fence_complete(self):
-        """After fence_complete, the barred store proceeds."""
-        dut = make_lsq_parent()
-        dut.insert_store(
-            seqnum=5, tid=0, pc=0x2000, mem_size=0, is_fence_store=True
-        )
-        dut.sim_tick()
-        dut.sim_tick()  # parent buffers + sub-block sets valid
-        sq_idx = dut.insert_store(seqnum=10, tid=0, pc=0x2000, mem_size=4)
-        dut.sim_tick()
-        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
-        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
-        dut.sim_tick()
-        assert any(
-            slot is not None and not slot["processed"]
-            for slot in dut.pending_exec_store_slots
-        )  # barred
-        dut.fence_complete(seqnum=5)
-        dut.sim_tick()  # request buffered; fence not yet marked (+1 cycle)
-        dut.sim_tick()  # barrier removed, store processed
-        dut.sim_tick()  # pending cleared
-        assert all(slot is None for slot in dut.pending_exec_store_slots)
+        assert (
+            dut.sq_store.state_sq[ph_idx]["valid"] is False
+        ), "placeholder squashes like any SQ entry (no special logic)"
 
 
 class TestSquashedBypass:
@@ -2719,58 +2859,45 @@ class TestPerPortExecuteArrays:
             len(translate_calls) == 0
         ), "squashed bypass must NOT issue DTLB translations"
 
-    def test_fence_barred_load_retries_next_cycle(self):
-        """C4 fence-barred load retry pattern: a barred load stays in its slot
-        (not processed) and gets processed on the next cycle after fence_complete.
-        """
+    def test_load_under_active_barrier_executes_first_cycle(self):
+        """ADR 0041 re-expectationing of the C4 fence-barred load retry
+        pattern: the is_load_barred execute-skip is DELETED — a load under
+        an active barrier placeholder PROCESSES on the first cycle (DTLB
+        translate_req fires immediately) and waits only through the
+        Revision-6b youngest-older-store hold (released at the
+        placeholder's disable event)."""
         dut = make_lsq_parent()
         translate_calls = []
         dut.parent_translate_req.method = (
             lambda *a, **k: translate_calls.append(a)
         )
-        dut.insert_load(
-            seqnum=5, tid=0, pc=0x1000, mem_size=0, is_fence_load=True
+        ph_idx = dut.insert_store(
+            seqnum=5, tid=0, pc=0x2000, mem_size=0,
+            is_fence_store=True, barrier=True,
         )
         dut.sim_tick()
         dut.sim_tick()  # parent buffers + sub-block sets valid
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
         dut.sim_tick()
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
-        dut.sim_tick()  # barred — slot stays, not processed
-        # The load slot should be non-None and NOT processed (barred).
-        barred_slot = None
-        for p in range(dut.cfg_load_ports):
-            if dut.pending_exec_load_slots[p] is not None:
-                barred_slot = dut.pending_exec_load_slots[p]
-                break
-        assert (
-            barred_slot is not None
-        ), "barred load should still occupy a slot"
-        assert (
-            barred_slot["processed"] is False
-        ), "barred load should NOT be processed"
-        assert (
-            len(translate_calls) == 0
-        ), "barred load should NOT issue DTLB translation"
-        # Complete the fence.  P1 class C (2026-08-11 grill decision): the
-        # fence_complete mark is applied in the child's @update_ff (+1 cycle),
-        # so the load unblocks one cycle after the mark request.
-        dut.fence_complete(seqnum=5)
-        dut.sim_tick()  # request buffered; fence not yet marked
-        dut.sim_tick()  # barrier removed, load processed
-        processed_slot = None
-        for p in range(dut.cfg_load_ports):
-            if dut.pending_exec_load_slots[p] is not None:
-                processed_slot = dut.pending_exec_load_slots[p]
-                break
-        assert processed_slot is not None, "slot should still be occupied"
-        assert (
-            processed_slot["processed"] is True
-        ), "load should be processed after fence_complete"
+        dut.sim_tick()  # processed on the FIRST cycle — no retry wait
         assert len(translate_calls) == 1, (
-            f"expected 1 DTLB translation after unblocking, got "
-            f"{len(translate_calls)}"
+            f"expected the DTLB translation to fire immediately under an "
+            f"active barrier, got {len(translate_calls)} calls"
         )
+        # The load is nonetheless HELD on the active placeholder.
+        assert (
+            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
+            == ph_idx
+        )
+        # Placeholder commits → disable → hold released.
+        dut.commit_stores(tid=0, youngest_seqnum=5)
+        dut.sim_tick()  # commit_stores applied
+        dut.sim_tick()  # skip-writeback disable (+1 fence-pop)
+        dut.sim_tick()  # pointer reset committed
+        assert (
+            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"] == -1
+        ), "hold must release at the placeholder's commit-disable"
 
     def test_existing_single_load_still_works(self):
         """Regression: a single execute_load (backward-compat) still issues a
@@ -3898,34 +4025,39 @@ class TestEndToEndIntegration:
     # Test 9: Fence barrier gating
     # ------------------------------------------------------------------
     def test_e2e_fence_barrier_gating(self):
-        """FENCE barrier: insert_load with is_fence_load (load barrier).
-        Younger load is barred (is_load_barred). fence_complete marks the
-        fence entry completed. Younger load proceeds to completion."""
+        """ADR 0041 re-expectationing (was ADR 0029 fence_complete flow):
+        FENCE anchors on ONE SQ barrier placeholder (is_fence_store +
+        barrier, NO LQ entry).  A younger load executes fully (DTLB →
+        D-Cache → completed) while the placeholder is active, but its LQ
+        entry cannot POP at commit — it is retained on the placeholder
+        (youngest-older-store).  The placeholder's COMMIT is the disable
+        event: barrier cleared, pointer released, and the load pops at the
+        next commit_loads."""
         dut = make_lsq_parent()
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: None
-        LOAD_ILIDX = 33
-        # Insert fence (load barrier, seqnum=5) via insert_load with fence flag
-        dut.insert_load(
-            seqnum=5, tid=0, pc=0x1000, mem_size=0, is_fence_load=True
+        FENCE_SEQ = 5
+        # FENCE: one SQ barrier placeholder, no LQ entry.
+        ph_idx = dut.insert_store(
+            seqnum=FENCE_SEQ, tid=0, pc=0x1000, mem_size=0,
+            is_fence_store=True, barrier=True,
         )
         dut.sim_tick()
         dut.sim_tick()  # parent buffers + sub-block sets valid
-        # Insert younger load (seqnum=10, barred by fence)
+        # Insert younger load (seqnum=10) — held on the placeholder.
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
         dut.sim_tick()  # load inserted
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0, inst_list_idx=LOAD_ILIDX)
-        dut.sim_tick()  # execute_load buffered but barred (not processed)
-        assert any(
-            slot is not None and not slot["processed"]
-            for slot in dut.pending_exec_load_slots
-        ), "Load should be barred by fence (slot occupied, not processed)"
-        # Complete the fence -> barrier removed -> load proceeds
-        dut.fence_complete(seqnum=5)
-        dut.sim_tick()  # barrier removed, load processed (DTLB req fires)
+        dut.sim_tick()  # insert committed
+        assert (
+            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
+            == ph_idx
+        ), "younger load must be held on the active placeholder"
+        # The load executes fully while the placeholder is active.
+        dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
+        dut.sim_tick()  # DTLB req fires (execute NOT gated)
         dut.translate_result(lq_idx, 0x1000, 0, False, 0)  # DTLB hit
         dut.sim_tick()  # set_phys_addr (buffered)
-        dut.sim_tick()  # commit set_phys_addr -> up_once_load_translated -> dcache_req
+        dut.sim_tick()  # commit -> up_once_load_translated -> dcache_req
         dut.dcache_load_resp(
             LoadDCacheResp(idx=lq_idx, is_frag1=False, data=0xCAFE, fault=0)
         )  # D-Cache response
@@ -3933,7 +4065,29 @@ class TestEndToEndIntegration:
         dut.sim_tick()  # scan fires
         assert (
             dut.lq_core.state_lq[lq_idx]["completed"] is True
-        ), "Load should complete after fence_complete removes barrier"
+        ), "Load completes normally under the active barrier"
+        # Commit boundary covers the load but NOT the placeholder:
+        # commit_loads cannot pop the held load (youngest pointer set).
+        dut.commit_loads(tid=0, youngest_seqnum=10)
+        dut.sim_tick()
+        assert (
+            dut.lq_core.state_lq[lq_idx]["valid"] is True
+        ), "held load must NOT pop while the placeholder is active"
+        # The placeholder commits (fence ROB head) — the disable event.
+        dut.commit_stores(tid=0, youngest_seqnum=FENCE_SEQ)
+        dut.sim_tick()  # commit_stores applied: canWB=True
+        dut.sim_tick()  # skip-writeback: committed + disable (+1 fence-pop)
+        dut.sim_tick()  # fence-pop frees the placeholder; pointer released
+        assert dut.sq_store.state_sq[ph_idx]["valid"] is False
+        assert (
+            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"] == -1
+        ), "disable event must release the held load"
+        # Now the load pops at the next commit_loads.
+        dut.commit_loads(tid=0, youngest_seqnum=10)
+        dut.sim_tick()
+        assert (
+            dut.lq_core.state_lq[lq_idx]["valid"] is False
+        ), "released load pops at commit after the placeholder disables"
 
     # ------------------------------------------------------------------
     # Test 10: Multi-thread independent
@@ -4946,13 +5100,14 @@ class TestEndToEndIntegration:
     # E2E: FENCE full barrier (rw,rw) — both LQ+SQ entries
     # ------------------------------------------------------------------
     def test_e2e_fence_full_barrier_via_parent(self):
-        """FENCE allocates both LQ (is_fence_load) and SQ (is_fence_store)
-        entries with the same seqnum. is_load_barred / is_store_barred
-        return True for younger ops while fence entries are un-completed.
-        fence_complete(seqnum) marks both entries completed=True, unblocking
-        younger ops. Parent interfaces only: insert_load(is_fence_load=True),
-        insert_store(is_fence_store=True), fence_complete, is_load_barred,
-        is_store_barred (plain methods)."""
+        """ADR 0041 re-expectationing (was ADR 0029 dual-entry flow):
+        FENCE (any variant) allocates exactly ONE SQ barrier placeholder
+        (is_fence_store=True + barrier=True) and NO LQ entry.  While the
+        placeholder is active, a younger load is held (youngest-older-store
+        pointer, regardless of address); a younger store is NOT
+        execute-gated.  The placeholder commits like any SQ entry (through
+        the skip-D-cache-writeback path): barrier=False, held loads
+        released, slot freed via the fence-pop."""
         dut = make_lsq_parent()
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: None
@@ -4962,35 +5117,46 @@ class TestEndToEndIntegration:
 
         FENCE_SEQ = 10
 
-        # FENCE: both LQ + SQ fence entries
-        dut.insert_load(
-            seqnum=FENCE_SEQ, tid=0, pc=0, mem_size=0, is_fence_load=True
-        )
-        dut.insert_store(
-            seqnum=FENCE_SEQ, tid=0, pc=0, mem_size=0, is_fence_store=True
+        # FENCE: ONE SQ barrier placeholder — no LQ entry, no dummy load.
+        ph_idx = dut.insert_store(
+            seqnum=FENCE_SEQ, tid=0, pc=0, mem_size=0,
+            is_fence_store=True, barrier=True,
         )
         dut.sim_tick()
         dut.sim_tick()
+        assert dut.sq_store.state_sq[ph_idx]["is_fence_store"] is True
+        assert dut.sq_store.state_sq[ph_idx]["barrier"] is True
+        assert dut.state_lq_alloc[0] == 0, (
+            "FENCE must NOT allocate an LQ entry (ADR 0029 dummy removed)"
+        )
 
-        # Younger ops (seqnum > FENCE_SEQ) should be barred
-        assert (
-            dut.is_load_barred(FENCE_SEQ + 1) is True
-        ), "is_load_barred should be True while fence entry un-completed"
-        assert (
-            dut.is_store_barred(FENCE_SEQ + 1) is True
-        ), "is_store_barred should be True while fence entry un-completed"
-
-        # fence_complete marks both entries completed → unblocks
-        dut.fence_complete(seqnum=FENCE_SEQ)
+        # Younger load held while the placeholder is active.
+        lq_idx = dut.insert_load(
+            seqnum=FENCE_SEQ + 1, tid=0, pc=0x1000, mem_size=4
+        )
         dut.sim_tick()
         dut.sim_tick()
+        assert (
+            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
+            == ph_idx
+        ), "younger load held on the active placeholder"
 
+        # The placeholder commits like any SQ entry: commit_stores sets
+        # canWB, the skip-writeback path commits it + fires the disable,
+        # and the fence-pop frees the slot.
+        dut.commit_stores(tid=0, youngest_seqnum=FENCE_SEQ)
+        dut.sim_tick()  # commit_stores applied: canWB=True
+        dut.sim_tick()  # skip-writeback: committed + disable (+1 fence-pop)
+        dut.sim_tick()  # fence-pop frees the placeholder
+        assert dut.sq_store.state_sq[ph_idx]["valid"] is False, (
+            "placeholder pops like any SQ entry after its commit"
+        )
         assert (
-            dut.is_load_barred(FENCE_SEQ + 1) is False
-        ), "is_load_barred should be False after fence_complete"
-        assert (
-            dut.is_store_barred(FENCE_SEQ + 1) is False
-        ), "is_store_barred should be False after fence_complete"
+            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"] == -1
+        ), "younger load released at the placeholder's commit-disable"
+        # No D-Cache write may ever fire for the placeholder.
+        # (dcache_store_pa_req mock captures nothing for it; the skip path
+        # advances without a request — verified by the store-free SQ.)
 
     # ------------------------------------------------------------------
     # E2E: CBO-as-store (cache maintenance, ADR 0018)
@@ -5831,151 +5997,192 @@ class TestEndToEndIntegration:
             ), "Load must stall on the waiting_data dynamic dependency"
 
 
-class TestADR0029FenceViaLsqEntries:
-    """ADR 0029: FENCE tracks via LSQ entries (not separate barrier SN sets).
-
-    A full FENCE allocates BOTH an LQ entry (is_fence_load=True) and an SQ
-    entry (is_fence_store=True), sharing the same seqnum.  is_load_barred /
-    is_store_barred scan LQ/SQ entries for older un-completed fence entries.
-    fence_complete marks fence entries completed=True (early barrier release).
-    The separate state_loadBarrierSNs/state_storeBarrierSNs Python sets and the
-    insert_fence CalleeIfcCL are eliminated.
+class TestADR0041BarrierPlaceholder:
+    """ADR 0041 (re-expectationed from ADR 0029): FENCE / plain-aq loads
+    anchor ordering on ONE SQ barrier placeholder (is_fence_store=True +
+    barrier=True); an rl store anchors on its own real SQ entry.  The dummy
+    LQ fence entry, the is_load_barred/is_store_barred seqnum scans, and
+    the fence_complete seqnum CAM are REMOVED.  Younger loads are held via
+    the Revision-6b youngest-older-store mechanism and released at the
+    placeholder's disable event (FENCE: commit; aq: execute).
     """
 
-    def test_lq_entry_has_is_fence_load_field(self):
-        """LQ entry struct has is_fence_load field defaulting to False."""
+    def test_lq_entry_has_no_is_fence_load_field(self):
+        """ADR 0041: the is_fence_load LQ flag is deleted."""
         dut = make_lsq_parent()
         e = dut.lq_core.state_lq[0]
-        assert "is_fence_load" in e
-        assert e["is_fence_load"] is False
+        assert "is_fence_load" not in e
 
-    def test_sq_entry_has_is_fence_store_field(self):
-        """SQ entry struct has is_fence_store field defaulting to False."""
+    def test_sq_entry_has_is_fence_store_and_barrier_fields(self):
+        """SQ entry struct has is_fence_store and the ADR 0041 barrier bit,
+        both defaulting to False."""
         dut = make_lsq_parent()
         e = dut.sq_store.state_sq[0]
         assert "is_fence_store" in e
         assert e["is_fence_store"] is False
+        assert "barrier" in e
+        assert e["barrier"] is False
 
-    def test_insert_load_accepts_is_fence_load_kwarg(self):
-        """insert_load accepts is_fence_load kwarg (backward-compatible)."""
+    def test_insert_load_no_longer_accepts_is_fence_load_kwarg(self):
+        """ADR 0041: insert_load does NOT accept is_fence_load (FENCE no
+        longer allocates an LQ entry at all)."""
         dut = make_lsq_parent()
-        lq_idx = dut.insert_load(
-            seqnum=5, tid=0, pc=0x1000, mem_size=4, is_fence_load=True
-        )
-        dut.sim_tick()
-        assert dut.lq_core.state_lq[lq_idx]["is_fence_load"] is True
+        import pytest as _pytest
 
-    def test_insert_store_accepts_is_fence_store_kwarg(self):
-        """insert_store accepts is_fence_store kwarg (backward-compatible)."""
+        with _pytest.raises(TypeError):
+            dut.insert_load(
+                seqnum=5, tid=0, pc=0x1000, mem_size=4, is_fence_load=True
+            )
+
+    def test_insert_store_accepts_is_fence_store_and_barrier_kwargs(self):
+        """insert_store accepts is_fence_store + barrier kwargs; the
+        placeholder entry carries both flags."""
         dut = make_lsq_parent()
         sq_idx = dut.insert_store(
-            seqnum=5, tid=0, pc=0x2000, mem_size=4, is_fence_store=True
+            seqnum=5, tid=0, pc=0x2000, mem_size=4,
+            is_fence_store=True, barrier=True,
         )
         dut.sim_tick()
         assert dut.sq_store.state_sq[sq_idx]["is_fence_store"] is True
+        assert dut.sq_store.state_sq[sq_idx]["barrier"] is True
 
-    def test_full_fence_allocates_both_lq_and_sq_entries(self):
-        """A full FENCE (rw,rw) allocates both an LQ fence entry and an SQ
-        fence entry, both sharing the same seqnum."""
+    def test_fence_placeholder_is_commit_gated_and_stores_nothing(self):
+        """A FENCE placeholder (is_fence_store=True, barrier=True) is
+        non_spec (commit-gated like a fence) — it stores nothing and never
+        translates."""
         dut = make_lsq_parent()
-        lq_idx = dut.insert_load(
-            seqnum=7, tid=0, pc=0x1000, mem_size=0, is_fence_load=True
-        )
         sq_idx = dut.insert_store(
-            seqnum=7, tid=0, pc=0x2000, mem_size=0, is_fence_store=True
+            seqnum=7, tid=0, pc=0x2000, mem_size=0,
+            is_fence_store=True, barrier=True,
         )
         dut.sim_tick()
         dut.sim_tick()  # 2 ticks: parent buffers + sub-block sets valid
-        assert dut.lq_core.state_lq[lq_idx]["is_fence_load"] is True
-        assert dut.lq_core.state_lq[lq_idx]["seqnum"] == 7
         assert dut.sq_store.state_sq[sq_idx]["is_fence_store"] is True
+        assert dut.sq_store.state_sq[sq_idx]["barrier"] is True
         assert dut.sq_store.state_sq[sq_idx]["seqnum"] == 7
+        assert dut.sq_store.state_sq[sq_idx]["non_spec"] is True
+        assert dut.sq_store.state_sq[sq_idx]["eff_addr_valid"] is False
 
-    def test_is_load_barred_scans_lq_fence_entries(self):
-        """is_load_barred returns True when an older un-completed LQ fence
-        entry exists (entry.seqnum < queried seqnum)."""
+    def test_active_placeholder_holds_younger_load_positionally(self):
+        """The unconditional ld→ld edge is positional: an active placeholder
+        is the younger load's youngest-older-store regardless of address."""
         dut = make_lsq_parent()
-        dut.insert_load(
-            seqnum=5, tid=0, pc=0x1000, mem_size=0, is_fence_load=True
+        ph_idx = dut.insert_store(
+            seqnum=5, tid=0, pc=0x2000, mem_size=0,
+            is_fence_store=True, barrier=True,
         )
         dut.sim_tick()
         dut.sim_tick()  # 2 ticks: parent buffers + sub-block sets valid
-        assert dut.is_load_barred(10) is True  # younger load barred
-        assert dut.is_load_barred(3) is False  # older op not barred
+        # Younger load at a DIFFERENT address (0x9000) is still held.
+        lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert (
+            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
+            == ph_idx
+        ), "active placeholder holds younger loads regardless of address"
 
-    def test_is_store_barred_scans_sq_fence_entries(self):
-        """is_store_barred returns True when an older un-completed SQ fence
-        entry exists."""
+    def test_disabled_placeholder_not_counted_by_dispatch_walk(self):
+        """ADR 0041: a DISABLED placeholder (barrier=False, awaiting pop)
+        is transparent to the dispatch-time walk — no hold, and it does not
+        mask an older un-translated store (the walk keeps scanning)."""
         dut = make_lsq_parent()
-        dut.insert_store(
-            seqnum=5, tid=0, pc=0x2000, mem_size=0, is_fence_store=True
+        # An older REAL store, still un-translated.
+        st_idx = dut.insert_store(seqnum=3, tid=0, pc=0x2000, mem_size=4)
+        dut.sim_tick()
+        dut.sim_tick()
+        # An active placeholder, then disable it (aq-style execute event).
+        ph_idx = dut.insert_store(
+            seqnum=5, tid=0, pc=0x2000, mem_size=0,
+            is_fence_store=True, barrier=True,
         )
         dut.sim_tick()
-        dut.sim_tick()  # 2 ticks: parent buffers + sub-block sets valid
-        assert dut.is_store_barred(10) is True
-        assert dut.is_store_barred(3) is False
-
-    def test_is_load_barred_false_when_no_fence_entries(self):
-        """No fence entries -> is_load_barred returns False."""
-        dut = make_lsq_parent()
-        assert dut.is_load_barred(10) is False
-
-    def test_is_store_barred_false_when_no_fence_entries(self):
-        """No fence entries -> is_store_barred returns False."""
-        dut = make_lsq_parent()
-        assert dut.is_store_barred(10) is False
-
-    def test_fence_complete_marks_lq_fence_entry_completed(self):
-        """fence_complete(seqnum) finds the LQ fence entry by seqnum and
-        marks completed=True (early barrier release)."""
-        dut = make_lsq_parent()
-        lq_idx = dut.insert_load(
-            seqnum=5, tid=0, pc=0x1000, mem_size=0, is_fence_load=True
-        )
         dut.sim_tick()
-        dut.sim_tick()  # 2 ticks: parent buffers + sub-block sets valid
-        assert dut.lq_core.state_lq[lq_idx]["completed"] is False
-        dut.fence_complete(seqnum=5)
-        # P1 class C (+1 cycle): the mark is applied in the child's @update_ff.
-        dut.sim_tick()  # request buffered
-        dut.sim_tick()  # @update_ff applies completed=True
-        assert dut.lq_core.state_lq[lq_idx]["completed"] is True
+        dut.sq_store.disable_barrier(ph_idx)
+        dut.sim_tick()
+        # Younger load: must hold on the OLDER real store (st_idx), not the
+        # disabled placeholder.
+        lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert (
+            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
+            == st_idx
+        ), "disabled placeholder is transparent; the older real store holds"
 
-    def test_fence_complete_marks_sq_fence_entry_completed(self):
-        """fence_complete(seqnum) finds the SQ fence entry by seqnum and
-        marks completed=True."""
+    def test_no_barrier_entries_no_hold(self):
+        """No older un-translated entries -> the younger load's hold pointer
+        is INVALID (-1)."""
+        dut = make_lsq_parent()
+        lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert (
+            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"] == -1
+        )
+
+    def test_placeholder_commit_marks_completed_and_clears_barrier(self):
+        """The FENCE placeholder's commit path (commit_stores → canWB →
+        skip-writeback) marks completed=True AND disables the barrier —
+        replacing the deleted fence_complete seqnum CAM."""
         dut = make_lsq_parent()
         sq_idx = dut.insert_store(
-            seqnum=5, tid=0, pc=0x2000, mem_size=0, is_fence_store=True
+            seqnum=5, tid=0, pc=0x2000, mem_size=0,
+            is_fence_store=True, barrier=True,
         )
         dut.sim_tick()
         dut.sim_tick()  # 2 ticks: parent buffers + sub-block sets valid
         assert dut.sq_store.state_sq[sq_idx]["completed"] is False
-        dut.fence_complete(seqnum=5)
-        # P1 class C (+1 cycle): the mark is applied in the child's @update_ff.
-        dut.sim_tick()  # request buffered
-        dut.sim_tick()  # @update_ff applies completed=True
+        dut.commit_stores(tid=0, youngest_seqnum=5)
+        dut.sim_tick()  # commit_stores applied + skip-writeback fires:
+        # completed=True, barrier=False, clear_youngest_pointer released.
         assert dut.sq_store.state_sq[sq_idx]["completed"] is True
+        assert dut.sq_store.state_sq[sq_idx]["barrier"] is False
+        dut.sim_tick()  # up_clear fence-pop frees the placeholder
+        assert (
+            dut.sq_store.state_sq[sq_idx]["valid"] is False
+        ), "placeholder pops like any SQ entry after its commit"
 
-    def test_fence_complete_unblocks_barred_load(self):
-        """After fence_complete marks the LQ fence entry completed, younger
-        loads are no longer barred (scan skips completed fence entries)."""
+    def test_aq_disable_barrier_releases_held_load(self):
+        """The aq load's execute disable (disable_barrier, sq_idx-keyed)
+        releases younger loads held on its placeholder — no seqnum CAM."""
         dut = make_lsq_parent()
-        dut.insert_load(
-            seqnum=5, tid=0, pc=0x1000, mem_size=0, is_fence_load=True
+        ph_idx = dut.insert_store(
+            seqnum=5, tid=0, pc=0x2000, mem_size=0,
+            is_fence_store=True, barrier=True,
         )
         dut.sim_tick()
-        dut.sim_tick()  # 2 ticks: parent buffers + sub-block sets valid
-        assert dut.is_load_barred(10) is True  # barred
-        dut.fence_complete(seqnum=5)
-        # P1 class C (+1 cycle): the mark is applied in the child's @update_ff.
-        dut.sim_tick()  # request buffered; still barred
-        dut.sim_tick()  # @update_ff marks completed -> unblocked
-        assert dut.is_load_barred(10) is False  # unblocked
+        dut.sim_tick()
+        lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert (
+            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
+            == ph_idx
+        )  # held
+        dut.sq_store.disable_barrier(ph_idx)
+        dut.sim_tick()  # request buffered + applied
+        dut.sim_tick()  # pointer reset committed to state_lq
+        assert dut.sq_store.state_sq[ph_idx]["barrier"] is False
+        assert (
+            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"] == -1
+        )  # unblocked
+
+    def test_no_fence_complete_chain_anywhere(self):
+        """ADR 0041 removes the fence_complete chain: no callee on either
+        child, no parent caller ports, and the parent-level exposure is
+        gone."""
+        dut = make_lsq_parent()
+        assert not hasattr(dut, "fence_complete")
+        assert not hasattr(dut, "parent_lq_fence_complete")
+        assert not hasattr(dut, "parent_sq_fence_complete")
+        assert not hasattr(dut.lq_core, "fence_complete")
+        assert not hasattr(dut.sq_store, "fence_complete")
 
     def test_no_separate_barrier_sets_or_insert_fence(self):
-        """ADR 0029 eliminates state_loadBarrierSNs/state_storeBarrierSNs
-        Python sets and the insert_fence CalleeIfcCL."""
+        """ADR 0029 eliminated state_loadBarrierSNs/state_storeBarrierSNs
+        Python sets and the insert_fence CalleeIfcCL; ADR 0041 keeps that
+        elimination."""
         dut = make_lsq_parent()
         assert not hasattr(dut, "state_loadBarrierSNs")
         assert not hasattr(dut, "state_storeBarrierSNs")

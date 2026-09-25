@@ -192,7 +192,8 @@ class O3CoreCL(Component):
         s.control.commit_stores //= s.iew.commit_stores
         s.control.commit_loads //= s.iew.commit_loads
         s.control.nonSpecInstReady //= s.iew.nonSpecInstReady
-        s.control.fence_complete //= s.iew.fence_complete
+        # ADR 0041: the control.fence_complete //= iew.fence_complete wiring
+        # is DELETED with the fence_complete chain.
         s.control.violation_ack //= s.iew.violation_ack
         # D9: Commit → IEW CSRFile architectural fflags write at retirement.
         s.control.cmt_csr_write //= s.iew.cmt_csr_write

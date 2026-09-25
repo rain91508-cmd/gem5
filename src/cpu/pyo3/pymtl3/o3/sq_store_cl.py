@@ -178,9 +178,22 @@ class SQStoreCL(Component):
                     # insert_store(is_fence_store=True).  commit_stores sets
                     # canWB=True (as no-op), but up_once_writeback_stores SKIPS
                     # fence entries (no D-Cache writeback — no data/PA).
-                    # is_store_barred scans for is_fence_store && !completed.
-                    # fence_complete marks completed=True (early barrier release).
+                    # ADR 0041: is_fence_store entries are SQ barrier
+                    # PLACEHOLDERS (FENCE anchors + plain-aq-load anchors).
+                    # The is_store_barred scan and fence_complete CAM are
+                    # deleted; the placeholder disables (barrier=False +
+                    # clear_youngest_pointer) at its trigger's completion
+                    # event — FENCE: the skip-writeback commit path;
+                    # aq load: parent execute → disable_barrier.
                     "is_fence_store": False,
+                    # ADR 0041: barrier bit. True while the placeholder is
+                    # ACTIVE (bars younger loads via the dispatch-time
+                    # youngest-older-store computation + the LQ commit-pop
+                    # hold). Cleared at the placeholder's disable event
+                    # (FENCE commit / aq execute); a disabled placeholder is
+                    # transparent to the dispatch-time walk (guard:
+                    # is_fence_store && !barrier → skip).
+                    "barrier": False,
                     # Hypervisor (plan-set 2026-08-13): FORCE_VIRT flag for
                     # hlv/hsv — set at insert; carried to the DTLB request so
                     # the TB two-stage walker translates this access.
@@ -476,6 +489,9 @@ class SQStoreCL(Component):
         s.pending_set_phys_addr_is_frag1 = False
         # P1 class E: insert-store decode fields now buffered by the child.
         s.pending_insert_is_fence_store = False  # ADR 0029
+        # ADR 0041: barrier bit buffered at insert (FENCE/aq placeholders and
+        # rl stores set it via the parent's insert_store(barrier=True)).
+        s.pending_insert_is_barrier = False
         s.pending_insert_predicted_producer_seq = 0  # ADR 0024 D5 REVERSAL
         s.pending_insert_predicted_producer_sq_idx = 0
         # Hypervisor (plan-set 2026-08-13): FORCE_VIRT flag for hlv/hsv.
@@ -488,11 +504,18 @@ class SQStoreCL(Component):
         # P2: rob_idx-carrying release target (was seqnum).
         s.pending_non_spec_release_rob_idx = 0
         s.pending_non_spec_release_wb_tid = [False] * s.cfg_max_threads
-        # P1 class C: fence_complete — marked in up_clear (@update_ff, +1
-        # cycle per the grill decision; memory-ordering barrier, not
-        # timing-critical).
-        s.pending_fence_complete = False
-        s.pending_fence_complete_seqnum = 0
+        # ADR 0041: disable_barrier(sq_idx) — the aq load's execute event.
+        # Clears the placeholder's barrier bit + fires clear_youngest_pointer
+        # (the Revision-6b release channel) so younger held loads unblock.
+        # Applied in up_process_insert (same cycle, single-slot buffer).
+        s.pending_disable_barrier = False
+        s.pending_disable_barrier_idx = 0
+        # ADR 0041: fence-pop request — the FENCE placeholder commits via the
+        # skip-writeback path (no D-Cache ack), so the store-complete
+        # batch-pop never fires for it. The skip path buffers a per-tid pop
+        # request; up_clear pops the committed head placeholder (mirrors the
+        # batch-pop head advance).
+        s.pending_fence_pop_tid = [False] * s.cfg_max_threads
         # P1 class H: force_complete for the squashed-store bypass path
         # (mirrors lq_core.force_complete). Applied in up_process_insert.
         s.pending_force_complete = False
@@ -665,6 +688,7 @@ class SQStoreCL(Component):
                 dest_phys_reg=0,  # rv64ua: SC result dest (0/1) writeback
                 amo_op="",  # rv64ua: AMO op string (from mnemonic at dispatch)
                 is_fence_store=False,  # P1 class E: ADR 0029
+                barrier=False,  # ADR 0041: SQ barrier placeholder bit
                 predicted_producer_seq=0,  # P1 class E: ADR 0024 D5 REVERSAL
                 predicted_producer_sq_idx=0,  # P1 class E: ADR 0024 D5 REVERSAL
                 force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
@@ -693,6 +717,7 @@ class SQStoreCL(Component):
                 s.pending_insert_dest_phys_reg = dest_phys_reg  # rv64ua SC
                 s.pending_insert_amo_op = amo_op  # rv64ua
                 s.pending_insert_is_fence_store = is_fence_store  # P1 E
+                s.pending_insert_is_barrier = barrier  # ADR 0041
                 s.pending_insert_predicted_producer_seq = (  # P1 E
                     predicted_producer_seq
                 )
@@ -748,19 +773,22 @@ class SQStoreCL(Component):
             method=_non_spec_release_method(), rdy=lambda: True
         )
 
-        # P1 class C: fence_complete CalleeIfcCL (ADR 0029).  Marks the SQ
-        # fence entry with the matching seqnum completed=True.  Applied in
-        # up_clear (@update_ff) — ACCEPT +1 cycle (grill decision 2026-08-11):
-        # fence completion is a memory-ordering barrier, not timing-critical.
-        def _fence_complete_method():
-            def method(seqnum):
-                s.pending_fence_complete = True
-                s.pending_fence_complete_seqnum = seqnum
+        # ADR 0041: disable_barrier CalleeIfcCL — the aq load's EXECUTE event.
+        # Clears the placeholder's barrier bit and fires clear_youngest_pointer
+        # (the Revision-6b release channel) so younger loads held on the
+        # placeholder unblock.  Applied in up_process_insert (same cycle).
+        # The seqnum-CAM fence_complete (ADR 0029) is deleted — the disable is
+        # identified by sq_idx (the aq load's LQ entry carries its placeholder's
+        # sq_idx, per the AMO-pair analogy).
+        def _disable_barrier_method():
+            def method(sq_idx):
+                s.pending_disable_barrier = True
+                s.pending_disable_barrier_idx = sq_idx
 
             return method
 
-        s.fence_complete = CalleeIfcCL(
-            method=_fence_complete_method(), rdy=lambda: True
+        s.disable_barrier = CalleeIfcCL(
+            method=_disable_barrier_method(), rdy=lambda: True
         )
 
         # P1 class H: force_complete CalleeIfcCL — marks the SQ entry
@@ -1490,6 +1518,9 @@ class SQStoreCL(Component):
                 # P1 class E: decode fields now set by the child's insert
                 # handler (parent no longer writes them directly).
                 entry["is_fence_store"] = s.pending_insert_is_fence_store
+                # ADR 0041: barrier bit from insert arg (FENCE/aq placeholder
+                # or rl store anchor).
+                entry["barrier"] = s.pending_insert_is_barrier
                 entry["force_virt"] = s.pending_insert_force_virt  # Hypervisor
                 entry["predicted_producer_seq"] = (
                     s.pending_insert_predicted_producer_seq
@@ -1780,6 +1811,27 @@ class SQStoreCL(Component):
                 if idx < s.cfg_sq_size and s.next_sq_A[idx]["valid"]:
                     s.next_sq_A[idx]["completed"] = True
                 s.pending_force_complete_processed = True
+
+            # ADR 0041: Process disable_barrier — the aq load's EXECUTE event.
+            # Clear the placeholder's barrier bit (un-barring FUTURE loads via
+            # the dispatch-time walk guard) and fire clear_youngest_pointer so
+            # ALREADY-held younger loads release (Revision-6b channel, fired
+            # from up_process_insert like the set_phys_addr path).  The
+            # entry-idempotent: a re-executed aq load re-fires harmlessly.
+            # The pointer release fires ONLY for placeholders: an aq-AMO
+            # anchors on its REAL store half, whose release must stay on the
+            # translate-time channel (the Revision-6b contract fires
+            # clear_youngest_pointer only after the store's violation scan
+            # has run).  The FENCE placeholder's disable fires directly in
+            # the skip-writeback path (its own commit event).
+            if s.pending_disable_barrier:
+                _db_idx = s.pending_disable_barrier_idx
+                if _db_idx < s.cfg_sq_size and s.next_sq_A[_db_idx]["valid"]:
+                    s.next_sq_A[_db_idx]["barrier"] = False
+                    if s.next_sq_A[_db_idx]["is_fence_store"]:
+                        s.clear_youngest_pointer(_db_idx)
+                s.pending_disable_barrier = False
+                s.pending_disable_barrier_idx = 0
 
             # P1 class I: Process set_execute_fields — write ADDR execute-time
             # fields (vaddr + mem-IQ identity + split) on the SQ entry.
@@ -2290,10 +2342,25 @@ class SQStoreCL(Component):
                 # ADR 0029: FENCE store entries skip D-Cache writeback (no
                 # data/PA).  Advance WBIt + dec storesToWB without firing a
                 # D-Cache write.  No storeInFlight (no D-Cache access to wait).
+                # ADR 0041: this is the PLACEHOLDER's commit event (FENCE
+                # anchors; canWB was set by commit_stores at the fence's ROB
+                # commit).  The disable fires HERE — clear the barrier bit and
+                # fire clear_youngest_pointer (the Revision-6b release
+                # channel) so younger loads held on this placeholder unblock;
+                # the request is guaranteed to precede the up_clear fence-pop
+                # of this entry.  The entry never sees a D-Cache ack, so the
+                # store-complete batch-pop would never fire — buffer a
+                # per-tid fence-pop request for up_clear to free the slot
+                # (commit "like any SQ entry").  The fence.i / iew_has_stores
+                # / storesToWB accounting above is preserved unchanged.
                 if entry["is_fence_store"]:
                     entry["committed"] = True
                     entry["completed"] = True
                     entry["fsm"] = "committed"
+                    if entry.get("barrier", False):
+                        entry["barrier"] = False
+                        s.clear_youngest_pointer(idx)
+                    s.pending_fence_pop_tid[tid] = True
                     s.next_storeWBIt[tid] = (
                         local_wb_it + 1
                     ) % s.cfg_sq_per_thread
@@ -2822,6 +2889,10 @@ class SQStoreCL(Component):
             # calls are ordered before the child's application.
             M(s.non_spec_release) < U(up_process_insert),
             M(s.non_spec_release.rdy) < U(up_process_insert),
+            # ADR 0041: disable_barrier (aq execute) applied in
+            # up_process_insert — same-cycle M<U like non_spec_release.
+            M(s.disable_barrier) < U(up_process_insert),
+            M(s.disable_barrier.rdy) < U(up_process_insert),
             M(s.force_complete) < U(up_process_insert),
             M(s.force_complete.rdy) < U(up_process_insert),
             M(s.set_execute_fields) < U(up_process_insert),
@@ -2966,8 +3037,12 @@ class SQStoreCL(Component):
                 s.pending_non_spec_release_rob_idx = 0
                 s.pending_non_spec_release_wb_tid = [False] * s.cfg_max_threads
                 # P1 class C: reset fence_complete pending state.
-                s.pending_fence_complete = False
-                s.pending_fence_complete_seqnum = 0
+                # ADR 0041: the fence_complete seqnum CAM is DELETED; the
+                # ADR 0041 pending buffers reset instead.
+                s.pending_insert_is_barrier = False
+                s.pending_disable_barrier = False
+                s.pending_disable_barrier_idx = 0
+                s.pending_fence_pop_tid = [False] * s.cfg_max_threads
                 # P1 class H: reset force_complete pending state.
                 s.pending_force_complete = False
                 s.pending_force_complete_idx = 0
@@ -3245,23 +3320,10 @@ class SQStoreCL(Component):
                     s.pending_clear_reservation_tid = 0
                     s.pending_clear_reservation_addr = 0
 
-                # P1 class C: Process fence_complete — mark the SQ fence entry
-                # with the matching seqnum completed=True (early barrier
-                # release).  Applied here (@update_ff) — ACCEPT +1 cycle
-                # (grill decision 2026-08-11); is_store_barred (parent
-                # @update_once) sees the committed flag next cycle.
-                if s.pending_fence_complete:
-                    fseq = s.pending_fence_complete_seqnum
-                    for f_idx in range(s.cfg_sq_size):
-                        fe = s.state_sq[f_idx]
-                        if (
-                            fe["valid"]
-                            and fe["is_fence_store"]
-                            and fe["seqnum"] == fseq
-                        ):
-                            fe["completed"] = True
-                    s.pending_fence_complete = False
-                    s.pending_fence_complete_seqnum = 0
+                # ADR 0041: the fence_complete seqnum CAM (ADR 0029) is
+                # DELETED — the placeholder is disabled by its trigger's
+                # completion event (skip-writeback commit for FENCE;
+                # disable_barrier for aq), not by CAM matching.
 
                 # P1 class B: apply non_spec_release SC storesToWB increments
                 # (buffered by up_process_insert; committed here so the
@@ -3368,6 +3430,44 @@ class SQStoreCL(Component):
                         ]
                     ):
                         s.pending_store_complete = False
+
+                # ADR 0041: fence-pop — free committed FENCE placeholders.
+                # The skip-writeback path commits the placeholder without a
+                # D-Cache ack (no storeInFlight), so pending_store_complete
+                # never fires for it.  This per-tid pop (buffered by the skip
+                # path) frees the head placeholder exactly like the batch-pop
+                # frees an acked store: invalidate, advance head, decrement
+                # count.  The placeholder is at the head when processed (TSO:
+                # the writeback engine waits for older in-flight stores).
+                for tid_f in range(s.cfg_max_threads):
+                    if not s.pending_fence_pop_tid[tid_f]:
+                        continue
+                    base_f = tid_f * s.cfg_sq_per_thread
+                    # R_FV02: bounded scan (partition size) — pop consecutive
+                    # committed placeholders at the head (defensive: more than
+                    # one cannot commit per cycle, but the loop is safe).
+                    for _ in range(s.cfg_sq_size // s.cfg_max_threads):
+                        if s.state_store_count[tid_f] == 0:
+                            break
+                        head_f = s.state_store_head[tid_f]
+                        head_entry_f = s.state_sq[base_f + head_f]
+                        if not (
+                            head_entry_f["valid"]
+                            and head_entry_f["completed"]
+                            and head_entry_f["is_fence_store"]
+                        ):
+                            break
+                        head_entry_f["valid"] = False
+                        head_entry_f["completed"] = False
+                        head_entry_f["committed"] = False
+                        head_entry_f["barrier"] = False
+                        s.state_store_head[tid_f] = (
+                            head_f + 1
+                        ) % s.cfg_sq_per_thread
+                        s.state_store_count[tid_f] -= 1
+                    if s.state_store_count[tid_f] == 0:
+                        s.state_storeWBIt[tid_f] = s.state_store_tail[tid_f]
+                    s.pending_fence_pop_tid[tid_f] = False
 
                 # Recompute storesToWB from scratch: scan SQ for entries with
                 # canWB=True and completed=False.  This is the authoritative

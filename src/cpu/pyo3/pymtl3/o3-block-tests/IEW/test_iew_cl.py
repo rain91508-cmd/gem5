@@ -3472,43 +3472,26 @@ class TestE2EPureCSRWrite:
 
 
 class TestE2EPureFencePassThrough:
-    """Pure E2E: verify the fence_complete pass-through alias is wired correctly.
+    """Pure E2E: verify the fence_complete pass-through alias is REMOVED.
 
-    ADR 0031 grilling: IEWCL exports 7 LSQ pass-through aliases including
-    fence_complete. This test verifies the alias is the same object and
-    that calling it drives the LSQ's pending buffer.
+    ADR 0041 re-expectationing (was ADR 0031 grilling: IEWCL exported 7 LSQ
+    pass-through aliases including fence_complete): the fence_complete
+    seqnum-CAM chain is deleted — IEW no longer exposes the alias, and the
+    LSQ carries no fence_complete pending buffer.
     """
 
-    def test_fence_complete_alias_and_forwarding(self):
-        """Assert dut.fence_complete is dut.lsq.fence_complete (alias check).
-
-        Also call dut.fence_complete(0, 42) and verify the LSQ received it
-        by checking pending_fence_complete changed.
-        """
+    def test_fence_complete_alias_removed(self):
+        """ADR 0041: dut.fence_complete and lsq.pending_fence_complete no
+        longer exist."""
         dut = make_iew()
-
-        # Alias check: same CalleeIfcCL object
-        assert dut.fence_complete is dut.lsq.fence_complete, (
-            "fence_complete pass-through alias is not the same object as "
-            "lsq.fence_complete"
+        assert not hasattr(dut, "fence_complete"), (
+            "fence_complete pass-through alias must be removed (ADR 0041)"
         )
-
-        # Verify LSQ's pending buffer is clean before the call
-        assert (
-            not dut.lsq.pending_fence_complete
-        ), "pending_fence_complete should be False before fence_complete call"
-
-        # Call the alias - should drive the LSQ directly.
-        # fence_complete takes a single seqnum argument.
-        dut.fence_complete(42)
-
-        # Verify the LSQ received it
-        assert (
-            dut.lsq.pending_fence_complete
-        ), "pending_fence_complete not set after fence_complete(42) call"
-        assert dut.lsq.pending_fence_complete_seqnum == 42, (
-            f"pending_fence_complete_seqnum: expected 42, "
-            f"got {dut.lsq.pending_fence_complete_seqnum}"
+        assert not hasattr(dut.lsq, "fence_complete"), (
+            "lsq.fence_complete CalleeIfcCL must be removed (ADR 0041)"
+        )
+        assert not hasattr(dut.lsq, "pending_fence_complete"), (
+            "lsq.pending_fence_complete buffer must be removed (ADR 0041)"
         )
 
 
@@ -5061,83 +5044,54 @@ class TestE2EPureIcSquashFunctional:
 
 
 class TestE2EPureFenceExecution:
-    """Pure E2E: fence_complete clears LQ/SQ fence entries + nonSpecInstReady.
+    """Pure E2E: ADR 0041 placeholder release via the LSQ, driven at IEW.
 
-    Gap (P5): existing TestE2EPureFencePassThrough only verifies the
-    fence_complete alias and pending state. It does NOT verify that
-    fence_complete actually CLEARS fence entries (sets completed=True) in
-    LQ/SQ. This test sets up fence entries (one-time initial state) and
-    verifies the full clearing datapath:
-      fence_complete(seqnum) → child fence_complete CalleeIfcCL buffers
-      pending_fence_complete → child @update_ff (up_clear) applies
-      completed=True (ADR 0029 entry-clearing contract).
-
-    Also verifies nonSpecInstReady clears non_spec on the SQ fence entry,
-    testing the combined FENCE release flow.
+    ADR 0041 re-expectationing (was: fence_complete clears LQ/SQ fence
+    entries): the fence_complete CAM is deleted.  A FENCE placeholder is
+    released by its commit path — nonSpecInstReady clears non_spec at the
+    ROB head, commit_stores sets canWB, and the skip-writeback path marks
+    completed=True + barrier=False.  There is NO LQ fence entry to clear
+    (the ADR 0029 dummy is removed).
     """
 
-    def test_fence_complete_clears_lq_sq_fence_entries(self):
-        """Set up LQ[0] as fence_load + SQ[0] as fence_store (seqnum=42).
+    def test_nonSpecInstReady_clears_sq_placeholder_non_spec(self):
+        """Set up SQ[0] as a fence placeholder (is_fence_store + barrier).
 
-        Call nonSpecInstReady(42) → SQ non_spec cleared.
-        Call fence_complete(42) → LQ/SQ completed=True.
+        Call nonSpecInstReady(rob_idx=42) → SQ non_spec cleared (the
+        placeholder is commit-gated like any fence).
 
         Assert:
         - SQ[0] non_spec=False after nonSpecInstReady
-        - LQ[0] completed=True after fence_complete
-        - SQ[0] completed=True after fence_complete
+        - SQ[0] barrier is untouched by the release (the disable fires at
+          the skip-writeback commit path, not at the ROB-head release)
         """
         dut = make_iew()
 
-        # One-time initial state setup: LQ[0] as fence_load entry
-        lq = dut.lsq.lq_core.state_lq[0]
-        lq["valid"] = True
-        lq["seqnum"] = 42
-        # P2: the nonSpecInstReady payload is rob_idx-carrying — the entries
-        # must carry rob_idx=42 for the release to match them.
-        lq["rob_idx"] = 42
-        lq["tid"] = 0
-        lq["is_fence_load"] = True
-        lq["completed"] = False
-        dut.lsq.lq_core.state_lq_head[0] = 0
-        dut.lsq.lq_core.state_lq_tail[0] = 1
-        dut.lsq.lq_core.state_lq_count[0] = 1
-
-        # SQ[0] as fence_store entry with non_spec=True
+        # SQ[0] as a barrier placeholder entry with non_spec=True
         sq = dut.lsq.sq_store.state_sq[0]
         sq["valid"] = True
         sq["seqnum"] = 42
         sq["rob_idx"] = 42  # P2: release payload is rob_idx-carrying
         sq["tid"] = 0
         sq["is_fence_store"] = True
+        sq["barrier"] = True
         sq["non_spec"] = True
         sq["completed"] = False
         dut.lsq.sq_store.state_store_head[0] = 0
         dut.lsq.sq_store.state_store_tail[0] = 1
 
-        # Step 1: Call nonSpecInstReady to clear non_spec on SQ entry
+        # nonSpecInstReady clears non_spec on the placeholder
         dut.nonSpecInstReady(42)
         dut.sim_tick()
 
         assert not dut.lsq.sq_store.state_sq[0][
             "non_spec"
         ], "SQ[0] non_spec should be False after nonSpecInstReady(42)"
-
-        # Step 2: Call fence_complete to clear fence entries (completed=True)
-        # The child fence_complete CalleeIfcCL buffers pending_fence_complete;
-        # the child @update_ff (up_clear) applies completed=True one cycle
-        # later (matches LSQParent TestADR0029FenceViaLsqEntries pattern).
-        dut.fence_complete(42)
-        dut.sim_tick()  # request buffered (pending_fence_complete)
-        dut.sim_tick()  # @update_ff applies completed=True
-
-        assert dut.lsq.lq_core.state_lq[0]["completed"], (
-            "LQ[0] completed should be True after fence_complete(42) — "
-            "fence_load entry not cleared"
-        )
-        assert dut.lsq.sq_store.state_sq[0]["completed"], (
-            "SQ[0] completed should be True after fence_complete(42) — "
-            "fence_store entry not cleared"
+        assert dut.lsq.sq_store.state_sq[0][
+            "barrier"
+        ], "the placeholder stays active until its commit-disable"
+        assert "is_fence_load" not in dut.lsq.lq_core.state_lq[0], (
+            "the is_fence_load LQ flag is removed (ADR 0041)"
         )
 
 
