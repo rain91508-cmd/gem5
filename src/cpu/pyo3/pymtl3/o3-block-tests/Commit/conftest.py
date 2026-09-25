@@ -606,8 +606,14 @@ def make_head_inst(
     status=None,
     strictly_ordered=False,
     serialize_after=False,
+    bb_idx=0,
 ):
     """Create an ROBHeadInst for test setup.
+
+    `bb_idx` defaults to row 0 because Commit asserts that EVERY committing
+    head names a BB row (commit_cl §3.4, 2026-09-25 ruling 5 — the BPU's commit
+    release latch is armed from it).  A test that wants the should-never-fire
+    case passes `bb_idx=None` explicitly.
 
     allocated_new: List[bool] indexed by dest slot d (M6 Option B,
     ADR 0005).  When allocated_new[d] is True, Commit will issue
@@ -642,6 +648,7 @@ def make_head_inst(
         robhi_serialize_after=serialize_after,
         robhi_fault=fault,
     )
+    head.robhi_bb_idx = bb_idx
     if flat_dest_reg is not None:
         for d in range(len(flat_dest_reg)):
             head.robhi_flat_dest_reg[d] = flat_dest_reg[d]

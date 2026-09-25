@@ -691,9 +691,9 @@ class TestADR0017:
         vsignal_fired = []
 
         def capture_vs(
-            tid, load_seq, load_pc
-        ):  # C9: separate args (tid, load_seq, load_pc)
-            vsignal_fired.append((tid, load_seq, load_pc))
+            tid, load_seq, load_pc, violator_rob_idx
+        ):  # C9: separate args (tid, load_seq, load_pc, violator_rob_idx)
+            vsignal_fired.append((tid, load_seq, load_pc, violator_rob_idx))
 
         dut.violation_signal.method = capture_vs
         # YOUNGER load (seqnum=2) in LQ; OLDER store (seqnum=1) triggers violation
@@ -856,8 +856,8 @@ class TestWiringIntegration:
         dut = make_lsq_parent()
         fired = []
 
-        def capture(tid, load_seq, load_pc):
-            fired.append((tid, load_seq, load_pc))
+        def capture(tid, load_seq, load_pc, violator_rob_idx):
+            fired.append((tid, load_seq, load_pc, violator_rob_idx))
 
         dut.violation_signal.method = capture
         # YOUNGER load (seqnum=2) in LQ; OLDER store (seqnum=1) triggers violation
@@ -879,10 +879,18 @@ class TestWiringIntegration:
         assert (
             len(fired) == 1
         ), f"violation_signal not delivered (fired={fired})"
-        # Push carries the squash target: (tid=0, load_seq=2, load_pc=0x5000).
-        assert fired[0] == (0, 2, 0x5000), (
-            f"violation_signal args mismatch: expected (0, 2, 0x5000) "
-            f"(tid, load_seq, load_pc), got {fired[0]}"
+        # Push carries the squash target: (tid=0, load_seq=2, load_pc=0x5000),
+        # plus the violator's ROB slot as a 4th element — Commit resolves that
+        # slot to the load's BB row, which is what the 2026-09-25 anchor law
+        # needs so the violation squash names a real row. The slot value is
+        # LQ-internal, so only its presence is pinned here.
+        assert fired[0][:3] == (0, 2, 0x5000), (
+            f"violation_signal args mismatch: expected (0, 2, 0x5000, …) "
+            f"(tid, load_seq, load_pc, violator_rob_idx), got {fired[0]}"
+        )
+        assert len(fired[0]) == 4, (
+            f"violation_signal must carry the violator's rob_idx, got "
+            f"{fired[0]}"
         )
 
     def test_violation_signal_aliased_to_lq_core(self):

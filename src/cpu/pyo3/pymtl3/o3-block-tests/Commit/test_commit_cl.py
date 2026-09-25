@@ -1339,6 +1339,7 @@ class TestDedicatedFlagsCOMMIT_S1_S3:
         head = ROBHeadInst(
             robhi_seqnum=10,
             robhi_pc=0x100,
+            robhi_bb_idx=0,
             robhi_can_commit=True,
             robhi_status=1,
             robhi_executed=True,
@@ -1402,6 +1403,7 @@ class TestDedicatedFlagsCOMMIT_S1_S3:
         head = ROBHeadInst(
             robhi_seqnum=10,
             robhi_pc=0x100,
+            robhi_bb_idx=0,
             robhi_can_commit=True,
             robhi_status=1,
             robhi_executed=True,
@@ -1421,3 +1423,32 @@ class TestDedicatedFlagsCOMMIT_S1_S3:
         c.rob_resp(resp)
         h.sim_tick()
         assert c.get_commit_status(0) != CommitStatus.SquashAfterPending
+
+
+class TestCommitRequiresBBIdx:
+    """§3.4 precondition (2026-09-25 ruling 5): EVERY commit names the BB row
+    it was predicted in. The BPU's commit-release latch is armed from that row,
+    so an unnamed commit cannot release the row it just retired — the exact
+    shape that stranded rows and pinned the arena.
+
+    The harness defaults heads to row 0, so this is the instrument's own firing
+    condition: without it the assert could not be distinguished from a
+    regression in the retire path."""
+
+    def test_a_head_without_a_bb_idx_fails_the_run(self):
+        import pytest
+
+        h, c, rob, _, _, _ = make_commit()
+        head = make_head_inst(
+            seqnum=10, pc=0x100, can_commit=True, executed=True, bb_idx=None
+        )
+        resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
+        resp.rob_head_valid_per_thread[0] = True
+        resp.rob_head_ready_per_thread[0] = True
+        c.rob_resp(resp)
+        with pytest.raises(AssertionError, match="carries NO bb_idx"):
+            h.sim_tick()
+        assert rob.captured_reqs == [], (
+            "a head the law rejected must not retire: the run fails at the "
+            "naming stage, it does not degrade"
+        )

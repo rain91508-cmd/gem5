@@ -31,13 +31,20 @@ def make_dyn_inst(
     serialize_before=False,
     serialize_after=False,
     can_issue=None,
+    bb_idx=0,
 ):
-    """Create a DynInstDecodeRename with selectable fields."""
+    """Create a DynInstDecodeRename with selectable fields.
+
+    `bb_idx` defaults to row 0 because Commit asserts that every committing
+    instruction names the BB row it was predicted in (commit_cl §3.4,
+    2026-09-25 ruling 5); it rides decode→rename→ROB into `robhi_bb_idx`.
+    """
     from o3.interfaces.decode_rename_ifc import DynInstDecodeRename
 
     if can_issue is None:
         can_issue = num_srcs == 0
     inst = DynInstDecodeRename()
+    inst.dr_inst_bb_idx = bb_idx
     inst.dr_inst_seqnum = seqnum
     inst.dr_inst_tid = tid
     inst.dr_inst_num_srcs = num_srcs

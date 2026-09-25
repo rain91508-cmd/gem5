@@ -11,22 +11,28 @@ Test classes:
 
 from .conftest import make_o3_control
 
-
 # ---------------------------------------------------------------------------
 # Helper functions
 # ---------------------------------------------------------------------------
 
-def make_dyn_inst(seqnum=1, tid=0, num_srcs=0, num_dests=0, is_nop=False):
-    """Create a DynInstDecodeRename for testing."""
+
+def make_dyn_inst(
+    seqnum=1, tid=0, num_srcs=0, num_dests=0, is_nop=False, bb_idx=0
+):
+    """Create a DynInstDecodeRename for testing.
+
+    `bb_idx` defaults to row 0: Commit asserts every committing instruction
+    names its BB row (commit_cl §3.4, 2026-09-25 ruling 5)."""
     from o3.interfaces.decode_rename_ifc import DynInstDecodeRename
 
     inst = DynInstDecodeRename()
+    inst.dr_inst_bb_idx = bb_idx
     inst.dr_inst_seqnum = seqnum
     inst.dr_inst_tid = tid
     inst.dr_inst_num_srcs = num_srcs
     inst.dr_inst_num_dests = num_dests
     inst.dr_inst_is_nop = is_nop
-    inst.dr_inst_can_issue = (num_srcs == 0)
+    inst.dr_inst_can_issue = num_srcs == 0
     return inst
 
 
@@ -45,15 +51,23 @@ def make_decode_req(insts, tid=0):
     )
 
 
-def make_rob_inst(seqnum, tid=0, pc=0, num_dests=0):
-    """Create an instruction dict for ROB insertion."""
-    from o3.interfaces.types import RegId, PhysRegId
+def make_rob_inst(seqnum, tid=0, pc=0, num_dests=0, bb_idx=0):
+    """Create an instruction dict for ROB insertion.
+
+    `bb_idx` defaults to row 0 because Commit asserts that every committing
+    entry names the BB row it was predicted in (commit_cl §3.4, 2026-09-25
+    ruling 5); the ROB reads it as `ri_inst_bb_idx` or `bb_idx`."""
+    from o3.interfaces.types import (
+        PhysRegId,
+        RegId,
+    )
     from o3.params import O3Params as P
 
     return {
         "seqnum": seqnum,
         "tid": tid,
         "pc": pc,
+        "bb_idx": bb_idx,
         "num_dests": num_dests,
         "flat_dest_reg": [RegId() for _ in range(P.MaxDestRegs)],
         "phys_dest_reg": [PhysRegId() for _ in range(P.MaxDestRegs)],
@@ -65,8 +79,13 @@ def make_rob_inst(seqnum, tid=0, pc=0, num_dests=0):
     }
 
 
-def make_rob_insert_req(valid_list, thread=0, inst_list=None,
-                         set_can_commit=None, set_executed=None):
+def make_rob_insert_req(
+    valid_list,
+    thread=0,
+    inst_list=None,
+    set_can_commit=None,
+    set_executed=None,
+):
     """Create a RenameROBInsertReq."""
     from o3.interfaces.rename_rob_ifc import RenameROBInsertReq
     from o3.params import O3Params as P
@@ -87,8 +106,13 @@ def make_rob_insert_req(valid_list, thread=0, inst_list=None,
     return req
 
 
-def make_iew_squash_req(tid=0, squash_seqnum=0, include_squash_inst=False,
-                         next_pc=0, branch_taken=False):
+def make_iew_squash_req(
+    tid=0,
+    squash_seqnum=0,
+    include_squash_inst=False,
+    next_pc=0,
+    branch_taken=False,
+):
     """Create an IEWToCommitReq with a squash request."""
     from o3.interfaces.iew_commit_ifc import IEWToCommitReq
     from o3.params import O3Params as P
@@ -105,6 +129,7 @@ def make_iew_squash_req(tid=0, squash_seqnum=0, include_squash_inst=False,
 # ---------------------------------------------------------------------------
 # Test 1: Construction and Reset
 # ---------------------------------------------------------------------------
+
 
 class TestConstructionAndReset:
     """Verify all sub-blocks are instantiated and reset clears state."""
@@ -154,6 +179,7 @@ class TestConstructionAndReset:
 # Test 2: End-to-End Rename -> Commit
 # ---------------------------------------------------------------------------
 
+
 class TestEndToEndRenameCommit:
     """Instruction flows from rename to commit, ROB insert happens."""
 
@@ -166,8 +192,11 @@ class TestEndToEndRenameCommit:
         dut = make_o3_control()
         inst = make_rob_inst(seqnum=10, tid=0)
         req = make_rob_insert_req(
-            [True], thread=0, inst_list=[inst],
-            set_can_commit=[True], set_executed=[True],
+            [True],
+            thread=0,
+            inst_list=[inst],
+            set_can_commit=[True],
+            set_executed=[True],
         )
         # Call via rename's CallerIfcCL (//= connected to rob.rob_insert)
         dut.rename.rob_insert(req)
@@ -197,6 +226,7 @@ class TestEndToEndRenameCommit:
 # ---------------------------------------------------------------------------
 # Test 3: Squash Recovery
 # ---------------------------------------------------------------------------
+
 
 class TestSquashRecovery:
     """IEW squash triggers rename map restore, squash walk, FIP drain."""
@@ -250,6 +280,7 @@ class TestSquashRecovery:
 # Test 4: Backward Bus Propagation
 # ---------------------------------------------------------------------------
 
+
 class TestBackwardBusPropagation:
     """Commit squash reaches rename, rob_empty reaches rename."""
 
@@ -270,7 +301,9 @@ class TestBackwardBusPropagation:
                 for i in range(min(8, 10 - batch_start))
             ]
             req = make_rob_insert_req(
-                [True] * len(insts), thread=0, inst_list=insts,
+                [True] * len(insts),
+                thread=0,
+                inst_list=insts,
                 set_can_commit=[True] * len(insts),
                 set_executed=[True] * len(insts),
             )
@@ -302,7 +335,9 @@ class TestBackwardBusPropagation:
                 for i in range(min(8, 10 - batch_start))
             ]
             req = make_rob_insert_req(
-                [True] * len(insts), thread=0, inst_list=insts,
+                [True] * len(insts),
+                thread=0,
+                inst_list=insts,
                 set_can_commit=[True] * len(insts),
                 set_executed=[True] * len(insts),
             )

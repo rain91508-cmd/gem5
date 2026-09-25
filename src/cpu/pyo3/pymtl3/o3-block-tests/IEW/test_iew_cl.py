@@ -4463,10 +4463,14 @@ def test_violation_push_sink_to_mempending():
     dut = make_iew()
     commit_calls = _capture_iew_to_commit(dut)
 
-    # Simulate the sink having captured a push (tid, load_seq, load_pc) —
-    # the squash target. This is exactly what LQCoreCL's
-    # s.violation_signal(vtid, violator_seqnum, violator_pc) produces.
-    dut.violation_sink.pending_violation = (0, 42, 0x80000123)
+    # Simulate the sink having captured a push
+    # (tid, load_seq, load_pc, violator_rob_idx) — the squash target plus the
+    # ROB slot of the violating load. This is exactly what LQCoreCL's
+    # s.violation_signal(vtid, violator_seqnum, violator_pc, violator_rob_idx)
+    # produces; the rob_idx is what lets Commit name the load's BB row as the
+    # squash anchor instead of falling back to a near-tail row (2026-09-25
+    # anchor law).
+    dut.violation_sink.pending_violation = (0, 42, 0x80000123, 7)
 
     # One tick: up_violation buffers (constraint: up_violation < up_mispredict),
     # then up_mispredict consumes pending_mem_violation and fires iew_to_commit.
@@ -4487,6 +4491,13 @@ def test_violation_push_sink_to_mempending():
     assert req.ic_squash_seqnum[0] == 42, (
         f"ic_squash_seqnum[0]: expected 42 (load_seq from push), "
         f"got {req.ic_squash_seqnum[0]}"
+    )
+
+    # ic_squash_rob_idx[0] = 7 (violator's ROB slot — Commit resolves it to
+    # the load's BB row, which becomes the squash anchor)
+    assert req.ic_squash_rob_idx[0] == 7, (
+        f"ic_squash_rob_idx[0]: expected 7 (violator_rob_idx from push), "
+        f"got {req.ic_squash_rob_idx[0]}"
     )
 
     # ic_next_pc[0] = 0x80000123 (load PC — re-fetch from the load onwards)
