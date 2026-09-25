@@ -54,8 +54,12 @@ These four are one coordinated change; 1–3 are worthless without 4.
    Rows are truncated by `hist_squash_to` (§3.4-5), checkpoints by the matching
    checkpoint truncation, and both are keyed to the **same anchor** so neither
    pool can outlive the other. RAS and iPred are corrected in the same squash.
-2. **The commit path releases the head row when the commit's `bb_idx`
-   disagrees with the head.** One head row per commit.
+2. **The commit path releases head rows up to the last committed `bb_idx`.**
+   A commit names its row; the release walks the head while it disagrees with
+   that retained target (`L`), bounded per cycle by `max_releases_per_cycle` and
+   resumed on later cycles. (2026-09-25: the former "one head row per commit"
+   rate fell behind allocation and pinned the arena.) The walk stops AT `L` —
+   that row is still under commit.
 3. **There is no end-of-BB discriminator.** The release of requirement 2 is
    keyed solely on the `bb_idx` disagreement: no bit on the ROB entry, on the
    commit-to-BAC interface, or on the BPU update request participates, and no
@@ -165,14 +169,23 @@ as a squash anchor (§1.3).
 
 ### 1.2 BAC_v2 → FTQ: control (callee-comb; names/semantics as v1 §1.2)
 `ftq_squash(tid)` flush ≥ `squash_pc`'s FT; `ftq_reset_state(tid)`;
-`ftq_read_head() → head view` (all §1.1 fields + valid);
-`ftq_invalidate` retained for drain path. **Not present in v2:**
-`ftq_get_by_bb_idx` — not present in v2.
+`ftq_read_head() → head view` (all §1.1 fields + valid).
+**Not present in v2:** `ftq_get_by_bb_idx`; and as of 2026-09-25 two further
+caller ports — `ftq_oldest_bb_idx` → `FTQ.get_oldest_bpu_anchor()`, left with no
+consumer by the §1.4 anchor law (the FTQ method itself stays; only its anchor
+*role* is retired), and `ftq_invalidate`, whose only stated reason was the drain
+path deleted with P5 below. v1's `invalidate_ftq` resteer flag never landed in v2:
+a resteer flushes through `ftq_squash`, so `FTQ.invalidate_ifc` has no BAC-side
+consumer.
 
 ### 1.3 FTQ → BAC_v2: status (combinational; as v1 §1.3)
 `ftq_full[tid]` → FTQFull; `ftq_ready[tid]` (status valid) gates generation.
 **No anchor is read from the FTQ.** v1's `ftq_anchor_idx` is deleted: a
-branch-less FT duplicates its BB's `bb_idx` (§1.1), so `head.bb_idx` is not
+branch-less FT duplicates its BB's `bb_idx` (§1.1), so `head.bb_idx` identifies
+no unique row — and `get_oldest_bpu_anchor()` is likewise **not** a permitted
+anchor (BPU v2 §1.4 anchor law, 2026-09-25: FT entries pop at fetch while rows
+free at commit, so on a wrong-path burst it names a near-tail row whose
+strictly-younger set is empty).
 **No anchor is read from this port.** It carries `ftq_full`/`ftq_ready` only.
 The squash anchor is specified in BPU v2 §1.4: it is the **flush point** of the
 squash — never the live in-flight row — and BAC resolves it from the squash's
@@ -180,14 +193,22 @@ own source (the commit latch, or the `bb_idx` of the FTQ entry covering the
 resteer branch / resume PC).
 
 ### 1.4 Fetch → BAC_v2: `bac_resteer` (registered; protocol identical to v1 §1.4)
-Req `{valid, pc, tid, invalidate_ftq=1}` on cycle N; BAC buffers
+Req `{valid, pc, tid, bb_idx}` on cycle N (there is **no** `invalidate_ftq`
+field in v2 — §1.2); BAC buffers
 unconditionally (no drop-guard), consumes in tick **after** the
 Squashing→Running auto-transition (resteer overrides), issues
 `squash_req(type=0, flush_point_row)` + FTQ flush, `_bacPC ← pc`; ack
 `bac_resteer_ack` = single-cycle registered pulse visible N+1; Running N+2.
-**No `bb_idx` is carried on this request** — the sender cannot supply one (the
-resteer fires precisely when the FTQ range no longer covers the PC), and the
-anchor comes from the BPU.
+**`bb_idx` is MANDATORY on this request** (anchor law, 2026-09-25). It names the
+row of the instruction that *caused* the resteer, stamped by the producer from
+`fd_inst_bb_idx`; `bb_idx` identifies an FT's row rather than a branch's, so any
+trigger with an instruction in hand can supply it. BAC validates it and **fails
+the run** on an absent, negative or unreachable value instead of substituting
+one. There is no anchor-less "repair-only" resteer: the only producer that could
+not name a row was fetch's PC-below-range arm, and measurement showed that arm is
+a **duplicate** — the same corrective had already reached BAC in the prior cycle
+— so it now waits a cycle for the flush and regeneration to become visible
+(`per_thread_fetch_cl`, Fetch §2.9).
 
 **Backpressure rule (R9, applies to all squash sources).**
 `squash_req.rdy() == False` means **RETRY, never drop**. v2's corrective writes
@@ -222,13 +243,24 @@ immediately on the winner — only the `squash_req` *issue* waits for `rdy()`.
 (priority 3b), `_pending_placeholder_squash`, `get_last_valid_bb_idx`
 (no producer in v2).
 
-**Drain:** `stalls_drain[tid]` as v1 (type-0 squash + FTQ flush → Idle), with
-the flush-point row (BPU v2 §1.4) — this path carries no row either.
+**Drain:** **deleted (2026-09-25)** with P5 — see §3.2. No producer sets
+`stalls_drain` in any composed run, and the leg carried no anchor of its own, so
+BAC no longer reads `bc_drain_stall`. The signal stays on the bundle (its
+producer `IEWControl.stalls_drain` is live) until a consumer is specified; the
+resteer/flush paths, not a drain leg, are what truncate the FTQ.
 
-**Anchor contract (all type-0 sources).** `squash_req.bb_idx ≥ 0` always, sourced
-from the flush-point row (BPU v2 §1.4). `valid=0` only when no row is live anywhere (fresh
-thread, no FT issued), where there is nothing to truncate. The BPU **asserts**
-this before truncating (§3.4) — no silent fallback.
+**Anchor contract (every source, both types).** `squash_req.bb_idx` names the
+**flush-point row of the causing instruction** (BPU v2 §1.4) — never
+`BPU.cur_bb_idx` (the list tail), never an FTQ-derived row (§1.3). **BAC is the
+validator**: an absent (`None`), negative or unreachable value FAILS the run
+naming the origin stage, because a newest-row anchor frees the empty set and
+strands every row whose instructions the flush discarded. There is deliberately
+**no `valid=0` escape** and no repair-only mode: a stage that owes a truncation
+has a row to name — `bb_idx` identifies an FT's row, not a branch's, so even a
+non-control exit supplies one — and a stage that cannot name one owes no
+truncation and must not issue. The withdrawn fallbacks (`cur_bb_idx`,
+FTQ-oldest, and the resteer's anchor-less arm) are the measured cause of the
+`rv64ua-p-lrsc` strand.
 
 ### 1.6 BAC_v2 ↔ BPredUnit_v2 (callee-comb; one pair per FT)
 
@@ -237,7 +269,11 @@ this before truncating (§3.4) — no silent fallback.
 | `btb_window_req(BTBWindowReq{start_pc, tid}) → BTBWindowResp{window_base, records[16], count}` | BAC→BTB_v2 via BPU wiring | same-tick callee | Exactly ONE window read per FT; raw window records; consumer filters. `rdy()` = MRU slot free (structurally always) |
 | `predict_ft(BPUPredictFTReq) → BPUPredictFTResp` | BAC→BPU | same-tick callee | Called once per FT **including count=0**; fields in BPU v2 §1.1. Performs ANB entry-allocation; `hist_full` ⇒ side-effect-free reject |
 | `update_req{valid, tid, bb_idx[, train_*]}` | BAC→BPU | same-tick callee | Commit event (§3.6); rdy = train slot free (commit mode) else always |
-| `squash_req{type 0/1, tid, bb_idx, pc, target, taken, br_type, inst_size, is_call, is_uncond} → squash_resp{valid, bb_idx}` | BAC→BPU | same-tick callee | One port (v1's separate `bpu_squash_to` bulk port folded into type=0); ≤1 outstanding/tid, `rdy` False ⇒ **retry, never drop** (R9). `bb_idx` = `BPU.cur_bb_idx` for both types (§1.3); no `k_cnt` field |
+| `squash_req{type 0/1, tid, bb_idx, pc, target, taken, br_type, inst_size, is_call, is_uncond} → squash_resp{valid, bb_idx}` | BAC→BPU | same-tick callee | One port (v1's separate `bpu_squash_to` bulk port folded into type=0); ≤1 outstanding/tid, `rdy` False ⇒ **retry, never drop** (R9). `bb_idx` = **the flush point of the squash's own source** (BPU v2 §1.4) — never
+`BPU.cur_bb_idx` and never the FTQ's oldest queued row; BAC validates it
+(`_anchor_or_fail`) and fails the run if it is absent/negative/unreachable
+(2026-09-25 anchor law; the former "cur_bb_idx for both types" was the defect
+that stranded one row per replay). No `k_cnt` field |
 
 ### 1.7 Other BAC_v2 ports (completeness vs v1 implementation)
 `tick_req_ifc` (input bundle: all §1.2–§1.5 signals per tick);
@@ -296,7 +332,10 @@ P2  bc_commit_bb_idx valid && !P1:  update_req(bb_idx)
                                     (non-exclusive; falls through)
 P3a decode squash (type mismatch): as P1 with dec_ fields
 P4  (buffered fetch resteer — consumed P0/here per §1.4)
-P5  stalls_drain → type-0 squash (anchor = flush point) + ftq_squash → Idle
+P5  DELETED (2026-09-25): was "stalls_drain → type-0 squash + ftq_squash →
+    Idle". No producer ever sets stalls_drain/bc_drain_stall, and the leg had
+    no causing instruction from which to name a row, so it could only anchor
+    on the newest row. Number is retired, not re-assigned.
 P6  !ftq_ready → Idle       P7  !ftq_full ∧ FTQFull → Running
 P8  Squashing → Running (auto)   P9  ftq_full → FTQFull   P10 Idle+ready → Running
 ```
@@ -329,7 +368,9 @@ sources, and a chain event arriving while a retry is pending. Nothing is queued
 and nothing is lost: they fuse into the single older squash.
 
 - **Same-cycle ordering** (when the slot is empty and several sources fire):
-  commit (P1) > decode (P3a) > resteer (P4) > drain (P5). The priority chain
+  commit (P1) > decode (P3a) > resteer (P4). Drain (P5) is deleted
+  (2026-09-25, §3.2). The leg markers present in the code are P2, P1, P3a,
+  P6, P7, P9, P10. The priority chain
   encodes this — it does not fall through to a second squash source. This
 - **Why the older squash dominates.** Two sources may fire in one cycle, but
   §1.4 allows only one squash per `tid` per cycle; the higher-priority (older)

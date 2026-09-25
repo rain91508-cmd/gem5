@@ -55,9 +55,6 @@ class BACBackwardCtrlBus:
     )
     dec_bpu_branch_taken: bool = False  # Actual branch direction from decode
     dec_bpu_bb_idx: int = 0  # BasicBlockIdxWidth from decode
-    dec_bpu_btb_miss: bool = (
-        False  # BTB missed this branch (decode discovered it)
-    )
     # BTB instruction-size encoding (1=32-bit, 0=16-bit RVC) for the branch
     # discovered at decode — used to train the BTB entry with the correct size.
     dec_bpu_inst_size: int = 1
@@ -95,7 +92,6 @@ class BACBackwardCtrlBus:
             "dec_bpu_branch_mispredict": bool(self.dec_bpu_branch_mispredict),
             "dec_bpu_branch_taken": bool(self.dec_bpu_branch_taken),
             "dec_bpu_bb_idx": _u8(self.dec_bpu_bb_idx),
-            "dec_bpu_btb_miss": bool(self.dec_bpu_btb_miss),
             "dec_bpu_inst_size": self.dec_bpu_inst_size & 0x1,
             "dec_bpu_pc": _u64(self.dec_bpu_pc),
             "dec_bpu_branch_type": self.dec_bpu_branch_type & 0x7,

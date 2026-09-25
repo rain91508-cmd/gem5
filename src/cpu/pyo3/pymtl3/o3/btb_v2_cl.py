@@ -59,7 +59,6 @@ from .interfaces.bpu_btb_ifc_v2 import (
     BTBWindowReq,
     BTBWindowResp,
 )
-
 from .interfaces.types import BranchType
 from .params import O3Params as P
 
@@ -87,6 +86,7 @@ BTB_V2_TYPE_DIRECT = BranchType.DirectUncond
 BTB_V2_TYPE_CALL = BranchType.CallDirect
 BTB_V2_TYPE_INDIRECT = BranchType.CallIndirect
 BTB_V2_TYPE_RETURN = BranchType.Return
+
 
 @dataclass
 class BTBWindowRecord:
@@ -191,9 +191,9 @@ class BTBv2CL(Component):
         )
 
         # num_sets MUST be a power of 2 (spec §3.6 indexing uses % / log2).
-        assert cfg_num_sets > 0 and (cfg_num_sets & (cfg_num_sets - 1)) == 0, (
-            f"BTBv2CL: cfg_num_sets={cfg_num_sets} is not a power of 2"
-        )
+        assert (
+            cfg_num_sets > 0 and (cfg_num_sets & (cfg_num_sets - 1)) == 0
+        ), f"BTBv2CL: cfg_num_sets={cfg_num_sets} is not a power of 2"
 
         # Window-number shift (spec §3.6 `win = pc >> log2(FT_SIZE)`) and
         # set-index shift (spec §3.6 `index = win % num_sets`), derived by
@@ -281,10 +281,14 @@ class BTBv2CL(Component):
         # object, so an in-place record update can never alias another element.
         # ------------------------------------------------------------------
         s._state_ways = [_make_way()] * (s._cfg_num_sets * s._cfg_ways)
-        s._state_records = [_make_rec()] * (s._cfg_num_sets * s._cfg_ways * s._cfg_slots)
+        s._state_records = [_make_rec()] * (
+            s._cfg_num_sets * s._cfg_ways * s._cfg_slots
+        )
         s._state_targets = [_make_rec()] * (s._cfg_num_sets * s._cfg_pool)
         s._next_ways = [_make_way()] * (s._cfg_num_sets * s._cfg_ways)
-        s._next_records = [_make_rec()] * (s._cfg_num_sets * s._cfg_ways * s._cfg_slots)
+        s._next_records = [_make_rec()] * (
+            s._cfg_num_sets * s._cfg_ways * s._cfg_slots
+        )
         s._next_targets = [_make_rec()] * (s._cfg_num_sets * s._cfg_pool)
         for i in range(s._cfg_num_sets * s._cfg_ways):
             s._state_ways[i] = _make_way()
@@ -326,6 +330,36 @@ class BTBv2CL(Component):
             """align_down(pc, FT_SIZE) — the window base (spec §1.2 resp)."""
             return pc - (pc % cfg_ft_size)
 
+        def _check_slot_claim(set_idx, rec):
+            """SHOULD-NEVER-FIRE assertion (plan-set 2026-09-24 §RESOLVED
+            2026-09-25, ruling 2): a record whose CLASS consumes a target slot
+            must actually HOLD a slot claim.
+
+            The ghost that steered the four `-v-` ELFs into their `fail:` label
+            was exactly the opposite shape — `valid=1 br_type=IndirectUncond
+            is_valid=0 slot=0 target=0` — and because class 7 is always taken,
+            `predict_ft` read it as a taken terminal with no target.  Occupancy
+            is recomputed from live records (§3.6), so a record that wants a
+            slot and holds none is not merely untidy: it is a record nothing
+            ever accounted for.
+
+            The gate is the CONSUMPTION CLASS, not the target value.  A
+            metadata-only record (return / indirect) legitimately carries
+            `slot == 0` and `target == 0` (§1.6.2), and a slot-consuming record
+            whose pool entry holds address 0 is a caller-supplied target of 0,
+            not a missing claim — both read cleanly here.
+            """
+            if not rec.valid:
+                return
+            if not s._wants_slot(rec):
+                return
+            assert rec.is_valid and rec.slot >= 1, (
+                "BTBv2CL: a slot-consuming record holds no slot claim in set "
+                f"{set_idx} (offset {rec.offset}, br_type {rec.br_type}, "
+                f"is_valid {rec.is_valid}, slot {rec.slot}) — should never "
+                "fire; see plan-set 2026-09-24 RESOLVED 2026-09-25 ruling 2"
+            )
+
         def _window_req(req):
             """Spec §1.2: read the aligned window of `req.start_pc`.
 
@@ -347,14 +381,22 @@ class BTBv2CL(Component):
             s._pending_mru_set = set_idx
             s._pending_mru_way = way
             count = s._read_way_count(s._state_records, set_idx, way)
-            offs = s._read_offsets_of_num(s._state_records, set_idx, way, count)
-            recs = s._read_slot_records(s._state_records, set_idx, way, offs, count)
+            offs = s._read_offsets_of_num(
+                s._state_records, set_idx, way, count
+            )
+            recs = s._read_slot_records(
+                s._state_records, set_idx, way, offs, count
+            )
             # Resolve one pooled slot at a time (one SRAM read per record).
             for k in range(s._cfg_slots):
                 if k < count:
                     recs[k].target = s._read_target_at(
                         s._state_targets, set_idx, recs[k].slot
                     )
+                    # Ruling 2: the window read is the one place every record
+                    # handed to the predictor passes, so the slot-claim
+                    # invariant is checked here rather than at each consumer.
+                    _check_slot_claim(set_idx, recs[k])
             return _make_window_resp(wbase, s._read_trim(recs, count), count)
 
         def _buffer_update(req):
@@ -417,8 +459,12 @@ class BTBv2CL(Component):
             # in this model, and the two sites must stay bit-identical anyway.
             if s._pending_flush:
                 s._next_ways = [_make_way()] * (s._cfg_num_sets * s._cfg_ways)
-                s._next_records = [_make_rec()] * (s._cfg_num_sets * s._cfg_ways * s._cfg_slots)
-                s._next_targets = [_make_rec()] * (s._cfg_num_sets * s._cfg_pool)
+                s._next_records = [_make_rec()] * (
+                    s._cfg_num_sets * s._cfg_ways * s._cfg_slots
+                )
+                s._next_targets = [_make_rec()] * (
+                    s._cfg_num_sets * s._cfg_pool
+                )
                 s._next_lru = [_make_lru_row()] * s._cfg_num_sets
                 s._pending_read = None
                 s._pending_mru = False
@@ -460,11 +506,19 @@ class BTBv2CL(Component):
         def up_commit():
             if s.reset:
                 s._state_ways = [_make_way()] * (s._cfg_num_sets * s._cfg_ways)
-                s._state_records = [_make_rec()] * (s._cfg_num_sets * s._cfg_ways * s._cfg_slots)
-                s._state_targets = [_make_rec()] * (s._cfg_num_sets * s._cfg_pool)
+                s._state_records = [_make_rec()] * (
+                    s._cfg_num_sets * s._cfg_ways * s._cfg_slots
+                )
+                s._state_targets = [_make_rec()] * (
+                    s._cfg_num_sets * s._cfg_pool
+                )
                 s._next_ways = [_make_way()] * (s._cfg_num_sets * s._cfg_ways)
-                s._next_records = [_make_rec()] * (s._cfg_num_sets * s._cfg_ways * s._cfg_slots)
-                s._next_targets = [_make_rec()] * (s._cfg_num_sets * s._cfg_pool)
+                s._next_records = [_make_rec()] * (
+                    s._cfg_num_sets * s._cfg_ways * s._cfg_slots
+                )
+                s._next_targets = [_make_rec()] * (
+                    s._cfg_num_sets * s._cfg_pool
+                )
                 for i in range(s._cfg_num_sets * s._cfg_ways):
                     s._state_ways[i] = _make_way()
                     s._next_ways[i] = _make_way()
@@ -512,7 +566,9 @@ class BTBv2CL(Component):
             needs).  `pc = window_base + 2*offset` is DERIVED (spec §3.6).
             """
             base = (set_idx * s._cfg_ways + way) * s._cfg_slots
-            out = [_make_record(0, 0, False, 0, 0, False, False, False, False, 0)] * s._cfg_slots
+            out = [
+                _make_record(0, 0, False, 0, 0, False, False, False, False, 0)
+            ] * s._cfg_slots
             for k in range(s._cfg_slots):
                 if k >= count:
                     continue
@@ -713,7 +769,9 @@ class BTBv2CL(Component):
             """
             if way < 0:
                 return False
-            rec = s._next_records[(set_idx * s._cfg_ways + way) * s._cfg_slots + off]
+            rec = s._next_records[
+                (set_idx * s._cfg_ways + way) * s._cfg_slots + off
+            ]
             if not rec.valid:
                 return False
             if not rec.is_valid:
@@ -744,8 +802,27 @@ class BTBv2CL(Component):
             return need
 
         def _write_cell(i, set_idx, way, off):
-            """Write one install into a way cell, claiming a pool slot if needed."""
+            """Write one install into a way cell, claiming a pool slot if needed.
+
+            ADR-0047 §6/§8 corrective-update rule (plan-set 2026-09-24, grill
+            consensus item 4): when the target cell ALREADY holds a live
+            slot-consuming record and the incoming record also consumes a slot,
+            the write is IN PLACE — the existing slot is reused and only its
+            target payload is rewritten.  `_first_free_slot` is called only when
+            the consumption class changes (empty / metadata-only -> slot
+            consumer) or the cell is new.
+
+            This is what keeps the §3.6 `needed <= cfg_slots` bound true:
+            `_holds_slot`/`_group_need` already treat an already-slotted cell as
+            needing nothing, so claiming a *second* slot here made admission
+            and consumption disagree — a full pool then raised the exhaustion
+            assert on a plain re-install (`rv64uziccid-p-ziccid`), and the
+            abandoned slot leaked out of the pool's recomputed occupancy.
+            """
             inst = s._pending_installs[i]
+            old = s._next_records[
+                (set_idx * s._cfg_ways + way) * s._cfg_slots + off
+            ]
             newrec = _make_record(
                 off,
                 0,
@@ -759,17 +836,29 @@ class BTBv2CL(Component):
                 inst.inst_size,
             )
             if _wants_slot(newrec):
-                slot = _first_free_slot(set_idx)
-                assert slot > 0, (
-                    "BTBv2CL: target-slot pool exhausted — needed <= cfg_slots "
-                    "is an invariant of §3.6 admission"
-                )
-                newrec.slot = slot
-                newrec.is_valid = True
-                s._next_targets[set_idx * s._cfg_pool + slot] = _make_slot_target(
-                    inst.target
-                )
-            s._next_records[(set_idx * s._cfg_ways + way) * s._cfg_slots + off] = newrec
+                reuse = False
+                if old.valid and old.is_valid and _wants_slot(old):
+                    reuse = True
+                if reuse:
+                    newrec.slot = old.slot
+                    newrec.is_valid = True
+                    s._next_targets[set_idx * s._cfg_pool + old.slot] = (
+                        _make_slot_target(inst.target)
+                    )
+                else:
+                    slot = _first_free_slot(set_idx)
+                    assert slot > 0, (
+                        "BTBv2CL: target-slot pool exhausted — needed <= cfg_slots "
+                        "is an invariant of §3.6 admission"
+                    )
+                    newrec.slot = slot
+                    newrec.is_valid = True
+                    s._next_targets[set_idx * s._cfg_pool + slot] = (
+                        _make_slot_target(inst.target)
+                    )
+            s._next_records[
+                (set_idx * s._cfg_ways + way) * s._cfg_slots + off
+            ] = newrec
 
         def _evict_way_next(set_idx, way):
             """Destroy a way: invalidate it and drop its records.
@@ -812,8 +901,39 @@ class BTBv2CL(Component):
             return way
 
         def _mark_way_live(set_idx, way, tag):
-            """Validate (or re-tag) a way of the `_next_` shadow."""
-            s._next_ways[set_idx * s._cfg_ways + way] = BTBWayV2(valid=True, tag=tag)
+            """Validate (or re-tag) a way of the `_next_` shadow.
+
+            WAY EXCLUSIVITY (plan-set 2026-09-24 §"RESOLVED (2026-09-25 grill)
+            — P4 v-mode ghost record", ruling 1): assigning a way a NEW window
+            tag destroys its 16 per-offset record cells — and therefore their
+            pool-slot claims — IN THIS SAME CYCLE, whether or not admission
+            needed an eviction for slot pressure.
+
+            The way's record cells live at `(set*ways + way)*slots` and are
+            keyed by the WAY, not by the tag, so a re-tag without a destroy
+            leaves the previous tenant's records readable under the new tag.
+            `_choose_victim_next` takes exactly that path whenever
+            `free >= needed` on its first test: it breaks out with `way < 0`
+            and falls through to the LRU way, which is still occupied by the
+            old window.  The ghost that killed the four `-v-` ELFs
+            (`valid=1 br_type=7 is_valid=0 slot=0 target=0`) was such a
+            leftover.
+
+            Destroying the cells IS the slot release: §3.6 recomputes pool
+            occupancy from live records on every pass, so there is no second
+            accounting structure to update here (or anywhere).
+
+            A re-tag of the way that ALREADY carries `tag` is not a new
+            assignment and must keep its records — that is the in-place
+            corrective update of §3.6/ADR-0047 §6 (`_write_cell`'s slot reuse,
+            the `rv64uziccid-p-ziccid` fix).
+            """
+            old = s._next_ways[set_idx * s._cfg_ways + way]
+            if not old.valid or old.tag != tag:
+                s._evict_way_next(set_idx, way)
+            s._next_ways[set_idx * s._cfg_ways + way] = BTBWayV2(
+                valid=True, tag=tag
+            )
 
         def _mru_update_next(set_idx, way):
             """One MRU promotion: move `way` to the head of its set's order.
@@ -922,6 +1042,7 @@ class BTBv2CL(Component):
         # `s.<name>` written inside a block or method to a component attribute,
         # so a closure-local helper is invisible to the AST passes otherwise.
         s._align_down = _align_down
+        s._check_slot_claim = _check_slot_claim
         s._make_rec = _make_rec
         s._make_way = _make_way
         s._make_install = _make_install

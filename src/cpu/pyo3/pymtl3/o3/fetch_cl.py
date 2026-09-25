@@ -39,11 +39,11 @@ from .interfaces.fetch_icache_ifc import (
     FetchToICacheReq,
     ICacheToFetchResp,
 )
-from .interfaces.ftq_read_head_ifc import (
-    FTQHeadEntry,
-)
 from .interfaces.ftq_pop_head_ifc import (
     PopHeadReq,
+)
+from .interfaces.ftq_read_head_ifc import (
+    FTQHeadEntry,
 )
 from .interfaces.icache_flush_ifc import (
     FLUSH_INVALIDATE_ALL,
@@ -1343,6 +1343,7 @@ class FetchCL(Component):
                     bac_resteer_req_valid=True,
                     bac_resteer_req_pc=resp.pt_bac_resteer_req_pc,
                     bac_resteer_req_tid=tid,
+                    bac_resteer_req_bb_idx=resp.pt_bac_resteer_req_bb_idx,
                 )
                 s._next_caller_bac_resteer_req_valid = True
 

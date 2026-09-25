@@ -81,7 +81,14 @@ propagation. Consequences:
   FTs and its ending FT all carry the **same** `bb_idx`. Two things follow:
   1. `get_oldest_bpu_anchor() = head.bb_idx` (FTQ §4.8) is **no longer a
      unique-row anchor** and **must not be used as a squash anchor**. BAC v2
-     §1.3 deletes that read and sources type-0 squash from `BPU.cur_bb_idx`.
+     §1.3 deletes that read. It must **not** be replaced by
+     `BPU.cur_bb_idx` either — that is the arena's newest row, and
+     `hist_squash_to` frees only rows strictly younger than its anchor, so a
+     newest-row anchor releases nothing. Per the 2026-09-25 anchor law each
+     squash/resteer carries the row of **its own causing instruction**
+     (`bc_bb_idx` / `dec_bpu_bb_idx` / `bac_resteer_req_bb_idx`), validated by
+     BAC. The port is now uncalled; the FTQ documents the same retirement
+     (FTQ §1.2).
   2. The per-thread `_entries_by_bb_idx` dict keyed on `bb_idx` collides across
      a BB's FTs (last insert wins). **`ftq_get_by_bb_idx` is deleted** (BAC §1.2
      already lists it as removed as v1-dead); nothing in v2 may key an FTQ
@@ -236,11 +243,42 @@ i.e. **"a predicted-taken FT whose exit is not a branch."** The FT-level
 prediction is already **exit-scoped**, so the trigger is one *pre-decode* fact
 about the exit instruction — no terminal bit is required.
 
+This is the model's **only** `bac_resteer` producer, and it names the exit
+instruction's row as the resteer anchor (`fd_inst_bb_idx`; §1.4 of the BAC v2
+spec makes that field mandatory).
+
 ### 2.4 FT pop (delta on Fetch §3.1)
 
 Unchanged: consume while `pc >= end_pc` with the single-owner `pop_owner_ft`
 guard. v2 adds no case — an all-NT FT pops by the same `>=` test once Fetch
 walks to the window edge.
+
+### 2.5 PC-below-range arm: the resteer is DELETED, Fetch waits (2026-09-25)
+
+Fetch's lower-bound guard (`pc < ftq_start_pc`) used to pop the head *and* ask
+BAC for a resteer to `pc`. Both actions were wrong, and the second is now
+forbidden by the anchor law:
+
+- **The resteer was a duplicate.** Measured on `rv64ui-p-add`: the corrective
+  reached BAC at cycle 2346 (`type=1 anchor=2 pc=0x80000034 tgt=0x80000038`) and
+  this arm fired at 2347 — the same event, already handled. Asking again would
+  truncate history a second time.
+- **It had no row to name**, which is what the anchor law refuses to paper over.
+- **The pop discarded the wrong thing**: the FT BAC was about to build on.
+
+The condition itself is *reachable* — the arm is not dead code, so an
+assertion there would have failed the run. What it actually is: Fetch's PC was
+redirected **backwards into a region whose FT had already been popped**, while
+the squash that did it is still in flight (BAC `Squashing`, so no replacement FT
+exists yet). The correct response is to **wait one cycle**:
+
+```
+if pc < ftq_head.start_pc:  status <- FtqWait        # no pop, no resteer
+```
+
+**Verified:** `o3-block-tests/Fetch` (208 green) including
+`TestAssertionANoBBLeftUnmarked::test_rv64ui_p_add_leaves_no_bb_unmarked`, which
+is the real-run guard that produced the trace above.
 
 ---
 
@@ -320,7 +358,7 @@ existing path.
 
 Each item: what was checked, against what, and the verdict.
 
-### 5.2 Terminal-less FT ending instruction (ruled) 
+### 5.2 Terminal-less FT ending instruction (ruled)
 
 **Ruling (user):** *for a terminal-less FT, the ending instruction is
 the one that ends at the last byte of the FT's aligned address, **or crosses** the

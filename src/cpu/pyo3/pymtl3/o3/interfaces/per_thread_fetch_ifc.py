@@ -181,6 +181,13 @@ class PerThreadFetchTickResp:
     pt_itlb_req_vaddr: int = 0
     pt_bac_resteer_req_valid: bool = False
     pt_bac_resteer_req_pc: int = 0
+    # 2026-09-25 anchor law: MANDATORY — the BB row of the instruction that
+    # caused the resteer (see `FetchToBACResteerReq.bac_resteer_req_bb_idx`,
+    # which this field feeds).  BAC validates it and fails the run otherwise;
+    # there is no anchor-less repair mode.
+    # `bb_idx` names an FT's row, not a branch's, so any trigger with an
+    # instruction in hand can supply it (`fd_inst_bb_idx`).
+    pt_bac_resteer_req_bb_idx: Optional[int] = None
     pt_ftq_pop_req: bool = False
     pt_ftq_clear_head_history: bool = False
     # Plan-set 2026-08-28 round 4: advance the FTQ peek this cycle (set by
@@ -219,6 +226,12 @@ class PerThreadFetchTickResp:
             "pt_itlb_req_vaddr": _u64(self.pt_itlb_req_vaddr),
             "pt_bac_resteer_req_valid": bool(self.pt_bac_resteer_req_valid),
             "pt_bac_resteer_req_pc": _u64(self.pt_bac_resteer_req_pc),
+            # `_u8(None)` raises; guard before masking (types.py:35).
+            "pt_bac_resteer_req_bb_idx": (
+                None
+                if self.pt_bac_resteer_req_bb_idx is None
+                else _u8(self.pt_bac_resteer_req_bb_idx)
+            ),
             "pt_ftq_pop_req": bool(self.pt_ftq_pop_req),
             "pt_ftq_clear_head_history": bool(self.pt_ftq_clear_head_history),
             "pt_ftq_peek_advance": bool(self.pt_ftq_peek_advance),
@@ -256,6 +269,7 @@ class PerThreadFetchTickResp:
             pt_icache_req_txn_id=d.get("pt_icache_req_txn_id", 0),
             pt_bac_resteer_req_valid=d.get("pt_bac_resteer_req_valid", False),
             pt_bac_resteer_req_pc=d.get("pt_bac_resteer_req_pc", 0),
+            pt_bac_resteer_req_bb_idx=d.get("pt_bac_resteer_req_bb_idx", None),
             pt_ftq_pop_req=d.get("pt_ftq_pop_req", False),
             pt_ftq_clear_head_history=d.get(
                 "pt_ftq_clear_head_history", False

@@ -28,6 +28,10 @@ State Invariants:
 
 from pymtl3 import *
 
+from .bac_v2_cl import (
+    BACV2,
+)
+
 # `from .bac_cl import BACCL, BACStatus` REMOVED 2026-09-22 (v1-removal
 # step 4): `FrontendCL` was its only consumer and is deleted.
 from .decode_cl import (
@@ -49,16 +53,11 @@ from .interfaces.fetch_icache_ifc import (
     FetchToICacheReq,
     ICacheToFetchResp,
 )
-from .params import O3Params as P
-from .storage_manager_cl import StorageManagerCL
-
-
-from .bac_v2_cl import (
-    BACV2,
-)
 from .interfaces.ftq_read_head_ifc import (
     FTQHeadEntry,
 )
+from .params import O3Params as P
+from .storage_manager_cl import StorageManagerCL
 
 
 class FrontendV2(Component):
@@ -136,31 +135,43 @@ class FrontendV2(Component):
             )
             _this = s  # PyMTL3's `s`; see the note above the guard
             # cl_check: allow=R30
-            setattr(_this, "bac", BACV2(
-                cfg_num_threads=cfg_max_threads,
-                cfg_initial_pc=cfg_initial_pc,
-                cfg_ftq_entries=cfg_ftq_entries,
-                cfg_cpred_type=cfg_cpred_type,
-                cfg_cpred_train_mode=cfg_cpred_train_mode,
-            ))
+            setattr(
+                _this,
+                "bac",
+                BACV2(
+                    cfg_num_threads=cfg_max_threads,
+                    cfg_initial_pc=cfg_initial_pc,
+                    cfg_ftq_entries=cfg_ftq_entries,
+                    cfg_cpred_type=cfg_cpred_type,
+                    cfg_cpred_train_mode=cfg_cpred_train_mode,
+                ),
+            )
             # cl_check: allow=R30
-            setattr(_this, "fetch", FetchCL(
-                cfg_fetch_width=cfg_fetch_width,
-                cfg_max_threads=cfg_max_threads,
-                cfg_fetch_queue_size=cfg_fetch_queue_size,
-                cfg_fetch_buffer_size=cfg_fetch_buffer_size,
-                cfg_cache_blk_size=cfg_cache_blk_size,
-                cfg_decode_width=cfg_decode_width,
-                cfg_initial_pc=cfg_initial_pc,
-            ))
+            setattr(
+                _this,
+                "fetch",
+                FetchCL(
+                    cfg_fetch_width=cfg_fetch_width,
+                    cfg_max_threads=cfg_max_threads,
+                    cfg_fetch_queue_size=cfg_fetch_queue_size,
+                    cfg_fetch_buffer_size=cfg_fetch_buffer_size,
+                    cfg_cache_blk_size=cfg_cache_blk_size,
+                    cfg_decode_width=cfg_decode_width,
+                    cfg_initial_pc=cfg_initial_pc,
+                ),
+            )
             # cl_check: allow=R30
-            setattr(_this, "decode", DecodeCL(
-                cfg_decode_width=cfg_decode_width,
-                cfg_max_threads=cfg_max_threads,
-                cfg_preload_buf_size=cfg_preload_buf_size,
-                cfg_decode_rename_buf_size=cfg_decode_rename_buf_size,
-                cfg_rename_width=cfg_rename_width,
-            ))
+            setattr(
+                _this,
+                "decode",
+                DecodeCL(
+                    cfg_decode_width=cfg_decode_width,
+                    cfg_max_threads=cfg_max_threads,
+                    cfg_preload_buf_size=cfg_preload_buf_size,
+                    cfg_decode_rename_buf_size=cfg_decode_rename_buf_size,
+                    cfg_rename_width=cfg_rename_width,
+                ),
+            )
 
         # ------------------------------------------------------------------
         # Wiring: Fetch -> Decode, and Fetch <-> BAC resteer
@@ -240,7 +251,6 @@ class FrontendV2(Component):
                 )
                 bac_bus.dec_bpu_branch_taken = corr.dec_bpu_branch_taken
                 bac_bus.dec_bpu_bb_idx = corr.dec_bpu_bb_idx
-                bac_bus.dec_bpu_btb_miss = corr.dec_bpu_btb_miss
                 bac_bus.dec_bpu_inst_size = corr.dec_bpu_inst_size
                 bac_bus.dec_bpu_pc = corr.dec_bpu_pc
                 bac_bus.dec_bpu_branch_type = corr.dec_bpu_branch_type
@@ -341,7 +351,6 @@ class FrontendV2(Component):
         s.icache_flush = s.fetch.icache_flush
         s.decode_to_rename = s.decode.decode_to_rename
 
-
         # ------------------------------------------------------------------
         # @update_ff — state updates
         # ------------------------------------------------------------------
@@ -366,13 +375,15 @@ class FrontendV2(Component):
             U(s.decode.up_dispatch) < U(s.fetch.up_dispatch),
             # Fetch's resteer feed must be visible to the BAC tick.
             U(s.fetch.up_dispatch) < U(s.bac.up_tick),
-            # L9 F-1 (the parent constraint edge): BAC's tick reads
-            # `BPU.cur_bb_idx` — the R14 squash anchor — and BPU v2 publishes
-            # it from `up_process` (§1.3 "correct by construction": a row
-            # allocated this tick is already the anchor).  WITHOUT this edge
-            # the same-tick order of the two blocks is schedule-dependent, so
-            # §4.2's "H_0 = the live register at the ANB entry" would hold
-            # only under whichever order the scheduler happened to pick.
+            # L9 F-1 (the parent constraint edge): added because BAC's tick read
+            # `BPU.cur_bb_idx`.  As of 2026-09-25 BAC no longer reads it (the
+            # squash/resteer anchors come from their own causing instruction),
+            # so this edge's ORIGINAL reason is void.  It is retained because
+            # it also fixes the same-tick order of BAC's tick against the BPU
+            # update pass, which §4.2's "H_0 = the live register at the ANB
+            # entry" still depends on; whether it can be dropped is a separate
+            # schedule-determinism question (do NOT delete casually — see the
+            # I1 edge work and Trap #13).
             U(s.bac.up_tick) < U(s.bac.bpu.up_process),
             # The BPU adds its own internal M(callee) < U(up_process) edges
             # (bpred_unit_v2_cl.py:1358); this is the parent-level one.

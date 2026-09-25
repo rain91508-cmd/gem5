@@ -616,7 +616,9 @@ class CommitCL(Component):
                 # round-28 (P1 illegal): preserve the commit-origin Simple
                 # squash-anchor latch across cycles (charged at trap/squashAfter
                 # set time, read at squash-fire time).
-                s._next_cmt_simple_bb_idx[tid] = s._state_cmt_simple_bb_idx[tid]
+                s._next_cmt_simple_bb_idx[tid] = s._state_cmt_simple_bb_idx[
+                    tid
+                ]
                 s._next_interrupt[tid] = s._state_interrupt[tid]
 
             s._next_selected_thread = s._state_selected_thread
@@ -1103,6 +1105,36 @@ class CommitCL(Component):
                                     and s.violation_ack.rdy()
                                 ):
                                     s.violation_ack(tid)
+                                # 2026-09-25 anchor law: a memory-ordering
+                                # violation squash carried no bb_idx, so BAC
+                                # fell back to the arena's NEWEST row and
+                                # `hist_squash_to` (which frees rows strictly
+                                # YOUNGER than its anchor) released nothing —
+                                # one row stranded per replay, pinning the hist
+                                # arena (`rv64ua-p-lrsc`).  Resolve the
+                                # violating load's row from its ROB slot — the
+                                # same route the mispredict branch above uses —
+                                # and latch it as this squash's flush point.
+                                # If the ROB cannot name it, leave the no-anchor
+                                # sentinel: BAC's validator then names the case
+                                # instead of silently substituting a row.
+                                if (
+                                    s.rob_find.rdy.method is not None
+                                    and s.rob_find.rdy()
+                                ):
+                                    _vreq = _make_rob_find_req()
+                                    _vreq.tid = tid
+                                    _vreq.rob_idx = iew.ic_squash_rob_idx[tid]
+                                    _vresp = s.rob_find(_vreq)
+                                    if (
+                                        _vresp is not None
+                                        and _vresp.found
+                                        and _vresp.inst.robhi_bb_idx
+                                        is not None
+                                    ):
+                                        s._next_bc_bb_idx[tid] = int(
+                                            _vresp.inst.robhi_bb_idx
+                                        )
                 s._pending_iew = None
 
             # ANALYZER-DIAG (env-gated, PYO3_SQUASHORIGIN=1): per-cycle commit
@@ -1327,13 +1359,18 @@ class CommitCL(Component):
                         head = rob_resp.rob_head_inst
                         if os.environ.get("PYO3_ILLEGAL_DBG"):
                             _dl = _DIAG_STALL.setdefault("last_cmt", -1)
-                            if s._next_last_committed_seqnum[selected_tid] == _dl:
-                                _DIAG_STALL["cnt"] = _DIAG_STALL.get("cnt", 0) + 1
+                            if (
+                                s._next_last_committed_seqnum[selected_tid]
+                                == _dl
+                            ):
+                                _DIAG_STALL["cnt"] = (
+                                    _DIAG_STALL.get("cnt", 0) + 1
+                                )
                             else:
                                 _DIAG_STALL["cnt"] = 0
-                            _DIAG_STALL["last_cmt"] = s._next_last_committed_seqnum[
-                                selected_tid
-                            ]
+                            _DIAG_STALL["last_cmt"] = (
+                                s._next_last_committed_seqnum[selected_tid]
+                            )
                             if _DIAG_STALL["cnt"] % 200 == 100:
                                 print(
                                     f"[CMT-STALL] cyc={s._next_diag_cycle} "
@@ -1465,7 +1502,9 @@ class CommitCL(Component):
                                 )
                             # Acknowledge the interrupt and clear the latch.
                             s._next_bc_clear_interrupt[selected_tid] = True
-                            s._next_interrupt[selected_tid] = _make_fault_info()
+                            s._next_interrupt[selected_tid] = (
+                                _make_fault_info()
+                            )
                         # Step 6: If head is squashed, silently retire.
                         # (Now an elif — interrupt-take has priority over
                         # the squashed drain per the P1 fix above.)
@@ -2030,11 +2069,28 @@ class CommitCL(Component):
                             )
                             # bpred arc: emit the committed head's bb_idx so
                             # BAC fires the BPU training walk (Frontend §3.4).
-                            # I6 (plan-set 2026-09-22, Fix 3): the commit's
-                            # own BB row rides as itself, INCLUDING `None`
-                            # ("no row") — the carrier's documented
-                            # convention (bac_ctrl_ifc.py:45).  It is a row
-                            # index, NOT a seqnum, so no numeric fallback.
+                            # PRECONDITION, LOAD-BEARING (plan-set 2026-09-24
+                            # §P2, grill 2026-09-25 ruling 5; BAC v2 §0.1 req 4
+                            # and the strong form of BPredUnit §3.3): EVERY
+                            # commit carries a valid `bb_idx`.  The former
+                            # I6/Fix-3 tolerance rode `None` ("no row") down the
+                            # wire as the carrier's documented convention
+                            # (bac_ctrl_ifc.py:45) and the release path skipped
+                            # it silently; that is exactly the hole the strand
+                            # widened into, because an unnamed commit cannot
+                            # arm the BPU's release latch.  It is now a
+                            # should-never-fire.  It is a row index, NOT a
+                            # seqnum, so there is still no numeric fallback.
+                            assert head.robhi_bb_idx is not None, (
+                                "Commit §3.4 precondition (should-never-fire, "
+                                "2026-09-25 ruling 5): the committing ROB head "
+                                f"carries NO bb_idx (tid={selected_tid} "
+                                f"seq={head.robhi_seqnum} "
+                                f"pc=0x{head.robhi_pc:x}). Every instruction "
+                                "must be stamped with the BB row it was "
+                                "predicted in; the BPU's commit release latch "
+                                "is armed from it."
+                            )
                             s._next_bc_commit_bb_idx[selected_tid] = (
                                 head.robhi_bb_idx
                             )
@@ -2244,7 +2300,10 @@ class CommitCL(Component):
                     s._next_diag_stall = 0
                 else:
                     s._next_diag_stall = s._next_diag_stall + 1
-                if s._next_diag_stall > 2000 and (s._next_diag_cycle % 500) == 0:
+                if (
+                    s._next_diag_stall > 2000
+                    and (s._next_diag_cycle % 500) == 0
+                ):
                     _tid = s._state_selected_thread
                     _hv = (
                         rob_resp is not None

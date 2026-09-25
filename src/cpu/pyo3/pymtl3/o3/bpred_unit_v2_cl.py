@@ -16,14 +16,18 @@ three serial sub-layers:
 Design decisions taken here, each with its reason
 -------------------------------------------------
 1. **`cur_bb_idx` is exposed as a scalar attribute.**  BAC reads
-   `s.bpu.cur_bb_idx` as a plain attribute and passes it as
-   `bpu_squash_bb_idx` (BAC v2 §1.3/R14, `bac_v2_cl.py:410/475/510/775`), so
-   the frozen-surface shape is a scalar.  The backend state is the per-tid pair
+   `s.bpu.cur_bb_idx` as a plain attribute, so the frozen-surface shape is a
+   scalar.  The backend state is the per-tid pair
    `_state_cur_bb_idx`/`_next_cur_bb_idx` (spec §2.3 lists `cur_bb_idx[tid]`);
    `numThreads` defaults to 1 (§7) and the composed model is 1-thread, so the
-   accessor and the per-tid state cannot disagree.  The accessor reads the LIVE
-   shadow, so a row allocated this tick is already the anchor — which is what
-   §1.3's "correct by construction" means.
+   accessor and the per-tid state cannot disagree.  It reads the LIVE shadow.
+   **It is NOT a squash anchor** (corrected 2026-09-25): `cur_bb_idx` names the
+   row allocated MOST RECENTLY, while `hist_squash_to` frees rows strictly
+   YOUNGER than its anchor, so anchoring here frees the empty set and strands
+   every already-allocated row.  Each squash/resteer carries the row of its own
+   causing instruction instead, validated in BAC (`_anchor_or_fail`).  The
+   former claim that this was "correct by construction" (BAC v2 §1.3/R14) is
+   withdrawn — it was the `rv64ua-p-lrsc` row-leak mechanism.
 2. **Entry allocation returns synchronously, commits at the pass (§4.1).**
    `predict_ft` is a CalleeIfcCL: it reserves the SM indices and writes only
    `pending_*`; the register effects (`cur_bb_idx`, ANB) are applied by
@@ -66,7 +70,6 @@ import os
 from pymtl3 import *
 
 from .bimodal_v2_cl import BimodalV2CL
-from .interfaces.types import BranchType
 from .btb_v2_cl import BTBv2CL
 from .gshare_v2_cl import GshareV2CL
 from .indirect_pred_cl import SimpleIndirectPredictorCL
@@ -104,6 +107,7 @@ from .interfaces.bpu_squash_ifc import (
     BPUSquashResp,
 )
 from .interfaces.bpu_update_ifc import BPUUpdateReq
+from .interfaces.types import BranchType
 from .ras_cl import RASCL
 from .storage_manager_cl import StorageManager
 
@@ -128,6 +132,24 @@ SUPPORTED_TRAIN_MODES = ("squash",)
 
 #: §2.4: the row's sentinel for "no allocation since" (RAS/iPred `-1`).
 NO_CKPT = -1
+
+#: Ruling 6 of plan-set 2026-09-24 §"RESOLVED (2026-09-25 grill) — P2 lrsc
+#: row-strand": the CYCLE BUDGET of the forward-progress detector.  The detector
+#: counts CONSECUTIVE cycles in which all four conjuncts hold (arena saturated,
+#: this cycle's `predict_ft` refused, the ROB empty, no squash outstanding) and
+#: fails the run when the count reaches this budget.
+#:
+#: WHY A BUDGET AND WHY THIS SIZE.  The state is only a defect when it is
+#: PERMANENT: the same conjunction is a legal transient while the last in-flight
+#: instructions drain, because every commit both re-arms the latch and (through
+#: the catch-up walk) retires rows.  The measured worst case over the passing
+#: workloads in the validation set is `MAX_OBSERVED_STALL_CYCLES` (see the
+#: `stall_cycles` term of `get_perf()`); the budget below is that measurement
+#: with a wide margin, so a real strand still fails in a bounded number of
+#: cycles while no healthy run is ever asked to survive it.  The `rv64ua-p-lrsc`
+#: strand this exists to catch is permanent: the arena sat at 32/32 with
+#: `rob_count=0` across tens of thousands of cycles.
+FORWARD_PROGRESS_STALL_LIMIT = 512
 
 
 class BPredUnitV2CL(Component):
@@ -234,13 +256,15 @@ class BPredUnitV2CL(Component):
                 return True
             return False
 
-        def _btb_install_allowed(tid, pc, inst_size, br_type, is_call,
-                                 is_uncond, ckpt_idx):
+        def _btb_install_allowed(
+            tid, pc, inst_size, br_type, is_call, is_uncond, ckpt_idx
+        ):
             """§3.5 install admission — CLASS ONLY, no counter gate.
 
-            The caller applies the outer "actually resolved taken" conjunct, so
-            this answers only: "should the BTB remember a branch of this
-            class?"
+            The caller applies the outer "actually resolved taken" conjunct and,
+            for `DirectCond` only, the §3.5 condition-5b residency filter
+            (`_btb_resident`), so this answers only: "should the BTB remember a
+            branch of this class?"
 
             * an unconditional branch or a call -> always (taken by definition);
             * `Return` / `CallIndirect` / `IndirectCond` / `IndirectUncond` /
@@ -280,8 +304,9 @@ class BPredUnitV2CL(Component):
             return True
 
         # cl_check: const_func
-        def _make_btb_update_req(tid, pc, target, br_type, inst_size, is_call,
-                                 is_uncond):
+        def _make_btb_update_req(
+            tid, pc, target, br_type, inst_size, is_call, is_uncond
+        ):
             """§1.6.1 `btb_update_req` for one observed-taken branch.
 
             The `is_return` / `is_indirect` flags are DERIVED from the branch
@@ -304,8 +329,17 @@ class BPredUnitV2CL(Component):
                 inst_size=inst_size,  # already the 0/1 enum (§1.2)
             )
 
-        def _do_btb_install(tid, pc, target, inst_size, br_type, is_call,
-                            is_uncond, ckpt_idx):
+        def _do_btb_install(
+            tid,
+            pc,
+            target,
+            inst_size,
+            br_type,
+            is_call,
+            is_uncond,
+            ckpt_idx,
+            taken=True,
+        ):
             """§3.5/§3.4-7: install one observed-taken branch into the BTB.
 
             Called ONLY from the corrective path: `updateBTBAtSquash=true` (the
@@ -324,11 +358,22 @@ class BPredUnitV2CL(Component):
             mispredicts on EVERY execution; each mispredict re-enters this
             corrective and re-attempts the install (§3.5 condition 1 is the
             outer conjunct).  The port need only be free on ONE of those
-            attempts.  Measured on `rv64ui-p-add`: `0x80000000` installs
+            attempts.  Measured on `rv64ui-p-add`: `0x80000000` is written
             TWICE, i.e. the retry path observed working; port occupancy peaks
             at 1 of 8, so no attempt was dropped there.  Port-busy therefore
             costs LATENCY, never a permanent gap -- no retry buffer needed.
+
+            "Written twice" is NOT "allocated twice" (corrected 2026-09-24,
+            plan-set GRILL CONSENSUS item 5 / ADR-0047 §6/§8): the second
+            same-address install is an IN-PLACE update of the window cell's
+            existing target slot (`btb_v2_cl._write_cell`), so a re-attempt
+            neither claims a second per-set pool slot nor grows occupancy.
+            A resolved NOT-taken corrective never reaches the port at all
+            (`z_taken` is the outer conjunct at the single call site below,
+            and the guard is restated here so no other caller can bypass it).
             """
+            if not taken:
+                return
             if not _btb_install_allowed(
                 tid, pc, inst_size, br_type, is_call, is_uncond, ckpt_idx
             ):
@@ -505,6 +550,48 @@ class BPredUnitV2CL(Component):
         s._next_btb_window_hit = 0
         s._next_release_accounting_mismatch = 0
 
+        # --- §3.3 commit-release latch `L` (plan-set 2026-09-24 §P2, grill
+        # 2026-09-25, ruling 2) ---------------------------------------------
+        # `L` is the LAST COMMIT's `bb_idx`, per tid.  It is INVALID (`None`)
+        # out of reset and the whole commit release path is INERT until the
+        # first commit arms it.  From then on the release is not "one head row
+        # per releasing event" -- that is the SUPERSEDED §3.3 rate, and it is
+        # what fell behind (`alloc_total` 113 against `rel_commit` 67 +
+        # `rel_squash` 14, frozen at `live_rows` 32 with `rob_count` 0 on
+        # `rv64ua-p-lrsc`) and deadlocked -- but a CATCH-UP WALK that frees head
+        # rows WHILE `head != L`, stops at `L` because that row is still under
+        # commit ("continue until commit and head agree"), terminates early if
+        # the arena empties, is bounded by the StorageManager's
+        # `cfg_max_releases_per_cycle` per cycle, and RESUMES from this register
+        # on later cycles.  The retained value is what makes the walk
+        # re-entrant, and it is what keeps the walk RTL-translatable: ruling 4
+        # rejects an unbounded one-cycle drain.
+        #
+        # `L` belongs to the COMMIT path ALONE (ruling 2): a new commit always
+        # overrides it, and `_do_squash` neither reads nor writes it.
+        s._state_last_commit_bb_idx = [None] * cfg_num_threads
+        s._next_last_commit_bb_idx = [None] * cfg_num_threads
+        # --- ruling 6's two instruments ------------------------------------
+        # `predict_refused` is the per-cycle pulse of a `predict_ft` call that
+        # came back `valid=0` on `hist_full`.  The callee buffers it into
+        # `_pending_predict_refused` (a callee may not write `_next_*`,
+        # R19/R_FV05) and `up_process` is its only consumer and therefore its
+        # clearer.  `stall_cycles` counts CONSECUTIVE cycles of the
+        # four-conjunct stall and is asserted against
+        # `FORWARD_PROGRESS_STALL_LIMIT` in `_check_forward_progress`.
+        s._state_predict_refused = [0] * cfg_num_threads
+        s._next_predict_refused = [0] * cfg_num_threads
+        s._pending_predict_refused = [False] * cfg_num_threads
+        s._state_stall_cycles = [0] * cfg_num_threads
+        s._next_stall_cycles = [0] * cfg_num_threads
+        # The detector needs two facts this block does not own: the ROB is
+        # empty and no squash is outstanding.  Same construct-time READ-HANDLE
+        # idiom as `attach_sq_pair_ftq` -- the F-72.1 evaluator reads the FTQ's
+        # settled `_state_*` exactly this way, one tick late, and stays silent
+        # when nothing is attached.  The pair is `(rob, bac)`; it is READ only,
+        # never written through.
+        s._fp_views = None  # cl_check: allow=R_VAR,R14 attached sub-block
+
         # --- F-72.1 squash-orphan detector (the squash-triggered leak check)
         #
         # A squash has two halves issued together by BAC's `_squash`: the
@@ -672,8 +759,9 @@ class BPredUnitV2CL(Component):
 
         # --- Local factories (R32: no external calls from a block/callee) --
         # cl_check: const_func
-        def _make_predict_resp(valid, hist_full, bb_idx, taken_mask,
-                               terminal_idx, pred_target):
+        def _make_predict_resp(
+            valid, hist_full, bb_idx, taken_mask, terminal_idx, pred_target
+        ):
             return BPUPredictFTResp(
                 valid=valid,
                 hist_full=hist_full,
@@ -782,6 +870,19 @@ class BPredUnitV2CL(Component):
                 return False
             return ((row["ft_bitmap"] >> ft_off) & 1) == 1
 
+        def _btb_resident(row, pc):
+            """§3.5 condition 5b: was `pc`'s branch a BTB-RESIDENT member of the
+            ending FT described by `row`?
+
+            The window test comes FIRST and is not optional: `_member_ft_off`
+            clamps an out-of-window PC to offset 0, which would read a DIFFERENT
+            branch's bit 0 as a false "resident".  Derived, never signalled
+            (§1.3 F-3).
+            """
+            if (pc - (pc % s._cfg_ft_size)) != row["ft_wbase"]:
+                return False
+            return _is_member(row, (pc - row["ft_wbase"]) >> 1)
+
         # cl_check: const_func
         def _make_train_req(key, taken, squashed, ckpt_idx):
             return CPredTrainReqV2(
@@ -856,7 +957,9 @@ class BPredUnitV2CL(Component):
             )
 
         # cl_check: const_func
-        def _make_ipred_spec_update_req(tid, pc, taken, target, br_type, bb_idx):
+        def _make_ipred_spec_update_req(
+            tid, pc, taken, target, br_type, bb_idx
+        ):
             return IPredSpecUpdateReq(
                 iPred_spec_update_valid=True,
                 iPred_spec_update_tid=tid,
@@ -992,6 +1095,10 @@ class BPredUnitV2CL(Component):
             arm_anb = False
             allocated = 0
             i1_violation = 0
+            # This call is the cycle's predict: an ACCEPTED one clears the
+            # refusal pulse (the pulse means "the predict of THIS cycle was
+            # refused", which is what ruling 6's conjunct says).
+            s._pending_predict_refused[tid] = False
 
             if s._next_ANB[tid]:
                 # --- entry (ANB) -----------------------------------------
@@ -999,8 +1106,22 @@ class BPredUnitV2CL(Component):
                     # §1.1: TRUE backpressure, side-effect-free — nothing
                     # allocated, no lookup, no push, no BTB/RAS touch.  BAC
                     # emits no FT, holds bacPC and retries unchanged.
+                    #
+                    # Ruling 6's `predict refused` conjunct: this is the ONE
+                    # place a predict is refused on `hist_full`, so the refusal
+                    # is buffered here (a callee may not write `_next_*`) and
+                    # paid into the per-cycle pulse by `up_process`.  BAC gates
+                    # generation on `bacStatus`, not on `predict_ft.rdy()`, so
+                    # this return — not the rdy guard — is what a stalled
+                    # frontend actually sees (measured on `rv64ua-p-lrsc`:
+                    # 18082 of 18855 calls came back refused).
+                    s._pending_predict_refused[tid] = True
                     return _make_predict_resp(
-                        False, True, s._next_cur_bb_idx[tid], 0, -1,
+                        False,
+                        True,
+                        s._next_cur_bb_idx[tid],
+                        0,
+                        -1,
                         NO_PRED_TARGET,
                     )
                 row_idx = s.hist_alloc(tid, _make_row(tid))
@@ -1052,7 +1173,11 @@ class BPredUnitV2CL(Component):
                 # §3.1 note: a branch-less FT returns `cur_bb_idx`, writes no
                 # bitmap and arms no ANB (the BB continues).
                 s._pending_predict[tid] = (
-                    row_idx, arm_anb, allocated, 0, i1_violation
+                    row_idx,
+                    arm_anb,
+                    allocated,
+                    0,
+                    i1_violation,
                 )
                 return _make_predict_resp(
                     True, False, row_idx, 0, -1, NO_PRED_TARGET
@@ -1073,9 +1198,7 @@ class BPredUnitV2CL(Component):
 
             # --- step 2: ONE batch lookup at H0 (I1) ---------------------
             taken_mask = 0
-            lk = s.cpred_batch_lookup_req(
-                _make_batch_req(keys, count)
-            )
+            lk = s.cpred_batch_lookup_req(_make_batch_req(keys, count))
             if lk is not None:
                 taken_mask = int(lk.taken_mask) & 0xFFFF
             # Always-taken classes are forced 1 (§2.4), whatever their counter
@@ -1138,6 +1261,30 @@ class BPredUnitV2CL(Component):
                 else:
                     pred_target = _row_target_of(rec, req.window_base)
 
+            # --- step 4b: PREDICTION-RECORD LAW — demote a target-less taken --
+            # terminal to NOT-TAKEN at the producer (plan-set 2026-09-24
+            # §"RESOLVED (2026-09-25 grill) — P4 v-mode ghost record", ruling 3).
+            #
+            # `{terminal_idx >= 0, pred_target = NO_PRED_TARGET}` is not a
+            # prediction: it says "this FT leaves its window" and gives no
+            # address to leave to.  Emitting it is what made the BTB ghost
+            # destructive — BAC set `branch_taken=True` with `pred_target=0`,
+            # `build_inst` then substituted `pc+size` while keeping
+            # `pred_taken=True`, and Decode Case 2 turned that contradiction
+            # into an architectural resteer to the statically-decoded target
+            # (the test's `fail:` label), which `_initiate_decode_squash` then
+            # TRAINED as `branch_taken=1` — a phantom that re-installs itself.
+            #
+            # Demoting here instead means such an FT is reported exactly as a
+            # not-taken FT: no terminal, sequential `next_pc`, and the §1.1/A-3
+            # sentinel legitimately paired with `terminal_idx < 0`.  Step 5
+            # below reads the demoted value, so the GHR pushes of a demoted FT
+            # are the not-taken FT's pushes; the I-B formation check ran at
+            # step 3 against the pre-demote terminal and is unaffected (it
+            # pins member/terminal ordering, not the direction).
+            if terminal_idx >= 0 and pred_target == NO_PRED_TARGET:
+                terminal_idx = -1
+
             # --- step 5: k ordered pushes (I3) --------------------------
             # Only conds push (§0 GHR policy); the FT is truncated at its
             # terminal, so records after it are dead.
@@ -1168,7 +1315,11 @@ class BPredUnitV2CL(Component):
             arm_anb = True  # this FT ends the BB (§3.1 step 6)
 
             s._pending_predict[tid] = (
-                row_idx, arm_anb, allocated, count, i1_violation
+                row_idx,
+                arm_anb,
+                allocated,
+                count,
+                i1_violation,
             )
             return _make_predict_resp(
                 True, False, row_idx, taken_mask, terminal_idx, pred_target
@@ -1266,7 +1417,8 @@ class BPredUnitV2CL(Component):
         # cover it.  Same shape as `BTBv2CL.window_req`'s own R20 waiver.
         # cl_check: allow=R20
         s.btb_window_req = CalleeIfcCL(
-            method=_btb_window, rdy=lambda: s.btb_window_req_caller.rdy(),
+            method=_btb_window,
+            rdy=lambda: s.btb_window_req_caller.rdy(),
             Type=BTBWindowReq,
         )
         s.predict_ft = CalleeIfcCL(
@@ -1324,17 +1476,22 @@ class BPredUnitV2CL(Component):
             v2's release needs no event-side mark at all.  ADR-0016 is
             SUPERSEDED.
             """
-            # I6 / Fix 3 (merged 2026-09-22): `bpu_update_bb_idx` may be
-            # ABSENT (`None`), not 0 -- `None` is the validity guard, because 0
-            # is a legal allocated row.  An absent bb_idx names no row, so it
-            # neither trains nor releases: the commit carries no BB attribution
-            # and there is nothing safe to free.  This two-line guard is the
-            # one the Fix 3 dispatch specified: without it, `None` reaches
-            # `_row_at` -> `int` index -> TypeError.  Unreachable from today's
-            # only sender (`bac_v2_cl.py:450` guards `is not None`), but this
-            # is the read the guard belongs at.
-            if ev.bpu_update_bb_idx is None:
-                return
+            # PRECONDITION, LOAD-BEARING (ruling 5 of the 2026-09-25 grill;
+            # BAC v2 §0.1 req 4 and the strong form of §3.3): EVERY commit
+            # carries a valid `bb_idx`.  The former `is None -> return`
+            # tolerance is therefore a should-never-fire: an unnamed commit
+            # cannot arm the latch, the walk cannot make progress past it, and
+            # the whole catch-up law silently degrades into the old one-step
+            # rate.  It must fail loudly, not skip quietly.
+            assert ev.bpu_update_bb_idx is not None, (
+                "BPredUnitV2CL §3.3 precondition (should-never-fire, ruling 5): "
+                f"a commit reached the release path with NO `bb_idx` "
+                f"(tid={tid}). BAC v2 §0.1 req 4 makes 'every commit carries a "
+                "valid bb_idx' load-bearing: the latch is armed from it, so an "
+                "unnamed commit strands the arena. The producer is "
+                "commit_cl.py's `bc_commit_bb_idx`; the former `None` tolerance "
+                "here is now an assert."
+            )
             row = _row_at(ev.bpu_update_bb_idx)
             row_valid = row is not None and row["valid"]
 
@@ -1371,7 +1528,15 @@ class BPredUnitV2CL(Component):
             # pure function of `_next_*`).  Counted, never asserted mid-run:
             # the model must survive to the end so the run can report, and a
             # non-zero count FAILS the run (§1.5's should-never-fire rule).
-            if not s.hist_is_reachable(tid, ev.bpu_update_bb_idx):
+            #
+            # THE SAME PREDICATE IS THE LATCH's validity gate below (ruling 3):
+            # `reachable` is computed once and used for both, so a commit that
+            # would be counted as an assertion-A violation can NEVER arm the
+            # latch, and the walk's own reachability assert can only fire on a
+            # state the commit stream did not create (a squash that stranded
+            # the retained row).
+            reachable = s.hist_is_reachable(tid, ev.bpu_update_bb_idx)
+            if not reachable:
                 s._next_assertion_a_violation = (
                     s._next_assertion_a_violation + 1
                 )
@@ -1400,53 +1565,21 @@ class BPredUnitV2CL(Component):
                             )
                         )
 
-            # --- release (I4, exactly once) -----------------------------
-            # §3.3 REVISED 2026-09-22 (plan Fix 1, user ruling I1/D1).  A
-            # commit whose `bb_idx` DISAGREES with the hist head releases the
-            # head row: a commit naming a newer row proves every older row --
-            # the head included -- is complete.  No end-of-BB discriminator
-            # participates (Fix 6 removed it from every carrier).
+            # --- release (SUPERSEDED here; now the catch-up walk) ----------
+            # §3.3's "one head row per commit" released the head ONCE per
+            # releasing event.  That site is GONE: the release is now the
+            # bounded, resumable walk in `_catchup_release`, driven by the
+            # latch armed immediately below.  (2026-09-25 grill, ruling 2; the
+            # one-step rate is what fell behind and deadlocked lrsc.)
             #
-            # `hist_release_head` frees the (tid, 0) slot REGARDLESS of its
-            # argument, so the gate below is what keeps the release pointed at
-            # the right row; `row_valid` keeps an unmapped `bb_idx` from
-            # releasing a row the event does not name.
-            #
-            # **Assertion A is what makes this gate safe, and it is now the
-            # LIST-POSITION form** (F-57): a commit whose `bb_idx` is not
-            # reachable from the head names a row that is not live and is
-            # counted by `assertion_a_violation` above.  The former "`!=`
-            # overshoot" reading -- "a commit naming an OLDER row proves
-            # nothing about completion" -- rested on the INDEX form, where
-            # `bb_idx < head` was taken to mean "older".  It does not (the pool
-            # reuses slots), so that case is not a legitimate overshoot to be
-            # tolerated: it is a violation, and A names it.
-            if row_valid and ev.bpu_update_bb_idx != s.hist_head(tid):
-                # Release the row and the checkpoints it POINTS TO.
-                # `-1` ckpts are skipped: "no allocation since" (§2.4),
-                # and `release_head` on an empty list is a no-op anyway.
-                #
-                # F-72.1: the head row this release frees can no longer be a
-                # squash-orphan — clear its pending bit (the strand is
-                # PERMANENT-only; a row any release frees is transient).
-                _rel_head = s.hist_head(tid)
-                if _rel_head is not None and int(_rel_head) >= 0:
-                    s._next_sq_orphan_pending[tid] = (
-                        s._next_sq_orphan_pending[tid]
-                        & ~(1 << int(_rel_head))
-                    )
-                s.hist_release_head(tid)
-                if row["ckpt_idx"] != NO_CKPT:
-                    s.cpred_train_release_head(tid)
-                if row["rasCkIdx"] != NO_CKPT:
-                    s.ras_commit_req(
-                        _make_ras_commit_req(tid, False, 0, row["rasCkIdx"])
-                    )
-                if s._cfg_ipred_enabled and row["indCkIdx"] != NO_CKPT:
-                    s.ipred_commit_req(
-                        _make_ipred_commit_req(tid, row["indCkIdx"])
-                    )
-                s._next_rel_commit = s._next_rel_commit + 1
+            # The latch takes THIS commit's row and nothing else.  It is armed
+            # only when the named row is live, i.e. exactly when assertion A
+            # below stays quiet -- "every commit carries a valid `bb_idx`" is a
+            # precondition (ruling 5), so arming on a name that is not on the
+            # list would manufacture the stale-slot aliasing ruling 3 forbids.
+            # A new commit ALWAYS overrides the retained value.
+            if reachable:
+                s._next_last_commit_bb_idx[tid] = int(ev.bpu_update_bb_idx)
 
             # §6 accounting: the I4 leak term is NOT maintained here.  It is
             # a pure function of settled state (`release_accounting_residual`)
@@ -1502,15 +1635,15 @@ class BPredUnitV2CL(Component):
             # through `int()`.  The caller-side response is marked invalid for
             # the same case (`_buffer_squash`).
             anchor_idx = (
-                -1 if sq.bpu_squash_bb_idx is None else int(sq.bpu_squash_bb_idx)
+                -1
+                if sq.bpu_squash_bb_idx is None
+                else int(sq.bpu_squash_bb_idx)
             )
             # F-72.1: the strictly-younger mask collected by step 5's walk
             # (0 when no truncation runs — the record still pairs so the
             # FTQ's flush for this event is consumed against an empty set).
             pair_bits = 0
-            is_corrective = (
-                int(sq.bpu_squash_type) == SQUASH_TYPE_CORRECTIVE
-            )
+            is_corrective = int(sq.bpu_squash_type) == SQUASH_TYPE_CORRECTIVE
 
             # §1.5 pulse `mispred_squash`: ONE per accepted type-1 corrective.
             # Counted HERE, at the BPU's drain of this cycle's buffered squash
@@ -1527,14 +1660,16 @@ class BPredUnitV2CL(Component):
             # --- step 5's assert, BEFORE any truncation (R15, §2.2) ------
             # An in-range-but-unreleased anchor FAILS the simulation rather
             # than reaching the StorageManager's tolerant no-op.  (A negative
-            # / out-of-range anchor is BAC's "no row is live anywhere" case —
-            # §1.4's documented `valid=0` condition — and truncates nothing.)
+            # anchor should now be impossible: BAC's `_anchor_or_fail` rejects
+            # None/negative/unreachable before issuing, per the 2026-09-25
+            # anchor law.)
             if anchor_idx >= 0:
                 assert s.hist_is_reachable(tid, anchor_idx), (
                     f"BPU v2 squash anchor bb_idx={anchor_idx} is in range but "
                     f"not reachable from head[tid]={s.hist_head(tid)}; R15: "
-                    "there is no silent fallback — a squash must anchor at a "
-                    "live row (the caller passes BPU.cur_bb_idx)"
+                    "there is no silent fallback — a squash must anchor at the "
+                    "live row — the row of the instruction that caused the "
+                    "squash, never the arena's newest"
                 )
 
             row = _row_at(anchor_idx)
@@ -1650,9 +1785,7 @@ class BPredUnitV2CL(Component):
                 s._next_sq_orphan_pending[tid] & ~pair_bits
             )
             if row["rasCkIdx"] != NO_CKPT:
-                s.ras_squash_to_req(
-                    _make_ras_squash_req(tid, row["rasCkIdx"])
-                )
+                s.ras_squash_to_req(_make_ras_squash_req(tid, row["rasCkIdx"]))
             if s._cfg_ipred_enabled and row["indCkIdx"] != NO_CKPT:
                 s.ipred_squash_to_req(
                     _make_ipred_squash_req(tid, row["indCkIdx"])
@@ -1689,9 +1822,7 @@ class BPredUnitV2CL(Component):
                     BranchType.CallIndirect
                 ):
                     push = s.ras_push_req(
-                        _make_push_req(
-                            tid, z_pc + _size_bytes(z_size)
-                        )
+                        _make_push_req(tid, z_pc + _size_bytes(z_size))
                     )
                     if push is not None:
                         # The fresh checkpoint's index lands immediately after
@@ -1715,8 +1846,12 @@ class BPredUnitV2CL(Component):
             ):
                 s.ipred_correct_req(
                     _make_ipred_correct_req(
-                        tid, z_pc, z_taken, int(sq.bpu_squash_target),
-                        z_bt, row["indCkIdx"],
+                        tid,
+                        z_pc,
+                        z_taken,
+                        int(sq.bpu_squash_target),
+                        z_bt,
+                        row["indCkIdx"],
                     )
                 )
 
@@ -1724,8 +1859,10 @@ class BPredUnitV2CL(Component):
             # The corrective is the ONLY install path (`updateBTBAtSquash` is
             # the composed default, §7): the commit/walk arm is gated off, so
             # `_do_update` installs nothing.  The gating inside is
-            # OBSERVED-TAKEN — `z_taken` is the outer conjunct (§3.5) and
-            # `_btb_install_allowed` applies the per-class / counter rule.
+            # OBSERVED-TAKEN — `z_taken` is the outer conjunct (§3.5 condition 1),
+            # `_btb_install_allowed` applies the CLASS rule (there is no counter
+            # gate), and condition 5b below suppresses a DirectCond install that
+            # would only re-write a record already resident in this FT.
             #
             # The payload is the REQUEST's TRUE decode-known classification
             # (`bpu_squash_branch_type` / `bpu_squash_is_uncond` /
@@ -1734,11 +1871,26 @@ class BPredUnitV2CL(Component):
             # compressed `c.j` to DirectCond / 2 bytes, and a wrong
             # `inst_size` puts the record in the wrong window slot.
             if z_taken and s._cfg_update_btb_at_squash:
-                _do_btb_install(
-                    tid, z_pc, int(sq.bpu_squash_target), z_size, z_bt,
-                    bool(sq.bpu_squash_is_call), bool(sq.bpu_squash_is_uncond),
-                    row["ckpt_idx"],
-                )
+                # §3.5 condition 5b: a DirectCond already resident in this row's
+                # ending FT emits NO install request (BTB write-port pressure).
+                # Suppression is permanent until the record is evicted, and for a
+                # resident record holding a wrong target it is NOT self-healing —
+                # §3.5 consequence (b) records why that exposure is accepted.
+                if not (
+                    z_bt == int(BranchType.DirectCond)
+                    and _btb_resident(row, z_pc)
+                ):
+                    _do_btb_install(
+                        tid,
+                        z_pc,
+                        int(sq.bpu_squash_target),
+                        z_size,
+                        z_bt,
+                        bool(sq.bpu_squash_is_call),
+                        bool(sq.bpu_squash_is_uncond),
+                        row["ckpt_idx"],
+                        z_taken,
+                    )
 
             return pair_bits, anchor_idx
 
@@ -1804,6 +1956,219 @@ class BPredUnitV2CL(Component):
                 s._next_sq_flush_checked[tid] = fseq
 
         # ==================================================================
+        # §3.3 REVISED (2026-09-25 grill, rulings 2-4) — the commit CATCH-UP
+        # RELEASE WALK, and ruling 6's forward-progress detector
+        # ==================================================================
+
+        # cl_check: const_func
+        def _live_row_count(tid):
+            """The live-chain length, read off the SM's `_next_*` links.
+
+            The walk uses the `_next_` side because that is the side every
+            OTHER read in this pass uses (`hist_head`, `is_reachable`,
+            `next_ptr` all read `_next_*`); `i4_live_rows()` walks the
+            `_state_*` side and exists for the end-of-run accounting point,
+            which is a different observation.  Mixing the two inside one
+            decision is how the F-57 index/position confusions started.
+            """
+            n = 0
+            c = s.hist_head(tid)
+            for _li in range(s._cfg_hist_depth):
+                if c == s._cfg_INVALID:
+                    break
+                n = n + 1
+                c = s.hist_next_ptr(c)
+            return n
+
+        def _catchup_release(tid):
+            """The commit release: free head rows until the list agrees with
+            the retained latch `L`.
+
+            ```
+            L = last_commit_bb_idx[tid]
+            if L is None:            return   # INERT until the first commit
+            h = hist.head(tid)
+            if h is INVALID:         return   # the arena emptied
+            if h == L:               return   # commit and head AGREE
+            assert is_reachable(L)            # ruling 3: never drain on a
+                                              #   stale slot alias
+            if release_head.rdy():   free h and its checkpoints   # ruling 4
+            ```
+
+            WHY A WALK AT ALL.  §3.3's released rate was ONE head row per
+            releasing event.  The event stream is the commit stream, and a
+            stranded loop stops committing (`rob_count=0`): measured on
+            `rv64ua-p-lrsc` the arena pinned at 32 live rows with
+            `alloc_total=113` against `rel_commit=67 + rel_squash=14`, frozen
+            across ~40 loop iterations while `predict_ft` was refused
+            18082/18855 times on `hist_full`.  The rows were complete; nothing
+            was left to name them.  A commit that names row `L` PROVES every
+            older row complete, so the honest release frees all of them — the
+            old rule freed one and left 31 behind.
+
+            WHY THE LATCH AND NOT A BIGGER STEP.  Ruling 4 rejects an unbounded
+            one-cycle drain (not RTL-translatable): the walk frees at most
+            `cfg_max_releases_per_cycle` rows per cycle — enforced through the
+            StorageManager's own `release_head.rdy()` budget, so the bound is
+            the SM's, not a second number that can drift — and RESUMES from the
+            retained `L` on later cycles.  Retaining `L` is what makes the walk
+            re-entrant: after the last commit of a strand the machine can still
+            walk itself out, one row per cycle, with no further event.
+
+            WHY `L`'S ROW SURVIVES.  It is the row still under commit; freeing
+            it would release a row whose instructions may still be in flight
+            ("continue until commit and head agree").
+
+            `L` is READ here and written ONLY by `_do_update`.  The squash path
+            never touches it (ruling 2), which is also why a squash that
+            strands the retained row has to be caught by ruling 3's assert
+            rather than papered over.
+            """
+            latch = s._next_last_commit_bb_idx[tid]
+            if latch is None:
+                # Ruling 2: out of reset there is no last commit, so the whole
+                # commit release path is inert.  Nothing in this block may free
+                # a row before the first commit arms `L`.
+                return
+            head = s.hist_head(tid)
+            if head == s._cfg_INVALID:
+                # The arena emptied: nothing left to walk (ruling 2's early
+                # termination).  `L` keeps its value; the next commit overrides
+                # it.
+                return
+            if int(head) == int(latch):
+                # Commit and head agree -- `head` is the row still under commit.
+                return
+
+            # --- ruling 3: the latch's validity -----------------------------
+            # A valid `L` MUST be reachable from the head.  It is not a
+            # magnitude question: pool slots are RECYCLED (F-57), so a reused
+            # index reads as "live" while the ROW `L` was armed on is long gone,
+            # and `L < head` is not an age test either.  An unreachable `L`
+            # means the walk would free rows on the way to a target that is not
+            # on the list — i.e. it would release live rows and silently
+            # corrupt the history chain.  FAIL THE RUN; NEVER DRAIN.
+            assert s.hist_is_reachable(tid, latch), (
+                "BPredUnitV2CL commit-release latch is UNREACHABLE from the "
+                f"hist head (should-never-fire, 2026-09-25 ruling 3): "
+                f"L={latch} head={head} tid={tid}. The walk stops at L because "
+                "L is the row still under commit; if L is not on the live "
+                "chain there is no such row and draining to it would free "
+                "still-live history. StorageManager slots are recycled (F-57), "
+                "so this is stale slot aliasing, not an ordering artifact -- "
+                "either the commit stream named a dead row (see "
+                "assertion_a_violation) or the squash path truncated the "
+                "retained latch, which ruling 2 forbids."
+            )
+
+            # --- ruling 4's bound -------------------------------------------
+            # The SM applies AT MOST `cfg_max_releases_per_cycle` buffered
+            # releases per pass, and `release_head` asserts when its pending
+            # buffer is full, so the walk must ask.  Reading the SM's own rdy
+            # keeps the bound single-sourced: raising
+            # `cfg_max_releases_per_cycle` widens the walk automatically, and
+            # the head cannot advance twice inside one pass anyway (the SM
+            # applies the whole pending set in its own `up_process`, after
+            # this).
+            if not s.hist_release_head.rdy():
+                return
+
+            # Free THE HEAD ROW and the checkpoints IT points to.  `-1` ckpts
+            # are skipped: "no allocation since" (§2.4), and `release_head` on
+            # an empty list is a no-op anyway.
+            #
+            # The row read is the HEAD's, not the commit's: under the walk the
+            # two are different rows, and each released row owns exactly one
+            # cPred checkpoint (allocated at its entry, §3.1) plus the optional
+            # RAS/iPred checkpoints recorded on it.
+            #
+            # F-72.1: the head row this release frees can no longer be a
+            # squash-orphan — clear its pending bit (the strand is
+            # PERMANENT-only; a row any release frees is transient).
+            row = _row_at(head)
+            if row is not None and int(head) >= 0:
+                s._next_sq_orphan_pending[tid] = s._next_sq_orphan_pending[
+                    tid
+                ] & ~(1 << int(head))
+            s.hist_release_head(tid)
+            if row is not None and row["valid"]:
+                if row["ckpt_idx"] != NO_CKPT:
+                    s.cpred_train_release_head(tid)
+                if row["rasCkIdx"] != NO_CKPT:
+                    s.ras_commit_req(
+                        _make_ras_commit_req(tid, False, 0, row["rasCkIdx"])
+                    )
+                if s._cfg_ipred_enabled and row["indCkIdx"] != NO_CKPT:
+                    s.ipred_commit_req(
+                        _make_ipred_commit_req(tid, row["indCkIdx"])
+                    )
+            s._next_rel_commit = s._next_rel_commit + 1
+
+        def _check_forward_progress(tid):
+            """Ruling 6 — the CYCLE-DRIVEN forward-progress assert.
+
+            Every existing instrument is blind to a row strand:
+
+              * `release_accounting_residual` is the IDENTITY
+                `alloc == rel_commit + rel_squash + live_rows`, so stranded
+                rows are accounted as live rows and the residual is 0 by
+                construction (measured: 0 at every pass of the lrsc deadlock).
+              * `squash_orphan_residual` needs the FTQ flush set to CONTAIN the
+                stranded row -- it does not -- and is additionally gated on
+                `live_n >= depth`.
+              * the F-72.1 orphan assert is sampled by `assert_should_never_fire`
+                only AFTER halt, which a deadlock never reaches.
+
+            So the detector keys on the STATE, evaluated every cycle, and
+            allows it to persist only for `FORWARD_PROGRESS_STALL_LIMIT`
+            consecutive cycles:
+
+                arena saturated AND this cycle's predict refused
+                AND the ROB empty AND no squash outstanding
+
+            The first two conjuncts are this block's own settled state.  The
+            last two are why the block needs the `(rob, bac)` read handle: the
+            conjunction is a legal TRANSIENT whenever instructions are still in
+            flight or a squash is still reordering the queue -- a full arena is
+            ordinary backpressure, not a hang.
+            """
+            views = s._fp_views
+            if views is None:
+                # Standalone block tests have no ROB and no BAC: the two
+                # control-side conjuncts are UNKNOWN, so the detector stays
+                # silent (the same convention as `_evaluate_squash_pairs`).
+                s._next_stall_cycles[tid] = 0
+                return
+            rob, bac = views
+            stalled = (
+                _live_row_count(tid) >= s._cfg_hist_depth
+                and s._next_predict_refused[tid] == 1
+                and rob._state_count[tid] == 0
+                and bac._state_pending_squash[tid] is None
+                and s._pending_squash[tid] is None
+            )
+            if not stalled:
+                s._next_stall_cycles[tid] = 0
+                return
+            n = s._next_stall_cycles[tid] + 1
+            assert n < FORWARD_PROGRESS_STALL_LIMIT, (
+                "BPredUnitV2CL forward-progress (should-never-fire, 2026-09-25 "
+                f"ruling 6): the prediction arena has been SATURATED with "
+                f"`predict_ft` REFUSED, the ROB EMPTY and no squash outstanding "
+                f"for {n} consecutive cycles (budget "
+                f"{FORWARD_PROGRESS_STALL_LIMIT}, tid={tid}). Nothing can "
+                "allocate a row again, so the frontend can never restart: this "
+                "is the `rv64ua-p-lrsc` / `rv64ua-v-lrsc` hard-deadlock shape, "
+                "and it is invisible to the event-driven leak checks "
+                "(`release_accounting_residual` is an identity; the "
+                "squash-orphan check needs the row in the FTQ flush set and is "
+                "only sampled after halt, which a deadlock never reaches). "
+                "Either a commit failed to carry a valid `bb_idx` (ruling 5), "
+                "or the commit release walk is not reaching the stranded rows."
+            )
+            s._next_stall_cycles[tid] = n
+
+        # ==================================================================
         # Layers 2-4 — @update_once (reads `state_*`, writes `next_*`)
         # ==================================================================
 
@@ -1825,9 +2190,14 @@ class BPredUnitV2CL(Component):
                 s._next_sq_pair_seq[tid] = s._state_sq_pair_seq[tid]
                 s._next_sq_pair_checked[tid] = s._state_sq_pair_checked[tid]
                 s._next_sq_flush_checked[tid] = s._state_sq_flush_checked[tid]
-                s._next_sq_orphan_pending[tid] = (
-                    s._state_sq_orphan_pending[tid]
-                )
+                s._next_sq_orphan_pending[tid] = s._state_sq_orphan_pending[
+                    tid
+                ]
+                s._next_last_commit_bb_idx[tid] = s._state_last_commit_bb_idx[
+                    tid
+                ]
+                s._next_predict_refused[tid] = s._state_predict_refused[tid]
+                s._next_stall_cycles[tid] = s._state_stall_cycles[tid]
             s._next_alloc_total = s._state_alloc_total
             s._next_rel_commit = s._state_rel_commit
             s._next_rel_squash = s._state_rel_squash
@@ -1889,10 +2259,20 @@ class BPredUnitV2CL(Component):
                     # verdict rode in on this pass's `_pending_predict` record,
                     # whose last consumer (and therefore clearer) is this block.
                     if i1_flag:
-                        s._next_i1_violation = (
-                            s._next_i1_violation + 1
-                        )
+                        s._next_i1_violation = s._next_i1_violation + 1
                     s._pending_predict[tid] = None
+
+            # --- §1.5 pulse `predict_refused`: pay this pass's verdict -------
+            # Buffered by the `predict_ft` callee (which may not write
+            # `_next_*`); `up_process` is its only consumer and therefore its
+            # clearer.  A LEVEL, not a latch: a cycle in which no predict was
+            # refused at all is not a refused predict, so the pulse drops.
+            for tid in range(s.cfg_num_threads):
+                if s._pending_predict_refused[tid]:
+                    s._next_predict_refused[tid] = 1
+                    s._pending_predict_refused[tid] = False
+                else:
+                    s._next_predict_refused[tid] = 0
 
             # --- update() (§3.3) ----------------------------------------
             # Plan Fix 7: this loop was DUPLICATED verbatim.  The first copy
@@ -1903,6 +2283,15 @@ class BPredUnitV2CL(Component):
                 if ev is not None:
                     _do_update(tid, ev)
                     s._pending_update[tid] = None
+
+            # --- §3.3 commit CATCH-UP RELEASE (2026-09-25 rulings 2-4) -------
+            # A CYCLE-DRIVEN walk, not an event handler: it runs every pass and
+            # makes progress only while the retained latch disagrees with the
+            # head, at the StorageManager's per-cycle release budget.  Running
+            # it unconditionally is the whole point -- the strand it exists to
+            # clear is a state in which NO FURTHER COMMIT EVER ARRIVES.
+            for tid in range(s.cfg_num_threads):
+                _catchup_release(tid)
 
             # --- squash (§3.4) ------------------------------------------
             for tid in range(s.cfg_num_threads):
@@ -1917,10 +2306,16 @@ class BPredUnitV2CL(Component):
                     s._next_sq_pair_seq[tid] = s._state_sq_pair_seq[tid] + 1
                     s._pending_squash[tid] = None
 
-            # `cur_bb_idx` is the plain-attribute view BAC reads (R14).  It is
-            # published AFTER the drains so it reflects this pass's register
-            # effects, i.e. a row allocated this tick is already the anchor
-            # (§1.3 "correct by construction").
+            # --- ruling 6: the cycle-driven forward-progress check ----------
+            # LAST, after every drain, so a squash or a release that landed in
+            # this same pass is already reflected in the state it reads.
+            for tid in range(s.cfg_num_threads):
+                _check_forward_progress(tid)
+
+            # `cur_bb_idx` is the plain-attribute view of the newest allocated
+            # row.  It is published AFTER the drains so it reflects this pass's
+            # register effects.  NOTE (2026-09-25): it is NOT the squash anchor
+            # — see the design-decision note at the top of this file.
             s.cur_bb_idx = s._next_cur_bb_idx[0]
 
         s.up_process = up_process
@@ -1931,9 +2326,11 @@ class BPredUnitV2CL(Component):
         # property needs a synthetic violating sequence to be pinned at all.
         s.check_ib = _check_ib
         # §3.5's install gating and the `btb_update_req` payload builder,
-        # exposed so the policy can be pinned directly (the per-class /
-        # counter rule is a decision, not an emergent DUT property).
+        # exposed so the policy can be pinned directly (the class rule and the
+        # condition-5b residency filter are decisions, not emergent DUT
+        # properties).
         s.btb_install_allowed = _btb_install_allowed
+        s.btb_resident = _btb_resident
         s.make_btb_update_req = _make_btb_update_req
         # §3.4-2's pure derivations, exposed so the spec's formulas can be
         # pinned directly (arithmetic, not the DUT's own helper).
@@ -1991,6 +2388,16 @@ class BPredUnitV2CL(Component):
                 s._next_sq_flush_checked = [0] * cfg_num_threads
                 s._next_sq_orphan_pending = [0] * cfg_num_threads
                 s._next_assertion_a_violation = 0
+                # R17: mirrored exactly -- the latch and ruling 6's two
+                # instruments.  `L` resets to INVALID, which is what makes the
+                # commit release path inert until the first commit.
+                s._state_last_commit_bb_idx = [None] * cfg_num_threads
+                s._next_last_commit_bb_idx = [None] * cfg_num_threads
+                s._state_predict_refused = [0] * cfg_num_threads
+                s._next_predict_refused = [0] * cfg_num_threads
+                s._pending_predict_refused = [False] * cfg_num_threads
+                s._state_stall_cycles = [0] * cfg_num_threads
+                s._next_stall_cycles = [0] * cfg_num_threads
                 s._next_alloc_total = 0
                 s._next_rel_commit = 0
                 s._next_rel_squash = 0
@@ -2021,9 +2428,7 @@ class BPredUnitV2CL(Component):
                 s._state_release_accounting_mismatch = (
                     s._next_release_accounting_mismatch
                 )
-                s._state_assertion_a_violation = (
-                    s._next_assertion_a_violation
-                )
+                s._state_assertion_a_violation = s._next_assertion_a_violation
                 for tid in range(cfg_num_threads):
                     s._state_sq_pair_bits[tid] = s._next_sq_pair_bits[tid]
                     s._state_sq_pair_anchor[tid] = s._next_sq_pair_anchor[tid]
@@ -2037,6 +2442,13 @@ class BPredUnitV2CL(Component):
                     s._state_sq_orphan_pending[tid] = (
                         s._next_sq_orphan_pending[tid]
                     )
+                    s._state_last_commit_bb_idx[tid] = (
+                        s._next_last_commit_bb_idx[tid]
+                    )
+                    s._state_predict_refused[tid] = s._next_predict_refused[
+                        tid
+                    ]
+                    s._state_stall_cycles[tid] = s._next_stall_cycles[tid]
 
         s.up_commit = up_commit
 
@@ -2047,11 +2459,12 @@ class BPredUnitV2CL(Component):
     # ==================================================================
 
     def cur_bb_idx_value(s):
-        """The R14 squash anchor as a callable (the construct attribute of the
-        same name is the plain-attribute view BAC reads; see `up_process`).
+        """The newest allocated row as a callable (the construct attribute of
+        the same name is the plain-attribute view; see `up_process`).
 
-        Reading the LIVE shadow means a row allocated this tick is already the
-        anchor — §1.3's "correct by construction".
+        NOT a squash anchor (2026-09-25): the anchor is the row of the
+        instruction that caused the squash.  Reading the LIVE shadow only means
+        this reflects the newest allocation.
         """
         return s._next_cur_bb_idx[0]
 
@@ -2071,6 +2484,44 @@ class BPredUnitV2CL(Component):
     # ==================================================================
     # §6 / §1.5 I4 leak assert (REVIVED 2026-09-22, F-71)
     # ==================================================================
+
+    def attach_forward_progress_views(s, rob, bac):
+        """Ruling 6 (plan-set 2026-09-24 §P2, grill 2026-09-25) — attach the
+        two control-side READ views the forward-progress detector needs.
+
+        Same shape and same justification as `attach_sq_pair_ftq`: the detector
+        is a pure function of SETTLED state, so it reads the ROB's and BAC's
+        committed `_state_*` one tick late and NEVER writes through the handle.
+        The alternative — routing a "ROB is empty" flag down the backward
+        control bus — is a new interface field (a spec change); this is a
+        composition-time wire-up in the one component that owns both children
+        (`O3CoreCL`).  Unattached (standalone block tests) => the detector is
+        silent.
+        """
+        s._fp_views = (rob, bac)  # cl_check: allow=R_VAR,R14 attached children
+
+    def last_commit_bb_idx(s, tid=0):
+        """The retained commit-release latch `L` (§3.3, 2026-09-25 ruling 2).
+
+        `None` means "no commit yet" and makes the whole commit release path
+        inert; otherwise it is the `bb_idx` of the last commit that carried a
+        valid one, and the catch-up walk frees head rows until the hist head
+        agrees with it.
+
+        Reads the LIVE shadow, exactly as `cur_bb_idx_value()` and the SM's own
+        `head()` do: a commit that armed the latch this pass has already decided
+        where the walk stops, and an accessor that lagged a cycle would report
+        the walk as inert on the very cycle that armed it.
+        """
+        return s._next_last_commit_bb_idx[tid]
+
+    def stall_cycles(s, tid=0):
+        """Ruling 6's counter: consecutive cycles of the four-conjunct stall.
+
+        Reported through `get_perf()` so the exported value and the asserted
+        expression are the same thing (the I4 rule).
+        """
+        return s._state_stall_cycles[tid]
 
     def release_accounting_residual(s, tid=0):
         """§6 I4 residual, on SETTLED state: `alloc_total - rel_commit -
@@ -2311,6 +2762,22 @@ class BPredUnitV2CL(Component):
             # §3.3 assertion A (plan Fix 4, RE-SPECIFIED per F-57):
             # should-never-fire; a non-zero value FAILS the run.
             "assertion_a_violation": s._state_assertion_a_violation,
+            # §3.3 commit-release latch `L` (2026-09-25 ruling 2): the retained
+            # target of the catch-up walk.  `None` = inert.
+            "last_commit_bb_idx": (
+                -1
+                if s._state_last_commit_bb_idx[0] is None
+                else int(s._state_last_commit_bb_idx[0])
+            ),
+            # Ruling 6's instruments: the refusal pulse's cumulative count is
+            # not a quantity of interest, but the STALL LENGTH is -- it is what
+            # the budget is compared against, and reporting it is how the
+            # margin over the passing workloads is measured.
+            "predict_refused": sum(s._state_predict_refused),
+            "stall_cycles": (
+                max(s._state_stall_cycles) if s._state_stall_cycles else 0
+            ),
+            "hist_depth": s._cfg_hist_depth,
             # F-72.1 squash-orphan detector: evaluated after EVERY squash
             # (paired FTQ-flush vs hist-truncation), permanence-pruned; the
             # exported value IS the asserted expression (I4 rule).

@@ -88,15 +88,21 @@ class ViolationSink(Component):
     """
 
     def construct(s):
-        s.pending_violation = None  # (tid, load_seq, load_pc) or None
+        s.pending_violation = None  # (tid, load_seq, load_pc, load_rob_idx)
 
-        def _capture(tid, load_seq, load_pc):
+        def _capture(tid, load_seq, load_pc, load_rob_idx):
             # Single-slot pulse: mirrors LQCoreCL's pending_violation_commit
             # semantics (a second fire in the same cycle overwrites;
             # up_violation consumes and clears it each cycle). rdy is always
             # True because LQCoreCL fires unconditionally (no rdy guard at the
             # call site).
-            s.pending_violation = (tid, load_seq, load_pc)
+            # 2026-09-25 anchor law: `load_rob_idx` is the violating load's ROB
+            # slot (identity key). Commit resolves it to the load's BB row via
+            # rob_find and latches bc_bb_idx, so BAC's squash/resteer anchors at
+            # the causing instruction instead of falling back to the arena's
+            # newest row (whose strictly-younger set is empty -> the
+            # `rv64ua-p-lrsc` row strand).
+            s.pending_violation = (tid, load_seq, load_pc, load_rob_idx)
 
         # rdy=True is intentional: this is a single-slot last-wins pulse, not a
         # bounded queue. The buffer is consumed every cycle by IEWCL.up_violation
@@ -1022,8 +1028,15 @@ class IEWCL(Component):
         @update_once
         def up_violation():
             if s.violation_sink.pending_violation is not None:
-                tid, load_seq, load_pc = s.violation_sink.pending_violation
-                s.pending_mem_violation = (tid, load_seq, load_pc)
+                tid, load_seq, load_pc, load_rob_idx = (
+                    s.violation_sink.pending_violation
+                )
+                s.pending_mem_violation = (
+                    tid,
+                    load_seq,
+                    load_pc,
+                    load_rob_idx,
+                )
                 s.violation_sink.pending_violation = None  # consume the pulse
                 if os.environ.get("BGE_DEBUG"):
                     print(
@@ -1058,7 +1071,7 @@ class IEWCL(Component):
             # re-execution. Standard squash+refetch is used instead.)
             # ic_mispredict_inst stays empty (not a branch mispredict).
             if s.pending_mem_violation is not None:
-                tid, load_seq, load_pc = s.pending_mem_violation
+                tid, load_seq, load_pc, load_rob_idx = s.pending_mem_violation
                 import os as _os_mv
 
                 if _os_mv.environ.get("DF_TRACE_P175"):
@@ -1070,6 +1083,9 @@ class IEWCL(Component):
                 req = _make_iew_to_commit_req()
                 req.ic_squash[tid] = True
                 req.ic_squash_seqnum[tid] = load_seq
+                # 2026-09-25 anchor law: carry the violating load's ROB slot so
+                # Commit can resolve its BB row (see ic_squash_rob_idx).
+                req.ic_squash_rob_idx[tid] = load_rob_idx
                 req.ic_next_pc[tid] = load_pc
                 req.ic_include_squash_inst[tid] = True
                 # ic_mispredict_inst stays [] (memory violation, not mispredict)

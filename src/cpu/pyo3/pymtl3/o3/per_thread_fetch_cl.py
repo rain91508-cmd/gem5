@@ -275,7 +275,9 @@ class PerThreadFetchCL(Component):
         s._pending_next_icache_buf_vaddr = [0] * s._cfg_num_icache_buf_slots
         s._pending_next_icache_buf_data = [0] * s._cfg_num_icache_buf_slots
         s._pending_next_icache_buf_fault = [0] * s._cfg_num_icache_buf_slots
-        s._pending_next_icache_buf_fault_addr = [0] * s._cfg_num_icache_buf_slots
+        s._pending_next_icache_buf_fault_addr = [
+            0
+        ] * s._cfg_num_icache_buf_slots
         s._pending_next_icache_buf_state = [0] * s._cfg_num_icache_buf_slots
         s._pending_next_icache_buf_next = [
             0
@@ -286,11 +288,15 @@ class PerThreadFetchCL(Component):
         s._pending_next_icache_buf_head = 0  # head index (0 = empty)
         s._pending_next_icache_buf_tail = 0  # tail index (0 = empty)
         s._pending_next_icache_buf_count = 0  # number of entries
-        s._pending_next_icache_free_list_head = 1  # head of free list (0 = empty)
+        s._pending_next_icache_free_list_head = (
+            1  # head of free list (0 = empty)
+        )
         # R_FV12: build chain with explicit literals (avoid list(range()) and
         # const_func helper whose range() bound would violate R_FV02).
         # Inline construct loop is not checked by R_FV02.
-        s._pending_next_icache_free_list_next = [0] * s._cfg_num_icache_buf_slots
+        s._pending_next_icache_free_list_next = [
+            0
+        ] * s._cfg_num_icache_buf_slots
         for _i in range(1, s._cfg_num_icache_entries):
             s._pending_next_icache_free_list_next[_i] = _i + 1
         s._pending_next_next_txn_id = 0  # Global txn_id counter
@@ -493,15 +499,27 @@ class PerThreadFetchCL(Component):
                 # Reset I-cache linked buffer. R17: reset value must exactly
                 # match construct initializer (whole-array assignment).
                 # R_FV12: [val] * cfg_N is a valid const initializer.
-                s._pending_next_icache_buf_vaddr = [0] * s._cfg_num_icache_buf_slots
-                s._pending_next_icache_buf_data = [0] * s._cfg_num_icache_buf_slots
-                s._pending_next_icache_buf_fault = [0] * s._cfg_num_icache_buf_slots
+                s._pending_next_icache_buf_vaddr = [
+                    0
+                ] * s._cfg_num_icache_buf_slots
+                s._pending_next_icache_buf_data = [
+                    0
+                ] * s._cfg_num_icache_buf_slots
+                s._pending_next_icache_buf_fault = [
+                    0
+                ] * s._cfg_num_icache_buf_slots
                 s._pending_next_icache_buf_fault_addr = [
                     0
                 ] * s._cfg_num_icache_buf_slots
-                s._pending_next_icache_buf_state = [0] * s._cfg_num_icache_buf_slots
-                s._pending_next_icache_buf_next = [0] * s._cfg_num_icache_buf_slots
-                s._pending_next_icache_buf_txn_id = [0] * s._cfg_num_icache_buf_slots
+                s._pending_next_icache_buf_state = [
+                    0
+                ] * s._cfg_num_icache_buf_slots
+                s._pending_next_icache_buf_next = [
+                    0
+                ] * s._cfg_num_icache_buf_slots
+                s._pending_next_icache_buf_txn_id = [
+                    0
+                ] * s._cfg_num_icache_buf_slots
                 s._pending_next_icache_buf_head = 0
                 s._pending_next_icache_buf_tail = 0
                 s._pending_next_icache_buf_count = 0
@@ -595,19 +613,33 @@ class PerThreadFetchCL(Component):
                 # re-seed _next_* = copy(_state_*) immediately after this
                 # commit was a redundant round-trip (_state_* had just been
                 # set from _pending_next_*), removed in the fv-strict rename.
-                s._state_icache_buf_vaddr = list(s._pending_next_icache_buf_vaddr)
-                s._state_icache_buf_data = list(s._pending_next_icache_buf_data)
-                s._state_icache_buf_fault = list(s._pending_next_icache_buf_fault)
+                s._state_icache_buf_vaddr = list(
+                    s._pending_next_icache_buf_vaddr
+                )
+                s._state_icache_buf_data = list(
+                    s._pending_next_icache_buf_data
+                )
+                s._state_icache_buf_fault = list(
+                    s._pending_next_icache_buf_fault
+                )
                 s._state_icache_buf_fault_addr = list(
                     s._pending_next_icache_buf_fault_addr
                 )
-                s._state_icache_buf_state = list(s._pending_next_icache_buf_state)
-                s._state_icache_buf_next = list(s._pending_next_icache_buf_next)
-                s._state_icache_buf_txn_id = list(s._pending_next_icache_buf_txn_id)
+                s._state_icache_buf_state = list(
+                    s._pending_next_icache_buf_state
+                )
+                s._state_icache_buf_next = list(
+                    s._pending_next_icache_buf_next
+                )
+                s._state_icache_buf_txn_id = list(
+                    s._pending_next_icache_buf_txn_id
+                )
                 s._state_icache_buf_head = s._pending_next_icache_buf_head
                 s._state_icache_buf_tail = s._pending_next_icache_buf_tail
                 s._state_icache_buf_count = s._pending_next_icache_buf_count
-                s._state_icache_free_list_head = s._pending_next_icache_free_list_head
+                s._state_icache_free_list_head = (
+                    s._pending_next_icache_free_list_head
+                )
                 s._state_icache_free_list_next = list(
                     s._pending_next_icache_free_list_next
                 )
@@ -743,6 +775,7 @@ class PerThreadFetchCL(Component):
             pt_icache_req_txn_id=0,
             pt_bac_resteer_req_valid=False,
             pt_bac_resteer_req_pc=0,
+            pt_bac_resteer_req_bb_idx=None,
             pt_ftq_pop_req=False,
             pt_ftq_clear_head_history=False,
             pt_ftq_peek_advance=False,
@@ -1142,18 +1175,21 @@ class PerThreadFetchCL(Component):
         if tick_req.pt_ftq_head_valid:
             # Lower-bound check: PC must be within FTQ entry range
             if s._pending_pc < tick_req.pt_ftq_start_pc:
-                # PC is below FTQ range -- the FTQ head doesn't cover the
-                # current PC.  This happens when a squash redirect sets the
-                # PC to a value that the FTQ doesn't cover (e.g., after a
-                # trap squash recovery, the FTQ has stale entries from a
-                # different bacPC).  Request a BAC resteer to the current
-                # PC so BAC regenerates the FTQ from the correct address.
-                # The stale FTQ head is popped and BAC is redirected.
-                s._pending_resp.pt_bac_resteer_req_valid = True
-                s._pending_resp.pt_bac_resteer_req_pc = s._pending_pc
-                s._pending_resp.pt_ftq_pop_req = True
-                s._pending_resp.pt_ftq_clear_head_history = True
-                # ADR0018: the peek is advanced by the I-cache prefetch, not pop.
+                # The PC was redirected BACKWARDS into a region whose FT has
+                # already been popped, and the squash that did it is still
+                # in flight: BAC is Squashing, so no replacement FT exists
+                # yet.  Wait one cycle for the flush + regeneration to become
+                # visible.
+                #
+                # This arm used to pop the head AND ask BAC for a resteer to
+                # `_pending_pc`.  The resteer was a DUPLICATE — the same
+                # corrective that moved fetch's PC had already reached BAC
+                # (measured on rv64ui-p-add: BPU squash at cycle 2346 with
+                # anchor=2/pc=0x80000034/tgt=0x80000038, this arm firing at
+                # 2347) — and it had no causing instruction to name, which
+                # the absolute anchor law (BAC v2 §1.4) forbids.  The pop was
+                # wrong too: it discarded the younger FT that BAC is about to
+                # build on.
                 s._pending_status = FetchStatus.FtqWait
                 return
             # Upper-bound check: PC has exceeded FTQ entry
@@ -1424,12 +1460,17 @@ class PerThreadFetchCL(Component):
             # exit-scoped), so gating on pred_taken + !is_branch is exactly
             # that trigger and stays correct for interior members, which
             # never inherit the FT-level prediction.
-            if (
-                inst.fd_inst_pred_taken
-                and not inst.fd_inst_is_branch
-            ):
+            if inst.fd_inst_pred_taken and not inst.fd_inst_is_branch:
                 s._pending_resp.pt_bac_resteer_req_valid = True
                 s._pending_resp.pt_bac_resteer_req_pc = next_pc
+                # 2026-09-25 anchor law: this resteer HAS a causing
+                # instruction — the FT's exit, which carried a bogus
+                # taken prediction — so it names that instruction's row.
+                # `bb_idx` identifies the FT/BB, not a branch, so a
+                # non-control exit still owns a row (delta §2.1 keeps the
+                # prediction exit-scoped and §1.2 stamps every FT with the
+                # index the BPU returned).
+                s._pending_resp.pt_bac_resteer_req_bb_idx = inst.fd_inst_bb_idx
                 s._pending_resp.pt_ftq_pop_req = True
                 s._pending_resp.pt_ftq_clear_head_history = True
                 s._pending_status = FetchStatus.FtqWait
@@ -1630,7 +1671,9 @@ class PerThreadFetchCL(Component):
             # tail 0x5000), NOT the fetch PC — the trap handler must map THE
             # page containing this line.  Fall back to _pending_pc only when
             # the entry has no vaddr (defensive).
-            _fault_addr = s._pending_next_icache_buf_vaddr[idx] or s._pending_pc
+            _fault_addr = (
+                s._pending_next_icache_buf_vaddr[idx] or s._pending_pc
+            )
 
         if resp_fault != 0:
             # ADR0018 (line-attributed fetch fault): the fault belongs to the
@@ -1928,6 +1971,21 @@ class PerThreadFetchCL(Component):
         is_exit = (ftq_end_pc != 0) and (pc + inst_size >= ftq_end_pc)
         pred_taken = ftq_predicted_taken and is_exit
 
+        # PREDICTION-RECORD LAW (plan-set 2026-09-24 §"RESOLVED (2026-09-25
+        # grill) — P4 v-mode ghost record", ruling 3): `pred_taken` and
+        # `pred_pc` are ONE pair — the pair that steered fetch — and are
+        # written together.  A FTQ entry that says "taken" while carrying no
+        # target used to be substituted into `{pred_taken=True,
+        # pred_pc=pc+size}` here, which is a state fetch never acted on (the
+        # fetch-side resteer is already gated on `ftq_pred_target != 0`) and
+        # which Decode Case 2 could only resolve by resteering to the
+        # statically-decoded target — the `-v-` ghost's architectural resteer
+        # to the test's `fail:` label.  Such a prediction is now demoted to
+        # the sequential prediction it actually was, so the DynInst carries a
+        # pair the resolver can be compared against.
+        if pred_taken and ftq_pred_target == 0:
+            pred_taken = False
+
         # MARK ① (the per-instruction block-end bit) is DELETED
         # 2026-09-22 with the block-end chain (plan-set remove-v1 step 3,
         # Fix 6).  The mark was `is_exit ∧ ftq_is_branch` and existed for
@@ -1940,10 +1998,18 @@ class PerThreadFetchCL(Component):
         # only the mark computation and its propagation are gone.
 
         # fd_inst_pred_pc = predicted next PC (Decode Block Spec §1.3).
-        # For the EXIT branch, use the BPU predicted target from the
-        # FTQ entry (branch target if predicted taken, PC+4 if not-taken).
-        # For non-exit / non-branch instructions, use PC+4 (sequential).
-        if is_exit and is_branch and ftq_pred_target != 0:
+        # The prediction is the PAIR that steered fetch, so it is written as a
+        # pair: a predicted-taken exit branch carries the BPU target, anything
+        # else carries the sequential fall-through.
+        #
+        # The old `if ftq_pred_target != 0 else pc+4` substitution is REMOVED
+        # (plan-set 2026-09-24 §"RESOLVED (2026-09-25 grill)" ruling 3): it
+        # kept `pred_taken=True` while inventing `pred_pc = pc+size`, i.e. it
+        # manufactured a taken prediction with a fall-through target.  A
+        # target-less "taken" FT is demoted to the not-taken prediction here
+        # as well as at the producer (`bpred_unit_v2_cl.predict_ft` step 4), so
+        # no DynInst can ever leave fetch carrying the contradiction.
+        if pred_taken:
             pred_pc = ftq_pred_target
         else:
             pred_pc = next_pc
@@ -2198,7 +2264,9 @@ class PerThreadFetchCL(Component):
             return 0  # No free entries
 
         idx = s._pending_next_icache_free_list_head
-        s._pending_next_icache_free_list_head = s._pending_next_icache_free_list_next[idx]
+        s._pending_next_icache_free_list_head = (
+            s._pending_next_icache_free_list_next[idx]
+        )
 
         # Initialize entry
         s._pending_next_icache_buf_state[idx] = _ICacheBufState.Allocated
@@ -2221,7 +2289,9 @@ class PerThreadFetchCL(Component):
             s._pending_next_icache_buf_head = idx
             s._pending_next_icache_buf_tail = idx
         else:
-            s._pending_next_icache_buf_next[s._pending_next_icache_buf_tail] = idx
+            s._pending_next_icache_buf_next[
+                s._pending_next_icache_buf_tail
+            ] = idx
             s._pending_next_icache_buf_tail = idx
         s._pending_next_icache_buf_count += 1
 
@@ -2262,7 +2332,10 @@ class PerThreadFetchCL(Component):
         head_idx = s._pending_next_icache_buf_head
         if head_idx == 0:
             return
-        if s._pending_next_icache_buf_state[head_idx] != _ICacheBufState.DataValid:
+        if (
+            s._pending_next_icache_buf_state[head_idx]
+            != _ICacheBufState.DataValid
+        ):
             return
 
         # Write to shadow fetch buffer (next-state only).  The DataValid
@@ -2276,7 +2349,9 @@ class PerThreadFetchCL(Component):
         s._pending_fetch_buf_pc[shadow] = s._cache_line_alignPC(
             s._pending_next_icache_buf_vaddr[head_idx]
         )
-        s._pending_fetch_buf_fault[shadow] = s._pending_next_icache_buf_fault[head_idx]
+        s._pending_fetch_buf_fault[shadow] = s._pending_next_icache_buf_fault[
+            head_idx
+        ]
         s._pending_fetch_buf_fault_addr[shadow] = (
             s._pending_next_icache_buf_fault_addr[head_idx]
         )
@@ -2300,7 +2375,9 @@ class PerThreadFetchCL(Component):
         """
         s._pending_next_icache_buf_state[idx] = _ICacheBufState.Free
         s._pending_next_icache_buf_next[idx] = 0
-        s._pending_next_icache_free_list_next[idx] = s._pending_next_icache_free_list_head
+        s._pending_next_icache_free_list_next[idx] = (
+            s._pending_next_icache_free_list_head
+        )
         s._pending_next_icache_free_list_head = idx
 
     def _icache_buf_squash(s):
@@ -2330,12 +2407,17 @@ class PerThreadFetchCL(Component):
             if idx == 0:
                 break
             next_idx = s._pending_next_icache_buf_next[idx]
-            if s._pending_next_icache_buf_state[idx] == _ICacheBufState.DataValid:
+            if (
+                s._pending_next_icache_buf_state[idx]
+                == _ICacheBufState.DataValid
+            ):
                 # Response already consumed; free now (no pending drain).
                 s._icache_free_entry(idx)
             else:
                 # Allocated (response pending) -> Discarded (drain set).
-                s._pending_next_icache_buf_state[idx] = _ICacheBufState.Discarded
+                s._pending_next_icache_buf_state[idx] = (
+                    _ICacheBufState.Discarded
+                )
             idx = next_idx
 
         # Reset per-thread tracking: new allocations start a FRESH chain.
@@ -2359,7 +2441,8 @@ class PerThreadFetchCL(Component):
         """
         for idx in range(1, s._cfg_num_icache_entries + 1):
             if (
-                s._pending_next_icache_buf_state[idx] == _ICacheBufState.Allocated
+                s._pending_next_icache_buf_state[idx]
+                == _ICacheBufState.Allocated
                 and s._pending_next_icache_buf_vaddr[idx] == vaddr
             ):
                 return True

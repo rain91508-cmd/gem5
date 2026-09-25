@@ -43,7 +43,9 @@ class BPUSquashReq:
 
     bpu_squash_valid: bool = False  # squash valid
     bpu_squash_type: int = 0  # 0=simple/bulk, 1=corrective (type=2 deleted)
-    bpu_squash_bb_idx: int = 0  # For type=0: oldest FTQ anchor. For type=1: mispredicted branch bb_idx
+    bpu_squash_bb_idx: int = (
+        0  # For type=0: oldest FTQ anchor. For type=1: mispredicted branch bb_idx
+    )
     bpu_squash_tid: int = 0  # thread ID
     bpu_squash_pc: int = (
         0  # Mispredicted branch PC (corrective) or squash redirect PC (simple)
@@ -61,6 +63,12 @@ class BPUSquashReq:
     bpu_squash_is_call: bool = False  # Is call instruction
     bpu_squash_is_uncond: bool = False  # Is unconditional branch
     bpu_squash_inst_size: int = 1  # 1=32-bit (4 bytes), 0=16-bit (2 bytes)
+    # NOTE (plan-set 2026-09-24 §"RESOLVED (2026-09-25 grill)" ruling 4): the
+    # former `bpu_squash_btb_miss` field is DELETED.  It was plumbed for the
+    # withdrawn "corrective BTB update policy" promote gate (GRILL CONSENSUS
+    # item 2), which the 2026-09-25 grill superseded; the field had no producer
+    # (no predict-time BTB-residency source reaches either squash origin) and
+    # no consumer, so it was a dead bit on the squash contract.
 
     def to_dict(self) -> Dict[str, Any]:
         return {

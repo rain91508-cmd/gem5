@@ -248,18 +248,9 @@ class BACV2(Component):
         s.ftq_insert = CallerIfcCL(Type=None)
         s.ftq_squash = CallerIfcCL(Type=None)
         s.ftq_reset_state = CallerIfcCL(Type=None)
-        s.ftq_invalidate = CallerIfcCL(Type=None)
         s.ftq_read_head = CallerIfcCL(Type=None)
         s.ftq_is_full = CallerIfcCL(Type=None)
         s.ftq_is_ready = CallerIfcCL(Type=None)
-        # Oldest queued FTQ row (head entry's bb_idx) — the type-0 resteer's
-        # squash anchor (user ruling 2026-09-23 / F-73): the row hist_squash_to
-        # must anchor at is the oldest row this squash's thread-wide ftq_squash
-        # discards, so {strictly-younger} == {flushed} − {anchor}.  Read from
-        # the FTQ's get_oldest (SM-committed head — the same source the FTQ's
-        # flush recorder walks).  BPU.cur_bb_idx is the LIST TAIL and frees
-        # nothing (BAC §1.4 / BPU §1.4 R14 flagged DEFECTIVE — report).
-        s.ftq_oldest_bb_idx = CallerIfcCL(Type=None)
         # Type-0 decode anchor rung 2 (user ruling 2026-09-23, PART 2):
         # the bb_idx of the FTQ entry covering the resteer branch's PC.
         s.ftq_bb_idx_covering = CallerIfcCL(Type=None)
@@ -273,18 +264,16 @@ class BACV2(Component):
         s.ftq_insert //= s.ftq.bac_to_ftq
         s.ftq_squash //= s.ftq.squash
         s.ftq_reset_state //= s.ftq.reset_state
-        s.ftq_invalidate //= s.ftq.invalidate_ifc
         s.ftq_read_head //= s.ftq.read_head
         s.ftq_is_full //= s.ftq.is_full
         s.ftq_is_ready //= s.ftq.is_ready
-        s.ftq_oldest_bb_idx //= s.ftq.get_oldest_bpu_anchor
         s.ftq_bb_idx_covering //= s.ftq.bb_idx_covering_pc
 
-    # ===================================================================
-    # Layer 1 — CalleeIfcCL methods.  DEFINED INSIDE construct() (v1's
-    # layout, and the checker's R34 CL discipline) and writing `pending_*`
-    # ONLY (R19/R_FV05).
-    # =======================================================================
+        # ===================================================================
+        # Layer 1 — CalleeIfcCL methods.  DEFINED INSIDE construct() (v1's
+        # layout, and the checker's R34 CL discipline) and writing `pending_*`
+        # ONLY (R19/R_FV05).
+        # =======================================================================
 
         # -- local response constructors (R32: no external calls in methods)
         def _make_resteer_resp(ack=False):
@@ -343,7 +332,8 @@ class BACV2(Component):
             method=_receive_tick_req, rdy=_tick_req_rdy, Type=None
         )
         s.bac_resteer_from_fetch = CalleeIfcCL(
-            method=bac_resteer, rdy=_resteer_slot_rdy,
+            method=bac_resteer,
+            rdy=_resteer_slot_rdy,
             Type=BACToFetchResteerResp,
         )
         s.deactivate_thread_ifc = CalleeIfcCL(
@@ -352,10 +342,11 @@ class BACV2(Component):
 
         def _issue_squash(tid, anchor, squash_type, payload=None):
             """Issue one `squash_req`; False (and NO state change) when `rdy()`
-            is False, so the caller retries next cycle instead of dropping it."""
+            is False, so the caller retries next cycle instead of dropping it.
+            """
             if not s.squash_req.rdy():
                 return False
-            issued_tick[tid] = True   # this tid's one squash for this cycle
+            issued_tick[tid] = True  # this tid's one squash for this cycle
             if payload is None:
                 s.squash_req(
                     BPUSquashReq(
@@ -368,6 +359,39 @@ class BACV2(Component):
             else:
                 s.squash_req(payload)
             return True
+
+        def _anchor_or_fail(tid, bb_idx, origin):
+            """2026-09-25 anchor law: a squash/resteer anchors at the row of
+            the instruction that CAUSED it, and BAC is the validator.
+
+            `None`/negative means the producer never latched the causing
+            instruction's row; unreachability means it latched a row that is
+            already gone.  Neither may be answered with a stand-in: the
+            previous behavior fell back to `BPU.cur_bb_idx` /
+            `ftq_oldest_bb_idx` (that port is since deleted), which name the
+            arena's NEWEST row,
+            and `hist_squash_to` frees rows strictly YOUNGER than the anchor —
+            so a newest-row anchor frees the empty set and every row whose
+            instructions the flush discarded is stranded forever (measured:
+            `younger=0` on every squash in the `rv64ua-p-lrsc` run).  Failing
+            here names the producer that must carry a valid `bb_idx`.
+            """
+            assert bb_idx is not None, (
+                f"BACV2 {origin}: squash/resteer issued with NO bb_idx; the "
+                "originating stage must latch the causing instruction's row"
+            )
+            val = int(bb_idx)
+            assert val >= 0, (
+                f"BACV2 {origin}: squash/resteer bb_idx is the no-anchor "
+                f"sentinel ({val}); the originating stage must latch the "
+                "causing instruction's row"
+            )
+            # cl_check: allow=R26  (child CallerIfcCL; iew_cl.py:659 form)
+            assert s.bpu.hist_is_reachable(tid, val), (
+                f"BACV2 {origin}: squash/resteer bb_idx={val} is not "
+                "reachable from head — the row is already released"
+            )
+            return val
 
         def _type0_anchor(tid, latch):
             """Type-0 squash anchor (user ruling 2026-09-23 / F-73).
@@ -385,21 +409,27 @@ class BACV2(Component):
             (MEASURED: rv64ui-p-{sb,sh,sw} timeouts after the FTQ-oldest
             iteration).
 
-            Fallback: the FTQ head's bb_idx (always live — it has a queued
-            entry; matches the flush recorder's oldest row) when the latch
-            is absent (-1/None) or unreachable (R15 pre-filter — a stale
-            latch must never reach the BPU's assert).
+            Fallback: NONE (2026-09-25 anchor law).  When the latch is absent
+            (-1/None) or unreachable the squash FAILS in `_anchor_or_fail`.
+            The previous fallback returned `ftq_oldest_bb_idx` (that port is
+            since deleted), which names the
+            FTQ's oldest QUEUED entry — but FT entries pop at fetch while hist
+            rows free at commit, so on a wrong-path burst that value is a
+            near-TAIL row, and `hist_squash_to` (strictly younger than anchor)
+            then frees nothing: the measured `rv64ua-p-lrsc` strand.
 
             NEVER `BPU.cur_bb_idx`: the LIST TAIL frees nothing (BAC §3.2
             P1's "else BPU.cur_bb_idx" and BPU §1.4 R14 are FLAGGED
-            DEFECTIVE; spec edit is a separate step).
+            DEFECTIVE; the spec edit landed 2026-09-25).
             """
             if latch is not None:
                 lat = int(latch)
                 # cl_check: allow=R26  (child CallerIfcCL; iew_cl.py:659 form)
                 if lat >= 0 and s.bpu.hist_is_reachable(tid, lat):
                     return lat
-            return s.ftq_oldest_bb_idx(tid)
+            return _anchor_or_fail(
+                tid, latch, "P1 commit-origin type-0 (bc_bb_idx)"
+            )
 
         def _decode_type0_anchor(tid, latch, pc):
             """Type-0 DECODE anchor (user ruling 2026-09-23, PART 2 / BPU
@@ -414,15 +444,17 @@ class BACV2(Component):
                  FT that fetched the branch) when it is a VALID row;
               2. else the FTQ entry covering the branch PC (`pc`) — its
                  `bb_idx`;
-              3. else the FTQ's oldest queued entry's row (the oldest row
-                 the thread-wide `ftq_squash(tid)` discards).
+              2. else the FTQ entry covering the branch PC (`pc`) — its
+                 `bb_idx`; this is still "the FT that contains the branch",
+                 read from the FT rather than from a BAC register.
 
             Validity (Fix 3 convention / R15 pre-filter): `None` means
             ABSENT and is never coerced — `0` is a legal row.  A negative or
-            unreachable latch (or covering row) falls through, so a stale
-            anchor never reaches the BPU's assertion.  Rung 3 is returned
-            verbatim (it names a queued entry, i.e. a live row — same
-            posture as `_type0_anchor`'s fallback).
+            unreachable latch (or covering row) falls through to
+            `_anchor_or_fail`, which FAILS the run (2026-09-25 anchor law).
+            The former rung 3 — the FTQ's oldest queued entry's row — was
+            removed: it names a row near the arena's tail on a wrong-path
+            burst, so the squash it anchored freed nothing.
             """
             if latch is not None:
                 lat = int(latch)
@@ -435,7 +467,9 @@ class BACV2(Component):
                 # cl_check: allow=R26  (child CallerIfcCL; iew_cl.py:659 form)
                 if cov >= 0 and s.bpu.hist_is_reachable(tid, cov):
                     return cov
-            return s.ftq_oldest_bb_idx(tid)
+            return _anchor_or_fail(
+                tid, latch, "P3a decode-origin type-0 (dec_bpu_bb_idx)"
+            )
 
         def _squash_this_cycle(tid):
             """True if this tid's ONE squash for this cycle is already settled.
@@ -483,9 +517,7 @@ class BACV2(Component):
             """Re-issue a squash that was blocked by `rdy() = False`."""
             pending = s._next_pending_squash[tid]
             s._next_pending_squash[tid] = None
-            if not _issue_squash(
-                tid, pending[0], pending[1], pending[2]
-            ):
+            if not _issue_squash(tid, pending[0], pending[1], pending[2]):
                 # Still backpressured: keep it buffered.  Never dropped.
                 s._next_pending_squash[tid] = pending
                 return False
@@ -552,12 +584,16 @@ class BACV2(Component):
             #    and if the port is back-pressured (`rdy()` False) the mark is
             #    retried next cycle, because the committing instruction leaves
             #    the ROB only when it commits, so the mark fires again.
-            # I6 (plan-set 2026-09-22, Fix 3): `None` rides the wire as
-            # `None`.  The guard is already `is not None`, so validity is
-            # respected end-to-end and the BPU's release (BPredUnit §3.3)
-            # can skip instead of freeing whatever row 0 happens to be.
-            # NOT re-defaulted to `ci.doneSeqNum` (bac_cl.py:544's legacy
-            # fallback): a seqnum is not a BB row index.
+            # I6 (plan-set 2026-09-22, Fix 3) called this a VALIDITY guard: a
+            # `None` rode the wire to mean "this commit carries no BB row" and
+            # the BPU's release skipped it.  RE-READ 2026-09-25 (plan-set
+            # §P2 ruling 5): validity is now asserted at the producer
+            # (`commit_cl.py` refuses to emit an unstamped committing head) and
+            # at the consumer (`_do_update` asserts), so what this gate actually
+            # discriminates is COMMIT PRESENCE: `_next_bc_commit_bb_idx` is
+            # re-armed to `None` every cycle that commits nothing, and a cycle
+            # that does commit always carries a real row index.  A commit with
+            # no row can no longer reach `update_req` at all.
             if tick_req.bc_commit_bb_idx[tid] is not None:
                 s.update_req(
                     BPUUpdateReq(
@@ -593,59 +629,81 @@ class BACV2(Component):
                 #    frees nothing — BAC §3.2 P1's "else BPU.cur_bb_idx" is
                 #    FLAGGED DEFECTIVE).
                 anchor = (
-                    tick_req.bc_bb_idx[tid]
+                    _anchor_or_fail(
+                        tid,
+                        tick_req.bc_bb_idx[tid],
+                        "P1 commit-origin corrective (bc_bb_idx)",
+                    )
                     if ci.mispredictInst is not None
                     else _type0_anchor(tid, tick_req.bc_bb_idx[tid])
                 )
                 if _squash_this_cycle(tid):
                     return s._next_bacStatus[tid] != old_status
                 squash_type = (
-                    SQUASH_TYPE_CORRECTIVE if ci.mispredictInst is not None
+                    SQUASH_TYPE_CORRECTIVE
+                    if ci.mispredictInst is not None
                     else SQUASH_TYPE_BULK
                 )
                 payload = BPUSquashReq(
-                        bpu_squash_valid=True,
-                        bpu_squash_type=(
-                            SQUASH_TYPE_CORRECTIVE
-                            if ci.mispredictInst is not None
-                            else SQUASH_TYPE_BULK
-                        ),
-                        bpu_squash_bb_idx=anchor,
-                        bpu_squash_tid=tid,
-                        bpu_squash_pc=(
-                            ci.mispredictInst.bc_misp_inst_pc
-                            if ci.mispredictInst is not None else 0
-                        ),
-                        bpu_squash_target=ci.pc,
-                        bpu_squash_taken=ci.branchTaken,
-                        bpu_squash_branch_type=(
-                            ci.mispredictInst.bc_misp_inst_branch_type
-                            if ci.mispredictInst is not None else 0
-                        ),
-                        bpu_squash_is_uncond=(
-                            ci.mispredictInst.bc_misp_inst_is_uncond
-                            if ci.mispredictInst is not None else False
-                        ),
-                        bpu_squash_is_call=False,
-                        # CONVENTION BOUNDARY (F-45): `bc_misp_inst_size` is a
-                        # RAW BYTE COUNT (the ROB's `inst_size`, kept in bytes
-                        # because Commit uses it for `pc + size` address
-                        # arithmetic at commit_cl.py:2053/:2135).  The
-                        # `bpu_squash_inst_size` field is the 0/1 ENUM (§1.2).
-                        # Convert here, at the one place the byte domain meets
-                        # the enum domain.  Passing 4 through unconverted made
-                        # the BTB record's 1-bit `inst_size` mask to 0 (2 bytes)
-                        # and put a 4-byte branch in the WRONG window slot.
-                        bpu_squash_inst_size=_size_bytes_to_enum(
-                            ci.mispredictInst.bc_misp_inst_size
-                            if ci.mispredictInst is not None else 4
-                        ),
-                    )
+                    bpu_squash_valid=True,
+                    bpu_squash_type=(
+                        SQUASH_TYPE_CORRECTIVE
+                        if ci.mispredictInst is not None
+                        else SQUASH_TYPE_BULK
+                    ),
+                    bpu_squash_bb_idx=anchor,
+                    bpu_squash_tid=tid,
+                    bpu_squash_pc=(
+                        ci.mispredictInst.bc_misp_inst_pc
+                        if ci.mispredictInst is not None
+                        else 0
+                    ),
+                    bpu_squash_target=ci.pc,
+                    bpu_squash_taken=ci.branchTaken,
+                    bpu_squash_branch_type=(
+                        ci.mispredictInst.bc_misp_inst_branch_type
+                        if ci.mispredictInst is not None
+                        else 0
+                    ),
+                    bpu_squash_is_uncond=(
+                        ci.mispredictInst.bc_misp_inst_is_uncond
+                        if ci.mispredictInst is not None
+                        else False
+                    ),
+                    bpu_squash_is_call=False,
+                    # CONVENTION BOUNDARY (F-45): `bc_misp_inst_size` is a
+                    # RAW BYTE COUNT (the ROB's `inst_size`, kept in bytes
+                    # because Commit uses it for `pc + size` address
+                    # arithmetic at commit_cl.py:2053/:2135).  The
+                    # `bpu_squash_inst_size` field is the 0/1 ENUM (§1.2).
+                    # Convert here, at the one place the byte domain meets
+                    # the enum domain.  Passing 4 through unconverted made
+                    # the BTB record's 1-bit `inst_size` mask to 0 (2 bytes)
+                    # and put a 4-byte branch in the WRONG window slot.
+                    bpu_squash_inst_size=_size_bytes_to_enum(
+                        ci.mispredictInst.bc_misp_inst_size
+                        if ci.mispredictInst is not None
+                        else 4
+                    ),
+                    # NOTE (plan-set 2026-09-24 §"RESOLVED (2026-09-25
+                    # grill)" ruling 4): the former `bpu_squash_btb_miss`
+                    # argument is deleted with the field.  This origin had
+                    # no BTB-residency source for it in the first place —
+                    # `BcMispredictInst` carries
+                    # {seqnum,tid,pc,branch_type,is_uncond,size} only, and
+                    # `fd_inst_is_member` (the one signal meaning "BTB
+                    # resident at predict") is dropped at decode by
+                    # `_convert_to_decode_rename` — so the argument was
+                    # never passed here and the field read False.
+                )
                 if not _issue_squash(
                     tid, payload.bpu_squash_bb_idx, squash_type, payload
                 ):
                     _buffer_retry(
-                        tid, payload.bpu_squash_bb_idx, squash_type, payload,
+                        tid,
+                        payload.bpu_squash_bb_idx,
+                        squash_type,
+                        payload,
                         ci.pc,
                     )
                     return s._next_bacStatus[tid] != old_status
@@ -665,7 +723,11 @@ class BACV2(Component):
                 # the FTQ entry covering the branch PC, else FTQ-oldest —
                 # NEVER `BPU.cur_bb_idx` (the list tail frees nothing).
                 anchor = (
-                    tick_req.dec_bpu_bb_idx
+                    _anchor_or_fail(
+                        tid,
+                        tick_req.dec_bpu_bb_idx,
+                        "P3a decode-origin corrective (dec_bpu_bb_idx)",
+                    )
                     if tick_req.dec_bpu_branch_mispredict
                     else _decode_type0_anchor(
                         tid, tick_req.dec_bpu_bb_idx, tick_req.dec_bpu_pc
@@ -674,53 +736,46 @@ class BACV2(Component):
                 if _squash_this_cycle(tid):
                     return s._next_bacStatus[tid] != old_status
                 squash_type = (
-                    SQUASH_TYPE_CORRECTIVE if tick_req.dec_bpu_branch_mispredict
+                    SQUASH_TYPE_CORRECTIVE
+                    if tick_req.dec_bpu_branch_mispredict
                     else SQUASH_TYPE_BULK
                 )
                 payload = BPUSquashReq(
-                        bpu_squash_valid=True,
-                        bpu_squash_type=(
-                            SQUASH_TYPE_CORRECTIVE
-                            if tick_req.dec_bpu_branch_mispredict
-                            else SQUASH_TYPE_BULK
-                        ),
-                        bpu_squash_bb_idx=anchor,
-                        bpu_squash_tid=tid,
-                        bpu_squash_pc=tick_req.dec_bpu_pc,
-                        bpu_squash_target=tick_req.dec_bpu_next_pc,
-                        bpu_squash_taken=tick_req.dec_bpu_branch_taken,
-                        bpu_squash_branch_type=tick_req.dec_bpu_branch_type,
-                        bpu_squash_is_uncond=tick_req.dec_bpu_is_uncond,
-                        bpu_squash_is_call=tick_req.dec_bpu_is_call,
-                        bpu_squash_inst_size=tick_req.dec_bpu_inst_size,
-                    )
+                    bpu_squash_valid=True,
+                    bpu_squash_type=(
+                        SQUASH_TYPE_CORRECTIVE
+                        if tick_req.dec_bpu_branch_mispredict
+                        else SQUASH_TYPE_BULK
+                    ),
+                    bpu_squash_bb_idx=anchor,
+                    bpu_squash_tid=tid,
+                    bpu_squash_pc=tick_req.dec_bpu_pc,
+                    bpu_squash_target=tick_req.dec_bpu_next_pc,
+                    bpu_squash_taken=tick_req.dec_bpu_branch_taken,
+                    bpu_squash_branch_type=tick_req.dec_bpu_branch_type,
+                    bpu_squash_is_uncond=tick_req.dec_bpu_is_uncond,
+                    bpu_squash_is_call=tick_req.dec_bpu_is_call,
+                    bpu_squash_inst_size=tick_req.dec_bpu_inst_size,
+                    # NOTE (plan-set 2026-09-24 §"RESOLVED (2026-09-25
+                    # grill)" ruling 4): the former
+                    # `bpu_squash_btb_miss=tick_req.dec_bpu_btb_miss`
+                    # argument is deleted with the field.  Its promote gate
+                    # was withdrawn by the 2026-09-25 "all ANB" ruling, and
+                    # `dec_bpu_btb_miss` had no live producer in
+                    # `decode_cl.py` (ADR-0047 §6 composes the decode-time
+                    # BTB-miss signal dead), so this plumbed a constant
+                    # False into a constant-no-op consumer.
+                )
                 if not _issue_squash(tid, anchor, squash_type, payload):
                     _buffer_retry(
-                        tid, anchor, squash_type, payload,
+                        tid,
+                        anchor,
+                        squash_type,
+                        payload,
                         tick_req.dec_bpu_next_pc,
                     )
                     return s._next_bacStatus[tid] != old_status
                 _squash(tid, tick_req.dec_bpu_next_pc)
-                return s._next_bacStatus[tid] != old_status
-
-            # -- P5: drain stall -> type-0 squash + FTQ flush -> Idle -----------
-            if tick_req.bc_drain_stall[tid]:
-                # P5 carries no branch and no resume PC (user ruling
-                # 2026-09-23, PART 2): the anchor is the oldest row the
-                # thread-wide `ftq_squash(tid)` discards — the FTQ's oldest
-                # queued entry's row.  NEVER `BPU.cur_bb_idx` (the list TAIL
-                # frees nothing — the old defect this dispatch removes).
-                anchor = s.ftq_oldest_bb_idx(tid)
-                if not _squash_this_cycle(tid):
-                    if not _issue_squash(tid, anchor, SQUASH_TYPE_BULK):
-                        # Oldest-wins merge (never dropped).  `rc_pc=None`: the
-                        # drain leg has no redirect PC, and P5's own Idle below
-                        # is this cycle's status (Idle already suppresses P2).
-                        _buffer_retry(
-                            tid, anchor, SQUASH_TYPE_BULK, None, None
-                        )
-                s.ftq_squash(tid)
-                s._next_bacStatus[tid] = BACStatusV2.Idle
                 return s._next_bacStatus[tid] != old_status
 
             # -- P6: FTQ not ready (and not Idle) -> Idle -----------------------
@@ -795,8 +850,10 @@ class BACV2(Component):
             for i in range(s.cfg_slot_count):
                 if i < win.count:
                     r = win.records[i]
-                    if r is not None and r.valid and (
-                        wbase + MIN_INST_SIZE * r.offset >= start_pc
+                    if (
+                        r is not None
+                        and r.valid
+                        and (wbase + MIN_INST_SIZE * r.offset >= start_pc)
                     ):
                         recs[n] = r
                         n += 1
@@ -808,8 +865,12 @@ class BACV2(Component):
             # --- PREDICT: once per FT, INCLUDING count == 0 (§1.6). ------------
             presp = s.predict_ft(
                 BPUPredictFTReq(
-                    valid=True, tid=tid, start_pc=start_pc, window_base=wbase,
-                    count=n, records=recs,
+                    valid=True,
+                    tid=tid,
+                    start_pc=start_pc,
+                    window_base=wbase,
+                    count=n,
+                    records=recs,
                 )
             )
             if presp is None or not presp.valid:
@@ -824,7 +885,8 @@ class BACV2(Component):
                 # Terminal (any type, predicted taken): exclusive end at the
                 # terminal's own end; `bacPC` jumps to the predicted target.
                 end_pc = (
-                    wbase + MIN_INST_SIZE * recs[term].offset
+                    wbase
+                    + MIN_INST_SIZE * recs[term].offset
                     + _size_bytes(recs[term].inst_size)
                 )
                 next_pc = presp.pred_target
@@ -946,9 +1008,9 @@ class BACV2(Component):
                 # P1 of §3.1: the registered resteer ack is a one-cycle
                 # pulse — asserted exactly for the cycle after the resteer
                 # was consumed (§1.4 "visible N+1").
-                s._next_resteer_ack_output[tid] = (
-                    s._state_next_resteer_ack[tid]
-                )
+                s._next_resteer_ack_output[tid] = s._state_next_resteer_ack[
+                    tid
+                ]
                 s._next_next_resteer_ack[tid] = False
 
                 # P8 of §3.2: Squashing -> Running (auto).  Evaluated BEFORE
@@ -973,22 +1035,29 @@ class BACV2(Component):
                 # consumed in the tick AFTER the auto-transition and
                 # overrides it.
                 #
-                # ANCHOR (user ruling 2026-09-23 — "both should squash
-                # younger hist"; F-73): the oldest FTQ row — the head
-                # entry's bb_idx, i.e. the first row this squash's
-                # thread-wide ftq_squash discards — so hist_squash_to's
-                # strictly-younger set equals {flushed} − {anchor}.  Read
-                # BEFORE the ftq_squash below (same tick: _issue_squash /
-                # _buffer_retry both run the flush after this line), and
-                # the same value is latched into the retry slot so a
-                # back-pressured issue still pairs with the flush that
-                # already happened.  `BPU.cur_bb_idx` (§1.4 — "the anchor
-                # comes from the BPU") is the LIST TAIL and frees nothing:
-                # FLAGGED DEFECTIVE (spec edit is a separate step).
+                # ANCHOR: the resteer carries the row of the instruction that
+                # caused it, stamped by the producer as
+                # `bac_resteer_req_bb_idx`.  BAC never substitutes one:
+                # `BPU.cur_bb_idx` is the list tail and `ftq_oldest_bb_idx`
+                # named a near-tail row — both have an empty strictly-younger
+                # set, which is the mechanism that stranded the lrsc rows.  The
+                # anchor is read BEFORE the ftq_squash below (both
+                # `_issue_squash` and `_buffer_retry` flush after it) and is
+                # latched into the retry slot so a back-pressured issue still
+                # pairs with the flush that already happened.
                 if s._pending_bac_resteer[tid] is not None:
                     req = s._pending_bac_resteer[tid]
                     s._pending_bac_resteer[tid] = None
-                    anchor = s.ftq_oldest_bb_idx(tid)
+                    # 2026-09-25 anchor law, ABSOLUTE (user ruling): a resteer
+                    # with no reachable anchor FAILS here rather than degrading
+                    # into a PC-only repair.  The one producer that had no
+                    # causing instruction to name (Fetch's PC-below-range arm)
+                    # no longer issues a resteer at all — it asserts instead.
+                    anchor = _anchor_or_fail(
+                        tid,
+                        req.bac_resteer_req_bb_idx,
+                        "P0 fetch resteer (bac_resteer_req_bb_idx)",
+                    )
                     if _issue_squash(tid, anchor, SQUASH_TYPE_BULK):
                         _squash(tid, req.bac_resteer_req_pc)
                         s._next_next_resteer_ack[tid] = True
@@ -997,7 +1066,10 @@ class BACV2(Component):
                         # retry slot so it is applied exactly once, when the
                         # squash actually lands.
                         _buffer_retry(
-                            tid, anchor, SQUASH_TYPE_BULK, None,
+                            tid,
+                            anchor,
+                            SQUASH_TYPE_BULK,
+                            None,
                             req.bac_resteer_req_pc,
                         )
                     status_change = True
@@ -1058,9 +1130,9 @@ class BACV2(Component):
                 for tid in range(s._cfg_num_threads):
                     s._state_bacPC[tid] = s._next_bacPC[tid]
                     s._state_bacStatus[tid] = s._next_bacStatus[tid]
-                    s._state_next_resteer_ack[tid] = (
-                        s._next_next_resteer_ack[tid]
-                    )
+                    s._state_next_resteer_ack[tid] = s._next_next_resteer_ack[
+                        tid
+                    ]
                     s._state_resteer_ack_output[tid] = (
                         s._next_resteer_ack_output[tid]
                     )

@@ -124,7 +124,7 @@ Internal Frontend signals for BPU correction on early mispredict. BAC consumes t
 | `dec_bpu_branch_taken` | 1 | Decode → BAC | Actual branch direction |
 | `dec_bpu_bb_idx` | BasicBlockIdxWidth | Decode → BAC | `bb_idx` of decode-squashed branch |
 | `dec_bpu_next_pc` | PCStateWidth | Decode → BAC | Corrected PC from decode mispredict |
-| `dec_bpu_btb_miss` | 1 | Decode → BAC | BTB missed this branch (decode discovered it) |
+| `dec_bpu_btb_miss` | — | — | **DELETED (2026-09-25)** — there is no decode-time BTB-miss signal (v2 delta §3.1: Case 3 is deferred to resolve). The BPU *derives* a direct conditional's BTB residency from its own row instead (BPredUnit v2 §3.5 condition 5b) |
 
 > **Note:** These are internal Frontend signals (not backward bus). Only one thread can squash per cycle. BPU correction uses `bb_idx` directly.
 
@@ -326,7 +326,7 @@ checkEarlyMispredict(inst, tid):
     dec_bpu_branch_taken = inst.readPredTaken || inst.isUncondCtrl
     dec_bpu_bb_idx = inst.bb_idx
     dec_bpu_next_pc = corrected_pc
-    dec_bpu_btb_miss = !inst.btbHit
+    // dec_bpu_btb_miss DELETED (2026-09-25): no decode-time BTB-miss signal.
 
     // Thread state
     decodeStatus[tid] = Squashing

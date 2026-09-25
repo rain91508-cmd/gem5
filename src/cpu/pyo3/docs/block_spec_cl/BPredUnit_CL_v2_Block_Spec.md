@@ -148,33 +148,38 @@ event from double-training.
 | `type` | 1 | `0` = bulk (resteer/trap/drain), `1` = corrective. (v1 type=2 placeholder: **deleted**) |
 | `bb_idx` | BBRowIdxWidth | **The squash's FLUSH POINT — never the live in-flight row.**
   - **type 1 (mispredict):** the mispredicting branch's own row, carried by
-    `bc_commit_bb_idx` (the ROB head's row latched when the squash was set);
-    if that value is absent, negative, or not `is_reachable`, fall back to the
-    FTQ's oldest queued row.
-  - **type 0 (bulk: resteer / trap / drain):** the `bb_idx` of the **FT that
-    contains the branch (or resume PC) the resteer refers to**; if no such FT is
-    queued, the oldest queued entry's row.
-  - **Normative rule:** `{rows strictly younger than bb_idx} == {rows whose FTs
-    this squash flushed} − {bb_idx}` — i.e. the anchor frees exactly the rows
-    `ftq_squash(tid)` discards and the predictor will not refetch. Consistent
-    with §3.4's `anchor row R = Z's stamped row`. |
-> 
+    `bc_commit_bb_idx` (the ROB head's row latched when the squash was set).
+    If that value is absent (`None`), negative, or not `is_reachable`, the
+    squash is a **hard error** raised by BAC's `_anchor_or_fail` — there is no
+    fallback (2026-09-25 anchor law).
+  - **type 0 (bulk: resteer / trap):** the `bb_idx` of the **FT that contains
+    the branch (or resume PC) the resteer refers to**. Absent/unreachable is
+    likewise a hard error. A drain-stall sender supplies no row and that leg no
+    longer exists (§3.2 P5 deleted).
+  - **Normative rule:** PENDING (grill 2026-09-25) — the equation
+    `{rows strictly younger than bb_idx} == {rows whose FTs this squash
+    flushed} − {bb_idx}` is retained verbatim below for the pending ruling;
+    it is known to be unsatisfiable for rows whose FT entries popped before
+    the flush, which is the strand this session chased. |
+>
 > **Normative rule (both types):** `bb_idx` = the row such that
 > ```
 > {rows strictly younger than bb_idx}  ==  {rows whose FTs this squash
 >                                              flushed via ftq_squash(tid)} − {bb_idx}
 > ```
-> 
+>
 > * **type 1 (mispredict)** — the **mispredicting branch's own row**, carried
->   by `bc_bb_idx` (the ROB head's row latched at trap/squashAfter SET);
->   if that latch is absent, negative, or not `is_reachable`, fall back to
->   the FTQ's oldest queued row (R15 pre-filter — a stale latch must never
->   reach the BPU's assertion). Consistent with §3.4's `anchor row R = Z's
->   stamped row`.
-> * **type 0 (bulk: resteer / trap / drain)** — the **FTQ's oldest queued
->   row** (`get_oldest_bpu_anchor`): the oldest row the thread-wide flush
->   discards. The resteer/drain senders cannot supply a row of their own.
-> 
+>   by `bc_bb_idx` (the ROB head's row latched at trap/squashAfter SET); if that
+>   latch is absent, negative, or not `is_reachable` the squash **fails the run**
+>   in BAC's `_anchor_or_fail` — the former "fall back to the FTQ's oldest
+>   queued row" was removed on 2026-09-25: that fallback routinely named the
+>   arena's newest row, and `squash_to` frees only rows strictly younger, so it
+>   released nothing. Consistent with §3.4's `anchor row R = Z's stamped row`.
+> * **type 0 (bulk: resteer / trap)** — the row of the FT that **contains** the
+>   resteered branch or resume PC, supplied by the sender
+>   (`dec_bpu_bb_idx` / `bac_resteer_req_bb_idx` / `bc_bb_idx`). Senders **can**
+>   and must supply a row of their own; the drain leg is deleted.
+>
 > **The anchor's own row survives by design** (§3.4: R's BB is the
 > mispredicting one); it is excluded from the flush set above. |
 | `pc, target, taken` | Addr, Addr, 1 | Corrective payload (type 1) / redirect pc (type 0 informational) |
@@ -502,22 +507,37 @@ branch resolves once and commits once, and the mode makes the two arms mutually
 exclusive, so every occurrence gets exactly one counter update. A double update
 requires *both* arms to fire, which the gate above forbids.
 
-**Release rule.** A commit whose `bb_idx` **disagrees with the hist head**
-releases the head row:
+**Release rule (2026-09-25: catch-up, retained target).** A commit carrying a
+valid `bb_idx` sets the per-tid latch `L := bb_idx` and then releases head rows
+**while `head != L`**, stopping at `L` because that row is the one still under
+commit:
 
 ```
-if row_valid and ev.bb_idx != hist.head(tid):
-    release the head row + the ckpts it points to     # I4, exactly once
+if L is None: L := ev.bb_idx            # first commit arms the path
+else: L := ev.bb_idx
+while head is live and head != L and budget:
+    release the head row + the ckpts it points to   # I4, exactly once
+# resumes from the retained L on later cycles
 ```
 
 Rationale: a row's commits all carry its own `bb_idx` (**assertion A**), so a
 commit naming a *newer* row proves every older row — the head included — is
-complete.
+complete. The older one-step form of this rule is retained here only as history:
 
-- **One head row per commit.** The head advances one per releasing event.
+- ~~**One head row per commit.** The head advances one per releasing event.~~
+  **SUPERSEDED 2026-09-25.** A single release per event fell behind the
+  allocation rate (measured 113 allocs vs 67+14 releases) and pinned the arena.
+- **One head row per releasing EVENT is now a per-cycle BUDGET**, not a total:
+  bounded by `max_releases_per_cycle` and resumed from the retained `L`.
+- `L` is inert until the first commit, and belongs to the commit path ONLY —
+  the squash path never reads or writes it.
+- **Validity:** a live `L` must be reachable from the head (assertion); slots
+  are recycled, so reachability of a stale index is not a validity test.
 - **No end-of-BB discriminator participates.** The release is keyed solely on
   the disagreement above: no bit on the ROB entry, no mark on the
-  commit-to-BAC interface, and no field on this request takes part.
+  commit-to-BAC interface, and no field on this request takes part. **This
+  clause stands** and is now load-bearing: it presumes every commit carries a
+  valid `bb_idx`.
 
 - **Assertion A is ENFORCED, not assumed** (should-never-fire): every commit
   for a row carries that row's own `bb_idx` — a violation means the rule can
@@ -643,7 +663,8 @@ The complete rule, in evaluation order:
 | 2 | `cfg_update_btb_at_squash` is true (composed default) | the **corrective** path installs; the commit/walk path does **not** (`_do_update` installs nothing — a second path would double-train and re-claim a pool slot per commit) |
 | 3 | `is_uncond` or `is_call` | install |
 | 4 | `br_type ∈ {Return, CallIndirect, IndirectCond, IndirectUncond, DirectUncond}` | install |
-| 5 | otherwise a **direct conditional** | install — on its first actually-taken resolve |
+| 5 | otherwise a **direct conditional** | install — on its first actually-taken resolve, **subject to the residency filter below** |
+| 5b | *within condition 5 only*: the branch was **already BTB-resident** in its own predict-time FT | install **suppressed** — see "DirectCond residency filter" |
 | 6 | the BTB install port is **free this cycle** | else the install is **abandoned** (no retry, no buffer — see the note) |
 
 Conditions 3–4 exist because those classes are taken by definition, so a
@@ -674,6 +695,63 @@ the double install is the retry mechanism observed working, not a drop.
 "the branch keeps mispredicting until a free cycle arrives", which is exactly the
 behaviour a not-yet-admitted branch already has. There is no unbounded loss and
 no separate retry buffer is required.
+
+**DirectCond residency filter on install *emission* (ruled 2026-09-25).** Applies
+to **condition 5 only**. A direct conditional whose branch was already a
+**BTB-resident member of its own predict-time FT** emits **no** install request;
+every other class is in the ending FT by construction and always installs. The
+motive is port pressure: `btb_update_req` has few write ports, and a filter at
+the *source* is cheaper than coalescing at the sink.
+
+**Residency is DERIVED, never signalled** — the same law as FT membership
+(§1.3 F-3). At the corrective, against the anchor row `R`, in this order:
+
+```
+window = pc - (pc % cfg_ft_size)
+window != R.ft_wbase                ->  not in the ending FT -> was a BTB miss -> INSTALL
+((R.ft_bitmap >> ((pc - R.ft_wbase) >> 1)) & 1) == 0  ->  miss                  -> INSTALL
+                                          otherwise  ->  resident                 -> SUPPRESS
+```
+
+The window test comes **first** and is not optional: the membership helper
+`_member_ft_off` clamps an out-of-window PC to offset 0, so reusing it would read
+*a different branch's* bit 0 as a false "resident". Residency must therefore be
+its own primitive with the explicit window compare.
+
+**Two consequences, both accepted by ruling (not oversights):**
+
+- **(a) Eviction is self-healing.** A record lost to a way re-tag no longer
+  answers the next lookup, so the prediction misses, the test above returns
+  *miss*, and the install is re-attempted. Cost is latency only.
+- **(b) A resident record holding a WRONG target is never repaired by an
+  install.** This is the real hazard and it is **not** self-healing: a branch
+  predicted taken *was* its FT's terminal, and the terminal's offset is in
+  `ft_bitmap` by construction (§3.1 step 6 writes a bit for every record) — so
+  **every** case that would need a target repair is "resident" and is therefore
+  suppressed. Decode Case 2 still fires (it compares the record's target against
+  the decode-computed target and resteers fetch to the true one), so control flow
+  stays architecturally correct; what is lost is the record fix, leaving a
+  DirectCond that mispredicts once per iteration until its window is evicted.
+  A predicted-target conjunct was considered and rejected: the row never stores
+  `pred_target` (it is emitted to the FTQ only, §3.1 step 7), and carrying it on
+  the request would admit the dangerous case (a taken terminal with a wrong
+  target *is* `pred != actual`) while still installing the merely redundant one
+  (an interior member predicted not-taken and resolved taken carries
+  `pred_target == fallthrough`). It suppresses nothing that matters and repairs
+  nothing that must be repaired.
+  Grounds for accepting the exposure: after §3.6's in-place slot reuse and the
+  way-exclusivity destroy-on-re-tag rule (both 2026-09-25), a resident record's
+  target is correct by construction, so case (b) should be unreachable. If a run
+  ever shows a DirectCond re-mispredicting with a stable, non-evicting window,
+  case (b) is the first suspect and this filter is what to lift.
+
+**A *suppressed* install is not a *dropped* install.** The retry argument above
+(condition 6) is about the port; it does not apply to residency suppression, which
+is intentional and permanent until the record is evicted.
+
+Condition 5b is exposed on the block surface as `BPU.btb_resident(row, pc)` (next to
+`btb_install_allowed`) so the rule can be pinned directly rather than inferred from a
+run; the pinning test is outstanding (plan-set 2026-09-24, task list).
 
 **Target-slot consumption per §3.6/A-4.**
 

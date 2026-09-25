@@ -212,9 +212,6 @@ class DecodeBPUCorrectionReq:
     dec_bpu_tid: int = 0  # Thread ID of squashing instruction
     dec_bpu_bb_idx: int = 0  # Basic block index for BPU correction
     dec_bpu_next_pc: int = 0  # Corrected target PC for BAC redirect
-    dec_bpu_btb_miss: bool = (
-        False  # BTB missed this branch (decode discovered it)
-    )
     # Decode->BAC correction metadata (BPredUnit §3.6): branch PC, branch
     # type, call/uncond flags, inst size.  Drives the type=0/1 squash paths;
     # the former `type=2` placeholder squash is DELETED.
@@ -1572,6 +1569,25 @@ class DecodeCL(Component):
             # An uncond branch in a non-branch FT (the BAC missed it) is
             # ALWAYS taken; its target differs from the fallthrough pred_pc →
             # a REAL mispredict that must REDIRECT fetch to the target.
+            #
+            # PREDICTION-RECORD LAW (plan-set 2026-09-24 §"RESOLVED (2026-09-25
+            # grill) — P4 v-mode ghost record", ruling 3) is enforced on the
+            # PRODUCER side, and that is what makes a Case-2 resteer legitimate:
+            # `{fd_inst_pred_taken, fd_inst_pred_pc}` is ONE pair written
+            # together by `per_thread_fetch_cl.build_inst` from the FTQ entry
+            # that actually steered fetch (a taken FTQ entry with no target is
+            # demoted there, and `predict_ft` step 4 no longer emits one), so
+            # the `fd_inst_pred_pc` compared below is exactly the value the
+            # resolver compares — it propagates through `dr_inst_pred_pc` →
+            # rename → dispatch into the DynInst's `pred_target`
+            # (`fu_pool_cl.py` §3.4 resolve compare).  Decode therefore cannot
+            # issue a resteer against a prediction the resolver will not see.
+            #
+            # A local Case-2 guard that suppressed the resteer whenever
+            # `pred_taken ∧ pred_pc == pc+size` was implemented and REJECTED:
+            # it also suppresses the legitimate prediction of a taken branch
+            # whose target IS the next instruction, and regresses
+            # `o3-block-tests/FrontEnd/test_frontend_v2_compose.py`.
             if branch_flags.isDirectControl and (
                 branch_flags.isUncondControl or inst.fd_inst_pred_taken
             ):
@@ -1665,6 +1681,16 @@ class DecodeCL(Component):
             # fires and the j trains as taken.  This applies on the Case-2
             # (uncond resteer) path.  (Case-1 control miss cannot reach here
             # with is_uncond=True — it is gated on `not is_control`.)
+            #
+            # PREDICTION-RECORD LAW note (plan-set 2026-09-24 §"RESOLVED
+            # (2026-09-25 grill)" ruling 3): this `branch_taken=1` is also the
+            # training that made the `-v-` BTB ghost SELF-PERPETUATE — the
+            # phantom predicted taken with no target, Decode resteered on it,
+            # and this line retrained the phantom as taken, reinstalling it.
+            # The fix is the producer-side demote (`predict_ft` step 4) plus the
+            # pair law in `build_inst`, which remove the `pred_taken=True` this
+            # line reads; taking `dec_bpu_branch_taken` down here instead would
+            # only hide the phantom while leaving it installed in the BTB.
             bpu_req.dec_bpu_branch_taken = inst.fd_inst_pred_taken or bool(
                 getattr(inst, "fd_inst_is_uncond", False)
             )
@@ -1780,7 +1806,6 @@ class DecodeCL(Component):
             _bpu_req.dec_bpu_tid = 0
             _bpu_req.dec_bpu_bb_idx = 0
             _bpu_req.dec_bpu_next_pc = 0
-            _bpu_req.dec_bpu_btb_miss = False
             _bpu_req.dec_bpu_pc = 0
             _bpu_req.dec_bpu_branch_type = 0
             _bpu_req.dec_bpu_is_call = False
@@ -2094,7 +2119,6 @@ class DecodeCL(Component):
                     _bpu_req.dec_bpu_branch_taken = False
                     _bpu_req.dec_bpu_bb_idx = 0
                     _bpu_req.dec_bpu_next_pc = 0
-                    _bpu_req.dec_bpu_btb_miss = False
 
             if _squash_req.dec_squash_valid:
                 s._next_caller_decode_squash_to_fetch_req = _squash_req

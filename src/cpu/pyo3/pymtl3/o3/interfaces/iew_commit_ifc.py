@@ -1,7 +1,22 @@
-from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from dataclasses import (
+    dataclass,
+    field,
+)
+from typing import (
+    Any,
+    Dict,
+    List,
+)
+
 from ..params import O3Params as P
-from .types import PhysRegId, RegId, FaultInfo, _u64, _u48, _u32
+from .types import (
+    FaultInfo,
+    PhysRegId,
+    RegId,
+    _u32,
+    _u48,
+    _u64,
+)
 
 
 @dataclass
@@ -27,7 +42,7 @@ class IEWCommitMispredictInst:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> 'IEWCommitMispredictInst':
+    def from_dict(cls, d: Dict[str, Any]) -> "IEWCommitMispredictInst":
         return cls(
             ic_misp_inst_seqnum=d.get("ic_misp_inst_seqnum", 0),
             ic_misp_inst_tid=d.get("ic_misp_inst_tid", 0),
@@ -52,9 +67,19 @@ class IEWToCommitReq:
     max_threads: int = P.MaxThreads
 
     ic_squash: List[bool] = field(default_factory=list)
-    ic_mispredict_inst: List[IEWCommitMispredictInst] = field(default_factory=list)
+    ic_mispredict_inst: List[IEWCommitMispredictInst] = field(
+        default_factory=list
+    )
     ic_next_pc: List[int] = field(default_factory=list)
     ic_squash_seqnum: List[int] = field(default_factory=list)
+    # 2026-09-25 anchor law: the ROB slot index of the instruction the squash
+    # is anchored at.  A memory-ordering violation names its load by seqnum
+    # only, and `rob_find` matches identity on `rob_idx`, so Commit could not
+    # resolve the load's BB row -> bc_bb_idx stayed -1 -> BAC anchored at the
+    # arena's newest row -> `hist_squash_to` freed nothing -> one row stranded
+    # per replay (`rv64ua-p-lrsc` arena pin).  Mirrors `ic_misp_rob_idx` on the
+    # mispredict path, which already resolves its anchor this way.
+    ic_squash_rob_idx: List[int] = field(default_factory=list)
     ic_include_squash_inst: List[bool] = field(default_factory=list)
     ic_branch_taken: List[bool] = field(default_factory=list)
 
@@ -63,37 +88,56 @@ class IEWToCommitReq:
         # values (e.g., from from_dict). Only extends if shorter.
         if len(self.ic_squash) < self.max_threads:
             self.ic_squash.extend(
-                [False] * (self.max_threads - len(self.ic_squash)))
+                [False] * (self.max_threads - len(self.ic_squash))
+            )
         if len(self.ic_next_pc) < self.max_threads:
             self.ic_next_pc.extend(
-                [0] * (self.max_threads - len(self.ic_next_pc)))
+                [0] * (self.max_threads - len(self.ic_next_pc))
+            )
         if len(self.ic_squash_seqnum) < self.max_threads:
             self.ic_squash_seqnum.extend(
-                [0] * (self.max_threads - len(self.ic_squash_seqnum)))
+                [0] * (self.max_threads - len(self.ic_squash_seqnum))
+            )
+        if len(self.ic_squash_rob_idx) < self.max_threads:
+            self.ic_squash_rob_idx.extend(
+                [0] * (self.max_threads - len(self.ic_squash_rob_idx))
+            )
         if len(self.ic_include_squash_inst) < self.max_threads:
             self.ic_include_squash_inst.extend(
-                [False] * (self.max_threads - len(self.ic_include_squash_inst)))
+                [False] * (self.max_threads - len(self.ic_include_squash_inst))
+            )
         if len(self.ic_branch_taken) < self.max_threads:
             self.ic_branch_taken.extend(
-                [False] * (self.max_threads - len(self.ic_branch_taken)))
+                [False] * (self.max_threads - len(self.ic_branch_taken))
+            )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "ic_squash": [bool(v) for v in self.ic_squash],
-            "ic_mispredict_inst": [inst.to_dict() for inst in self.ic_mispredict_inst],
+            "ic_mispredict_inst": [
+                inst.to_dict() for inst in self.ic_mispredict_inst
+            ],
             "ic_next_pc": [_u64(v) for v in self.ic_next_pc],
             "ic_squash_seqnum": [_u48(v) for v in self.ic_squash_seqnum],
-            "ic_include_squash_inst": [bool(v) for v in self.ic_include_squash_inst],
+            "ic_squash_rob_idx": [int(v) for v in self.ic_squash_rob_idx],
+            "ic_include_squash_inst": [
+                bool(v) for v in self.ic_include_squash_inst
+            ],
             "ic_branch_taken": [bool(v) for v in self.ic_branch_taken],
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> 'IEWToCommitReq':
+    def from_dict(cls, d: Dict[str, Any]) -> "IEWToCommitReq":
         return cls(
             ic_squash=d.get("ic_squash", [False] * P.MaxThreads),
-            ic_mispredict_inst=[IEWCommitMispredictInst.from_dict(i) for i in d.get("ic_mispredict_inst", [])],
+            ic_mispredict_inst=[
+                IEWCommitMispredictInst.from_dict(i)
+                for i in d.get("ic_mispredict_inst", [])
+            ],
             ic_next_pc=d.get("ic_next_pc", [0] * P.MaxThreads),
             ic_squash_seqnum=d.get("ic_squash_seqnum", [0] * P.MaxThreads),
-            ic_include_squash_inst=d.get("ic_include_squash_inst", [False] * P.MaxThreads),
+            ic_include_squash_inst=d.get(
+                "ic_include_squash_inst", [False] * P.MaxThreads
+            ),
             ic_branch_taken=d.get("ic_branch_taken", [False] * P.MaxThreads),
         )

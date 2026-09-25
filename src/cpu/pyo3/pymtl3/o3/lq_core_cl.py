@@ -1913,6 +1913,7 @@ class LQCoreCL(Component):
                                             ltid,
                                             older_seq,
                                             older_pc,
+                                            older["rob_idx"],
                                         )
                                         break
                         s.pending_dcache_resp_processed = True
@@ -2075,6 +2076,7 @@ class LQCoreCL(Component):
                     violator_seqnum = 0
                     violator_pc = 0
                     violator_idx = -1
+                    violator_rob_idx = 0
 
                     # Part B (defensive hardening, plan §3.3, Spec §3.7
                     # snoop-scan pattern): scan the FULL per-thread LQ range
@@ -2155,6 +2157,7 @@ class LQCoreCL(Component):
                                 violator_seqnum = entry["seqnum"]
                                 violator_pc = entry["pc"]
                                 violator_idx = idx
+                                violator_rob_idx = entry["rob_idx"]
 
                     s.pending_violation_detected = violation_found
                     s.pending_violation_seqnum = violator_seqnum
@@ -2196,6 +2199,7 @@ class LQCoreCL(Component):
                             vtid,
                             violator_seqnum,
                             violator_pc,
+                            violator_rob_idx,
                         )
                 else:
                     s.pending_violation_detected = False
