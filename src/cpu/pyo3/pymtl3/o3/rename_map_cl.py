@@ -186,6 +186,7 @@ class RenameMapCL(Component):
         cfg_max_src_regs=P.MaxSrcRegs,
         cfg_max_dest_regs=P.MaxDestRegs,
         cfg_commit_width=P.commitWidth,
+        cfg_rob_max_entries=P.ROBSize,
     ):
         # ------------------------------------------------------------------
         # Config parameters (s._cfg_*)
@@ -223,6 +224,12 @@ class RenameMapCL(Component):
         s._cfg_max_src_regs = cfg_max_src_regs
         s._cfg_max_dest_regs = cfg_max_dest_regs
         s._cfg_commit_width = cfg_commit_width
+        # P8 (plan-set 2026-09-25, ruling D7): per-thread ROB partition
+        # size M — the modulus of the checkpoint tag's age function
+        # age(e) = (A - e) mod M and of the extended distance
+        # genDelta * M + age.  Supplied by Rename (same P-param formula as
+        # the ROB's _make_max_entries).
+        s._cfg_rob_max_entries = cfg_rob_max_entries
         s._cfg_num_renameable_classes = 8
         s._cfg_squash_width = P.SquashWidth
         s._cfg_max_arch_regs = max(s._cfg_num_arch_regs_per_class)
@@ -513,15 +520,25 @@ class RenameMapCL(Component):
         s._state_save_id = 0
         # Checkpoint metadata (ADR 0005, Spec Section 3.4):
         # per-slot seqnum/tid/valid for CAM-driven restore lookup.
+        # P8 (plan-set 2026-09-25, ruling D7): per-slot checkpoint TAG
+        # (rob_idx, gen) — the CAM selection key.  The seqnum stays as
+        # diagnostic payload (Phase 2/3 classification stays seqnum-keyed,
+        # dual-key transition).
         s._state_ckpt_seqnum = _make_ckpt_seqnum()
         s._state_ckpt_tid = _make_ckpt_tid()
         s._state_ckpt_valid = _make_ckpt_valid()
+        s._state_ckpt_robidx = [0] * s._cfg_num_checkpoints
+        s._state_ckpt_gen = [0] * s._cfg_num_checkpoints
         # Boot checkpoint: seed slot 0 with the reset map (cold-start CAM
         # guarantee, plan-set 2026-08-25).  Mirrors the reset-block seeding.
+        # P8: boot seed tag = (rob_idx 0, gen 0) — queried only before the
+        # first post-reseed save.
         _boot_seqnum, _boot_tid, _boot_valid = _seed_boot_ckpt()
         s._state_ckpt_seqnum[0] = _boot_seqnum
         s._state_ckpt_tid[0] = _boot_tid
         s._state_ckpt_valid[0] = _boot_valid
+        s._state_ckpt_robidx[0] = 0
+        s._state_ckpt_gen[0] = 0
         for _c in range(s._cfg_num_renameable_classes):
             for _a in range(s._cfg_max_arch_regs):
                 if _a < s._cfg_num_arch_regs_per_class[_c]:
@@ -1063,19 +1080,24 @@ class RenameMapCL(Component):
             apply.  The save captures spec_map[tid] → ckpt_map[ckpt_id]
             and stores per-slot metadata (seqnum, tid, valid) for
             CAM-driven restore lookup (Spec Section 4.6 Phase 1).
-            Also forwards to the FreeList for atomic checkpoint save
-            (Spec Section 8.5: checkpoint atomicity).
+            P8 (plan-set 2026-09-25, ruling D7): the per-slot checkpoint
+            TAG is (rob_idx, gen) — carried by the request and stored in
+            _state_ckpt_robidx/_gen; the seqnum remains as diagnostic
+            payload.  Also forwards to the FreeList for atomic checkpoint
+            save (Spec Section 8.5: checkpoint atomicity).
 
             rdy(): returns s._pending_ckpt_save is None (can't save
             if already pending).
             """
-            # Single composite pending var: (ckpt_id, tid, seqnum).
-            # @update_ff unpacks the tuple and saves spec_map to ckpt_map,
-            # then sets ckpt_seqnum/tid/valid metadata.
+            # Single composite pending var: (ckpt_id, tid, seqnum, rob_idx,
+            # gen).  @update_ff unpacks the tuple and saves spec_map to
+            # ckpt_map, then sets seqnum/tid/valid + tag metadata.
             s._pending_ckpt_save = (
                 req.rmap_ckpt_id,
                 req.rmap_ckpt_tid,
                 req.rmap_ckpt_seqnum,
+                req.rmap_ckpt_rob_idx,
+                req.rmap_ckpt_gen,
             )
             # FreeList checkpoint forwarding removed per ADR 0006.
 
@@ -1096,14 +1118,34 @@ class RenameMapCL(Component):
             Spec reference: RenameMap_Block_Spec.md Section 4.6 Phase 1,
             5 (ADR 0005: forward replay is the only recovery path).
 
-            Performs a parallel CAM lookup across all NumCheckpoints
-            slots to find the largest ckpt_seqNum such that
-            ``ckpt_valid[slot] AND ckpt_tid[slot] == tid AND
-            ckpt_seqNum[slot] <= SQ`` (Spec Section 4.6 Phase 1 step 1).
+            P8 (plan-set 2026-09-25, ruling D7): parallel CAM lookup
+            across all NumCheckpoints slots, keyed on the checkpoint tag
+            (rob_idx, gen) through the extended distance
+              ext(m) = genDelta(m) * M + (A - tag.rob_idx)
+              genDelta(m) = (cur_gen - tag.gen) mod 4
+            where A = req.rmap_ckpt_restore_alloc_ptr, cur_gen =
+            req.rmap_ckpt_restore_gen, B = req.rmap_ckpt_restore_rob_idx,
+            M = cfg_rob_max_entries.  The (A - e) difference is the RAW
+            signed value: genDelta counts the alloc-pointer wraps since
+            the tag was allocated, so genDelta*M + (A-e) is the EXACT
+            program-order rank (a mod on the age term would double-count
+            the wrap the mod itself folds in).  The boundary B is a live
+            ROB entry (never more than one window old), so its exact rank
+            is the mod form ext(B) = (A - B) mod M.  ext is an extended
+            OLDNESS rank; genDelta = 0 tags rank in [0, A) and
+            genDelta = 1 tags in (M, M + A], so an out-of-window tag can
+            never outrank an in-window one (the wrap-alias fix).
+            Qualify ``valid AND tid AND ext(m) >= ext(B)`` (≈ ckpt_seqnum
+            <= SQ, equality INCLUDED — the original semantics reproduced
+            exactly) and select MIN ext (the youngest qualifying
+            checkpoint — the original max-seqnum select).
+
             The interval-counter safety net guarantees a match (ADR 0005).
 
             If found: buffers the restore with ``(found_slot_id, tid,
-            SQ)`` and forwards to FreeList for atomic restore.
+            SQ, A, cur_gen, best_ext)``; the @update_ff copies
+            ckpt_map[found_slot] → spec_map[tid] and invalidates slots
+            strictly newer than the restored one (extended distance).
             If not found (architectural impossibility): does not buffer
             and does not forward; restore_done stays False.
 
@@ -1112,24 +1154,45 @@ class RenameMapCL(Component):
             """
             restore_tid = req.rmap_ckpt_restore_tid
             restore_sq = req.rmap_ckpt_restore_seqnum
-            # CAM lookup: find the largest ckpt_seqnum <= SQ with
-            # ckpt_valid and ckpt_tid match (Spec Section 4.6 Phase 1).
+            # P8: restore CAM key (B) + ROB window state (A, cur_gen).
+            _p8_B = req.rmap_ckpt_restore_rob_idx
+            _p8_A = req.rmap_ckpt_restore_alloc_ptr
+            _p8_gen = req.rmap_ckpt_restore_gen & 0x3
+            _p8_M = s._cfg_rob_max_entries
+            _p8_ext_b = (_p8_A - _p8_B) % _p8_M
             found_slot = -1
-            best_seqnum = -1
+            best_ext = -1
             for slot in range(s._cfg_num_checkpoints):
                 if (
                     s._state_ckpt_valid[slot]
                     and s._state_ckpt_tid[slot] == restore_tid
-                    and s._state_ckpt_seqnum[slot] <= restore_sq
                 ):
-                    if s._state_ckpt_seqnum[slot] > best_seqnum:
-                        best_seqnum = s._state_ckpt_seqnum[slot]
+                    # P8: RAW signed difference (see docstring above).
+                    _p8_ext_m = (
+                        ((_p8_gen - s._state_ckpt_gen[slot]) & 0x3) * _p8_M
+                        + _p8_A
+                        - s._state_ckpt_robidx[slot]
+                    )
+                    if (
+                        _p8_ext_m >= _p8_ext_b
+                        and (best_ext < 0 or _p8_ext_m < best_ext)
+                    ):
+                        best_ext = _p8_ext_m
                         found_slot = slot
             if found_slot >= 0:
-                # Single composite pending var: (found_slot_id, tid, SQ).
-                # @update_ff copies ckpt_map[found_slot] → spec_map[tid],
-                # invalidates younger checkpoints, sets restore_done.
-                s._pending_ckpt_restore = (found_slot, restore_tid, restore_sq)
+                # Single composite pending var: (found_slot_id, tid, SQ,
+                # A, cur_gen, best_ext).  @update_ff copies
+                # ckpt_map[found_slot] → spec_map[tid], invalidates
+                # younger checkpoints (extended distance), sets
+                # restore_done.
+                s._pending_ckpt_restore = (
+                    found_slot,
+                    restore_tid,
+                    restore_sq,
+                    _p8_A,
+                    _p8_gen,
+                    best_ext,
+                )
                 # FreeList checkpoint forwarding removed per ADR 0006.
             # else: CAM miss (architectural impossibility per ADR 0005).
             # Do not buffer; restore_done stays False.
@@ -1261,12 +1324,18 @@ class RenameMapCL(Component):
                 s._state_ckpt_seqnum = _make_ckpt_seqnum()
                 s._state_ckpt_tid = _make_ckpt_tid()
                 s._state_ckpt_valid = _make_ckpt_valid()
+                # P8 (ruling D7): reset the per-slot (rob_idx, gen) tag arrays.
+                s._state_ckpt_robidx = [0] * s._cfg_num_checkpoints
+                s._state_ckpt_gen = [0] * s._cfg_num_checkpoints
                 # Boot checkpoint: seed slot 0 with the reset map (cold-start
                 # CAM guarantee, plan-set 2026-08-25).  Mirrors construct init.
+                # P8: boot seed tag = (rob_idx 0, gen 0).
                 _boot_seqnum, _boot_tid, _boot_valid = _seed_boot_ckpt()
                 s._state_ckpt_seqnum[0] = _boot_seqnum
                 s._state_ckpt_tid[0] = _boot_tid
                 s._state_ckpt_valid[0] = _boot_valid
+                s._state_ckpt_robidx[0] = 0
+                s._state_ckpt_gen[0] = 0
                 for _c in range(s._cfg_num_renameable_classes):
                     for _a in range(s._cfg_max_arch_regs):
                         if _a < s._cfg_num_arch_regs_per_class[_c]:
@@ -1453,6 +1522,12 @@ class RenameMapCL(Component):
                     # map) so the cold-start CAM guarantee holds again after
                     # the trap — the forced re-save (rename _pending_ckpt_forced)
                     # then overwrites it on the first post-trap instruction.
+                    # P8 (plan-set 2026-09-25 boot-slot fix, ruling D7):
+                    # re-seed tag = (rob_idx 0, gen 0) AND reset
+                    # _state_ckpt_next_free to 0 so the FIRST post-reseed
+                    # save overwrites slot 0 (the boot seed) instead of
+                    # leaving the stale seed reachable while newer saves
+                    # fill other slots.
                     if restore_tid == 0:
                         _boot_seqnum, _boot_tid, _boot_valid = (
                             _seed_boot_ckpt()
@@ -1460,6 +1535,9 @@ class RenameMapCL(Component):
                         s._state_ckpt_seqnum[0] = _boot_seqnum
                         s._state_ckpt_tid[0] = _boot_tid
                         s._state_ckpt_valid[0] = _boot_valid
+                        s._state_ckpt_robidx[0] = 0
+                        s._state_ckpt_gen[0] = 0
+                        s._state_ckpt_next_free = 0
                         for _c in range(s._cfg_num_renameable_classes):
                             for _a in range(s._cfg_max_arch_regs):
                                 if _a < s._cfg_num_arch_regs_per_class[_c]:
@@ -1474,10 +1552,11 @@ class RenameMapCL(Component):
                     s._pending_set_apply = None
                 # 1b. Apply pending checkpoint restore (branch mispredict
                 #     recovery, Spec Section 4.6 Phase 1 per ADR 0005).
-                #     The found_slot_id was determined by CAM lookup in the
-                #     CalleeIfcCL method.  Discards any in-flight bypass apply.
+                #     The found_slot_id was determined by the P8
+                #     extended-distance CAM in the CalleeIfcCL method.
+                #     Discards any in-flight bypass apply.
                 elif s._pending_ckpt_restore is not None:
-                    found_slot, restore_tid, restore_sq = (
+                    found_slot, restore_tid, restore_sq, _p8_A, _p8_gen, _p8_restored_ext = (
                         s._pending_ckpt_restore
                     )
                     # Copy ckpt_map[found_slot] → spec_map[restore_tid]
@@ -1488,18 +1567,28 @@ class RenameMapCL(Component):
                                     s._state_ckpt_map[found_slot][c][a]
                                 )
                     # Invalidate younger checkpoints (Spec Section 4.6
-                    # Phase 1 step 4, Constraint 7): for all slots m
-                    # where ckpt_valid AND ckpt_tid == restore_tid AND
-                    # ckpt_seqnum > restored seqnum, set valid = False.
-                    # LIFO for nested mispredict recovery.
-                    restored_seqnum = s._state_ckpt_seqnum[found_slot]
+                    # Phase 1 step 4, Constraint 7; LIFO for nested
+                    # mispredict recovery).  P8 (ruling D7): by extended
+                    # distance — for all slots m of this tid, compute
+                    # ext(m) = genDelta(m) * M + (A - robidx[m]) (RAW
+                    # signed difference, exact rank) and invalidate
+                    # when ext(m) < ext(restored) (strictly newer tags).
+                    # Replaces the old
+                    # `ckpt_seqnum[m] > restored_seqnum` walk.
+                    _p8_M = s._cfg_rob_max_entries
                     for m in range(s._cfg_num_checkpoints):
                         if (
                             s._state_ckpt_valid[m]
                             and s._state_ckpt_tid[m] == restore_tid
-                            and s._state_ckpt_seqnum[m] > restored_seqnum
                         ):
-                            s._state_ckpt_valid[m] = False
+                            _p8_ext_m = (
+                                ((_p8_gen - s._state_ckpt_gen[m]) & 0x3)
+                                * _p8_M
+                                + _p8_A
+                                - s._state_ckpt_robidx[m]
+                            )
+                            if _p8_ext_m < _p8_restored_ext:
+                                s._state_ckpt_valid[m] = False
                     s._state_restore_done = True
                     s._pending_ckpt_restore = None
                     # Discard any pending bypass (stale after restore)
@@ -1577,7 +1666,9 @@ class RenameMapCL(Component):
                 #    after all updates, stores per-slot metadata for
                 #    CAM-driven restore, advances circular-next-free.
                 if s._pending_ckpt_save is not None:
-                    save_id, save_tid, save_seqnum = s._pending_ckpt_save
+                    save_id, save_tid, save_seqnum, save_robidx, save_gen = (
+                        s._pending_ckpt_save
+                    )
                     # Detect overflow: saving into a still-valid slot
                     # (Spec Section 4.8 m8).
                     if s._state_ckpt_valid[save_id]:
@@ -1592,27 +1683,39 @@ class RenameMapCL(Component):
                                     s._state_spec_map[save_tid][c][a]
                                 )
                     # Assertion: no duplicate checkpoints for the same
-                    # (tid, seqnum). A duplicate means the same instruction
-                    # was checkpointed twice, which indicates a timing bug
-                    # in the rename/checkpoint-save path. The CAM lookup
-                    # uses strict >, so the first (stale) checkpoint would
-                    # be selected on restore, causing wrong spec_map recovery.
+                    # (tid, tag) where tag = (rob_idx, gen) — P8 (ruling
+                    # D7) re-keys the old (tid, seqnum) check.  A duplicate
+                    # means the same instruction was checkpointed twice,
+                    # which indicates a timing bug in the
+                    # rename/checkpoint-save path.  The CAM lookup uses
+                    # strict extended-distance ranking, so the first
+                    # (stale) checkpoint would win on restore, causing
+                    # wrong spec_map recovery.
+                    # P8 boot-slot exemption: slot 0 is skipped — its boot
+                    # seed tag (rob_idx 0, gen 0) legitimately collides
+                    # with a save of the first instruction after a (re)seed
+                    # (rob_idx 0 wraps with the alloc pointer).
                     for _m in range(s._cfg_num_checkpoints):
                         if (
                             _m != save_id
+                            and _m != 0
                             and s._state_ckpt_valid[_m]
                             and s._state_ckpt_tid[_m] == save_tid
-                            and s._state_ckpt_seqnum[_m] == save_seqnum
+                            and s._state_ckpt_robidx[_m] == save_robidx
+                            and s._state_ckpt_gen[_m] == save_gen
                         ):
                             assert False, (
                                 f"DUPLICATE CHECKPOINT: slot {_m} already "
-                                f"has (tid={save_tid}, seq={save_seqnum}) "
-                                f"when saving to slot {save_id}"
+                                f"has (tid={save_tid}, rob_idx={save_robidx}, "
+                                f"gen={save_gen}) when saving to slot {save_id}"
                             )
-                    # Store per-slot checkpoint metadata (Spec Section 3.4)
+                    # Store per-slot checkpoint metadata (Spec Section 3.4);
+                    # seqnum kept as diagnostic payload (P8).
                     s._state_ckpt_seqnum[save_id] = save_seqnum
                     s._state_ckpt_tid[save_id] = save_tid
                     s._state_ckpt_valid[save_id] = True
+                    s._state_ckpt_robidx[save_id] = save_robidx
+                    s._state_ckpt_gen[save_id] = save_gen
                     s._state_save_done = True
                     s._state_save_id = save_id
                     # Advance circular-next-free pointer (Spec Section 4.8 M8)
@@ -1686,6 +1789,27 @@ class RenameMapCL(Component):
             return s._state_ckpt_next_free
 
         s.get_ckpt_next_free = get_ckpt_next_free
+
+        def get_ckpt_robidx(slot):
+            """Return the checkpoint tag's rob_idx (P8, ruling D7).
+
+            Plan-set 2026-09-25: per-slot trigger ROB slot — the restore
+            CAM selection key together with get_ckpt_gen(slot).
+            """
+            return s._state_ckpt_robidx[slot]
+
+        s.get_ckpt_robidx = get_ckpt_robidx
+
+        def get_ckpt_gen(slot):
+            """Return the checkpoint tag's window generation (P8, D7).
+
+            Plan-set 2026-09-25: per-slot 2-bit ROB window generation at
+            save time — the restore CAM selection key together with
+            get_ckpt_robidx(slot).
+            """
+            return s._state_ckpt_gen[slot]
+
+        s.get_ckpt_gen = get_ckpt_gen
 
         def is_restore_done():
             """Return True if a checkpoint restore completed this cycle.

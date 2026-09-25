@@ -351,6 +351,11 @@ class ROBCL(Component):
         s._state_ckpt_slot_index = [0] * s._cfg_max_threads
         s._state_ckpt_save_seqnum = [0] * s._cfg_max_threads
         s._state_ckpt_restore_seqnum = [0] * s._cfg_max_threads
+        # P8 (plan-set 2026-09-25, ruling D7): 2-bit per-thread window
+        # generation.  Incremented when the thread's alloc pointer (tail)
+        # wraps to 0 in the insert block; pure index state — no seqnum read.
+        # Exported via rob_read_head for the rob_idx-keyed checkpoint tags.
+        s._state_ckpt_gen = [0] * s._cfg_max_threads
         s._state_rob_entries = _make_entry_list()
         s._state_entries_changed = [False] * s._cfg_max_threads
 
@@ -543,6 +548,8 @@ class ROBCL(Component):
         s._next_ckpt_slot_index = [0] * s._cfg_max_threads
         s._next_ckpt_save_seqnum = [0] * s._cfg_max_threads
         s._next_ckpt_restore_seqnum = [0] * s._cfg_max_threads
+        # P8: next mirror of the 2-bit window-generation counter.
+        s._next_ckpt_gen = [0] * s._cfg_max_threads
         s._next_rob_entries = _make_entry_list()
         s._next_entries_changed = [False] * s._cfg_max_threads
         # ADR 0034 §2: SRE next mirrors.
@@ -736,6 +743,12 @@ class ROBCL(Component):
             resp.entries_changed = [False] * n
             resp.youngest_seqnum = [0] * n
             resp.done_squashing_per_thread = [True] * n
+            # P8 (ruling D7): export per-thread alloc pointer (tail = next
+            # slot to allocate) and 2-bit window generation for the
+            # rob_idx-keyed checkpoint tags (consumed by Commit -> bc bus
+            # -> Rename restore CAM / gen-at-save stamping).
+            resp.alloc_ptr_per_thread = [0] * n
+            resp.gen_per_thread = [0] * n
             tid = req.tid
             # Per-thread signals
             for t in range(s._cfg_max_threads):
@@ -756,6 +769,8 @@ class ROBCL(Component):
                 resp.entries_changed[t] = s._state_entries_changed[t]
                 resp.youngest_seqnum[t] = s._state_youngest_seqnum[t]
                 resp.done_squashing_per_thread[t] = s._state_done_squashing[t]
+                resp.alloc_ptr_per_thread[t] = s._state_tail_ptr[t]
+                resp.gen_per_thread[t] = s._state_ckpt_gen[t]
 
             can_commit_any = False
             for t in range(s._cfg_max_threads):
@@ -1636,6 +1651,8 @@ class ROBCL(Component):
                 s._next_ckpt_restore_seqnum[tid] = (
                     s._state_ckpt_restore_seqnum[tid]
                 )
+                # P8: carry forward the window-generation mirror.
+                s._next_ckpt_gen[tid] = s._state_ckpt_gen[tid]
                 s._next_entries_changed[tid] = False
             # ROB-2: shallow list copy — outer lists must be independent so that
             # `_next_rob_entries[i] = new_entry` does not write through to
@@ -1743,6 +1760,8 @@ class ROBCL(Component):
                 s._state_ckpt_slot_index = [0] * s._cfg_max_threads
                 s._state_ckpt_save_seqnum = [0] * s._cfg_max_threads
                 s._state_ckpt_restore_seqnum = [0] * s._cfg_max_threads
+                # P8: window-generation counter resets to 0.
+                s._state_ckpt_gen = [0] * s._cfg_max_threads
                 s._state_rob_entries = _make_entry_list()
                 s._state_entries_changed = [False] * s._cfg_max_threads
                 # ADR 0040 §4: reset the shared per-thread fault slot (R_FV04:
@@ -1775,6 +1794,7 @@ class ROBCL(Component):
                 s._next_ckpt_slot_index = [0] * s._cfg_max_threads
                 s._next_ckpt_save_seqnum = [0] * s._cfg_max_threads
                 s._next_ckpt_restore_seqnum = [0] * s._cfg_max_threads
+                s._next_ckpt_gen = [0] * s._cfg_max_threads
                 s._next_rob_entries = _make_entry_list()
                 s._next_entries_changed = [False] * s._cfg_max_threads
                 # ADR 0034 §2: reset SRE next mirrors.
@@ -1890,8 +1910,11 @@ class ROBCL(Component):
             clear_cc_req = s._pending_clear_can_commit_req
 
             # 2. Process checkpoint metadata (ADR 0005, Spec §1.5, §2.1, §3.6)
-            # Save: ckpt_seqnum = trigger seqnum, ckpt_slot_index = tail_ptr
-            # (slot where trigger will be inserted; pre-rename capture).
+            # Save: ckpt_seqnum = trigger seqnum (diagnostic since P8),
+            # ckpt_slot_index = the trigger's rob_idx supplied by Rename
+            # from the insert response (P8: equals tail_ptr % max_entries
+            # only when the trigger is the first insert of its bundle —
+            # ADR 0005 C5 lets older non-trigger instructions precede it).
             if s._pending_ckpt_save_req is not None:
                 sreq = s._pending_ckpt_save_req
                 stid = sreq.tid
@@ -1901,7 +1924,7 @@ class ROBCL(Component):
                     max_e = s._state_max_entries[stid]
                     if max_e > 0:
                         s._state_ckpt_slot_index[stid] = (
-                            s._state_tail_ptr[stid] % max_e
+                            sreq.rob_idx % max_e
                         )
                     else:
                         s._state_ckpt_slot_index[stid] = 0
@@ -2274,6 +2297,11 @@ class ROBCL(Component):
                 if itid < s._cfg_max_threads:
                     vcounts = list(s._state_count)
                     vtail = s._state_tail_ptr[itid]
+                    # P8 (ruling D7): local window-generation counter for
+                    # this bundle; every time the alloc pointer wraps
+                    # (max_e-1 -> 0) the generation advances.  At most one
+                    # wrap per bundle (insert_width < max_e).
+                    vgen = s._state_ckpt_gen[itid]
                     inserted_any = False
                     for i in range(s._cfg_insert_width):
                         if ireq.rob_insert_req_valid[i]:
@@ -2307,6 +2335,10 @@ class ROBCL(Component):
                             entry.rob_idx = logical_ptr
                             vcounts[itid] += 1
                             if max_e > 0:
+                                if vtail + 1 == max_e:
+                                    # P8: alloc pointer wraps max_e-1 -> 0;
+                                    # advance the window generation (2-bit).
+                                    vgen = (vgen + 1) & 0x3
                                 vtail = (vtail + 1) % max_e
                             if not (
                                 squash_req is not None
@@ -2318,6 +2350,7 @@ class ROBCL(Component):
                             inserted_any = True
                     s._state_count[itid] = vcounts[itid]
                     s._state_tail_ptr[itid] = vtail
+                    s._state_ckpt_gen[itid] = vgen
                     if inserted_any:
                         s._state_entries_changed[itid] = True
                         if s._state_rob_status[itid] == 0:

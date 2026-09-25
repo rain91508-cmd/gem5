@@ -315,6 +315,11 @@ class O3ControlCL(Component):
                 bus.bc_trap_squash = [False] * nt
                 bus.bc_rename_commit_seqnum = [0] * nt
                 bus.bc_rename_squash_seqnum = [0] * nt
+                # P8 (ruling D7): resize the rob_idx boundary + window state
+                # export fields for oversized thread counts.
+                bus.bc_rename_squash_rob_idx = [0] * nt
+                bus.bc_rob_alloc_ptr = [0] * nt
+                bus.bc_rob_gen = [0] * nt
                 bus.bc_rename_rob_squashing = [False] * nt
                 bus.bc_free_iq_entries = [0] * nt
                 bus.bc_iq_dispatched = [0] * nt
@@ -405,6 +410,15 @@ class O3ControlCL(Component):
                 bus.bc_rename_squash_seqnum[tid] = (
                     s.commit._next_bc_rename_squash_seqnum[tid]
                 )
+                # P8 (plan-set 2026-09-25, ruling D7): forward the rob_idx
+                # boundary key and the ROB window state export to Rename.
+                bus.bc_rename_squash_rob_idx[tid] = (
+                    s.commit._next_bc_rename_squash_rob_idx[tid]
+                )
+                bus.bc_rob_alloc_ptr[tid] = s.commit._next_bc_rob_alloc_ptr[
+                    tid
+                ]
+                bus.bc_rob_gen[tid] = s.commit._next_bc_rob_gen[tid]
                 bus.bc_rename_rob_squashing[tid] = (
                     s.commit._next_bc_rename_rob_squashing[tid]
                 )

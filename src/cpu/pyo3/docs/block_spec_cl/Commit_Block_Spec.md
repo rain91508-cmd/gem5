@@ -49,7 +49,7 @@ Carries only squash/redirect information. Instruction completion is written dire
 | `rob_head_ready` | 1 | ROB → Commit | Head instruction can commit (`canCommit` set, not squashed) |
 | `rob_head_inst` | DynInstWidth | ROB → Commit | Head instruction data |
 | `rob_head_valid_per_thread[MaxThreads]` | MaxThreads | ROB → Commit | Per-thread head-exists (for SMT arbitration) |
-| `rob_head_ready_per_thread[MaxThreads]` | MaxThreads | ROB → Commit | Per-thread head-ready (for `OldestReady` policy) |
+| `rob_head_ready_per_thread[MaxThreads]` | MaxThreads | ROB → Commit | Per-thread head-ready (for SMT arbitration) |
 | `rob_can_commit` | 1 | ROB → Commit | OR-reduction of `rob_head_ready_per_thread`; quick check to short-circuit arbitration |
 | `rob_retire_req` | 1 | Commit → ROB | Retire head entry |
 | `rob_retire_thread` | ThreadIdWidth | Commit → ROB | Thread for retire |
@@ -234,10 +234,9 @@ Per-thread FIFO that holds physical registers to be reclaimed after a squash (AD
 
 | Policy | Description |
 |--------|-------------|
-| `RoundRobin` | Rotating priority list; selected thread moved to back |
-| `OldestReady` | Select thread with smallest head seqNum among ready heads |
+| `RoundRobin` | Rotating priority list; selected thread moved to back; **inline backfill** (2026-09-25 ruling, ADR 0008): while commit slots remain and the selected thread's head is not ready (or absent), advance the RR pointer to the next `Running` thread and keep filling; stop at `commitWidth` exhaustion or no ready thread. Backfill never packs commits behind a trap/squash-pending head. `OldestReady` (smallest head seqNum) is REMOVED — superseded by the 2026-09-25 user ruling (fairness + full commit-bandwidth utilization); it also read the 48-bit seqnum functionally, which the seqnum-removal plan eliminates. |
 
-Only one thread receives the full `commitWidth` per cycle. Exiting threads have highest priority. Only `Running` threads are commit-eligible (`Idle` merged into `Running` per §6.1; `FetchTrapPending` dropped as dead code). `cmt_thread_select` is combinational (selected inside `commitInsts()`). Single-thread bypass when `MaxThreads == 1`.
+Only one thread receives the full `commitWidth` per cycle. Exiting threads have highest priority. Only `Running` threads are commit-eligible (`Idle` merged into `Running` per §6.1; `FetchTrapPending` dropped as dead code). `cmt_thread_select` is combinational (selected inside `commitInsts()`). Single-thread bypass when `MaxThreads == 1`. **Model limitation (filed):** the current CL model retires one entry per cycle (commitWidth is structurally 1), so backfill currently degrades to ready-thread selection — a ready thread is never skipped in favor of a stalled one; full multi-retire bandwidth needs per-thread head export + multi-slot retire plumbing (own work item, not P6).
 
 ---
 
@@ -579,7 +578,7 @@ SerializeAfter or drain boundary at ROB head
 | `MaxThreads` | — | Max hardware threads |
 | `ROBSize` | — | ROB entries per thread |
 | `MaxDestRegs` | — | Max destination registers per instruction |
-| `CommitPolicy` | RoundRobin | `RoundRobin` or `OldestReady` |
+| `CommitPolicy` | RoundRobin | Arbitration policy (`OldestReady` removed per 2026-09-25 ruling — ADR 0008) |
 | `trapLatency` | ISA-dependent | Cycles from trap event to `processTrapEvent` |
 | `syscallRetryLatency` | 10000 | Latency for `SyscallRetryFault` (CPU-sourced, not a Commit-local constant) |
 | `iewToCommitDelay` | 1 | IEW→Commit forward bus latency |

@@ -80,8 +80,13 @@ def make_commit_req(arch_reg, phys_reg, is_commit=True):
     )
 
 
-def make_ckpt_save_req(slot_id, tid=0, seqnum=0):
-    """Create a RenameMapCheckpointSaveReq."""
+def make_ckpt_save_req(slot_id, tid=0, seqnum=0, rob_idx=0, gen=0):
+    """Create a RenameMapCheckpointSaveReq.
+
+    P8 (plan-set 2026-09-25, ruling D7): ``rob_idx`` and ``gen`` carry
+    the checkpoint TAG (rob_idx, gen) the restore CAM ranks by extended
+    distance; ``seqnum`` is diagnostic payload.
+    """
     from o3.interfaces.renamemap_checkpoint_ifc import RenameMapCheckpointSaveReq
 
     return RenameMapCheckpointSaveReq(
@@ -89,15 +94,22 @@ def make_ckpt_save_req(slot_id, tid=0, seqnum=0):
         rmap_ckpt_id=slot_id,
         rmap_ckpt_tid=tid,
         rmap_ckpt_seqnum=seqnum,
+        rmap_ckpt_rob_idx=rob_idx,
+        rmap_ckpt_gen=gen,
     )
 
 
-def make_ckpt_restore_req(slot_id, tid=0, seqnum=0):
+def make_ckpt_restore_req(
+    slot_id, tid=0, seqnum=0, rob_idx=0, alloc_ptr=0, gen=0
+):
     """Create a RenameMapCheckpointRestoreReq.
 
-    The seqnum parameter is the squash-point seqnum (SQ) used by CAM
-    lookup (ADR 0005 §4.6 Phase 1).  The slot_id is kept for backward
-    compatibility but is ignored by the CAM-based restore.
+    The seqnum parameter is the squash-point seqnum (SQ); since P8 it is
+    diagnostic only (Phase 2/3 classification input).  The CAM key is the
+    boundary rob_idx (``rob_idx``) ranked against the checkpoint tags with
+    the window state (``alloc_ptr`` = A, ``gen`` = current generation).
+    The slot_id is kept for backward compatibility but is ignored by the
+    CAM-based restore.
     """
     from o3.interfaces.renamemap_checkpoint_ifc import RenameMapCheckpointRestoreReq
 
@@ -106,6 +118,9 @@ def make_ckpt_restore_req(slot_id, tid=0, seqnum=0):
         rmap_ckpt_restore_id=slot_id,
         rmap_ckpt_restore_tid=tid,
         rmap_ckpt_restore_seqnum=seqnum,
+        rmap_ckpt_restore_rob_idx=rob_idx,
+        rmap_ckpt_restore_alloc_ptr=alloc_ptr,
+        rmap_ckpt_restore_gen=gen,
     )
 
 
@@ -604,18 +619,23 @@ class TestCheckpointRestoreCAMLookup:
     """Spec Section 4.6 Phase 1 (ADR 0005): CAM-driven restore lookup."""
 
     def test_checkpoint_restore_cam_lookup(self):
-        """CAM lookup finds the largest ckpt_seqnum <= SQ.
+        """CAM lookup finds the youngest checkpoint at-or-older-than B.
 
-        Spec Section 4.6 Phase 1 step 1: parallel CAM lookup across all
-        NumCheckpoints slots; find the largest ckpt_seqNum such that
-        ckpt_valid AND ckpt_tid == tid AND ckpt_seqNum <= SQ.
+        Spec Section 4.6 Phase 1 step 1, P8 re-key (plan-set 2026-09-25
+        ruling D7): parallel CAM lookup across all NumCheckpoints slots;
+        qualify valid AND tid AND ext(tag) >= ext(B), select MIN extended
+        distance (the youngest qualifying checkpoint — reproduces the old
+        largest-ckpt_seqnum-<=-SQ selection).  Tags here use rob_idx ==
+        seqnum, gen 0, A = 101 (alloc ptr past every tag).
         """
         rmap = make_rename_map()
         from o3.interfaces.types import RegId
 
         # Save 3 checkpoints with different spec_map states and seqnums.
         # Initial: spec_map[0][0][0].index == 0
-        rmap.checkpoint_save(make_ckpt_save_req(0, tid=0, seqnum=10))
+        rmap.checkpoint_save(
+            make_ckpt_save_req(0, tid=0, seqnum=10, rob_idx=10)
+        )
         rmap.sim_tick()
 
         # Rename to change spec_map[0][0][0] → index 8
@@ -629,7 +649,9 @@ class TestCheckpointRestoreCAMLookup:
         assert rmap.get_spec_map_entry(0, 0, 0).index == 8
 
         # Save checkpoint at slot 1, seqnum=50 (captures index=8)
-        rmap.checkpoint_save(make_ckpt_save_req(1, tid=0, seqnum=50))
+        rmap.checkpoint_save(
+            make_ckpt_save_req(1, tid=0, seqnum=50, rob_idx=50)
+        )
         rmap.sim_tick()
 
         # Rename again → index 9
@@ -643,7 +665,9 @@ class TestCheckpointRestoreCAMLookup:
         assert rmap.get_spec_map_entry(0, 0, 0).index == 9
 
         # Save checkpoint at slot 2, seqnum=100 (captures index=9)
-        rmap.checkpoint_save(make_ckpt_save_req(2, tid=0, seqnum=100))
+        rmap.checkpoint_save(
+            make_ckpt_save_req(2, tid=0, seqnum=100, rob_idx=100)
+        )
         rmap.sim_tick()
 
         # Rename again → index 10
@@ -656,9 +680,13 @@ class TestCheckpointRestoreCAMLookup:
         rmap.sim_tick()
         assert rmap.get_spec_map_entry(0, 0, 0).index == 10
 
-        # Restore with SQ=60 → CAM should find slot 1 (seqnum=50,
-        # the largest <= 60).  spec_map should be restored to index=8.
-        rmap.checkpoint_restore(make_ckpt_restore_req(0, tid=0, seqnum=60))
+        # Restore with B=60 (boundary), A=101 → CAM should find slot 1
+        # (tag rob_idx=50, the youngest at-or-older-than the boundary;
+        # slot 2's tag rob_idx=100 is younger than B and does not
+        # qualify).  spec_map should be restored to index=8.
+        rmap.checkpoint_restore(
+            make_ckpt_restore_req(0, tid=0, seqnum=60, rob_idx=60, alloc_ptr=101)
+        )
         rmap.sim_tick()
 
         assert rmap.is_restore_done()
@@ -667,29 +695,38 @@ class TestCheckpointRestoreCAMLookup:
     def test_checkpoint_restore_invalidates_younger(self):
         """Restore invalidates younger checkpoints (LIFO for nested mispredict).
 
-        Spec Section 4.6 Phase 1 step 4, Constraint 7: after restoring
-        checkpoint N, all slots m where ckpt_valid AND ckpt_tid == tid
-        AND ckpt_seqnum > N.ckpt_seqnum are invalidated.
+        Spec Section 4.6 Phase 1 step 4, Constraint 7.  P8 re-key (D7):
+        after restoring the selected checkpoint, all slots m of the tid
+        with ext(m) < ext(restored) (strictly NEWER tags) are
+        invalidated.
         """
         rmap = make_rename_map()
 
         # Save 2 checkpoints: seqnum=50 (slot 0), seqnum=100 (slot 1)
-        rmap.checkpoint_save(make_ckpt_save_req(0, tid=0, seqnum=50))
+        rmap.checkpoint_save(
+            make_ckpt_save_req(0, tid=0, seqnum=50, rob_idx=50)
+        )
         rmap.sim_tick()
-        rmap.checkpoint_save(make_ckpt_save_req(1, tid=0, seqnum=100))
+        rmap.checkpoint_save(
+            make_ckpt_save_req(1, tid=0, seqnum=100, rob_idx=100)
+        )
         rmap.sim_tick()
 
         assert rmap.is_ckpt_valid(0)
         assert rmap.is_ckpt_valid(1)
 
-        # Restore with SQ=80 → matches slot 0 (seqnum=50, largest <= 80)
-        rmap.checkpoint_restore(make_ckpt_restore_req(0, tid=0, seqnum=80))
+        # Restore with B=80, A=101 → matches slot 0 (tag rob_idx=50,
+        # youngest at-or-older-than B; slot 1's tag rob_idx=100 is newer
+        # than B and does not qualify)
+        rmap.checkpoint_restore(
+            make_ckpt_restore_req(0, tid=0, seqnum=80, rob_idx=80, alloc_ptr=101)
+        )
         rmap.sim_tick()
 
         assert rmap.is_restore_done()
         # Slot 0 should still be valid (the restored checkpoint)
         assert rmap.is_ckpt_valid(0)
-        # Slot 1 (seqnum=100 > 50) should be invalidated
+        # Slot 1 (ext 1 < restored ext 51: strictly newer) invalidated
         assert not rmap.is_ckpt_valid(1)
 
     def test_checkpoint_restore_no_match(self):
@@ -701,12 +738,17 @@ class TestCheckpointRestoreCAMLookup:
         """
         rmap = make_rename_map()
 
-        # Save one checkpoint with seqnum=100
-        rmap.checkpoint_save(make_ckpt_save_req(0, tid=0, seqnum=100))
+        # Save one checkpoint with seqnum=100 (tag rob_idx=100)
+        rmap.checkpoint_save(
+            make_ckpt_save_req(0, tid=0, seqnum=100, rob_idx=100)
+        )
         rmap.sim_tick()
 
-        # Restore with SQ=50 → no match (100 > 50, no checkpoint <= 50)
-        rmap.checkpoint_restore(make_ckpt_restore_req(0, tid=0, seqnum=50))
+        # Restore with B=50, A=101 → no qualify (tag rob_idx=100 is
+        # younger than the boundary; ext 1 < ext_B 51)
+        rmap.checkpoint_restore(
+            make_ckpt_restore_req(0, tid=0, seqnum=50, rob_idx=50, alloc_ptr=101)
+        )
         rmap.sim_tick()
 
         # restore_done should be False (no restore applied)
@@ -776,9 +818,13 @@ class TestCircularNextFreeAllocation:
         # Initial next_free should be 0
         assert rmap.get_ckpt_next_free() == 0
 
-        # Save 8 checkpoints (slots 0-7), verify pointer advances
+        # Save 8 checkpoints (slots 0-7), verify pointer advances.
+        # P8: distinct tags (rob_idx = seqnum) — the re-keyed duplicate
+        # (tid, tag) assert would reject identical tags.
         for i in range(8):
-            rmap.checkpoint_save(make_ckpt_save_req(i, tid=0, seqnum=i * 10))
+            rmap.checkpoint_save(
+                make_ckpt_save_req(i, tid=0, seqnum=i * 10, rob_idx=i * 10)
+            )
             rmap.sim_tick()
             assert rmap.get_ckpt_next_free() == (i + 1) % 8
 
@@ -786,6 +832,266 @@ class TestCircularNextFreeAllocation:
         assert rmap.get_ckpt_next_free() == 0
 
         # Save one more (9th) → pointer wraps to 1
-        rmap.checkpoint_save(make_ckpt_save_req(0, tid=0, seqnum=80))
+        rmap.checkpoint_save(
+            make_ckpt_save_req(0, tid=0, seqnum=80, rob_idx=80)
+        )
         rmap.sim_tick()
         assert rmap.get_ckpt_next_free() == 1
+
+
+def _bump_spec_map_int0(rmap, expected_index):
+    """Rename arch int reg 0 to the FreeList's next phys reg.
+
+    Bumps spec_map[0][0][0] by one allocation per call; the caller
+    asserts the resulting index.  Used to make checkpoint snapshots
+    distinguishable.
+    """
+    from o3.interfaces.types import RegId
+
+    lookup_req = make_lookup_req([False] * 32, [RegId()] * 32)
+    rename_req = make_rename_req(
+        [True] + [False] * 15,
+        [RegId(reg_class=0, index=0)] + [RegId()] * 15,
+    )
+    rmap.rename_bundle(lookup_req, rename_req, 0)
+    rmap.sim_tick()
+    assert rmap.get_spec_map_entry(0, 0, 0).index == expected_index
+
+
+class TestP8RobIdxTagCAM:
+    """P8 (plan-set 2026-09-25, ruling D7): rob_idx-keyed checkpoint tags.
+
+    The restore CAM ranks checkpoint tags (rob_idx, gen) by the extended
+    distance ext = genDelta * M + age, genDelta = (cur_gen - tag.gen)
+    mod 4, age = (A - tag.rob_idx) mod M, with A/cur_gen/B supplied on
+    the restore request.  Qualify ext(m) >= ext(B) (B included — the
+    original `<=' semantics), select MIN ext (the youngest qualifying
+    checkpoint — the original max-seqnum select).  An out-of-window tag
+    (genDelta >= 1) has ext >= M and can never outrank an in-window one.
+    """
+
+    def test_restore_no_valid_slots_cam_miss(self):
+        """Restore with no valid slots for the tid → CAM miss, no restore.
+
+        The CAM-miss fallback is rename's replay-all (no spec_map
+        restore): restore_done stays False and the maps are untouched.
+        tid=1 has no checkpoints (the boot seed belongs to tid 0).
+        """
+        rmap = make_rename_map()
+        before = rmap.get_spec_map_entry(0, 0, 0)
+
+        rmap.checkpoint_restore(
+            make_ckpt_restore_req(0, tid=1, seqnum=20, rob_idx=20, alloc_ptr=21)
+        )
+        rmap.sim_tick()
+
+        assert not rmap.is_restore_done()
+        assert rmap.get_spec_map_entry(0, 0, 0) is before
+
+    def test_distance_ordering_selects_youngest_qualifying(self):
+        """In-window tags: min extended distance wins among qualifiers.
+
+        Two in-window tags at rob_idx 30 (older) and 60 (younger);
+        boundary B=40 (A=101): only the older tag qualifies (age 71 >=
+        ext_B 61; the younger's age 11 < 61 is NEWER than B) and is
+        selected — reproducing the old max-seqnum<=SQ selection.
+        """
+        rmap = make_rename_map()
+
+        # Save slot 1 at tag rob_idx=30 (captures index 0)
+        rmap.checkpoint_save(
+            make_ckpt_save_req(1, tid=0, seqnum=30, rob_idx=30)
+        )
+        rmap.sim_tick()
+        # Save slot 2 at tag rob_idx=60 (captures index 8)
+        _bump_spec_map_int0(rmap, 8)
+        rmap.checkpoint_save(
+            make_ckpt_save_req(2, tid=0, seqnum=60, rob_idx=60)
+        )
+        rmap.sim_tick()
+
+        # Restore with B=40, A=101 → slot 1 (the only qualifier)
+        rmap.checkpoint_restore(
+            make_ckpt_restore_req(0, tid=0, seqnum=40, rob_idx=40, alloc_ptr=101)
+        )
+        rmap.sim_tick()
+
+        assert rmap.is_restore_done()
+        assert rmap.get_spec_map_entry(0, 0, 0).index == 0
+
+    def test_d7_out_of_window_tag_never_outranks_in_window(self):
+        """D7 alias case: a tag older than one window must NOT win.
+
+        With M=8: an ancient tag (rob_idx 5, gen 0 — one full window plus
+        one behind A=6, raw age 1) sits next to an in-window tag
+        (rob_idx 2, gen 1 — raw age 4).  Raw-age ranking would pick the
+        ancient tag (the wrap-alias hole); the extended distance ranks it
+        genDelta*M = 8+1 = 9 vs the in-window 4, so the in-window tag
+        wins.
+        """
+        rmap = make_rename_map(cfg_rob_max_entries=8)
+
+        # Save slot 1: tag (rob_idx 5, gen 0) — captures index 0
+        rmap.checkpoint_save(
+            make_ckpt_save_req(1, tid=0, seqnum=5, rob_idx=5, gen=0)
+        )
+        rmap.sim_tick()
+        # Save slot 2: tag (rob_idx 2, gen 1) — captures index 8
+        _bump_spec_map_int0(rmap, 8)
+        rmap.checkpoint_save(
+            make_ckpt_save_req(2, tid=0, seqnum=6, rob_idx=2, gen=1)
+        )
+        rmap.sim_tick()
+
+        # Restore at A=6, cur_gen=1, B=6: ext(slot1) = 1*8 + 1 = 9,
+        # ext(slot2) = 0*8 + 4 = 4 → MIN is slot 2 (in-window).
+        rmap.checkpoint_restore(
+            make_ckpt_restore_req(0, tid=0, seqnum=6, rob_idx=6, alloc_ptr=6, gen=1)
+        )
+        rmap.sim_tick()
+
+        assert rmap.is_restore_done()
+        # The IN-WINDOW tag's snapshot (index 8), not the ancient one's (0)
+        assert rmap.get_spec_map_entry(0, 0, 0).index == 8
+
+    def test_younger_invalidation_by_extended_distance(self):
+        """Younger-checkpoint invalidation ranks by extended distance.
+
+        With M=8, five tags at A=6, gen=1: (5, gen 0) ext 9,
+        (2, gen 1) ext 4, (4, gen 1) ext 2, (3, gen 1) ext 3,
+        (5, gen 1) ext 1.  Restoring at B=4 (ext_B 2) selects ext 2
+        (rob_idx 4, gen 1, slot 3); the strictly-newer tag ext 1
+        (rob_idx 5, gen 1, slot 5 — younger than the boundary, so it
+        failed the CAM qualifier) is invalidated; the older tags
+        (ext 3, 4, 9) survive.
+        """
+        rmap = make_rename_map(cfg_rob_max_entries=8)
+
+        rmap.checkpoint_save(
+            make_ckpt_save_req(1, tid=0, seqnum=1, rob_idx=5, gen=0)
+        )
+        rmap.sim_tick()
+        _bump_spec_map_int0(rmap, 8)
+        rmap.checkpoint_save(
+            make_ckpt_save_req(2, tid=0, seqnum=2, rob_idx=2, gen=1)
+        )
+        rmap.sim_tick()
+        _bump_spec_map_int0(rmap, 9)
+        rmap.checkpoint_save(
+            make_ckpt_save_req(3, tid=0, seqnum=3, rob_idx=4, gen=1)
+        )
+        rmap.sim_tick()
+        _bump_spec_map_int0(rmap, 10)
+        rmap.checkpoint_save(
+            make_ckpt_save_req(4, tid=0, seqnum=4, rob_idx=3, gen=1)
+        )
+        rmap.sim_tick()
+        _bump_spec_map_int0(rmap, 11)
+        rmap.checkpoint_save(
+            make_ckpt_save_req(5, tid=0, seqnum=5, rob_idx=5, gen=1)
+        )
+        rmap.sim_tick()
+
+        for m in (1, 2, 3, 4, 5):
+            assert rmap.is_ckpt_valid(m)
+
+        # Restore at A=6, cur_gen=1, B=4 (ext_B 2) → slot 5 (ext 1) is
+        # NEWER than the boundary and fails the CAM qualifier; slot 3
+        # (ext 2) is the youngest qualifier and is restored.
+        rmap.checkpoint_restore(
+            make_ckpt_restore_req(0, tid=0, seqnum=7, rob_idx=4, alloc_ptr=6, gen=1)
+        )
+        rmap.sim_tick()
+
+        assert rmap.is_restore_done()
+        # Slot 5 (ext 1 < restored ext 2: strictly newer) invalidated
+        assert not rmap.is_ckpt_valid(5)
+        # Older tags (ext 3, 4, 9) and the restored slot survive
+        assert rmap.is_ckpt_valid(1)
+        assert rmap.is_ckpt_valid(2)
+        assert rmap.is_ckpt_valid(3)
+        assert rmap.is_ckpt_valid(4)
+        # Restored spec_map is slot 3's snapshot (index 9)
+        assert rmap.get_spec_map_entry(0, 0, 0).index == 9
+
+    def test_trap_reseed_resets_next_free_first_save_overwrites(self):
+        """Post-trap re-seed: next_free reset to 0; first save overwrites
+        the boot seed (plan-set boot-slot fix)."""
+        rmap = make_rename_map()
+
+        # Two saves advance next_free to 2
+        rmap.checkpoint_save(
+            make_ckpt_save_req(0, tid=0, seqnum=10, rob_idx=10)
+        )
+        rmap.sim_tick()
+        rmap.checkpoint_save(
+            make_ckpt_save_req(1, tid=0, seqnum=20, rob_idx=20)
+        )
+        rmap.sim_tick()
+        assert rmap.get_ckpt_next_free() == 2
+
+        # Trap squash arch_map_restore → inval-all + slot-0 re-seed +
+        # next_free reset to 0
+        from o3.interfaces.renamemap_checkpoint_ifc import RenameMapArchRestoreReq
+
+        rmap.arch_map_restore(RenameMapArchRestoreReq(rmap_arch_restore_tid=0))
+        rmap.sim_tick()
+
+        assert rmap.get_ckpt_next_free() == 0
+        # Boot seed re-established in slot 0 with tag (rob_idx 0, gen 0)
+        assert rmap.is_ckpt_valid(0)
+        assert rmap.get_ckpt_robidx(0) == 0
+        assert rmap.get_ckpt_gen(0) == 0
+        assert not rmap.is_ckpt_valid(1)
+
+        # The FIRST post-reseed save overwrites slot 0 (the boot seed)
+        rmap.checkpoint_save(
+            make_ckpt_save_req(
+                0, tid=0, seqnum=30, rob_idx=30, gen=1
+            )
+        )
+        rmap.sim_tick()
+        assert rmap.is_save_done()
+        assert rmap.get_ckpt_next_free() == 1
+        assert rmap.get_ckpt_robidx(0) == 30
+        assert rmap.get_ckpt_gen(0) == 1
+
+    def test_slot0_duplicate_save_exempt(self):
+        """Slot 0 is exempt from the duplicate-(tid, tag) save assert.
+
+        The boot seed tag (rob_idx 0, gen 0) legitimately collides with a
+        save of the first instruction after a (re)seed (rob_idx 0 wraps
+        with the alloc pointer).
+        """
+        rmap = make_rename_map()
+
+        # Boot seed in slot 0 holds tag (rob_idx 0, gen 0).  Saving the
+        # same tag into slot 1 must NOT trip the duplicate assert.
+        rmap.checkpoint_save(
+            make_ckpt_save_req(1, tid=0, seqnum=0, rob_idx=0, gen=0)
+        )
+        rmap.sim_tick()
+        assert rmap.is_save_done()
+        assert rmap.is_ckpt_valid(1)
+        assert rmap.get_ckpt_robidx(1) == 0
+        assert rmap.get_ckpt_gen(1) == 0
+
+    def test_duplicate_tag_assert_still_fires(self):
+        """The re-keyed duplicate-(tid, tag) assert still fires for two
+        non-boot-slot saves with identical tags."""
+        import pytest
+
+        rmap = make_rename_map()
+
+        rmap.checkpoint_save(
+            make_ckpt_save_req(2, tid=0, seqnum=50, rob_idx=50, gen=1)
+        )
+        rmap.sim_tick()
+        assert rmap.is_ckpt_valid(2)
+
+        # Same tag into a different (non-zero) slot → assert
+        with pytest.raises(AssertionError):
+            rmap.checkpoint_save(
+                make_ckpt_save_req(3, tid=0, seqnum=51, rob_idx=50, gen=1)
+            )
+            rmap.sim_tick()

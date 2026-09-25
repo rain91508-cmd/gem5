@@ -161,6 +161,15 @@ class ROBReadHeadResp:
     done_squashing_per_thread: List[bool] = field(
         default_factory=lambda: [True] * P.MaxThreads
     )
+    # P8 (plan-set 2026-09-25): ROB window state export for the rob_idx-keyed
+    # checkpoint tags (ruling D7).  alloc_ptr = tail_ptr (next slot to
+    # allocate); gen = 2-bit per-thread window-generation counter.
+    alloc_ptr_per_thread: List[int] = field(
+        default_factory=lambda: [0] * P.MaxThreads
+    )
+    gen_per_thread: List[int] = field(
+        default_factory=lambda: [0] * P.MaxThreads
+    )
     can_commit: bool = False
     free_entries: int = 0
     # Find support (combinational lookup by seqnum)
@@ -181,6 +190,8 @@ class ROBReadHeadResp:
             "entries_changed": list(self.entries_changed),
             "youngest_seqnum": [_u48(v) for v in self.youngest_seqnum],
             "done_squashing_per_thread": list(self.done_squashing_per_thread),
+            "alloc_ptr_per_thread": list(self.alloc_ptr_per_thread),
+            "gen_per_thread": list(self.gen_per_thread),
             "can_commit": bool(self.can_commit),
             "free_entries": self.free_entries,
             "find_inst": self.find_inst.to_dict(),
@@ -214,6 +225,10 @@ class ROBReadHeadResp:
             done_squashing_per_thread=d.get(
                 "done_squashing_per_thread", [True] * P.MaxThreads
             ),
+            alloc_ptr_per_thread=d.get(
+                "alloc_ptr_per_thread", [0] * P.MaxThreads
+            ),
+            gen_per_thread=d.get("gen_per_thread", [0] * P.MaxThreads),
             can_commit=d.get("can_commit", False),
             free_entries=d.get("free_entries", 0),
             find_inst=ROBHeadInst.from_dict(
@@ -409,25 +424,38 @@ class ROBCkptSaveReq:
     """Rename -> ROB checkpoint save metadata (spec §1.5, ADR 0005).
 
     On save, the ROB records:
-      - ``ckpt_seqnum[tid] = seqnum`` (the trigger instruction's seqNum)
-      - ``ckpt_slot_index[tid] = tail_ptr[tid]`` (SRAM slot where the
-        trigger will be inserted; pre-rename capture per ADR 0005 §8)
+      - ``ckpt_seqnum[tid] = seqnum`` (the trigger instruction's seqNum;
+        diagnostic payload since P8)
+      - ``ckpt_slot_index[tid] = rob_idx`` (SRAM slot where the trigger
+        is inserted)
 
-    The trigger itself is not yet in the ROB at save time.  After save,
-    Rename resumes and inserts the trigger at ``tail_ptr[tid]``, making
-    that slot the oldest surviving entry when this checkpoint is later
-    restored (Phase 2 walk range: ``ckpt_seqnum < seqnum <= SQ``).
+    P8 (plan-set 2026-09-25): ``rob_idx`` carries the trigger's assigned
+    ROB slot (``rob_insert_resp.rob_idx[ckpt_trigger_offset]``).  The
+    previous ``tail_ptr % max_entries`` computation equals the FIRST
+    insert's slot, which differs from the trigger's slot whenever the
+    trigger sits at a non-zero offset in the rename bundle (ADR 0005 C5
+    collects older non-trigger instructions before it).  Rename, holding
+    the authoritative insert response, supplies the exact slot.
     """
 
     tid: int = 0
     seqnum: int = 0
+    rob_idx: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"tid": self.tid, "seqnum": _u48(self.seqnum)}
+        return {
+            "tid": self.tid,
+            "seqnum": _u48(self.seqnum),
+            "rob_idx": int(self.rob_idx),
+        }
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "ROBCkptSaveReq":
-        return cls(tid=d.get("tid", 0), seqnum=d.get("seqnum", 0))
+        return cls(
+            tid=d.get("tid", 0),
+            seqnum=d.get("seqnum", 0),
+            rob_idx=d.get("rob_idx", 0),
+        )
 
 
 @dataclass
@@ -704,6 +732,14 @@ class ROBToCommitResp:
     rob_youngest_seqnum: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
     )
+    # P8 (plan-set 2026-09-25, ruling D7): ROB window state export (see
+    # ROBReadHeadResp.alloc_ptr_per_thread / gen_per_thread).
+    rob_alloc_ptr_per_thread: List[int] = field(
+        default_factory=lambda: [0] * P.MaxThreads
+    )
+    rob_gen_per_thread: List[int] = field(
+        default_factory=lambda: [0] * P.MaxThreads
+    )
     rob_clear_can_commit_ack: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
@@ -726,6 +762,8 @@ class ROBToCommitResp:
             "rob_is_empty_per_thread": list(self.rob_is_empty_per_thread),
             "rob_entries_changed": list(self.rob_entries_changed),
             "rob_youngest_seqnum": [_u48(v) for v in self.rob_youngest_seqnum],
+            "rob_alloc_ptr_per_thread": list(self.rob_alloc_ptr_per_thread),
+            "rob_gen_per_thread": list(self.rob_gen_per_thread),
             "rob_clear_can_commit_ack": bool(self.rob_clear_can_commit_ack),
         }
 
@@ -766,6 +804,12 @@ class ROBToCommitResp:
             ),
             rob_youngest_seqnum=d.get(
                 "rob_youngest_seqnum", [0] * P.MaxThreads
+            ),
+            rob_alloc_ptr_per_thread=d.get(
+                "rob_alloc_ptr_per_thread", [0] * P.MaxThreads
+            ),
+            rob_gen_per_thread=d.get(
+                "rob_gen_per_thread", [0] * P.MaxThreads
             ),
             rob_clear_can_commit_ack=d.get("rob_clear_can_commit_ack", False),
         )

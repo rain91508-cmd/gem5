@@ -204,6 +204,8 @@ In the PyMTL3 CL model the map is modeled as updated immediately, so the bypass 
 
 > **Implementation note (CONTEXT.md item 18):** `ckpt_seqNum`, `ckpt_tid`, `ckpt_valid` are not stored in the current PyMTL3 CL model. The spec is correct; the implementation deviates.
 
+> **Update (ADR o3_control 0009, 2026-09-25 — seqnum-removal P8):** the checkpoint tag is now stored, re-keyed off the 48-bit seqnum: per-slot `ckpt_robidx[slot]` (the trigger instruction's rob_idx, captured from the ROB insert response in the same update that issues the save) plus a 2-bit window-generation `ckpt_gen[slot]` (the ROB's per-thread alloc-wrap counter at save time). Restore selects the **youngest qualifying** checkpoint — minimum extended distance `genΔ × maxE + age(e)` with `age(e) = (alloc_ptr − e) mod maxE` over qualifiers `valid ∧ tid ∧ ext ≥ ext(boundary)` — and younger-checkpoint invalidation drops strictly-newer tags (`ext < ext(restored)`). The extended key is monotonic across 4 windows, so a tag older than one partition can never outrank an in-window one (the wrap-alias fix); a construction-time assert pins `NumCheckpoints × SquashCheckpointInterval < per-thread partition`. The seqnum columns remain as diagnostic payload. Dual-key transition: the ROB walk Phase-2 bound and rename beat classification stay seqnum-keyed until P7 (squash ranges). Boundary keys per restore caller: mispredict = `ic_misp_rob_idx`; trap = fault-slot rob_idx / `robhi_rob_idx`; squashAfter = head `robhi_rob_idx`. Boot slot 0 re-seed (trap arch-restore) also resets the checkpoint free pointer, and slot 0 is exempt from the duplicate-save assert.
+
 ### 3.5 Wiring Dependencies and Constants
 
 | Dependency | Target | Description | C++ Source |

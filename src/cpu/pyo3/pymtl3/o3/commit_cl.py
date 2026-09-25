@@ -219,6 +219,11 @@ class CommitCL(Component):
         s._state_has_stores_to_wb_prev = [False] * s._cfg_max_threads
         s._state_squash_after_seqnum = [0] * s._cfg_max_threads
         s._state_squash_after_pc = [0] * s._cfg_max_threads
+        # P8 (plan-set 2026-09-25): the SquashAfter instruction's rob_idx,
+        # captured at Phase-1 set (head is still that instr) — same pattern
+        # as cmt_simple_bb_idx — and used as the restore boundary key B at
+        # Phase-2 squash fire (head has advanced past it by then).
+        s._state_squash_after_rob_idx = [0] * s._cfg_max_threads
         s._state_no_squash_from_tc = [False] * s._cfg_max_threads
         # FIP ring buffer (ADR 0002): data + head + tail + count per thread
         s._state_fip_data = _make_fip_data()
@@ -288,6 +293,8 @@ class CommitCL(Component):
         s._next_has_stores_to_wb_prev = [False] * s._cfg_max_threads
         s._next_squash_after_seqnum = [0] * s._cfg_max_threads
         s._next_squash_after_pc = [0] * s._cfg_max_threads
+        # P8: next mirror of the SquashAfter instruction's rob_idx.
+        s._next_squash_after_rob_idx = [0] * s._cfg_max_threads
         s._next_no_squash_from_tc = [False] * s._cfg_max_threads
         # Track whether the faulting instruction's retire has been sent
         # during ROBSquashing (deferred from trap-detection time).
@@ -342,6 +349,11 @@ class CommitCL(Component):
         s._next_bc_trap_squash = [False] * s._cfg_max_threads
         s._next_bc_rename_commit_seqnum = [0] * s._cfg_max_threads
         s._next_bc_rename_squash_seqnum = [0] * s._cfg_max_threads
+        # P8 (plan-set 2026-09-25, ruling D7): rob_idx boundary key + ROB
+        # window state export (read by o3_control_cl for the bc bus).
+        s._next_bc_rename_squash_rob_idx = [0] * s._cfg_max_threads
+        s._next_bc_rob_alloc_ptr = [0] * s._cfg_max_threads
+        s._next_bc_rob_gen = [0] * s._cfg_max_threads
         s._next_bc_rename_rob_squashing = [False] * s._cfg_max_threads
         s._next_bc_free_rob_entries = [0] * s._cfg_max_threads
         s._next_bc_rob_empty = [False] * s._cfg_max_threads
@@ -597,6 +609,10 @@ class CommitCL(Component):
                     s._state_squash_after_seqnum[tid]
                 )
                 s._next_squash_after_pc[tid] = s._state_squash_after_pc[tid]
+                # P8: carry forward the SquashAfter rob_idx mirror.
+                s._next_squash_after_rob_idx[tid] = (
+                    s._state_squash_after_rob_idx[tid]
+                )
                 # Per-cycle flag: cleared each cycle, set in trap handling
                 s._next_no_squash_from_tc[tid] = False
                 # FIP ring buffer: copy data array + pointers (ADR 0002)
@@ -681,6 +697,14 @@ class CommitCL(Component):
                 s._next_bc_trap_squash[tid] = False
                 s._next_bc_rename_commit_seqnum[tid] = 0
                 s._next_bc_rename_squash_seqnum[tid] = 0
+                # P8 (plan-set 2026-09-25, ruling D7): rob_idx boundary key
+                # and the ROB window state export for the rob_idx-keyed
+                # checkpoint tags.  The boundary is set by whichever squash
+                # source fires this cycle; the window state is refreshed
+                # from rob_resp in Section 7 every cycle.
+                s._next_bc_rename_squash_rob_idx[tid] = 0
+                s._next_bc_rob_alloc_ptr[tid] = 0
+                s._next_bc_rob_gen[tid] = 0
                 s._next_bc_rename_rob_squashing[tid] = False
                 # Safe defaults: ROB is empty after reset, all entries free.
                 s._next_bc_free_rob_entries[tid] = s._cfg_rob_size
@@ -746,6 +770,11 @@ class CommitCL(Component):
                 )
                 rob_resp.rob_entries_changed = list(head_resp.entries_changed)
                 rob_resp.rob_youngest_seqnum = list(head_resp.youngest_seqnum)
+                # P8: forward the ROB window state export (alloc ptr + gen).
+                rob_resp.rob_alloc_ptr_per_thread = list(
+                    head_resp.alloc_ptr_per_thread
+                )
+                rob_resp.rob_gen_per_thread = list(head_resp.gen_per_thread)
                 rob_resp.rob_can_commit = head_resp.can_commit
                 rob_resp.rob_free_entries = head_resp.free_entries
                 rob_resp.rob_find_inst = head_resp.find_inst
@@ -892,6 +921,22 @@ class CommitCL(Component):
                     s._next_bc_rename_rob_squashing[tid] = True
                     s._next_bc_iew_rob_squashing[tid] = True
                     s._next_bc_rename_squash_seqnum[tid] = sq_seqnum
+                    # P8 (ruling D7): trap boundary rob_idx.  The faulting
+                    # instruction sits at the ROB head; the seqnum boundary
+                    # is head_sn - 1, so the rob_idx boundary is the head's
+                    # own slot minus one (raw value — the restore CAM's
+                    # (A - B) mod maxE arithmetic is mod-invariant).  With
+                    # no valid head the seqnum boundary is
+                    # lastCommitedSeqNum; no rob_idx naming survives, so
+                    # carry the documented "no anchor" -1 (rename's trap
+                    # path performs arch_map_restore and runs NO restore
+                    # CAM, so this is diagnostic-only today).
+                    if rob_resp is not None and rob_resp.rob_head_valid:
+                        s._next_bc_rename_squash_rob_idx[tid] = (
+                            rob_resp.rob_head_inst.robhi_rob_idx - 1
+                        )
+                    else:
+                        s._next_bc_rename_squash_rob_idx[tid] = -1
                     s._next_bc_done_seqnum[tid] = sq_seqnum
                     # Drive the trap redirect PC (set by cpu_trap during fault
                     # detection).  For bare-metal, this is the trap vector
@@ -929,6 +974,13 @@ class CommitCL(Component):
                     s._next_bc_rename_rob_squashing[tid] = True
                     s._next_bc_iew_rob_squashing[tid] = True
                     s._next_bc_rename_squash_seqnum[tid] = sq_seqnum
+                    # P8 (ruling D7): squashAfter boundary rob_idx — the
+                    # SquashAfter instruction's OWN slot, latched at
+                    # Phase-1 set (head was still that instr; at Phase-2
+                    # fire head has advanced past it).
+                    s._next_bc_rename_squash_rob_idx[tid] = (
+                        s._state_squash_after_rob_idx[tid]
+                    )
                     s._next_bc_done_seqnum[tid] = sq_seqnum
                     # Drive bc_squash_inst from buffered instruction
                     sq_inst = _make_bc_squash_inst()
@@ -993,6 +1045,19 @@ class CommitCL(Component):
                             s._next_bc_rename_squash_seqnum[tid] = (
                                 squashed_inst
                             )
+                            # P8 (ruling D7): boundary rob_idx.  Default:
+                            # the squashing instruction named by
+                            # ic_squash_rob_idx (memory-ordering violation);
+                            # include=True means the instruction itself is
+                            # squashed, matching the seqnum boundary's -1.
+                            # The branch-mispredict loop below overwrites
+                            # this with ic_misp_rob_idx.
+                            _p8_inc_off = (
+                                1 if iew.ic_include_squash_inst[tid] else 0
+                            )
+                            s._next_bc_rename_squash_rob_idx[tid] = (
+                                iew.ic_squash_rob_idx[tid] - _p8_inc_off
+                            )
                             s._next_bc_done_seqnum[tid] = squashed_inst
                             s._next_bc_commit_pc[tid] = iew.ic_next_pc[tid]
                             # Set bc_squash_inst for IEW squash.
@@ -1017,6 +1082,17 @@ class CommitCL(Component):
                                         )
                                         s._next_bc_mispredict_inst[tid] = (
                                             mp_inst
+                                        )
+                                        # P8 (ruling D7): branch-mispredict
+                                        # boundary rob_idx.  include=False
+                                        # (keep branch, squash younger), so
+                                        # the boundary IS the branch's slot —
+                                        # matching the seqnum boundary
+                                        # (= the branch's own seqnum).
+                                        s._next_bc_rename_squash_rob_idx[
+                                            tid
+                                        ] = (
+                                            mp.ic_misp_rob_idx - _p8_inc_off
                                         )
                                         s._next_bc_branch_taken[tid] = (
                                             iew.ic_branch_taken[tid]
@@ -2227,6 +2303,14 @@ class CommitCL(Component):
                                 s._next_squash_after_seqnum[selected_tid] = (
                                     head.robhi_seqnum
                                 )
+                                # P8 (plan-set 2026-09-25): latch the
+                                # SquashAfter instruction's OWN rob_idx
+                                # here (head is still this instr); used as
+                                # the restore boundary key B at Phase-2
+                                # squash fire, where head has advanced.
+                                s._next_squash_after_rob_idx[
+                                    selected_tid
+                                ] = head.robhi_rob_idx
                                 s._next_squash_after_pc[selected_tid] = (
                                     head.robhi_pc + head.robhi_inst_size
                                 )
@@ -2534,6 +2618,26 @@ class CommitCL(Component):
                     s._next_bc_free_rob_entries[tid] = (
                         rob_resp.rob_free_entries_per_thread[tid]
                     )
+                    # P8 (ruling D7): refresh the ROB window state export
+                    # (alloc pointer + window generation) every cycle so
+                    # Rename's restore CAM and gen-at-save stamping see
+                    # live ROB state.  Guarded for legacy/test resp
+                    # objects whose per-thread lists may be shorter than
+                    # cfg_max_threads (default 0 = "no window state").
+                    _p8_alloc_list = getattr(
+                        rob_resp, "rob_alloc_ptr_per_thread", []
+                    )
+                    _p8_gen_list = getattr(
+                        rob_resp, "rob_gen_per_thread", []
+                    )
+                    s._next_bc_rob_alloc_ptr[tid] = (
+                        _p8_alloc_list[tid]
+                        if tid < len(_p8_alloc_list)
+                        else 0
+                    )
+                    s._next_bc_rob_gen[tid] = (
+                        _p8_gen_list[tid] if tid < len(_p8_gen_list) else 0
+                    )
                     s._next_bc_used_rob[tid] = rob_resp.rob_entries_changed[
                         tid
                     ]
@@ -2809,6 +2913,7 @@ class CommitCL(Component):
                 s._state_has_stores_to_wb_prev = [False] * s._cfg_max_threads
                 s._state_squash_after_seqnum = [0] * s._cfg_max_threads
                 s._state_squash_after_pc = [0] * s._cfg_max_threads
+                s._state_squash_after_rob_idx = [0] * s._cfg_max_threads
                 s._state_no_squash_from_tc = [False] * s._cfg_max_threads
                 s._state_fip_data = _make_fip_data()
                 s._state_fip_head = [0] * s._cfg_max_threads
@@ -2854,6 +2959,7 @@ class CommitCL(Component):
                 s._next_has_stores_to_wb_prev = [False] * s._cfg_max_threads
                 s._next_squash_after_seqnum = [0] * s._cfg_max_threads
                 s._next_squash_after_pc = [0] * s._cfg_max_threads
+                s._next_squash_after_rob_idx = [0] * s._cfg_max_threads
                 s._next_no_squash_from_tc = [False] * s._cfg_max_threads
                 s._next_fip_data = _make_fip_data()
                 s._next_fip_head = [0] * s._cfg_max_threads
@@ -2896,6 +3002,10 @@ class CommitCL(Component):
                 s._next_bc_trap_squash = [False] * s._cfg_max_threads
                 s._next_bc_rename_commit_seqnum = [0] * s._cfg_max_threads
                 s._next_bc_rename_squash_seqnum = [0] * s._cfg_max_threads
+                # P8: reset the rob_idx boundary + window state exports.
+                s._next_bc_rename_squash_rob_idx = [0] * s._cfg_max_threads
+                s._next_bc_rob_alloc_ptr = [0] * s._cfg_max_threads
+                s._next_bc_rob_gen = [0] * s._cfg_max_threads
                 s._next_bc_rename_rob_squashing = [False] * s._cfg_max_threads
                 s._next_bc_free_rob_entries = [0] * s._cfg_max_threads
                 s._next_bc_rob_empty = [False] * s._cfg_max_threads
@@ -2931,6 +3041,10 @@ class CommitCL(Component):
                     )
                     s._state_squash_after_seqnum[tid] = (
                         s._next_squash_after_seqnum[tid]
+                    )
+                    # P8: commit the SquashAfter rob_idx latch.
+                    s._state_squash_after_rob_idx[tid] = (
+                        s._next_squash_after_rob_idx[tid]
                     )
                     s._state_squash_after_pc[tid] = s._next_squash_after_pc[
                         tid

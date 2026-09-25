@@ -359,16 +359,19 @@ def rob_clear_can_commit(rob, tid=0, seqnum=0):
     )
 
 
-def rob_ckpt_save(rob, tid=0, seqnum=0):
+def rob_ckpt_save(rob, tid=0, seqnum=0, rob_idx=0):
     """Issue checkpoint save via rob_ckpt_save CalleeIfcCL (ADR 0005, §1.5).
 
     On save, the ROB records ``ckpt_seqnum[tid] = seqnum`` and
-    ``ckpt_slot_index[tid] = tail_ptr[tid]`` (slot where the trigger
-    will be inserted; pre-rename capture per ADR 0005 §8).
+    ``ckpt_slot_index[tid] = rob_idx`` (P8, plan-set 2026-09-25: the
+    trigger's assigned ROB slot, supplied by Rename from the insert
+    response).
     """
     from o3.interfaces.commit_rob_ifc import ROBCkptSaveReq
 
-    return rob.rob_ckpt_save(ROBCkptSaveReq(tid=tid, seqnum=seqnum))
+    return rob.rob_ckpt_save(
+        ROBCkptSaveReq(tid=tid, seqnum=seqnum, rob_idx=rob_idx)
+    )
 
 
 def rob_ckpt_restore(rob, tid=0, seqnum=0):

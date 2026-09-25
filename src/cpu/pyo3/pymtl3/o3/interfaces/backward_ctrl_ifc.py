@@ -209,6 +209,22 @@ class BackwardCtrlBus:
     bc_rename_squash_seqnum: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
     )
+    # P8 (plan-set 2026-09-25, ruling D7): rob_idx-keyed checkpoint restore.
+    # bc_rename_squash_rob_idx: boundary rob_idx B for the restore CAM
+    #   (raw unnormalized value; the CAM's (A - B) mod maxE arithmetic is
+    #   invariant to B + k*maxE).  Valid only on cycles where
+    #   bc_rename_squash[tid] is True.
+    # bc_rob_alloc_ptr / bc_rob_gen: the ROB's per-thread alloc pointer
+    #   (tail_ptr) and 2-bit window-generation counter, exported EVERY
+    #   cycle (commit reads them from rob_read_head) so Rename can rank
+    #   checkpoint tags by extended distance and stamp gen-at-save.
+    bc_rename_squash_rob_idx: List[int] = field(
+        default_factory=lambda: [0] * P.MaxThreads
+    )
+    bc_rob_alloc_ptr: List[int] = field(
+        default_factory=lambda: [0] * P.MaxThreads
+    )
+    bc_rob_gen: List[int] = field(default_factory=lambda: [0] * P.MaxThreads)
     bc_rename_rob_squashing: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
     )
@@ -301,6 +317,9 @@ class BackwardCtrlBus:
             "bc_rename_squash_seqnum": [
                 _u48(v) for v in self.bc_rename_squash_seqnum
             ],
+            "bc_rename_squash_rob_idx": list(self.bc_rename_squash_rob_idx),
+            "bc_rob_alloc_ptr": list(self.bc_rob_alloc_ptr),
+            "bc_rob_gen": list(self.bc_rob_gen),
             "bc_rename_rob_squashing": list(self.bc_rename_rob_squashing),
             "bc_free_iq_entries": list(self.bc_free_iq_entries),
             "bc_iq_dispatched": list(self.bc_iq_dispatched),
@@ -354,6 +373,11 @@ class BackwardCtrlBus:
             bc_rename_squash_seqnum=d.get(
                 "bc_rename_squash_seqnum", [0] * P.MaxThreads
             ),
+            bc_rename_squash_rob_idx=d.get(
+                "bc_rename_squash_rob_idx", [0] * P.MaxThreads
+            ),
+            bc_rob_alloc_ptr=d.get("bc_rob_alloc_ptr", [0] * P.MaxThreads),
+            bc_rob_gen=d.get("bc_rob_gen", [0] * P.MaxThreads),
             bc_rename_rob_squashing=d.get(
                 "bc_rename_rob_squashing", [False] * P.MaxThreads
             ),

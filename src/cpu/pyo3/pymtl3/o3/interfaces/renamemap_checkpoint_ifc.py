@@ -27,7 +27,16 @@ class RenameMapCheckpointSaveReq:
     ``rmap_ckpt_seqnum`` carries the trigger instruction's sequence
     number (per ADR 0005 §8 pre-rename capture: ``ckpt_seqNum =
     trigger.seqNum``).  Stored per-slot for CAM-driven restore lookup
-    (§4.6 Phase 1).
+    (§4.6 Phase 1).  P8 (plan-set 2026-09-25): the seqnum is DIAGNOSTIC
+    payload only — the restore CAM is keyed on the (rob_idx, gen) tag.
+
+    ``rmap_ckpt_rob_idx`` carries the trigger instruction's ROB slot
+    index (``rob_insert_resp.rob_idx[ckpt_trigger_offset]``, captured in
+    the same @update_once that issues the save).  Together with
+    ``rmap_ckpt_gen`` (the ROB's 2-bit per-thread window generation at
+    save time) it forms the checkpoint tag ``(rob_idx, gen)`` used by
+    the restore CAM's extended-distance ranking (plan-set 2026-09-25
+    P8, ruling D7).
     """
 
     rmap_ckpt_save_valid: bool = False
@@ -35,7 +44,9 @@ class RenameMapCheckpointSaveReq:
         0  # ceil(log2(NumCheckpoints)) - Checkpoint slot ID to save into
     )
     rmap_ckpt_tid: int = 0  # ThreadIdWidth - Thread ID
-    rmap_ckpt_seqnum: int = 0  # SeqNumWidth - Trigger instruction seqnum
+    rmap_ckpt_seqnum: int = 0  # SeqNumWidth - Trigger seqnum (diagnostic)
+    rmap_ckpt_rob_idx: int = 0  # RobIdxWidth - Trigger ROB slot (tag)
+    rmap_ckpt_gen: int = 0  # 2-bit - ROB window generation at save (tag)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -43,6 +54,8 @@ class RenameMapCheckpointSaveReq:
             "rmap_ckpt_id": _u8(self.rmap_ckpt_id),
             "rmap_ckpt_tid": int(self.rmap_ckpt_tid) & 0xF,
             "rmap_ckpt_seqnum": _u48(self.rmap_ckpt_seqnum),
+            "rmap_ckpt_rob_idx": int(self.rmap_ckpt_rob_idx),
+            "rmap_ckpt_gen": int(self.rmap_ckpt_gen) & 0x3,
         }
 
     @classmethod
@@ -52,6 +65,8 @@ class RenameMapCheckpointSaveReq:
             rmap_ckpt_id=d.get("rmap_ckpt_id", 0),
             rmap_ckpt_tid=d.get("rmap_ckpt_tid", 0),
             rmap_ckpt_seqnum=d.get("rmap_ckpt_seqnum", 0),
+            rmap_ckpt_rob_idx=d.get("rmap_ckpt_rob_idx", 0),
+            rmap_ckpt_gen=d.get("rmap_ckpt_gen", 0),
         )
 
 
@@ -93,13 +108,21 @@ class RenameMapCheckpointRestoreReq:
     The restore is asserted simultaneously with the matching FreeList restore
     (``fl_ckpt_restore_valid``) using the same slot ID (per ADR 0003).
 
-    ``rmap_ckpt_restore_seqnum`` carries the squash-point sequence number
-    (SQ).  Per ADR 0005 §4.6 Phase 1, RenameMap performs a CAM lookup
-    across all checkpoint slots to find the largest ``ckpt_seqNum``
-    such that ``ckpt_valid[slot] AND ckpt_tid[slot] == tid AND
-    ckpt_seqNum[slot] <= SQ``.  The ``rmap_ckpt_restore_id`` field is
-    ignored when CAM lookup is used (kept for backward compatibility
-    with direct-slot restore).
+    ``rmap_ckpt_restore_seqnum`` carries the squash-point sequence
+    number (SQ).  P8 (plan-set 2026-09-25): the seqnum is DIAGNOSTIC
+    payload only (Phase 2/3 beat classification stays seqnum-keyed per
+    the dual-key transition).
+
+    The restore CAM is keyed on rob_idx extended distance (plan-set
+    2026-09-25 P8, ruling D7): the new fields carry the boundary key and
+    the ROB window state needed to rank checkpoint tags
+    ``(rob_idx, gen)`` —
+      - ``rmap_ckpt_restore_rob_idx``: boundary rob_idx B (raw value;
+        the CAM's modular arithmetic is invariant to B + k*maxE),
+      - ``rmap_ckpt_restore_alloc_ptr``: the thread's ROB alloc pointer
+        A at squash time,
+      - ``rmap_ckpt_restore_gen``: the ROB's current 2-bit window
+        generation.
     """
 
     rmap_ckpt_restore_valid: bool = False
@@ -107,7 +130,10 @@ class RenameMapCheckpointRestoreReq:
         0  # ceil(log2(NumCheckpoints)) - Checkpoint slot ID to restore from
     )
     rmap_ckpt_restore_tid: int = 0  # ThreadIdWidth - Thread ID
-    rmap_ckpt_restore_seqnum: int = 0  # SeqNumWidth - Squash point seqnum (SQ)
+    rmap_ckpt_restore_seqnum: int = 0  # SeqNumWidth - Squash point (diagnostic)
+    rmap_ckpt_restore_rob_idx: int = 0  # Boundary rob_idx B (restore CAM key)
+    rmap_ckpt_restore_alloc_ptr: int = 0  # ROB alloc pointer A (restore CAM)
+    rmap_ckpt_restore_gen: int = 0  # 2-bit - current window generation
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -115,6 +141,11 @@ class RenameMapCheckpointRestoreReq:
             "rmap_ckpt_restore_id": _u8(self.rmap_ckpt_restore_id),
             "rmap_ckpt_restore_tid": int(self.rmap_ckpt_restore_tid) & 0xF,
             "rmap_ckpt_restore_seqnum": _u48(self.rmap_ckpt_restore_seqnum),
+            "rmap_ckpt_restore_rob_idx": int(self.rmap_ckpt_restore_rob_idx),
+            "rmap_ckpt_restore_alloc_ptr": int(
+                self.rmap_ckpt_restore_alloc_ptr
+            ),
+            "rmap_ckpt_restore_gen": int(self.rmap_ckpt_restore_gen) & 0x3,
         }
 
     @classmethod
@@ -124,6 +155,11 @@ class RenameMapCheckpointRestoreReq:
             rmap_ckpt_restore_id=d.get("rmap_ckpt_restore_id", 0),
             rmap_ckpt_restore_tid=d.get("rmap_ckpt_restore_tid", 0),
             rmap_ckpt_restore_seqnum=d.get("rmap_ckpt_restore_seqnum", 0),
+            rmap_ckpt_restore_rob_idx=d.get("rmap_ckpt_restore_rob_idx", 0),
+            rmap_ckpt_restore_alloc_ptr=d.get(
+                "rmap_ckpt_restore_alloc_ptr", 0
+            ),
+            rmap_ckpt_restore_gen=d.get("rmap_ckpt_restore_gen", 0),
         )
 
 

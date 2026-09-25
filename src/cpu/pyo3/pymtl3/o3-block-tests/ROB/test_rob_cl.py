@@ -961,8 +961,11 @@ class TestSquashRecoveryWalkADR0005:
         assert rob.get_tail_ptr(0) == 2
 
         # Save checkpoint with seqnum=3 (trigger's seqnum, not yet in ROB).
-        # ckpt_slot_index should be tail_ptr=2 (where trigger will go).
-        resp = rob_ckpt_save(rob, tid=0, seqnum=3)
+        # P8 (plan-set 2026-09-25): ckpt_slot_index = the trigger's ROB
+        # slot supplied on the request (rob_idx=2 — the slot at tail_ptr,
+        # where the trigger will be inserted; Rename holds the
+        # authoritative insert response).
+        resp = rob_ckpt_save(rob, tid=0, seqnum=3, rob_idx=2)
         assert resp.ack is True
         rob.sim_tick()  # @update_ff commits the state update
         assert rob.get_ckpt_seqnum(0) == 3

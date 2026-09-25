@@ -66,11 +66,26 @@ def make_decode_req(insts, tid=0):
 
 def make_backward_ctrl(tid=0, free_rob=192, free_iq=64, free_lq=32, free_sq=32,
                        rob_empty=True, squash=False, squash_seqnum=0,
-                       iew_block=False, iew_unblock=False):
-    """Create a BackwardCtrlBus for testing."""
+                       iew_block=False, iew_unblock=False,
+                       rob_alloc_ptr=None, rob_gen=0,
+                       squash_rob_idx=None):
+    """Create a BackwardCtrlBus for testing.
+
+    P8 (plan-set 2026-09-25, ruling D7): ``rob_alloc_ptr``/``rob_gen``
+    carry the ROB window state export and ``squash_rob_idx`` the restore
+    boundary key.  Defaults build a consistent small-standalone world:
+    alloc_ptr = squash_seqnum + 1 (just past the boundary; 1 when not
+    squashing) and squash_rob_idx = squash_seqnum (include=False
+    boundary), so the boot-seed tag (rob_idx 0, gen 0) always qualifies
+    and selects exactly as under the old seqnum CAM.
+    """
     from o3.interfaces.backward_ctrl_ifc import BackwardCtrlBus, CommitInfo
     from o3.params import O3Params as P
 
+    if rob_alloc_ptr is None:
+        rob_alloc_ptr = (squash_seqnum + 1) if squash else 1
+    if squash_rob_idx is None:
+        squash_rob_idx = squash_seqnum if squash else 0
     bc = BackwardCtrlBus()
     for t in range(P.MaxThreads):
         bc.bc_free_rob_entries[t] = free_rob
@@ -80,9 +95,13 @@ def make_backward_ctrl(tid=0, free_rob=192, free_iq=64, free_lq=32, free_sq=32,
         bc.bc_rob_empty[t] = rob_empty
         bc.bc_iew_block[t] = iew_block
         bc.bc_iew_unblock[t] = iew_unblock
+        # P8: ROB window state export (every cycle, like production).
+        bc.bc_rob_alloc_ptr[t] = rob_alloc_ptr
+        bc.bc_rob_gen[t] = rob_gen
     if squash:
         bc.bc_rename_squash[tid] = True
         bc.bc_rename_squash_seqnum[tid] = squash_seqnum
+        bc.bc_rename_squash_rob_idx[tid] = squash_rob_idx
     return bc
 
 
