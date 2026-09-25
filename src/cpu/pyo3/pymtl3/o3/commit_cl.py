@@ -90,7 +90,9 @@ class CommitStatus:
 
 
 COMMIT_POLICY_ROUND_ROBIN = 0
-COMMIT_POLICY_OLDEST_READY = 1
+# Plan-set 2026-09-25 P6 (ruling D2): COMMIT_POLICY_OLDEST_READY is DELETED.
+# Commit arbitration is round-robin + inline backfill; no age comparison and
+# no seqnum read remains in arbitration.
 
 
 # ---------------------------------------------------------------------------
@@ -130,10 +132,10 @@ class CommitCL(Component):
 
         s._cfg_commit_width = cfg_commit_width
         s._cfg_max_threads = cfg_max_threads
-        if cfg_commit_policy == "OldestReady":
-            s._cfg_commit_policy = COMMIT_POLICY_OLDEST_READY
-        else:
-            s._cfg_commit_policy = COMMIT_POLICY_ROUND_ROBIN
+        # Plan-set 2026-09-25 P6 (ruling D2): OldestReady is deleted. The
+        # parameter is retained for config compatibility; every value maps
+        # to round-robin + inline backfill.
+        s._cfg_commit_policy = COMMIT_POLICY_ROUND_ROBIN
         s._cfg_trap_latency = cfg_trap_latency
         s._cfg_max_width = cfg_max_width
         s._cfg_max_dest_regs = cfg_max_dest_regs
@@ -1270,19 +1272,53 @@ class CommitCL(Component):
                     break
 
             if not all_squashing and rob_resp is not None:
-                # Select thread via SMT policy (Spec Section 2.4)
+                # Select thread via SMT policy (Spec Section 2.4, rewritten
+                # per plan-set 2026-09-25 P6 / ruling D2): round-robin with
+                # inline backfill. The OldestReady branch (smallest head
+                # seqnum, rob_youngest_seqnum read) is DELETED — arbitration
+                # compares no ages and reads no seqnums.
                 selected_tid = 0
                 if s._cfg_commit_policy == COMMIT_POLICY_ROUND_ROBIN:
-                    # Round-robin: find next ready thread
+                    # Round-robin + inline backfill: walk threads starting
+                    # at the RR pointer over Running threads. Every
+                    # EXAMINED Running thread advances the pointer past
+                    # itself inline (fairness: a full walk returns the
+                    # pointer to its start, so no thread is starved across
+                    # cycles). A thread whose head is valid AND ready
+                    # (can_commit) is selected and its commit consumes the
+                    # cycle's commit slot; a thread whose head is stalled
+                    # (valid but not can_commit) or whose ROB has no valid
+                    # head is skipped and the walk keeps filling toward
+                    # commit_width. Heads carrying a head-time action
+                    # present as head_ready=True at the ROB (the squash
+                    # walk marks squashed entries can_commit, ADR 0034 §2;
+                    # WB sets can_commit on completed faulted entries), so
+                    # the walk never advances past a trap/squash-pending
+                    # head, and the single rob_retire message per cycle
+                    # means no other thread's commit can be packed behind
+                    # one. The remaining not-ready head-time action (the
+                    # non-spec release) fires via the fallback below.
                     found = False
                     for i in range(s._cfg_max_threads):
                         t = (s._state_rr_ptr + i) % s._cfg_max_threads
-                        if s._next_commit_status[t] == CommitStatus.Running:
-                            if rob_resp.rob_head_valid_per_thread[t]:
-                                selected_tid = t
-                                found = True
-                                break
+                        if s._next_commit_status[t] != CommitStatus.Running:
+                            continue
+                        # Examined a Running thread: inline advance of the
+                        # RR pointer past it.
+                        s._next_rr_ptr = (t + 1) % s._cfg_max_threads
+                        if (
+                            rob_resp.rob_head_valid_per_thread[t]
+                            and rob_resp.rob_head_ready_per_thread[t]
+                        ):
+                            selected_tid = t
+                            found = True
+                            break
                     if not found:
+                        # No ready thread remains: fall back to the first
+                        # Running thread so head-time actions on a stalled
+                        # head (non-spec release, trap take, squashed
+                        # drain) still fire this cycle. Pointer semantics
+                        # unchanged from the pre-P6 fallback.
                         for i in range(s._cfg_max_threads):
                             t = (s._state_rr_ptr + i) % s._cfg_max_threads
                             if (
@@ -1292,27 +1328,9 @@ class CommitCL(Component):
                                 selected_tid = t
                                 found = True
                                 break
-                    s._next_rr_ptr = (selected_tid + 1) % s._cfg_max_threads
-                else:
-                    # OldestReady: select thread with smallest head seqnum
-                    best_seqnum = -1
-                    found = False
-                    for t in range(s._cfg_max_threads):
-                        if s._next_commit_status[t] == CommitStatus.Running:
-                            if rob_resp.rob_head_valid_per_thread[t]:
-                                sn = rob_resp.rob_youngest_seqnum[t]
-                                if not found or sn < best_seqnum:
-                                    best_seqnum = sn
-                                    selected_tid = t
-                                    found = True
-                    if not found:
-                        for t in range(s._cfg_max_threads):
-                            if (
-                                s._next_commit_status[t]
-                                == CommitStatus.Running
-                            ):
-                                selected_tid = t
-                                break
+                        s._next_rr_ptr = (
+                            (selected_tid + 1) % s._cfg_max_threads
+                        )
                 commit_selected = selected_tid
 
                 if os.environ.get("PYO3_ILLEGAL_DBG"):

@@ -170,6 +170,7 @@ class MockROB(Component):
             creq.rob_retire_req = True
             creq.rob_retire_thread = req.tid
             creq.rob_retire_count = req.count
+            creq.rob_retire_squashed_only = req.squashed_only
             s.captured_reqs.append(creq)
             return ROBRetireResp()
 

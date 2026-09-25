@@ -13,7 +13,8 @@ Test classes:
   - TestEmptyROB: four-way conjunction (Spec 3.9)
   - TestFIPDrain: FIP writes, drain to FreeList (Spec 3.10)
   - TestBackwardBus: bc_squash, bc_done_seqnum, bc_free_rob_entries (Spec 1.6)
-  - TestSMTArbitration: RoundRobin and OldestReady (Spec 2.4)
+  - TestSMTArbitration: RoundRobin + inline backfill (Spec 2.4, rewritten
+    per plan-set 2026-09-25 P6 / ruling D2; OldestReady deleted)
 """
 
 from o3.commit_cl import CommitStatus
@@ -780,7 +781,33 @@ class TestBackwardBus:
 
 
 class TestSMTArbitration:
-    """Spec Section 2.4: SMT commit arbitration."""
+    """Spec Section 2.4: SMT commit arbitration — round-robin + inline
+    backfill (plan-set 2026-09-25 P6, ruling D2; the OldestReady branch and
+    its rob_youngest_seqnum read are deleted, arbitration compares no ages)."""
+
+    @staticmethod
+    def _primer_tick(c, h):
+        """Normalize the RR pointer to 0 before the observed tick.
+
+        sim_reset() runs one normal selection pass against the empty mock
+        ROB; its fallback selects thread 0 and leaves _next_rr_ptr=1 for a
+        2-thread config, which the next tick's @update_ff commits as the
+        walk base. One primer tick with an all-invalid ROB response walks
+        the full ring (no commit fires; the fallback selects the empty
+        thread and its head_valid=False makes the commit a no-op) and
+        leaves the pointer at 0.
+        """
+        resp = make_rob_resp(
+            head_valid=False,
+            head_ready=False,
+            max_threads=2,
+            free_entries=[16, 16],
+            is_empty=[True, True],
+            youngest_seqnum=[0, 0],
+        )
+        c.rob_resp(resp)
+        h.sim_tick()
+        assert c.get_rr_ptr() == 0
 
     def test_round_robin_selection(self):
         h, c, _, _, _, _ = make_commit(
@@ -811,13 +838,24 @@ class TestSMTArbitration:
         h.sim_tick()
         assert c.get_selected_thread() == 0
 
-    def test_oldest_ready_selection(self):
+    def test_backfill_skips_stalled_head(self):
+        """The thread at the RR pointer holds a valid but NOT-ready head
+        (stalled on can_commit); the walk advances past it inline and
+        backfills from the next ready thread."""
         h, c, _, _, _, _ = make_commit(
-            max_threads=2, commit_policy="OldestReady"
+            max_threads=2, commit_policy="RoundRobin"
+        )
+        head0 = make_head_inst(
+            seqnum=1,
+            pc=0x100,
+            can_commit=False,
+            executed=False,
+            num_dests=0,
+            tid=0,
         )
         head1 = make_head_inst(
             seqnum=5,
-            pc=0x100,
+            pc=0x200,
             can_commit=True,
             executed=True,
             num_dests=0,
@@ -830,15 +868,204 @@ class TestSMTArbitration:
             max_threads=2,
             free_entries=[16, 16],
             is_empty=[False, False],
-            youngest_seqnum=[10, 5],
+            youngest_seqnum=[1, 5],
+        )
+        resp.rob_head_valid_per_thread[0] = True
+        resp.rob_head_ready_per_thread[0] = False
+        resp.rob_head_valid_per_thread[1] = True
+        resp.rob_head_ready_per_thread[1] = True
+        self._primer_tick(c, h)
+        c.rob_resp(resp)
+        h.sim_tick()
+        # Backfill: thread 1 commits while thread 0 stalls at its head.
+        assert c.get_selected_thread() == 1
+        # Pointer advanced inline past BOTH examined threads: (1+1) % 2.
+        assert c.get_rr_ptr() == 0
+
+    def test_backfill_skips_empty_rob_thread(self):
+        """The thread at the RR pointer has no valid head (empty ROB); the
+        walk skips it and backfills from the next ready thread."""
+        h, c, _, _, _, _ = make_commit(
+            max_threads=2, commit_policy="RoundRobin"
+        )
+        head1 = make_head_inst(
+            seqnum=5,
+            pc=0x200,
+            can_commit=True,
+            executed=True,
+            num_dests=0,
+            tid=1,
+        )
+        resp = make_rob_resp(
+            head_valid=True,
+            head_ready=True,
+            head_inst=head1,
+            max_threads=2,
+            free_entries=[0, 16],
+            is_empty=[True, False],
+            youngest_seqnum=[0, 5],
+        )
+        resp.rob_head_valid_per_thread[0] = False
+        resp.rob_head_ready_per_thread[0] = False
+        resp.rob_head_valid_per_thread[1] = True
+        resp.rob_head_ready_per_thread[1] = True
+        self._primer_tick(c, h)
+        c.rob_resp(resp)
+        h.sim_tick()
+        assert c.get_selected_thread() == 1
+        assert c.get_rr_ptr() == 0
+
+    def test_no_backfill_past_trap_head(self):
+        """Thread 0 (at the RR pointer) has a ready head carrying a valid
+        fault; the walk selects it, the §3.6 head-time trap path fires for
+        thread 0 only, and thread 1's ready head is NOT packed behind it in
+        the same cycle (single rob_retire message per cycle)."""
+        h, c, rob_mock, _, _, _ = make_commit(
+            max_threads=2, commit_policy="RoundRobin"
+        )
+        head0 = make_head_inst(
+            seqnum=1,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=0,
+            tid=0,
+            fault=make_fault(fault_valid=True, fault_code=2, fault_addr=0),
+        )
+        resp = make_rob_resp(
+            head_valid=True,
+            head_ready=True,
+            head_inst=head0,
+            max_threads=2,
+            free_entries=[16, 16],
+            is_empty=[False, False],
+            youngest_seqnum=[1, 5],
         )
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
         resp.rob_head_valid_per_thread[1] = True
         resp.rob_head_ready_per_thread[1] = True
+        self._primer_tick(c, h)
         c.rob_resp(resp)
         h.sim_tick()
+        # The walk stopped at the trap head: thread 0 selected, thread 1
+        # not served this cycle.
+        assert c.get_selected_thread() == 0
+        assert c.get_bc_trap_pending(0) == True
+        assert c.get_bc_trap_pending(1) == False
+        assert c.get_commit_status(0) == CommitStatus.TrapPending
+        retires = [r for r in rob_mock.captured_reqs if r.rob_retire_req]
+        assert len(retires) == 1
+        assert retires[0].rob_retire_thread == 0
+
+    def test_no_backfill_past_squashed_head(self):
+        """Thread 0 (at the RR pointer) has a squashed head (the squash
+        walk marks squashed entries can_commit, ADR 0034 §2, so it presents
+        ready); the walk selects it, the §3.2 step-6 bulk drain fires for
+        thread 0 only, and thread 1's ready head is not served this cycle."""
+        h, c, rob_mock, _, _, _ = make_commit(
+            max_threads=2, commit_policy="RoundRobin"
+        )
+        head0 = make_head_inst(
+            seqnum=1,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            squashed=True,
+            num_dests=0,
+            tid=0,
+        )
+        resp = make_rob_resp(
+            head_valid=True,
+            head_ready=True,
+            head_inst=head0,
+            max_threads=2,
+            free_entries=[16, 16],
+            is_empty=[False, False],
+            youngest_seqnum=[1, 5],
+        )
+        resp.rob_head_valid_per_thread[0] = True
+        resp.rob_head_ready_per_thread[0] = True
+        resp.rob_head_valid_per_thread[1] = True
+        resp.rob_head_ready_per_thread[1] = True
+        self._primer_tick(c, h)
+        c.rob_resp(resp)
+        h.sim_tick()
+        assert c.get_selected_thread() == 0
+        retires = [r for r in rob_mock.captured_reqs if r.rob_retire_req]
+        assert len(retires) == 1
+        assert retires[0].rob_retire_thread == 0
+        assert retires[0].rob_retire_squashed_only == True
+
+    def test_rr_pointer_rotates_across_cycles(self):
+        """RR fairness across cycles: with two ready threads the pointer
+        rotates — thread 0 is served the cycle it holds the pointer,
+        thread 1 the next. Bandwidth note: the CL commit structure issues
+        a single rob_retire message per cycle (one instruction commits per
+        cycle), so the commit_width backfill budget is realized at the
+        SELECTION level — a ready thread is never skipped in favor of a
+        stalled one."""
+        h, c, rob_mock, _, _, _ = make_commit(
+            max_threads=2, commit_policy="RoundRobin"
+        )
+        head0 = make_head_inst(
+            seqnum=1,
+            pc=0x100,
+            can_commit=True,
+            executed=True,
+            num_dests=0,
+            tid=0,
+        )
+        head1 = make_head_inst(
+            seqnum=5,
+            pc=0x200,
+            can_commit=True,
+            executed=True,
+            num_dests=0,
+            tid=1,
+        )
+        # Cycle 1: pointer at 0 → thread 0 commits, pointer advances to 1.
+        resp0 = make_rob_resp(
+            head_valid=True,
+            head_ready=True,
+            head_inst=head0,
+            max_threads=2,
+            free_entries=[16, 16],
+            is_empty=[False, False],
+            youngest_seqnum=[1, 5],
+        )
+        resp0.rob_head_valid_per_thread[0] = True
+        resp0.rob_head_ready_per_thread[0] = True
+        resp0.rob_head_valid_per_thread[1] = True
+        resp0.rob_head_ready_per_thread[1] = True
+        self._primer_tick(c, h)
+        c.rob_resp(resp0)
+        h.sim_tick()
+        assert c.get_selected_thread() == 0
+        assert c.get_rr_ptr() == 1
+        # Cycle 2: pointer at 1 → thread 1 commits, pointer advances to 0.
+        resp1 = make_rob_resp(
+            head_valid=True,
+            head_ready=True,
+            head_inst=head1,
+            max_threads=2,
+            free_entries=[16, 16],
+            is_empty=[False, False],
+            youngest_seqnum=[1, 5],
+        )
+        resp1.rob_head_valid_per_thread[0] = True
+        resp1.rob_head_ready_per_thread[0] = True
+        resp1.rob_head_valid_per_thread[1] = True
+        resp1.rob_head_ready_per_thread[1] = True
+        c.rob_resp(resp1)
+        h.sim_tick()
         assert c.get_selected_thread() == 1
+        assert c.get_rr_ptr() == 0
+        # One retire per cycle, each from the thread that held the pointer.
+        retires = [r for r in rob_mock.captured_reqs if r.rob_retire_req]
+        assert len(retires) == 2
+        assert retires[0].rob_retire_thread == 0
+        assert retires[1].rob_retire_thread == 1
 
 
 class TestADRCompliance:

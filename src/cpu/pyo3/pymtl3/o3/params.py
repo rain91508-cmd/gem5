@@ -166,7 +166,8 @@ class O3Params:
     # --- O3 Control Subsystem Parameters (ROB_Block_Spec Section 7, Commit_Block_Spec Section 7) ---
     commitWidth = 8  # Max instructions retired per cycle per thread
     CommitPolicy = (
-        "RoundRobin"  # SMT commit arbitration: RoundRobin or OldestReady
+        "RoundRobin"  # SMT commit arbitration: RR + inline backfill
+        # (OldestReady deleted per plan-set 2026-09-25 P6, ruling D2)
     )
     robPolicy = "Dynamic"  # ROB SMT sharing: Dynamic, Partitioned, Threshold
     smtROBThreshold = 0  # Per-thread cap for Threshold policy
