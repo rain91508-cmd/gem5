@@ -144,8 +144,8 @@ The LSQParentCL is the top-level LSQ component that instantiates and wires the t
 
 | Method | Args | Description |
 |--------|------|-------------|
-| `nonSpecInstReady` | `seqnum: int` | Commit signals that a non-speculative instruction (atomic / load-acquire / store-release) is ready to execute. Clears the `non_spec` stall on the matching SQ entry. Replaces IQ→MDU `nonSpecInstReady`. |
-| `fence_complete` | `seqnum: int` | Commit signals that a FENCE has reached commit. Removes `seqnum` from `loadBarrierSNs`/`storeBarrierSNs`, unblocking younger memory ops of matching type. FENCE does NOT allocate an LQ/SQ entry. Replaces MDU barrier SN set handling. |
+| `nonSpecInstReady` | `seqnum: int` | Commit signals that a non-speculative instruction (atomic / load-acquire / store-release) is ready to execute. Clears the `non_spec` stall on the matching SQ entry. Replaces IQ→MDU `nonSpecInstReady`. (P2, plan-set 2026-09-05: the payload is the instruction's **rob_idx** — entries match on their `rob_idx`, not seqnum.) |
+| `fence_complete` | `seqnum: int` | **DELETED per ADR 0041 (implemented 2026-09-26, `c30271d5f5`)** — FENCE anchors an SQ barrier placeholder; the disable event is the placeholder's own commit (see ADR 0041 §6). Historical: Commit signals that a FENCE has reached commit. Removes `seqnum` from `loadBarrierSNs`/`storeBarrierSNs`, unblocking younger memory ops of matching type. FENCE does NOT allocate an LQ/SQ entry. Replaces MDU barrier SN set handling. |
 | `commit_loads` | `tid: int, youngest_seqnum: int` | Commit signals load retirement. Frees LQ head entries with `seqnum ≤ youngest_seqnum`. (Was already in the top-level spec §1.3; added here for completeness of the sub-block interface list.) |
 
 <!-- ADR 0024 -->
@@ -200,8 +200,8 @@ The LSQParentCL is the top-level LSQ component that instantiates and wires the t
 | `state_free_sq_entries` | int | Free SQ slot count |
 | `state_has_stores_to_wb` | bool | Stores pending writeback |
 | `state_isStoreBlocked[MaxThreads]` | bool[MaxThreads] | <!-- ADR 0024 --> Per-thread store-blocked flag (ADR 0024 Decision 4). Set when `dcache_store_pa_req.rdy()` returns False before a store send; cleared when the store is successfully sent. While set, `up_once_writeback_stores` retries the SAME store at `state_storeWBIt` next cycle (does NOT advance the iterator). Replaces the legacy `dcache_req_retry` NACK mechanism — store backpressure is via `rdy()` only. See LSQ_Block_Spec.md §2.3. |
-| `loadBarrierSNs[MaxThreads]` | set of SeqNumWidth | <!-- ADR 0024 --> Per-thread CAM of in-flight FENCE seqnums gating younger loads (LSQ-owned, moved from MDU per ADR 0020 decision 4 + ADR 0024 confirmation). At `insert_load`/`insert_store`, if inst is a FENCE, its seqnum is added to the appropriate barrier set (decoded from `inst.fence_pred`/`inst.fence_succ`). Removed by `fence_complete(seqnum)` (§1.17). FENCE does NOT allocate an LQ/SQ entry. See LSQ_Block_Spec.md §1.13/§3.12. |
-| `storeBarrierSNs[MaxThreads]` | set of SeqNumWidth | <!-- ADR 0024 --> Per-thread CAM of in-flight FENCE seqnums gating younger stores (LSQ-owned, moved from MDU). Same mechanism as `loadBarrierSNs` but for stores. Removed by `fence_complete(seqnum)` (§1.17). |
+| `loadBarrierSNs[MaxThreads]` | set of SeqNumWidth | <!-- ADR 0024 --> **DELETED per ADR 0041 (implemented 2026-09-26, `c30271d5f5`)** — FENCE/aq/rl ordering is anchored by SQ barrier `barrier` placeholders; younger loads hold via the Revision-6b youngest-older-store positional gate. Historical: per-thread CAM of in-flight FENCE seqnums gating younger loads (LSQ-owned, moved from MDU per ADR 0020 decision 4 + ADR 0024 confirmation). At `insert_load`/`insert_store`, if inst is a FENCE, its seqnum is added to the appropriate barrier set (decoded from `inst.fence_pred`/`inst.fence_succ`). Removed by `fence_complete(seqnum)` (§1.17). FENCE does NOT allocate an LQ/SQ entry. See LSQ_Block_Spec.md §1.13/§3.12. |
+| `storeBarrierSNs[MaxThreads]` | set of SeqNumWidth | <!-- ADR 0024 --> **DELETED per ADR 0041 (implemented 2026-09-26, `c30271d5f5`)** — same supersession as `loadBarrierSNs`. Historical: per-thread CAM of in-flight FENCE seqnums gating younger stores (LSQ-owned, moved from MDU). Same mechanism as `loadBarrierSNs` but for stores. Removed by `fence_complete(seqnum)` (§1.17). |
 
 ### Pending Buffers (Layer 1 staging)
 

@@ -84,7 +84,7 @@ Called by the IQ when a memory instruction is issued (all register dependencies 
 | `commit_loads` | `(tid, youngest_seqnum)` | always | `pending_commit_load[tid]` | `@update_ff`: pop LQ head entries with `seqNum ≤ youngest_seqnum` (frees LQ entries) |
 | `commit_stores` | `(tid, youngest_seqnum)` | always | `pending_commit_store[tid]` | `@update_ff`: walk SQ forward, set `state_sq_canWB = 1` for entries with `seqNum ≤ youngest_seqnum`; increment `state_storesToWB`. **SC entries (`is_sc`) are EXCLUDED** — an SC's `canWB` is RELEASE-ONLY, set only by `nonSpecInstReady`→`non_spec_release` at the ROB head (lrsc Revision 6). |
 | `nonSpecInstReady` | `(seqnum)` | always | `pending_non_spec_ready` | `@update_ff`: clears the `non_spec` stall on the SQ entry matching `seqnum` (atomics / load-acquire / store-release). Replaces the prior IQ→MDU `nonSpecInstReady` path — Commit now signals the LSQ directly (ADR 0020 decision 4). See §1.13. |
-| `fence_complete` | `(seqnum)` | always | `pending_fence_complete` | `@update_ff`: removes `seqnum` from `loadBarrierSNs`/`storeBarrierSNs` (§1.13), unblocking younger memory ops of matching type. FENCE does NOT allocate an LQ/SQ entry; it is tracked only in the barrier SN sets (moved from MDU per ADR 0020 decision 4). |
+| `fence_complete` | `(seqnum)` | always | `pending_fence_complete` | **DELETED per ADR 0041 (implemented 2026-09-26, `c30271d5f5`)** — FENCE anchors an SQ barrier placeholder; see ADR 0041 §6. Historical: `@update_ff`: removes `seqnum` from `loadBarrierSNs`/`storeBarrierSNs` (§1.13), unblocking younger memory ops of matching type. FENCE does NOT allocate an LQ/SQ entry; it is tracked only in the barrier SN sets (moved from MDU per ADR 0020 decision 4). |
 | `ic_squash` | `(tid, squashed_seqnum)` | always | `pending_squash[tid]` | `@update_ff`: walk LQ tail→head invalidating entries with `seqNum > squashed_seqnum`; walk SQ tail→head invalidating uncommitted (`canWB==0`) entries, **stop** at first `canWB==1` (committed stores survive). Walks `SquashWidth` entries/cycle. (Renamed from `squash` per ADR 0007; source is IEW Control.) |
 | `ic_drain` | `(tid)` | always | `pending_drain[tid]` | `@update_ff`: sets `state_draining[tid]=1`; `@update_once` stops issuing new D-Cache/DTLB requests for `tid`; `drain_done[tid]` (§1.4) asserts when LQ+SQ empty and no in-flight requests. (From IEW Control per ADR 0007.) |
 
@@ -262,6 +262,8 @@ Sent AFTER the memory access completes (load, store, AMO, LR/SC): combinational 
 ### 1.13 LSQ-owned non-speculative handling (ADR 0020 — eliminates MDU non-spec paths)
 
 > **ADR 0020 update (2026-07-06):** non-speculative memory instructions (atomics, load-acquire, store-release, FENCE) are owned entirely by the LSQ — no IQ→MDU path. See "LSQ-owned non-speculative handling" in CONTEXT.md (LSQ Round 8).
+
+> **SUPERSEDED by ADR 0041 (implemented 2026-09-26, `c30271d5f5`):** FENCE/aq/rl ordering is anchored by SQ barrier placeholders (a `barrier` bit on SQ entries: FENCE = one SQ placeholder and no LQ entry; a plain aq load = a placeholder alongside its real LQ entry; rl = the store's own entry). Younger loads hold via the Revision-6b youngest-older-store positional gate; `fence_complete` and the barrier-SN sets below are DELETED. Historical record (pre-ADR-0029/0041):
 
 **FENCE (barrier SN sets, moved from MDU):**
 - The LSQ holds `loadBarrierSNs`/`storeBarrierSNs` CAMs (moved from MDU per ADR 0020 decision 4).
