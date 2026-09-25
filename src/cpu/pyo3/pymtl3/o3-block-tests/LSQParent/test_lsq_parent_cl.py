@@ -1626,7 +1626,8 @@ class TestStoreSetIntegration:
         assert hasattr(dut.store_set, "state_SSIT_valid")
         assert hasattr(dut.store_set, "state_LFST")
         assert hasattr(dut.store_set, "state_storeList_valid")
-        assert hasattr(dut.store_set, "state_storeList_seqnum")
+        # P5 (plan-set 2026-09-05): the storeList seqnum age tag is DELETED
+        assert not hasattr(dut.store_set, "state_storeList_seqnum")
         assert hasattr(dut.store_set, "state_storeList_ssid")
         assert hasattr(dut.store_set, "state_clearCounter")
         # CalleeIfcCL methods exist (Spec §1.2-§1.4)
@@ -1666,10 +1667,10 @@ class TestStoreSetIntegration:
         #    violation(store_pc=0x8000, load_pc=0x4000) trains SSIT.
         dut.store_set.violation(0x8000, 0x4000)
         dut.sim_tick()  # up_commit trains SSIT
-        #    populate_lfst(seqnum=5, ssid, sq_idx=1) sets LFST[ssid] = 1.
-        #    ADR 0024 D5 REVERSAL: 3rd arg is sq_idx (was seqnum).
+        #    populate_lfst(ssid, sq_idx=1) sets LFST[ssid] = 1.
+        #    ADR 0024 D5 REVERSAL: 2nd arg is sq_idx (P5: seqnum retired).
         ssid = dut.store_set.state_SSIT_ssid[dut.store_set._ssit_idx(0x4000)]
-        dut.store_set.populate_lfst(seqnum=5, ssid=ssid, sq_idx=1)
+        dut.store_set.populate_lfst(ssid=ssid, sq_idx=1)
         dut.sim_tick()  # up_commit sets LFST[ssid]=1
         # 3. Sanity: check_inst(0x4000) now returns (True, ssid, 1)
         #    ADR 0024 D5 REVERSAL: 3rd return is sq_idx, not seqnum.
@@ -1749,7 +1750,7 @@ class TestDependentLoadsIntegration:
     pending_producers on squashed LQ entries (entry reuse safety).
     """
 
-    def _train_store_set(self, dut, store_pc, load_pc, store_seqnum, sq_idx):
+    def _train_store_set(self, dut, store_pc, load_pc, sq_idx):
         """Train StoreSet so check_inst(load_pc) returns (True, ssid, sq_idx).
         ADR 0024 D5 REVERSAL: 3rd return is sq_idx (was seqnum)."""
         dut.store_set.violation(store_pc, load_pc)
@@ -1757,9 +1758,7 @@ class TestDependentLoadsIntegration:
         # populate_lfst needs the SSID; read it from the SSIT entry for load_pc
         ssit_idx = dut.store_set._ssit_idx(load_pc)
         ssid = dut.store_set.state_SSIT_ssid[ssit_idx]
-        dut.store_set.populate_lfst(
-            seqnum=store_seqnum, ssid=ssid, sq_idx=sq_idx
-        )
+        dut.store_set.populate_lfst(ssid=ssid, sq_idx=sq_idx)
         dut.sim_tick()  # up_commit sets LFST[ssid]=sq_idx
 
     def test_dependents_broadcast_wired_to_dependents_update(self):
@@ -1791,7 +1790,7 @@ class TestDependentLoadsIntegration:
         dut.sim_tick()  # producer insert commits
         # 2. Train StoreSet: check_inst(load_pc=0x4000) -> (True, ssid, 1)
         #    ADR 0024 D5 REVERSAL: 3rd return is sq_idx, not seqnum.
-        self._train_store_set(dut, 0x8000, 0x4000, 5, sq_idx=1)
+        self._train_store_set(dut, 0x8000, 0x4000, sq_idx=1)
         valid, _ssid, sn = dut.store_set.check_inst(0x4000)
         assert valid and sn == 1, f"StoreSet training failed: ({valid}, {sn})"
         # 3. Insert a load with the trained PC
@@ -1822,7 +1821,7 @@ class TestDependentLoadsIntegration:
         assert dut.sq_store.state_sq[1]["valid"] is True
         assert dut.sq_store.state_sq[1]["seqnum"] == 5
         # 2. Train StoreSet
-        self._train_store_set(dut, 0x8000, 0x4000, 5, sq_idx=1)
+        self._train_store_set(dut, 0x8000, 0x4000, sq_idx=1)
         # 3. Insert a load — parent should set dependents[lq_idx] on SQ entry 1
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x4000)
         dut.sim_tick()
@@ -1904,7 +1903,7 @@ class TestDependentLoadsIntegration:
         dut.sim_tick()
         dut.sim_tick()
         # 2. Train StoreSet (ADR 0024 D5 REVERSAL: sq_idx, not seqnum)
-        self._train_store_set(dut, 0x8000, 0x4000, 5, sq_idx=1)
+        self._train_store_set(dut, 0x8000, 0x4000, sq_idx=1)
         # 3. Insert load (seqnum=10, pc=0x4000) — parent sets pending_producers=1
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x4000, mem_size=4)
         dut.sim_tick()
@@ -3102,23 +3101,15 @@ class TestN1IssueStoreWiring:
             f"LFST[{ssid}] should be {sq_idx} (the store's sq_idx), got "
             f"{dut.store_set.state_LFST[ssid]}"
         )
-        # 5. storeList should contain the entry (3 parallel arrays: R24/R23 fix)
+        # 5. storeList should contain the entry at the store's sq_idx
+        # (P5: (valid, ssid) keyed by sq_idx — the seqnum tag is deleted)
         sl_valid = dut.store_set.state_storeList_valid
-        sl_seqnum = dut.store_set.state_storeList_seqnum
         sl_ssid = dut.store_set.state_storeList_ssid
-        found_5 = any(
-            sl_valid[i] and sl_seqnum[i] == 5 for i in range(len(sl_valid))
+        assert sl_valid[sq_idx], (
+            f"storeList should contain the store at sq_idx={sq_idx}, got "
+            f"{[i for i in range(len(sl_valid)) if sl_valid[i]]}"
         )
-        assert found_5, (
-            f"storeList should contain seqnum=5, got "
-            f"{[sl_seqnum[i] for i in range(len(sl_valid)) if sl_valid[i]]}"
-        )
-        idx_5 = next(
-            i
-            for i in range(len(sl_valid))
-            if sl_valid[i] and sl_seqnum[i] == 5
-        )
-        assert sl_ssid[idx_5] == ssid
+        assert sl_ssid[sq_idx] == ssid
 
     def test_check_inst_returns_valid_after_store_dispatch(self):
         """N1 (END-TO-END, ADR 0024 D5 REVERSAL): After violation training +
@@ -3213,7 +3204,6 @@ class TestN1IssueStoreWiring:
         )
         storeList_after_first = (
             list(dut.store_set.state_storeList_valid),
-            list(dut.store_set.state_storeList_seqnum),
             list(dut.store_set.state_storeList_ssid),
         )
         # Advance several more cycles — populate_lfst should NOT fire again
@@ -3221,7 +3211,6 @@ class TestN1IssueStoreWiring:
             dut.sim_tick()
         storeList_now = (
             list(dut.store_set.state_storeList_valid),
-            list(dut.store_set.state_storeList_seqnum),
             list(dut.store_set.state_storeList_ssid),
         )
         assert (

@@ -17,15 +17,15 @@ sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_store_set
 
 
-def _storelist_seqnums(dut):
-    """Return set of seqnums from valid storeList entries.
+def _storelist(dut):
+    """Return set of sq_idx of valid storeList entries.
 
-    Implementation uses separate arrays (state_storeList_valid,
-    state_storeList_seqnum, state_storeList_ssid) per PyMTL3 CL
-    conventions for registered state.
+    P5 (plan-set 2026-09-05): storeList carries (valid, ssid) keyed by
+    sq_idx — the seqnum age tag is deleted, so tests assert on POSITION
+    (sq_idx), not seqnum.
     """
     return {
-        dut.state_storeList_seqnum[i]
+        i
         for i in range(len(dut.state_storeList_valid))
         if dut.state_storeList_valid[i]
     }
@@ -42,7 +42,7 @@ class TestReset:
 
     def test_storelist_empty_after_reset(self):
         dut = make_store_set()
-        assert len(_storelist_seqnums(dut)) == 0
+        assert len(_storelist(dut)) == 0
 
     def test_clearcounter_zero_after_reset(self):
         dut = make_store_set()
@@ -80,7 +80,7 @@ class TestCheckInst:
         dut.sim_tick()
         ssit_idx = dut._ssit_idx(0x2000)
         ssid = dut.state_SSIT_ssid[ssit_idx]
-        dut.populate_lfst(seqnum=5, ssid=ssid, sq_idx=2)
+        dut.populate_lfst(ssid=ssid, sq_idx=2)
         dut.sim_tick()
         valid, ret_ssid, sn = dut.check_inst(pc=0x1000)
         assert valid is True
@@ -134,20 +134,21 @@ class TestPopulateLfst:
         assert hasattr(dut, "populate_lfst")
 
     def test_populate_lfst_updates_lfst(self):
-        """populate_lfst(seqnum, ssid, sq_idx) sets LFST[ssid]=sq_idx (ADR 0024
-        D5 REVERSAL: was seqnum) and adds (seqnum, ssid) to storeList[sq_idx].
+        """populate_lfst(ssid, sq_idx) sets LFST[ssid]=sq_idx (ADR 0024
+        D5 REVERSAL: was seqnum) and adds the ssid to storeList[sq_idx]
+        (P5: no seqnum tag).
         """
         dut = make_store_set()
         dut.violation(store_pc=0x2000, load_pc=0x1000)
         dut.sim_tick()
         ssid = dut.state_SSIT_ssid[dut._ssit_idx(0x2000)]
-        dut.populate_lfst(seqnum=5, ssid=ssid, sq_idx=2)
+        dut.populate_lfst(ssid=ssid, sq_idx=2)
         dut.sim_tick()
         assert dut.state_validLFST[ssid] is True
         assert (
             dut.state_LFST[ssid] == 2
         )  # ADR 0024 D5 REVERSAL: sq_idx, not seqnum
-        assert 5 in _storelist_seqnums(dut)
+        assert 2 in _storelist(dut)
 
     def test_populate_lfst_accumulates_multiple(self):
         """Two populate_lfst calls (distinct sq_idx) accumulate two storeList
@@ -156,12 +157,12 @@ class TestPopulateLfst:
         dut.violation(store_pc=0x2000, load_pc=0x1000)
         dut.sim_tick()
         ssid = dut.state_SSIT_ssid[dut._ssit_idx(0x2000)]
-        dut.populate_lfst(seqnum=5, ssid=ssid, sq_idx=0)
+        dut.populate_lfst(ssid=ssid, sq_idx=0)
         dut.sim_tick()
-        dut.populate_lfst(seqnum=10, ssid=ssid, sq_idx=1)
+        dut.populate_lfst(ssid=ssid, sq_idx=1)
         dut.sim_tick()
-        assert 5 in _storelist_seqnums(dut)
-        assert 10 in _storelist_seqnums(dut)
+        assert 0 in _storelist(dut)
+        assert 1 in _storelist(dut)
         # LFST points to the most-recently-populated store's sq_idx
         assert dut.state_LFST[ssid] == 1  # ADR 0024 D5 REVERSAL: sq_idx
 
@@ -171,47 +172,119 @@ class TestSquash:
         dut = make_store_set()
         assert hasattr(dut, "squash")
 
+    # P5 (plan-set 2026-09-05): squash is POSITIONAL.  The caller (the
+    # parent's squash walk) reports the squashed SQ-slot run as its
+    # youngest→oldest ring-descent offsets within the thread's partition:
+    # squash(sq_base, tail_local, first_off, last_off, pt, tid) names the
+    # global slots sq_base + ((tail_local - 1 - o) % pt) for o in the run.
+    # These tests use the whole SQ as one partition (SQSize=32, base 0).
+
     def test_squash_invalidates_younger_stores(self):
+        """Slots {1} squashed (tail=2, run offsets [0..0]) → storeList slot
+        1 invalidated, slot 0 survives, LFST re-pointed to 0 positionally."""
         dut = make_store_set()
         dut.violation(store_pc=0x2000, load_pc=0x1000)
         dut.sim_tick()
         ssid = dut.state_SSIT_ssid[dut._ssit_idx(0x2000)]
-        dut.populate_lfst(seqnum=5, ssid=ssid, sq_idx=0)
+        dut.populate_lfst(ssid=ssid, sq_idx=0)
         dut.sim_tick()
-        dut.populate_lfst(seqnum=10, ssid=ssid, sq_idx=1)
+        dut.populate_lfst(ssid=ssid, sq_idx=1)
         dut.sim_tick()
-        dut.squash(squashed_num=7, tid=0)
+        dut.squash(sq_base=0, tail_local=2, first_off=0, last_off=0, tid=0)
         dut.sim_tick()
-        assert 5 in _storelist_seqnums(dut)
-        assert 10 not in _storelist_seqnums(dut)
-        # LFST should point to sq_idx 0 (the surviving store), not 1
-        assert dut.state_LFST[ssid] == 0  # ADR 0024 D5 REVERSAL: sq_idx
+        assert 0 in _storelist(dut)
+        assert 1 not in _storelist(dut)
+        # LFST re-pointed to the youngest SURVIVING store's sq_idx
+        assert dut.state_LFST[ssid] == 0
 
     def test_squash_noop_when_no_younger_stores(self):
-        """Squash with no younger entries is a no-op on storeList."""
+        """Empty run (first_off=None) is a no-op on storeList."""
         dut = make_store_set()
         dut.violation(store_pc=0x2000, load_pc=0x1000)
         dut.sim_tick()
         ssid = dut.state_SSIT_ssid[dut._ssit_idx(0x2000)]
-        dut.populate_lfst(seqnum=5, ssid=ssid, sq_idx=0)
+        dut.populate_lfst(ssid=ssid, sq_idx=0)
         dut.sim_tick()
-        dut.squash(squashed_num=100, tid=0)
+        dut.squash(sq_base=0, tail_local=1, first_off=None, last_off=None, tid=0)
         dut.sim_tick()
-        assert 5 in _storelist_seqnums(dut)
-        assert dut.state_LFST[ssid] == 0  # ADR 0024 D5 REVERSAL: sq_idx
+        assert 0 in _storelist(dut)
+        assert dut.state_LFST[ssid] == 0
 
     def test_squash_invalidates_lfst_when_no_survivors(self):
-        """Squash removes the only store → LFST invalidated."""
+        """Run covers the only store → LFST invalidated."""
         dut = make_store_set()
         dut.violation(store_pc=0x2000, load_pc=0x1000)
         dut.sim_tick()
         ssid = dut.state_SSIT_ssid[dut._ssit_idx(0x2000)]
-        dut.populate_lfst(seqnum=5, ssid=ssid, sq_idx=0)
+        dut.populate_lfst(ssid=ssid, sq_idx=0)
         dut.sim_tick()
-        dut.squash(squashed_num=4, tid=0)
+        dut.squash(sq_base=0, tail_local=1, first_off=0, last_off=0, tid=0)
         dut.sim_tick()
-        assert 5 not in _storelist_seqnums(dut)
+        assert 0 not in _storelist(dut)
         assert dut.state_validLFST[ssid] is False
+
+    def test_squash_recompute_positional_youngest_survivor(self):
+        """P5 core semantics: LFST[ssid] = the FIRST surviving entry found
+        scanning the partition in ring order from the oldest squashed slot
+        downward — the positionally-youngest survivor, NOT a seqnum max.
+        Stores at sq_idx {0, 5, 9}; run covers {9, 8, 7} (tail=10, offsets
+        0..2); 5 and 0 survive → LFST = 5."""
+        dut = make_store_set()
+        dut.violation(store_pc=0x2000, load_pc=0x1000)
+        dut.sim_tick()
+        ssid = dut.state_SSIT_ssid[dut._ssit_idx(0x2000)]
+        for sq_idx in (0, 5, 9):
+            dut.populate_lfst(ssid=ssid, sq_idx=sq_idx)
+            dut.sim_tick()
+        dut.squash(sq_base=0, tail_local=10, first_off=0, last_off=2, tid=0)
+        dut.sim_tick()
+        assert 9 not in _storelist(dut)
+        assert 5 in _storelist(dut)
+        assert 0 in _storelist(dut)
+        assert dut.state_LFST[ssid] == 5
+        assert dut.state_validLFST[ssid] is True
+
+    def test_squash_recompute_wraparound(self):
+        """The squashed run and the survivor scan both cross the ring wrap:
+        tail=1, run offsets {0,1} = slots {0, 31}; store at 20 survives and
+        the descending scan from local 31 reaches it across the wrap."""
+        dut = make_store_set()
+        dut.violation(store_pc=0x2000, load_pc=0x1000)
+        dut.sim_tick()
+        ssid = dut.state_SSIT_ssid[dut._ssit_idx(0x2000)]
+        for sq_idx in (20, 31):
+            dut.populate_lfst(ssid=ssid, sq_idx=sq_idx)
+            dut.sim_tick()
+        dut.squash(sq_base=0, tail_local=1, first_off=0, last_off=1, tid=0)
+        dut.sim_tick()
+        assert 31 not in _storelist(dut)
+        assert 20 in _storelist(dut)
+        assert dut.state_LFST[ssid] == 20
+
+    def test_squash_recompute_multi_ssid(self):
+        """Two affected SSIDs are each re-pointed to their own youngest
+        survivor in one positional pass."""
+        dut = make_store_set()
+        # Two distinct store-sets (PC pairs hashing to different SSIT sets).
+        dut.violation(store_pc=0x2000, load_pc=0x1000)
+        dut.sim_tick()
+        ssid_x = dut.state_SSIT_ssid[dut._ssit_idx(0x2000)]
+        dut.violation(store_pc=0x2800, load_pc=0x1800)
+        dut.sim_tick()
+        ssid_z = dut.state_SSIT_ssid[dut._ssit_idx(0x2800)]
+        assert ssid_x != ssid_z
+        # X: stores at 0, 9.  Z: stores at 3, 12.
+        for sq, ss in ((0, ssid_x), (3, ssid_z), (9, ssid_x), (12, ssid_z)):
+            dut.populate_lfst(ssid=ss, sq_idx=sq)
+            dut.sim_tick()
+        # Run covers slots {12, 11, 10, 9} (tail=13, offsets 0..3):
+        # X loses 9 → youngest survivor 0; Z loses 12 → youngest survivor 3.
+        dut.squash(sq_base=0, tail_local=13, first_off=0, last_off=3, tid=0)
+        dut.sim_tick()
+        assert 9 not in _storelist(dut)
+        assert 12 not in _storelist(dut)
+        assert dut.state_LFST[ssid_x] == 0
+        assert dut.state_LFST[ssid_z] == 3
 
 
 class TestClearCounter:

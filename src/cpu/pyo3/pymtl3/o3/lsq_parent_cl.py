@@ -435,11 +435,11 @@ class LSQParentCL(Component):
         # C2: StoreSet squash — separate pending flag because up_clear
         # (@update_ff) clears pending_squash before up_process
         # (@update_once) can read it to call store_set.squash.  This flag
-        # is set by ic_squash (Layer 1), read+cleared by up_process
-        # (Layer 4, the consumer).
+        # is set by ic_squash (Layer 1), read+cleared by up_squash_walk
+        # (P5: the walk supplies the squashed run's positional bounds —
+        # its youngest→oldest ring-descent offsets — so store_set needs
+        # no seqnum).
         s.pending_store_set_squash = False
-        s.pending_store_set_squash_num = 0
-        s.pending_store_set_squash_tid = 0
 
         # --- Pending requests from external callers ---
         # H2 (Spec §1.2): per-port arrays - each slot is None (free) or a dict
@@ -937,11 +937,10 @@ class LSQParentCL(Component):
                 s.pending_squash_num = squashed_num
                 s.pending_squash_tid = tid
                 # C2: StoreSet squash — separate pending flag (see comment
-                # at pending_store_set_squash declaration above).  up_process
-                # reads this and calls s.ss_squash().
+                # at pending_store_set_squash declaration above).
+                # up_squash_walk reads this and calls s.ss_squash() with the
+                # squashed run's positional bounds (P5).
                 s.pending_store_set_squash = True
-                s.pending_store_set_squash_num = squashed_num
-                s.pending_store_set_squash_tid = tid
                 # ADR 0033 §12 Q16: Force-early-complete on squash. Walk
                 # LQ entries for tid with seqnum > squashed_num; for each,
                 # fire fu_early_complete IMMEDIATELY (bypass L1/L2 shift
@@ -1427,13 +1426,13 @@ class LSQParentCL(Component):
                 # sq_idx + seqnum.  populate_lfst buffers to
                 # StoreSetCL.pending_populate_*, committed by StoreSetCL.up_commit
                 # @update_ff next cycle (LFST[ssid] = sq_idx, storeList[sq_idx]
-                # = (seqnum, ssid)).  Skip when ssid == 0 (no SSIT entry for
-                # this PC → no prediction possible).  This is the missing
-                # dispatch-time populate that replaces the removed
-                # up_once_store_executed → issue_store firing at fsm='executed'.
+                # = ssid — P5: the seqnum payload is retired).  Skip when
+                # ssid == 0 (no SSIT entry for this PC → no prediction
+                # possible).  This is the missing dispatch-time populate that
+                # replaces the removed up_once_store_executed → issue_store
+                # firing at fsm='executed'.
                 if s.pending_insert_store_ssid != 0:
                     s.parent_ss_populate_lfst(
-                        s.pending_insert_store_seqnum,
                         s.pending_insert_store_ssid,
                         s.pending_insert_store_sq_idx,
                     )
@@ -1930,16 +1929,11 @@ class LSQParentCL(Component):
                 s.ss_violation(store_pc, load_pc)
 
             # C2: Forward squash to StoreSetCL (Spec §3.4, ADR 0024 D2).
-            # Separate pending flag (pending_store_set_squash) because
-            # up_clear (@update_ff) clears pending_squash before up_process
-            # (@update_once) can read it.  up_process is the consumer here,
-            # so it clears pending_store_set_squash after calling.
-            if s.pending_store_set_squash:
-                s.ss_squash(
-                    s.pending_store_set_squash_num,
-                    s.pending_store_set_squash_tid,
-                )
-                s.pending_store_set_squash = False
+            # P5 (plan-set 2026-09-05): MOVED to up_squash_walk — the
+            # positional bounds (the walk's youngest→oldest descent offsets
+            # over the squashed SQ run) only exist after the walk's SQ
+            # partition scan, which runs after this block.  The walk
+            # consumes pending_store_set_squash and calls s.ss_squash().
 
             # C3: Forward TLBI invalidation to both sub-blocks (Spec §1.9,
             # §1.10, ADR 0021 C3).  Each sub-block owns its stale flag and
@@ -2026,10 +2020,14 @@ class LSQParentCL(Component):
                         break
                 # SQ partition walk
                 sq_base = stid * s.cfg_sq_per_thread
+                sq_tail_local = s.sq_store.state_store_tail[stid]
+                # P5: capture the squashed run's ring-descent offsets
+                # (youngest first hit, oldest last hit) for the store_set
+                # squash forwarding below.
+                ss_first_off = None
+                ss_last_off = None
                 for offset in range(s.cfg_sq_size // s.cfg_max_threads):
-                    local_idx = (
-                        s.sq_store.state_store_tail[stid] - 1 - offset
-                    ) % s.cfg_sq_per_thread
+                    local_idx = (sq_tail_local - 1 - offset) % s.cfg_sq_per_thread
                     idx = sq_base + local_idx
                     sq_entry = s.sq_store.state_sq[idx]
                     if (
@@ -2068,9 +2066,30 @@ class LSQParentCL(Component):
                                 sq_entry["cluster_id"], sq_entry["iq_local_id"]
                             )
                         s.sq_squash_entry(idx)
+                        if ss_first_off is None:
+                            ss_first_off = offset
+                        ss_last_off = offset
                     # IALIAS (plan-set 2026-08-13): NO break-on-head — iterate
                     # the FULL per-thread partition so wrapped-region survivors
                     # are squashed. canWB guard STAYS (committed survive).
+                # P5 (plan-set 2026-09-05): forward the squash to StoreSetCL
+                # with the squashed run's POSITIONAL bounds — this walk's
+                # youngest→oldest descent offsets over the thread's SQ
+                # partition — instead of the boundary seqnum.  The SQ is
+                # program-ordered, so the offset run [first_off..last_off]
+                # is exactly the set of squashed slots; StoreSetCL's LFST
+                # recompute is positional (no seqnum anywhere).  An empty
+                # run (both None) is a store_set-side no-op, matching the
+                # old seqnum test finding nothing.
+                if s.pending_store_set_squash:
+                    s.ss_squash(
+                        sq_base,
+                        sq_tail_local,
+                        ss_first_off,
+                        ss_last_off,
+                        stid,
+                    )
+                    s.pending_store_set_squash = False
                 s.pending_squash_complete = True  # 1-cycle pulse
                 s.pending_squash = False
 
@@ -2299,8 +2318,6 @@ class LSQParentCL(Component):
                 s.pending_squash_tid = 0
                 # C2: reset StoreSet squash pending state
                 s.pending_store_set_squash = False
-                s.pending_store_set_squash_num = 0
-                s.pending_store_set_squash_tid = 0
                 s.pending_squash_complete = False
                 s.state_draining = False
                 s.pending_drain = False

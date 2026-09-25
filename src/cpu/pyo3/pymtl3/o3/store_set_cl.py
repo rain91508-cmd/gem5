@@ -22,10 +22,18 @@ ADR 0024 D5 REVERSAL (2026-08-05, plan-set-iq-deadlock-sh):
   LFST is now keyed by `sq_idx` (was `seqnum`), populated at dispatch
   (`populate_lfst`, replaces `issue_store` at fsm='executed'), and cleared
   at store address translation (`clear_lfst`).  Invariant restored:
-  *LFST valid ⟺ store dispatched but not yet translated.*  seqnum is
-  RETAINED as a tag for identity/recycle-guard and squash ordering; the
-  LQ entry carries (producer_sq_idx, producer_seqnum).  storeList is
+  *LFST valid ⟺ store dispatched but not yet translated.*  storeList is
   direct-indexed by sq_idx (CAM-free clear).
+
+P5 (plan-set 2026-09-05, seqnum→diagnostic-only): the storeList seqnum
+  age tag is DELETED — storeList[sq_idx] carries (valid, ssid) only.
+  Squash ordering is POSITIONAL: the SQ is program-ordered, so age = ring
+  position.  The parent's squash walk reports the squashed SQ-slot run as
+  its youngest→oldest ring-descent offsets within the thread's partition,
+  and the LFST recompute picks each affected SSID's youngest survivor
+  positionally — the first surviving storeList entry found scanning the
+  partition in ring order from the oldest squashed slot downward.  No
+  seqnum anywhere.
 """
 
 import os
@@ -49,7 +57,7 @@ from .params import O3Params as P
 class StoreSetCL(Component):
     """StoreSet predictor CL (Spec: StoreSetCL_SubBlock_Spec.md).
 
-    Owns the SSIT (PC→SSID), LFST (SSID→sq_idx), storeList (sq_idx→seqnum/ssid),
+    Owns the SSIT (PC→SSID), LFST (SSID→sq_idx), storeList (sq_idx→ssid),
     and clear-counter. Queried at dispatch via check_inst (combinational),
     trained on violation, populated at dispatch, cleared at translation,
     squashed on LSQ squash.
@@ -65,6 +73,7 @@ class StoreSetCL(Component):
         cfg_LFSTSize=P.LFSTSize,
         cfg_store_set_clear_period=P.store_set_clear_period,
         cfg_sq_size=P.SQSize,
+        cfg_sq_per_thread=P.SQSize // P.MaxThreads,
     ):
         # -------------------------------------------------------------------
         # Configuration parameters (Spec §2). Stored as cfg_* (only
@@ -75,6 +84,10 @@ class StoreSetCL(Component):
         s.cfg_LFSTSize = cfg_LFSTSize
         s.cfg_store_set_clear_period = cfg_store_set_clear_period
         s.cfg_sq_size = cfg_sq_size
+        # P5: per-thread SQ partition width — the squash walk's ring-descent
+        # (and the positional LFST recompute) are confined to one partition.
+        # Derived from the same params the parent uses (P.SQSize/P.MaxThreads).
+        s.cfg_sq_per_thread = cfg_sq_per_thread
 
         # Derived constants
         s.cfg_SSITNumSets = cfg_SSITSize // cfg_SSITAssoc  # 1024 direct-mapped
@@ -104,10 +117,6 @@ class StoreSetCL(Component):
             return [False] * s.cfg_sq_size
 
         # cl_check: const_func
-        def _make_storeList_seqnum():
-            return [0] * s.cfg_sq_size
-
-        # cl_check: const_func
         def _make_storeList_ssid():
             return [0] * s.cfg_sq_size
 
@@ -128,12 +137,14 @@ class StoreSetCL(Component):
         s.state_validLFST = _make_lfst_valid()
 
         # storeList (Spec §2.3): direct-indexed by sq_idx (CAM-free clear).
-        # ADR 0024 D5 REVERSAL: storeList[sq_idx] tracks (seqnum, ssid) for
-        # the store allocated at sq_idx.  Invalidated on clear_lfst (store
-        # translated) or squash (seqnum > squashed_num).  Each sq_idx maps to
-        # at most one live entry (SQ slot is unique per in-flight store).
+        # ADR 0024 D5 REVERSAL: storeList[sq_idx] tracks the ssid of the
+        # store allocated at sq_idx.  P5 (plan-set 2026-09-05): the seqnum
+        # age tag is DELETED — squash ordering is positional (the SQ is
+        # program-ordered).  Invalidated on clear_lfst (store translated)
+        # or squash (the positional run reported by the parent's squash
+        # walk).  Each sq_idx maps to at most one live entry (SQ slot is
+        # unique per in-flight store).
         s.state_storeList_valid = _make_storeList_valid()
-        s.state_storeList_seqnum = _make_storeList_seqnum()
         s.state_storeList_ssid = _make_storeList_ssid()
 
         # Clear counter (Spec §2.4)
@@ -155,7 +166,6 @@ class StoreSetCL(Component):
         # REVERSAL: replaces pending_issue_*).  Fired at dispatch by the
         # parent's up_process (via parent_ss_populate_lfst CallerIfcCL).
         s.pending_populate_valid = False
-        s.pending_populate_seqnum = None
         s.pending_populate_ssid = None
         s.pending_populate_sq_idx = None
 
@@ -166,9 +176,17 @@ class StoreSetCL(Component):
         s.pending_clear_ssid = None
         s.pending_clear_sq_idx = None
 
-        # pending_squash: buffered squash request
+        # pending_squash: buffered squash request (P5 positional — the
+        # parent's squash walk reports the squashed SQ-slot run as its
+        # youngest→oldest ring-descent offsets [first_off..last_off] within
+        # the thread's partition (cfg_sq_per_thread slots at base sq_base,
+        # tail pointer tail_local); first_off None = empty run).  No seqnum
+        # anywhere.
         s.pending_squash_valid = False
-        s.pending_squash_num = None
+        s.pending_squash_sq_base = None
+        s.pending_squash_tail_local = None
+        s.pending_squash_first_off = None
+        s.pending_squash_last_off = None
         s.pending_squash_tid = None
 
         # -------------------------------------------------------------------
@@ -266,15 +284,14 @@ class StoreSetCL(Component):
         # ADR 0024 D5 REVERSAL: populate_lfst replaces issue_store.
         # Fired at dispatch (insert_store) by the parent.  Sets LFST[ssid] =
         # sq_idx (youngest store wins — matches gem5 insertStore).  Also adds
-        # (seqnum, ssid) to storeList[sq_idx] for squash recompute.  Overwrites
-        # any prior LFST[ssid] and storeList[sq_idx] (entry reuse safe — a
-        # prior store at this sq_idx was either cleared on translation or
-        # squashed, invalidating storeList[sq_idx]).
-        def _populate_lfst_method(seqnum, ssid, sq_idx):
+        # the ssid to storeList[sq_idx] for squash recompute (P5: no seqnum).
+        # Overwrites any prior LFST[ssid] and storeList[sq_idx] (entry reuse
+        # safe — a prior store at this sq_idx was either cleared on
+        # translation or squashed, invalidating storeList[sq_idx]).
+        def _populate_lfst_method(ssid, sq_idx):
             """Spec §3.3 (revised): record store dispatch. Buffers to
             pending_populate_*.  ssid=0 means no SSIT entry — caller skips."""
             if not s.pending_populate_valid:
-                s.pending_populate_seqnum = seqnum
                 s.pending_populate_ssid = ssid
                 s.pending_populate_sq_idx = sq_idx
                 s.pending_populate_valid = True
@@ -282,7 +299,6 @@ class StoreSetCL(Component):
         def _populate_lfst_rdy():
             return (
                 not s.pending_populate_valid
-                and s.pending_populate_seqnum is None
                 and s.pending_populate_ssid is None
                 and s.pending_populate_sq_idx is None
             )
@@ -317,17 +333,28 @@ class StoreSetCL(Component):
             method=_clear_lfst_method, rdy=_clear_lfst_rdy
         )
 
-        def _squash_method(squashed_num, tid):
-            """Spec §3.4: invalidate younger stores. Buffers to pending_squash_*."""
+        def _squash_method(sq_base, tail_local, first_off, last_off, tid):
+            """Spec §3.4 (P5 positional): invalidate the squashed SQ-slot
+            run.  The parent's squash walk reports its youngest→oldest
+            ring-descent offsets [first_off..last_off] within the thread's
+            SQ partition (cfg_sq_per_thread slots at base sq_base, tail
+            pointer tail_local); first_off None = empty run.  Buffers to
+            pending_squash_*."""
             if not s.pending_squash_valid:
-                s.pending_squash_num = squashed_num
+                s.pending_squash_sq_base = sq_base
+                s.pending_squash_tail_local = tail_local
+                s.pending_squash_first_off = first_off
+                s.pending_squash_last_off = last_off
                 s.pending_squash_tid = tid
                 s.pending_squash_valid = True
 
         def _squash_rdy():
             return (
                 not s.pending_squash_valid
-                and s.pending_squash_num is None
+                and s.pending_squash_sq_base is None
+                and s.pending_squash_tail_local is None
+                and s.pending_squash_first_off is None
+                and s.pending_squash_last_off is None
                 and s.pending_squash_tid is None
             )
 
@@ -354,21 +381,22 @@ class StoreSetCL(Component):
                 s.state_LFST = _make_lfst()
                 s.state_validLFST = _make_lfst_valid()
                 s.state_storeList_valid = _make_storeList_valid()
-                s.state_storeList_seqnum = _make_storeList_seqnum()
                 s.state_storeList_ssid = _make_storeList_ssid()
                 s.state_clearCounter = 0
                 s.pending_violation_valid = False
                 s.pending_violation_store_pc = None
                 s.pending_violation_load_pc = None
                 s.pending_populate_valid = False
-                s.pending_populate_seqnum = None
                 s.pending_populate_ssid = None
                 s.pending_populate_sq_idx = None
                 s.pending_clear_valid = False
                 s.pending_clear_ssid = None
                 s.pending_clear_sq_idx = None
                 s.pending_squash_valid = False
-                s.pending_squash_num = None
+                s.pending_squash_sq_base = None
+                s.pending_squash_tail_local = None
+                s.pending_squash_first_off = None
+                s.pending_squash_last_off = None
                 s.pending_squash_tid = None
             else:
                 # -----------------------------------------------------------
@@ -431,14 +459,12 @@ class StoreSetCL(Component):
                 # storeList is direct-indexed by sq_idx (no slot search).
                 # -----------------------------------------------------------
                 if s.pending_populate_valid:
-                    seqnum = s.pending_populate_seqnum
                     ssid = s.pending_populate_ssid
                     sq_idx = s.pending_populate_sq_idx
                     # Direct-index storeList by sq_idx (each SQ slot is unique
                     # per in-flight store).  Overwrites prior entry (entry
                     # reuse: prior store was cleared/squashed → valid=False).
                     s.state_storeList_valid[sq_idx] = True
-                    s.state_storeList_seqnum[sq_idx] = seqnum
                     s.state_storeList_ssid[sq_idx] = ssid
                     # Update LFST: this store is the youngest in-flight store
                     # for ssid (youngest wins — matches gem5 insertStore).
@@ -447,7 +473,6 @@ class StoreSetCL(Component):
                         s.state_validLFST[ssid] = True
                     # Consumed: clear valid flag AND data vars to None.
                     s.pending_populate_valid = False
-                    s.pending_populate_seqnum = None
                     s.pending_populate_ssid = None
                     s.pending_populate_sq_idx = None
 
@@ -479,46 +504,74 @@ class StoreSetCL(Component):
                     s.pending_clear_sq_idx = None
 
                 # -----------------------------------------------------------
-                # 4. Apply squash (Spec §3.4)
-                # Walk storeList (direct-indexed by sq_idx), invalidate entries
-                # with seqnum > squashed_num.  For affected SSIDs, recompute
-                # LFST[ssid] = sq_idx of the max-seqnum surviving store
-                # (seqnum drives ordering; sq_idx is what gets stored).
+                # 4. Apply squash (Spec §3.4; P5 plan-set 2026-09-05:
+                # positional — the SQ is program-ordered, so age = ring
+                # position; no seqnum anywhere).
+                # The parent's squash walk (up_squash_walk) reports the
+                # squashed SQ-slot run as ring-descent offsets
+                # [first_off..last_off] of its youngest→oldest scan, i.e.
+                # global slots sq_base + ((tail_local - 1 - o) % pt) for
+                # o in the run.  Phase 1 invalidates exactly that run's
+                # storeList entries (the run is ring-contiguous: everything
+                # younger than the squash boundary; holes skipped by the
+                # valid guard).  Phase 2 recomputes each affected SSID's
+                # LFST positionally: one ring-descending pass over the
+                # partition starting at the OLDEST squashed slot — the
+                # FIRST surviving storeList entry of an affected SSID is
+                # its youngest survivor → LFST[ssid].  Bounded: run ≤ pt,
+                # scan ≤ pt (one full partition pass).
                 # -----------------------------------------------------------
                 if s.pending_squash_valid:
-                    squashed_num = s.pending_squash_num
+                    sq_base = s.pending_squash_sq_base
+                    tail_local = s.pending_squash_tail_local
+                    first_off = s.pending_squash_first_off
+                    last_off = s.pending_squash_last_off
                     # Track affected SSIDs (pre-allocated array, R24 fix)
                     removed_ssids_valid = [False] * s.cfg_LFSTSize
-                    # Phase 1: Invalidate younger stores in-place, track affected SSIDs
-                    for i in range(s.cfg_sq_size):
-                        if s.state_storeList_valid[i]:
-                            sn = s.state_storeList_seqnum[i]
-                            ssid = s.state_storeList_ssid[i]
-                            if sn > squashed_num:
-                                removed_ssids_valid[ssid] = True
-                                s.state_storeList_valid[i] = False
-                    # Phase 2: Recompute LFST for each affected SSID
-                    for ssid in range(s.cfg_LFSTSize):
-                        if removed_ssids_valid[ssid]:
-                            max_sn = 0
-                            max_sq_idx = 0
-                            found = False
-                            for j in range(s.cfg_sq_size):
-                                if s.state_storeList_valid[j]:
-                                    if s.state_storeList_ssid[j] == ssid:
-                                        sn = s.state_storeList_seqnum[j]
-                                        if (not found) or (sn > max_sn):
-                                            max_sn = sn
-                                            max_sq_idx = j
-                                            found = True
-                            if found:
-                                s.state_LFST[ssid] = max_sq_idx
-                                s.state_validLFST[ssid] = True
-                            else:
+                    n_removed = 0
+                    if first_off is not None:
+                        # Phase 1: invalidate the squashed run (ring order,
+                        # youngest → oldest).  Constant cfg bound with
+                        # in-loop guards (R_FV02): the run is bounded by the
+                        # partition width.
+                        for o in range(s.cfg_sq_per_thread):
+                            if o < first_off:
+                                continue
+                            if o > last_off:
+                                break
+                            gidx = sq_base + ((tail_local - 1 - o) % s.cfg_sq_per_thread)
+                            if s.state_storeList_valid[gidx]:
+                                removed_ssids_valid[
+                                    s.state_storeList_ssid[gidx]
+                                ] = True
+                                s.state_storeList_valid[gidx] = False
+                                n_removed = n_removed + 1
+                    if n_removed > 0:
+                        # Phase 2: positional LFST recompute — single
+                        # ring-descending pass over the partition from the
+                        # oldest squashed slot downward; the first surviving
+                        # entry per affected SSID is its youngest survivor.
+                        oldest_local = (tail_local - 1 - last_off) % s.cfg_sq_per_thread
+                        for off in range(s.cfg_sq_per_thread):
+                            gidx = sq_base + ((oldest_local - off) % s.cfg_sq_per_thread)
+                            if s.state_storeList_valid[gidx]:
+                                ssid = s.state_storeList_ssid[gidx]
+                                if removed_ssids_valid[ssid]:
+                                    s.state_LFST[ssid] = gidx
+                                    s.state_validLFST[ssid] = True
+                                    # Resolved — older same-SSID stores
+                                    # must NOT overwrite the youngest.
+                                    removed_ssids_valid[ssid] = False
+                        # SSIDs with no surviving store → LFST invalid.
+                        for ssid in range(s.cfg_LFSTSize):
+                            if removed_ssids_valid[ssid]:
                                 s.state_validLFST[ssid] = False
                     # Consumed: clear valid flag AND data vars to None.
                     s.pending_squash_valid = False
-                    s.pending_squash_num = None
+                    s.pending_squash_sq_base = None
+                    s.pending_squash_tail_local = None
+                    s.pending_squash_first_off = None
+                    s.pending_squash_last_off = None
                     s.pending_squash_tid = None
 
         s.up_commit = up_commit
