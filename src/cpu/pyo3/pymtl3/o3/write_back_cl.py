@@ -141,6 +141,10 @@ class WriteBackCL(Component):
         # squashes post-squash completions because fetch's seqnum counter
         # is monotonic and never resets.
         s.state_squash_max_seqnum = [0] * s.cfg_max_threads
+        # P7: position twins of the squash window (None = unset /
+        # seqnum-path fixture).
+        s.state_squash_pos = [None] * s.cfg_max_threads
+        s.state_squash_max_pos = [None] * s.cfg_max_threads
 
         # -------------------------------------------------------------------
         # Pending — Layer 1 CalleeIfcCL → @update_ff
@@ -158,6 +162,9 @@ class WriteBackCL(Component):
         s.pending_issued = [0] * s.cfg_max_threads  # ro_inst_issued delta
         s.pending_complete = [0] * s.cfg_max_threads  # completion delta
         s.pending_squash_boundary = [0] * s.cfg_max_threads  # ic_squash delta
+        # P7: position twins of the pending squash window.
+        s.pending_squash_pos = [None] * s.cfg_max_threads
+        s.pending_squash_max_pos = [None] * s.cfg_max_threads
         s.pending_squash_max_seqnum = [
             0
         ] * s.cfg_max_threads  # ic_squash delta
@@ -261,13 +268,29 @@ class WriteBackCL(Component):
         # below) ensures ic_squash runs before up_process reads the bundles.
         # -------------------------------------------------------------------
         def _ic_squash_method():
-            def method(tid, seqnum, max_seqnum):
+            def method(
+                tid, seqnum, max_seqnum,
+                boundary_pos=None, max_sn_pos=None,
+            ):
                 s.pending_squash_boundary[tid] = seqnum
                 s.pending_squash_max_seqnum[tid] = max_seqnum
+                # P7: latch the position twins (None from fixtures).
+                s.pending_squash_pos[tid] = boundary_pos
+                s.pending_squash_max_pos[tid] = max_sn_pos
                 for slot in range(s.cfg_max_width):
                     b = s.next_completion_buf[slot]
-                    if b.valid and b.tid == tid and b.seqnum > seqnum:
-                        b.squashed = True
+                    if b.valid and b.tid == tid:
+                        # P7: the seqnum fallback was REMOVED by directive —
+                        # a direct mark without the boundary position is a
+                        # hard error.
+                        if boundary_pos is None:
+                            raise RuntimeError(
+                                "P7: WB ic_squash direct mark without a "
+                                "boundary position — the seqnum fallback "
+                                "was removed by directive"
+                            )
+                        if getattr(b, "alloc_no", -1) > boundary_pos:
+                            b.squashed = True
 
             return method
 
@@ -557,7 +580,7 @@ class WriteBackCL(Component):
             # The bundle object reference is shared between FUPool and WB
             # (fu_complete appends the same object), so marking squashed=True
             # here is observed by the main loop below.
-            _oldest_mispredict_sn = [0] * s.cfg_max_threads
+            _oldest_mispredict_pos = [None] * s.cfg_max_threads
             _oldest_mispredict_tid = -1
             for slot in range(s.cfg_max_width):
                 b = s.next_completion_buf[slot]
@@ -585,13 +608,38 @@ class WriteBackCL(Component):
                 # does not add new signal dependencies.
                 _bnd = s.state_squash_boundary[tid]
                 _max_sn = s.state_squash_max_seqnum[tid]
-                if _bnd > 0 and _bnd < b.seqnum <= _max_sn:
-                    continue
+                # P7: the seqnum fallback was REMOVED by directive — an
+                # active seqnum window without its position twin is a
+                # hard error (fixtures must carry the position).
+                if _bnd > 0 and s.state_squash_pos[tid] is None:
+                    raise RuntimeError(
+                        "P7: WB prescan active seqnum window without its "
+                        f"position twin (bnd={_bnd}) — the seqnum fallback "
+                        "was removed by directive"
+                    )
+                if s.state_squash_pos[tid] is not None:
+                    # P7: position-domain wrong-path filter.
+                    if (
+                        s.state_squash_pos[tid]
+                        < getattr(b, "alloc_no", -1)
+                        <= s.state_squash_max_pos[tid]
+                    ):
+                        continue
+                _b_an = getattr(b, "alloc_no", None)
+                # P7: the seqnum pick was REMOVED by directive — a branch
+                # bundle without its alloc position is a hard error.
+                if _b_an is None:
+                    raise RuntimeError(
+                        "P7: WB mispredict prescan branch bundle without an "
+                        f"alloc position (seq={b.seqnum}) — the seqnum "
+                        "fallback was removed by directive"
+                    )
                 if (
-                    _oldest_mispredict_sn[tid] == 0
-                    or b.seqnum < _oldest_mispredict_sn[tid]
+                    _oldest_mispredict_pos[tid] is None
+                    or _b_an < _oldest_mispredict_pos[tid]
                 ):
-                    _oldest_mispredict_sn[tid] = b.seqnum
+                    # Oldest = smallest alloc position.
+                    _oldest_mispredict_pos[tid] = _b_an
                     _oldest_mispredict_tid = tid
                     import os as _os
 
@@ -607,15 +655,22 @@ class WriteBackCL(Component):
             # would do this, but we need it NOW so the main loop sees it.
             if _oldest_mispredict_tid >= 0:
                 for tid in range(s.cfg_max_threads):
-                    if _oldest_mispredict_sn[tid] == 0:
+                    if _oldest_mispredict_pos[tid] is None:
                         continue
                     for slot in range(s.cfg_max_width):
                         b = s.next_completion_buf[slot]
-                        if (
-                            b.valid
-                            and b.tid == tid
-                            and b.seqnum > _oldest_mispredict_sn[tid]
-                        ):
+                        if not (b.valid and b.tid == tid):
+                            continue
+                        # P7: the seqnum mark was REMOVED by directive — a
+                        # bundle without its alloc position is a hard error.
+                        _b_an = getattr(b, "alloc_no", None)
+                        if _b_an is None:
+                            raise RuntimeError(
+                                "P7: WB younger-mark bundle without an "
+                                f"alloc position (seq={b.seqnum}) — the "
+                                "seqnum fallback was removed by directive"
+                            )
+                        if _b_an > _oldest_mispredict_pos[tid]:
                             b.squashed = True
 
             for slot in range(s.cfg_max_width):
@@ -642,7 +697,20 @@ class WriteBackCL(Component):
                 if not is_squashed and s.state_squash_boundary[bundle.tid] > 0:
                     bnd = s.state_squash_boundary[bundle.tid]
                     max_sn = s.state_squash_max_seqnum[bundle.tid]
-                    if bnd < bundle.seqnum <= max_sn:
+                    # P7: the seqnum window was REMOVED by directive — an
+                    # active window without its position twin is a hard error.
+                    if s.state_squash_pos[bundle.tid] is None:
+                        raise RuntimeError(
+                            "P7: WB main-loop active window without its "
+                            f"position twin (bnd={bnd}) — the seqnum "
+                            "fallback was removed by directive"
+                        )
+                    # P7: position-domain window.
+                    if (
+                        s.state_squash_pos[bundle.tid]
+                        < getattr(bundle, "alloc_no", -1)
+                        <= s.state_squash_max_pos[bundle.tid]
+                    ):
                         is_squashed = True
                     if os.environ.get("BGE_DEBUG"):
                         print(
@@ -973,6 +1041,8 @@ class WriteBackCL(Component):
                 s.state_in_flight_count = [0] * s.cfg_max_threads
                 s.state_squash_boundary = [0] * s.cfg_max_threads
                 s.state_squash_max_seqnum = [0] * s.cfg_max_threads
+                s.state_squash_pos = [None] * s.cfg_max_threads
+                s.state_squash_max_pos = [None] * s.cfg_max_threads
                 # R17: reset value matches construct init ([None]*cfg_max_width).
                 # .clear() empties the list so len() tracks the actual item
                 # count at runtime (matches the construct .clear() pattern).
@@ -982,6 +1052,8 @@ class WriteBackCL(Component):
                 s.pending_complete = [0] * s.cfg_max_threads
                 s.pending_squash_boundary = [0] * s.cfg_max_threads
                 s.pending_squash_max_seqnum = [0] * s.cfg_max_threads
+                s.pending_squash_pos = [None] * s.cfg_max_threads
+                s.pending_squash_max_pos = [None] * s.cfg_max_threads
                 s.pending_ic_drain_valid = [False] * s.cfg_max_threads
                 s.pending_ic_drain_flag = [False] * s.cfg_max_threads
                 s.state_ic_drain = [False] * s.cfg_max_threads
@@ -1012,11 +1084,21 @@ class WriteBackCL(Component):
                         break
                     bundle = s._state_pending_completion_inserts[pi]
                     _btid = bundle.tid
-                    if (
-                        s.pending_squash_boundary[_btid] > 0
-                        and bundle.seqnum > s.pending_squash_boundary[_btid]
-                    ):
-                        bundle.squashed = True
+                    if s.pending_squash_pos[_btid] is None:
+                        # P7: an active seqnum window without its position
+                        # twin is a hard error (idle windows skip harmlessly).
+                        if s.pending_squash_boundary[_btid] > 0:
+                            raise RuntimeError(
+                                "P7: WB insert-mark active window without "
+                                "its position twin — the seqnum fallback "
+                                "was removed by directive"
+                            )
+                    else:
+                        # P7: position-domain insert mark.
+                        if getattr(bundle, "alloc_no", -1) > (
+                            s.pending_squash_pos[_btid]
+                        ):
+                            bundle.squashed = True
                     slot = s.state_next_slot
                     for offset in range(s.cfg_max_width):
                         idx = (slot + offset) % s.cfg_max_width
@@ -1068,8 +1150,14 @@ class WriteBackCL(Component):
                         s.state_squash_max_seqnum[tid] = (
                             s.pending_squash_max_seqnum[tid]
                         )
+                        s.state_squash_pos[tid] = s.pending_squash_pos[tid]
+                        s.state_squash_max_pos[tid] = (
+                            s.pending_squash_max_pos[tid]
+                        )
                         s.pending_squash_boundary[tid] = 0
                         s.pending_squash_max_seqnum[tid] = 0
+                        s.pending_squash_pos[tid] = None
+                        s.pending_squash_max_pos[tid] = None
 
                 # ---- 5. Auto-clear squash boundary when drained ----
                 for tid in range(s.cfg_max_threads):
@@ -1083,6 +1171,8 @@ class WriteBackCL(Component):
                         if not has_pending:
                             s.state_squash_boundary[tid] = 0
                             s.state_squash_max_seqnum[tid] = 0
+                            s.state_squash_pos[tid] = None
+                            s.state_squash_max_pos[tid] = None
 
                 # ---- 6. Commit ic_drain -> state_ic_drain ----
                 for tid in range(s.cfg_max_threads):

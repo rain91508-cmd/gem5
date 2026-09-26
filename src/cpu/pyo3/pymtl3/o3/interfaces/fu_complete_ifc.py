@@ -175,6 +175,9 @@ class FUCompleteBundle:
     # Identity key for the ROB wb_rob_update match (replaces seqnum equality);
     # seqnum stays populated as a diagnostic/trace payload.
     rob_idx: int = 0
+    # P7: the instruction's alloc position (mirrors rob_idx threading) —
+    # FU/WB squash-window range checks compare positions, not seqnums.
+    alloc_no: int = 0
     squashed: bool = False
     result_data: List[FUDestResult] = field(
         default_factory=lambda: [
@@ -239,6 +242,7 @@ class FUCompleteBundle:
             "seqnum": int(self.seqnum),
             "tid": int(self.tid),
             "rob_idx": int(self.rob_idx),
+            "alloc_no": int(self.alloc_no),
             "squashed": bool(self.squashed),
             "result_data": [r.to_dict() for r in self.result_data],
             "dest_count": int(self.dest_count),
@@ -271,6 +275,7 @@ class FUCompleteBundle:
             seqnum=d.get("seqnum", 0),
             tid=d.get("tid", 0),
             rob_idx=d.get("rob_idx", 0),
+            alloc_no=d.get("alloc_no", 0),
             squashed=d.get("squashed", False),
             result_data=[
                 FUDestResult.from_dict(r)
@@ -341,6 +346,8 @@ class LSQExecuteRespBundle:
     # instruction (carried from the LQ/SQ entry) so WriteBack's ROB update
     # can key the match on rob_idx.
     rob_idx: int = 0
+    # P7: the instruction's alloc position (mirrors rob_idx threading).
+    alloc_no: int = 0
     result: int = 0
     fault: int = 0
     # DECISION 1 (2026-08-13): full fault descriptor (mcause/mtval/...)
@@ -366,6 +373,7 @@ class LSQExecuteRespBundle:
             "seqnum": int(self.seqnum),
             "tid": int(self.tid),
             "rob_idx": int(self.rob_idx),
+            "alloc_no": int(self.alloc_no),
             "result": int(self.result),
             "fault": int(self.fault),
             "fault_info": self.fault_info.to_dict(),
@@ -385,6 +393,7 @@ class LSQExecuteRespBundle:
             seqnum=d.get("seqnum", 0),
             tid=d.get("tid", 0),
             rob_idx=d.get("rob_idx", 0),
+            alloc_no=d.get("alloc_no", 0),
             result=d.get("result", 0),
             fault=d.get("fault", 0),
             fault_info=FaultInfo.from_dict(d.get("fault_info", {})),
@@ -449,6 +458,7 @@ class LSQExecuteRespBundle:
         iq_local_id=0,
         fault_info=None,
         rob_idx=0,
+        alloc_no=0,
     ):
         """Factory for load/AMO execute responses (dest_count=1).
 
@@ -485,6 +495,7 @@ class LSQExecuteRespBundle:
             seqnum=seqnum,
             tid=tid,
             rob_idx=rob_idx,
+            alloc_no=alloc_no,
             result=result,
             fault=fault,
             fault_info=fault_info if fault_info is not None else FaultInfo(),
@@ -498,7 +509,9 @@ class LSQExecuteRespBundle:
         )
 
     @classmethod
-    def create_store_bypass(cls, seqnum, tid, squashed=True, rob_idx=0):
+    def create_store_bypass(
+        cls, seqnum, tid, squashed=True, rob_idx=0, alloc_no=0
+    ):
         """Factory for store execute responses (dest_count=0).
 
         Stores do not write a physical register (dest_count=0).  Used for
@@ -511,13 +524,16 @@ class LSQExecuteRespBundle:
             seqnum=seqnum,
             tid=tid,
             rob_idx=rob_idx,
+            alloc_no=alloc_no,
             squashed=squashed,
             dest_count=0,
             wbinfo=WBInfo(),
         )
 
     @classmethod
-    def create_store_fault(cls, seqnum, tid, fault_info, rob_idx=0):
+    def create_store_fault(
+        cls, seqnum, tid, fault_info, rob_idx=0, alloc_no=0
+    ):
         """Factory for store translation-fault responses (dest_count=0).
 
         DECISION 1 F2 (2026-08-13): store translation faults were silently
@@ -532,6 +548,7 @@ class LSQExecuteRespBundle:
             seqnum=seqnum,
             tid=tid,
             rob_idx=rob_idx,
+            alloc_no=alloc_no,
             fault=fault_info.fault_code,
             fault_info=fault_info,
             is_sc=False,

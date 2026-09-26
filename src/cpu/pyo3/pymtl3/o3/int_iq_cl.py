@@ -176,6 +176,28 @@ class IntIQCL(Component):
         s.pending_sre_shadow = [None] * s.cfg_max_threads
         s.state_sre_shadow = [None] * s.cfg_max_threads
 
+        def _sre_wrong_path(entry, sre):
+            """P7: issue-time squash check — position-domain image of
+            `state==2 ∧ inst.seqnum > sre.boundary`.
+
+            The seqnum fallback was REMOVED by directive: a shadow without
+            the per-thread position meta is a hard error (fixtures must
+            carry boundary_pos/max_entries/alloc_count/tail_ptr).
+            """
+            if sre.get("state", 0) != 2:
+                return False
+            _me = sre.get("max_entries", 0)
+            if _me <= 0 or "boundary_pos" not in sre:
+                raise RuntimeError(
+                    "P7: SRE shadow lacks position meta "
+                    f"(max_entries={_me}, keys={sorted(sre)}) — the "
+                    "seqnum fallback was removed by directive"
+                )
+            _an = sre.get("alloc_count", 0) - (
+                (sre.get("tail_ptr", 0) - entry.get("rob_idx", 0)) % _me
+            )
+            return _an > sre.get("boundary_pos", 0)
+
         # -------------------------------------------------------------------
         # Layer 1 pending: dispatch insert, squash delta
         # (set by CalleeIfcCL methods, consumed by @update_ff)
@@ -262,12 +284,15 @@ class IntIQCL(Component):
 
         # R32: Local helper wrapping external constructor.
         # cl_check: const_func
-        def _make_iq_issue_req(inst, fu_idx, squashed, rob_idx=0):
+        def _make_iq_issue_req(
+            inst, fu_idx, squashed, rob_idx=0, alloc_no=0
+        ):
             return IQIssueReq(
                 inst=inst,
                 fu_idx=fu_idx,
                 squashed=squashed,
                 rob_idx=rob_idx,
+                alloc_no=alloc_no,
             )
 
         # -------------------------------------------------------------------
@@ -809,10 +834,7 @@ class IntIQCL(Component):
                     and _pp_entry["inst"]
                 ):
                     _pp_sre = _pp_shadow[_pp_entry["sre_id"]]
-                    if (
-                        _pp_sre["state"] == 2
-                        and _pp_entry["inst"].seqnum > _pp_sre["boundary"]
-                    ):
+                    if _sre_wrong_path(_pp_entry, _pp_sre):
                         s.pending_was_squashed += [_pp_i]
             claimed = [False] * s.cfg_iq_size
             for _ in range(s.cfg_issue_width):
@@ -850,11 +872,7 @@ class IntIQCL(Component):
                             _sre_shadow
                         ):
                             _sre = _sre_shadow[entry["sre_id"]]
-                            if (
-                                _sre["state"] == 2
-                                and entry["inst"]
-                                and entry["inst"].seqnum > _sre["boundary"]
-                            ):
+                            if _sre_wrong_path(entry, _sre):
                                 entry_sq = True
                                 # Buffer sticky flag for @update_ff so it
                                 # persists after SRE recycle.
@@ -966,12 +984,7 @@ class IntIQCL(Component):
                                         "sre_id"
                                     ] < len(_jshadow):
                                         _jsre = _jshadow[j_entry["sre_id"]]
-                                        if (
-                                            _jsre["state"] == 2
-                                            and _inst_j
-                                            and _inst_j.seqnum
-                                            > _jsre["boundary"]
-                                        ):
+                                        if _sre_wrong_path(j_entry, _jsre):
                                             j_sq = True
                                 if j_sq:
                                     continue
@@ -1006,11 +1019,7 @@ class IntIQCL(Component):
                         _sre_shadow
                     ):
                         _sre = _sre_shadow[entry["sre_id"]]
-                        if (
-                            _sre["state"] == 2
-                            and entry["inst"]
-                            and entry["inst"].seqnum > _sre["boundary"]
-                        ):
+                        if _sre_wrong_path(entry, _sre):
                             squashed = True
                 # Issue via CallerIfcCL (combinational — same cycle).
                 # ReadOperand buffers into pending_fromiq in fromIQ(),
@@ -1022,6 +1031,7 @@ class IntIQCL(Component):
                         fu_idx=0,  # FU allocation deferred
                         squashed=squashed,
                         rob_idx=entry.get("rob_idx", 0),
+                        alloc_no=entry.get("alloc_no", 0),
                     )
                 )
                 # ADR 0033 §9: Buffer "mark issued" op for @update_ff.
@@ -1198,6 +1208,10 @@ class IntIQCL(Component):
                     # P1: store the ROB slot index at install.
                     entry["rob_idx"] = (
                         getattr(req.inst, "rob_idx", 0) if req.inst else 0
+                    )
+                    # P7: store the alloc position at install (range key).
+                    entry["alloc_no"] = (
+                        getattr(req.inst, "alloc_no", 0) if req.inst else 0
                     )
                     # Non-speculative: set flag, mark all srcs ready
                     # (no real data dependencies), block issue until

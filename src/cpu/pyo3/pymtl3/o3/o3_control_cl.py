@@ -318,6 +318,9 @@ class O3ControlCL(Component):
                 # P8 (ruling D7): resize the rob_idx boundary + window state
                 # export fields for oversized thread counts.
                 bus.bc_rename_squash_rob_idx = [0] * nt
+                bus.bc_rename_squash_instr_rob_idx = [-1] * nt
+                bus.bc_rename_squash_boundary_prev = [False] * nt
+                bus.bc_rename_squash_pos = [-1] * nt
                 bus.bc_rob_alloc_ptr = [0] * nt
                 bus.bc_rob_gen = [0] * nt
                 bus.bc_rename_rob_squashing = [False] * nt
@@ -350,11 +353,15 @@ class O3ControlCL(Component):
             rob_squash_walk_req,
             rob_squash_walk_thread,
             rob_squash_walk_start_seqnum,
+            rob_squash_walk_start_rob_idx=-1,
+            rob_squash_walk_boundary_prev=False,
         ):
             return RenameROBSquashWalkReq(
                 rob_squash_walk_req=rob_squash_walk_req,
                 rob_squash_walk_thread=rob_squash_walk_thread,
                 rob_squash_walk_start_seqnum=rob_squash_walk_start_seqnum,
+                rob_squash_walk_start_rob_idx=rob_squash_walk_start_rob_idx,
+                rob_squash_walk_boundary_prev=rob_squash_walk_boundary_prev,
             )
 
         # ------------------------------------------------------------------
@@ -414,6 +421,16 @@ class O3ControlCL(Component):
                 # boundary key and the ROB window state export to Rename.
                 bus.bc_rename_squash_rob_idx[tid] = (
                     s.commit._next_bc_rename_squash_rob_idx[tid]
+                )
+                # P7: raw (unoffset) boundary instruction slot + prev flag.
+                bus.bc_rename_squash_instr_rob_idx[tid] = (
+                    s.commit._next_bc_rename_squash_instr_rob_idx[tid]
+                )
+                bus.bc_rename_squash_boundary_prev[tid] = (
+                    s.commit._next_bc_rename_squash_boundary_prev[tid]
+                )
+                bus.bc_rename_squash_pos[tid] = (
+                    s.commit._next_bc_rename_squash_pos[tid]
                 )
                 bus.bc_rob_alloc_ptr[tid] = s.commit._next_bc_rob_alloc_ptr[
                     tid
@@ -546,6 +563,12 @@ class O3ControlCL(Component):
                         rob_squash_walk_thread=tid,
                         rob_squash_walk_start_seqnum=(
                             s.commit._next_bc_rename_squash_seqnum[tid]
+                        ),
+                        rob_squash_walk_start_rob_idx=(
+                            s.commit._next_bc_rename_squash_instr_rob_idx[tid]
+                        ),
+                        rob_squash_walk_boundary_prev=(
+                            s.commit._next_bc_rename_squash_boundary_prev[tid]
                         ),
                     )
                 elif rob_squashing or rename_needs_walk:

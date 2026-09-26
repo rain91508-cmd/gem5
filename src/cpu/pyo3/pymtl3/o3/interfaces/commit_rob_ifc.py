@@ -45,6 +45,11 @@ class CommitToROBReq:
     rob_squash_req: bool = False
     rob_squash_seqnum: int = 0
     rob_squash_thread: int = 0
+    # P7: boundary = (instruction slot, prev-flag); the ROB derives the
+    # boundary's alloc position as pos(instr) − prev (wrap-proof).  −1 =
+    # empty-ROB fallback (lastCommitted).
+    rob_squash_rob_idx: int = -1
+    rob_squash_boundary_prev: bool = False
     rob_find_req: bool = False
     rob_find_thread: int = 0
     rob_find_seqnum: int = 0
@@ -69,6 +74,8 @@ class CommitToROBReq:
             "rob_squash_req": bool(self.rob_squash_req),
             "rob_squash_seqnum": _u48(self.rob_squash_seqnum),
             "rob_squash_thread": self.rob_squash_thread,
+            "rob_squash_rob_idx": int(self.rob_squash_rob_idx),
+            "rob_squash_boundary_prev": bool(self.rob_squash_boundary_prev),
             "rob_find_req": bool(self.rob_find_req),
             "rob_find_thread": self.rob_find_thread,
             "rob_find_seqnum": _u48(self.rob_find_seqnum),
@@ -92,6 +99,8 @@ class CommitToROBReq:
             rob_squash_req=d.get("rob_squash_req", False),
             rob_squash_seqnum=d.get("rob_squash_seqnum", 0),
             rob_squash_thread=d.get("rob_squash_thread", 0),
+            rob_squash_rob_idx=d.get("rob_squash_rob_idx", -1),
+            rob_squash_boundary_prev=d.get("rob_squash_boundary_prev", False),
             rob_find_req=d.get("rob_find_req", False),
             rob_find_thread=d.get("rob_find_thread", 0),
             rob_find_seqnum=d.get("rob_find_seqnum", 0),
@@ -170,6 +179,19 @@ class ROBReadHeadResp:
     gen_per_thread: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
     )
+    # P7: position-domain window export — the running allocation counter,
+    # per-thread partition size, and the last-retired alloc position
+    # (empty-ROB boundary fallback).  Commit derives squash-boundary
+    # positions from (instr, prev) with these.
+    alloc_count_per_thread: List[int] = field(
+        default_factory=lambda: [0] * P.MaxThreads
+    )
+    max_entries_per_thread: List[int] = field(
+        default_factory=lambda: [0] * P.MaxThreads
+    )
+    last_retired_alloc_no_per_thread: List[int] = field(
+        default_factory=lambda: [-1] * P.MaxThreads
+    )
     can_commit: bool = False
     free_entries: int = 0
     # Find support (combinational lookup by seqnum)
@@ -192,6 +214,11 @@ class ROBReadHeadResp:
             "done_squashing_per_thread": list(self.done_squashing_per_thread),
             "alloc_ptr_per_thread": list(self.alloc_ptr_per_thread),
             "gen_per_thread": list(self.gen_per_thread),
+            "alloc_count_per_thread": list(self.alloc_count_per_thread),
+            "max_entries_per_thread": list(self.max_entries_per_thread),
+            "last_retired_alloc_no_per_thread": list(
+                self.last_retired_alloc_no_per_thread
+            ),
             "can_commit": bool(self.can_commit),
             "free_entries": self.free_entries,
             "find_inst": self.find_inst.to_dict(),
@@ -229,6 +256,15 @@ class ROBReadHeadResp:
                 "alloc_ptr_per_thread", [0] * P.MaxThreads
             ),
             gen_per_thread=d.get("gen_per_thread", [0] * P.MaxThreads),
+            alloc_count_per_thread=d.get(
+                "alloc_count_per_thread", [0] * P.MaxThreads
+            ),
+            max_entries_per_thread=d.get(
+                "max_entries_per_thread", [0] * P.MaxThreads
+            ),
+            last_retired_alloc_no_per_thread=d.get(
+                "last_retired_alloc_no_per_thread", [-1] * P.MaxThreads
+            ),
             can_commit=d.get("can_commit", False),
             free_entries=d.get("free_entries", 0),
             find_inst=ROBHeadInst.from_dict(
@@ -344,12 +380,19 @@ class ROBSquashReq:
     tid: int = 0
     seqnum: int = 0
     bc_thread_exiting: bool = False
+    # P7: boundary = (instruction slot, prev-flag).  The ROB derives the
+    # boundary's alloc position as pos(instr) − prev (wrap-proof, unlike a
+    # pre-decremented index).  -1 = the empty-ROB fallback (lastCommitted).
+    rob_squash_rob_idx: int = -1
+    rob_squash_boundary_prev: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "tid": self.tid,
             "seqnum": _u48(self.seqnum),
             "bc_thread_exiting": bool(self.bc_thread_exiting),
+            "rob_squash_rob_idx": int(self.rob_squash_rob_idx),
+            "rob_squash_boundary_prev": bool(self.rob_squash_boundary_prev),
         }
 
     @classmethod
@@ -358,6 +401,8 @@ class ROBSquashReq:
             tid=d.get("tid", 0),
             seqnum=d.get("seqnum", 0),
             bc_thread_exiting=d.get("bc_thread_exiting", False),
+            rob_squash_rob_idx=d.get("rob_squash_rob_idx", -1),
+            rob_squash_boundary_prev=d.get("rob_squash_boundary_prev", False),
         )
 
 
@@ -441,12 +486,20 @@ class ROBCkptSaveReq:
     tid: int = 0
     seqnum: int = 0
     rob_idx: int = 0
+    # P7: the trigger's alloc position (from rob_insert_resp.rob_alloc_no)
+    # — the Phase-2 walk START bound.
+    alloc_no: int = 0
+    # P7: the rename-map checkpoint slot this save lands in (the restore
+    # reads the stored position back by slot id).
+    ckpt_id: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "tid": self.tid,
             "seqnum": _u48(self.seqnum),
             "rob_idx": int(self.rob_idx),
+            "alloc_no": int(self.alloc_no),
+            "ckpt_id": int(self.ckpt_id),
         }
 
     @classmethod
@@ -455,6 +508,8 @@ class ROBCkptSaveReq:
             tid=d.get("tid", 0),
             seqnum=d.get("seqnum", 0),
             rob_idx=d.get("rob_idx", 0),
+            alloc_no=d.get("alloc_no", 0),
+            ckpt_id=d.get("ckpt_id", 0),
         )
 
 
@@ -487,13 +542,34 @@ class ROBCkptRestoreReq:
 
     tid: int = 0
     seqnum: int = 0
+    # P7: the boundary instruction's UNOFFSET ROB slot + prev flag — the
+    # restore's FUNCTIONAL bound (derives restore_pos; recomputes
+    # ckpt_alloc_no).  -1 = empty-ROB fallback (lastCommitted).
+    rob_idx: int = -1
+    rob_idx_prev: bool = False
+    # P7: >= 0 selects the restore point = the checkpoint SLOT's stored
+    # alloc position (mispredict path; the slot was stored at save time).
+    # -1 = use the (rob_idx, rob_idx_prev) boundary form (trap path).
+    restore_ckpt_id: int = -1
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"tid": self.tid, "seqnum": _u48(self.seqnum)}
+        return {
+            "tid": self.tid,
+            "seqnum": _u48(self.seqnum),
+            "rob_idx": int(self.rob_idx),
+            "rob_idx_prev": bool(self.rob_idx_prev),
+            "restore_ckpt_id": int(self.restore_ckpt_id),
+        }
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "ROBCkptRestoreReq":
-        return cls(tid=d.get("tid", 0), seqnum=d.get("seqnum", 0))
+        return cls(
+            tid=d.get("tid", 0),
+            seqnum=d.get("seqnum", 0),
+            rob_idx=d.get("rob_idx", -1),
+            rob_idx_prev=d.get("rob_idx_prev", False),
+            restore_ckpt_id=d.get("restore_ckpt_id", -1),
+        )
 
 
 @dataclass
@@ -526,6 +602,9 @@ class ROBHeadInst:
     # diagnostic payload). Commit fires nonSpecInstReady with this value;
     # IQ/LSQ consumers match their entries' rob_idx.
     robhi_rob_idx: int = 0
+    # P7: the head's alloc position (pos-domain key for the commit-boundary
+    # LQ/SQ pops — commit passes it to commit_stores/commit_loads).
+    robhi_alloc_no: int = 0
     robhi_tid: int = 0
     robhi_pc: int = 0
     # --- I6 (plan-set 2026-09-22, Fix 3): `None` = absent ------------------
@@ -585,6 +664,7 @@ class ROBHeadInst:
         return {
             "robhi_seqnum": _u48(self.robhi_seqnum),
             "robhi_rob_idx": int(self.robhi_rob_idx),
+            "robhi_alloc_no": int(self.robhi_alloc_no),
             "robhi_tid": self.robhi_tid,
             "robhi_pc": _u64(self.robhi_pc),
             # `_u8(None)` raises; guard before masking (types.py:35).
@@ -633,6 +713,7 @@ class ROBHeadInst:
         return cls(
             robhi_seqnum=d.get("robhi_seqnum", 0),
             robhi_rob_idx=d.get("robhi_rob_idx", 0),
+            robhi_alloc_no=d.get("robhi_alloc_no", 0),
             robhi_tid=d.get("robhi_tid", 0),
             robhi_pc=d.get("robhi_pc", 0),
             # I6: an absent index stays `None`; never silently -1 or 0.
@@ -740,6 +821,16 @@ class ROBToCommitResp:
     rob_gen_per_thread: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
     )
+    # P7: position-domain window export (mirror of ROBReadHeadResp).
+    rob_alloc_count_per_thread: List[int] = field(
+        default_factory=lambda: [0] * P.MaxThreads
+    )
+    rob_max_entries_per_thread: List[int] = field(
+        default_factory=lambda: [0] * P.MaxThreads
+    )
+    rob_last_retired_alloc_no_per_thread: List[int] = field(
+        default_factory=lambda: [-1] * P.MaxThreads
+    )
     rob_clear_can_commit_ack: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
@@ -764,6 +855,15 @@ class ROBToCommitResp:
             "rob_youngest_seqnum": [_u48(v) for v in self.rob_youngest_seqnum],
             "rob_alloc_ptr_per_thread": list(self.rob_alloc_ptr_per_thread),
             "rob_gen_per_thread": list(self.rob_gen_per_thread),
+            "rob_alloc_count_per_thread": list(
+                self.rob_alloc_count_per_thread
+            ),
+            "rob_max_entries_per_thread": list(
+                self.rob_max_entries_per_thread
+            ),
+            "rob_last_retired_alloc_no_per_thread": list(
+                self.rob_last_retired_alloc_no_per_thread
+            ),
             "rob_clear_can_commit_ack": bool(self.rob_clear_can_commit_ack),
         }
 
@@ -810,6 +910,15 @@ class ROBToCommitResp:
             ),
             rob_gen_per_thread=d.get(
                 "rob_gen_per_thread", [0] * P.MaxThreads
+            ),
+            rob_alloc_count_per_thread=d.get(
+                "rob_alloc_count_per_thread", [0] * P.MaxThreads
+            ),
+            rob_max_entries_per_thread=d.get(
+                "rob_max_entries_per_thread", [0] * P.MaxThreads
+            ),
+            rob_last_retired_alloc_no_per_thread=d.get(
+                "rob_last_retired_alloc_no_per_thread", [-1] * P.MaxThreads
             ),
             rob_clear_can_commit_ack=d.get("rob_clear_can_commit_ack", False),
         )

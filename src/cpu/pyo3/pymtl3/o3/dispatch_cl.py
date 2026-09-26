@@ -121,6 +121,42 @@ class DispatchCL(Component):
         # -------------------------------------------------------------------
         s.pending_fifo_pops = [0] * s.cfg_max_threads
         s.pending_fifo_filter = [0] * s.cfg_max_threads
+        # P7 (D4): blanket per-thread drain flag — set by up_process on
+        # squash, consumed/cleared by @update_ff (same two-writer lifecycle
+        # the old watermark had).
+        s.pending_drain_all = [False] * s.cfg_max_threads
+        s.pending_drain_seqnum = [0] * s.cfg_max_threads
+        # P7: boundary alloc position for the D4 drain (None = fixture).
+        s.pending_drain_pos = [None] * s.cfg_max_threads
+
+        def _p7_fifo_keep(entry, tid):
+            """P7 (D4): the drain keeps correct-path FIFO entries — those
+            at-or-older than the squash boundary's alloc position.
+
+            The FIFO holds POST-insert instructions awaiting IQ dispatch
+            (the old filter's `seqnum <= boundary` keep-branch proved it),
+            so an unconditional drain would orphan in-ROB correct-path
+            entries from ever reaching the IQ.  Wrong-path present entries
+            (alloc position younger than the boundary) drain — the user's
+            D4 intent.  The seqnum fallback was REMOVED by directive: a
+            drain without its boundary position is a hard error.
+            """
+            _dp = s.pending_drain_pos[tid]
+            if _dp is None:
+                raise RuntimeError(
+                    "P7: dispatch FIFO drain without a boundary position "
+                    "(pending_drain_pos is None) — the seqnum fallback was "
+                    "removed by directive"
+                )
+            # P7 (F4): fail loud on a missing position instead of failing
+            # open with a default of 0 — rename always stamps it.
+            _an = entry.get("ri_inst_alloc_no", None)
+            if _an is None:
+                raise RuntimeError(
+                    "P7: dispatch drain saw a FIFO entry without "
+                    "ri_inst_alloc_no — rename must stamp the alloc position"
+                )
+            return _an <= _dp
         s.pending_fsm_next = [None] * s.cfg_max_threads
 
         # -------------------------------------------------------------------
@@ -224,8 +260,10 @@ class DispatchCL(Component):
         # -------------------------------------------------------------------
         # Layer 1: ic_squash CalleeIfcCL
         # -------------------------------------------------------------------
-        def _squash_method(tid, seqnum):
+        def _squash_method(tid, seqnum, boundary_pos=None):
             s.pending_squash_seqnum[tid] = seqnum
+            # P7: the boundary's alloc position — drives the D4 drain.
+            s.pending_drain_pos[tid] = boundary_pos
 
         def _squash_rdy():
             # R20: guard checks pending_squash_seqnum availability
@@ -412,6 +450,8 @@ class DispatchCL(Component):
             # bundles and FU/LSQ completion bundles carry rob_idx as the ROB
             # identity key for WB/commit matching.
             rob_idx = inst_dict.get("ri_inst_rob_idx", 0)
+            # P7: the entry's alloc position (mirrors rob_idx threading).
+            alloc_no = inst_dict.get("ri_inst_alloc_no", 0)
 
             # --- Machine instruction word (for re-decoding) ---
             # Priority: ri_inst_static_opcode (real Rename) →
@@ -476,6 +516,8 @@ class DispatchCL(Component):
                 real_inst.tid = tid
                 # P1: ROB slot index stamped on the inst (identity key).
                 real_inst.rob_idx = rob_idx
+                # P7: alloc position stamped alongside (range-check key).
+                real_inst.alloc_no = alloc_no
                 real_inst.op_class = op_class_str
                 real_inst.phys_src_reg = phys_src
                 real_inst.phys_dest_reg = phys_dest
@@ -499,6 +541,7 @@ class DispatchCL(Component):
                     seqnum=seqnum,
                     tid=tid,
                     rob_idx=rob_idx,
+                    alloc_no=alloc_no,
                     op_class=op_class_str,
                     phys_src_reg=phys_src,
                     phys_dest_reg=phys_dest,
@@ -612,13 +655,18 @@ class DispatchCL(Component):
                     s.pending_rename_entries_count += 1
                 s.pending_rename_req = None
 
-            # ---- 2. Process squash: buffer filter boundaries (R15 fix) ----
+            # ---- 2. Process squash: BLANKET per-thread drain (P7 D4) ----
+            # P7 (ruling D4): every instruction of the squashed thread that
+            # is not in the ROB is wrong-path BY DEFINITION (the squash
+            # boundary is always an in-ROB instruction; pre-ROB is always
+            # younger).  The seqnum watermark + `entry_seqnum > boundary`
+            # view filter are DELETED; a per-thread drain flag hides — and,
+            # at the next @update_ff, drops — everything present now.
+            # Post-redirect refill entries arriving later are unaffected.
             for tid in range(s.cfg_max_threads):
                 if s.pending_squash_seqnum[tid] > 0:
-                    boundary = s.pending_squash_seqnum[tid]
-                    s.pending_fifo_filter[tid] = max(
-                        s.pending_fifo_filter[tid], boundary
-                    )
+                    s.pending_drain_all[tid] = True
+                    s.pending_drain_seqnum[tid] = s.pending_squash_seqnum[tid]
                     s.pending_fsm_next[tid] = FSM_RUNNING
                     s.pending_squash_seqnum[tid] = 0
 
@@ -627,20 +675,19 @@ class DispatchCL(Component):
             # Limit to cfg_rename_width entries per thread (the dispatch
             # only reads the HEAD entry; extra entries are unnecessary).
             for tid in range(s.cfg_max_threads):
-                boundary = s.pending_fifo_filter[tid]
+                drain = s.pending_drain_all[tid]
                 base = tid * s.cfg_rename_width
                 count = 0
-                # Copy from state_fifos (committed state)
+                # Copy from state_fifos (committed state).  P7 (D4): a
+                # draining thread skips EVERYTHING present — the old
+                # seqnum-boundary comparison is deleted.
                 for ei in range(s.cfg_dispatch_fifo_capacity):
                     if count >= s.cfg_rename_width:
                         break
                     if ei >= len(s.state_fifos[tid]):
                         break
                     entry = s.state_fifos[tid][ei]
-                    entry_seqnum = entry.get(
-                        "ri_inst_seqnum", entry.get("seqnum", 0)
-                    )
-                    if boundary > 0 and entry_seqnum > boundary:
+                    if drain and not _p7_fifo_keep(entry, tid):
                         continue
                     s.next_dispatch_view[base + count] = entry
                     count += 1
@@ -652,10 +699,7 @@ class DispatchCL(Component):
                         break
                     if s.pending_rename_entries_tid[pi] == tid:
                         entry = s.pending_rename_entries[pi]
-                        entry_seqnum = entry.get(
-                            "ri_inst_seqnum", entry.get("seqnum", 0)
-                        )
-                        if boundary > 0 and entry_seqnum > boundary:
+                        if drain and not _p7_fifo_keep(entry, tid):
                             continue
                         s.next_dispatch_view[base + count] = entry
                         count += 1
@@ -872,6 +916,13 @@ class DispatchCL(Component):
                         and hasattr(iq_req.inst, "rob_idx")
                         else head_inst.get("ri_inst_rob_idx", 0)
                     )
+                    # P7: alloc position for the LSQ entry (range checks).
+                    head_alloc_no = (
+                        iq_req.inst.alloc_no
+                        if iq_req.inst is not None
+                        and hasattr(iq_req.inst, "alloc_no")
+                        else head_inst.get("ri_inst_alloc_no", 0)
+                    )
                     head_pc = head_inst.get(
                         "ri_inst_pc", head_inst.get("pc", 0)
                     )
@@ -1022,6 +1073,7 @@ class DispatchCL(Component):
                             tid,
                             head_pc,
                             rob_idx=head_rob_idx,
+                            alloc_no=head_alloc_no,
                             is_atomic=_is_atomic,
                             mem_size=head_mem_size,
                             is_sc=_is_sc,
@@ -1057,6 +1109,7 @@ class DispatchCL(Component):
                             tid,
                             head_pc,
                             rob_idx=head_rob_idx,
+                            alloc_no=head_alloc_no,
                             is_fence_store=True,
                             barrier=True,
                         )
@@ -1082,6 +1135,7 @@ class DispatchCL(Component):
                                 tid,
                                 head_pc,
                                 rob_idx=head_rob_idx,
+                            alloc_no=head_alloc_no,
                                 is_fence_store=True,
                                 barrier=True,
                             )
@@ -1090,6 +1144,7 @@ class DispatchCL(Component):
                             tid,
                             head_pc,
                             rob_idx=head_rob_idx,
+                            alloc_no=head_alloc_no,
                             mem_size=head_mem_size,
                             is_lr=_is_lr,
                             is_atomic=_is_atomic,
@@ -1299,6 +1354,9 @@ class DispatchCL(Component):
                 s.pending_squash_seqnum = [0] * s.cfg_max_threads
                 s.pending_fifo_pops = [0] * s.cfg_max_threads
                 s.pending_fifo_filter = [0] * s.cfg_max_threads
+                s.pending_drain_all = [False] * s.cfg_max_threads
+                s.pending_drain_seqnum = [0] * s.cfg_max_threads
+                s.pending_drain_pos = [None] * s.cfg_max_threads
                 s.pending_fsm_next = [None] * s.cfg_max_threads
                 s.state_rr_tid = 0
                 s.pending_rename_entries_count = 0
@@ -1335,24 +1393,26 @@ class DispatchCL(Component):
                 s.pending_rename_entries_count = 0
 
                 for tid in range(s.cfg_max_threads):
-                    # ---- 2. Apply filter: remove squashed entries (R24: += instead of .append) ----
-                    boundary = s.pending_fifo_filter[tid]
-                    if boundary > 0:
-                        filtered = []
-                        for si in range(s.cfg_dispatch_fifo_capacity):
-                            if si >= len(s.state_fifos[tid]):
+                    # ---- 2. Apply the P7-D4 drain: drop the entries
+                    # YOUNGER than the squash boundary (wrong-path present
+                    # copies); correct-path in-ROB entries awaiting IQ
+                    # dispatch are KEPT (_p7_fifo_keep).  Post-redirect
+                    # refill entries are newer than the latch clear and
+                    # unaffected.
+                    if s.pending_drain_all[tid]:
+                        _kept = []
+                        for _di in range(s.cfg_dispatch_fifo_capacity):
+                            if _di >= len(s.state_fifos[tid]):
                                 break
-                            entry = s.state_fifos[tid][si]
-                            # Bug fix: entries use "ri_inst_seqnum" key
-                            # (from Rename's to_dict). The old "seqnum"
-                            # key is only used by test harnesses.
-                            entry_seqnum = entry.get(
-                                "ri_inst_seqnum", entry.get("seqnum", 0)
-                            )
-                            if entry_seqnum <= boundary:
-                                filtered += [entry]
-                        s.state_fifos[tid] = filtered
-                        s.state_squash_boundary[tid] = boundary
+                            _e = s.state_fifos[tid][_di]
+                            if _p7_fifo_keep(_e, tid):
+                                _kept.append(_e)
+                        s.state_fifos[tid] = _kept
+                        s.state_squash_boundary[tid] = (
+                            s.pending_drain_seqnum[tid]
+                        )
+                        s.pending_drain_all[tid] = False
+                        s.pending_drain_pos[tid] = None
                         s.pending_fifo_filter[tid] = 0
 
                     # ---- 3. Apply pops ----

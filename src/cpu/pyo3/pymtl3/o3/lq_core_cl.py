@@ -129,6 +129,7 @@ class LQCoreCL(Component):
                     "seqnum": 0,
                     # P1 (plan-set 2026-09-05): ROB slot index (identity key).
                     "rob_idx": 0,
+                    "alloc_no": 0,
                     "phys_addr": 0,
                     "size": 0,
                     "is_signed": False,  # sign-extend load data (lb/lh/lw)
@@ -492,6 +493,7 @@ class LQCoreCL(Component):
         )
         s.pending_insert_seqnum = 0
         s.pending_insert_rob_idx = 0  # P1
+        s.pending_insert_alloc_no = 0  # P7
         s.pending_insert_size = 0
         s.pending_insert_is_signed = False  # sign-extend for lb/lh/lw
         s.pending_insert_sq_head = 0
@@ -629,6 +631,8 @@ class LQCoreCL(Component):
         # Pending commit_loads (Spec §1.3, C2) — pop LQ head entries at commit
         s.pending_commit_load = [False] * s.cfg_max_threads
         s.pending_commit_load_seqnum = [0] * s.cfg_max_threads
+        # P7: the retiring head's alloc position (-1 = seqnum path)
+        s.pending_commit_load_pos = [-1] * s.cfg_max_threads
 
         # Pending store_complete_notify (Spec §3.6, C1) — un-stall loads
         # waiting on a partially-forwarding store that has now completed.
@@ -785,11 +789,13 @@ class LQCoreCL(Component):
                 youngest_older_store_sq_idx=-1,
                 # P1 (plan-set 2026-09-05): ROB slot index (identity key).
                 rob_idx=0,
+                alloc_no=0,
             ):
                 s.pending_insert = True
                 s.pending_insert_lq_idx = lq_idx  # ADR 0024 D1
                 s.pending_insert_seqnum = seqnum
                 s.pending_insert_rob_idx = rob_idx  # P1
+                s.pending_insert_alloc_no = alloc_no  # P7
                 s.pending_insert_size = size
                 s.pending_insert_is_signed = is_signed
                 s.pending_insert_sq_head = sq_head
@@ -1066,9 +1072,11 @@ class LQCoreCL(Component):
         # Called by Commit to retire loads. Buffers to pending_commit_load[tid];
         # @update_ff pops LQ head entries with seqnum <= youngest_seqnum.
         def _commit_loads_method():
-            def method(tid=0, youngest_seqnum=0):
+            def method(tid=0, youngest_seqnum=0, retire_pos=-1):
                 s.pending_commit_load[tid] = True
                 s.pending_commit_load_seqnum[tid] = youngest_seqnum
+                # P7: retiring head's alloc position (pos-path pop)
+                s.pending_commit_load_pos[tid] = retire_pos
 
             return method
 
@@ -1214,7 +1222,14 @@ class LQCoreCL(Component):
         # fu_early_complete). The IQ-slot free for the in-flight class is
         # owned by the Q13 narrowed walk in lsq_parent (fu_real_complete).
         def _force_ack_squashed_speculation_method():
-            def method(tid, squashed_num):
+            def method(tid, squashed_num, boundary_pos=None):
+                # P7: the seqnum fallback was REMOVED by directive.
+                if boundary_pos is None:
+                    raise RuntimeError(
+                        "P7: LQ force_ack_squashed_speculation without a "
+                        "boundary position — the seqnum fallback was "
+                        "removed by directive"
+                    )
                 # Layer-1 callee: reads the committed snapshot (state_lq) for a
                 # deterministic view independent of the in-tick writer chain.
                 for lq_idx in range(s.cfg_lq_size):
@@ -1222,7 +1237,9 @@ class LQCoreCL(Component):
                     if (
                         e["valid"]
                         and e["tid"] == tid
-                        and e["seqnum"] > squashed_num
+                        and (
+                            e.get("alloc_no", -1) > boundary_pos
+                        )
                     ):
                         if e["lda_issued"] and not e["completed"]:
                             # Retained shift-register-clear half: queue the
@@ -1348,6 +1365,7 @@ class LQCoreCL(Component):
                 entry["valid"] = True
                 entry["seqnum"] = s.pending_insert_seqnum
                 entry["rob_idx"] = s.pending_insert_rob_idx  # P1
+                entry["alloc_no"] = s.pending_insert_alloc_no  # P7
                 entry["phys_addr"] = 0
                 # ADR 0024 D1: size/vaddr/is_lr are EXECUTE-time fields owned
                 # by execute_load (written directly to the entry by parent's
@@ -1646,6 +1664,7 @@ class LQCoreCL(Component):
                                     merged_fault,
                                     entry["dest_phys_reg"],
                                     rob_idx=entry["rob_idx"],
+                                    alloc_no=entry.get("alloc_no", 0),
                                 )
                             )
                             # ADR 0033 §9: LDA completion — fire fu_real_complete
@@ -1729,6 +1748,7 @@ class LQCoreCL(Component):
                                     merged_fault,
                                     entry["dest_phys_reg"],
                                     rob_idx=entry["rob_idx"],
+                                    alloc_no=entry.get("alloc_no", 0),
                                 )
                             )
                             # ADR 0033 §9: LDA completion — fire fu_real_complete
@@ -1807,6 +1827,7 @@ class LQCoreCL(Component):
                                     s.pending_dcache_resp_fault,
                                     entry["dest_phys_reg"],
                                     rob_idx=entry["rob_idx"],
+                                    alloc_no=entry.get("alloc_no", 0),
                                 )
                             )
                             # ADR 0033 §9: LDA completion — fire fu_real_complete
@@ -2571,6 +2592,7 @@ class LQCoreCL(Component):
                             entry["dest_phys_reg"],
                             is_async=False,
                             rob_idx=entry["rob_idx"],
+                            alloc_no=entry.get("alloc_no", 0),
                         )
                     )
                     # ADR 0033 §9: LDA completion — fire fu_real_complete
@@ -2923,6 +2945,7 @@ class LQCoreCL(Component):
                 s.pending_insert_lq_idx = 0  # ADR 0024 D1
                 s.pending_insert_seqnum = 0
                 s.pending_insert_rob_idx = 0  # P1
+                s.pending_insert_alloc_no = 0  # P7
                 s.pending_insert_size = 0
                 s.pending_insert_is_signed = False
                 s.pending_insert_sq_head = 0
@@ -3016,6 +3039,7 @@ class LQCoreCL(Component):
                 # C2: reset commit_loads pending state
                 s.pending_commit_load = [False] * s.cfg_max_threads
                 s.pending_commit_load_seqnum = [0] * s.cfg_max_threads
+                s.pending_commit_load_pos = [-1] * s.cfg_max_threads
                 # C1: reset store_complete_notify pending state
                 s.pending_store_complete_notify = False
                 s.pending_store_complete_notify_seqnum = 0
@@ -3252,7 +3276,23 @@ class LQCoreCL(Component):
                                 ) % s.cfg_lq_per_thread
                                 continue
                             # Case (3a): valid head but not ready to commit.
-                            if entry["seqnum"] > cl_seq:
+                            # P7: position-domain pop — stop at the first
+                            # entry younger than the retiring head.  The
+                            # seqnum fallback was REMOVED by directive: a
+                            # pop without the retiring position is a hard
+                            # error.
+                            if s.pending_commit_load_pos[cl_tid] < 0:
+                                raise RuntimeError(
+                                    "P7: commit_loads pop without a retire "
+                                    "position (pending_commit_load_pos="
+                                    f"{s.pending_commit_load_pos[cl_tid]}) — "
+                                    "the seqnum fallback was removed by "
+                                    "directive"
+                                )
+                            if (
+                                entry.get("alloc_no", -1)
+                                > s.pending_commit_load_pos[cl_tid]
+                            ):
                                 break
                             # Revision 6b (USER-DIRECTED): a load may not pop
                             # while its youngest_older_store_sq_idx is valid
@@ -3277,6 +3317,7 @@ class LQCoreCL(Component):
                             cl_popped += 1
                         s.pending_commit_load[cl_tid] = False
                         s.pending_commit_load_seqnum[cl_tid] = 0
+                        s.pending_commit_load_pos[cl_tid] = -1
 
                 # CL discipline: commit pending_producer_updates -> state_lq
                 # R23: iterate range(cfg_lq_size) + count guard instead of

@@ -111,6 +111,10 @@ class DynInstRename:
     # Dispatch → IQ → Execute/FU → WB so completion/recovery messages carry
     # rob_idx as the ROB identity key.
     ri_inst_rob_idx: int = 0
+    # P7: the entry's alloc position (running alloc counter from the ROB
+    # insert resp) — threaded like rob_idx so downstream range checks
+    # (FU/WB/LSQ squash windows) compare positions, not seqnums.
+    ri_inst_alloc_no: int = 0
     ri_inst_branch_type: int = 0
     ri_inst_is_uncond: bool = False
 
@@ -174,6 +178,7 @@ class DynInstRename:
             "ri_inst_fault_addr": _u64(self.ri_inst_fault_addr),
             "ri_inst_sre_id": self.ri_inst_sre_id,
             "ri_inst_rob_idx": self.ri_inst_rob_idx,
+            "ri_inst_alloc_no": self.ri_inst_alloc_no,
             "ri_inst_branch_type": self.ri_inst_branch_type & 0x7,
             "ri_inst_is_uncond": bool(self.ri_inst_is_uncond),
         }
@@ -253,6 +258,7 @@ class DynInstRename:
             ri_inst_fault_addr=d.get("ri_inst_fault_addr", 0),
             ri_inst_sre_id=d.get("ri_inst_sre_id", 0),
             ri_inst_rob_idx=d.get("ri_inst_rob_idx", 0),
+            ri_inst_alloc_no=d.get("ri_inst_alloc_no", 0),
             ri_inst_branch_type=d.get("ri_inst_branch_type", 0),
             ri_inst_is_uncond=d.get("ri_inst_is_uncond", False),
         )

@@ -221,6 +221,23 @@ class BackwardCtrlBus:
     bc_rename_squash_rob_idx: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
     )
+    # P7: UNOFFSET boundary instruction slot + "boundary = instr − 1" flag.
+    # bc_rename_squash_rob_idx is pre-decremented and uses −1 as the
+    # empty-ROB sentinel, which collides with a slot-0 wrap; these two carry
+    # the raw form so the ROB can derive a wrap-proof boundary position.
+    # Valid on cycles where bc_rename_squash[tid] is True.
+    bc_rename_squash_instr_rob_idx: List[int] = field(
+        default_factory=lambda: [-1] * P.MaxThreads
+    )
+    bc_rename_squash_boundary_prev: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxThreads
+    )
+    # P7: computed boundary ALLOC POSITION (the functional replacement for
+    # bc_rename_squash_seqnum in downstream range checks).  -1 = the
+    # empty-ROB fallback (last-retired position sentinel at reset).
+    bc_rename_squash_pos: List[int] = field(
+        default_factory=lambda: [-1] * P.MaxThreads
+    )
     bc_rob_alloc_ptr: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
     )
@@ -318,6 +335,13 @@ class BackwardCtrlBus:
                 _u48(v) for v in self.bc_rename_squash_seqnum
             ],
             "bc_rename_squash_rob_idx": list(self.bc_rename_squash_rob_idx),
+            "bc_rename_squash_instr_rob_idx": list(
+                self.bc_rename_squash_instr_rob_idx
+            ),
+            "bc_rename_squash_boundary_prev": list(
+                self.bc_rename_squash_boundary_prev
+            ),
+            "bc_rename_squash_pos": list(self.bc_rename_squash_pos),
             "bc_rob_alloc_ptr": list(self.bc_rob_alloc_ptr),
             "bc_rob_gen": list(self.bc_rob_gen),
             "bc_rename_rob_squashing": list(self.bc_rename_rob_squashing),
@@ -375,6 +399,15 @@ class BackwardCtrlBus:
             ),
             bc_rename_squash_rob_idx=d.get(
                 "bc_rename_squash_rob_idx", [0] * P.MaxThreads
+            ),
+            bc_rename_squash_instr_rob_idx=d.get(
+                "bc_rename_squash_instr_rob_idx", [-1] * P.MaxThreads
+            ),
+            bc_rename_squash_boundary_prev=d.get(
+                "bc_rename_squash_boundary_prev", [False] * P.MaxThreads
+            ),
+            bc_rename_squash_pos=d.get(
+                "bc_rename_squash_pos", [-1] * P.MaxThreads
             ),
             bc_rob_alloc_ptr=d.get("bc_rob_alloc_ptr", [0] * P.MaxThreads),
             bc_rob_gen=d.get("bc_rob_gen", [0] * P.MaxThreads),

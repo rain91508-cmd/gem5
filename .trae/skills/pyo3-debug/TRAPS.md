@@ -957,3 +957,24 @@ Trap #30 and Trap #25 are the same campaign's tree-binding variants. **Sixth
 binding-class instance in this campaign** — the pattern that keeps recurring is
 "a confident conclusion drawn from a probe that was not measuring what its author
 believed".
+
+## Trap #32 — `py_compile` green but elaboration explodes: nested `def` inside an `@update_once`, and construct-local helpers called from module-level functions
+
+Two failure modes that pass a whole-file `py_compile` yet blow up at
+`dut.apply(DefaultPassGroup())` / first tick (P7 campaign, 2026-09-26):
+
+1. **A nested `def` inside an `@update_once` body breaks PyMTL3's update-block
+   AST transform** (`pymtl3/dsl/ComponentLevel3.py` rebuilds the block's source
+   with its own printer and mis-indents statements AFTER the nested def).
+   Signature: `EXC IndentationError: unindent does not match any outer
+   indentation level (<unknown>, line N)` during `construct` — the traceback's
+   frame above is `ComponentLevel4.update_once`. **Rule:** update-block helpers
+   go at **construct level** (the `_in_sre_union` / `_p7_boundary_pos` idiom),
+   never nested inside the block. To get a swallowed traceback out of
+   `pyo3_run_one.py` (it prints only `EXC ...`), replicate its construction +
+   `dut.apply(DefaultPassGroup())` in a `python3 -c` with `traceback.print_exc`.
+2. **A module-level function (`def f(s, ...)` at col 0, e.g.
+   `_fill_head_inst`) cannot see construct-local helpers** (they are closures
+   over `construct()`'s locals). Signature: `NameError: name '<helper>' is not
+   defined` at first tick. **Rule:** expose construct helpers on `s` (`s._h =
+   _h`) and call `s._h(...)` from module-level code.

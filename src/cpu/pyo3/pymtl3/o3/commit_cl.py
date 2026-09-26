@@ -352,6 +352,19 @@ class CommitCL(Component):
         # P8 (plan-set 2026-09-25, ruling D7): rob_idx boundary key + ROB
         # window state export (read by o3_control_cl for the bc bus).
         s._next_bc_rename_squash_rob_idx = [0] * s._cfg_max_threads
+        # P7: UNOFFSET instruction slot of the boundary + the "boundary =
+        # instr − 1" flag.  The ROB derives the boundary's alloc position
+        # wrap-proof as pos(instr) − prev; bc_rename_squash_rob_idx (P8,
+        # already offset) cannot distinguish the slot-max_e−1 wrap from the
+        # empty-ROB −1 sentinel, so these two carry the raw form.
+        s._next_bc_rename_squash_instr_rob_idx = [-1] * s._cfg_max_threads
+        s._next_bc_rename_squash_boundary_prev = [False] * s._cfg_max_threads
+        # P7: computed squash-boundary POSITION (fan-out key) + the window
+        # state it is derived from (refreshed from rob_resp every cycle).
+        s._next_bc_rename_squash_pos = [-1] * s._cfg_max_threads
+        s._next_bc_rob_alloc_count = [0] * s._cfg_max_threads
+        s._next_bc_rob_max_entries = [0] * s._cfg_max_threads
+        s._next_bc_last_retired = [-1] * s._cfg_max_threads
         s._next_bc_rob_alloc_ptr = [0] * s._cfg_max_threads
         s._next_bc_rob_gen = [0] * s._cfg_max_threads
         s._next_bc_rename_rob_squashing = [False] * s._cfg_max_threads
@@ -571,6 +584,25 @@ class CommitCL(Component):
         # Layer 4: @update_once — per-cycle pipeline (Spec Section 3.1)
         # ==================================================================
 
+        # P7: derive a squash boundary's ALLOC POSITION from the
+        # (instr slot, prev) pair + the exported window state.  The window
+        # pair is a consistent same-tick capture; positions are absolute,
+        # so any pair at-or-after the boundary's allocation derives the
+        # same value.  -1 instr = the empty-ROB fallback.  (Construct-level
+        # helper — PyMTL3's update-block AST transform mis-indents source
+        # regenerated after a nested def, so this must NOT live inside
+        # up_commit.)
+        def _p7_boundary_pos(_tid, _idx, _prev):
+            if _idx >= 0 and s._next_bc_rob_max_entries[_tid] > 0:
+                _an = s._next_bc_rob_alloc_count[_tid] - (
+                    (s._next_bc_rob_alloc_ptr[_tid] - _idx)
+                    % s._next_bc_rob_max_entries[_tid]
+                )
+                if _prev:
+                    _an -= 1
+                return _an
+            return s._next_bc_last_retired[_tid]
+
         @update_once
         def up_commit():
             """Per-cycle commit pipeline (Spec Section 3.1).
@@ -703,8 +735,14 @@ class CommitCL(Component):
                 # source fires this cycle; the window state is refreshed
                 # from rob_resp in Section 7 every cycle.
                 s._next_bc_rename_squash_rob_idx[tid] = 0
+                s._next_bc_rename_squash_instr_rob_idx[tid] = -1
+                s._next_bc_rename_squash_boundary_prev[tid] = False
+                s._next_bc_rename_squash_pos[tid] = -1
                 s._next_bc_rob_alloc_ptr[tid] = 0
                 s._next_bc_rob_gen[tid] = 0
+                s._next_bc_rob_alloc_count[tid] = 0
+                s._next_bc_rob_max_entries[tid] = 0
+                s._next_bc_last_retired[tid] = -1
                 s._next_bc_rename_rob_squashing[tid] = False
                 # Safe defaults: ROB is empty after reset, all entries free.
                 s._next_bc_free_rob_entries[tid] = s._cfg_rob_size
@@ -739,6 +777,7 @@ class CommitCL(Component):
             # If no async response (standalone test pushes via commit.rob_resp),
             # fall back to synchronous rob_read_head call.
             rob_resp = None
+            head_resp = None
             if s._pending_rob_resp is not None:
                 rob_resp = s._pending_rob_resp
                 s._pending_rob_resp = None
@@ -775,12 +814,46 @@ class CommitCL(Component):
                     head_resp.alloc_ptr_per_thread
                 )
                 rob_resp.rob_gen_per_thread = list(head_resp.gen_per_thread)
+                # P7: forward the position-domain window export.
+                rob_resp.rob_alloc_count_per_thread = list(
+                    head_resp.alloc_count_per_thread
+                )
+                rob_resp.rob_max_entries_per_thread = list(
+                    head_resp.max_entries_per_thread
+                )
+                rob_resp.rob_last_retired_alloc_no_per_thread = list(
+                    head_resp.last_retired_alloc_no_per_thread
+                )
                 rob_resp.rob_can_commit = head_resp.can_commit
                 rob_resp.rob_free_entries = head_resp.free_entries
                 rob_resp.rob_find_inst = head_resp.find_inst
                 rob_resp.rob_squash_done = list(
                     head_resp.done_squashing_per_thread
                 )
+
+            # P7: refresh the position-domain window state NOW — the
+            # squash origins below compute boundary positions from it, and
+            # Section 7's identical refresh runs at the END of up_commit,
+            # AFTER the origins.  Out-of-order symptom: the origins saw the
+            # per-cycle reset zeros (me=0), so _p7_boundary_pos fell back
+            # to last-retired (-1), every bc bus position arrived as -1,
+            # and WB's position windows marked correct-path completions
+            # squashed → heads that never execute (rv64mi-p-illegal wedge).
+            if head_resp is None:
+                head_resp = s.rob_read_head(
+                    ROBReadHeadReq(tid=s._state_selected_thread)
+                )
+            s._next_bc_rob_alloc_ptr = list(head_resp.alloc_ptr_per_thread)
+            s._next_bc_rob_gen = list(head_resp.gen_per_thread)
+            s._next_bc_rob_alloc_count = list(
+                head_resp.alloc_count_per_thread
+            )
+            s._next_bc_rob_max_entries = list(
+                head_resp.max_entries_per_thread
+            )
+            s._next_bc_last_retired = list(
+                head_resp.last_retired_alloc_no_per_thread
+            )
 
             # rob_youngest_seqnum is owned by the ROB (ADR 0001); Commit
             # consumes it directly from the ROB response — no local copy.
@@ -811,6 +884,11 @@ class CommitCL(Component):
             commit_new_status = [-1] * s._cfg_max_threads
             commit_squash_triggered = [False] * s._cfg_max_threads
             commit_squash_seqnum = [None] * s._cfg_max_threads
+            # P7: per-origin boundary (instruction slot + prev flag) for the
+            # ROB squash request — the position-domain boundary key.
+            commit_squash_rob_idx = [None] * s._cfg_max_threads
+            commit_squash_boundary_prev = [False] * s._cfg_max_threads
+
             commit_committed_stores_flag = [False] * s._cfg_max_threads
             commit_trap_flag = [False] * s._cfg_max_threads
             commit_trap_in_flight_flag = [False] * s._cfg_max_threads
@@ -876,12 +954,27 @@ class CommitCL(Component):
                     s._next_no_squash_from_tc[tid] = False
                     # squashAll: use lastCommitedSeqNum if ROB empty
                     sq_seqnum = s._state_last_committed_seqnum[tid]
+                    _c_bidx = -1
+                    _c_prev = False
                     if rob_resp is not None:
                         if not rob_resp.rob_is_empty_per_thread[tid]:
                             if rob_resp.rob_head_valid:
                                 head_sn = rob_resp.rob_head_inst.robhi_seqnum
                                 sq_seqnum = head_sn - 1
+                                # P7: boundary = head's slot; the trap
+                                # squashAll squashes head and younger, so the
+                                # boundary position = pos(head) − 1.  Empty/
+                                # invalid head keeps idx −1 (lastCommitted).
+                                _c_bidx = rob_resp.rob_head_inst.robhi_rob_idx
+                                _c_prev = True
                     commit_squash_seqnum[tid] = sq_seqnum
+                    commit_squash_rob_idx[tid] = _c_bidx
+                    commit_squash_boundary_prev[tid] = _c_prev
+                    s._next_bc_rename_squash_instr_rob_idx[tid] = _c_bidx
+                    s._next_bc_rename_squash_boundary_prev[tid] = _c_prev
+                    s._next_bc_rename_squash_pos[tid] = _p7_boundary_pos(
+                        tid, _c_bidx, _c_prev
+                    )
                     commit_new_status[tid] = CommitStatus.ROBSquashing
                     # M-C fix (plan-set 2026-09-07 §Problem M-C): NO FIP ring
                     # clear on superseding squash (replaces the old Spec
@@ -953,6 +1046,20 @@ class CommitCL(Component):
                     squash_src_txt[tid] = "squashAfter"
                     sq_seqnum = s._state_squash_after_seqnum[tid]
                     commit_squash_seqnum[tid] = sq_seqnum
+                    # P7: boundary = the SquashAfter instruction's own slot
+                    # (already retired at fire time — position still derives
+                    # via _alloc_no_of), boundary_pos = pos(instr) (no −1).
+                    commit_squash_rob_idx[tid] = (
+                        s._state_squash_after_rob_idx[tid]
+                    )
+                    commit_squash_boundary_prev[tid] = False
+                    s._next_bc_rename_squash_instr_rob_idx[tid] = (
+                        s._state_squash_after_rob_idx[tid]
+                    )
+                    s._next_bc_rename_squash_boundary_prev[tid] = False
+                    s._next_bc_rename_squash_pos[tid] = _p7_boundary_pos(
+                        tid, s._state_squash_after_rob_idx[tid], False
+                    )
                     commit_new_status[tid] = CommitStatus.ROBSquashing
                     # M-C fix (plan-set 2026-09-07 §Problem M-C): FIP ring
                     # carried across superseding squashes — no clear (see the
@@ -1029,6 +1136,27 @@ class CommitCL(Component):
                             if iew.ic_include_squash_inst[tid]:
                                 squashed_inst -= 1
                             commit_squash_seqnum[tid] = squashed_inst
+                            # P7: boundary = the squashing instruction's
+                            # slot; include=True squashes it too (pos −1).
+                            commit_squash_rob_idx[tid] = (
+                                iew.ic_squash_rob_idx[tid]
+                            )
+                            commit_squash_boundary_prev[tid] = bool(
+                                iew.ic_include_squash_inst[tid]
+                            )
+                            s._next_bc_rename_squash_instr_rob_idx[tid] = (
+                                iew.ic_squash_rob_idx[tid]
+                            )
+                            s._next_bc_rename_squash_boundary_prev[tid] = bool(
+                                iew.ic_include_squash_inst[tid]
+                            )
+                            s._next_bc_rename_squash_pos[tid] = (
+                                _p7_boundary_pos(
+                                    tid,
+                                    iew.ic_squash_rob_idx[tid],
+                                    bool(iew.ic_include_squash_inst[tid]),
+                                )
+                            )
                             commit_squash_triggered[tid] = True
                             commit_new_status[tid] = CommitStatus.ROBSquashing
                             # M-C fix (plan-set 2026-09-07 §Problem M-C): FIP
@@ -1093,6 +1221,29 @@ class CommitCL(Component):
                                             tid
                                         ] = (
                                             mp.ic_misp_rob_idx - _p8_inc_off
+                                        )
+                                        # P7: boundary = the branch's slot
+                                        # (include=False → no −1 in the
+                                        # seqnum rule; keep the offset flag
+                                        # consistent with the bc value).
+                                        commit_squash_rob_idx[tid] = (
+                                            mp.ic_misp_rob_idx
+                                        )
+                                        commit_squash_boundary_prev[tid] = bool(
+                                            _p8_inc_off
+                                        )
+                                        s._next_bc_rename_squash_instr_rob_idx[
+                                            tid
+                                        ] = mp.ic_misp_rob_idx
+                                        s._next_bc_rename_squash_boundary_prev[
+                                            tid
+                                        ] = bool(_p8_inc_off)
+                                        s._next_bc_rename_squash_pos[tid] = (
+                                            _p7_boundary_pos(
+                                                tid,
+                                                mp.ic_misp_rob_idx,
+                                                bool(_p8_inc_off),
+                                            )
                                         )
                                         s._next_bc_branch_taken[tid] = (
                                             iew.ic_branch_taken[tid]
@@ -1277,12 +1428,19 @@ class CommitCL(Component):
             squash_rob_req = False
             squash_rob_tid = 0
             squash_rob_seqnum = 0
+            squash_rob_rob_idx = -1
+            squash_rob_boundary_prev = False
 
             for tid in range(s._cfg_max_threads):
                 if squash_active[tid]:
                     squash_rob_req = True
                     squash_rob_tid = tid
                     squash_rob_seqnum = commit_squash_seqnum[tid]
+                    if commit_squash_rob_idx[tid] is not None:
+                        squash_rob_rob_idx = commit_squash_rob_idx[tid]
+                        squash_rob_boundary_prev = (
+                            commit_squash_boundary_prev[tid]
+                        )
                     if os.environ.get("DF_TRACE_P175"):
                         s._next_diag_cycle = s._next_diag_cycle + 1
                         _inc = "?"
@@ -2237,6 +2395,9 @@ class CommitCL(Component):
                                 s.commit_stores(
                                     selected_tid,
                                     head.robhi_seqnum,
+                                    # P7: retiring head's alloc position
+                                    # (pos-domain pop key).
+                                    head.robhi_alloc_no,
                                 )
                             if (
                                 s.commit_loads.rdy.method is not None
@@ -2245,6 +2406,9 @@ class CommitCL(Component):
                                 s.commit_loads(
                                     selected_tid,
                                     head.robhi_seqnum,
+                                    # P7: retiring head's alloc position
+                                    # (pos-domain pop key).
+                                    head.robhi_alloc_no,
                                 )
 
                             # D9: write the renamed fflags dest to the
@@ -2359,6 +2523,8 @@ class CommitCL(Component):
                 rob_req.rob_squash_req = True
                 rob_req.rob_squash_thread = squash_rob_tid
                 rob_req.rob_squash_seqnum = squash_rob_seqnum
+                rob_req.rob_squash_rob_idx = squash_rob_rob_idx
+                rob_req.rob_squash_boundary_prev = squash_rob_boundary_prev
 
             # Dispatch retire via separate rob_retire interface
             if rob_req.rob_retire_req:
@@ -2378,6 +2544,10 @@ class CommitCL(Component):
                         ROBSquashReq(  # cl_check: allow=R32 -- message-dataclass constructor (ROB request)
                             tid=rob_req.rob_squash_thread,
                             seqnum=rob_req.rob_squash_seqnum,
+                            rob_squash_rob_idx=rob_req.rob_squash_rob_idx,
+                            rob_squash_boundary_prev=(
+                                rob_req.rob_squash_boundary_prev
+                            ),
                         )
                     )
 
@@ -2637,6 +2807,28 @@ class CommitCL(Component):
                     )
                     s._next_bc_rob_gen[tid] = (
                         _p8_gen_list[tid] if tid < len(_p8_gen_list) else 0
+                    )
+                    # P7: refresh the position-domain window state (used by
+                    # the squash-origin boundary_pos computation).
+                    _p7_ac_list = getattr(
+                        rob_resp, "rob_alloc_count_per_thread", []
+                    )
+                    _p7_me_list = getattr(
+                        rob_resp, "rob_max_entries_per_thread", []
+                    )
+                    _p7_lr_list = getattr(
+                        rob_resp, "rob_last_retired_alloc_no_per_thread", []
+                    )
+                    s._next_bc_rob_alloc_count[tid] = (
+                        _p7_ac_list[tid] if tid < len(_p7_ac_list) else 0
+                    )
+                    s._next_bc_rob_max_entries[tid] = (
+                        _p7_me_list[tid] if tid < len(_p7_me_list) else 0
+                    )
+                    s._next_bc_last_retired[tid] = (
+                        _p7_lr_list[tid]
+                        if tid < len(_p7_lr_list)
+                        else -1
                     )
                     s._next_bc_used_rob[tid] = rob_resp.rob_entries_changed[
                         tid
@@ -3004,7 +3196,15 @@ class CommitCL(Component):
                 s._next_bc_rename_squash_seqnum = [0] * s._cfg_max_threads
                 # P8: reset the rob_idx boundary + window state exports.
                 s._next_bc_rename_squash_rob_idx = [0] * s._cfg_max_threads
+                s._next_bc_rename_squash_instr_rob_idx = [-1] * s._cfg_max_threads
+                s._next_bc_rename_squash_boundary_prev = (
+                    [False] * s._cfg_max_threads
+                )
+                s._next_bc_rename_squash_pos = [-1] * s._cfg_max_threads
                 s._next_bc_rob_alloc_ptr = [0] * s._cfg_max_threads
+                s._next_bc_rob_alloc_count = [0] * s._cfg_max_threads
+                s._next_bc_rob_max_entries = [0] * s._cfg_max_threads
+                s._next_bc_last_retired = [-1] * s._cfg_max_threads
                 s._next_bc_rob_gen = [0] * s._cfg_max_threads
                 s._next_bc_rename_rob_squashing = [False] * s._cfg_max_threads
                 s._next_bc_free_rob_entries = [0] * s._cfg_max_threads

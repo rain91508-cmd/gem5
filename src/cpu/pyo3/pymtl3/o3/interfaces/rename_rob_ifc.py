@@ -122,6 +122,11 @@ class RenameROBInsertResp:
     # through Rename → Dispatch → IQ → Execute/FU → WB so every completion /
     # recovery message carries rob_idx as the identity key for ROB matching.
     rob_idx: List[int] = field(default_factory=lambda: [0] * P.MaxWidth)
+    # P7: per-slot allocation position assigned by the ROB at insert time
+    # (running alloc counter — the HW-translatable gen+idx position key).
+    # Rename captures it for the checkpoint save req (Phase-2 walk START
+    # bound).
+    rob_alloc_no: List[int] = field(default_factory=lambda: [0] * P.MaxWidth)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -133,6 +138,7 @@ class RenameROBInsertResp:
             "rob_is_empty_per_thread": list(self.rob_is_empty_per_thread),
             "sre_id": list(self.sre_id),
             "rob_idx": list(self.rob_idx),
+            "rob_alloc_no": list(self.rob_alloc_no),
         }
 
     @classmethod
@@ -150,6 +156,7 @@ class RenameROBInsertResp:
             ),
             sre_id=d.get("sre_id", [0] * P.MaxWidth),
             rob_idx=d.get("rob_idx", [0] * P.MaxWidth),
+            rob_alloc_no=d.get("rob_alloc_no", [0] * P.MaxWidth),
         )
 
 
@@ -168,6 +175,11 @@ class RenameROBSquashWalkReq:
     rob_squash_walk_req: bool = False
     rob_squash_walk_thread: int = 0
     rob_squash_walk_start_seqnum: int = 0
+    # P7: the boundary instruction's UNOFFSET ROB slot + the "boundary =
+    # instr − 1" flag (the ROB derives the wrap-proof alloc position).
+    # -1 = the empty-ROB fallback (boundary = lastCommitted).
+    rob_squash_walk_start_rob_idx: int = -1
+    rob_squash_walk_boundary_prev: bool = False
     # Checkpoint seqNum bounding Phase 2's lower end (ADR 0005, Spec §1.3).
     # Driven by Rename; bounds the forward replay range.
     rob_squash_walk_ckpt_seqnum: int = 0
@@ -183,6 +195,12 @@ class RenameROBSquashWalkReq:
             "rob_squash_walk_start_seqnum": _u48(
                 self.rob_squash_walk_start_seqnum
             ),
+            "rob_squash_walk_start_rob_idx": int(
+                self.rob_squash_walk_start_rob_idx
+            ),
+            "rob_squash_walk_boundary_prev": bool(
+                self.rob_squash_walk_boundary_prev
+            ),
             "rob_squash_walk_ckpt_seqnum": _u48(
                 self.rob_squash_walk_ckpt_seqnum
             ),
@@ -196,6 +214,12 @@ class RenameROBSquashWalkReq:
             rob_squash_walk_thread=d.get("rob_squash_walk_thread", 0),
             rob_squash_walk_start_seqnum=d.get(
                 "rob_squash_walk_start_seqnum", 0
+            ),
+            rob_squash_walk_start_rob_idx=d.get(
+                "rob_squash_walk_start_rob_idx", -1
+            ),
+            rob_squash_walk_boundary_prev=d.get(
+                "rob_squash_walk_boundary_prev", False
             ),
             rob_squash_walk_ckpt_seqnum=d.get(
                 "rob_squash_walk_ckpt_seqnum", 0
@@ -229,6 +253,12 @@ class RenameROBSquashWalkResp:
     rob_squash_walk_num_dests: List[int] = field(
         default_factory=lambda: [0] * P.SquashWidth
     )
+    # P7: per-beat phase bit from the walk itself — 0 = Phase-2 (replay/
+    # survivor), 1 = Phase-3 (free/squashed), -1 = no beat.  Rename
+    # classifies on this instead of a seqnum range read.
+    rob_squash_walk_phase: List[int] = field(
+        default_factory=lambda: [-1] * P.SquashWidth
+    )
     rob_squash_walk_arch_reg: List[List[RegId]] = field(
         default_factory=lambda: [
             [RegId()] * P.MaxDestRegs for _ in range(P.SquashWidth)
@@ -259,6 +289,9 @@ class RenameROBSquashWalkResp:
             "rob_squash_walk_num_dests": [
                 v for v in self.rob_squash_walk_num_dests
             ],
+            "rob_squash_walk_phase": [
+                v for v in self.rob_squash_walk_phase
+            ],
             "rob_squash_walk_arch_reg": [
                 [r.to_dict() for r in row]
                 for row in self.rob_squash_walk_arch_reg
@@ -287,6 +320,9 @@ class RenameROBSquashWalkResp:
             ),
             rob_squash_walk_num_dests=d.get(
                 "rob_squash_walk_num_dests", [0] * P.SquashWidth
+            ),
+            rob_squash_walk_phase=d.get(
+                "rob_squash_walk_phase", [-1] * P.SquashWidth
             ),
             rob_squash_walk_arch_reg=[
                 [RegId.from_dict(r) for r in row]

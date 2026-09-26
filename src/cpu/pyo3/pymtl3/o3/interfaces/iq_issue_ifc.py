@@ -41,6 +41,9 @@ class IQIssueReq:
     # stored on the IQ entry at install and carried on the issue bundle so
     # downstream completion bundles can key ROB updates on rob_idx.
     rob_idx: int = 0
+    # P7: the issuing instruction's alloc position (carried like rob_idx so
+    # ReadOperand/FU/WB range checks compare positions, not seqnums).
+    alloc_no: int = 0
 
     def to_dict(self) -> Dict:
         return {
@@ -48,6 +51,7 @@ class IQIssueReq:
             "fu_idx": int(self.fu_idx),
             "squashed": bool(self.squashed),
             "rob_idx": int(self.rob_idx),
+            "alloc_no": int(self.alloc_no),
         }
 
     @classmethod
@@ -56,4 +60,6 @@ class IQIssueReq:
             inst=d.get("inst", None),
             fu_idx=d.get("fu_idx", 0),
             squashed=d.get("squashed", False),
+            rob_idx=d.get("rob_idx", 0),
+            alloc_no=d.get("alloc_no", 0),
         )

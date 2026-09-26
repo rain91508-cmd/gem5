@@ -923,13 +923,27 @@ class RenameCL(Component):
                 num_dests = walk.rob_squash_walk_num_dests[slot_idx]
 
                 # Classify entry into Phase 2 or Phase 3 (ADR 0005 §3.8).
-                # Phase 2: ckpt_seqnum < seqnum <= SQ (survivors)
-                # Phase 3: seqnum > SQ (squashed)
-                is_phase2 = (
-                    entry_seqnum > ckpt_seqnum
-                    and entry_seqnum <= squash_seqnum
+                # P7: the walk ITSELF tags every beat's phase
+                # (rob_squash_walk_phase) — consume the bit and keep the
+                # seqnum classification only as the fixture fallback for
+                # responses that predate the field.
+                _wph = (
+                    walk.rob_squash_walk_phase[slot_idx]
+                    if slot_idx < len(walk.rob_squash_walk_phase)
+                    else -1
                 )
-                is_phase3 = entry_seqnum > squash_seqnum
+                # P7: the walk ITSELF tags every beat's phase.  The seqnum
+                # re-classification was REMOVED by directive: a beat without
+                # its phase bit is a hard error.
+                if _wph < 0:
+                    raise RuntimeError(
+                        "P7: rename received walk beat "
+                        f"(slot={slot_idx}, seq={entry_seqnum}) without a "
+                        "phase bit (rob_squash_walk_phase=-1) — the seqnum "
+                        "fallback was removed by directive"
+                    )
+                is_phase2 = _wph == 0
+                is_phase3 = _wph == 1
 
                 if not is_phase2 and not is_phase3:
                     continue
@@ -1150,22 +1164,38 @@ class RenameCL(Component):
                     if bc.bc_rename_squash[tid]:
                         squash_sq = bc.bc_rename_squash_seqnum[tid]
 
-                        # m3: Save resumeSerialize only if serializeInst
-                        # survives the squash (seqNum <= squash_seqnum).
-                        # Otherwise clear serializeInst and assert unblock
-                        # (Spec §3.8 step 2, gem5 rename.cc:387-399).
                         if (
                             s._state_rename_status[tid]
                             == RenameStatus.SerializeStall
                         ):
+                            # m3: Save resumeSerialize only if serializeInst
+                            # survives the squash — P7: the seqnum test
+                            # (`dr_inst_seqnum <= squash_sq`) was REMOVED by
+                            # directive; the held instruction's alloc
+                            # position is compared against the boundary
+                            # position, and a hold without a position is a
+                            # hard error.
                             held_inst = s._state_serialize_inst[tid]
-                            if (
-                                held_inst is not None
-                                and held_inst.dr_inst_seqnum <= squash_sq
-                            ):
+                            _survives = False
+                            if held_inst is not None:
+                                _hp = getattr(
+                                    held_inst, "ri_inst_alloc_no", None
+                                )
+                                if _hp is None:
+                                    raise RuntimeError(
+                                        "P7: serialize-held instruction has "
+                                        "no alloc position (held before ROB "
+                                        "insert?) — the seqnum survival "
+                                        "test was removed by directive"
+                                    )
+                                _survives = (
+                                    _hp <= bc.bc_rename_squash_pos[tid]
+                                )
+                            if _survives:
                                 s._next_resume_serialize[tid] = True
                             else:
-                                # SerializeInst squashed: clear via next-state
+                                # SerializeInst squashed: clear via
+                                # next-state
                                 s._pending_serialize_inst_clear[tid] = True
                                 s._next_bc_rename_unblock[tid] = True
                         if (
@@ -1287,6 +1317,20 @@ class RenameCL(Component):
                                     ROBCkptRestoreReq(
                                         tid=tid,
                                         seqnum=squash_sq,
+                                        # P7: trap restore replays from the
+                                        # squash boundary (raw instruction
+                                        # slot + prev flag → wrap-proof
+                                        # restore_pos in the ROB).
+                                        rob_idx=(
+                                            bc.bc_rename_squash_instr_rob_idx[
+                                                tid
+                                            ]
+                                        ),
+                                        rob_idx_prev=(
+                                            bc.bc_rename_squash_boundary_prev[
+                                                tid
+                                            ]
+                                        ),
                                     )
                                 )
                         else:
@@ -1442,6 +1486,11 @@ class RenameCL(Component):
                                             seqnum=s._state_ckpt_meta_seqnum[
                                                 found_slot
                                             ],
+                                            # P7: restore point = the SELECTED
+                                            # checkpoint's trigger — the ROB
+                                            # reads the alloc position it
+                                            # stored at save time.
+                                            restore_ckpt_id=found_slot,
                                         )
                                     )
                             else:
@@ -2331,7 +2380,7 @@ class RenameCL(Component):
                 for inst_idx in range(s._cfg_max_width * s._cfg_max_dest_regs):
                     if inst_idx >= num_accepted:
                         break
-                    _, ri_inst = collected[inst_idx]
+                    _dr_inst, ri_inst = collected[inst_idx]
                     # ADR 0034 §4: thread the ROB-assigned SRE ID through
                     # the per-instruction rename bundle so Dispatch can tag
                     # the IQDispatchReq. The ROB populates resp.sre_id[i]
@@ -2342,6 +2391,16 @@ class RenameCL(Component):
                     # the inst and every downstream completion/recovery message
                     # can carry rob_idx as the ROB identity key.
                     ri_inst.ri_inst_rob_idx = rob_insert_resp.rob_idx[inst_idx]
+                    # P7: alloc position alongside the slot index.
+                    ri_inst.ri_inst_alloc_no = (
+                        rob_insert_resp.rob_alloc_no[inst_idx]
+                    )
+                    # P7: stamp the DR twin as well — the serialize-hold
+                    # path stores the QUEUE object (not the RI copy), and
+                    # its squash-survival test reads the position later.
+                    _dr_inst.ri_inst_alloc_no = (
+                        rob_insert_resp.rob_alloc_no[inst_idx]
+                    )
                     s._pre_rename_to_iew_req.ri_valid[
                         to_iew_index + inst_idx
                     ] = True
@@ -2388,6 +2447,11 @@ class RenameCL(Component):
                     # (standalone tests, rob_idx fallback 0) no wrap can
                     # be named, so the carry is skipped.
                     _p8_trig_rob = rob_insert_resp.rob_idx[
+                        ckpt_trigger_offset
+                    ]
+                    # P7: the trigger's alloc position (insert resp) — the
+                    # ROB stores it as the checkpoint's Phase-2 walk bound.
+                    _p8_trig_alloc_no = rob_insert_resp.rob_alloc_no[
                         ckpt_trigger_offset
                     ]
                     _p8_rob_connected = s.rob_insert.rdy.method is not None
@@ -2446,6 +2510,11 @@ class RenameCL(Component):
                                     # P8 (ruling D7): the trigger's ROB slot
                                     # becomes ckpt_slot_index.
                                     rob_idx=_p8_trig_rob,
+                                    # P7: the trigger's alloc position +
+                                    # the slot it was saved into (restore
+                                    # reads the stored position back).
+                                    alloc_no=_p8_trig_alloc_no,
+                                    ckpt_id=save_slot,
                                 )
                             )
 

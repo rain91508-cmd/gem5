@@ -759,7 +759,22 @@ class IQCL(Component):
             for tid in range(s.cfg_max_threads):
                 if tid >= len(shadow_all):
                     continue
-                row = shadow_all[tid]
+                _tmeta = shadow_all[tid]
+                # P7: the query now returns {sres, alloc_count, tail_ptr,
+                # max_entries} per thread; the per-thread position meta is
+                # repeated into every shadow entry so clusters (which index
+                # by sre_id) can derive alloc positions locally.  A plain
+                # list-of-dicts (standalone tests) passes through unchanged.
+                if isinstance(_tmeta, dict):
+                    row = _tmeta["sres"]
+                    _ac = _tmeta.get("alloc_count", 0)
+                    _tp = _tmeta.get("tail_ptr", 0)
+                    _me = _tmeta.get("max_entries", 0)
+                else:
+                    row = _tmeta
+                    _ac = 0
+                    _tp = 0
+                    _me = 0
                 # R_FV04: pre-allocated shadow + count fill (no ListComp).
                 shadow = [None] * s.cfg_num_sres
                 n = 0
@@ -769,6 +784,10 @@ class IQCL(Component):
                     shadow[n] = {
                         "state": row[si].get("state", 0),
                         "boundary": row[si].get("boundary", 0),
+                        "boundary_pos": row[si].get("boundary_pos", 0),
+                        "alloc_count": _ac,
+                        "tail_ptr": _tp,
+                        "max_entries": _me,
                     }
                     n += 1
                 # Compact slice REQUIRED — clusters index _sre_shadow[sre_id]
