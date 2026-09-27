@@ -79,23 +79,24 @@ class CPredUpdateHistReqV2:
 
 @dataclass
 class CPredTrainReqV2:
-    """Spec §1.6.2 `train_req`: `{key, taken, squashed, ckpt_idx}`.
+    """Spec §1.6.2 `train_req`: `{key, taken, ckpt_idx}` (ADR-0048).
 
-    Image = the ckpt at `ckpt_idx` (I1).  `squashed=1` selects the
-    resolve-time corrective arm under the default `cfg_cpred_train_mode =
-    "squash"` (§3.3 mode routing — there is no `trained[]` flag).
+    Image = the ckpt at `ckpt_idx` (I1 / the H0 reader rule).  The old
+    `squashed` flag is DELETED: it existed to route between a corrective arm
+    and a commit arm, and ADR-0048 leaves exactly one writer -- the resolve
+    event (§3.8) -- so a train is a counter write and nothing else.  The flag's
+    two consumers were live hazards: gshare's released the checkpoint HEAD and
+    bimodal's TRUNCATED the checkpoint list from a training call.
     """
 
     key: int = 0
     taken: bool = False
-    squashed: bool = False
     ckpt_idx: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "key": _u64(self.key),
             "taken": bool(self.taken),
-            "squashed": bool(self.squashed),
             "ckpt_idx": self.ckpt_idx,
         }
 
@@ -104,7 +105,6 @@ class CPredTrainReqV2:
         return cls(
             key=d.get("key", 0),
             taken=d.get("taken", False),
-            squashed=d.get("squashed", False),
             ckpt_idx=d.get("ckpt_idx", 0),
         )
 

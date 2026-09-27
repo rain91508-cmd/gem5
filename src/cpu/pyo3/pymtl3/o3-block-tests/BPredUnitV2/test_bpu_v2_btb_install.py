@@ -140,9 +140,34 @@ def correct(
     is_uncond=False,
     tid=0,
 ):
-    """One corrective `squash_req` exactly as BAC v2 issues it (§1.4)."""
+    """The resolve + corrective pair a mispredict really produces (ADR-0048).
+
+    A mispredicting branch fires BOTH WriteBack handlers from one completion
+    scan, so its resolve (which trains and installs) rides the same message as
+    its corrective (which restores and truncates). Tests here drive both, in
+    that order, because the install is no longer the corrective's job: R2 made
+    the resolve the only writer and R6/R7 moved §3.5 with it.
+    """
+    from o3.interfaces.backward_ctrl_ifc import BranchResolve
     from o3.interfaces.bpu_squash_ifc import BPUSquashReq
 
+    assert dut.resolve_req.rdy(), "a second resolve while one is outstanding"
+    dut.resolve_req(
+        BranchResolve(
+            bc_resolve_valid=True,
+            bc_resolve_tid=tid,
+            bc_resolve_rob_idx=1,
+            bc_resolve_bb_idx=bb_idx,
+            bc_resolve_pc=pc,
+            bc_resolve_inst_size=inst_size,
+            bc_resolve_taken=taken,
+            bc_resolve_target=target,
+            bc_resolve_branch_type=int(br_type),
+            bc_resolve_is_call=is_call,
+            bc_resolve_is_uncond=is_uncond,
+            bc_resolve_mispredict=True,
+        )
+    )
     assert dut.squash_req.rdy(), "a second squash while one is outstanding"
     resp = dut.squash_req(
         BPUSquashReq(

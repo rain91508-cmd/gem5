@@ -520,6 +520,14 @@ class CommitCL(Component):
         # entry by seqnum — used by the IEW-squash path to recover the
         # mispredicted branch's bb_idx for bc_bb_idx (corrective squash).
         s.rob_find = CallerIfcCL(Type=ROBFindResp)
+        # ADR-0048 P2.1/P2.4: O(1) slot read for the resolve join.  `rob_find`
+        # is not used because it walks the whole active window from the head --
+        # affordable for the rare corrective lookup, not at branch rate.
+        s.rob_peek = CallerIfcCL(Type=ROBFindResp)
+        # ADR-0048 P2.4: per-cycle resolve output slot (None = nothing to
+        # publish).  Cleared every cycle where the branch is taken; assembled in
+        # the IEW block.
+        s._next_bc_resolve = [None] * s._cfg_max_threads
         s.cmt_rmap_req = CallerIfcCL(Type=CommitRenameMapResp)
         s.cmt_fl_req = CallerIfcCL()
         s.cpu_trap = CallerIfcCL()
@@ -679,6 +687,7 @@ class CommitCL(Component):
                 s._next_bc_commit_pc[tid] = 0
                 s._next_bc_done_seqnum[tid] = 0
                 s._next_bc_branch_taken[tid] = False
+                s._next_bc_resolve[tid] = None
                 s._next_bc_bb_idx[tid] = -1
                 s._next_bc_commit_bb_idx[tid] = None
                 # Spec Section 3.11: bc_interrupt_pending is driven by the
@@ -994,6 +1003,74 @@ class CommitCL(Component):
             # IEW squash (Spec Section 3.7)
             if s._pending_iew is not None:
                 iew = s._pending_iew
+                # ---- ADR-0048 P2.4: assemble the RESOLVE event ----------------
+                # IEW carries the OUTCOME half; the static half (pc, size,
+                # branch type, and the mandatory `bb_idx` anchor) comes from an
+                # O(1) peek of the branch's own ROB slot, which still holds it
+                # because a branch resolves long before it retires.
+                #
+                # Suppression is keyed on WHOSE squash this is, not merely
+                # whether one exists: a mispredicting branch fires both
+                # WriteBack handlers from one completion scan, so its resolve
+                # rides its own corrective's message. Suppressing there would
+                # leave mispredicts untrained -- ADR-0048's defect inverted.
+                _br = iew.ic_resolve
+                if _br is not None and _br.bc_resolve_valid:
+                    _rtid = _br.bc_resolve_tid
+                    _own_squash = bool(iew.ic_squash[_rtid]) and (
+                        iew.ic_squash_rob_idx[_rtid] == _br.bc_resolve_rob_idx
+                        or (
+                            bool(iew.ic_mispredict_inst)
+                            and iew.ic_mispredict_inst[0].ic_misp_rob_idx
+                            == _br.bc_resolve_rob_idx
+                        )
+                    )
+                    _trap_owning = (
+                        s._state_commit_status[_rtid]
+                        == CommitStatus.TrapPending
+                    )
+                    if not _trap_owning and (
+                        _own_squash or not bool(iew.ic_squash[_rtid])
+                    ):
+                        _preq = _make_rob_find_req()
+                        _preq.tid = _rtid
+                        _preq.rob_idx = _br.bc_resolve_rob_idx
+                        _pk = s.rob_peek(_preq)
+                        # A stale or window-outside slot means the identity that
+                        # reached us is not the instruction in that slot: raise
+                        # rather than silently train the wrong branch.
+                        if not _pk.found:
+                            raise AssertionError(
+                                "CommitCL ADR-0048 §5: a resolve named a ROB "
+                                f"slot that is not live (tid={_rtid} "
+                                f"rob_idx={_br.bc_resolve_rob_idx}). WriteBack "
+                                "filters wrong-path completions before an event "
+                                "exists, so this is a bug, not a race."
+                            )
+                        _inst = _pk.inst
+                        _br.bc_resolve_pc = _inst.robhi_pc
+                        # ONE producer converts to the frontend's 0/1 enum
+                        # (BPredUnit v2 §1.2): the ROB and the backend both
+                        # carry a raw byte count.
+                        _br.bc_resolve_inst_size = (
+                            0 if int(_inst.robhi_inst_size) == 2 else 1
+                        )
+                        _br.bc_resolve_branch_type = int(
+                            _inst.robhi_branch_type
+                        )
+                        _br.bc_resolve_is_uncond = bool(
+                            _inst.robhi_is_uncond
+                        )
+                        # `is_call` is in no record on this path; it is derived
+                        # from the branch type rather than added as a field.
+                        from .interfaces.types import BranchType as _BT
+
+                        _br.bc_resolve_is_call = _br.bc_resolve_branch_type in (
+                            int(_BT.CallDirect),
+                            int(_BT.CallIndirect),
+                        )
+                        _br.bc_resolve_bb_idx = _inst.robhi_bb_idx
+                        s._next_bc_resolve[_rtid] = _br
                 if os.environ.get("BGE_DEBUG"):
                     for tid in range(s._cfg_max_threads):
                         if iew.ic_squash[tid]:

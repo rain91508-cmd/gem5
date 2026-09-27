@@ -127,8 +127,6 @@ SQUASH_TYPE_CORRECTIVE = 1
 
 #: The supported cPred_v2 implementations (plan D8/§7).  No TAGE (§9).
 SUPPORTED_CPRED_TYPES = ("gshare", "bimodal")
-#: The supported train modes (plan D11: `commit` is deferred, so it RAISES).
-SUPPORTED_TRAIN_MODES = ("squash",)
 
 #: §2.4: the row's sentinel for "no allocation since" (RAS/iPred `-1`).
 NO_CKPT = -1
@@ -168,7 +166,6 @@ class BPredUnitV2CL(Component):
         cfg_ipred_enabled=False,
         cfg_ipred_num_entries=64,
         cfg_ipred_assoc=4,
-        cfg_cpred_train_mode="squash",
         cfg_btb_num_sets=16,
         cfg_btb_ways=4,
         cfg_btb_tag_bits=16,
@@ -179,18 +176,7 @@ class BPredUnitV2CL(Component):
                 f"BPredUnitV2CL: unsupported cfg_cpred_type="
                 f"{cfg_cpred_type!r}; must be one of {SUPPORTED_CPRED_TYPES}"
             )
-        if cfg_cpred_train_mode not in SUPPORTED_TRAIN_MODES:
-            # Plan D11: commit mode is DEFERRED (squash-mode-only landing).  A
-            # silent accept would ship an untested routing arm, so the
-            # unsupported config fails loudly here instead.
-            raise ValueError(
-                f"BPredUnitV2CL: cfg_cpred_train_mode="
-                f"{cfg_cpred_train_mode!r} is not implemented; the v2 landing "
-                f"is squash-mode-only (plan D11: commit mode is deferred). "
-                f"Supported: {SUPPORTED_TRAIN_MODES}"
-            )
         s.cfg_cpred_type = cfg_cpred_type
-        s.cfg_cpred_train_mode = cfg_cpred_train_mode
         s._cfg_hist_depth = cfg_hist_depth
         s._cfg_ghr_width = cfg_ghr_width
         s._cfg_num_counters = cfg_num_counters
@@ -203,7 +189,7 @@ class BPredUnitV2CL(Component):
         s._cfg_ghr_mask = (1 << cfg_ghr_width) - 1
         s._cfg_k_cnt_mask = (1 << K_CNT_WIDTH) - 1
         s._cfg_requires_btb_hit = True  # §7: unchanged
-        s._cfg_update_btb_at_squash = True  # §7 composed default
+        s._cfg_update_btb_at_resolve = True  # §7 composed default
         s._cfg_bpu_latency = 1  # §7: fixed
         s._cfg_INVALID = StorageManager.INVALID
         # R_FV02 house style (v1 `s.cfg_num_threads`): a `range()` bound must
@@ -342,7 +328,7 @@ class BPredUnitV2CL(Component):
         ):
             """§3.5/§3.4-7: install one observed-taken branch into the BTB.
 
-            Called ONLY from the corrective path: `updateBTBAtSquash=true` (the
+            Called ONLY from the corrective path: `updateBTBAtResolve=true` (the
             composed default, §7) means the resolve-time corrective installs
             and the commit/walk path does NOT (v1's gate kept — a second
             install path would double-train and re-claim a pool slot on every
@@ -447,7 +433,6 @@ class BPredUnitV2CL(Component):
                 cfg_inst_shift=cfg_inst_shift,
                 cfg_num_threads=cfg_num_threads,
                 cfg_hist_depth=cfg_hist_depth,
-                cfg_cpred_train_mode=cfg_cpred_train_mode,
             )
         else:
             s.cpred = BimodalV2CL(
@@ -455,7 +440,6 @@ class BPredUnitV2CL(Component):
                 cfg_inst_shift=cfg_inst_shift,
                 cfg_num_threads=cfg_num_threads,
                 cfg_hist_depth=cfg_hist_depth,
-                cfg_cpred_train_mode=cfg_cpred_train_mode,
             )
         s.ras = RASCL(
             cfg_depth=cfg_ras_depth,
@@ -547,6 +531,17 @@ class BPredUnitV2CL(Component):
         s._next_k_cnt_nonzero = 0
         s._next_i1_violation = 0
         s._next_mispred_squash = 0
+        # ADR-0048 §3.8 census.  Training is invisible to every correctness
+        # suite (it never redirects control flow), so the resolve event's own
+        # counters are its only observable: the acceptance test severs the arm
+        # and requires `_resolve_train` to fall to 0 with everything else green.
+        # There is deliberately NO `resolve_stale` counter: §6 makes a stale
+        # anchor a RAISE (ruling R10), so a count on that path can never be
+        # observed -- it would be dead surface of the `dec_bpu_btb_miss` kind.
+        s._next_resolve_train = 0
+        s._next_resolve_install = 0
+        s._state_resolve_train = 0
+        s._state_resolve_install = 0
         s._next_btb_window_hit = 0
         s._next_release_accounting_mismatch = 0
 
@@ -654,6 +649,12 @@ class BPredUnitV2CL(Component):
         s._pending_predict = [None] * cfg_num_threads
         s._pending_update = [None] * cfg_num_threads
         s._pending_squash = [None] * cfg_num_threads
+        # ADR-0048 §1.7: the resolve event, buffered SEPARATELY from
+        # `_pending_squash`.  That slot is depth-1 and shared with resteers;
+        # resolves arrive at branch rate, so sharing it would make resteer and
+        # squash arbitration compete with ordinary training traffic — which is
+        # why the resolve is its own event and not a no-squash mode on squash.
+        s._pending_resolve = [None] * cfg_num_threads
         # §1.5 `btb_window_hit`: the hit VERDICT of this cycle's window reads,
         # counted by the `btb_window_req` callee (which may not touch `_next_*`,
         # R19/R_FV05) and folded into the accumulator by `up_process`, which is
@@ -884,11 +885,10 @@ class BPredUnitV2CL(Component):
             return _is_member(row, (pc - row["ft_wbase"]) >> 1)
 
         # cl_check: const_func
-        def _make_train_req(key, taken, squashed, ckpt_idx):
+        def _make_train_req(key, taken, ckpt_idx):
             return CPredTrainReqV2(
                 key=key,
                 taken=taken,
-                squashed=squashed,
                 ckpt_idx=ckpt_idx,
             )
 
@@ -1430,9 +1430,128 @@ class BPredUnitV2CL(Component):
         s.squash_req = CalleeIfcCL(
             method=_buffer_squash, rdy=_squash_rdy, Type=BPUSquashReq
         )
+
+        # ADR-0048 §1.7 -- the resolve event: the model's only training input.
+        # `Type=None` like the cPred/RAS sub-ports: the payload is the backend's
+        # `BranchResolve` record, and re-declaring its 13 fields as a BPU-side
+        # type would give one event two definitions.
+        def _buffer_resolve(ev):
+            """Layer-1: buffer the resolve. Writes no `_next_*`, no state."""
+            tid = ev.bc_resolve_tid
+            assert (
+                s._pending_resolve[tid] is None
+            ), "BPredUnitV2CL §1.7: resolve slot already full"
+            s._pending_resolve[tid] = ev
+
+        s.resolve_req = CalleeIfcCL(
+            method=_buffer_resolve,
+            rdy=lambda: all(
+                s._pending_resolve[t] is None
+                for t in range(s.cfg_num_threads)
+            ),
+            Type=None,
+        )
         s.drain_complete_req = CalleeIfcCL(
             method=_drain_complete, rdy=lambda: True, Type=None
         )
+
+        def _do_resolve(tid, ev):
+            """ADR-0048 §3.8: the ONLY predictor-training site in v2.
+
+            Writes counters and may install a BTB entry.  Mutates NO history
+            (A4): the FT's speculative GHR advance happened at predict and the
+            corrective at §3.4 repairs it.  Runs BEFORE the corrective in the
+            same pass (§4.6), so the anchor row and its H0 image are at their
+            most valid here.
+
+            The predicate (R5/R7/A2), one law for the three cases:
+
+                resident = pc's branch was a BTB-resident member of this row's FT
+                arms     = resolved taken and not (DirectCond and resident)
+                                                         # §3.5 conditions 1-5b
+                trains   = conditional class and (resident or arms)
+
+            `arms` doubles as "this resolve creates the entry", which is why a
+            taken-after-miss trains: the install it issues asserts a taken
+            direction, and an untrained counter would contradict it.
+            """
+            anchor = ev.bc_resolve_bb_idx
+            # Range/None guards BEFORE the row read. `_row_at` indexes the hist
+            # StorageManager's data array directly, so an out-of-range or None
+            # anchor died there as IndexError/TypeError -- which defeats the
+            # point of §6: the failure must NAME the producing stage, and
+            # `robhi_bb_idx` is Optional[int] on the way out of the ROB, so a
+            # `None` reaching here is exactly the coercion-to-0 hazard the
+            # anchor law removed elsewhere.
+            if (
+                anchor is None
+                or anchor < 0
+                or anchor >= s._cfg_hist_depth
+                or not s.hist_is_reachable(tid, anchor)
+            ):
+                raise AssertionError(
+                    "BPredUnitV2CL §3.8/§6: a resolve named a row that is not "
+                    f"live or not reachable (tid={tid} bb_idx={anchor} "
+                    f"pc=0x{int(ev.bc_resolve_pc):x}, depth="
+                    f"{s._cfg_hist_depth}). Every legitimate way for that row "
+                    "to die is filtered upstream -- WriteBack's pre-scan and "
+                    "squash-boundary drop wrong-path completions, and Commit "
+                    "drops a resolve only behind a squash for a DIFFERENT "
+                    "(older) instruction or a trap, never behind its own "
+                    "corrective -- so this is a bug, not a race."
+                )
+            row = _row_at(anchor)
+            if row is None or not row["valid"]:
+                raise AssertionError(
+                    "BPredUnitV2CL §3.8/§6: a resolve named an in-range but "
+                    f"INVALID row (tid={tid} bb_idx={anchor} "
+                    f"pc=0x{int(ev.bc_resolve_pc):x}). See the reachability "
+                    "raise above for why this cannot be a race."
+                )
+            pc = int(ev.bc_resolve_pc)
+            size = int(ev.bc_resolve_inst_size)
+            taken = bool(ev.bc_resolve_taken)
+            bt = int(ev.bc_resolve_branch_type)
+            resident = _btb_resident(row, pc)
+            arms = taken and not (
+                bt == int(BranchType.DirectCond) and resident
+            )
+            if _is_cond_class(bt) and (resident or arms):
+                import os as _os_res
+
+                if _os_res.environ.get("BGE_DEBUG"):
+                    print(
+                        f"[BPU_TRAIN] bb={anchor} pc=0x{pc:x} taken={taken} "
+                        f"resident={resident} arms={arms} "
+                        f"trains={s._next_resolve_train + 1}",
+                        flush=True,
+                    )
+                s.cpred_train_req(
+                    _make_train_req(
+                        _last2byte_key(pc, size),
+                        taken,
+                        row["ckpt_idx"],
+                    )
+                )
+                s._next_resolve_train = s._next_resolve_train + 1
+            if arms and s._cfg_update_btb_at_resolve:
+                # §3.5's payload is the REQUEST's decode-known classification,
+                # never the anchor row's predict-time BTB fields (F-26r): on a
+                # BTB miss those default a compressed branch to the wrong class
+                # and size, and a wrong `inst_size` puts the record in the
+                # wrong window slot.
+                _do_btb_install(
+                    tid,
+                    pc,
+                    int(ev.bc_resolve_target),
+                    size,
+                    bt,
+                    bool(ev.bc_resolve_is_call),
+                    bool(ev.bc_resolve_is_uncond),
+                    row["ckpt_idx"],
+                    taken,
+                )
+                s._next_resolve_install = s._next_resolve_install + 1
 
         def _do_update(tid, ev):
             """§3.3 `update()` — commit-time release (+ the DEFERRED train).
@@ -1541,29 +1660,17 @@ class BPredUnitV2CL(Component):
                     s._next_assertion_a_violation + 1
                 )
 
-            # --- commit-mode member train (SPECIFIED-BUT-UNEXERCISED) ----
-            # §1.3 requires `train_member`, `pc`, `inst_size`, `train_taken`
-            # on `update_req` **for commit mode only**, but the FROZEN v2
-            # interface (`interfaces/bpu_update_ifc.py`, v1's `BPUUpdateReq`)
-            # carries `{valid, tid, bb_idx}` — and BAC constructs
-            # precisely that triple (plan §0.5 "interface freeze: a change
-            # after freeze is a plan gap").
-            # papered over: the commit arm is therefore structurally
-            # unreachable at this landing, which is exactly D11's
-            # "specified-and-unimplemented until TAGE lands".  Wiring it up
-            # needs a widened `BPUUpdateReq`, i.e. a plan decision.
-            if s.cfg_cpred_train_mode == "commit" and row_valid:
-                if _ev_train_member(ev):
-                    ft_off = _member_ft_off(row, _ev_pc(ev))
-                    if _is_member(row, ft_off):
-                        s.cpred_train_req(
-                            _make_train_req(
-                                _last2byte_key(_ev_pc(ev), _ev_inst_size(ev)),
-                                _ev_train_taken(ev),
-                                False,  # squashed=0: the commit arm
-                                row["ckpt_idx"],
-                            )
-                        )
+            # --- commit-mode member train: [ADR-0048 DELETED] --------------
+            # This arm was already structurally unreachable: it required
+            # `cfg_cpred_train_mode == "commit"`, which raises at construct
+            # (`SUPPORTED_TRAIN_MODES`), and it read `train_member`/`pc`/
+            # `inst_size`/`train_taken` off the frozen `BPUUpdateReq`, which
+            # carries only `{valid, tid, bb_idx}`.  ADR-0048 does not enable it:
+            # the commit event trains NOTHING, because training belongs to the
+            # resolve event (§3.8) — at branch resolution, which is strictly
+            # before retirement.  The commit event's remaining job is release.
+            # The `_ev_train_*` / `_ev_pc` / `_ev_inst_size` getattr readers are
+            # deleted with it.
 
             # --- release (SUPERSEDED here; now the catch-up walk) ----------
             # §3.3's "one head row per commit" released the head ONCE per
@@ -1709,40 +1816,10 @@ class BPredUnitV2CL(Component):
                     # and the corrective, where no predict happens.
                     h0 = s.cpred_curr_ghr(tid)
                     s._next_i1_violation = s._next_i1_violation + 1
-                if s.cfg_cpred_train_mode == "squash":
-                    # **KNOWN LIMITATION (L5 report, plan-gap class).**
-                    # §1.6.2's `train_req` says the image is "the ckpt at
-                    # `ckpt_idx`" and carries a `squashed` flag, but the
-                    # frozen cPred_v2 implementation frees the
-                    # checkpoint-list HEAD on EVERY `train_req`
-                    # (`gshare_v2_cl.py:249`, v1's retire-time release) —
-                    # `squashed` gates only the counter write, never the
-                    # release.  For a corrective the head IS R's own
-                    # checkpoint, so the train's collateral RELEASE frees the
-                    # anchor row's H0 one tick later.
-                    #
-                    # The TRAIN ITSELF IS CORRECT: the image is captured
-                    # combinationally inside the port before the release lands
-                    # (`gshare_v2_cl.py:243`), which is exactly L5.1's
-                    # requirement and is measured to hold.  What does not
-                    # survive is R's ckpt, which only matters to the pre-Z
-                    # members' later commit-time training — and commit mode is
-                    # DEFERRED (D11), so nothing at this landing consumes it.
-                    # R's `ft_bitmap`/`ft_wbase` (the row-resident member set,
-                    # L4.8/F-16) are unaffected: they live in the ROW.
-                    #
-                    # Fixing it properly is a one-line change in
-                    # `gshare_v2_cl.py` (gate the release on `not
-                    # req.squashed`), which this layer must not make — the
-                    # frozen-file boundary.  Reported, not silently absorbed.
-                    s.cpred_train_req(
-                        _make_train_req(
-                            _last2byte_key(z_pc, z_size),
-                            z_taken,
-                            True,  # squashed=1: the resolve-time arm
-                            row["ckpt_idx"],
-                        )
-                    )
+                # [ADR-0048 §3.4-1 DELETED] The counter write moved to
+                # `_do_resolve` (§3.8), which fires for every resolved branch,
+                # correct included.  `h0` above is still needed: step 2's `g'`
+                # is history repair, not training.
 
                 # --- step 2: derive k_cnt and g' -------------------------
                 k_cnt = _kcnt_of(row, z_pc)
@@ -1855,42 +1932,17 @@ class BPredUnitV2CL(Component):
                     )
                 )
 
-            # --- step 7 (cont.): BTB install per §3.5 ---------------------
-            # The corrective is the ONLY install path (`updateBTBAtSquash` is
-            # the composed default, §7): the commit/walk arm is gated off, so
-            # `_do_update` installs nothing.  The gating inside is
-            # OBSERVED-TAKEN — `z_taken` is the outer conjunct (§3.5 condition 1),
-            # `_btb_install_allowed` applies the CLASS rule (there is no counter
-            # gate), and condition 5b below suppresses a DirectCond install that
-            # would only re-write a record already resident in this FT.
-            #
-            # The payload is the REQUEST's TRUE decode-known classification
-            # (`bpu_squash_branch_type` / `bpu_squash_is_uncond` /
-            # `bpu_squash_inst_size`, F-26r), never the anchor row's
-            # predict-time BTB fields: on a BTB miss those default a
-            # compressed `c.j` to DirectCond / 2 bytes, and a wrong
-            # `inst_size` puts the record in the wrong window slot.
-            if z_taken and s._cfg_update_btb_at_squash:
-                # §3.5 condition 5b: a DirectCond already resident in this row's
-                # ending FT emits NO install request (BTB write-port pressure).
-                # Suppression is permanent until the record is evicted, and for a
-                # resident record holding a wrong target it is NOT self-healing —
-                # §3.5 consequence (b) records why that exposure is accepted.
-                if not (
-                    z_bt == int(BranchType.DirectCond)
-                    and _btb_resident(row, z_pc)
-                ):
-                    _do_btb_install(
-                        tid,
-                        z_pc,
-                        int(sq.bpu_squash_target),
-                        z_size,
-                        z_bt,
-                        bool(sq.bpu_squash_is_call),
-                        bool(sq.bpu_squash_is_uncond),
-                        row["ckpt_idx"],
-                        z_taken,
-                    )
+            # --- step 7: [ADR-0048 R6/R7 MOVED] the §3.5 BTB install now
+            # issues from `_do_resolve`, which is the model's only predictor
+            # TRAINING site.  What remains in the corrective is re-application:
+            # step 6's RAS push/pop above and iPred `correct` below both re-apply
+            # a known outcome to state the squash destroyed, and they must run
+            # AFTER step 5's truncation so their new checkpoint lands
+            # immediately after the anchor (§2.4/R12).  The install has no such
+            # dependency — its row and image are most valid before a truncation.
+            # The install SET is provably unchanged by the move (§3.5's
+            # allocation arms are all mispredicts); the census pin in the plan
+            # enforces that against regression.
 
             return pair_bits, anchor_idx
 
@@ -2206,6 +2258,8 @@ class BPredUnitV2CL(Component):
             s._next_k_cnt_nonzero = s._state_k_cnt_nonzero
             s._next_i1_violation = s._state_i1_violation
             s._next_mispred_squash = s._state_mispred_squash
+            s._next_resolve_train = s._state_resolve_train
+            s._next_resolve_install = s._state_resolve_install
             s._next_btb_window_hit = s._state_btb_window_hit
             # §6 I4: the report register is a CARRIED value, not a pass
             # counter (see `release_accounting_residual`).  The shadow is
@@ -2293,6 +2347,19 @@ class BPredUnitV2CL(Component):
             for tid in range(s.cfg_num_threads):
                 _catchup_release(tid)
 
+            # --- resolve (§3.8) -- BEFORE the corrective ----------------
+            # Ordering law, ADR-0048 R5: a branch's own train must be visible
+            # before its corrective truncates the row that supplied the image.
+            # This is a branch inside the SAME @update_once, not a second block:
+            # a second one would need resolve-vs-squash U<U edges (Trap #14
+            # family), and the plan says that conversion is a report-back, not
+            # a local decision.
+            for tid in range(s.cfg_num_threads):
+                rv = s._pending_resolve[tid]
+                if rv is not None:
+                    _do_resolve(tid, rv)
+                    s._pending_resolve[tid] = None
+
             # --- squash (§3.4) ------------------------------------------
             for tid in range(s.cfg_num_threads):
                 sq = s._pending_squash[tid]
@@ -2342,6 +2409,7 @@ class BPredUnitV2CL(Component):
             M(s.predict_ft) < U(up_process),
             M(s.update_req) < U(up_process),
             M(s.squash_req) < U(up_process),
+            M(s.resolve_req) < U(up_process),
             # §4.6 parent edge 2 (BPU is cPred's parent): the corrective's
             # set_ghr(g') issued from up_process must drain the SAME cycle so
             # _state_ghr commits g' at the edge and the S+1 ANB alloc (via
@@ -2372,6 +2440,8 @@ class BPredUnitV2CL(Component):
                 s._state_k_cnt_nonzero = 0
                 s._state_i1_violation = 0
                 s._state_mispred_squash = 0
+                s._state_resolve_train = 0
+                s._state_resolve_install = 0
                 s._state_btb_window_hit = 0
                 s._state_release_accounting_mismatch = 0
                 s._state_assertion_a_violation = 0
@@ -2411,6 +2481,7 @@ class BPredUnitV2CL(Component):
                 s._pending_predict = [None] * cfg_num_threads
                 s._pending_update = [None] * cfg_num_threads
                 s._pending_squash = [None] * cfg_num_threads
+                s._pending_resolve = [None] * cfg_num_threads
                 s._pending_btb_window_hit = 0
             else:
                 for tid in range(s.cfg_num_threads):
@@ -2424,6 +2495,8 @@ class BPredUnitV2CL(Component):
                 s._state_k_cnt_nonzero = s._next_k_cnt_nonzero
                 s._state_i1_violation = s._next_i1_violation
                 s._state_mispred_squash = s._next_mispred_squash
+                s._state_resolve_train = s._next_resolve_train
+                s._state_resolve_install = s._next_resolve_install
                 s._state_btb_window_hit = s._next_btb_window_hit
                 s._state_release_accounting_mismatch = (
                     s._next_release_accounting_mismatch

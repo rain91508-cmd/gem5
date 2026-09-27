@@ -126,17 +126,20 @@ decides "is this a member" from the row itself —
 `row.ft_bitmap[(ev.pc − row.ft_wbase) >> 1]` — so **no per-instruction member
 flag exists and no Commit-side change is needed** to identify members.
 
-**Exactly one counter update per occurrence is enforced by MODE ROUTING, not
-by a flag** (§3.3). `cfg_cpred_train_mode` selects which arm writes counters,
-and the arms are mutually exclusive:
+**Exactly one counter update per occurrence is enforced by EVENT DISJOINTNESS,
+not by a flag and not by a mode** (ADR-0048 R2). `resolve_req` (§1.7/§3.8) is
+the **only** counter writer in v2: a branch resolves once, so it trains once.
 
-- `squash` (**default**): the resolve-time corrective (§3.4-1) writes the
-  counter; the commit arm does **not**.
-- `commit`: the commit arm writes it; §3.4-1 does not.
+- A **correct** resolution trains at §3.8 and produces no corrective.
+- A **mispredicting** resolution trains at §3.8 and *additionally* produces the
+  corrective (§3.4), which now writes no counter at all.
 
-A mispredicting branch is **not** flushed from the commit stream — it
-retires, so its own `update_req` arrives. The mode gate is what stops that
-event from double-training.
+~~A mispredicting branch is not flushed from the commit stream — it retires, so
+its own `update_req` arrives. The mode gate is what stops that event from
+double-training.~~ **Void.** `update_req` trains nothing (§3.3), so there is no
+second arm to gate. The former `cfg_cpred_train_mode` knob is deleted; the
+distinction it encoded was between an arm that worked and one that could never
+be constructed, which is why no test ever noticed.
 
 ### 1.4 BAC → BPU: `squash_req / squash_resp` (callee-comb; ≤1 outstanding per tid)
 
@@ -221,7 +224,7 @@ inst_size}` — ≤8/cycle pending, coalesced per window; `btb_flush`
 |---|---|---|
 | `batch_lookup_req` | `{keys[16], count} → {taken_mask[16]}` | **Pure read** of counters at `(index(key_i, _ghr))`; zero SM touches; no `_next_*` writes (occupancy-unchanged is a §6 test). Replaces v1 fused `lookup_req` (alloc removed). `index()` is normative — see the index rule below |
 | `update_hist_req` | `{taken_bit}` ×k ordered | Buffered into the existing pending array; applied in issue order by `up_process` (1 bit each, program order = records order) |
-| `train_req` | `{key, taken, squashed, ckpt_idx}` | Per-event counter training; image = ckpt at `ckpt_idx` (I1). **The key is `_last2byte_key(pc, inst_size)` with `pc = row.ft_wbase + 2*ft_off`** — derived by the caller (§3.3/§3.4), never carried. Under the BAC §0.2 migration this collapses to the slot directly (`row.ft_wbase + 2*ft_off`, no `inst_size`) once `ft_off` is an l2b slot; until then the double-round form is the correct one. Replaces v1's payload (`pc/uncond/bb_idx/restore_ghr/update_ghr/no_lookup/...` deleted — mode routing per §3.3) |
+| `train_req` | `{key, taken, ckpt_idx}` | Per-event counter training; image = ckpt at `ckpt_idx` (I1). **The key is `_last2byte_key(pc, inst_size)` with `pc = row.ft_wbase + 2*ft_off`** — derived by the caller (§3.3/§3.4), never carried. Under the BAC §0.2 migration this collapses to the slot directly (`row.ft_wbase + 2*ft_off`, no `inst_size`) once `ft_off` is an l2b slot; until then the double-round form is the correct one. Replaces v1's payload (`pc/uncond/bb_idx/restore_ghr/update_ghr/no_lookup/...` deleted — mode routing per §3.3) |
 | `set_ghr_req` | `{g}` | **v2 new**: overwrite `_next_ghr ← g` (corrective §3.4-3; single writer besides the `update_hist` drain). **Intra-`up_process` order is normative: `update_hist` → `set_ghr` → `squash_to` → `train`** — truncation is last and touches no register state |
 | `squash_to_req` | `{ckpt_idx}` | **Truncate ckpt list strictly younger ONLY — no GHR write**. The register is written solely by `set_ghr_req` (§3.4-3) and by the `update_hist` drain, so §3.4's `g'` cannot be clobbered by a same-pass truncation |
 | `chkpt_alloc` | `{ghr} → idx` | ANB entry-alloc path only (§3.1 entry) |
@@ -281,9 +284,13 @@ is authoritative; the flags are a legacy convenience (matching L1's
 `_slot_type`, which prefers `br_type` and falls back to flags). This becomes
 load-bearing at the RAS/iPred boundary.
 
-Train-mode knob `cfg_cpred_train_mode ∈ {squash(default), commit}` retained:
-`squash` = counter writes happen only on `train_req(squashed=1)`; `commit` =
-mirror, per `update_req.train_branch` events (§3.3).
+~~Train-mode knob `cfg_cpred_train_mode ∈ {squash(default), commit}` retained~~
+**DELETED (ADR-0048).** Counter writes happen only in `train_req`, and
+`train_req` is issued only by §3.8's `resolve()`. The `squashed` field of
+`CPredTrainReqV2` goes with it — once every train is a resolve train it is
+constant — and so does `train_req`'s release side effect, which was gated on
+`not squashed` and whose only legitimate caller (the commit arm) is gone.
+Releases belong solely to §3.3's commit walk.
 
 #### 1.6.3 RAS (unchanged from v1 §1.6.1 — restated):
 `push{tid, return_addr} → {bb_idx}`, `pop{tid} → {target, empty, bb_idx}`,
@@ -295,6 +302,34 @@ mirror, per `update_req.train_branch` events (§3.3).
 `lookup{tid, pc} → {hit, target, bb_idx}`, `spec_update{...}`,
 `correct{tid, bb_idx, pc, taken, target}`, `commit`, `squash_to`,
 `checkpoint_empty/head`.
+
+### 1.7 BAC → BPU: `resolve_req` (callee-comb; one call per resolved branch)
+
+**ADR-0048.** The sole training event; see §3.8 for semantics and §3.4 for what
+the corrective no longer does.
+
+| Field | W | Notes |
+|---|---|---|
+| `bac_resolve_valid` | 1 | a branch resolved this cycle |
+| `bac_resolve_tid` | TidWidth | |
+| `bac_resolve_rob_idx` + `_gen` | log2(ROBSize) + 2 | **ADR-0009 identity tag.** No seqnum: the seqnum-removal program's result is "zero seqnum reads" and seqnum is diagnostic payload |
+| `bac_resolve_bb_idx` | BBIdxWidth | **MANDATORY**, same law as §1.4: names the row supplying the training image |
+| `bac_resolve_pc` / `_inst_size` | AddrWidth / 1 | `inst_size` is the 0/1 enum (§1.2) |
+| `bac_resolve_taken` / `_target` | 1 / AddrWidth | the **resolved** outcome |
+| `bac_resolve_branch_type` / `_is_call` / `_is_uncond` | BranchTypeWidth / 1 / 1 | class gate (A2) and §3.5 conditions 3-4 |
+| `bac_resolve_mispredict` | 1 | selects the corrective that follows; **not** used by training |
+
+No `pred_taken`/`pred_target` field: the BPU holds the prediction in the row, and
+a second copy on the wire re-creates the `pred == 0` sentinel ambiguity
+ADR-0042/0047 exist to prevent.
+
+**Producer chain** (R3/R4): FUPool computes the verdict → WriteBack's pre-scan
+filters wrong-path completions → IEW reports *every* branch completion (today it
+reports only mispredicts) → **Commit assembles**, joining the ROB by direct
+`rob_idx` index (never `rob_find`, which is seqnum-keyed and searches) and
+suppressing the resolve in any cycle it publishes a squash or trap — both are
+born in Commit, so there is no cross-block in-flight window → backward bus →
+BAC validates the anchor (§6) → BPU.
 
 ## 2. Internal Data Structures
 
@@ -475,32 +510,28 @@ pins PENDING; BAC stalls (§1.1 reject protocol).
 
 ### 3.3 `update()` — commit-time release (+ optional train)
 
-_pending_update{bb_idx, train_*}` → `up_bpu_comb` steps.
+_pending_update{bb_idx}` → `up_bpu_comb` steps.
 
 ```
 step(tid):
   ev = pending_update[tid]
   row = hist_get(ev.bb_idx)
-  if ev.train_member and row.valid:
-      if cfg_cpred_train_mode == "commit":                  # <-- MODE GATE
-          ft_off = (ev.pc - row.ft_wbase) >> 1              # 0 if window differs
-          if row.ft_bitmap[ft_off]:                         # it IS a member
-              key = _last2byte_key(ev.pc, ev.inst_size)
-              cPred.train_req{key, taken=ev.pred, squashed=0,
-                              ckpt_idx=row.ckpt_idx}        # row's own H0 (I1)
+  # [DELETED — ADR-0048] the commit train arm: no counter write happens here.
+  # Training is §3.8's resolve event. See §3.3's superseded bullets for why the
+  # arm could never fire (mode gate + no producer for its payload fields).
   if row.valid and ev.bb_idx != hist.head(tid):           # names a row ≠ head
       release row + its ckpts (cpred; RAS/iPred if !=-1)     # I4, exactly once
 ```
 
-**One-counter-update rule (normative).** `cfg_cpred_train_mode` is the **single
-routing decision** for which arm writes counters — as the two arms above
-The squashed arm trains in `squash` mode; the non-squashed arm only in
-`commit` mode. Concretely:
+**One-counter-update rule (normative, restated by ADR-0048).** There is one
+counter writer — §3.8's `resolve()` — so the rule is structural, not a routing
+decision. ~~`cfg_cpred_train_mode` is the single routing decision for which arm
+writes counters~~:
 
-| mode | §3.4-1 corrective train (resolve) | §3.3 commit train |
-|---|---|---|
-| `squash` (**default**) | **writes counters** | **does not** |
-| `commit` | does not write | **writes counters** |
+| ~~mode~~ | §3.4-1 corrective train | §3.3 commit train | §3.8 resolve train |
+|---|---|---|---|
+| `squash` (was: **default**) | ~~writes counters~~ **does not** | does not | **writes counters** |
+| `commit` | does not write | ~~writes counters~~ **deleted** | **writes counters** |
 
 **No per-member "already trained" state exists, and none is needed.** Each
 branch resolves once and commits once, and the mode makes the two arms mutually
@@ -571,13 +602,28 @@ complete. The older one-step form of this rule is retained here only as history:
   squash truncation (§3.4-5), which is why the squash must **release**, not
   merely truncate — and why the corrective must also call
   `cpred_squash_to_req` for the 1:1 checkpoint chain (BAC v2 §0.1 req 1).
-- Default **squash mode:** no `train_member` events; the marked commit only
-  releases. **No commit-time GHR replay** (I1+I3: the retiring register is
-  already the correct advance; v1 `_do_train` Step-3 deleted). Members are
-  trained at resolve (§3.4-1) — including leading members, which v1 never
-  trained (its commit arm fired once per walked row on the terminal's pc).
-- **commit mode** is required for TAGE (per-member path bits live only on
-  the branch event) — §9.
+- **The commit event trains nothing** (ADR-0048). It releases rows and
+  checkpoints, and nothing else. **No commit-time GHR replay** (I1+I3: the
+  retiring register is already the correct advance; v1 `_do_train` Step-3
+  deleted). Members are trained by the **resolve event (§3.8)**.
+- ~~**Default squash mode:** no `train_member` events; the marked commit only
+  releases… Members are trained at resolve (§3.4-1) — including leading
+  members, which v1 never trained.~~ **SUPERSEDED by ADR-0048.** Two errors in
+  one bullet: the code never trained leading members either (§3.4-1 wrote one
+  counter, for Z, and folded the rest into the *history* — history is not
+  training), and "squash mode" was never a mode at all, because §3.4-1 was the
+  **only** reachable writer, so a correct prediction produced no event and a
+  counter could only ever move when the predictor was wrong.
+- ~~**commit mode** is required for TAGE (per-member path bits live only on the
+  branch event) — §9.~~ **SUPERSEDED by ADR-0048.** The path-bit premise is
+  false: `gshare_v2_cl.py` reads `_state_ghr` once per FT and derives every
+  member's index from that one image (§3.4's H₀ identity), so an interior
+  member's training index **is** derivable — which is why ADR-0048's resolve
+  event can train every member without storing per-member state on a
+  pointer-only row. TAGE's actual history need (a *path* history, not a
+  direction GHR) is ADR-0048's two-history correction to ADR-0021 §4.
+- `cfg_cpred_train_mode` and the squash/commit mode-routing table are
+  **deleted** with this section's train arm (§7).
 - v1's `endBlocked`, latched-EOB boundary, and anchor-drain machinery are
   deleted with the mark-source design (§0/BAC §0).
 - Walk latency: release is O(1) at the event; ≤1 release/cycle.
@@ -588,17 +634,17 @@ Z = mispredicting branch (BTB-miss taken, member NT→taken, or terminal
 taken→NT), anchor row R = Z's stamped row:
 
 ```
-1  train Z:  cPred.train_req{key_Z=_last2byte_key(Z.pc, Z.size),
-                             taken=Z.taken, squashed=1,
-                             ckpt_idx=R.ckpt_idx}
-     # I1/H0-reader: image = R.ckpt.ghr = H₀ of the BB R bounds = exactly the
-     # image Z would have looked up (Z's BB is the one R bounds — for a
-     # BTB-miss Z that is the BB Z inherits, R2).
-     # Counter write per train-mode: SQUASH mode writes the counter HERE.
-     # COMMIT mode writes it at Z's own commit event instead — Z is NOT
-     # flushed from the commit stream, so it retires and its own `update_req`
-     # arrives and §3.3's commit arm fires there. This is why the §3.3 mode
-     # gate is mandatory: without it both arms would fire for Z.
+1  [DELETED — ADR-0048]  ~~train Z: cPred.train_req{key_Z, taken=Z.taken,
+                             squashed=1, ckpt_idx=R.ckpt_idx}~~
+     # Training is the RESOLVE event's job (§3.8), which fires for every
+     # resolved branch, correct included. The corrective keeps the outcome
+     # fields it always carried (Z.taken, Z.pc, Z.size, target) because steps
+     # 2-3 and 6-7 need them for HISTORY REPAIR and RE-APPLICATION, not
+     # training — and R7 draws exactly that line.
+     # The number is kept so every "§3.4-1" citation elsewhere still resolves.
+     # Former rationale, now void: this was the ONLY reachable counter writer,
+     # which is why "squash mode" needed no mode gate and why a correct
+     # prediction could never strengthen a counter.
 2  derive:   ft_off = (Z.pc - R.ft_wbase) >> 1     # guard: align_down(Z.pc) !=
                                                   #   R.ft_wbase  ⇒  ft_off = 0
             k_cnt  = popcount(R.ft_bitmap[0 : ft_off])       # 5 bits
@@ -607,6 +653,9 @@ taken→NT), anchor row R = Z's stamped row:
      # shift folds them exactly — I3 with no per-member state and no carried
      # field. Uniform across cases: Z a leading member, an interior BTB-miss
      # branch (k_cnt = its BB's member count), or the terminal.
+     # READ-FIRST (§3.8/§7): if Z's resolve arm wrote R's counter this same
+     # cycle, that write is invisible HERE — g' is computed from R.ckpt.ghr,
+     # the pre-FT image, which the resolve never mutates (A4).
 3  cPred.set_ghr_req(g')                  # visible M+1, wipes younger pollution
 4  ANB[tid] = 1                           # next predict_ft entry allocates the
                                           # redirected BB's row with ckpt = g'
@@ -645,6 +694,18 @@ retained row (§0 H₀ reader rule).
 
 ### 3.5 BTB training policy (NORMATIVE — the admission rule stated in full)
 
+> **Evaluation site moved to the resolve event (ADR-0048 R6/R7, 2026-09-26).**
+> Every condition below is evaluated at §3.8, not at §3.4. Conditions 1 and 3-6
+> keep their wording verbatim — only their subject ("the corrective") changes;
+> condition 2 is rewritten. **The install SET is provably unchanged by the
+> move**, and that is a checked claim, not an assumption: §3.5's allocation arms
+> are conditions 2 and 3, both of which mean "resolved taken after a not-taken
+> prediction", i.e. always a mispredict, i.e. they already had a corrective; and
+> a correct prediction of a resident branch rewrites the target it already holds
+> (§6's install-count-equality pin enforces this). What the move buys is 1-2
+> cycles of earlier visibility, which ADR-0021 §7's install-visibility gate
+> wants, and one evaluation site for the residency predicate of §3.8.
+
 **Install admission is CLASS-ONLY.** There is **no direction-counter gate**:
 the v1 `counter_at(...) >= 2` check and its `PYO3_INSTALL_ON_FIRST_TAKEN`
 knob are **removed**. Admission is a **one-time** decision — a branch that is
@@ -659,8 +720,8 @@ The complete rule, in evaluation order:
 
 | # | Condition | Effect |
 |---|---|---|
-| 1 | the branch **actually resolved taken** (outer conjunct — §3.4's corrective is observed-taken) | else no install |
-| 2 | `cfg_update_btb_at_squash` is true (composed default) | the **corrective** path installs; the commit/walk path does **not** (`_do_update` installs nothing — a second path would double-train and re-claim a pool slot per commit) |
+| 1 | the branch **actually resolved taken** (outer conjunct — §3.8's resolved outcome) | else no install |
+| 2 | `cfg_update_btb_at_resolve` is true (composed default; **renamed from `cfg_update_btb_at_squash`**, whose name became false at R6) | the **resolve** path installs; the commit/walk path does **not** (`_do_update` installs nothing — a second path would re-claim a pool slot per commit) and the **corrective does not either** (R6: it re-applies, it does not train) |
 | 3 | `is_uncond` or `is_call` | install |
 | 4 | `br_type ∈ {Return, CallIndirect, IndirectCond, IndirectUncond, DirectUncond}` | install |
 | 5 | otherwise a **direct conditional** | install — on its first actually-taken resolve, **subject to the residency filter below** |
@@ -813,6 +874,70 @@ SRAMs cleared; cPred counters weak-not-taken/weak-taken per table convention;
 RAS zeroed; BTB invalid; walk/update latches cleared. First `predict_ft`
 allocates row₀ with ckpt 0 (BAC §3.5 pairing).
 
+### 3.8 `resolve()` — the training event (ADR-0048)
+
+**The only predictor-training site in v2.** One call per resolved branch,
+correct and incorrect alike. It writes counters and may install a BTB entry; it
+mutates **no history** (A4: the FT's speculative advance happened at predict;
+the corrective at §3.4 repairs it).
+
+```
+resolve(ev):
+  R = rows[ev.bb_idx]
+  ASSERT R live and reachable-from-head      # §6 failure law; raises in BAC
+  resident = (window(ev.pc) == R.ft_wbase) and bit(R.ft_bitmap, off(ev.pc))
+  arms     = ev.taken and not (class(ev) == DirectCond and resident)   # §3.5 1-5b
+  if class(ev) is conditional and (resident or arms):
+        cPred.train_req{ key  = _last2byte_key(ev.pc, ev.size),
+                         taken = ev.taken,
+                         ckpt_idx = R.ckpt_idx }        # I1/H0-reader, unchanged
+  if arms:
+        §3.5 conditions 3-6 → btb_update_req(...)       # port-polled, 5b applies
+```
+
+**Why `R.ckpt_idx` is the right image for *any* member.** `batch_lookup` reads
+`_state_ghr[tid]` **once** and derives every member's index from that one image,
+and I1 asserts the row's stored image equals the live register at predict. So
+`row.ckpt_idx` + `_last2byte_key(pc, size)` reproduces the predict-time index of
+an interior member exactly as it does the terminal's — which is what makes
+"every resolved member trains" need no per-member state, and no exception to
+§2.1's pointer-only-row rule.
+
+**Conditional-class gate (A2).** An always-taken class is forced taken
+"regardless of what its counter says" (§0 note 7), so a counter written for
+`DirectUncond`/`CallDirect`/`Return` is unreadable: those classes install
+(conditions 3-4) and never write cPred.
+
+**The predicate in full:**
+
+| Case | Trains cPred | Installs BTB |
+|---|---|---|
+| Resident member, correct NT | **yes** — pulls toward weak-NT | no |
+| Resident member, correct taken | **yes** — **saturates**; impossible before ADR-0048 | suppressed by 5b |
+| BTB-miss, resolves taken | **yes** — seeds the counter the install asserts | yes (allocate) |
+| BTB-miss, resolves NT | **no** | no |
+| Always-taken class | **no** | yes (conditions 3-4) |
+
+**Ordering.** `resolve` is processed **before** §3.4's corrective within a cycle
+(R5, one sequential chain — §4.6). This keeps the anchor image alive at training
+and is what makes the raise in §6 report a bug rather than a race. It also means
+an older branch's corrective can be seen *after* a younger branch already
+trained; that pollution is accepted and counted (§6, Consequences).
+
+**Ports: 1R1W, read-first, counted (R11/R12).** Predictions now contend with
+resolves in the same cycle. A same-cycle read+write to the same counter index
+gives the predict the **old** value and the write lands next cycle — an SRAM's
+behaviour, and the same convention as §3.5's "visibility 1 cycle after accept".
+Collisions are counted, never asserted. This budget also fixes ADR-0021 §5's
+in-flight accounting. `IssueWidth_Branch = 1`, so one resolve per cycle: a
+single pending slot, no vector, no new backpressure surface.
+
+**Not a source of resolves.** Faulting branches (`fault_detect`) never reach
+here — the backend gates the whole verdict on `not bundle.fault_detect`. A trap
+suppresses pending resolves at the producer (Commit), which is also the only
+legitimate drop site: WriteBack's pre-scan and squash-boundary filter already
+discard wrong-path completions before an event exists.
+
 ## 4. Timing Information
 
 ### 4.1 Prediction Path (Critical, single-cycle BPU)
@@ -878,7 +1003,9 @@ Cycle M+1 @update_ff: row + ckpt slots free → pool headroom
 
 ```
 Cycle S:     squash_req → squash_resp computed immediately (O(1))
-             type=1: train_req(squashed=1), set_ghr_req(g'), ANB←1 buffered
+             type=1: set_ghr_req(g'), ANB←1 buffered   [train_req DELETED here
+                     — ADR-0048 §3.4-1; training is the resolve event, §3.8,
+                     which drains EARLIER in the same pass (§4.6)]
              type=0/1: hist/cPred/RAS/iPred squash_to buffered (tail update)
 Cycle S, update pass: truncations applied; _next_ghr ← g'
 Cycle S+1 @update_ff: _ghr = g' visible; younger slots enter background free
@@ -919,8 +1046,18 @@ U(cpred.chkpt.up_process) < U(hist_buf.up_process) < U(ras.ckpt.up_process)
     < U(bac.up_tick)                       # ADR-0044 Part 1 family
 M(btb.window_req|update|flush)  < U(btb.up_process)
 M(cpred.update_hist|train|squash_to|set_ghr) < U(cPred.up_process)
-U(up_bpu_comb) < U(btb.up_process)         # squash-path BTB installs
+U(up_bpu_comb) < U(btb.up_process)         # resolve-path BTB installs (ADR-0048)
 ```
+
+**No new edge is added for `resolve_req` (ADR-0048 R5).** The resolve is a
+*branch inside* `up_bpu_comb` — the single `@update_once` that also runs
+predict, corrective and commit — so "resolve before corrective" is a
+sequential-statement order inside one block, **not** a scheduling edge between
+two. It is deliberately not a second `@update_once`: a second block would need
+`U(resolve) < U(corrective)` edges across the M-edge list above, and that is
+exactly the shape that produced the cyclic-ordering defects of Traps
+#14/#16/#17. If the resolve ever has to become its own block, that is a plan
+gap to report, not a local refactor.
 
 The first block is what §4.1–4.2 ordering ("fresh pool view at BAC tick",
 "register frozen while rejected") relies on.
@@ -1002,6 +1139,17 @@ collapsed into I2's single pending-check).
 | Stalled | ANB=1 ∧ pools short | `hist_full` reject; BAC holds; recovers on any release/truncate |
 | Draining / Drained | rows+ckpts outstanding / all empty | as v1 §6.1–6.2 (transitional semantics identical; Busy state deleted — v2 has no multi-cycle pipe) |
 
+**Failure modes (ADR-0048 §6).** Three conditions are **raises**, not states,
+because every legitimate path that could produce them is filtered upstream: a
+`resolve_req` (§1.7/§3.8) naming a row that is absent, the no-anchor sentinel,
+or unreachable from the head — validated in **BAC**, by the same `_anchor_or_fail`
+the corrective uses, so the message names the producing stage; a stale
+`(rob_idx, gen)` tag at Commit's ROB join; and a `resolve_req` that arrives
+*behind* the corrective for its own branch, which the shared-carrier ordering of
+§1.7 makes impossible by construction. WriteBack's pre-scan and squash-boundary
+filter discard wrong-path completions **before an event exists**, so Commit's
+same-cycle squash suppression is the only legitimate drop site.
+
 Reset/init table: §3.7. Quiescence: `drain_complete` = hist empty ∧ ckpt
 lists empty ∧ no ANB pending allocated-unreleased row (all-1:1 accounted:
 `alloc_total == rel_commit + rel_squash` — v1 leak assert carried as a §6
@@ -1043,8 +1191,9 @@ BPU's pre-call assert makes it unreachable from this block.
 | `btbWindows` × `ways` | 64 × 4 | = v1 coverage (512B PC tile) at window granularity |
 | `cfg_tag_bits` | 16 | enforced |
 | `requiresBTBHit` | true | unchanged |
-| `updateBTBAtSquash` | true | composed default (§3.5) |
-| `cfg_cpred_train_mode` | squash | §3.3; `commit` required for TAGE (§9) |
+| `updateBTBAtResolve` | true | composed default (§3.5). **Renamed from `updateBTBAtSquash`** — ADR-0048 R6 moved the install to the resolve event, so the old name became false on the day it moved |
+| ~~`cfg_cpred_train_mode`~~ | — | **DELETED (ADR-0048).** One writer (§3.8); `commit` mode was never constructible, and the "`commit` required for TAGE" rationale is void (§3.3, ADR-0048 §4) |
+| `cpred_table_ports` | 1R1W | §3.8/§7: one batch read + one train write per cycle; **read-first**, collisions counted not asserted |
 | `bpuLatency` | 1 | **fixed**; multi-cycle config = ADR-0021, out of scope |
 | `instShiftAmt` | 1 (cPred key path) | BTB uses FT_SHIFT=5 window math instead |
 
@@ -1060,7 +1209,8 @@ liveness proof that the folding path actually ran.
 |---|---|
 | `predict_req` | → `predict_ft` (§1.1) |
 | (BAC direct) `btb.access_req` probe | → `btb_window_req` (§1.2) |
-| `update_req` | §1.3 (+optional train fields) |
+| `update_req` | §1.3 — **release only**; its optional train fields are **deleted** (ADR-0048, §3.8) |
+| (new) `resolve_req` | §1.7/§3.8 — the sole counter-write and BTB-install site (ADR-0048) |
 | `squash_req` / `bpu_squash_to` (BAC side) | merged `squash_req` (§1.4), type-2 deleted; `bb_idx` = **the flush point** (§1.4 row above) — **NEVER `cur_bb_idx`**; `k_cnt` field **deleted** (derived, §0) |
 | `squash_resp` | §1.4 (anchor echo; placeholder idx deleted) |
 | `drain_complete_req`, perf | §1.5 (+`ft_member_hist`) |
@@ -1091,7 +1241,22 @@ bitmap, §0); per-branch predict & fused lookup+alloc; successor prealloc
 `endBlocked` + per-branch ownership flags; commit-time GHR replay; probe path
 & `addr+2` double-probe; atomic pool gate (I2 subsumes; trivial pools-cover
 check remains, §3.1 entry); `bpu_predict_req_ready`/Busy (no pipe).
-**Deferred:** ADR-0021 multi-cycle config; TAGE (`commit` mode + per-member
-path bits from slot positions + pending-array port parity); bimodal
-composability (elaboration fails today — unit-level batch tests only);
+**Deferred:** ADR-0021 multi-cycle config; TAGE (per-member **path bits from
+slot positions** + pending-array port parity + the two-history correction of
+ADR-0048; ~~`commit` mode~~ is **not** among these — it is deleted, and TAGE
+trains at §3.8 like every other cPred); ~~bimodal
+composability (elaboration fails today — unit-level batch tests only)~~ **is not
+a deferral — that claim was FALSE and is corrected 2026-09-26.**
+`BPredUnitV2CL(cfg_cpred_type="bimodal")` elaborates, three existing tests
+already compose it, and the ADR-0048 acceptance pins
+(`o3-block-tests/BPredUnitV2/test_bpu_v2_resolve_train.py`) are parametrized
+over **both** cPreds and pass on both. What bimodal genuinely lacked was never
+composability but **resolve-time coverage**: its `train_req` selected a
+StorageManager op by the old arm flag and issued `squash_to(anchor)` on the
+corrective arm — truncating the checkpoint list from a *training* call, strictly
+worse than gshare's `release_head` of the head. Deleted by ADR-0048 (a train is
+now counter-write only); bimodal keeps a GHR shadow only because §1.6.2 puts
+`chkpt_alloc{ghr}`/`chkpt_ghr_at` on the shared port surface and the BPU's per-
+predict I1 comparison reads that image back — its own counter index ignores the
+GHR entirely.
 `o3_rtl`/FV BTB counterparts (RTL pass after CL lands).

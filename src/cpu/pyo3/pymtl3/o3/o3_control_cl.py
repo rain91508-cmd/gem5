@@ -129,6 +129,10 @@ class O3ControlCL(Component):
         # bpred arc (2026-08-16): rob_find for the IEW-squash path to recover
         # the mispredicted branch's bb_idx (bc_bb_idx for the corrective squash).
         s.commit.rob_find //= s.rob.rob_find
+        # ADR-0048 P2.1/P2.4: O(1) slot read for the resolve join.
+        s.commit.rob_peek //= s.rob.rob_peek
+        # ADR-0048 P2.4: O(1) slot read for the resolve join (see commit_cl).
+        s.commit.rob_peek //= s.rob.rob_peek
 
         # 5. Commit.cmt_rmap_req -> RenameMap.commit_set_req
         s.commit.cmt_rmap_req //= s.rename.rename_map.commit_set_req
@@ -389,6 +393,10 @@ class O3ControlCL(Component):
                 ci.mispredictInst = s.commit._next_bc_mispredict_inst[tid]
                 # ADR 0011: store-to-fetch coherence flush request.
                 ci.icacheFlush = s.commit._next_bc_icache_flush[tid]
+                # ADR-0048 P2.4: Commit assembled the resolve (outcome half
+                # from IEW, static half from its ROB peek); BAC validates its
+                # anchor and feeds the BPU.  None = nothing to publish.
+                ci.resolve = s.commit._next_bc_resolve[tid]
 
                 # bpred arc (2026-08-16): replace the hardcoded defaults with
                 # Commit's real bb_idx outputs.  bc_bb_idx drives the BAC

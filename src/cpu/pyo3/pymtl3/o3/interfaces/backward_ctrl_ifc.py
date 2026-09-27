@@ -39,6 +39,13 @@ class CommitInfo:
     # serialize-after already triggers a squash-after that invalidates the
     # fetch buffers via do_squash().
     icacheFlush: bool = False
+    # ADR-0048 §1.7: the branch RESOLVE event — one per resolved branch, correct
+    # included, and the ONLY predictor-training trigger in v2.  Born in Commit
+    # (which joins the ROB by direct rob_idx index), consumed by BAC's resolve
+    # leg.  None = no branch resolved this cycle, or the resolve was suppressed
+    # because this cycle publishes a squash/trap (ADR-0048 R5: Commit is the
+    # only legitimate drop site).
+    resolve: Optional["BranchResolve"] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -55,11 +62,15 @@ class CommitInfo:
             "clearInterrupt": bool(self.clearInterrupt),
             "trapPending": bool(self.trapPending),
             "icacheFlush": bool(self.icacheFlush),
+            "resolve": (
+                self.resolve.to_dict() if self.resolve is not None else None
+            ),
         }
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "CommitInfo":
         mi = d.get("mispredictInst")
+        rv = d.get("resolve")
         return cls(
             squash=d.get("squash", False),
             pc=d.get("pc", 0),
@@ -72,6 +83,9 @@ class CommitInfo:
             clearInterrupt=d.get("clearInterrupt", False),
             trapPending=d.get("trapPending", False),
             icacheFlush=d.get("icacheFlush", False),
+            resolve=(
+                BranchResolve.from_dict(rv) if rv is not None else None
+            ),
         )
 
 
@@ -110,6 +124,78 @@ class BcMispredictInst:
             bc_misp_inst_branch_type=d.get("bc_misp_inst_branch_type", 0),
             bc_misp_inst_is_uncond=d.get("bc_misp_inst_is_uncond", False),
             bc_misp_inst_size=d.get("bc_misp_inst_size", 4),
+        )
+
+
+@dataclass
+class BranchResolve:
+    """ADR-0048 §1.7: a branch RESOLVE — the sole predictor-training event.
+
+    Carries the RESOLVED outcome, not the prediction: the BPU holds what it
+    predicted in the row named by ``bc_resolve_bb_idx``, and putting a second
+    copy of ``pred_taken``/``pred_target`` on the wire re-creates the
+    ``pred == 0`` sentinel ambiguity ADR-0042/0047 exist to prevent.
+
+    Identity is the ADR-0009 ``(rob_idx, gen)`` tag.  **No seqnum field
+    exists**: the seqnum-removal program's result is "zero seqnum reads", and
+    seqnum is diagnostic payload.  A seqnum-compare validity check was drafted
+    for the ROB join and withdrawn for that reason.
+    """
+
+    bc_resolve_valid: bool = False
+    bc_resolve_tid: int = 0
+    bc_resolve_rob_idx: int = 0
+    bc_resolve_gen: int = 0  # 2-bit window-generation (ADR-0009)
+    bc_resolve_bb_idx: int = 0  # MANDATORY row anchor; no anchor-less mode
+    bc_resolve_pc: int = 0
+    # 0/1 ENUM per BPredUnit v2 §1.2/§3.5 ("inst_size is the 0/1 enum
+    # everywhere ... there is no raw-byte-size alternative"): 0 = 2 bytes RVC,
+    # 1 = 4 bytes.  Converted to BYTES by the single producer (Commit), because
+    # the backend's BcMispredictInst.bc_misp_inst_size is a raw byte count —
+    # this record is a frontend event, so it carries the enum.
+    bc_resolve_inst_size: int = 1
+    bc_resolve_taken: bool = False  # actual direction at resolution
+    bc_resolve_target: int = 0  # actual target at resolution
+    bc_resolve_branch_type: int = 0  # BranchType enum (3 bits)
+    bc_resolve_is_call: bool = False
+    bc_resolve_is_uncond: bool = False
+    # Selects the corrective that FOLLOWS (squash + re-application).  Training
+    # does not read it: ADR-0048 §3's predicate is residency, not correctness.
+    bc_resolve_mispredict: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "bc_resolve_valid": bool(self.bc_resolve_valid),
+            "bc_resolve_tid": self.bc_resolve_tid,
+            "bc_resolve_rob_idx": self.bc_resolve_rob_idx,
+            "bc_resolve_gen": self.bc_resolve_gen & 0x3,
+            "bc_resolve_bb_idx": _u8(self.bc_resolve_bb_idx),
+            "bc_resolve_pc": _u64(self.bc_resolve_pc),
+            "bc_resolve_inst_size": self.bc_resolve_inst_size & 0x1,
+            "bc_resolve_taken": bool(self.bc_resolve_taken),
+            "bc_resolve_target": _u64(self.bc_resolve_target),
+            "bc_resolve_branch_type": self.bc_resolve_branch_type & 0x7,
+            "bc_resolve_is_call": bool(self.bc_resolve_is_call),
+            "bc_resolve_is_uncond": bool(self.bc_resolve_is_uncond),
+            "bc_resolve_mispredict": bool(self.bc_resolve_mispredict),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "BranchResolve":
+        return cls(
+            bc_resolve_valid=d.get("bc_resolve_valid", False),
+            bc_resolve_tid=d.get("bc_resolve_tid", 0),
+            bc_resolve_rob_idx=d.get("bc_resolve_rob_idx", 0),
+            bc_resolve_gen=d.get("bc_resolve_gen", 0),
+            bc_resolve_bb_idx=d.get("bc_resolve_bb_idx", 0),
+            bc_resolve_pc=d.get("bc_resolve_pc", 0),
+            bc_resolve_inst_size=d.get("bc_resolve_inst_size", 1),
+            bc_resolve_taken=d.get("bc_resolve_taken", False),
+            bc_resolve_target=d.get("bc_resolve_target", 0),
+            bc_resolve_branch_type=d.get("bc_resolve_branch_type", 0),
+            bc_resolve_is_call=d.get("bc_resolve_is_call", False),
+            bc_resolve_is_uncond=d.get("bc_resolve_is_uncond", False),
+            bc_resolve_mispredict=d.get("bc_resolve_mispredict", False),
         )
 
 

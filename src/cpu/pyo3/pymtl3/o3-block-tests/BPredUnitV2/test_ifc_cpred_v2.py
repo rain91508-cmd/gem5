@@ -28,8 +28,11 @@ BATCH_LOOKUP_RESP_FIELDS = {"taken_mask"}
 # Spec §1.6.2 update_hist_req: {taken_bit} x k ordered
 UPDATE_HIST_FIELDS = {"taken_bit"}
 
-# Spec §1.6.2 train_req: {key, taken, squashed, ckpt_idx}
-TRAIN_FIELDS = {"key", "taken", "squashed", "ckpt_idx"}
+# Spec §1.6.2 train_req: {key, taken, ckpt_idx}.  `squashed` was DELETED by
+# ADR-0048: it routed between a corrective arm and a commit arm, and the model
+# now has exactly one writer (the resolve event, §3.8).  Amending this set is
+# the contract change itself, which is why the pin exists.
+TRAIN_FIELDS = {"key", "taken", "ckpt_idx"}
 
 # Spec §1.6.2 set_ghr_req: {g}
 SET_GHR_FIELDS = {"g"}
@@ -90,7 +93,7 @@ def test_batch_lookup_resp_round_trips_taken_mask():
 
 
 def test_train_req_round_trips_all_four_fields():
-    req = CPredTrainReqV2(key=0x40, taken=True, squashed=False, ckpt_idx=5)
+    req = CPredTrainReqV2(key=0x40, taken=True, ckpt_idx=5)
     back = CPredTrainReqV2.from_dict(req.to_dict())
     assert back == req
 

@@ -188,6 +188,12 @@ class FUCompleteBundle:
     branch_taken: bool = False
     branch_mispredict: bool = False
     actual_target: int = 0
+    # ADR-0048 P2.2: "this completion is a branch", stamped from the OP CLASS at
+    # the FUPool.  `branch_taken`/`actual_target` cannot answer it: a conditional
+    # that resolves not-taken with a zero target is indistinguishable from a
+    # non-branch on those two fields, and it is precisely the case the predictor
+    # must now train on.
+    is_branch: bool = False
     inst_list_idx: int = 0
     decr_wb_outstanding: bool = False
     # DECISION 1 (2026-08-13): full fault descriptor for memory faults
@@ -282,6 +288,7 @@ class FUCompleteBundle:
             fault_type=d.get("fault_type", 0),
             branch_taken=d.get("branch_taken", False),
             branch_mispredict=d.get("branch_mispredict", False),
+            is_branch=d.get("is_branch", False),
             actual_target=d.get("actual_target", 0),
             inst_list_idx=d.get("inst_list_idx", 0),
             decr_wb_outstanding=d.get("decr_wb_outstanding", False),

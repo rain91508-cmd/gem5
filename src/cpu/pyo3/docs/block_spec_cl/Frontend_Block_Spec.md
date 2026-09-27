@@ -731,7 +731,8 @@ commit time.
 | Interface | Direction | Trigger | Purpose |
 |-----------|-----------|---------|---------|
 | `predict_req` | BAC → BPU | `generateFetchTargets()`, `bacResteer()` Cases 2/3 | Full prediction: BTB + cPred + RAS + iPred. Returns `bb_idx`. |
-| `update_req` | BAC → BPU | Commit `bb_idx` (no squash) | Train predictors, release checkpoints. Multi-cycle. |
+| `update_req` | BAC → BPU | Commit `bb_idx` (no squash) | **Release checkpoints only.** It trained predictors under v1's commit-mode routing; ADR-0048 deleted that arm — commit-time training was never reachable in v2 and a correct prediction produced no event at all (BPredUnit v2 §3.3/§3.8). |
+| `resolve_req` (ADR-0048) | BAC → BPU | any branch resolution, **correct included** | The model's only predictor-training site: cPred counter write + §3.5 BTB install. Carries the resolved outcome and the mandatory `bb_idx`; identity is the ADR-0009 `(rob_idx, gen)` tag, no seqnum. Mutates no history. Delivered before the corrective and never dropped. |
 | `squash_req` | BAC → BPU | Commit mispredict, fetch resteer, drain, BTB-miss placeholder | Unified squash: type=0 (bulk history only), type=1 (corrective), type=2 (placeholder only). All use `bb_idx` field — for type=0 it carries `oldest_anchor`, for type=1 it carries mispredicted branch `bb_idx`, for type=2 it carries `anchor_bb_idx` for `insert_after()`. Includes `target` and `taken` for type=1. |
 | `squash_resp` | BPU → BAC | Response to `squash_req` (type=2 only) | Returns allocated `bb_idx` for the placeholder entry. Used by BAC to track the placeholder index for commit-time deferred squash. |
 
