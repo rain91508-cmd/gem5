@@ -106,4 +106,42 @@ def make_lsq_parent(**kwargs):
     # lq_core.store_complete_notify, line 102 of lsq_parent_cl.py).  Do NOT
     # mock — let the real CalleeIfcCL on lq_core handle it (buffers to
     # pending state, consumed by up_once_unstall_partial_forward).
+    _p7_identity_positions(dut)
     return dut
+
+
+def _p7_identity_positions(dut):
+    """P7 fixture convention: allocation position ≡ seqnum.
+
+    P7 re-keyed every functional squash/age RANGE predicate from fetch
+    seqnums onto allocation positions (ADR 0010).  These fixtures were
+    written against the retired seqnum convention, so the entry points that
+    now carry a position alongside the seqnum are wrapped to supply the
+    identity position when the test does not pass one explicitly:
+
+      insert_load / insert_store    alloc_no     = seqnum
+      commit_stores / commit_loads  retire_pos   = youngest_seqnum
+      ic_squash                     boundary_pos = squashed_num
+
+    An explicitly supplied position always wins, so a test that needs a
+    divergent mapping can still pass one.  All callers in this suite use
+    keyword arguments.
+    """
+
+    def _wrap(port, keyword, source_keyword):
+        orig = port.method
+
+        def wrapper(*args, **kwargs):
+            if keyword not in kwargs:
+                kwargs[keyword] = kwargs.get(source_keyword, 0)
+            return orig(*args, **kwargs)
+
+        port.method = wrapper
+
+    _wrap(dut.insert_load, "alloc_no", "seqnum")
+    _wrap(dut.insert_store, "alloc_no", "seqnum")
+    _wrap(dut.commit_stores, "retire_pos", "youngest_seqnum")
+    _wrap(dut.commit_loads, "retire_pos", "youngest_seqnum")
+    _wrap(dut.ic_squash, "boundary_pos", "squashed_num")
+    return dut
+

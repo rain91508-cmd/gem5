@@ -38,6 +38,10 @@ def _make_req(seqnum=42, tid=0, op_class='INT_ALU_RR',
     req.inst = type('MockInst', (), {
         'seqnum': seqnum, 'tid': tid, 'op_class': op_class,
         'phys_src_reg': src_regs, 'phys_dest_reg': dest_regs,
+        # P7: ROB identity keys. Fixture convention: identity mapping
+        # (allocation position ≡ seqnum; the ROB slot is the position mod
+        # the ROB size — tests use small rob_idx values).
+        'rob_idx': seqnum, 'alloc_no': seqnum,
     })()
     return req
 
@@ -384,8 +388,17 @@ class TestLazySquash:
 
         # ADR 0034: Set SRE shadow to SQUASHING with boundary=5
         # Entry seqnum=10 > boundary=5 → squashed
+        # P7: the shadow carries the per-thread position meta so the
+        # issue-time check can derive the entry's allocation position.
+        # Identity mapping (position ≡ seqnum): entry seqnum=10 → alloc_no
+        # =10, so alloc_count=11 and tail_ptr=11 (large max_entries).
         sre_shadow = [
-            {"state": 2, "oldest": 5, "youngest": 10, "boundary": 5, "counter": 1},
+            {
+                "state": 2, "oldest": 5, "youngest": 10, "boundary": 5,
+                "counter": 1,
+                "boundary_pos": 5, "max_entries": 4096,
+                "alloc_count": 11, "tail_ptr": 11,
+            },
         ]
         dut.set_sre_shadow(sre_shadow, 0)
         dut.sim_tick()
@@ -403,8 +416,14 @@ class TestLazySquash:
         dut.sim_tick()
 
         # Set SRE shadow to SQUASHING
+        # P7: position meta (identity mapping, entry seqnum=10 → alloc_no=10).
         sre_shadow = [
-            {"state": 2, "oldest": 5, "youngest": 10, "boundary": 5, "counter": 1},
+            {
+                "state": 2, "oldest": 5, "youngest": 10, "boundary": 5,
+                "counter": 1,
+                "boundary_pos": 5, "max_entries": 4096,
+                "alloc_count": 11, "tail_ptr": 11,
+            },
         ]
         dut.set_sre_shadow(sre_shadow, 0)
         # Tick to commit shadow to state_sre_shadow

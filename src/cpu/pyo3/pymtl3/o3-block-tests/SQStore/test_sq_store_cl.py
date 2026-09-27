@@ -190,7 +190,7 @@ class TestTwoStageWriteback:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
         dut.sim_tick()  # fsm='executed'
-        dut.commit_stores(tid=0, youngest_seqnum=1)
+        dut.commit_stores(tid=0, youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()  # commit → canWB=True
         dut.sim_tick()  # up_once_writeback_stores → dcache_store_pa_req
         assert dut.state_sq[0]["committed"] is True
@@ -314,7 +314,7 @@ class TestTwoStageWriteback:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
         dut.sim_tick()
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_sq[0]["canWB"] is True
@@ -362,7 +362,7 @@ class TestWritebackEngine:
             )
 
         dut.dcache_store_pa_req.method = capture_write
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()  # @update_ff: sets canWB
         dut.sim_tick()  # @update_once: writeback_stores fires
         assert len(write_calls) == 1
@@ -413,7 +413,7 @@ class TestWritebackEngine:
         dut.set_phys_addr(idx=1, phys_addr=0x2000)
         dut.sim_tick()
         dut.sim_tick()
-        dut.commit_stores(youngest_seqnum=2)
+        dut.commit_stores(youngest_seqnum=2, retire_pos=2)
         dut.sim_tick()  # @update_ff: sets canWB for both
         dut.sim_tick()  # writeback_stores sends first store
         assert dut.state_storeInFlight[0] is True
@@ -444,7 +444,7 @@ class TestWritebackEngine:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
         dut.sim_tick()
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_storeInFlight[0] is True
@@ -469,7 +469,7 @@ class TestWritebackEngine:
         dut.set_phys_addr(idx=1, phys_addr=0x2000)
         dut.sim_tick()
         dut.sim_tick()
-        dut.commit_stores(youngest_seqnum=2)
+        dut.commit_stores(youngest_seqnum=2, retire_pos=2)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_storeInFlight[0] is True
@@ -593,7 +593,7 @@ class TestCBOType:
             )
 
         dut.dcache_store_pa_req.method = capture_write
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()  # @update_ff: sets canWB
         dut.sim_tick()  # @update_once: writeback_stores fires
         assert len(write_calls) == 1
@@ -629,7 +629,7 @@ class TestCBOType:
             )
 
         dut.dcache_store_pa_req.method = capture_write
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         dut.sim_tick()
         assert len(write_calls) == 1
@@ -661,7 +661,7 @@ class TestCBOType:
             )
 
         dut.dcache_store_pa_req.method = capture_write
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         dut.sim_tick()
         assert len(write_calls) == 1
@@ -693,7 +693,7 @@ class TestCBOType:
             )
 
         dut.dcache_store_pa_req.method = capture_write
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         dut.sim_tick()
         assert len(write_calls) == 1
@@ -746,7 +746,7 @@ class TestCBOType:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
         dut.sim_tick()
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         dut.sim_tick()
         assert (
@@ -781,7 +781,7 @@ class TestCBOType:
             )
 
         dut.dcache_store_pa_req.method = capture_write
-        dut.commit_stores(tid=0, youngest_seqnum=1)
+        dut.commit_stores(tid=0, youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()  # commit → canWB=True
         dut.sim_tick()  # up_once_writeback_stores → dcache_store_pa_req
         assert len(write_calls) == 1
@@ -832,7 +832,7 @@ class TestFenceOrdering:
         dut.set_phys_addr(idx=1, phys_addr=0x2000)
         dut.sim_tick()
         dut.sim_tick()
-        dut.commit_stores(youngest_seqnum=2)
+        dut.commit_stores(youngest_seqnum=2, retire_pos=2)
         dut.sim_tick()
         dut.sim_tick()  # first fires (storeInFlight), second blocked by TSO
         assert dut.state_storesToWB[0] > 0  # second pending
@@ -850,7 +850,7 @@ class TestFenceOrdering:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
         dut.sim_tick()
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         dut.sim_tick()  # store fires, storeInFlight=True
         assert dut.state_storesToWB[0] > 0  # in flight still counts
@@ -880,7 +880,7 @@ class TestFenceOrdering:
         dut.set_phys_addr(idx=1, phys_addr=0x2000)
         dut.sim_tick()
         dut.sim_tick()
-        dut.commit_stores(youngest_seqnum=2)
+        dut.commit_stores(youngest_seqnum=2, retire_pos=2)
         dut.sim_tick()
         dut.sim_tick()  # A fires (storeInFlight=True)
         # B must be blocked: TSO (storeInFlight) AND SQ-head (head=0, B at 1).
@@ -925,7 +925,7 @@ class TestFenceOrdering:
         dut.set_phys_addr(idx=1, phys_addr=0x2000)
         dut.sim_tick()
         dut.sim_tick()
-        dut.commit_stores(youngest_seqnum=2)
+        dut.commit_stores(youngest_seqnum=2, retire_pos=2)
         dut.sim_tick()
         dut.sim_tick()  # A fires
         dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
@@ -986,7 +986,7 @@ class TestFenceOrdering:
         dut.state_sq[1]["data_valid"] = True
         # Revision 6 (2026-08-29, rv64ua lrsc): an SC's canWB is RELEASE-ONLY
         # — commit_stores does NOT set it (it still sets A's, a normal store).
-        dut.commit_stores(youngest_seqnum=2)
+        dut.commit_stores(youngest_seqnum=2, retire_pos=2)
         # Release B explicitly (the round-6 authorized path): clears non_spec,
         # sets B's canWB, and transitions B to fsm='executed' (6a-1).
         # P2: the release targets the entry's rob_idx.
@@ -1038,7 +1038,7 @@ class TestFenceOrdering:
         dut.set_phys_addr(idx=1, phys_addr=0x2000)
         dut.sim_tick()
         dut.sim_tick()
-        dut.commit_stores(youngest_seqnum=2)
+        dut.commit_stores(youngest_seqnum=2, retire_pos=2)
         dut.sim_tick()
         dut.sim_tick()  # A fires
         # Set up capture BEFORE store_complete triggers batch-pop
@@ -1100,7 +1100,7 @@ class TestADR0019Ports:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
         dut.sim_tick()
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         dut.sim_tick()  # store fires
         assert len(fired) >= 1
@@ -1338,7 +1338,7 @@ class TestStoreCompleteNotify:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
         dut.sim_tick()
-        dut.commit_stores(youngest_seqnum=99)
+        dut.commit_stores(youngest_seqnum=99, retire_pos=99)
         dut.sim_tick()
         dut.sim_tick()  # store fires, storeInFlight=True
         # Mark completed so batch-pop can proceed
@@ -1571,7 +1571,7 @@ class TestBitFieldTagScheme:
             captured.append(req)
 
         dut.dcache_store_pa_req.method = capture_write
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         dut.sim_tick()  # autonomous writeback fires
         assert len(captured) == 1
@@ -1593,7 +1593,7 @@ class TestBitFieldTagScheme:
             captured.append(req)
 
         dut.dcache_store_pa_req.method = capture_write
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         dut.sim_tick()
         assert captured[0].idx == 0
@@ -1618,7 +1618,7 @@ class TestBitFieldTagScheme:
         # The autonomous writeback engine is serialized by storeInFlight;
         # the first store fires immediately when canWB is set.  Capture
         # only the second store by installing the mock after one tick.
-        dut.commit_stores(youngest_seqnum=2)
+        dut.commit_stores(youngest_seqnum=2, retire_pos=2)
         dut.sim_tick()
         dut.sim_tick()  # first store fires (idx=0)
         captured = []
@@ -1658,7 +1658,7 @@ class TestStoreCompleteSignature:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
         dut.sim_tick()
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         dut.sim_tick()  # writeback fires
         # Must not raise
@@ -1676,7 +1676,7 @@ class TestStoreCompleteSignature:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
         dut.sim_tick()
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         dut.sim_tick()  # writeback fires (storeInFlight=True)
         assert dut.state_storeInFlight[0] is True  # writeback fired
@@ -1696,7 +1696,7 @@ class TestStoreCompleteSignature:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
         dut.sim_tick()
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         dut.sim_tick()  # writeback fires
         assert dut.state_sq[0]["completed"] is False  # not yet
@@ -1716,7 +1716,7 @@ class TestStoreCompleteSignature:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
         dut.sim_tick()
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         dut.sim_tick()  # writeback fires
         # Clear any stale pending flags from prior cycles
@@ -1849,7 +1849,7 @@ class TestSplitStoreWriteback:
             )
 
         dut.dcache_store_pa_req.method = capture_write
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         dut.sim_tick()  # writeback fires
         assert (
@@ -1871,7 +1871,7 @@ class TestSplitStoreWriteback:
         fragment acks arrive via store_complete (ADR 0023)."""
         dut = make_sq_store()
         self._setup_split_store(dut)
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         dut.sim_tick()  # writeback fires (2 reqs sent)
         # completed must NOT be set at send time (ADR 0023)
@@ -1892,7 +1892,7 @@ class TestSplitStoreWriteback:
         in flight — both fragments count as one logical store)."""
         dut = make_sq_store()
         self._setup_split_store(dut)
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         dut.sim_tick()  # writeback fires
         assert (
@@ -1904,7 +1904,7 @@ class TestSplitStoreWriteback:
         writeback engine doesn't re-fire it)."""
         dut = make_sq_store()
         self._setup_split_store(dut)
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         dut.sim_tick()  # writeback fires
         assert (
@@ -2197,7 +2197,7 @@ class TestM4PrefetchZeroSizeSkip:
             )
 
         dut.dcache_store_pa_req.method = capture_write
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()  # @update_ff: sets canWB
         dut.sim_tick()  # @update_once: writeback_stores skips (prefetch)
         # WBIt is committed next tick; tick once more to observe state
@@ -2233,7 +2233,7 @@ class TestM4PrefetchZeroSizeSkip:
             )
 
         dut.dcache_store_pa_req.method = capture_write
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()  # @update_ff: sets canWB
         dut.sim_tick()  # @update_once: writeback_stores skips (zero-size)
         dut.sim_tick()  # commit next_storeWBIt
@@ -2272,7 +2272,7 @@ class TestM4PrefetchZeroSizeSkip:
             )
 
         dut.dcache_store_pa_req.method = capture_write
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()  # @update_ff: sets canWB
         dut.sim_tick()  # @update_once: writeback_stores fires (normal)
         assert (
@@ -2291,7 +2291,7 @@ class TestM4PrefetchZeroSizeSkip:
         dut.sim_tick()
         dut.state_sq[0]["is_data_prefetch"] = True
         dut.dcache_store_pa_req.method = lambda *a, **k: None
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         dut.sim_tick()
         dut.sim_tick()
@@ -2342,7 +2342,7 @@ class TestM5StoreBackpressure:
         dut.dcache_store_pa_req.method = capture_write
         # Simulate D-Cache backpressure
         dut.dcache_store_pa_req.rdy = lambda: False
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()  # @update_ff: sets canWB; @update_once: rdy=False, block
         dut.sim_tick()  # observe committed state
         assert (
@@ -2382,7 +2382,7 @@ class TestM5StoreBackpressure:
         dut.dcache_store_pa_req.method = capture_write
         # Block first
         dut.dcache_store_pa_req.rdy = lambda: False
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         dut.sim_tick()  # blocked
         assert dut.state_isStoreBlocked[0] is True
@@ -2429,7 +2429,7 @@ class TestM5StoreBackpressure:
         dut.dcache_store_pa_req.method = capture_write
         # Block for 2 ticks
         dut.dcache_store_pa_req.rdy = lambda: False
-        dut.commit_stores(youngest_seqnum=1)
+        dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()  # tick 1: blocked
         dut.sim_tick()  # tick 2: still blocked
         assert len(write_calls) == 0

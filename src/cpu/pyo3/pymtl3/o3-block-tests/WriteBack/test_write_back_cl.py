@@ -224,7 +224,7 @@ class TestInFlightCounter:
         """
         dut = make_write_back()
         dut.ro_inst_issued(tid=0)  # in-flight → prevents auto-clear
-        dut.ic_squash(tid=0, seqnum=100, max_seqnum=10000)
+        dut.ic_squash(tid=0, seqnum=100, max_seqnum=10000, boundary_pos=100, max_sn_pos=10000)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_squash_boundary[0] == 100
@@ -351,14 +351,14 @@ class TestSquashAtCompletion:
         # preventing auto-clear from clearing the boundary.
         dut.ro_inst_issued(tid=0)
         # Set squash boundary to 50
-        dut.ic_squash(tid=0, seqnum=50, max_seqnum=10000)
+        dut.ic_squash(tid=0, seqnum=50, max_seqnum=10000, boundary_pos=50, max_sn_pos=10000)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_squash_boundary[0] == 50
 
         # Complete instruction with seqnum=60 (> 50 → squashed)
         w = WBInfo(dest_phys_reg=[7, 0])
-        bundle = FUCompleteBundle(valid=True, seqnum=60, tid=0, dest_count=1, wbinfo=w)
+        bundle = FUCompleteBundle(valid=True, seqnum=60, tid=0, alloc_no=60, dest_count=1, wbinfo=w)
         bundle.result_data[0] = FUDestResult(valid=True, data=100)
         dut.fu_complete(bundle)
         dut.sim_tick()
@@ -605,7 +605,7 @@ class TestPendingWBQueue:
         # Push 3 completions (WritebackWidth=2)
         for sn in [10, 20, 30]:
             w = WBInfo(dest_phys_reg=[sn, 0])
-            b = FUCompleteBundle(valid=True, seqnum=sn, tid=0,
+            b = FUCompleteBundle(valid=True, seqnum=sn, tid=0, alloc_no=sn,
                                  dest_count=1, wbinfo=w)
             b.result_data[0] = FUDestResult(valid=True, data=sn)
             dut.fu_complete(b)
@@ -629,7 +629,7 @@ class TestPendingWBQueue:
         # Push 6 completions (3 cycles at WritebackWidth=2)
         for sn in range(1, 7):
             w = WBInfo(dest_phys_reg=[sn, 0])
-            b = FUCompleteBundle(valid=True, seqnum=sn, tid=0,
+            b = FUCompleteBundle(valid=True, seqnum=sn, tid=0, alloc_no=sn,
                                  dest_count=1, wbinfo=w)
             b.result_data[0] = FUDestResult(valid=True, data=sn)
             dut.fu_complete(b)
@@ -655,7 +655,7 @@ class TestPendingWBQueue:
         dut.ro_inst_issued(tid=0)
         dut.ro_inst_issued(tid=0)
         dut.ro_inst_issued(tid=0)
-        dut.ic_squash(tid=0, seqnum=15, max_seqnum=10000)
+        dut.ic_squash(tid=0, seqnum=15, max_seqnum=10000, boundary_pos=15, max_sn_pos=10000)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_squash_boundary[0] == 15
@@ -663,7 +663,7 @@ class TestPendingWBQueue:
         # Push 3 completions: seqnum 10 (ok), 20 (squashed), 30 (squashed)
         for sn in [10, 20, 30]:
             w = WBInfo(dest_phys_reg=[sn, 0])
-            b = FUCompleteBundle(valid=True, seqnum=sn, tid=0,
+            b = FUCompleteBundle(valid=True, seqnum=sn, tid=0, alloc_no=sn,
                                  dest_count=1, wbinfo=w)
             b.result_data[0] = FUDestResult(valid=True, data=sn)
             dut.fu_complete(b)
@@ -1079,13 +1079,13 @@ class TestSquashBoundaryAutoClear:
         # Issue instruction (counter → 1)
         dut.ro_inst_issued(tid=0)
         # Squash (boundary → 5)
-        dut.ic_squash(tid=0, seqnum=5, max_seqnum=10000)
+        dut.ic_squash(tid=0, seqnum=5, max_seqnum=10000, boundary_pos=5, max_sn_pos=10000)
         dut.sim_tick()  # commit issued + boundary
         assert dut.state_in_flight_count[0] == 1
         assert dut.state_squash_boundary[0] == 5
 
         # Complete the instruction (counter → 0, completion in buffer)
-        bundle = FUCompleteBundle(valid=True, seqnum=10, tid=0, dest_count=0)
+        bundle = FUCompleteBundle(valid=True, seqnum=10, tid=0, alloc_no=10, dest_count=0)
         dut.fu_complete(bundle)
         dut.sim_tick()  # process completion, decrement counter
         # Counter is now 0, but completion still in buffer (unprocessed→processed)
@@ -1108,12 +1108,12 @@ class TestSquashBoundaryAutoClear:
         # Issue 2 instructions (counter → 2)
         dut.ro_inst_issued(tid=0)
         dut.ro_inst_issued(tid=0)
-        dut.ic_squash(tid=0, seqnum=5, max_seqnum=10000)
+        dut.ic_squash(tid=0, seqnum=5, max_seqnum=10000, boundary_pos=5, max_sn_pos=10000)
         dut.sim_tick()
         assert dut.state_in_flight_count[0] == 2
 
         # Complete only 1 (counter → 1, still in-flight)
-        bundle = FUCompleteBundle(valid=True, seqnum=10, tid=0, dest_count=0)
+        bundle = FUCompleteBundle(valid=True, seqnum=10, tid=0, alloc_no=10, dest_count=0)
         dut.fu_complete(bundle)
         dut.sim_tick()
         dut.sim_tick()  # process + clear slot
@@ -1130,10 +1130,10 @@ class TestSquashBoundaryAutoClear:
         """
         dut = make_write_back()
         dut.ro_inst_issued(tid=0)
-        dut.ic_squash(tid=0, seqnum=5, max_seqnum=10000)
+        dut.ic_squash(tid=0, seqnum=5, max_seqnum=10000, boundary_pos=5, max_sn_pos=10000)
         dut.sim_tick()
         # Complete (counter → 0) but don't tick to process yet
-        bundle = FUCompleteBundle(valid=True, seqnum=10, tid=0, dest_count=0)
+        bundle = FUCompleteBundle(valid=True, seqnum=10, tid=0, alloc_no=10, dest_count=0)
         dut.fu_complete(bundle)
         dut.sim_tick()  # counter → 0, but completion still unprocessed in buffer
         assert dut.state_in_flight_count[0] == 0

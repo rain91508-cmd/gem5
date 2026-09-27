@@ -81,6 +81,9 @@ def _make_inst_dict(
     """
     d = {"seqnum": seqnum, "tid": tid, "op_class": op_class}
     d["ri_inst_rob_idx"] = seqnum if rob_idx is None else rob_idx
+    # P7: allocation position (the squash/age range key). Fixture
+    # convention: identity mapping — position ≡ the identity rob_idx.
+    d["ri_inst_alloc_no"] = d["ri_inst_rob_idx"]
     if phys_src:
         d["phys_src_reg"] = [r.to_dict() for r in phys_src]
     if phys_dest:
@@ -467,15 +470,19 @@ class TestIcSquashFanOut:
         captured = []
         original = dut.ic_squash_wb.method
 
-        def _spy(tid, seqnum, max_seqnum):
-            captured.append((tid, seqnum, max_seqnum))
-            original(tid, seqnum, max_seqnum)
+        # P7: the fan-out also carries the boundary position and the
+        # youngest pre-squash position (the seqnum max-scan was removed).
+        def _spy(tid, seqnum, max_seqnum, boundary_pos, max_sn_pos):
+            captured.append((tid, seqnum, max_seqnum, boundary_pos, max_sn_pos))
+            original(tid, seqnum, max_seqnum, boundary_pos, max_sn_pos)
 
         dut.ic_squash_wb.method = _spy
         drive_bc_iew_squash(dut, 0, 555)
         dut.sim_tick()
         assert captured[0][0] == 0
         assert captured[0][1] == 555
+        # Identity mapping: the boundary position mirrors the boundary seqnum.
+        assert captured[0][3] == 555
 
 
 # ---------------------------------------------------------------------------
@@ -1209,7 +1216,7 @@ class TestE2EStoreMemoryPath:
         # Commit the store: commit_stores sets canWB=True for entries with
         # seqnum <= youngest_seqnum (Spec §3.5).  This is the first stage
         # of the two-stage commit-writeback pipeline.
-        dut.commit_stores(tid=0, youngest_seqnum=1)
+        dut.commit_stores(tid=0, youngest_seqnum=1, retire_pos=1)
 
         # Tick for commit_stores → canWB=True → up_once_writeback_stores →
         # dcache_store_pa_req fires.
@@ -3702,7 +3709,7 @@ class TestE2EPureCommitLoadsPath:
         head_before = dut.lsq.lq_core.state_lq_head[0]
 
         # Call commit_loads (external interface)
-        dut.commit_loads(tid=0, youngest_seqnum=1)
+        dut.commit_loads(tid=0, youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
 
         # Verify LQ entry is freed
@@ -5535,7 +5542,7 @@ class TestE2EPureSCPath:
         )
 
         # Commit the SC store: commit_stores sets canWB=True
-        dut.commit_stores(tid=0, youngest_seqnum=2)
+        dut.commit_stores(tid=0, youngest_seqnum=2, retire_pos=2)
 
         # Tick for commit_stores → canWB=True → writeback → dcache_store_pa_req
         for _ in range(10):
@@ -6778,7 +6785,7 @@ class TestE2EPureSCFailurePath:
         )
 
         # Commit the SC store: commit_stores sets canWB=True
-        dut.commit_stores(tid=0, youngest_seqnum=2)
+        dut.commit_stores(tid=0, youngest_seqnum=2, retire_pos=2)
 
         # Tick for commit_stores → canWB=True → writeback_stores → SC fail
         for _ in range(10):
@@ -7328,7 +7335,7 @@ class TestE2EPureStrictlyOrderedLoadReplay:
         )
 
         # --- Step 5: commit_loads to advance head past load 1 ---
-        dut.commit_loads(tid=0, youngest_seqnum=1)
+        dut.commit_loads(tid=0, youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
 
         # Verify head advanced to 1 and load 1 freed

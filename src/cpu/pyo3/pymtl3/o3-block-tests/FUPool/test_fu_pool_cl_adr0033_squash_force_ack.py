@@ -44,12 +44,12 @@ class TestSquashForceEarlyCompleteADR0033:
         )
 
     def test_ic_squash_is_callable(self):
-        """ic_squash must be callable with (tid, seqnum) signature.
-
-        Signature mirrors IEW's ic_squash convention: (tid: int, seqnum: int).
+        """ic_squash must be callable with the (tid, seqnum, boundary_pos)
+        signature of IEW's ic_squash convention (P7 adds the boundary's
+        allocation position; the seqnum remains the diagnostic payload).
         """
         dut = make_fupool()
-        dut.ic_squash(0, 42)  # Should not raise
+        dut.ic_squash(0, 42, boundary_pos=42)  # Should not raise
 
     def test_squash_mid_flight_fires_force_early_complete(self):
         """Squash event for in-flight FU fires fu_early_complete immediately.
@@ -72,6 +72,8 @@ class TestSquashForceEarlyCompleteADR0033:
         dut.fu_early_complete.method = lambda *a, **k: fired_acks.append(a)
 
         # Issue a non-squashed IntAlu instruction with seqnum=42
+        # P7: the in-flight squash check compares allocation positions; the
+        # fixture convention is the identity mapping (alloc_no ≡ seqnum).
         resp = dut.getUnit_int(P.OpClass_IntAlu)
         req = FUOperandReq(
             valid=True,
@@ -79,6 +81,7 @@ class TestSquashForceEarlyCompleteADR0033:
             operands_data=[100, 200, 0, 0],
             op_class=P.OpClass_IntAlu,
             seqnum=42,
+            alloc_no=42,
             dest_count=1,
             fu_idx=resp.fu_idx,
             squashed=False,
@@ -99,7 +102,9 @@ class TestSquashForceEarlyCompleteADR0033:
         fired_acks.clear()
 
         # Drive squash event for (tid=0, seqnum=42).
-        dut.ic_squash(0, 42)
+        # P7: the boundary's allocation position selects the squashed
+        # in-flight bundle (force-match is alloc_no == boundary_pos).
+        dut.ic_squash(0, 42, boundary_pos=42)
 
         # Tick to process squash (T=1 → T=2).
         dut.sim_tick()
