@@ -151,6 +151,12 @@ def drive_bc_iew_squash(dut, tid, seqnum):
     Replaces the prior dut.bc_iew_squash(tid, seqnum) call. Builds a
     BackwardCtrlBus with bc_iew_squash[tid]=True and
     bc_rename_squash_seqnum[tid]=seqnum, then fires backward_ctrl_in.
+
+    P7: the downstream range checks are keyed on the boundary's ALLOCATION
+    POSITION, so the bus also carries the raw (instruction slot, prev) form
+    and the computed position.  Fixture convention: identity mapping
+    (position ≡ seqnum) — the boundary instruction's own slot is the
+    boundary seqnum with prev=False, hence bc_rename_squash_pos == seqnum.
     """
     from o3.interfaces.backward_ctrl_ifc import BackwardCtrlBus
 
@@ -160,6 +166,12 @@ def drive_bc_iew_squash(dut, tid, seqnum):
     bus.bc_iew_squash[tid] = True
     bus.bc_rename_squash_seqnum = [0] * nt
     bus.bc_rename_squash_seqnum[tid] = seqnum
+    # P7 position payload (identity mapping: pos ≡ seqnum).
+    bus.bc_rename_squash_instr_rob_idx = [-1] * nt
+    bus.bc_rename_squash_instr_rob_idx[tid] = seqnum
+    bus.bc_rename_squash_boundary_prev = [False] * nt
+    bus.bc_rename_squash_pos = [-1] * nt
+    bus.bc_rename_squash_pos[tid] = seqnum
     dut.backward_ctrl_in(bus)
 
 
@@ -193,16 +205,30 @@ def mock_sre_squash(dut, tid, boundary):
     observe a squash, and entries with ``seqnum > boundary`` issue with
     ``squashed=False``.
 
-    This helper installs a ``rob_sre_query.method`` that returns the SRE
-    list-of-list structure expected by ``up_distribute_sre_shadow``:
+    This helper installs a ``rob_sre_query.method`` that returns the
+    per-thread position meta structure expected by
+    ``up_distribute_sre_shadow`` (P7: the query now returns
+    ``{sres, alloc_count, tail_ptr, max_entries}`` per thread so clusters
+    can derive an entry's allocation position locally):
 
-        shadow_all[tid] = [ { "state": 2, "boundary": boundary } ]
+        shadow_all[tid] = {
+            "sres": [ { "state": 2, "boundary": boundary,
+                        "boundary_pos": boundary } ],
+            "alloc_count": 2048, "tail_ptr": 2048, "max_entries": 4096,
+        }
 
     ``state == 2`` is the SQUASHING state (see ``int_iq_cl.py``
     ``up_process``).  One SRE per thread is sufficient because the test
     harness dispatches with the default ``sre_id=0`` (``dispatch_cl.py``
     reads ``ri_inst_sre_id`` defaulting to 0).  Threads other than
     ``tid`` get ``state=0`` (IDLE) so they are not squashed.
+
+    The identity mapping (position ≡ seqnum) is realized by
+    alloc_count == tail_ptr == 2048 with max_entries=4096: for an entry
+    at slot r (the harness stamps ri_inst_rob_idx = ri_inst_alloc_no =
+    seqnum), the derived position is 2048 − ((2048 − r) mod 4096) == r
+    for every r in [0, 2048] — the tests use small seqnums, well inside
+    the half-modulus window.
 
     Call this BEFORE the squash tick so the shadow is distributed in the
     same cycle as ``drive_bc_iew_squash``.
@@ -211,7 +237,20 @@ def mock_sre_squash(dut, tid, boundary):
     shadow_all = []
     for t in range(nt):
         if t == tid:
-            shadow_all.append([{"state": 2, "boundary": boundary}])
+            shadow_all.append(
+                {
+                    "sres": [
+                        {
+                            "state": 2,
+                            "boundary": boundary,
+                            "boundary_pos": boundary,
+                        }
+                    ],
+                    "alloc_count": 2048,
+                    "tail_ptr": 2048,
+                    "max_entries": 4096,
+                }
+            )
         else:
             shadow_all.append([{"state": 0, "boundary": 0}])
     dut.rob_sre_query.method = lambda: shadow_all

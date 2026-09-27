@@ -187,6 +187,25 @@ class MemIQCL(Component):
         s.pending_sre_shadow = [None] * s.cfg_max_threads
         s.state_sre_shadow = [None] * s.cfg_max_threads
 
+        def _sre_wrong_path(entry, sre):
+            """P7: issue-time squash check — position-domain image of
+            `state==2 ∧ inst.seqnum > sre.boundary`.  The seqnum fallback
+            was REMOVED by directive (fixtures must carry position meta).
+            Mirrors int_iq_cl.py."""
+            if sre.get("state", 0) != 2:
+                return False
+            _me = sre.get("max_entries", 0)
+            if _me <= 0 or "boundary_pos" not in sre:
+                raise RuntimeError(
+                    "P7: SRE shadow lacks position meta "
+                    f"(max_entries={_me}, keys={sorted(sre)}) — the "
+                    "seqnum fallback was removed by directive"
+                )
+            _an = sre.get("alloc_count", 0) - (
+                (sre.get("tail_ptr", 0) - entry.get("rob_idx", 0)) % _me
+            )
+            return _an > sre.get("boundary_pos", 0)
+
         # -------------------------------------------------------------------
         # Layer 1 pending: dispatch insert, squash delta
         # (set by CalleeIfcCL methods, consumed by @update_ff)
@@ -265,7 +284,8 @@ class MemIQCL(Component):
         # R32: Local helper wrapping external constructor.
         # cl_check: const_func
         def _make_iq_issue_req(
-            inst, fu_idx, squashed, uop_type, lq_idx, sq_idx, rob_idx=0
+            inst, fu_idx, squashed, uop_type, lq_idx, sq_idx,
+            rob_idx=0, alloc_no=0,
         ):
             return IQIssueReq(
                 inst=inst,
@@ -275,6 +295,7 @@ class MemIQCL(Component):
                 lq_idx=lq_idx,
                 sq_idx=sq_idx,
                 rob_idx=rob_idx,
+                alloc_no=alloc_no,
             )
 
         # -------------------------------------------------------------------
@@ -301,6 +322,10 @@ class MemIQCL(Component):
             # P1: store the ROB slot index at install.
             entry["rob_idx"] = (
                 getattr(req.inst, "rob_idx", 0) if req.inst else 0
+            )
+            # P7: store the alloc position at install (range-check key).
+            entry["alloc_no"] = (
+                getattr(req.inst, "alloc_no", 0) if req.inst else 0
             )
             entry["lq_idx"] = req.lq_idx
             entry["sq_idx"] = req.sq_idx
@@ -929,11 +954,7 @@ class MemIQCL(Component):
                             _sre_shadow
                         ):
                             _sre = _sre_shadow[entry["sre_id"]]
-                            if (
-                                _sre["state"] == 2
-                                and entry["inst"]
-                                and entry["inst"].seqnum > _sre["boundary"]
-                            ):
+                            if _sre_wrong_path(entry, _sre):
                                 entry_sq = True
                                 s.pending_was_squashed += [i]
                     # Skip non-spec entries ONLY if NOT squashed.
@@ -995,13 +1016,9 @@ class MemIQCL(Component):
                     if _sre_shadow is not None and entry["sre_id"] < len(
                         _sre_shadow
                     ):
-                        _sre = _sre_shadow[entry["sre_id"]]
-                        if (
-                            _sre["state"] == 2
-                            and entry["inst"]
-                            and entry["inst"].seqnum > _sre["boundary"]
-                        ):
-                            squashed = True
+                            _sre = _sre_shadow[entry["sre_id"]]
+                            if _sre_wrong_path(entry, _sre):
+                                squashed = True
                 # Map uop_type string to MemUopType enum
                 uop_str = entry.get("uop_type")
                 uop = MemUopType.NONE
@@ -1025,6 +1042,7 @@ class MemIQCL(Component):
                         lq_idx=entry.get("lq_idx", -1),
                         sq_idx=entry.get("sq_idx", -1),
                         rob_idx=entry.get("rob_idx", 0),
+                        alloc_no=entry.get("alloc_no", 0),
                     )
                 )
                 # Buffer issue op for @update_ff section 1.

@@ -738,23 +738,23 @@ class TestCommitLoads:
         assert hasattr(dut, "commit_loads")
 
     def test_commit_loads_pops_head_entries_with_seqnum_le_threshold(self):
-        """commit_loads(tid=0, youngest_seqnum=2) must free LQ head entries
+        """commit_loads(tid=0, youngest_seqnum=2, retire_pos=2) must free LQ head entries
         with seqnum <= 2. Insert 3 loads (seq=1,2,3), commit up to seq=2,
         verify count=1 and head entries 0,1 are invalid."""
         dut = make_lq_core()
         # Insert 3 loads: seqnum=1, 2, 3
-        dut.insert(0, seqnum=1, size=4, sq_head=0, tid=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, tid=0, alloc_no=1)
         dut.sim_tick()
         dut.sim_tick()  # insert processed
-        dut.insert(1, seqnum=2, size=4, sq_head=0, tid=0)
+        dut.insert(1, seqnum=2, size=4, sq_head=0, tid=0, alloc_no=2)
         dut.sim_tick()
         dut.sim_tick()
-        dut.insert(2, seqnum=3, size=4, sq_head=0, tid=0)
+        dut.insert(2, seqnum=3, size=4, sq_head=0, tid=0, alloc_no=3)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_lq_count[0] == 3
         # Commit loads up to seqnum=2
-        dut.commit_loads(tid=0, youngest_seqnum=2)
+        dut.commit_loads(tid=0, youngest_seqnum=2, retire_pos=2)
         dut.sim_tick()
         # Entries 0 (seq=1) and 1 (seq=2) should be freed
         assert dut.state_lq[0]["valid"] is False
@@ -766,14 +766,14 @@ class TestCommitLoads:
     def test_commit_loads_advances_head(self):
         """commit_loads must advance state_lq_head past committed entries."""
         dut = make_lq_core()
-        dut.insert(0, seqnum=1, size=4, sq_head=0, tid=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, tid=0, alloc_no=1)
         dut.sim_tick()
         dut.sim_tick()
-        dut.insert(1, seqnum=2, size=4, sq_head=0, tid=0)
+        dut.insert(1, seqnum=2, size=4, sq_head=0, tid=0, alloc_no=2)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_lq_head[0] == 0
-        dut.commit_loads(tid=0, youngest_seqnum=1)
+        dut.commit_loads(tid=0, youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         # Head should advance past seqnum=1 (index 0)
         assert dut.state_lq_head[0] == 1
@@ -782,11 +782,11 @@ class TestCommitLoads:
         """commit_loads with youngest_seqnum=0 when head has seqnum=1
         should not pop anything (1 > 0)."""
         dut = make_lq_core()
-        dut.insert(0, seqnum=1, size=4, sq_head=0, tid=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, tid=0, alloc_no=1)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_lq_count[0] == 1
-        dut.commit_loads(tid=0, youngest_seqnum=0)
+        dut.commit_loads(tid=0, youngest_seqnum=0, retire_pos=0)
         dut.sim_tick()
         assert dut.state_lq_count[0] == 1
         assert dut.state_lq[0]["valid"] is True
@@ -794,31 +794,31 @@ class TestCommitLoads:
     def test_commit_loads_all_entries(self):
         """commit_loads with youngest_seqnum >= all seqnums empties LQ."""
         dut = make_lq_core()
-        dut.insert(0, seqnum=1, size=4, sq_head=0, tid=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, tid=0, alloc_no=1)
         dut.sim_tick()
         dut.sim_tick()
-        dut.insert(1, seqnum=2, size=4, sq_head=0, tid=0)
+        dut.insert(1, seqnum=2, size=4, sq_head=0, tid=0, alloc_no=2)
         dut.sim_tick()
         dut.sim_tick()
-        dut.commit_loads(tid=0, youngest_seqnum=5)
+        dut.commit_loads(tid=0, youngest_seqnum=5, retire_pos=5)
         dut.sim_tick()
         assert dut.state_lq_count[0] == 0
 
     def test_commit_loads_per_thread(self):
         """commit_loads(tid=0, ...) must not affect tid=1's entries."""
         dut = make_lq_core(cfg_max_threads=2)
-        dut.insert(0, seqnum=1, size=4, sq_head=0, tid=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, tid=0, alloc_no=1)
         dut.sim_tick()
         dut.sim_tick()
         dut.insert(
-            1 * dut.cfg_lq_per_thread + 0, seqnum=10, size=4, sq_head=0, tid=1
+            1 * dut.cfg_lq_per_thread + 0, seqnum=10, size=4, sq_head=0, tid=1, alloc_no=10
         )
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_lq_count[0] == 1
         assert dut.state_lq_count[1] == 1
         # Commit only tid=0
-        dut.commit_loads(tid=0, youngest_seqnum=5)
+        dut.commit_loads(tid=0, youngest_seqnum=5, retire_pos=5)
         dut.sim_tick()
         assert dut.state_lq_count[0] == 0
         # tid=1 untouched

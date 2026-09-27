@@ -139,6 +139,17 @@ class MockROB(Component):
             # Build a ROBReadHeadResp from the legacy ROBToCommitResp fields
             from o3.interfaces.commit_rob_ifc import ROBReadHeadResp
 
+            # P7/P8: the window exports are per-thread and Commit copies
+            # them into its own per-thread arrays (taking the response's
+            # length), so pad them to the configured thread count — the
+            # interface defaults are sized P.MaxThreads (=1), which is
+            # shorter than a multi-thread fixture's cfg_max_threads.
+            def _pad(seq, fill):
+                lst = list(seq)
+                while len(lst) < s._max_threads:
+                    lst.append(fill)
+                return lst
+
             return ROBReadHeadResp(
                 head_inst=resp_val.rob_head_inst,
                 head_valid=resp_val.rob_head_valid,
@@ -151,6 +162,21 @@ class MockROB(Component):
                 is_empty_per_thread=list(resp_val.rob_is_empty_per_thread),
                 entries_changed=list(resp_val.rob_entries_changed),
                 youngest_seqnum=list(resp_val.rob_youngest_seqnum),
+                # P8 window state (alloc pointer + window generation).
+                alloc_ptr_per_thread=_pad(
+                    resp_val.rob_alloc_ptr_per_thread, 0
+                ),
+                gen_per_thread=_pad(resp_val.rob_gen_per_thread, 0),
+                # P7 position-domain window state.
+                alloc_count_per_thread=_pad(
+                    resp_val.rob_alloc_count_per_thread, 0
+                ),
+                max_entries_per_thread=_pad(
+                    resp_val.rob_max_entries_per_thread, 0
+                ),
+                last_retired_alloc_no_per_thread=_pad(
+                    resp_val.rob_last_retired_alloc_no_per_thread, -1
+                ),
                 can_commit=resp_val.rob_can_commit,
                 free_entries=resp_val.rob_free_entries,
                 find_inst=resp_val.rob_find_inst,
@@ -560,6 +586,18 @@ def make_rob_resp(
         resp.rob_is_empty_per_thread = [False] * max_threads
         resp.rob_entries_changed = [False] * max_threads
         resp.rob_youngest_seqnum = [0] * max_threads
+        # P7/P8: the ROB window exports Commit consumes (and, at Section 7,
+        # copies into its own per-thread arrays — the copy takes the
+        # response's list length, so the fixture must size them for the
+        # configured thread count, exactly like the legacy per-thread
+        # lists above).  Defaults mean "no window state": alloc_ptr/gen 0,
+        # max_entries 0 (position derivation disabled → last-retired
+        # fallback), last_retired -1.
+        resp.rob_alloc_ptr_per_thread = [0] * max_threads
+        resp.rob_gen_per_thread = [0] * max_threads
+        resp.rob_alloc_count_per_thread = [0] * max_threads
+        resp.rob_max_entries_per_thread = [0] * max_threads
+        resp.rob_last_retired_alloc_no_per_thread = [-1] * max_threads
     resp.rob_head_valid = head_valid
     resp.rob_head_ready = head_ready
     if head_inst is not None:

@@ -337,15 +337,30 @@ def rob_retire(rob, tid=0, count=1):
     return rob.rob_retire(ROBRetireReq(tid=tid, count=count))
 
 
-def rob_squash(rob, tid=0, seqnum=0, bc_thread_exiting=False):
-    """Squash ROB via rob_squash CalleeIfcCL."""
+def rob_squash(rob, tid=0, seqnum=0, bc_thread_exiting=False, rob_idx=None):
+    """Squash ROB via rob_squash CalleeIfcCL.
+
+    P7: the FUNCTIONAL squash boundary is the boundary instruction's
+    ALLOCATION POSITION, carried as the raw (instruction slot, prev) pair
+    (``rob_squash_rob_idx`` / ``rob_squash_boundary_prev``); the seqnum is
+    diagnostic payload.  This fixture family inserts the instruction with
+    seqnum S at live slot S-1 (no wrap/retirement), so the identity mapping
+    "boundary position ≡ boundary seqnum" is realized by the boundary's own
+    slot: ``rob_idx = seqnum - 1`` with ``prev=False``.  ``seqnum=0``
+    (squash-all) keeps the -1 sentinel → empty-ROB/last-retired fallback,
+    which puts every live entry in the squash range.
+    """
     from o3.interfaces.commit_rob_ifc import ROBSquashReq
 
+    if rob_idx is None:
+        rob_idx = seqnum - 1 if seqnum > 0 else -1
     return rob.rob_squash(
         ROBSquashReq(
             tid=tid,
             seqnum=seqnum,
             bc_thread_exiting=bc_thread_exiting,
+            rob_squash_rob_idx=rob_idx,
+            rob_squash_boundary_prev=False,
         )
     )
 
@@ -359,31 +374,57 @@ def rob_clear_can_commit(rob, tid=0, seqnum=0):
     )
 
 
-def rob_ckpt_save(rob, tid=0, seqnum=0, rob_idx=0):
+def rob_ckpt_save(rob, tid=0, seqnum=0, rob_idx=0, alloc_no=None, ckpt_id=0):
     """Issue checkpoint save via rob_ckpt_save CalleeIfcCL (ADR 0005, §1.5).
 
     On save, the ROB records ``ckpt_seqnum[tid] = seqnum`` and
     ``ckpt_slot_index[tid] = rob_idx`` (P8, plan-set 2026-09-25: the
     trigger's assigned ROB slot, supplied by Rename from the insert
-    response).
+    response).  P7 adds the trigger's allocation position ``alloc_no``
+    (stored per ``ckpt_id`` for the mispredict restore readback); the
+    fixture default is the identity mapping ``alloc_no = rob_idx`` (the
+    trigger's live slot is its position in this suite).
     """
     from o3.interfaces.commit_rob_ifc import ROBCkptSaveReq
 
+    if alloc_no is None:
+        alloc_no = rob_idx
     return rob.rob_ckpt_save(
-        ROBCkptSaveReq(tid=tid, seqnum=seqnum, rob_idx=rob_idx)
+        ROBCkptSaveReq(
+            tid=tid,
+            seqnum=seqnum,
+            rob_idx=rob_idx,
+            alloc_no=alloc_no,
+            ckpt_id=ckpt_id,
+        )
     )
 
 
-def rob_ckpt_restore(rob, tid=0, seqnum=0):
+def rob_ckpt_restore(rob, tid=0, seqnum=0, rob_idx=-1, rob_idx_prev=False,
+                     restore_ckpt_id=-1):
     """Issue checkpoint restore via rob_ckpt_restore CalleeIfcCL (ADR 0005, §1.5).
 
     On restore, the ROB records ``ckpt_seqnum[tid] = seqnum`` and
-    recomputes ``ckpt_slot_index[tid]`` by scanning from head for the
-    first entry with ``seqnum > seqnum`` (oldest surviving entry).
+    recomputes ``ckpt_slot_index[tid]`` as the first live entry YOUNGER
+    than the restore boundary in ALLOCATION-POSITION order (P7; the
+    retired seqnum scan survives as the diagnostic mirror).
+
+    The functional bound is either the selected checkpoint slot's stored
+    trigger position (``restore_ckpt_id >= 0``, the mispredict path) or
+    the ``(rob_idx, rob_idx_prev)`` boundary pair (the trap path);
+    ``rob_idx=-1`` falls back to the last-retired position.
     """
     from o3.interfaces.commit_rob_ifc import ROBCkptRestoreReq
 
-    return rob.rob_ckpt_restore(ROBCkptRestoreReq(tid=tid, seqnum=seqnum))
+    return rob.rob_ckpt_restore(
+        ROBCkptRestoreReq(
+            tid=tid,
+            seqnum=seqnum,
+            rob_idx=rob_idx,
+            rob_idx_prev=rob_idx_prev,
+            restore_ckpt_id=restore_ckpt_id,
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -450,27 +491,42 @@ def make_wb_update(
 
 
 def make_walk_req(
-    req=False, thread=0, start_seqnum=0, cmt_fip_full=False, ckpt_seqnum=0
+    req=False, thread=0, start_seqnum=0, cmt_fip_full=False, ckpt_seqnum=0,
+    start_rob_idx=None,
 ):
     """Create a RenameROBSquashWalkReq.
 
     Args:
         req: True to start a new walk, False to continue
         thread: thread ID
-        start_seqnum: squash point seqnum (SQ; walk stops at <= this)
+        start_seqnum: squash point seqnum (SQ; diagnostic payload since P7)
         cmt_fip_full: Commit FIP FIFO full back-pressure (ADR 0002).
             When True on a continuation, Phase 3 (free collection) holds
             stable. Phase 2 (forward replay) is NOT FIP-limited.
-        ckpt_seqnum: ADR 0005 checkpoint seqNum bounding Phase 2's lower
-            end. Phase 2 walks ``ckpt_seqnum < seqnum <= SQ``.
+        ckpt_seqnum: ADR 0005 checkpoint seqNum.  P7: the walk no longer
+            honours it — Phase 2 (replay) starts unconditionally at the
+            OLDEST LIVE entry (canonical replay-all-from-oldest-live) and
+            runs to ``alloc_no > boundary_pos``.  Kept as inert diagnostic
+            plumbing so the fixture signature stays explicit.
+        start_rob_idx: the boundary instruction's UNOFFSET ROB slot (P7 —
+            the walk's FUNCTIONAL bound derives ``boundary_pos`` from it).
+            Defaults to ``start_seqnum - 1`` (this fixture family places
+            the instruction with seqnum S at live slot S-1), i.e. the
+            identity mapping "boundary position ≡ boundary seqnum";
+            ``start_seqnum=0`` (squash-all) keeps the -1 sentinel →
+            last-retired fallback.
     """
     from o3.interfaces.rename_rob_ifc import RenameROBSquashWalkReq
 
+    if start_rob_idx is None:
+        start_rob_idx = start_seqnum - 1 if start_seqnum > 0 else -1
     return RenameROBSquashWalkReq(
         rob_squash_walk_req=req,
         rob_squash_walk_thread=thread,
         rob_squash_walk_start_seqnum=start_seqnum,
         rob_squash_walk_ckpt_seqnum=ckpt_seqnum,
+        rob_squash_walk_start_rob_idx=start_rob_idx,
+        rob_squash_walk_boundary_prev=False,
         cmt_fip_full=cmt_fip_full,
     )
 

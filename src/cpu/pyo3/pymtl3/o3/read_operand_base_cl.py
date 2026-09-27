@@ -143,6 +143,8 @@ class ReadOperandBaseCL(Component):
                 seqnum=inst.seqnum if inst else 0,
                 tid=inst.tid if inst else 0,
                 rob_idx=rob_idx,
+                # P7: alloc position (dispatch-stamped inst attribute).
+                alloc_no=getattr(inst, "alloc_no", 0),
                 dest_count=inst.numDestRegs if inst else 0,
                 wbinfo=wbinfo,
                 fault_detect=(fault is not None),
@@ -207,20 +209,24 @@ class ReadOperandBaseCL(Component):
         # At ic_squash time, ALL in-flight instructions with seqnum >
         # boundary are pre-squash (post-squash entries haven't been
         # fetched/dispatched yet), so no max_seqnum upper bound is needed.
-        def _ic_squash_method(tid, seqnum):
+        def _ic_squash_method(tid, seqnum, boundary_pos=None):
+            # P7: the seqnum mark was REMOVED by directive — a squash
+            # without the boundary position is a hard error.
+            if boundary_pos is None:
+                raise RuntimeError(
+                    "P7: ReadOperand ic_squash without a boundary position "
+                    "— the seqnum fallback was removed by directive"
+                )
             # R23: scan the two fixed fromiq buffers (committed + pending) via
             # range(2) + index instead of `for buf in (tuple,)`.
             for i in range(2):
                 buf = s.state_fromiq if i == 0 else s.pending_fromiq
                 if buf is not None and buf.inst is not None:
                     inst = buf.inst
-                    if (
-                        hasattr(inst, "tid")
-                        and inst.tid == tid
-                        and hasattr(inst, "seqnum")
-                        and inst.seqnum > seqnum
-                    ):
-                        buf.squashed = True
+                    if hasattr(inst, "tid") and inst.tid == tid:
+                        # P7: position-domain mark.
+                        if getattr(inst, "alloc_no", -1) > boundary_pos:
+                            buf.squashed = True
 
         s.ic_squash = CalleeIfcCL(
             method=_ic_squash_method,
@@ -515,6 +521,10 @@ class ReadOperandBaseCL(Component):
             _rob_idx = getattr(
                 req, "rob_idx", getattr(inst, "rob_idx", 0) if inst else 0
             )
+            # P7: alloc position (mirrors _rob_idx's fallback chain).
+            _alloc_no = getattr(
+                req, "alloc_no", getattr(inst, "alloc_no", 0) if inst else 0
+            )
 
             # direct_complete: short-circuit for NoNeedFU / pre-exec fault /
             # predicate-false (bypasses FUPool compute).
@@ -595,6 +605,7 @@ class ReadOperandBaseCL(Component):
                     lq_idx=req.lq_idx,  # ADR 0030
                     sq_idx=req.sq_idx,  # ADR 0030
                     rob_idx=_rob_idx,  # P1: ROB slot identity
+                    alloc_no=_alloc_no,  # P7: alloc position
                     wbinfo=wbinfo,
                 )
                 s.fu_operand(fu_req)

@@ -21,8 +21,11 @@ def _make_rename_req(insts, thread_id=0):
 
 def _make_inst_dict(seqnum=42, tid=0, op_class='INT_ALU_RR',
                     phys_src=None, phys_dest=None, ready_idx=None,
-                    is_load=False, is_store=False):
+                    is_load=False, is_store=False, alloc_no=None):
     d = {"seqnum": seqnum, "tid": tid, "op_class": op_class}
+    # P7: rename stamps the instruction's allocation position (the squash
+    # range key).  Fixture convention: identity mapping position ≡ seqnum.
+    d["ri_inst_alloc_no"] = seqnum if alloc_no is None else alloc_no
     if phys_src:
         d["phys_src_reg"] = [r.to_dict() for r in phys_src]
     if phys_dest:
@@ -358,7 +361,7 @@ class TestSquash:
         # Squash: boundary=50 → discard seqnum 60.
         # FSM is BLOCKED. Squash filter applied to dispatch view in
         # up_process → only seq10 is dispatched (BLOCKED→RUNNING).
-        dut.ic_squash(tid=0, seqnum=50)
+        dut.ic_squash(tid=0, seqnum=50, boundary_pos=50)
         dut.sim_tick()
         # seq10 dispatched, seq60 squashed (not dispatched)
         assert len(iq_calls) == 1, "seq10 should be dispatched"
@@ -391,7 +394,7 @@ class TestFSMSquashTransitions:
         # rename_to_iew sets pending_rename_req; ic_squash sets pending_squashes.
         req = _make_rename_req([_make_inst_dict(seqnum=60, tid=0)])
         dut.rename_to_iew(req)
-        dut.ic_squash(tid=0, seqnum=50)
+        dut.ic_squash(tid=0, seqnum=50, boundary_pos=50)
         dut.sim_tick()
 
         # seqnum 60 > boundary 50 → squashed, should NOT be dispatched
@@ -408,7 +411,7 @@ class TestFSMSquashTransitions:
         # Buffer a squashed instruction and squash in same cycle
         req = _make_rename_req([_make_inst_dict(seqnum=60, tid=0)])
         dut.rename_to_iew(req)
-        dut.ic_squash(tid=0, seqnum=50)
+        dut.ic_squash(tid=0, seqnum=50, boundary_pos=50)
         dut.sim_tick()
 
         # FSM should still be RUNNING after squash processing
@@ -424,7 +427,7 @@ class TestFSMSquashTransitions:
         req1 = _make_rename_req([_make_inst_dict(seqnum=20, tid=1)], thread_id=1)
         dut.rename_to_iew(req1)
         # Squash thread 0 only
-        dut.ic_squash(tid=0, seqnum=100)
+        dut.ic_squash(tid=0, seqnum=100, boundary_pos=100)
         dut.sim_tick()
 
         # Thread 1 should have dispatched despite thread 0 being squashed
@@ -442,7 +445,7 @@ class TestFSMSquashTransitions:
         # Buffer + squash in same cycle
         req1 = _make_rename_req([_make_inst_dict(seqnum=60, tid=0)])
         dut.rename_to_iew(req1)
-        dut.ic_squash(tid=0, seqnum=50)
+        dut.ic_squash(tid=0, seqnum=50, boundary_pos=50)
         dut.sim_tick()
         # seqnum 60 squashed, not dispatched
 

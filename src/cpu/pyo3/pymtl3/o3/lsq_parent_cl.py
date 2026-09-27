@@ -411,6 +411,8 @@ class LSQParentCL(Component):
         # --- Squash/drain pending state ---
         s.pending_squash = False
         s.pending_squash_num = 0
+        # P7: boundary alloc position (None = fixture/legacy seqnum path)
+        s.pending_squash_pos = None
         s.pending_squash_tid = 0
         # 1-cycle pulse: set in up_process (@update_once), cleared in up_clear
         # (@update_ff).  Uses pending_* prefix — R_VAR pending-clear exception
@@ -475,6 +477,7 @@ class LSQParentCL(Component):
         s.pending_insert_load = False
         s.pending_insert_load_seqnum = 0
         s.pending_insert_load_rob_idx = 0  # P1
+        s.pending_insert_load_alloc_no = 0  # P7
         s.pending_insert_load_tid = 0
         s.pending_insert_load_pc = 0
         s.pending_insert_load_strictly_ordered = False
@@ -537,6 +540,7 @@ class LSQParentCL(Component):
         s.pending_insert_store = False
         s.pending_insert_store_seqnum = 0
         s.pending_insert_store_rob_idx = 0  # P1
+        s.pending_insert_store_alloc_no = 0  # P7
         s.pending_insert_store_tid = 0
         s.pending_insert_store_pc = 0
         s.pending_insert_store_is_atomic = False
@@ -757,6 +761,7 @@ class LSQParentCL(Component):
                 # AMO-pair analogy — the disable fires from this handle).
                 force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
                 rob_idx=0,  # P1: ROB slot index (identity key for WB/ROB)
+                alloc_no=0,  # P7: alloc position (range-check key)
             ):
                 lq_idx = tid * s.cfg_lq_per_thread + s.state_lq_alloc[tid]
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
@@ -794,6 +799,7 @@ class LSQParentCL(Component):
                 s.pending_insert_load_is_acquire = is_acquire  # rv64ua
                 s.pending_insert_load_sq_idx = sq_idx  # rv64ua
                 s.pending_insert_load_rob_idx = rob_idx  # P1
+                s.pending_insert_load_alloc_no = alloc_no  # P7
                 s.pending_insert_load_lq_idx = lq_idx
                 s.pending_insert_load_processed = False
                 return lq_idx
@@ -838,6 +844,7 @@ class LSQParentCL(Component):
                 amo_op="",  # rv64ua: AMO op (from mnemonic at dispatch)
                 force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
                 rob_idx=0,  # P1: ROB slot index (identity key for WB/ROB)
+                alloc_no=0,  # P7: alloc position (range-check key)
             ):
                 sq_idx = tid * s.cfg_sq_per_thread + s.state_sq_alloc[tid]
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
@@ -881,6 +888,7 @@ class LSQParentCL(Component):
                 s.pending_insert_store_is_barrier = barrier  # ADR 0041
                 s.pending_insert_store_force_virt = force_virt  # Hypervisor
                 s.pending_insert_store_rob_idx = rob_idx  # P1
+                s.pending_insert_store_alloc_no = alloc_no  # P7
                 s.pending_insert_store_sq_idx = sq_idx
                 s.pending_insert_store_processed = False
                 # rv64ua (D2): PLAIN atomics are SPECULATIVE — drop the blanket
@@ -944,9 +952,10 @@ class LSQParentCL(Component):
 
         # --- Layer 1: ic_squash CalleeIfcCL (Spec §1.3, §3.8) ---
         def _ic_squash_method():
-            def method(squashed_num, tid=0):
+            def method(squashed_num, tid=0, boundary_pos=None):
                 s.pending_squash = True
                 s.pending_squash_num = squashed_num
+                s.pending_squash_pos = boundary_pos
                 s.pending_squash_tid = tid
                 # C2: StoreSet squash — separate pending flag (see comment
                 # at pending_store_set_squash declaration above).
@@ -962,7 +971,9 @@ class LSQParentCL(Component):
                 # slots are cleared by LQCoreCL.up_once_force_ack_clear
                 # so the natural pop is silent (no redundant re-fire).
                 # P1 R30: called through the parent-level 1-level alias.
-                s.force_ack_squashed_speculation(tid, squashed_num)
+                s.force_ack_squashed_speculation(
+                    tid, squashed_num, boundary_pos
+                )
 
             return method
 
@@ -1307,6 +1318,7 @@ class LSQParentCL(Component):
                     s.pending_insert_load_lq_idx,
                     s.pending_insert_load_seqnum,
                     rob_idx=s.pending_insert_load_rob_idx,  # P1
+                    alloc_no=s.pending_insert_load_alloc_no,  # P7
                     tid=tid,
                     pc=s.pending_insert_load_pc,
                     strictly_ordered=s.pending_insert_load_strictly_ordered,
@@ -1361,6 +1373,7 @@ class LSQParentCL(Component):
                     s.pending_insert_store_sq_idx,
                     s.pending_insert_store_seqnum,
                     rob_idx=s.pending_insert_store_rob_idx,  # P1
+                    alloc_no=s.pending_insert_store_alloc_no,  # P7
                     tid=tid,
                     pc=s.pending_insert_store_pc,
                     is_atomic=s.pending_insert_store_is_atomic,
@@ -1972,6 +1985,15 @@ class LSQParentCL(Component):
         def up_squash_walk():
             if s.pending_squash:
                 squashed_num = s.pending_squash_num
+                squash_pos = s.pending_squash_pos
+                # P7: the seqnum fallback was REMOVED by directive — a
+                # squash walk without its boundary position is a hard error.
+                if squash_pos is None:
+                    raise RuntimeError(
+                        "P7: LSQ squash walk without a boundary position "
+                        "(pending_squash_pos is None) — the seqnum "
+                        "fallback was removed by directive"
+                    )
                 stid = s.pending_squash_tid
                 # LQ partition walk
                 lq_base = stid * s.cfg_lq_per_thread
@@ -1981,7 +2003,9 @@ class LSQParentCL(Component):
                     ) % s.cfg_lq_per_thread
                     idx = lq_base + local_idx
                     lq_entry = s.lq_core.state_lq[idx]
-                    if lq_entry["valid"] and lq_entry["seqnum"] > squashed_num:
+                    if lq_entry["valid"] and (
+                        lq_entry.get("alloc_no", -1) > squash_pos
+                    ):
                         # Q13 narrowed (round 4): fire only for IN-FLIGHT
                         # loads (lda_issued) that have NOT completed.
                         # G1a: read `completed` from the LIVE buffer
@@ -2015,7 +2039,7 @@ class LSQParentCL(Component):
                     sq_entry = s.sq_store.state_sq[idx]
                     if (
                         sq_entry["valid"]
-                        and sq_entry["seqnum"] > squashed_num
+                        and sq_entry.get("alloc_no", -1) > squash_pos
                         and not sq_entry["canWB"]
                     ):
                         # Refined Fix 2 (rv64ua lrsc): a squashed SC/AMO's
@@ -2233,6 +2257,7 @@ class LSQParentCL(Component):
                 s.pending_translate_result_l1_hit = False
                 s.pending_insert_load_seqnum = 0
                 s.pending_insert_load_rob_idx = 0  # R17 (P1: missing reset)
+                s.pending_insert_load_alloc_no = 0  # R17 (P7)
                 s.pending_insert_load_tid = 0
                 s.pending_insert_load_pc = 0
                 s.pending_insert_load_strictly_ordered = False
@@ -2264,6 +2289,7 @@ class LSQParentCL(Component):
                 s.pending_insert_store = False
                 s.pending_insert_store_seqnum = 0
                 s.pending_insert_store_rob_idx = 0  # R17 (P1: missing reset)
+                s.pending_insert_store_alloc_no = 0  # R17 (P7)
                 s.pending_insert_store_tid = 0
                 s.pending_insert_store_pc = 0
                 s.pending_insert_store_is_atomic = False

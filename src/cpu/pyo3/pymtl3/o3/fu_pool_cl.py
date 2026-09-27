@@ -722,6 +722,7 @@ class FUPoolCL(Component):
                     bundle.seqnum = req.seqnum
                     # P1: carry the ROB slot identity on the completion.
                     bundle.rob_idx = req.rob_idx
+                    bundle.alloc_no = req.alloc_no
                     bundle.tid = getattr(req.inst, "tid", 0) if req.inst else 0
                     bundle.squashed = True
                     bundle.inst_list_idx = req.inst_list_idx
@@ -1166,6 +1167,7 @@ class FUPoolCL(Component):
                     bundle.seqnum = req.seqnum
                     # P1: carry the ROB slot identity on the completion.
                     bundle.rob_idx = req.rob_idx
+                    bundle.alloc_no = req.alloc_no
                     bundle.tid = getattr(req.inst, "tid", 0)
                     bundle.squashed = False
                     bundle.inst_list_idx = req.inst_list_idx
@@ -1414,6 +1416,7 @@ class FUPoolCL(Component):
                     bundle.seqnum = req.seqnum
                     # P1: carry the ROB slot identity on the completion.
                     bundle.rob_idx = req.rob_idx
+                    bundle.alloc_no = req.alloc_no
                     bundle.tid = getattr(req.inst, "tid", 0) if req.inst else 0
                     bundle.squashed = False
                     bundle.dest_count = req.dest_count
@@ -1830,7 +1833,10 @@ class FUPoolCL(Component):
         # FU computation is NOT cancelled (CL model simplification);
         # fu_real_complete still fires at natural completion for IQ dealloc.
         # -------------------------------------------------------------------
-        def _ic_squash_method(tid, seqnum, max_seqnum=0):
+        def _ic_squash_method(
+            tid, seqnum, max_seqnum=0,
+            boundary_pos=None, max_sn_pos=None,
+        ):
             # Iterate all in-flight (pending_compute_*) and completed-but-
             # not-yet-fired (state_complete_*) bundles for matching (tid,
             # seqnum). Fire fu_early_complete immediately for matches.
@@ -1896,7 +1902,23 @@ class FUPoolCL(Component):
                 for fu in range(s.cfg_max_num_fus):
                     b = bundle_arr[fu]
                     if b.valid and b.tid == tid:
-                        if b.seqnum == seqnum:
+                        # P7: the seqnum paths (force-match + window) were
+                        # REMOVED by directive — a squash without its
+                        # boundary position is a hard error.
+                        if boundary_pos is None:
+                            raise RuntimeError(
+                                "P7: FUPool ic_squash without a boundary "
+                                "position — the seqnum fallback was removed "
+                                "by directive"
+                            )
+                        _b_an = getattr(b, "alloc_no", None)
+                        if _b_an is None:
+                            raise RuntimeError(
+                                "P7: FUPool in-flight bundle without an "
+                                f"alloc position (seq={b.seqnum}) — the "
+                                "seqnum fallback was removed by directive"
+                            )
+                        if _b_an == boundary_pos:
                             # ADR 0033 §12 Q16: force-early-complete fires
                             # immediately, bypassing normal speculation timing.
                             if _dbg:
@@ -1914,11 +1936,15 @@ class FUPoolCL(Component):
                                 b.wbinfo.iq_local_id,
                                 b.seqnum,
                             )
-                        elif b.seqnum > seqnum:
-                            # Gate with max_seqnum: only squash pre-squash
-                            # (wrong-path) bundles. Recovery-path bundles
-                            # (seqnum > max_seqnum) must survive.
-                            if max_seqnum > 0 and b.seqnum > max_seqnum:
+                        elif _b_an > boundary_pos:
+                            # P7: position-domain window.  Only squash
+                            # pre-squash bundles; recovery-path bundles
+                            # (younger than max) must survive.
+                            if (
+                                max_sn_pos is not None
+                                and max_sn_pos >= 0
+                                and _b_an > max_sn_pos
+                            ):
                                 continue
                             # Mark in-flight pre-squash bundles as squashed
                             # so WB's safety net doesn't need to catch them.
@@ -1981,7 +2007,22 @@ class FUPoolCL(Component):
                     for stage in range(s.cfg_max_op_latency):
                         b = pipeline_arr[fu][stage]
                         if b.valid and b.tid == tid:
-                            if b.seqnum == seqnum:
+                            # P7: the seqnum paths (force-match + window)
+                            # were REMOVED by directive.
+                            if boundary_pos is None:
+                                raise RuntimeError(
+                                    "P7: FUPool pipeline squash without a "
+                                    "boundary position — the seqnum "
+                                    "fallback was removed by directive"
+                                )
+                            _b_an = getattr(b, "alloc_no", None)
+                            if _b_an is None:
+                                raise RuntimeError(
+                                    "P7: FUPool pipeline bundle without an "
+                                    f"alloc position (seq={b.seqnum}) — the "
+                                    "seqnum fallback was removed by directive"
+                                )
+                            if _b_an == boundary_pos:
                                 # ADR 0033 §12 Q16: force-early-complete fires
                                 # immediately for the matching instruction too.
                                 if _dbg:
@@ -1997,9 +2038,14 @@ class FUPoolCL(Component):
                                     b.wbinfo.iq_local_id,
                                     b.seqnum,
                                 )
-                            elif b.seqnum > seqnum:
-                                # Gate with max_seqnum (same as above)
-                                if max_seqnum > 0 and b.seqnum > max_seqnum:
+                            elif _b_an > boundary_pos:
+                                # P7: position-domain window (same as the
+                                # loop above).
+                                if (
+                                    max_sn_pos is not None
+                                    and max_sn_pos >= 0
+                                    and _b_an > max_sn_pos
+                                ):
                                     continue
                                 # Spec §3.6: flush_younger - mark as squashed.
                                 if _dbg:

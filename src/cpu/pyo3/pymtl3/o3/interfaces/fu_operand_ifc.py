@@ -80,6 +80,9 @@ class FUOperandReq:
     # from the IQ issue bundle so the completion bundle can key the ROB
     # update on rob_idx (identity match replaces seqnum equality).
     rob_idx: int = 0
+    # P7: the instruction's alloc position (mirrors rob_idx threading) —
+    # ReadOperand buffers and FU in-flight squash checks compare positions.
+    alloc_no: int = 0
     # ADR 0025 - WBInfo sub-bundle populated by ReadOperand at dispatch time.
     # Forwarded through FUPool to WriteBack on the completion bundle.
     wbinfo: "WBInfo" = None  # set by ReadOperand at dispatch (lazy import below)
@@ -106,5 +109,6 @@ class FUOperandReq:
             "lq_idx": int(self.lq_idx),
             "sq_idx": int(self.sq_idx),
             "rob_idx": int(self.rob_idx),
+            "alloc_no": int(self.alloc_no),
             "wbinfo": self.wbinfo.to_dict() if self.wbinfo is not None else {},
         }

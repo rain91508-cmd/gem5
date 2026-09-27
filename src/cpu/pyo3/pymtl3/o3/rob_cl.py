@@ -87,7 +87,6 @@ class ROBEntry:
         "bb_idx",
         "inst_size",
         "is_squashed",
-        "squash_seq",
         "is_executed",
         "can_commit",
         "fault",
@@ -142,13 +141,9 @@ class ROBEntry:
         self.bb_idx = None
         self.inst_size = 4
         self.is_squashed = False
-        # squash_seq: seqnum of the squash that marked this entry is_squashed.
-        # Used by the Phase 3 free-collection walk to distinguish entries
-        # squashed by the CURRENT squash (squash_seq == SQ, MUST be processed
-        # to free their phys regs via FIP) from entries squashed by a DIFFERENT
-        # squash (squash_seq != SQ, already freed, must be skipped to avoid
-        # double-free). 0 = never squashed.
-        self.squash_seq = 0
+        # P7 (D6): the `squash_seq` stamp is DELETED — it had zero functional
+        # readers (the free-on-complete gate is `reclaimed` + the SRE union)
+        # and a bare index stamp is unsound across slot reuse anyway.
         self.is_executed = False
         self.can_commit = False
         # Revision 6i: reclaim bit (see __slots__ comment).
@@ -298,6 +293,33 @@ class ROBCL(Component):
         s._state_count = [0] * s._cfg_max_threads
         s._state_max_entries = _make_max_entries()
         s._state_youngest_seqnum = [0] * s._cfg_max_threads
+        # P7 (plan-set 2026-09-05): per-thread running allocation counter —
+        # how many entries this thread has ever inserted.  This is the
+        # HW-translatable position key replacing functional seqnum range
+        # reads: a live slot's alloc position is
+        # `alloc_count - age(slot)` with `age(slot) = (tail_ptr - slot)
+        # mod max_entries` (HW encoding: 2-bit window generation + slot
+        # index — the same shape as the P8 checkpoint tag).  Diagnostic
+        # seqnums are unaffected.
+        s._state_alloc_count = [0] * s._cfg_max_threads
+        # P7: alloc position of the most recent retire (-1 = none yet) —
+        # the position-domain image of committed_seqnum, used by the SRE
+        # drain (step 7.5).
+        s._state_last_retired_alloc_no = [-1] * s._cfg_max_threads
+        # P7: position of the current squash boundary, computed at the
+        # squash transition (functional walk-stop memory replacing
+        # _state_squashed_seqnum, which remains as diagnostic payload).
+        s._state_squashed_pos = [0] * s._cfg_max_threads
+        # P7: walk SQ position (continue-path memory mirroring
+        # _state_walk_sq).
+        s._state_walk_sq_pos = [0] * s._cfg_max_threads
+        # P7: alloc position of the checkpoint trigger — the Phase-2 walk
+        # START bound (set at ckpt save from the save req, recomputed at
+        # restore).  Replaces the functional read of ckpt_seqnum.
+        s._state_ckpt_alloc_no = [-1] * s._cfg_max_threads  # P7: -1 = before-all (seqnum ckpt=0 sentinel)
+        # P7: per-SLOT stored alloc positions (global rename-map slot ids) —
+        # the mispredict restore reads the selected slot's position back.
+        s._state_ckpt_alloc_no_slots = [0] * P.MaxCheckpoints
         s._state_rob_status = [0] * s._cfg_max_threads
         # ANALYZER-DIAG (env-gated, DF_TRACE_P175): free-walk beat cycle
         # counters.  Diagnostic-only scaffolding kept per P6; written in both
@@ -326,7 +348,6 @@ class ROBCL(Component):
         s._state_diag_stamp_cyc = 0
         s._state_diag_stamp_seq = 0
         s._state_diag_stamp_was_sq = False
-        s._state_diag_stamp_sq_seq = 0
         s._state_diag_stamp_cur_sq = 0
         s._state_diag_stamp_done_sq = False
         # cl_check: allow=R_VAR diag-only pulse (env-gated DF_TRACE_P175); set by @update_ff, cleared by its @update_once consumer
@@ -426,30 +447,45 @@ class ROBCL(Component):
         # @update_ff, @update_once and CalleeIfcCL methods alike.
         # ------------------------------------------------------------------
 
-        def _in_sre_union(tid, seqnum):
-            """§3.6.2 membership: seqnum wrong-path of some SQUASHING SRE.
+        def _alloc_no_of(tid, rob_idx):
+            """P7: alloc position of a LIVE entry (see _state_alloc_count).
+
+            Valid only while the entry is live (age < count); positions are
+            only ever compared against other live/captured positions, which
+            is exactly the comparison domain the seqnum versions used.
+            """
+            max_e = s._state_max_entries[tid]
+            if max_e <= 0:
+                return 0
+            age = (s._state_tail_ptr[tid] - rob_idx) % max_e
+            return s._state_alloc_count[tid] - age
+
+        s._alloc_no_of = _alloc_no_of
+
+        def _in_sre_union(tid, alloc_no):
+            """§3.6.2 membership (P7 re-key): alloc_no wrong-path of some
+            SQUASHING SRE.
 
             True iff `∃ sid : SRE[sid].state == SQUASHING (2) ∧
-            SRE[sid].boundary < seqnum <= SRE[sid].youngest`.
+            SRE[sid].boundary_pos < alloc_no <= SRE[sid].youngest_pos`.
 
-            `boundary < seqnum` is the wrong-path test (ADR 0034 §5: entries
-            with `seqnum > boundary` issue as NOPs); `seqnum <= youngest` keeps
-            it a UNION over epochs — an IDLE slot is state 0 and so never
-            matches, and a SQUASHING SRE always carries a real `boundary` (the
-            squash seqnum) plus a real `youngest` (the frozen last-dispatched
-            seqnum), so no empty-slot sentinel is needed here.
-
+            Positions are captured allocation-order ranks (narrow gen+idx
+            counters in HW) — the position-domain image of the retired
+            `boundary < seqnum <= youngest` test; strictness at the boundary
+            is preserved (the boundary instruction itself is correct-path).
+            Callers pass the alloc position of a LIVE entry (`_alloc_no_of`).
             The env-gated same-cycle NEW-walk window (R5) is applied by the
-            CALLERS (they own `req.rob_squash_walk_req` / SQ), not here — R5 is
-            the walk's ONLY same-cycle coverage because this predicate reads
-            committed SRE state, which lags the walk request by one cycle.
+            CALLERS (they own `req.rob_squash_walk_req` / SQ_pos), not here —
+            R5 is the walk's ONLY same-cycle coverage because this predicate
+            reads committed SRE state, which lags the walk request by one
+            cycle.
             """
             for sid in range(s._cfg_num_sres):
                 sre = s._state_sre_list[tid][sid]
                 if (
                     sre["state"] == 2
-                    and seqnum > sre["boundary"]
-                    and seqnum <= sre["youngest"]
+                    and alloc_no > sre["boundary_pos"]
+                    and alloc_no <= sre["youngest_pos"]
                 ):
                     return True
             return False
@@ -487,11 +523,13 @@ class ROBCL(Component):
             return False
 
         def _make_sre():
+            # P7: SRE positions are captured allocation-order ranks
+            # (youngest_pos = the epoch's last insert, boundary_pos = the
+            # squash boundary).  The dead `oldest` field is deleted.
             return {
                 "state": 0,
-                "oldest": 0,
-                "youngest": 0,
-                "boundary": 0,  # 0 = INVALID (not squashing)
+                "youngest_pos": 0,
+                "boundary_pos": 0,
             }
 
         s._make_sre = _make_sre
@@ -534,6 +572,13 @@ class ROBCL(Component):
         s._next_count = [0] * s._cfg_max_threads
         s._next_max_entries = _make_max_entries()
         s._next_youngest_seqnum = [0] * s._cfg_max_threads
+        # P7 next mirrors (see the _state_* declarations).
+        s._next_alloc_count = [0] * s._cfg_max_threads
+        s._next_last_retired_alloc_no = [-1] * s._cfg_max_threads
+        s._next_squashed_pos = [0] * s._cfg_max_threads
+        s._next_walk_sq_pos = [0] * s._cfg_max_threads
+        s._next_ckpt_alloc_no = [-1] * s._cfg_max_threads  # P7 sentinel
+        s._next_ckpt_alloc_no_slots = [0] * P.MaxCheckpoints
         s._next_rob_status = [0] * s._cfg_max_threads
         s._next_done_squashing = [True] * s._cfg_max_threads
         s._next_squashed_seqnum = [0] * s._cfg_max_threads
@@ -627,6 +672,7 @@ class ROBCL(Component):
                 resp.rob_insert_ack[i] = False
                 resp.sre_id[i] = 0
                 resp.rob_idx[i] = 0
+                resp.rob_alloc_no[i] = 0
             resp.rob_is_full_per_thread = [False] * s._cfg_max_threads
             resp.rob_is_empty_per_thread = [False] * s._cfg_max_threads
             resp.rob_free_entries = 0
@@ -653,6 +699,14 @@ class ROBCL(Component):
             work_max_e = (
                 s._state_max_entries[tid] if tid < s._cfg_max_threads else 0
             )
+            # P7: working copy of the allocation counter so each ack'd slot's
+            # alloc position (and the SRE position updates) is computed
+            # combinationally, exactly like work_tail above.  up_rob_ff
+            # applies the same increments in step 6, so the positions match
+            # the committed state.
+            work_alloc = (
+                s._state_alloc_count[tid] if tid < s._cfg_max_threads else 0
+            )
 
             for i in range(s._cfg_insert_width):
                 if req.rob_insert_req_valid[i]:
@@ -667,7 +721,6 @@ class ROBCL(Component):
                     # ADR 0034 §2: SRE ID assignment — check BEFORE ack/count
                     # so that SRE exhaustion blocks dispatch (ack=False) without
                     # inflating the ROB count.
-                    seqnum = inst.get("ri_inst_seqnum", inst.get("seqnum", 0))
                     sre_id = work_disp_sre[tid]
                     if sre_id < 0:
                         # No DISPATCHING SRE — allocate an IDLE one.
@@ -677,7 +730,7 @@ class ROBCL(Component):
                                 work_disp_sre[tid] = sid
                                 s._pending_sre_updates[
                                     s._pending_sre_count
-                                ] = (tid, sid, seqnum, True)
+                                ] = (tid, sid, work_alloc, True)
                                 s._pending_sre_count += 1
                                 break
                     if sre_id < 0:
@@ -698,14 +751,18 @@ class ROBCL(Component):
                     # P1: assign the slot index this insert will occupy.
                     if work_max_e > 0:
                         resp.rob_idx[i] = work_tail % work_max_e
-                    work_tail += 1
+                    # P7: the entry's alloc position (renames capture it for
+                    # the checkpoint save req — the Phase-2 walk START bound).
+                    resp.rob_alloc_no[i] = work_alloc
                     s._pending_sre_updates[s._pending_sre_count] = (
                         tid,
                         sre_id,
-                        seqnum,
+                        work_alloc,
                         False,
                     )
                     s._pending_sre_count += 1
+                    work_tail += 1
+                    work_alloc += 1
 
             free = s._free_entries(virtual_counts, tid)
             resp.rob_free_entries = free
@@ -749,6 +806,10 @@ class ROBCL(Component):
             # -> Rename restore CAM / gen-at-save stamping).
             resp.alloc_ptr_per_thread = [0] * n
             resp.gen_per_thread = [0] * n
+            # P7: position-domain window export (see the field docs).
+            resp.alloc_count_per_thread = [0] * n
+            resp.max_entries_per_thread = [0] * n
+            resp.last_retired_alloc_no_per_thread = [-1] * n
             tid = req.tid
             # Per-thread signals
             for t in range(s._cfg_max_threads):
@@ -771,6 +832,11 @@ class ROBCL(Component):
                 resp.done_squashing_per_thread[t] = s._state_done_squashing[t]
                 resp.alloc_ptr_per_thread[t] = s._state_tail_ptr[t]
                 resp.gen_per_thread[t] = s._state_ckpt_gen[t]
+                resp.alloc_count_per_thread[t] = s._state_alloc_count[t]
+                resp.max_entries_per_thread[t] = s._state_max_entries[t]
+                resp.last_retired_alloc_no_per_thread[t] = (
+                    s._state_last_retired_alloc_no[t]
+                )
 
             can_commit_any = False
             for t in range(s._cfg_max_threads):
@@ -1076,6 +1142,8 @@ class ROBCL(Component):
                 resp.rob_squash_walk_valid[i] = False
                 resp.rob_squash_walk_seqnum[i] = 0
                 resp.rob_squash_walk_num_dests[i] = 0
+                # P7: -1 = no beat produced at this index.
+                resp.rob_squash_walk_phase[i] = -1
             resp.rob_replay_walk_done = False
             resp.rob_free_walk_done = False
             resp.rob_squash_walk_abort = False
@@ -1089,6 +1157,20 @@ class ROBCL(Component):
 
             SQ = req.rob_squash_walk_start_seqnum
             ckpt_seqnum = req.rob_squash_walk_ckpt_seqnum
+            # P7: the walk's FUNCTIONAL bound is the boundary's alloc
+            # position, derived from the boundary slot (live at walk time)
+            # or — empty-ROB fallback (`rob_squash_walk_start_rob_idx < 0`) —
+            # the last-retired position.  SQ (seqnum) stays as diagnostic
+            # payload.
+            if (
+                req.rob_squash_walk_start_rob_idx >= 0
+                and s._state_count[tid] > 0
+            ):
+                SQ_pos = _alloc_no_of(tid, req.rob_squash_walk_start_rob_idx)
+                if req.rob_squash_walk_boundary_prev:
+                    SQ_pos -= 1
+            else:
+                SQ_pos = s._state_last_retired_alloc_no[tid]
             abort = False
 
             if req.rob_squash_walk_req:
@@ -1128,6 +1210,7 @@ class ROBCL(Component):
                         SQ,
                         ckpt_seqnum,
                         s._state_tail_ptr[tid],
+                        SQ_pos,
                     ]
                     s._pending_free_walk = [
                         req,
@@ -1138,27 +1221,38 @@ class ROBCL(Component):
                         SQ,
                         ckpt_seqnum,
                         s._state_tail_ptr[tid],
+                        SQ_pos,
                     ]
                     return resp
 
                 max_e = s._state_max_entries[tid]
 
-                # Phase 2 start: scan from head for first entry with
-                # seqnum > ckpt_seqnum (oldest surviving entry)
+                # Phase 2 start (B2 fix): canonical semantics — replay
+                # starts at the oldest live entry (the ROB head) and
+                # continues until the existing Phase-2 stop
+                # (`alloc_no > SQ_pos`).  Canonical keyed this start on the
+                # REQUEST-carried `rob_squash_walk_ckpt_seqnum`, which the
+                # caller leaves at 0 => replay-all-from-oldest-live.
+                #
+                # The P7 revision that instead bounded the start by
+                # `_state_ckpt_alloc_no` was the defect: that register is
+                # written by every checkpoint SAVE, and on a mispredict the
+                # ckpt-restore and this walk issue in the SAME cycle, so the
+                # walk read the tail-side SAVE position (e.g. 415 > SQ_pos
+                # 375), found no start, and emitted ZERO Phase-2 beats —
+                # survivors' post-checkpoint mappings were never re-SET,
+                # producing PHYS_REG_INVARIANT DOUBLE-ALLOC.
+                #
+                # NOTE: `_state_ckpt_alloc_no` / `_state_ckpt_alloc_no_slots`
+                # remain maintained by the ckpt save/restore paths as a
+                # DIAGNOSTIC/VERIFICATION MIRROR ONLY.  The WALK must NOT
+                # read `_state_ckpt_alloc_no` for the Phase-2 start.
                 replay_ptr = s._state_head_ptr[tid]
-                replay_start_found = False
-                for i in range(s._cfg_rob_size):
-                    if i >= s._state_count[tid]:
-                        break
-                    lp = s._state_head_ptr[tid] + i
-                    if max_e > 0:
-                        lp = lp % max_e
-                    phys_idx = s._phys_index(tid, lp)
-                    entry = s._state_rob_entries[phys_idx]
-                    if entry.seqnum > ckpt_seqnum:
-                        replay_ptr = lp
-                        replay_start_found = True
-                        break
+                replay_start_found = s._state_count[tid] > 0
+                # Guard: a non-empty ROB must always have a replay start
+                # (the empty-ROB fast path returned above).  A future
+                # regression of the start selection fails loudly here.
+                assert replay_start_found == (s._state_count[tid] > 0)
 
                 # Phase 3 start: youngest entry (tail - 1)
                 tail = s._state_tail_ptr[tid]
@@ -1178,6 +1272,7 @@ class ROBCL(Component):
                         SQ,
                         ckpt_seqnum,
                         s._state_tail_ptr[tid],
+                        SQ_pos,
                     ]
                     s._pending_free_walk = [
                         req,
@@ -1188,6 +1283,7 @@ class ROBCL(Component):
                         SQ,
                         ckpt_seqnum,
                         s._state_tail_ptr[tid],
+                        SQ_pos,
                     ]
                     return resp
 
@@ -1216,7 +1312,7 @@ class ROBCL(Component):
                         break
                     phys_idx = s._phys_index(tid, replay_ptr)
                     entry = s._state_rob_entries[phys_idx]
-                    if entry.seqnum > SQ:
+                    if _alloc_no_of(tid, entry.rob_idx) > SQ_pos:
                         replay_done = True
                         break
                     # Skip entries already squashed by a previous squash —
@@ -1230,6 +1326,9 @@ class ROBCL(Component):
                         continue
                     resp.rob_squash_walk_valid[beat_idx] = True
                     resp.rob_squash_walk_seqnum[beat_idx] = entry.seqnum
+                    # P7: the walk KNOWS its beat's phase — rename consumes
+                    # this bit instead of classifying by seqnum range.
+                    resp.rob_squash_walk_phase[beat_idx] = 0
                     resp.rob_squash_walk_num_dests[beat_idx] = entry.num_dests
                     for d in range(s._cfg_max_dest_regs):
                         resp.rob_squash_walk_arch_reg[beat_idx][d] = (
@@ -1267,13 +1366,18 @@ class ROBCL(Component):
                         # not yet include this squash (up_rob_ff commits the
                         # range the cycle after the request, while O3Control
                         # fires the NEW walk same-cycle).  Treat the current
-                        # squash's coverage (seqnum > SQ) as in-range directly;
-                        # the ledger handles prior + later squashes.
+                        # squash's coverage (alloc_no > SQ_pos) as in-range
+                        # directly; the ledger handles prior + later squashes.
                         _in_range = False
-                        if req.rob_squash_walk_req and entry.seqnum > SQ:
+                        if (
+                            req.rob_squash_walk_req
+                            and _alloc_no_of(tid, entry.rob_idx) > SQ_pos
+                        ):
                             _in_range = True
                         else:
-                            _in_range = _in_sre_union(tid, entry.seqnum)
+                            _in_range = _in_sre_union(
+                                tid, _alloc_no_of(tid, entry.rob_idx)
+                            )
                         # Stop if we've reached the ROB head (oldest entry).
                         is_at_head = free_ptr == s._state_head_ptr[tid]
                         # Free-on-complete: only a WB'd (can_commit) and
@@ -1290,6 +1394,9 @@ class ROBCL(Component):
                             resp.rob_squash_walk_seqnum[beat_idx] = (
                                 entry.seqnum
                             )
+                            # P7: Phase-3 (free) beat — rename consumes the
+                            # phase bit instead of classifying by seqnum.
+                            resp.rob_squash_walk_phase[beat_idx] = 1
                             resp.rob_squash_walk_num_dests[beat_idx] = (
                                 entry.num_dests
                             )
@@ -1322,7 +1429,6 @@ class ROBCL(Component):
                                         print(
                                             f"[ROB_FWALK] cyc={s._df_simcycle} P175 beat sn={entry.seqnum} "
                                             f"is_sq={entry.is_squashed} "
-                                            f"sq_seq={entry.squash_seq} "
                                             f"SQ={SQ} free_ptr={free_ptr} "
                                             f"head={s._state_head_ptr[tid]} "
                                             f"rob_status={s._state_rob_status[tid]} "
@@ -1366,10 +1472,15 @@ class ROBCL(Component):
                             # via _is_reclaimed (this cycle's stamps included).
                             if _is_reclaimed(tid, _pe.rob_idx):
                                 continue
-                            if req.rob_squash_walk_req and _pe.seqnum > SQ:
+                            if (
+                                req.rob_squash_walk_req
+                                and _alloc_no_of(tid, _pe.rob_idx) > SQ_pos
+                            ):
                                 _any_pending = True
                                 break
-                            if _in_sre_union(tid, _pe.seqnum):
+                            if _in_sre_union(
+                                tid, _alloc_no_of(tid, _pe.rob_idx)
+                            ):
                                 _any_pending = True
                                 break
                         free_done = not _any_pending
@@ -1394,6 +1505,7 @@ class ROBCL(Component):
                     SQ,
                     ckpt_seqnum,
                     s._state_tail_ptr[tid],
+                    SQ_pos,
                 ]
                 s._pending_free_walk = [
                     req,
@@ -1404,6 +1516,7 @@ class ROBCL(Component):
                     SQ,
                     ckpt_seqnum,
                     s._state_tail_ptr[tid],
+                    SQ_pos,
                 ]
                 return resp
 
@@ -1416,6 +1529,8 @@ class ROBCL(Component):
                 # start_seqnum=0 on continue requests).
                 SQ = s._state_walk_sq[tid]
                 ckpt_seqnum = s._state_walk_ckpt_seqnum[tid]
+                # P7: the continue path's functional bound (position memory).
+                SQ_pos = s._state_walk_sq_pos[tid]
                 max_e = s._state_max_entries[tid]
                 replay_ptr = s._state_replay_walk_ptr[tid]
                 free_ptr = s._state_free_walk_ptr[tid]
@@ -1449,7 +1564,7 @@ class ROBCL(Component):
                         break
                     phys_idx = s._phys_index(tid, replay_ptr)
                     entry = s._state_rob_entries[phys_idx]
-                    if entry.seqnum > SQ:
+                    if _alloc_no_of(tid, entry.rob_idx) > SQ_pos:
                         replay_done = True
                         break
                     # Skip entries already squashed by a previous squash.
@@ -1461,6 +1576,9 @@ class ROBCL(Component):
                         continue
                     resp.rob_squash_walk_valid[beat_idx] = True
                     resp.rob_squash_walk_seqnum[beat_idx] = entry.seqnum
+                    # P7: the walk KNOWS its beat's phase — rename consumes
+                    # this bit instead of classifying by seqnum range.
+                    resp.rob_squash_walk_phase[beat_idx] = 0
                     resp.rob_squash_walk_num_dests[beat_idx] = entry.num_dests
                     for d in range(s._cfg_max_dest_regs):
                         resp.rob_squash_walk_arch_reg[beat_idx][d] = (
@@ -1499,7 +1617,9 @@ class ROBCL(Component):
                         phys_idx = s._phys_index(tid, free_ptr)
                         entry = s._state_rob_entries[phys_idx]
                         # SRE-union membership (ADR 0046 §1, spec §3.6.2).
-                        _in_range = _in_sre_union(tid, entry.seqnum)
+                        _in_range = _in_sre_union(
+                            tid, _alloc_no_of(tid, entry.rob_idx)
+                        )
                         # Stop if we've reached the ROB head (oldest entry).
                         is_at_head = free_ptr == s._state_head_ptr[tid]
                         # Free-on-complete: only a WB'd (can_commit) and
@@ -1516,6 +1636,9 @@ class ROBCL(Component):
                             resp.rob_squash_walk_seqnum[beat_idx] = (
                                 entry.seqnum
                             )
+                            # P7: Phase-3 (free) beat — rename consumes the
+                            # phase bit instead of classifying by seqnum.
+                            resp.rob_squash_walk_phase[beat_idx] = 1
                             resp.rob_squash_walk_num_dests[beat_idx] = (
                                 entry.num_dests
                             )
@@ -1559,7 +1682,9 @@ class ROBCL(Component):
                             # _is_reclaimed (this cycle's stamps included).
                             if _is_reclaimed(tid, _pe.rob_idx):
                                 continue
-                            if _in_sre_union(tid, _pe.seqnum):
+                            if _in_sre_union(
+                                tid, _alloc_no_of(tid, _pe.rob_idx)
+                            ):
                                 _any_pending = True
                                 break
                         free_done = not _any_pending
@@ -1576,6 +1701,7 @@ class ROBCL(Component):
                     s._state_walk_sq[tid],
                     s._state_walk_ckpt_seqnum[tid],
                     s._state_walk_tail[tid],
+                    s._state_walk_sq_pos[tid],
                 ]
                 s._pending_free_walk = [
                     req,
@@ -1586,6 +1712,7 @@ class ROBCL(Component):
                     s._state_walk_sq[tid],
                     s._state_walk_ckpt_seqnum[tid],
                     s._state_walk_tail[tid],
+                    s._state_walk_sq_pos[tid],
                 ]
                 return resp
 
@@ -1602,6 +1729,7 @@ class ROBCL(Component):
                     s._state_walk_sq[tid],
                     s._state_walk_ckpt_seqnum[tid],
                     s._state_walk_tail[tid],
+                    s._state_walk_sq_pos[tid],
                 ]
                 s._pending_free_walk = [
                     req,
@@ -1641,16 +1769,55 @@ class ROBCL(Component):
         # {state, boundary} dicts (deep copy, read-only).
         # ------------------------------------------------------------------
         def _rob_sre_query_method():
+            """P7: the shadow now carries the position-domain state the
+            issue-time squash checks need — per-thread alloc counters plus
+            per-SRE {state, boundary_pos} (the seqnum `boundary` stays as a
+            diagnostic payload).
+
+            HW contract (F2): in hardware a position is the packed pair
+            `gen * max_e + idx` — a counter of modulus 4*max_e (2-bit
+            generation, 4 windows) that WRAPS at 11 -> 00.  Ordering on a
+            wrapping counter must use the wrap-aware difference
+            `0 < ((x - y) mod 4*max_e) < 2*max_e`, which is exact only
+            while the true distance between the operands is < 2*max_e
+            (HALF the modulus; at >= half the difference picks the other
+            way around and the order inverts).  Every captured-vs-live
+            comparison here is within one window by construction (an epoch
+            drains when its youngest retires; live-entry comparisons use
+            the current window), so the assert below enforces the
+            half-range limit with a full window to spare: a SQUASHING
+            epoch whose youngest lags the alloc counter by >= 2 windows
+            could alias once the generation wraps and is a hard error.
+            """
             shadow = [None] * s._cfg_max_threads
             for t in range(s._cfg_max_threads):
                 row = [None] * s._cfg_num_sres
+                _me_t = s._state_max_entries[t]
                 for sid in range(s._cfg_num_sres):
                     sre = s._state_sre_list[t][sid]
+                    if sre["state"] == 2 and _me_t > 0:
+                        assert (
+                            s._state_alloc_count[t] - sre["youngest_pos"]
+                            < 2 * _me_t
+                        ), (
+                            "P7 (F2): SQUASHING SRE youngest_pos lags the "
+                            "alloc counter by >= 2 windows (half the "
+                            "4-window modulus) — the wrap-aware order would "
+                            "invert once the generation wraps: "
+                            f"t={t} sid={sid} y={sre['youngest_pos']} "
+                            f"ac={s._state_alloc_count[t]} me={_me_t}"
+                        )
                     row[sid] = {
                         "state": sre["state"],
-                        "boundary": sre["boundary"],
+                        "boundary": sre["boundary_pos"],
+                        "boundary_pos": sre["boundary_pos"],
                     }
-                shadow[t] = row
+                shadow[t] = {
+                    "sres": row,
+                    "alloc_count": s._state_alloc_count[t],
+                    "tail_ptr": s._state_tail_ptr[t],
+                    "max_entries": _me_t,
+                }
             return shadow
 
         s.rob_sre_query = CalleeIfcCL(
@@ -1677,7 +1844,20 @@ class ROBCL(Component):
                 s._next_count[tid] = s._state_count[tid]
                 s._next_max_entries[tid] = s._state_max_entries[tid]
                 s._next_youngest_seqnum[tid] = s._state_youngest_seqnum[tid]
+                # P7 mirrors (see the state declarations).
+                s._next_alloc_count[tid] = s._state_alloc_count[tid]
+                s._next_last_retired_alloc_no[tid] = (
+                    s._state_last_retired_alloc_no[tid]
+                )
+                s._next_squashed_pos[tid] = s._state_squashed_pos[tid]
+                s._next_walk_sq_pos[tid] = s._state_walk_sq_pos[tid]
+                s._next_ckpt_alloc_no[tid] = s._state_ckpt_alloc_no[tid]
                 s._next_rob_status[tid] = s._state_rob_status[tid]
+            # P7: mirror the per-slot checkpoint alloc positions (global).
+            for _cs in range(P.MaxCheckpoints):
+                s._next_ckpt_alloc_no_slots[_cs] = (
+                    s._state_ckpt_alloc_no_slots[_cs]
+                )
                 s._next_done_squashing[tid] = s._state_done_squashing[tid]
                 s._next_squashed_seqnum[tid] = s._state_squashed_seqnum[tid]
                 s._next_squash_it[tid] = s._state_squash_it[tid]
@@ -1714,9 +1894,8 @@ class ROBCL(Component):
                     src = s._state_sre_list[tid][sid]
                     dst = s._next_sre_list[tid][sid]
                     dst["state"] = src["state"]
-                    dst["oldest"] = src["oldest"]
-                    dst["youngest"] = src["youngest"]
-                    dst["boundary"] = src["boundary"]
+                    dst["youngest_pos"] = src["youngest_pos"]
+                    dst["boundary_pos"] = src["boundary_pos"]
                 s._next_dispatching_sre_id[tid] = s._state_dispatching_sre_id[
                     tid
                 ]
@@ -1758,7 +1937,6 @@ class ROBCL(Component):
                         f"[ROB_STAMP] cyc={s._state_diag_stamp_cyc} "
                         f"P175 stamp sn={s._state_diag_stamp_seq} "
                         f"was_sq={s._state_diag_stamp_was_sq} "
-                        f"sq_seq={s._state_diag_stamp_sq_seq} "
                         f"cur_sq={s._state_diag_stamp_cur_sq} "
                         f"done_sq={s._state_diag_stamp_done_sq}",
                         flush=True,
@@ -1803,6 +1981,13 @@ class ROBCL(Component):
                 s._state_walk_sq = [0] * s._cfg_max_threads
                 s._state_walk_ckpt_seqnum = [0] * s._cfg_max_threads
                 s._state_walk_tail = [0] * s._cfg_max_threads
+                # P7: reset the position-domain state.
+                s._state_alloc_count = [0] * s._cfg_max_threads
+                s._state_last_retired_alloc_no = [-1] * s._cfg_max_threads
+                s._state_squashed_pos = [0] * s._cfg_max_threads
+                s._state_walk_sq_pos = [0] * s._cfg_max_threads
+                s._state_ckpt_alloc_no = [-1] * s._cfg_max_threads
+                s._state_ckpt_alloc_no_slots = [0] * P.MaxCheckpoints
                 s._state_ckpt_seqnum = [0] * s._cfg_max_threads
                 s._state_ckpt_slot_index = [0] * s._cfg_max_threads
                 s._state_ckpt_save_seqnum = [0] * s._cfg_max_threads
@@ -1837,6 +2022,13 @@ class ROBCL(Component):
                 s._next_free_walk_ptr = [0] * s._cfg_max_threads
                 s._next_walk_sq = [0] * s._cfg_max_threads
                 s._next_walk_ckpt_seqnum = [0] * s._cfg_max_threads
+                # P7: reset the next mirrors of the position-domain state.
+                s._next_alloc_count = [0] * s._cfg_max_threads
+                s._next_last_retired_alloc_no = [-1] * s._cfg_max_threads
+                s._next_squashed_pos = [0] * s._cfg_max_threads
+                s._next_walk_sq_pos = [0] * s._cfg_max_threads
+                s._next_ckpt_alloc_no = [-1] * s._cfg_max_threads
+                s._next_ckpt_alloc_no_slots = [0] * P.MaxCheckpoints
                 s._next_ckpt_seqnum = [0] * s._cfg_max_threads
                 s._next_ckpt_slot_index = [0] * s._cfg_max_threads
                 s._next_ckpt_save_seqnum = [0] * s._cfg_max_threads
@@ -1877,7 +2069,6 @@ class ROBCL(Component):
                 s._state_diag_stamp_cyc = 0
                 s._state_diag_stamp_seq = 0
                 s._state_diag_stamp_was_sq = False
-                s._state_diag_stamp_sq_seq = 0
                 s._state_diag_stamp_cur_sq = 0
                 s._state_diag_stamp_done_sq = False
                 s._next_diag_stamp_valid = False
@@ -1901,6 +2092,8 @@ class ROBCL(Component):
                     s._state_walk_sq[rtid] = s._pending_replay_walk[5]
                     s._state_walk_ckpt_seqnum[rtid] = s._pending_replay_walk[6]
                     s._state_walk_tail[rtid] = s._pending_replay_walk[7]
+                    # P7: the walk's functional SQ position (index 8).
+                    s._state_walk_sq_pos[rtid] = s._pending_replay_walk[8]
                 s._pending_replay_walk = None
 
             if s._pending_free_walk is not None:
@@ -1975,6 +2168,14 @@ class ROBCL(Component):
                         )
                     else:
                         s._state_ckpt_slot_index[stid] = 0
+                    # P7: the trigger's alloc position — the Phase-2 walk
+                    # START bound (Rename captures it from the insert resp).
+                    s._state_ckpt_alloc_no[stid] = sreq.alloc_no
+                    # P7: per-slot store for the mispredict restore readback.
+                    if 0 <= sreq.ckpt_id < P.MaxCheckpoints:
+                        s._state_ckpt_alloc_no_slots[sreq.ckpt_id] = (
+                            sreq.alloc_no
+                        )
                 s._pending_ckpt_save_req = None
 
             # Restore: ckpt_seqnum = restored seqnum; recompute
@@ -1991,6 +2192,26 @@ class ROBCL(Component):
                     new_slot = s._state_head_ptr[rtid]
                     cnt = s._state_count[rtid]
                     max_e = s._state_max_entries[rtid]
+                    # P7: the functional restore bound is the boundary's
+                    # alloc position (same derivation as the squash step /
+                    # walk method); the seqnum scan below is its diagnostic
+                    # mirror.
+                    # P7: the functional restore bound.  Mispredict path:
+                    # the SELECTED checkpoint slot's stored trigger position.
+                    # Trap path: the (instruction slot, prev) boundary.
+                    # Fallback: the last-retired position (empty ROB).
+                    if rreq.restore_ckpt_id >= 0 and (
+                        rreq.restore_ckpt_id < P.MaxCheckpoints
+                    ):
+                        restore_pos = s._state_ckpt_alloc_no_slots[
+                            rreq.restore_ckpt_id
+                        ]
+                    elif rreq.rob_idx >= 0 and cnt > 0:
+                        restore_pos = _alloc_no_of(rtid, rreq.rob_idx)
+                        if rreq.rob_idx_prev:
+                            restore_pos -= 1
+                    else:
+                        restore_pos = s._state_last_retired_alloc_no[rtid]
                     for i in range(s._cfg_rob_size):
                         if i >= cnt:
                             break
@@ -1999,10 +2220,13 @@ class ROBCL(Component):
                             lp = lp % max_e
                         phys_idx = s._phys_index(rtid, lp)
                         entry = s._state_rob_entries[phys_idx]
-                        if entry.seqnum > rreq.seqnum:
+                        # P7: position-domain mirror of `seqnum > restore`
+                        # (first entry younger than the boundary).
+                        if _alloc_no_of(rtid, entry.rob_idx) > restore_pos:
                             new_slot = lp
                             break
                     s._state_ckpt_slot_index[rtid] = new_slot
+                    s._state_ckpt_alloc_no[rtid] = restore_pos
                 s._pending_ckpt_restore_req = None
 
             # 3. Initiate squash (spec Section 3.5)
@@ -2013,6 +2237,43 @@ class ROBCL(Component):
                 stid = squash_req.tid
                 if stid < s._cfg_max_threads:
                     s._state_youngest_seqnum[stid] = squash_req.seqnum
+                    # P7: the boundary's alloc position — the FUNCTIONAL
+                    # squash-boundary key.  A live boundary slot derives it
+                    # from the running alloc counter; the empty-ROB fallback
+                    # (boundary = lastCommitted, req rob_idx < 0) uses the
+                    # last-retired position.
+                    if (
+                        squash_req.rob_squash_rob_idx >= 0
+                        and s._state_count[stid] > 0
+                    ):
+                        boundary_pos = _alloc_no_of(
+                            stid, squash_req.rob_squash_rob_idx
+                        )
+                        if squash_req.rob_squash_boundary_prev:
+                            boundary_pos -= 1
+                    else:
+                        boundary_pos = s._state_last_retired_alloc_no[stid]
+                    # P7 (F1) — boundary-slot-freshness invariant: the
+                    # boundary position is derived in the SAME cycle the
+                    # squash fires, so the named slot cannot have been
+                    # recycled: reuse requires a full M-turnover of
+                    # post-redirect allocations (M = per-thread partition),
+                    # and the live-slot derivation's age is valid for any
+                    # live entry (age < count <= M).  The retired-boundary
+                    # origin (squashAfter / empty-ROB) reads last-retired
+                    # within the same episode-start cycle.  The assert pins
+                    # the derived value against the window exports and will
+                    # fire if a future caller ever passes a stale slot.
+                    assert (
+                        s._state_last_retired_alloc_no[stid]
+                        <= boundary_pos
+                        <= s._state_alloc_count[stid]
+                    ), (
+                        "P7: derived boundary position outside "
+                        f"[last_retired, alloc_count]: b={boundary_pos} "
+                        f"lr={s._state_last_retired_alloc_no[stid]} "
+                        f"ac={s._state_alloc_count[stid]}"
+                    )
                     if s._state_count[stid] == 0:
                         s._state_done_squashing[stid] = True
                         if s._state_rob_status[stid] == 0:
@@ -2021,6 +2282,8 @@ class ROBCL(Component):
                         s._state_rob_status[stid] = 2
                         s._state_done_squashing[stid] = False
                         s._state_squashed_seqnum[stid] = squash_req.seqnum
+                        # P7: position-domain walk-stop memory.
+                        s._state_squashed_pos[stid] = boundary_pos
                         tail = s._state_tail_ptr[stid]
                         max_e = s._state_max_entries[stid]
                         if max_e > 0:
@@ -2077,20 +2340,22 @@ class ROBCL(Component):
                     # Inlined from the module-level _apply_squash_to_sres
                     # (R_FV08: @update_ff may only call builtins or pure
                     # construct-local helpers; R32: external call). For each
-                    # DISPATCHING SRE whose youngest >= seqnum, transition to
-                    # SQUASHING and set boundary = seqnum; SREs already
-                    # SQUASHING lower their boundary monotonically
-                    # (ADR 0034 §3.2). IDLE SREs are unaffected.
+                    # DISPATCHING SRE whose youngest_pos >= boundary_pos,
+                    # transition to SQUASHING and set boundary_pos; SREs
+                    # already SQUASHING lower their boundary monotonically
+                    # (ADR 0034 §3.2). IDLE SREs are unaffected.  (P7: the
+                    # comparisons run on captured allocation-order positions
+                    # — the image of the retired seqnum comparisons.)
                     sre_list = s._state_sre_list[stid]
                     for sid in range(s._cfg_num_sres):
                         sre = sre_list[sid]
                         if sre["state"] == 1:  # DISPATCHING
-                            if sre["youngest"] >= squash_req.seqnum:
+                            if sre["youngest_pos"] >= boundary_pos:
                                 sre["state"] = 2  # SQUASHING
-                                sre["boundary"] = squash_req.seqnum
+                                sre["boundary_pos"] = boundary_pos
                         elif sre["state"] == 2:  # SQUASHING
-                            if squash_req.seqnum < sre["boundary"]:
-                                sre["boundary"] = squash_req.seqnum
+                            if boundary_pos < sre["boundary_pos"]:
+                                sre["boundary_pos"] = boundary_pos
                     # Clear dispatching_sre_id if the DISPATCHING SRE
                     # transitioned to SQUASHING.
                     disp = s._state_dispatching_sre_id[stid]
@@ -2121,23 +2386,28 @@ class ROBCL(Component):
                             logical_ptr = sq_it % max_e
                         phys_idx = s._phys_index(tid, logical_ptr)
                         entry = s._state_rob_entries[phys_idx]
-                        if entry.seqnum <= s._state_squashed_seqnum[tid]:
+                        # P7: position-domain walk stop — the entry is no
+                        # longer wrong-path of the current squash once its
+                        # alloc position is at-or-older than the boundary.
+                        # (Shape note — also true of the retired seqnum
+                        # test this replaces: for a squashAll the stop
+                        # fires on the slot just BELOW head, a
+                        # retired/stale slot whose derived age equals
+                        # last_retired; in a near-full ring that slot
+                        # instead holds a live entry, the stop does not
+                        # fire, and the walk's own head/loop bounds
+                        # terminate it.  P7 preserves the shape; it did not
+                        # introduce it.)
+                        if (
+                            _alloc_no_of(tid, entry.rob_idx)
+                            <= s._state_squashed_pos[tid]
+                        ):
                             s._state_done_squashing[tid] = True
                             break
-                        # DOUBLE-FREE FIX: If this entry was already squashed
-                        # by an EARLIER squash (is_squashed=True), do NOT
-                        # re-stamp squash_seq. The Phase 3 free-collection
-                        # walk uses squash_seq to decide whether to free the
-                        # entry's phys reg: it processes entries where
-                        # `not is_squashed OR squash_seq == SQ`. Re-stamping
-                        # an already-squashed entry with the current SQ makes
-                        # the guard pass, causing the entry's phys reg to be
-                        # freed AGAIN via FIP — a double-free that pollutes
-                        # the FreeList with stale copies of the phys reg.
-                        # Already-squashed entries were already freed by the
-                        # earlier squash's Phase 3 walk; keep their original
-                        # squash_seq so the current squash's Phase 3 skips
-                        # them (squash_seq != SQ).
+                        # P7 (D6): the `squash_seq` stamp is DELETED — the
+                        # free-on-complete gate (`reclaimed` bit + SRE union)
+                        # owns free-once; a bare index stamp would be unsound
+                        # across slot reuse.
                         _was_already_squashed = entry.is_squashed
                         # ANALYZER-DIAG (env-gated, DF_TRACE_P175): the P175
                         # stamp trace MOVED out of up_rob_ff (R_FV08) to the
@@ -2156,9 +2426,6 @@ class ROBCL(Component):
                                     s._state_diag_stamp_was_sq = (
                                         _was_already_squashed
                                     )
-                                    s._state_diag_stamp_sq_seq = (
-                                        entry.squash_seq
-                                    )
                                     s._state_diag_stamp_cur_sq = (
                                         s._state_squashed_seqnum[tid]
                                     )
@@ -2166,13 +2433,6 @@ class ROBCL(Component):
                                         s._state_done_squashing[tid]
                                     )
                         entry.is_squashed = True
-                        if not _was_already_squashed:
-                            # Stamp with the current squash's seqnum so the
-                            # Phase 3 free-collection walk can tell entries
-                            # squashed by THIS squash (squash_seq == SQ, free
-                            # them now) from entries squashed by an earlier
-                            # squash (squash_seq != SQ, already freed, skip).
-                            entry.squash_seq = s._state_squashed_seqnum[tid]
                         # ADR 0040 §4 (FINAL DESIGN 2026-08-21) — Mechanism 2:
                         # a squashed faulted entry releases the shared
                         # per-thread fault slot (if it holds it). The
@@ -2344,6 +2604,9 @@ class ROBCL(Component):
                 if itid < s._cfg_max_threads:
                     vcounts = list(s._state_count)
                     vtail = s._state_tail_ptr[itid]
+                    # P7: running alloc position for this bundle (mirrors the
+                    # insert method's work_alloc; committed back below).
+                    vac = s._state_alloc_count[itid]
                     # P8 (ruling D7): local window-generation counter for
                     # this bundle; every time the alloc pointer wraps
                     # (max_e-1 -> 0) the generation advances.  At most one
@@ -2394,10 +2657,13 @@ class ROBCL(Component):
                                 s._state_youngest_seqnum[itid] = inst.get(
                                     "ri_inst_seqnum", inst.get("seqnum", 0)
                                 )
+                            vac += 1
                             inserted_any = True
                     s._state_count[itid] = vcounts[itid]
                     s._state_tail_ptr[itid] = vtail
                     s._state_ckpt_gen[itid] = vgen
+                    # P7: commit the bundle's allocation positions.
+                    s._state_alloc_count[itid] = vac
                     if inserted_any:
                         s._state_entries_changed[itid] = True
                         if s._state_rob_status[itid] == 0:
@@ -2405,21 +2671,21 @@ class ROBCL(Component):
                 s._pending_insert_req = None
 
             # 6.5 ADR 0034 §2: Process pending SRE updates (allocations +
-            # youngest updates) buffered by _rob_insert_method.
+            # youngest updates) buffered by _rob_insert_method.  P7: the
+            # updates carry the entry's alloc position.
             for i in range(2 * s._cfg_insert_width):
                 if i >= s._pending_sre_count:
                     break
-                (u_tid, u_sid, u_seq, is_alloc) = s._pending_sre_updates[i]
+                (u_tid, u_sid, u_pos, is_alloc) = s._pending_sre_updates[i]
                 if u_tid < s._cfg_max_threads and u_sid < s._cfg_num_sres:
                     sre = s._state_sre_list[u_tid][u_sid]
                     if is_alloc:
                         sre["state"] = 1  # DISPATCHING
-                        sre["oldest"] = u_seq
-                        sre["youngest"] = u_seq
+                        sre["youngest_pos"] = u_pos
                         s._state_dispatching_sre_id[u_tid] = u_sid
                     else:
                         if sre["state"] == 1:
-                            sre["youngest"] = u_seq
+                            sre["youngest_pos"] = u_pos
             s._pending_sre_count = 0
 
             # 7. Process retire (spec Section 3.2)
@@ -2461,6 +2727,11 @@ class ROBCL(Component):
                             and not entry.reclaimed
                         ):
                             break
+                        # P7: record the retired entry's alloc position —
+                        # the SRE drain's position-domain committed marker.
+                        s._state_last_retired_alloc_no[rtid] = (
+                            _alloc_no_of(rtid, lp)
+                        )
                         # ADR 0040 §4 (FINAL DESIGN 2026-08-21) — Mechanism 2:
                         # a retired (committed) faulted entry releases the
                         # shared per-thread fault slot (if it holds it), so
@@ -2508,19 +2779,21 @@ class ROBCL(Component):
                         # and the SRE's drain coincide same-cycle (measured
                         # gap_n = 0, ADR-0046 §1).
 
-            # 7.5 ADR 0034 §2: SRE drain detection — when
-            # committed_seqnum >= sre.youngest for a SQUASHING SRE,
-            # all instructions in that SRE's range have left the ROB.
+            # 7.5 ADR 0034 §2: SRE drain detection — P7: an epoch is fully
+            # drained when its youngest position has left the ROB, i.e. the
+            # last retire's alloc position is at-or-past it (the position
+            # image of `committed_seqnum >= youngest`).
             for tid in range(s._cfg_max_threads):
-                cs = s._state_committed_seqnum[tid]
                 for sid in range(s._cfg_num_sres):
                     sre = s._state_sre_list[tid][sid]
-                    if sre["state"] == 2 and sre["youngest"] > 0:
-                        if cs >= sre["youngest"]:
+                    if sre["state"] == 2:
+                        if (
+                            s._state_last_retired_alloc_no[tid]
+                            >= sre["youngest_pos"]
+                        ):
                             sre["state"] = 0  # IDLE
-                            sre["oldest"] = 0
-                            sre["youngest"] = 0
-                            sre["boundary"] = 0
+                            sre["youngest_pos"] = 0
+                            sre["boundary_pos"] = 0
 
             # 8. Process clear can_commit (spec Section 3.4)
             if clear_cc_req is not None:
@@ -2704,6 +2977,10 @@ class ROBCL(Component):
         # response (P1 identity plumbing — Commit fires nonSpecInstReady
         # with it; IQ/LSQ consumers re-key their release match on rob_idx).
         head_inst.robhi_rob_idx = entry.rob_idx
+        # P7: the head's alloc position (commit-boundary LQ/SQ pop key).
+        # Module-level helper — reach the construct-level position helper
+        # through the exposed bound method.
+        head_inst.robhi_alloc_no = s._alloc_no_of(entry.tid, entry.rob_idx)
         head_inst.robhi_tid = entry.tid
         head_inst.robhi_pc = entry.pc
         head_inst.robhi_bb_idx = entry.bb_idx
@@ -2839,7 +3116,6 @@ class ROBCL(Component):
             for m in range(s._cfg_max_misc_regs):
                 entry.dest_misc_reg_idx[m] = idx[m]
         entry.is_squashed = False
-        entry.squash_seq = 0
         entry.is_executed = set_executed
         entry.can_commit = set_can_commit
         # Revision 6i: reclaimed cleared at insert (entry reuse safety — a

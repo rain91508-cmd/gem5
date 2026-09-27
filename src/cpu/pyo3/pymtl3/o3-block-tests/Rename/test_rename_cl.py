@@ -107,14 +107,20 @@ def make_backward_ctrl(tid=0, free_rob=192, free_iq=64, free_lq=32, free_sq=32,
 
 def make_walk_resp(replay_done=False, free_done=False, abort=False,
                    num_dests=1, arch_reg_class=0, arch_reg_index=0,
-                   new_flat_index=1, allocated_new=True, seqnum=1):
+                   new_flat_index=1, allocated_new=True, seqnum=1, phase=1):
     """Create a RenameROBSquashWalkResp with one valid slot (ADR 0005).
 
     The slot has one destination register. ``allocated_new`` gates both
-    Phase 2 setEntry and Phase 3 FIP/scoreboard (Spec §3.8). ``seqnum``
-    classifies the entry: Phase 2 (ckpt_seqnum < seqnum <= SQ) or
-    Phase 3 (seqnum > SQ). ``replay_done``/``free_done`` replace the
-    former ``rob_squash_walk_done`` (ADR 0005 split).
+    Phase 2 setEntry and Phase 3 FIP/scoreboard (Spec §3.8). ``replay_done``
+    /``free_done`` replace the former ``rob_squash_walk_done`` (ADR 0005
+    split).
+
+    P7: the walk itself tags every beat's phase (rob_squash_walk_phase:
+    0 = Phase-2 replay beat, 1 = Phase-3 free beat); rename no longer
+    re-classifies a beat from its seqnum (hard error without the bit).
+    This fixture's beat is a Phase-3 (squashed) entry — matching the
+    retired seqnum classification of its callers (seqnum=10 > SQ=5).
+    Pass ``phase=0`` for a Phase-2 replay beat.
     """
     from o3.interfaces.rename_rob_ifc import RenameROBSquashWalkResp
     from o3.interfaces.types import RegId, PhysRegId
@@ -122,6 +128,7 @@ def make_walk_resp(replay_done=False, free_done=False, abort=False,
     walk = RenameROBSquashWalkResp()
     walk.rob_squash_walk_valid[0] = True
     walk.rob_squash_walk_seqnum[0] = seqnum
+    walk.rob_squash_walk_phase[0] = phase
     walk.rob_squash_walk_num_dests[0] = num_dests
     walk.rob_squash_walk_arch_reg[0][0] = RegId(
         reg_class=arch_reg_class, index=arch_reg_index

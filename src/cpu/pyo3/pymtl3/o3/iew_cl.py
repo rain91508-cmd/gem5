@@ -678,6 +678,10 @@ class IEWCL(Component):
 
         # --- Pending buffers for control signals ---
         s.pending_ic_squash_seqnum = [0] * s.cfg_max_threads
+        # P7: the boundary's ALLOC POSITION, latched from the bc bus with
+        # the seqnum (same gate: bc_iew_squash[tid]).  The fan-out passes it
+        # to every downstream method; seqnum stays as the fixture/legacy path.
+        s.pending_ic_squash_pos = [0] * s.cfg_max_threads
 
         # --- Exported CalleeIfcCL ports (inputs from external blocks) ---
         # rename_to_iew: pass-through to dispatch.rename_to_iew.
@@ -717,6 +721,12 @@ class IEWCL(Component):
                         else 0
                     )
                     s.pending_ic_squash_seqnum[tid] = sn
+                    # P7: boundary position rides the same gate.
+                    s.pending_ic_squash_pos[tid] = (
+                        bus.bc_rename_squash_pos[tid]
+                        if tid < len(bus.bc_rename_squash_pos)
+                        else -1
+                    )
                 if tid < len(bus.stalls_drain) and bus.stalls_drain[tid]:
                     s.pending_stalls_drain[tid] = True
 
@@ -837,11 +847,14 @@ class IEWCL(Component):
             for tid in range(s.cfg_max_threads):
                 seqnum = s.pending_ic_squash_seqnum[tid]
                 if seqnum > 0:
+                    # P7: the boundary's alloc position (latched with the
+                    # seqnum) — the fan-out's FUNCTIONAL range key.
+                    pos = s.pending_ic_squash_pos[tid]
                     # R26: CallerIfcCL calls instead of direct sub-component calls
-                    s.ic_squash_dispatch(tid, seqnum)
+                    s.ic_squash_dispatch(tid, seqnum, pos)
                     s.ic_squash_iq(seqnum, tid)
                     # LSQ expects (squashed_num, tid) — same convention as IQ
-                    s.ic_squash_lsq(seqnum, tid)
+                    s.ic_squash_lsq(seqnum, tid, pos)
                     # BUGFIX: compute youngest pre-squash seqnum (max_seqnum)
                     # from IQ clusters at ic_squash time. WB's safety net uses
                     # `boundary < seqnum <= max_seqnum` to distinguish pre-squash
@@ -852,78 +865,77 @@ class IEWCL(Component):
                     # boundary < seqnum <= max_seqnum as squashed.
                     # max_seqnum gates the squash so recovery-path bundles
                     # (seqnum > max_seqnum, fetched after redirect) survive.
+                    # P7: the SEQNUM max scan was REMOVED by directive (its
+                    # consumers raise without positions); the arg stays 0
+                    # as inert diagnostic plumbing.
                     max_sn = 0
-                    # OPT_A: unroll the 5 clusters with per-cluster cfg bounds
-                    # (matches IQCL.up_bc_contribute convention). R23: no loop
-                    # over a tuple of cluster refs. R_FV02: range bound is the
-                    # compile-time-constant cfg_iq_size_* construct param.
-                    # IntIQ
+                    # P7: position-domain max scan — the youngest
+                    # PRE-squash position still resident in the IQs
+                    # (entry alloc positions are install-time payload).
+                    max_sn_pos = -1
                     for _i in range(s.cfg_iq_size_int):
                         _e = s.iq.int_iq.state_entries[_i]
                         if (
                             _e["valid"]
                             and _e["tid"] == tid
-                            and _e["seqnum"] > seqnum
-                            and _e["seqnum"] > max_sn
+                            and _e.get("alloc_no", -1) > pos
+                            and _e.get("alloc_no", -1) > max_sn_pos
                         ):
-                            max_sn = _e["seqnum"]
-                    # FloatIQ
+                            max_sn_pos = _e["alloc_no"]
                     for _i in range(s.cfg_iq_size_float):
                         _e = s.iq.float_iq.state_entries[_i]
                         if (
                             _e["valid"]
                             and _e["tid"] == tid
-                            and _e["seqnum"] > seqnum
-                            and _e["seqnum"] > max_sn
+                            and _e.get("alloc_no", -1) > pos
+                            and _e.get("alloc_no", -1) > max_sn_pos
                         ):
-                            max_sn = _e["seqnum"]
-                    # BranchIQ
+                            max_sn_pos = _e["alloc_no"]
                     for _i in range(s.cfg_iq_size_branch):
                         _e = s.iq.branch_iq.state_entries[_i]
                         if (
                             _e["valid"]
                             and _e["tid"] == tid
-                            and _e["seqnum"] > seqnum
-                            and _e["seqnum"] > max_sn
+                            and _e.get("alloc_no", -1) > pos
+                            and _e.get("alloc_no", -1) > max_sn_pos
                         ):
-                            max_sn = _e["seqnum"]
-                    # VectorIQ
+                            max_sn_pos = _e["alloc_no"]
                     for _i in range(s.cfg_iq_size_vector):
                         _e = s.iq.vector_iq.state_entries[_i]
                         if (
                             _e["valid"]
                             and _e["tid"] == tid
-                            and _e["seqnum"] > seqnum
-                            and _e["seqnum"] > max_sn
+                            and _e.get("alloc_no", -1) > pos
+                            and _e.get("alloc_no", -1) > max_sn_pos
                         ):
-                            max_sn = _e["seqnum"]
-                    # MemIQ
+                            max_sn_pos = _e["alloc_no"]
                     for _i in range(s.cfg_iq_size_mem):
                         _e = s.iq.mem_iq.state_entries[_i]
                         if (
                             _e["valid"]
                             and _e["tid"] == tid
-                            and _e["seqnum"] > seqnum
-                            and _e["seqnum"] > max_sn
+                            and _e.get("alloc_no", -1) > pos
+                            and _e.get("alloc_no", -1) > max_sn_pos
                         ):
-                            max_sn = _e["seqnum"]
-                    s.ic_squash_wb(tid, seqnum, max_sn)
+                            max_sn_pos = _e["alloc_no"]
+                    s.ic_squash_wb(tid, seqnum, max_sn, pos, max_sn_pos)
                     # ADR 0033 §12 Q16: FUPool force-early-complete on squash.
                     # FUPool iterates in-flight bundles matching (tid, seqnum)
                     # and fires fu_early_complete immediately (bypasses normal
                     # speculation timing, unblocks dependents for faster IQ drain).
-                    s.ic_squash_fu_pool(tid, seqnum, max_sn)
+                    s.ic_squash_fu_pool(tid, seqnum, max_sn, pos, max_sn_pos)
                     # rv64ui-p-bge fix: mark in-transit instructions in
                     # ReadOperand buffers (state_fromiq/pending_fromiq) as
                     # squashed. These were issued by the IQ BEFORE the squash
                     # (with squashed=False) and are now in ReadOperand's
                     # 1-tick buffer, waiting to be sent to FUPool.
-                    s.ic_squash_ro_int(tid, seqnum)
-                    s.ic_squash_ro_float(tid, seqnum)
-                    s.ic_squash_ro_branch(tid, seqnum)
-                    s.ic_squash_ro_vector(tid, seqnum)
-                    s.ic_squash_ro_mem(tid, seqnum)
+                    s.ic_squash_ro_int(tid, seqnum, pos)
+                    s.ic_squash_ro_float(tid, seqnum, pos)
+                    s.ic_squash_ro_branch(tid, seqnum, pos)
+                    s.ic_squash_ro_vector(tid, seqnum, pos)
+                    s.ic_squash_ro_mem(tid, seqnum, pos)
                     s.pending_ic_squash_seqnum[tid] = 0
+                    s.pending_ic_squash_pos[tid] = 0
 
         s.up_control = up_control
         s.add_constraints(

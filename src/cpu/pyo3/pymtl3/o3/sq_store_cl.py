@@ -139,6 +139,7 @@ class SQStoreCL(Component):
                     "seqnum": 0,
                     # P1 (plan-set 2026-09-05): ROB slot index (identity key).
                     "rob_idx": 0,
+                    "alloc_no": 0,
                     "phys_addr": 0,
                     "size": 0,
                     "store_data": 0,
@@ -437,6 +438,7 @@ class SQStoreCL(Component):
         )
         s.pending_insert_seqnum = 0
         s.pending_insert_rob_idx = 0  # P1
+        s.pending_insert_alloc_no = 0  # P7
         s.pending_insert_size = 0
         s.pending_insert_data = 0
         s.pending_insert_sq_head = 0
@@ -563,6 +565,8 @@ class SQStoreCL(Component):
         )
         s.pending_commit_stores = False
         s.pending_commit_stores_youngest = 0
+        # P7: the retiring head's alloc position (-1 = seqnum path)
+        s.pending_commit_stores_pos = -1
         s.pending_commit_stores_tid = 0
 
         # Processed flags
@@ -694,11 +698,13 @@ class SQStoreCL(Component):
                 force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
                 # P1 (plan-set 2026-09-05): ROB slot index (identity key).
                 rob_idx=0,
+                alloc_no=0,
             ):
                 s.pending_insert = True
                 s.pending_insert_sq_idx = sq_idx  # ADR 0024 D1
                 s.pending_insert_seqnum = seqnum
                 s.pending_insert_rob_idx = rob_idx  # P1
+                s.pending_insert_alloc_no = alloc_no  # P7
                 s.pending_insert_size = size
                 s.pending_insert_data = 0
                 s.pending_insert_sq_head = sq_head
@@ -1132,9 +1138,11 @@ class SQStoreCL(Component):
             # parent's CallerIfcCL //= pass-through and the Commit block's
             # positional call s.commit_stores(selected_tid, seqnum).  All
             # direct callers use keyword args, so the reorder is safe.
-            def method(tid=0, youngest_seqnum=0):
+            def method(tid=0, youngest_seqnum=0, retire_pos=-1):
                 s.pending_commit_stores = True
                 s.pending_commit_stores_youngest = youngest_seqnum
+                # P7: retiring head's alloc position (pos path)
+                s.pending_commit_stores_pos = retire_pos
                 s.pending_commit_stores_tid = tid
 
             return method
@@ -1438,6 +1446,7 @@ class SQStoreCL(Component):
                 entry["valid"] = True
                 entry["seqnum"] = s.pending_insert_seqnum
                 entry["rob_idx"] = s.pending_insert_rob_idx  # P1
+                entry["alloc_no"] = s.pending_insert_alloc_no  # P7
                 entry["phys_addr"] = 0
                 # ADR 0024 D1: size/vaddr are EXECUTE-time fields owned by
                 # execute_store (written directly to the entry by parent's
@@ -2112,6 +2121,7 @@ class SQStoreCL(Component):
                         entry["tid"],
                         squashed=False,
                         rob_idx=entry["rob_idx"],
+                        alloc_no=entry.get("alloc_no", 0),
                     )
                     _byp.is_sc = entry["is_sc"]
                     s.lsq_execute_resp(_byp)
@@ -2138,6 +2148,7 @@ class SQStoreCL(Component):
                             entry["tid"],
                             fi,
                             rob_idx=entry["rob_idx"],
+                            alloc_no=entry.get("alloc_no", 0),
                         )
                     )
                     entry["execute_resp_notified"] = True
@@ -2458,6 +2469,7 @@ class SQStoreCL(Component):
                                 entry["dest_phys_reg"],
                                 is_sc=True,
                                 rob_idx=entry["rob_idx"],
+                                alloc_no=entry.get("alloc_no", 0),
                             )
                         )
                         s.fu_real_complete(
@@ -2960,6 +2972,7 @@ class SQStoreCL(Component):
                 s.pending_insert_is_atomic = False
                 s.pending_insert_tid = 0
                 s.pending_insert_rob_idx = 0  # P1
+                s.pending_insert_alloc_no = 0  # P7
                 s.pending_set_phys_addr = False
                 s.pending_set_phys_addr_idx = 0
                 s.pending_set_phys_addr_paddr = 0
@@ -2975,6 +2988,7 @@ class SQStoreCL(Component):
                 s.pending_set_reservation_pc = 0  # rv64ua
                 s.pending_commit_stores = False
                 s.pending_commit_stores_youngest = 0
+                s.pending_commit_stores_pos = -1
                 s.pending_commit_stores_tid = 0
                 s.pending_insert_is_sc = False
                 s.pending_insert_is_release = False
@@ -3213,6 +3227,16 @@ class SQStoreCL(Component):
                 if s.pending_commit_stores:
                     tid = s.pending_commit_stores_tid
                     youngest = s.pending_commit_stores_youngest
+                    _ret_pos = s.pending_commit_stores_pos
+                    # P7: the seqnum fallback was REMOVED by directive — a
+                    # canWB pass without the retiring position is a hard error.
+                    if _ret_pos < 0:
+                        raise RuntimeError(
+                            "P7: commit_stores canWB pass without a retire "
+                            f"position (pending_commit_stores_pos="
+                            f"{_ret_pos}) — the seqnum fallback was removed "
+                            "by directive"
+                        )
                     base = tid * s.cfg_sq_per_thread
                     # BUGFIX (ring-wrap): guard on count > 0 and move
                     # break-on-tail to END of loop body. When head == tail
@@ -3235,7 +3259,7 @@ class SQStoreCL(Component):
                             # before the canonical non-spec release (A)+(B).
                             if (
                                 sq_entry["valid"]
-                                and sq_entry["seqnum"] <= youngest
+                                and sq_entry.get("alloc_no", -1) <= _ret_pos
                                 and not sq_entry["canWB"]
                                 and not sq_entry["is_sc"]
                             ):

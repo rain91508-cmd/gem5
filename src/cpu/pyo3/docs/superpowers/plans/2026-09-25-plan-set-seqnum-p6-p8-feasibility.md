@@ -27,7 +27,7 @@
 | D1 | Landing order P6/P7/P8 | **RULED 2026-09-25** | **P6 → P8 → P7** |
 | D2 | P6 policy authority | **RULED 2026-09-25 (user)** | RR + inline backfill supersedes spec §2.4 OldestReady. Goal: thread fairness + full commit-bandwidth use. OldestReady branch deleted (user: "simply use round robin"); spec edit at merge. |
 | D3 | P6 key provenance | **RULED — MOOT (user)** | RR+backfill compares no ages → no head_age_key, no sanctioned seqnum read. Deleted from the plan. |
-| D4 | P7 dispatch-FIFO skid filter | **RULED (user)** | Blanket per-thread drain: every instruction of the squashed thread NOT in the ROB is squashed (sound — the boundary is always in-ROB, pre-ROB is always younger). No bb_idx filter, no count cut, no seqnum. Verify: FIFO holds only pre-insert instructions; per-thread scoping; decode-side refill. |
+| D4 | P7 dispatch-FIFO skid filter | **RULED (user) — MECHANISM CORRECTED in implementation** | Blanket drain was the INTENT, but the code proved the FIFO holds **POST-ROB-insert** instructions awaiting IQ dispatch (the old filter's `seqnum <= boundary` keep-branch; gate evidence: an unconditional drain orphaned the correct-path head `pc=0x800004fc` — its FIFO copy was dropped, so it never reached the IQ → `rv64mi-p-illegal` wedge at ~6000c, caught by LRSC_DEBUG). **Final mechanism: position-based drain** — drop FIFO entries with `alloc_no > boundary_pos` (wrong-path present), KEEP `<=` (correct-path in-ROB); seqnum fallback for fixtures. This is the user's D4 intent with the boundary test the code requires. |
 | D5 | P7 FU/WB epoch binding + SRE re-key depth | **RULED — REVISED (user, code-verified)** | Bare rob_idx range checks in FU/WB/IQ are sound WITHOUT sre_id epoch binding: the free-on-complete discipline (rob_cl Phase-3 gate `in_range ∧ can_commit ∧ ¬reclaimed` + persistent free-walk + count-based alloc) guarantees a slot is allocatable only after every downstream copy drained. No sre_id on issue bundles. Free-on-complete becomes a documented, asserted load-bearing invariant. FULL SRE re-key to rob_idx ranges still stands (the SRE's own keys). |
 | D6 | P7 `entry.squash_seq` stamp disposition | **RULED (user)** | delete — zero functional readers; `reclaimed` bit + SRE union own free-once. |
 | D7 | P8 wrap-aliasing guard for rob_idx ckpt tags | **PROVISIONAL (default adopted)** | Tag = (rob_idx, 2-bit window-generation from the ROB's alloc-wrap counter, per thread); restore ranks by extended distance `genΔ × M + age` (~11-bit mini-seqnum, monotonic across 4 windows, ZERO seqnum reads) + construction-time assert `NumCheckpoints × Interval < per-thread partition` + boot-slot next_free reset fix. Contest to flip to assert-only. |
@@ -270,6 +270,302 @@ report.
 
 ---
 
+## P7 IMPLEMENTATION STATUS (direct implementation, in progress 2026-09-26)
+
+**Architecture decided during implementation (supersedes the analyzer's
+"sre_id on issue bundle" and "delete the max_sn scan" specifics):**
+
+- **Position key:** the ROB keeps a per-thread running **allocation
+  counter** `_state_alloc_count` (HW: 2-bit window generation + slot index —
+  the P8 tag shape; zero seqnum reads). A live entry's alloc position =
+  `alloc_count − age(slot)`, `age = (tail − slot) mod max_entries`.
+  Absolute positions are captured wherever needed (SRE boundary/youngest,
+  squash boundary, checkpoint triggers) and compared as **totals** — this is
+  the same role seqnum played but on a narrow key.
+- **SRE dict** is now `{state, youngest_pos, boundary_pos}` (seqnum fields
+  and the dead `oldest` deleted); `_in_sre_union(tid, alloc_no)`; drain =
+  `last_retired_alloc_no ≥ youngest_pos` (retire records
+  `_state_last_retired_alloc_no` per retirement). Transition/lowering
+  compare captured positions (total order within 4 windows = safe; the
+  both-retired corner cases were proven harmless by case analysis).
+- **Boundary transport:** every squash origin (trap / squashAfter / IEW
+  violation / branch mispredict) ships the **unoffset instruction slot +
+  boundary-prev flag** — new bc fields `bc_rename_squash_instr_rob_idx` /
+  `bc_rename_squash_boundary_prev` — because the pre-decremented P8 value
+  (−1) collides a slot-0 wrap with the empty-ROB sentinel. The ROB/o3_control
+  derive `boundary_pos = pos(instr) − prev` (wrap-proof); empty-ROB fallback
+  = `_state_last_retired_alloc_no`.
+- **Walk:** `RenameROBSquashWalkReq` gains the same (instr, prev) pair;
+  SQ_pos derivation in the walk method; walk state carries SQ_pos (index 8
+  of the pending tuples) + `_state_walk_sq_pos`. Phase-2 START bound =
+  `_state_ckpt_alloc_no` (save: trigger's alloc_no from the insert resp
+  `rob_alloc_no`; restore: mispredict → per-slot stored position
+  `_state_ckpt_alloc_no_slots[restore_ckpt_id]`; trap → boundary pos).
+- **`entry.squash_seq` DELETED (D6)** — field, write, diag reads.
+- **IQ issue-time checks** (int_iq 4 sites, mem_iq 2 sites) re-keyed via
+  local `_sre_wrong_path(entry, sre)` helper using the shadow meta
+  (`boundary_pos` + per-thread `alloc_count`/`tail_ptr`/`max_entries`
+  repeated into every shadow entry by `iq_cl.up_distribute_sre_shadow`);
+  standalone fixtures without meta fall back to the seqnum comparison
+  (never reached at runtime).
+
+**DONE so far:** rob_cl core (state/helpers/SRE/walk/ff squash+retire+drain/
+sre_query/ckpt save+restore+per-slot store/stamp delete), interfaces
+(walk req, ROBSquashReq, CommitToROBReq, insert resp `rob_alloc_no`,
+CkptSave `alloc_no`+`ckpt_id`, CkptRestore `rob_idx`/`rob_idx_prev`/
+`restore_ckpt_id`, bc bus instr/prev), commit origins + fire + rob_req,
+o3_control bus+walk builder, rename save/restore calls + `_p8_trig_alloc_no`,
+iq_cl shadow shape, int_iq, mem_iq.
+
+**REMAINING (in order):**
+1. `commit` window export: add `alloc_count` (+max_entries if missing) to
+   `rob_read_head` resp → commit Section-7 refresh → bc bus; compute each
+   origin's `boundary_pos` there (position travel for the fan-out).
+2. **alloc_no as identity payload** (thread like rob_idx): rename
+   `ri_inst_*` bundle → dispatch_cl → IQ entry dict → `iq_issue_req` →
+   ReadOperand buffers → FU bundles; WB completion buffers; LSQ
+   insert_load/insert_store (lq/sq entries already carry rob_idx).
+   Rationale: entries must carry their OWN position — snapshots go stale
+   for post-redirect entries, which is exactly the max_seqnum-guard bug.
+3. **iew fan-out** (`up_control`, iew_cl:808-899): latch
+   `pending_ic_squash_pos` (boundary_pos), keep the 5-cluster max scan but
+   **position-based** (max entry alloc_no > boundary_pos → `max_sn_pos`;
+   plan said delete — deviation reported; deleting needs a new ROB→iew SRE
+   channel), pass (tid, boundary_pos, max_sn_pos) to
+   `ic_squash_{dispatch,iq,lsq,wb,fu_pool,ro_*}`.
+4. Downstream predicates: `dispatch` (D4 = **blanket per-thread drain, no
+   predicate**), `int/mem_iq` ic_squash methods (what they do beyond the
+   done shadow checks), `lsq_parent/lq_core/sq_store` walks (entries carry
+   alloc_no; boundary = boundary_pos; commit-boundary pops → per-retire
+   rob_idx equality via ADR-0008 pass-through — entries carry alloc_no so
+   pops can also be `alloc_no ≤ last_retired`… decide per site),
+   `fu_pool` (window `boundary_pos < an ≤ max_sn_pos`), `write_back`
+   (`pending_squash_boundary` → pos; oldest-mispredict prescan → position
+   pick), `read_operand_base` ro_* squash methods.
+5. `rename_cl` beat classification: per-beat phase bit (plan) or
+   position compare vs bc squash pos; held-inst verify item.
+6. Compile → 4-ELF gate (baselines: add 2453 / bne 2482 / illegal 4573 /
+   lrsc 17416, seed 42, hashseed 1, logs in /tmp/p7base/) → fv-strict →
+   merge to canonical as patches onto HEAD → verify → commit.
+
+**GATE (2026-09-26):** full copy compiles; elaboration + first run fixed
+through three failure classes (now TRAPS #32: nested-def-in-update-block,
+module-level helper scope, builder/factory `alloc_no` kwarg chains).
+**rv64ui-p-add PASS exit=1 @2453 cycles — byte-exact pristine baseline.**
+bne / illegal / lrsc running. Implementation chain completed: rob_cl core →
+interfaces → commit origins/boundary_pos → o3_control → rename
+save/restore/beat-phase-bit → iq shadow + int/mem predicates → dispatch D4
+blanket drain → iew fan-out (pos latch + max-sn position scan) → lsq
+parent/lq/sq walks+pops → fu_pool gates → write_back windows/prescan →
+   read_operand marks.
+
+**B2 ROOT CAUSE (2026-09-26, analyzer) — P7 re-keyed the walk's Phase-2
+START bound and broke forward replay.** The walk's Phase-2 (replay) start
+was re-keyed to read the shared register `_state_ckpt_alloc_no[tid]`
+(written by every checkpoint SAVE). On a mispredict, commit issues the
+ckpt-restore and the squash/walk request in the SAME cycle, so the walk
+reads the LAST SAVE's trigger position (tail-side, e.g. 415) instead of
+replaying from the oldest live entry — 415 > SQ_pos (375) ⇒ the start scan
+finds nothing ⇒ **Phase-2 emits ZERO beats on every schedule** (walk-beat
+census: 485/485 beats phase=1, zero phase=0). Survivors' post-checkpoint
+mappings are never re-SET into RenameMap, so a surviving instruction can
+commit and free its old phys reg while `spec_map` still holds the
+checkpoint's stale value ⇒ `PHYS_REG_INVARIANT DOUBLE-ALLOC` (e.g. P19 at
+retire of rob_idx 182) — and the SYMPTOM is schedule-probabilistic while
+the DEFECT is schedule-independent. Canonical keys the start on the
+REQUEST-carried `rob_squash_walk_ckpt_seqnum`, which the caller leaves at 0
+⇒ replay-all-from-oldest-live. **Also a plan deviation:** the P7 site map
+marked "Phase-2 START … P8 scope / correct unchanged under P7"; the
+implementation re-keyed it anyway — that deviation is the bug.
+**Corrected mechanism (in-spec, faithful to canonical):** Phase-2 START =
+the oldest live entry (head), stop at `SQ_pos`; the request carries no
+checkpoint bound in canonical either (field is always 0), so replay-all is
+the canonical semantic. `_state_ckpt_alloc_no` is demoted to a
+diagnostic/verification mirror (keeping it as the walk's authority is what
+broke this). Do NOT "improve" this by carrying a real ckpt bound — that
+would change canonical behavior and is out of P7 scope. Guard: walk-beat
+phase census + a full-budget stream check (see B1 note below).
+**Consequence for B1:** the earlier "5 missing re-execution writes"
+(illegal, first 960 cycles) is exactly what a never-firing Phase-2
+predicts — B1's "tooling artifact" verdict compared only the FINAL line at
+full budget, not the full stream; after the fix, re-run a full-budget
+STREAM comparison (not just the halt line) to settle whether B1 was also
+this defect's symptom.
+
+**MERGE ATTEMPT (2026-09-26) — STOPPED by the stop-rule.** The patch
+applied to canonical cleanly (22 files, 0 rejects, canonical byte-identical
+to the copy after apply; diagnostics stripped first) and the per-file audit
+found NO translation error (all changes class a/b; leftover seqnum reads
+are the known by-design set). It stopped on the commit-log halt gate:
+`rv64ua-p-lrsc` under `tools/diag/commit_log.py` **asserts deterministically
+2/2** at `cyc=867` — `rename_map_cl.py:1420 BGE_DBG PHYS_REG_INVARIANT
+DOUBLE-ALLOC class=0 phys_regs={16} pend_set=True pend_commit=True` —
+while **pristine HEAD halts under the identical env/schedule
+(`# HALTED cyc=19273 exit=1`)**. Schedule-dependence confirmed:
+`PYTHONHASHSEED=1` → P7 halts (16386, repeatable); `PYMTL3_DETERMINISTIC_SCHED`-style runs halt on BOTH sides (P7 18309, base 19291 → the
+documented ±900 tie class). So **B2 is RE-OPENED with a concrete
+reproducer** — it is a real, schedule-exposed P7 defect, not resolved by
+the sentinel fix (that fix removed one trigger; this schedule family has
+another). Canonical was restored to HEAD; nothing staged; the copy
+(diagnostics stripped) and `/tmp/p7_merge.patch` remain on disk.
+Repro: `cd src/cpu/pyo3 && PYO3_PYMTL3_COPY=<copy> <venv>python3
+tools/diag/commit_log.py --elf riscv-tests/isa/rv64ua-p-lrsc` (default env;
+note the tool's default `--max-cycles 960` still contains cyc 867).
+Most-implicated machinery (per the earlier B2/B1 hypothesis): the Phase-2
+replay / checkpoint-restore position path (`_state_ckpt_alloc_no` +
+`_state_ckpt_alloc_no_slots` derivation, rename beat-phase + restore
+consumption) — root-cause before re-attempting the merge.
+
+**GATE ROUND 4 (2026-09-26) — B1/B2 RESOLVED (both were measurement
+artifacts of the commit_log driver's default 960-cycle window).**
+> **SUPERSEDED for B2 by the MERGE ATTEMPT note above:** the "not
+> reproducible post-fix" conclusion was schedule-specific (PYTHONHASHSEED=1
+> clean); the default-env schedule asserts deterministically. B1's
+> resolution stands.
+- **B1 = TOOLING ARTIFACT, not a P7 bug.** `tools/diag/commit_log.py`
+  defaults to `--max-cycles 960`; all "stream" logs were 960-cycle
+  prefixes, and the "5 missing final writes" were simply the base being a
+  few commit-events further along inside that fixed window (a commit-phase
+  rate difference, not lost instructions). With a real budget the copy
+  HALTS: `rv64mi-p-illegal` copy `# HALTED cyc=4574 exit=1` — **identical
+  cycle and identical final committed instruction as the base (4574)**.
+- **B2 = not reproducible post-sentinel-fix.** The single
+  `PHYS_REG_INVARIANT DOUBLE-ALLOC` sighting predates the ckpt-sentinel
+  fix (round 2, fix 3). Post-fix full-budget runs halt cleanly and
+  deterministically on both trees: copy `lrsc # HALTED cyc=16386 exit=1`
+  (repeat run: 16386 again), base `17390 exit=1`. Single non-repro is not
+  proof — the remote full regression is the watchpoint; the assert args
+  (`phys_regs={16} pend_set=True pend_commit=True`) are recorded here for
+  any future sighting.
+- Cycle-delta note: across drivers the same copy is +892 slower
+  (pyo3_run_one) and 1004 faster (commit_log) than base on lrsc — the
+  documented schedule/source-layout tie-sensitivity class (add/bne are
+  cycle-EXACT in both drivers).
+**Fixes F1–F4 applied this round:** F1 boundary-slot-freshness invariant
+comment + `[last_retired, alloc_count]` assert at the derivation; F2
+`SQUASHING`-SRE **half-range** assert (`alloc_count − youngest_pos <
+2·max_e` — the mod-4M wrapping counter is only orderable inside half its
+modulus, i.e. 2 windows; an earlier draft said 3 windows, corrected after
+the gen-wrap review) + the HW (gen+idx / 4-window / wrap-aware difference)
+contract documented in `_rob_sre_query`; F3 near-full-ring stop-shape note
+at the §3.5 walk stop (pre-existing shape, preserved); F4 dispatch drain
+fails loud on a missing `ri_inst_alloc_no` instead of failing open. The
+asserts were exercised by every gate run (illegal/lrsc/add/bne) without
+firing.
+
+**GATE ROUND 3 (2026-09-26) — USER DIRECTIVE: seqnum fallbacks removed,
+replaced with `raise`.** Every `pos is None → seqnum` fixture fallback is
+gone; a missing position is now a loud hard error naming the site. Files
+touched: int_iq/mem_iq (`_sre_wrong_path`), dispatch (`_p7_fifo_keep`),
+rename (beat classification, serialize-held survival test + DR-twin
+position stamping at the insert site), lsq_parent (squash-walk entry),
+lq_core (force_ack + commit_loads pop), sq_store (commit_stores canWB
+pass), write_back (direct mark, prescan filter, oldest-mispredict pick
+now by min-alloc-position, younger-mark, main-loop window, insert-mark),
+fu_pool (both ic_squash loops: force-match by `alloc_no == boundary_pos`
++ window), read_operand (mark), iew (SEQNUM max-sn scan DELETED — its
+consumers raise now; `max_sn = 0` inert). The only remaining seqnum
+reads are by-design (P2 equality identity, P5 positional store-set, P8
+checkpoint machinery, latch-as-activity-flags, diagnostics).
+Re-gate after the directive: **add 2453 EXACT, bne 2482 EXACT, illegal
+4575, lrsc 18308 — all PASS, no raise fired** (B1/B2 stream findings
+from Gate Round 2 remain open).
+
+**GATE ROUND 2 (2026-09-26) — NOT PASSED; MERGE BLOCKED.** Three root-cause
+fixes landed during the gate (all kept):
+1. **Window-refresh ordering** (commit_cl): `_next_bc_rob_*` (alloc ptr /
+   count / max_entries / last-retired) were refreshed in Section 7, AFTER
+   the squash origins — origins saw the per-cycle reset zeros, so
+   `_p7_boundary_pos` fell back to −1 on EVERY squash; the bc bus delivered
+   `pos=-1` everywhere, WB's position windows then marked correct-path
+   completions squashed → heads that never execute (`rv64mi-p-illegal`
+   wedge @~6000c, first found via LRSC_DEBUG + a runtime probe script).
+   Fix: refresh the window state immediately after rob_resp assembly
+   (before the origin loop).
+2. **Dispatch D4 correction** (see the D4 ruling row): the FIFO holds
+   POST-insert instructions; blanket drain orphaned the correct-path head's
+   dispatch → position-based keep/drop (`_p7_fifo_keep`).
+3. **ckpt_alloc_no boot sentinel −1** (rob_cl, 4 sites): the seqnum world's
+   "no checkpoint" sentinel is 0 = *before all*, but position 0 is
+   entry-0's real slot; 0-initialized bound made the boot-window Phase-2
+   start skip entry 0.
+
+Gate results on the final copy: **rv64ui-p-add 2453 EXACT, rv64ui-p-bne
+2482 EXACT** (PASS, byte-equivalent); **rv64mi-p-illegal PASS 4575
+(baseline 4573, +2)**; **rv64ua-p-lrsc PASS 18308 (baseline 17416,
++892)**; `cl_checker --fv-strict` **0 violations** (pre-probe).
+**Two blockers found by the stream gate (base is byte-deterministic under
+PYTHONHASHSEED=1 — proven by a base-vs-base control, 0-line diff):**
+- **B1 — rv64mi-p-illegal commit-stream tail divergence:** the copy's
+  normalized stream lacks the base's final 5 register writes (pcs
+  0x80000008..0x24, x31/x30) and ends its log at a different final retire
+  (copy: pc 0x4 seq 1638; base: pc 0x28 seq 1613). Hypothesis trail:
+  zero Phase-2 (p2=True) beats were observed for the whole run under the
+  P7_BEAT probe (all 314 beats were Phase-3) — i.e., replay never fires in
+  the copy. Next: compare rename's `_next_ckpt_seqnum` (walk-req source)
+  vs the ROB's `_state_ckpt_alloc_no` authority per squash — the probe
+  shows the walk req carried `ckpt_seq=0` while the ROB had already saved
+  `seq=1/alloc_no=0` (two authorities disagree at the boot squash: the
+  seqnum SENTINEL 0 vs a REAL position 0).
+- **B2 — rv64ua-p-lrsc nondeterministic PHYS_REG_INVARIANT double-alloc:**
+  `rename_map_cl.py:1420 BGE_DBG PHYS_REG_INVARIANT cyc=870: DOUBLE-ALLOC
+  class=0 phys_regs={16} pend_set=True pend_commit=True` — fired once on
+  the copy under the commit_log driver; the copy's rerun and base's run
+  did not fire it (schedule-dependent, P7 changes source layout → det-sched
+  order). A real invariant violation even if schedule-exposed; likely the
+  same missed/misclassified Phase-2 replay family as B1.
+**Copy-only diagnostics left IN PLACE (env-gated, MUST BE STRIPPED AT
+MERGE):** `P7_BEAT_LOG` prints in rename_cl (beat classification),
+rob_cl (`P7_P2SCAN` walk inputs, `P7_CKPT_SAVE` save apply). All earlier
+probe prints (P7_WB_LOG/P7_DRAIN_LOG/P7_SRE_DIAG variants) were stripped;
+`py_compile` clean.
+
+**P7 MERGED (2026-09-26, merge+audit agent) — gate PASS on canonical.** The
+`sa-p7-squash-ranges-pymtl3` change set (22 model files, diagnostics already
+stripped) was applied onto clean canonical HEAD `9ea90f547d` per-file
+(`patch -p0`, 0 rejects, no `.orig`, canonical byte-identical to the copy after
+apply, `py_compile` clean on all `o3/` + `o3/interfaces/`). Per-file audit:
+every hunk class (a) semantics-preserving re-key or (b) intentional
+assert/comment/hard-error (the seqnum-fallback→`raise` directive + F1–F4);
+**no SUSPECT**. High-risk semantics verified: `(slot, prev)` boundary
+derivation `pos(instr) − prev` (wrap-proof; a pre-decremented `rob_idx−1`
+collides a slot-`max_e−1` wrap with the empty sentinel), walk phase bits, D4
+keep `alloc_no ≤ boundary_pos` / drop `>` (FIFO-is-post-insert), LQ pop stop
+`alloc_no > robhi_alloc_no` / SQ `alloc_no ≤ retire_pos`, WB/FU window
+`boundary_pos < an ≤ max_sn_pos` with force-match `==`, and fixture-only raise
+reachability.
+**NEW site-map scope cross-check:** every re-keyed site was checked against the
+P7 site map. The only site the map assigns elsewhere that had been re-keyed is
+the walk Phase-2 START (map: "P8 scope … correct unchanged under P7") — the B2
+defect. The fix restores canonical semantics (Phase-2 starts at the **oldest
+live entry**; the request ckpt bound stays 0; `_state_ckpt_alloc_no` /
+`_state_ckpt_alloc_no_slots` are save/restore-maintained **diagnostic mirrors
+only** — the walk must not read them), and **no other out-of-scope site was
+re-keyed**. (The restore scan's position mirror is P8-adjacent but recorded in
+the P7 DONE list as save/restore plumbing; it is a faithful image of
+`seqnum > rseqnum`.)
+Leftover seqnum reads are by-design only: P2 equality identity, P5 store-set,
+P8 ckpt machinery, activity/age flags (commit's IEW age guard
+`ic_squash_seqnum ≤ rob_youngest` plus the `_state_youngest_seqnum` /
+`_state_committed_seqnum` exports that feed the diagnostic seqnum payload), and
+diagnostics.
+**Canonical gate (PYO3_PYMTL3_COPY unset, PYTHONHASHSEED=1, seed 42):** add
+2453 / bne 2482 / illegal 4575 / lrsc 19290 — all PASS exit=1 and
+**cycle-identical to pristine HEAD** under `PYMTL3_DETERMINISTIC_SCHED=1` (the
+default schedule is id/ASLR-random; raw pristine add/bne/illegal/lrsc =
+2414/2135/4534/19290). The nominal baselines 4573/17416 did not reproduce for
+**pristine either** under this env; merged == pristine is the operative check.
+`rv64ua-p-lrsc` under `tools/diag/commit_log.py` default env
+`--max-cycles 20000`: 3/3 `# HALTED cyc=17417 exit=1`, zero
+`PHYS_REG_INVARIANT`/assert text (pristine control 2/2 `cyc=19171 exit=1`).
+`rv64mi-p-illegal` normalized architectural stream vs pristine at 20000 cycles:
+206/206 lines, **diff 0** (B1 closed; only schedule-dependent `PERF_COUNTERS`
+differ). `cl_checker --fv-strict` run from inside the tree: **No violations
+found.** Docs: ADR 0010
+(`o3_control/adr/0010-p7-squash-positions-robidx.md`); ROB Block Spec
+§3.6.1–3.6.3 amended; `status.md` refreshed. **Staged, not committed** (owner's
+decision).
+
 ## Cross-fix-conflict map
 
 | Shared surface | P6 | P7 | P8 | Resolution |
@@ -280,6 +576,41 @@ report.
 | `rob_sre_query` extension (per-SRE boundary/youngest idx + alloc ptr) | — | owner | — | P7 only |
 | `rename_cl.py` | — | beat classification (deferred) | capture/save/restore/trap | P8 first per D1 |
 | `commit_cl.py` | pick swap | — | boundary key supply (already holds ic_misp_rob_idx) | additive |
+
+---
+
+## POST-MERGE CONSTRAINT AUDIT (2026-09-26) — no missing constraint
+
+Audit of the merged canonical for under-constrained scheduling (skill
+SCHED_BISECT method; the schedule-dependence that exposed B2 made this the
+right hunt). Result: **P7 adds/removes ZERO `M(...)<U(...)` /
+`U(...)<U(...)` declarations and requires none** — every P7-new same-tick
+cross-block pair is already covered by existing edges (verified-present,
+falsifiable, with declaration sites): dispatch `M(ic_squash)<U(up_process)`
+:1450 (D4 `pending_drain_pos`); WB :1190, ReadOperand :662, FUPool :2419,
+LSQParent :2121; IEW `M(backward_ctrl_in)<U(up_control)` :917 (pos latch);
+IQ `M(rob_sre_query)<U(up_distribute_sre_shadow)` :954 + per-cluster
+`U(distribute)<U(cluster.up_process)` :957-961; o3_control :624-633
+(commit→bus→squash_walk→rename chain, covering the new `_next_bc_*` pos
+fields); rename :3051-3052 (walk-phase read); rob :2775-2780.
+**Single static flag, judged a FALSE POSITIVE:** `PendingVarCheckPass` shows
+the P7-new `pending_squash_pos` written by LSQParent `ic_squash` and read by
+`up_squash_walk` with no edge *at that pair* — but it is transitively
+implied (`U(iew.up_control) < U(lsq.up_process) < U(lq_core.up_process) <
+U(up_squash_walk)`): injecting the reverse edge raises `UpblkCyclicError`
+(the forward path is already in the DAG), injecting the forward edge changes
+nothing (identical cycles), and schedule dumps place `iew::up_control`
+before `lsq::up_squash_walk` 10/10. Attribution: **pre-existing latent gap**
+— pristine already reports the same uncovered pair for `pending_squash`,
+`pending_squash_num`, `pending_squash_tid`, `pending_store_set_squash`; P7
+merely adds one variable to it (pass delta pristine 19/14 → canonical
+20/15). Do NOT add the redundant declaration (minimality). Empirical:
+`PYMTL3_SCHED_PERM_SEED` sweeps show **no observable flip** — canonical is
+cycle-identical to pristine per seed (lrsc 19290 across seeds 0-9 vs pristine
+0-5; add 2453 / bne 2482 / illegal 4575, seeds 0-3). Residual: the pass's
+construct-local-helper blind spot (TRAP #20) and seeds beyond 0-9; cheap next
+probe = extend the `dump_sched_hq` order census (no simulation) if a wider
+sweep is ever wanted.
 
 Default merge order (D1 rec): **P6 → P8 → P7**, one implementer per problem on
 its `sa-{problem}-pymtl3` copy, strict serialization (every problem touches
