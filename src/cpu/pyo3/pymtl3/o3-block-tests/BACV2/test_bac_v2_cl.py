@@ -2321,3 +2321,112 @@ class TestL2ConfigPassThrough:
         assert dut.bpu._cfg_l2_enable is True
         assert dut.bpu._cfg_predict_latency == 3
         assert getattr(dut.bpu, "l2", None) is not None
+
+
+# ---------------------------------------------------------------------------
+# 2A.3 — the two-PC split (BAC v2 §4.6, ADR-0049 §3)
+# ---------------------------------------------------------------------------
+
+
+class TestBACV2LookaheadPC:
+    """§4.6: generation reads and advances `lookaheadPC`; `bacPC` is committed
+    state and moves only on a finalized record. Under the one-cycle
+    configuration both stages are the same tick, so every site that resets the
+    committed PC must restore the lookahead to the same front — that parity is
+    what the in-model check raises on."""
+
+    def test_an_accepted_predict_advances_both_pcs_to_the_same_pc(self):
+        """Provisional advance + same-tick finalize leave the two registers
+        equal, which is the exit condition the one-cycle check asserts."""
+        bpu, ftq = make_stubs()
+        dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
+        dut.set_status(0, FTP_RUNNING)
+        bpu.script(predict_hook=not_taken())
+        cycle(dut, make_tick_req())
+        assert dut.get_pc(0) == 0x1020
+        assert dut._next_lookaheadPC[0] == 0x1020
+
+    def test_a_rejected_predict_advances_neither_pc(self):
+        """§4.5's hold is now a hold on BOTH registers: a provisional response
+        that never arrives cannot move the lookahead either."""
+        from o3.bac_v2_cl import BACStatusV2
+        from o3.interfaces.bpu_predict_ifc_v2 import BPUPredictFTResp
+
+        bpu, ftq = make_stubs()
+        dut = make_bac_v2(
+            bpu=bpu,
+            ftq=ftq,
+            cfg_initial_pc=0x1000,
+            bpu_script={
+                "predict_hook": lambda req: BPUPredictFTResp(
+                    valid=False, hist_full=True
+                ),
+            },
+        )
+        dut.set_status(0, BACStatusV2.Running)
+        cycle(dut, make_tick_req())
+        assert dut.get_pc(0) == 0x1000
+        assert dut._next_lookaheadPC[0] == 0x1000
+
+    def test_a_squash_restores_the_lookahead_to_the_committed_front(self):
+        """§4.6 rule 1: nothing younger than the squash had finalized, so the
+        restore is exact, not an approximation."""
+        from o3.interfaces.backward_ctrl_ifc import CommitInfo
+
+        bpu, ftq = make_stubs()
+        dut = make_bac_v2(bpu=bpu, ftq=ftq, bpu_script={"cur_bb_idx": 99})
+        dut.set_status(0, FTP_RUNNING)
+        dut.set_pc(0, 0x1000)
+        cycle(
+            dut,
+            make_tick_req(
+                bc_commit_squash=[True],
+                commit_info=[CommitInfo(pc=0x2000, mispredictInst=None)],
+                bc_bb_idx=[5],
+            ),
+        )
+        assert dut.get_pc(0) == 0x2000
+        assert dut._next_lookaheadPC[0] == 0x2000
+
+    def test_clear_states_restores_the_lookahead_to_the_committed_pc(self):
+        dut = make_bac_v2()
+        dut.set_pc(0, 0x1000)
+        dut.clear_states(0, 0x1234)
+        assert dut.get_pc(0) == 0x1234
+        assert dut._next_lookaheadPC[0] == 0x1234
+
+    def test_the_reset_mirror_includes_the_lookahead_pc(self):
+        """R17: every construct initializer is mirrored in `up_commit`'s reset
+        branch — a missing line there survives the reset and leaks into the
+        next test, so pin it directly."""
+        dut = make_bac_v2(cfg_initial_pc=0x8000)
+        dut.set_pc(0, 0xDEAD)
+        dut._next_lookaheadPC[0] = 0xBEEF
+        dut.sim_reset()
+        assert dut._next_lookaheadPC[0] == 0x8000
+        assert dut._state_lookaheadPC[0] == 0x8000
+
+    def test_the_one_cycle_parity_check_raises_when_only_bacpc_moves(self):
+        """Non-vacuity for the §4.6 check: a site that moves one register and
+        not the other is a hard failure, not a silent split."""
+        bpu, ftq = make_stubs()
+        dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
+        dut.set_status(0, FTP_RUNNING)
+        dut._next_bacPC[0] = 0x9000
+        with pytest.raises(AssertionError):
+            cycle(dut, make_tick_req())
+
+    def test_generation_reads_the_lookahead_pc(self):
+        """With the split armed (L2Enable), the window read and the predict
+        request both take their start PC from the lookahead; `bacPC` stays at
+        the committed front until a record finalizes."""
+        bpu, ftq = make_stubs()
+        dut = make_bac_v2(
+            bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000, cfg_l2_enable=True
+        )
+        dut.set_status(0, FTP_RUNNING)
+        dut._next_lookaheadPC[0] = 0x3000
+        bpu.script(predict_hook=not_taken())
+        cycle(dut, make_tick_req())
+        assert bpu.window_calls[0].start_pc == 0x3000
+        assert bpu.predict_calls[0].start_pc == 0x3000

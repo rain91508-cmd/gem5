@@ -203,6 +203,12 @@ class BACV2(Component):
         # R17: every construct initializer is mirrored exactly in the
         # `if s.reset:` branch of up_commit.
         s._state_bacPC = [s._cfg_initial_pc] * s._cfg_num_threads
+        # BAC v2 §4.6 lookahead state set: the ONLY speculative view BAC owns.
+        # Generation reads and advances this; `bacPC` is committed state and
+        # moves only on a finalized record.  Under the one-cycle configuration
+        # the two stages are the same tick, so the two registers hold the same
+        # value at every finalize.
+        s._state_lookaheadPC = [s._cfg_initial_pc] * s._cfg_num_threads
         s._state_bacStatus = [BACStatusV2.Idle] * s._cfg_num_threads
         s._state_next_resteer_ack = [False] * s._cfg_num_threads
         s._state_resteer_ack_output = [False] * s._cfg_num_threads
@@ -237,6 +243,7 @@ class BACV2(Component):
 
         # --- Per-thread next-state wires (committed by up_commit) ---------
         s._next_bacPC = [s._cfg_initial_pc] * s._cfg_num_threads
+        s._next_lookaheadPC = [s._cfg_initial_pc] * s._cfg_num_threads
         s._next_bacStatus = [BACStatusV2.Idle] * s._cfg_num_threads
         s._next_next_resteer_ack = [False] * s._cfg_num_threads
         s._next_resteer_ack_output = [False] * s._cfg_num_threads
@@ -554,6 +561,9 @@ class BACV2(Component):
             """
             s.ftq_squash(tid)
             s._next_bacPC[tid] = new_pc
+            # §4.6 rule 1: a committed-PC reset restores the lookahead to the
+            # same front — nothing younger than the squash had finalized.
+            s._next_lookaheadPC[tid] = new_pc
             s._next_bacStatus[tid] = BACStatusV2.Squashing
 
         def _check_signals_and_update(tid, tick_req):
@@ -864,7 +874,20 @@ class BACV2(Component):
                 s._next_bacStatus[tid] = BACStatusV2.FTQFull
                 return True
 
-            start_pc = s._next_bacPC[tid]
+            # §4.6 rule 1, checked where it can actually fail: under the
+            # one-cycle configuration accept and finalize are the same tick, so
+            # no speculative advance may be outstanding when generation starts.
+            # A reset site that moves one register and not the other raises
+            # here, in the composed gate, rather than silently splitting the
+            # two PCs before 2A.5 makes a divergence legal.
+            if not s._cfg_l2_enable:
+                assert s._next_lookaheadPC[tid] == s._next_bacPC[tid], (
+                    f"BAC §4.6: lookaheadPC {s._next_lookaheadPC[tid]:#x} != "
+                    f"bacPC {s._next_bacPC[tid]:#x} at tid={tid} under the "
+                    f"one-cycle configuration"
+                )
+
+            start_pc = s._next_lookaheadPC[tid]
             # align_down(start_pc, FT_SIZE).  FT_SIZE is a power of two, so the
             # mask is exact (and stays synthesizable, unlike / and %).
             wbase = start_pc & ~(FT_SIZE - 1)
@@ -939,7 +962,16 @@ class BACV2(Component):
                 branch_taken = False
                 pred_target = NO_PRED_TARGET  # §7 A-3 sentinel (BPU returns 0)
 
-            # --- INSERT (predicted program order), THEN advance, THEN re-check.
+            # --- PROVISIONAL (§4.6): the response the callee just returned is
+            #     the provisional answer, and only the lookahead consumes it.
+            #     Under the one-cycle configuration the finalize below is this
+            #     same tick, so the two advances land together; 2A.5 separates
+            #     them by `predict_latency` cycles and nothing here changes.
+            s._next_lookaheadPC[tid] = next_pc
+
+            # --- FINALIZE (predicted program order), THEN re-check fullness.
+            #     The finalized record is the only thing that carries `bb_idx`
+            #     and the only thing allowed to touch the FTQ or `bacPC`.
             s.ftq_insert(
                 FTQInsertReq(
                     ftq_tid=tid,
@@ -981,6 +1013,7 @@ class BACV2(Component):
 
         def set_pc(tid, pc):
             s._next_bacPC[tid] = pc
+            s._next_lookaheadPC[tid] = pc
 
         def set_status(tid, status):
             s._next_bacStatus[tid] = status
@@ -1001,6 +1034,7 @@ class BACV2(Component):
             s._pending_bac_resteer[tid] = None
             s._next_bacStatus[tid] = BACStatusV2.Running
             s._next_bacPC[tid] = committed_pc
+            s._next_lookaheadPC[tid] = committed_pc
             s._next_next_resteer_ack[tid] = False
             s._next_resteer_ack_output[tid] = False
             s.ftq_reset_state(tid)
@@ -1124,6 +1158,7 @@ class BACV2(Component):
                     s._pending_deactivate[tid] = False
                     s._next_bacStatus[tid] = BACStatusV2.Idle
                     s._next_bacPC[tid] = 0
+                    s._next_lookaheadPC[tid] = 0
                     s._next_resteer_ack_output[tid] = False
                     s.ftq_reset_state(tid)
                     status_change = True
@@ -1148,6 +1183,8 @@ class BACV2(Component):
                 # R17: exact mirror of the construct initializers.
                 s._state_bacPC = [s._cfg_initial_pc] * s._cfg_num_threads
                 s._next_bacPC = [s._cfg_initial_pc] * s._cfg_num_threads
+                s._state_lookaheadPC = [s._cfg_initial_pc] * s._cfg_num_threads
+                s._next_lookaheadPC = [s._cfg_initial_pc] * s._cfg_num_threads
                 s._state_bacStatus = [BACStatusV2.Idle] * s._cfg_num_threads
                 s._next_bacStatus = [BACStatusV2.Idle] * s._cfg_num_threads
                 s._state_next_resteer_ack = [False] * s._cfg_num_threads
@@ -1166,6 +1203,7 @@ class BACV2(Component):
             else:
                 for tid in range(s._cfg_num_threads):
                     s._state_bacPC[tid] = s._next_bacPC[tid]
+                    s._state_lookaheadPC[tid] = s._next_lookaheadPC[tid]
                     s._state_bacStatus[tid] = s._next_bacStatus[tid]
                     s._state_next_resteer_ack[tid] = s._next_next_resteer_ack[
                         tid
