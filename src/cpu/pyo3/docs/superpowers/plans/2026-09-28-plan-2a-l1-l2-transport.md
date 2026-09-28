@@ -134,7 +134,7 @@ cycles moved" claim — stream first, schedule dump if the stream matches and th
 count doesn't, and a copy-tree run before attributing anything across two
 trees.
 
-### 2A.2 — In-flight window record + finalize stage at latency 0 — **REVERTED**, it broke an ISA test
+### 2A.2 — accept/finalize split at latency 0 — **part A landed; the relocation is BLOCKED with a 5-second reproducer**
 - **Files:** `o3/bpred_unit_v2_cl.py`. New state: the in-flight record
   `{in_flight_id, window_base, tag_image, saved_tos}` (a skid array sized
   `predict_latency × maxFTPerCycle`), the provisional-response latch, and
@@ -154,7 +154,26 @@ trees.
   counter, and its severability is structural: only an allocation performed while
   the accept guard is set, or a finalize with no record in flight, can raise it.
 
-- **Outcome: reverted.** It passed the predictor suites, all three block suites and
+- **Part A landed** (the record + the three censuses + their load/pay/commit
+  sites, with the allocation statements left exactly where they were): bge/bne/
+  bgeu pass, retire logs byte-identical to HEAD on bge (556 lines), bne (529) and
+  add (877) at a fixed permutation seed, BPredUnitV2 293+1xf, BACV2 84.
+- **Part B — the relocation — is blocked, and the exclusions are verified, not
+  guessed.** Three gated variants, each differing from the previous by one thing:
+  marks/counters inline (**passes**) → same marks, allocation moved into
+  `_finalize_window()` (**fails bge**) → plus the accept-side `cpred_curr_ghr`
+  read removed (**still fails**). So the payload source is excluded, the extra
+  read is excluded, and the counters/record are excluded: what breaks it is
+  **merely executing the allocation statements inside a nested helper instead of
+  in the `_predict_ft` body.** Leading hypothesis for the retry: the composed
+  harness runs `CLLineTracePass`, whose wrapper rebinds `CalleeIfcCL` methods and
+  routes them through `wrapped_method`/`driver_method` — a call-frame boundary
+  between the callee body and a nested function may therefore change when the
+  writes land. Test that first (run bge with tracing off, or inline the two
+  stages as labelled blocks rather than functions); if it is the tracer, the
+  split needs no model change at all and this whole note becomes a harness
+  finding worth handing to the scheduling investigation.
+- **Outcome of attempt 1: reverted.** It passed the predictor suites, all three block suites and
   the retire-log comparison — and still **broke `rv64ui-p-bge`** deterministically
   in the composed ISA gate (2/2 runs; `bne` also failed once, then passed: two
   *different* tests across runs, so treat any single-run pass there as noise). At
