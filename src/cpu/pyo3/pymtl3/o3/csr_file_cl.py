@@ -21,6 +21,7 @@ if _pymtl3_dir not in sys.path:
 
 from pymtl3 import (
     CalleeIfcCL,
+    CallerIfcCL,
     Component,
     M,
     U,
@@ -148,24 +149,23 @@ TINFO_DEFAULT = (
 class CSRFileCL(Component):
     """CSR File -- Cycle-Level component.
 
-    Spec reference: ADR 0011; D9 (2026-08-10) fflags-renamable-register.
+    Spec reference: ADR 0011; D9 (2026-08-10) fflags-renamable-register;
+    ADR 0050 (D9 revision) mapped fflags access.
 
     State invariants:
       - _state_csr[tid] is a dict of {csr_num: value}, written only by
         @update_ff (up_csr_write)
       - _pending_write is written by CalleeIfcCL write method, consumed/
         cleared by @update_ff (single slot, per ADR 0011)
-      - _pending_cmt_write is written by CalleeIfcCL cmt_write method,
-        consumed/cleared by the SAME @update_ff (ADR 0011 extension
-        2026-08-12: two-writer slot discipline for ADR 0007/D9's
-        commit-time fflags write — Commit's cmt_csr_write gets its own
-        slot instead of racing WriteBack's wb_csr_write for _pending_write)
-      - D9: _state_fflags[phys_idx] — the physical fflags SRAM (the 8-bit
-        fcsr composite). Lives HERE (not PhysRegFileCL) per D9 GRILL
-        CONSENSUS D9-1. 2 read ports (combinational flat-index reads) + 2
-        write ports (registered, via pending_* → @update_ff). The arch
-        store (committed value) remains at _state_csr[tid][0x003], written
-        by Commit's cmt_csr_write.
+      - D9 (revised by ADR 0050, 2026-09-28): _state_fflags[phys_idx] —
+        the physical fflags SRAM (the 8-bit fcsr composite). Lives HERE
+        (not PhysRegFileCL) per D9 GRILL CONSENSUS D9-1. 2 read ports
+        (combinational flat-index reads) + 2 write ports (registered,
+        via pending_* → @update_ff). The D9-1 architectural copy
+        (_state_csr[tid][0x003]) is RETIRED: the committed fflags value
+        is read through the arch map (fflags_arch_read → rename_map's
+        committed phys fflags reg), so the SRAM is the ONLY functional
+        fflags store.
     """
 
     def construct(
@@ -314,19 +314,6 @@ class CSRFileCL(Component):
         # R_FV07/R_FV12: scalar None init -- not a state array, constant init.
         s._pending_write = None
 
-        # ADR 0011 EXTENSION (2026-08-12, grill-approved F2.1): a SECOND
-        # pending slot for Commit's retire-time fflags write. ADR 0007/D9
-        # added the Commit writer (cmt_csr_write → CSRFile.write) but the
-        # ADR 0011 single-slot rationale ("CSR ops serialize, one in flight")
-        # covers only the WriteBack writer. With ONE shared _pending_write,
-        # a cross-tid MT cycle (tid0 non-fcsr CSR completion × tid1
-        # fflags-dest retire) would silently lose one write. _pending_cmt_write
-        # is written by the cmt_write CalleeIfcCL and consumed by the SAME
-        # @update_ff (up_csr_write) as _pending_write — no new @update_ff,
-        # no new constraint; the implicit WR<RD orders each callee method.
-        # R_FV07/R_FV12: scalar None init -- not a state array, constant init.
-        s._pending_cmt_write = None
-
         # ADR 0040: CSR SFU trap/return pending slot (per-CSR update set).
         # Single-slot — the CSR SFU serializes (one CSR instruction in
         # flight), so at most one trap update is ever in-flight.
@@ -339,11 +326,15 @@ class CSRFileCL(Component):
 
         # FP CSR field semantics (RISC-V unpriv spec §11.5): fflags(0x001),
         # frm(0x002), fcsr(0x003) are three views of ONE logical FP status
-        # register (fcsr = frm[7:5] | fflags[4:0]). Canonical storage is the
-        # composite at dict key 0x003; reads/writes of 0x001/0x002 derive/
-        # merge into it. Without this, `fscsr a1,a0` (a0=0x1234) stored the
-        # raw rs1 into fcsr and `frcsr`/`frflags`/`fsrmi` read back unmasked
-        # garbage — rv64uf-p-move test_3 (frcsr expects 0x34) exits 7.
+        # register (fcsr = frm[7:5] | fflags[4:0]). ADR 0050 (D9 revision):
+        # the committed composite is read through the arch map
+        # (_committed_fflags_composite → fflags_arch_read → the committed
+        # phys fflags reg in _state_fflags) — there is NO architectural copy
+        # at dict key 0x003 anymore (the D9-1 commit write chain is retired).
+        # The view derivation (0x001/0x002 masks) is unchanged. Without the
+        # view folding, `fscsr a1,a0` (a0=0x1234) stored the raw rs1 into
+        # fcsr and `frcsr`/`frflags`/`fsrmi` read back unmasked garbage —
+        # rv64uf-p-move test_3 (frcsr expects 0x34) exits 7.
         #
         # Keyspace note: the CSRFile interface overloads its key argument
         # between standard CSR numbers and gem5 MISCREG indices. Key 1 was
@@ -355,6 +346,32 @@ class CSRFileCL(Component):
         # The CSR numbers themselves are the module-level FP_FFLAGS/FP_FRM/
         # FP_FCSR constants (see top of file) — not component state.
 
+        def _committed_fflags_composite(tid=0):
+            # ADR 0050 (D9 revision): mapped read of the COMMITTED fflags
+            # value. The arch map's committed phys fflags reg holds exactly
+            # the committed value: renaming never overwrites a committed reg
+            # (the old phys is freed only at commit, when the arch map moves
+            # to the new phys), so the mapped read is semantically exact.
+            _fa = getattr(s.fflags_arch_read, "method", None)
+            _flat = None
+            if _fa is not None:
+                _fn = _fa.method if hasattr(_fa, "method") else _fa
+                if _fn is not None:
+                    try:
+                        _v = _fn(tid)
+                        if _v is not None:
+                            _flat = _v
+                    except Exception:
+                        _flat = None
+            if _flat is None:
+                # Port unwired (standalone block tests): the reset arch
+                # mapping is phys 0 of the fflags class.
+                return s._state_fflags[0] & 0xFF
+            _phys_idx = _flat - P.FlatIndexBase_FFlags
+            if 0 <= _phys_idx < s._cfg_num_phys_fflags:
+                return s._state_fflags[_phys_idx] & 0xFF
+            return 0
+
         def _read_method(tid=0, csr_num=0):
             # Return committed CSR value only (no write-forwarding).
             # CSR instructions are non-speculative (IsNonSpeculative=True,
@@ -365,13 +382,15 @@ class CSRFileCL(Component):
             # happens at cycle N+2, not cycle N. Write-forwarding from
             # _pending_write is therefore unnecessary and creates a same-cycle
             # M(write)<M(read) dependency that cycles with M(ro_inst_issued)<U(WB).
-            _composite = s._state_csr[tid].get(FP_FCSR, 0)
             if csr_num == FP_FFLAGS:
-                return _composite & 0x1F
+                # ADR 0050: mapped read — the committed composite comes
+                # from the physical fflags SRAM at the phys reg the ARCH
+                # map points to (not the speculative map).
+                return _committed_fflags_composite(tid) & 0x1F
             if csr_num == FP_FRM:
-                return (_composite >> 5) & 0x7
+                return (_committed_fflags_composite(tid) >> 5) & 0x7
             if csr_num == FP_FCSR:
-                return _composite & 0xFF
+                return _committed_fflags_composite(tid) & 0xFF
             if csr_num == TRIGGER_TSELECT:
                 return s._state_tselect[tid]
             if csr_num == TRIGGER_TDATA1:
@@ -407,6 +426,12 @@ class CSRFileCL(Component):
             method=_read_method,
             rdy=lambda: True,
         )
+
+        # ADR 0050 (D9 revision): mapped fflags read — CallerIfcCL to
+        # rename_map.fflags_arch_read (wired in o3_core_cl). Provides the
+        # ARCH map's committed fflags phys-reg flat index for the FP-CSR
+        # view reads above.
+        s.fflags_arch_read = CallerIfcCL(Type=int)
 
         # ------------------------------------------------------------------
         # DECISION 1 (2026-08-13): read_vm_context — per-request VM context
@@ -543,39 +568,11 @@ class CSRFileCL(Component):
             rdy=lambda: s._pending_write is None,
         )
 
-        # ------------------------------------------------------------------
-        # CalleeIfcCL: cmt_write(tid, csr_num, value)
-        # Registered — buffers Commit's retire-time fflags write into the
-        # dedicated _pending_cmt_write slot, committed by the SAME @update_ff
-        # (up_csr_write) that consumes _pending_write. ADR 0011 extension
-        # (2026-08-12, F2.1): two-writer slot discipline for ADR 0007/D9's
-        # commit-time fflags write — Commit's cmt_csr_write no longer routes
-        # to WriteBack's _pending_write slot, so a same-cycle WB CSR
-        # completion + fflags-dest retire (cross-tid in MT) can no longer
-        # silently lose one write.
-        # ------------------------------------------------------------------
-
-        def _cmt_write_method(tid=0, csr_num=0, value=0):
-            # Same FP-CSR field-merge as _write_method: fold the written
-            # field into the composite fcsr (preserving the untouched
-            # fields). Commit passes csr_num=0x003 with the full 8-bit
-            # dest_fflags_val; mask to 8 bits like the composite.
-            if csr_num == FP_FFLAGS:
-                cur = s._state_csr[tid].get(FP_FCSR, 0)
-                value = (cur & ~0x1F) | (value & 0x1F)
-                csr_num = FP_FCSR
-            elif csr_num == FP_FRM:
-                cur = s._state_csr[tid].get(FP_FCSR, 0)
-                value = (cur & ~0xE0) | ((value & 0x7) << 5)
-                csr_num = FP_FCSR
-            elif csr_num == FP_FCSR:
-                value = value & 0xFF
-            s._pending_cmt_write = (tid, csr_num, value)
-
-        s.cmt_write = CalleeIfcCL(
-            method=_cmt_write_method,
-            rdy=lambda: s._pending_cmt_write is None,
-        )
+        # ADR 0050 (D9 revision): the cmt_write CalleeIfcCL and the
+        # _pending_cmt_write slot (ADR 0011 extension F2.1, two-writer
+        # discipline) are RETIRED with the D9-1 architectural-copy commit
+        # write — Commit no longer writes fflags to the CSRFile at
+        # retirement; reads go through the arch-map mapped read.
 
         # ------------------------------------------------------------------
         # ADR 0040 (2026-08-21): trap_write — per-CSR write port for the
@@ -591,9 +588,9 @@ class CSRFileCL(Component):
         # requires. Single-slot is safe because the CSR SFU serializes
         # (one CSR instruction in flight, ADR 0011 extension).
         #
-        # The existing single-slot write/cmt_write stay untouched for
-        # legacy callers (CSR instructions via WriteBack, Commit's fflags
-        # retire).
+        # The existing single-slot write stays untouched for its legacy
+        # caller (CSR instructions via WriteBack). ADR 0050: the cmt_write
+        # caller (Commit's fflags retire) is retired with the arch copy.
         # ------------------------------------------------------------------
 
         def _trap_write_method(tid=0, updates=None):
@@ -726,7 +723,6 @@ class CSRFileCL(Component):
                 # R17: whole-array reset matches construct init.
                 s._state_csr = _make_csr_storage()
                 s._pending_write = None
-                s._pending_cmt_write = None
                 # ADR 0040: clear the CSR SFU trap slot on reset.
                 s._pending_trap_write = None
                 # D9: reset the physical fflags SRAM (arch index 0 → 0) and
@@ -768,17 +764,6 @@ class CSRFileCL(Component):
                         _phys_idx, _val = _pending
                         s._state_fflags[_phys_idx] = _val & 0xFF
                         s._pending_fflags_write[_w] = None
-                # ADR 0011 extension (F2.1): consume BOTH pending slots.
-                # WB's write (non-fcsr CSR completion) and Commit's write
-                # (retired fflags dest → 0x003 composite) can be buffered in
-                # the same cycle (cross-tid in MT); both land here at the
-                # same clock edge. Order is irrelevant — WB never writes the
-                # fcsr family (call site skips it) and Commit only writes
-                # 0x003, so the keys never collide.
-                if s._pending_cmt_write is not None:
-                    tid, csr_num, value = s._pending_cmt_write
-                    s._state_csr[tid][csr_num] = value
-                    s._pending_cmt_write = None
                 if s._pending_trap_write is not None:
                     # ADR 0040: the CSR SFU's per-CSR trap/return update —
                     # ALL entries commit at this SAME clock edge (atomic

@@ -79,12 +79,13 @@ Carries only squash/redirect information. Instruction completion is written dire
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
-| `cmt_map_set_req_valid[N_commit]` | N_commit | Commit → RenameMap | Per-destination committed mapping valid |
+| `cmt_map_set_req_valid` | 1 | Commit → RenameMap | Cycle-level request valid (iff `cmt_map_count > 0`); ONE bulk call per cycle (user ruling 2026-09-28) |
+| `cmt_map_count` | `ceil(log2(N_commit + 1))` | Commit → RenameMap | Number of valid entries (program order) carried by this cycle's single call |
 | `cmt_map_arch_reg[N_commit]` | RegIdWidth × N_commit | Commit → RenameMap | Architectural destination register |
 | `cmt_map_phys_reg[N_commit]` | PhysRegIdWidth × N_commit | Commit → RenameMap | Physical register that becomes architectural |
-| `cmt_map_is_commit` | 1 | Commit → RenameMap | Global cycle qualifier: when asserted, both speculative and architectural maps are updated |
+| `cmt_map_is_commit[N_commit]` | N_commit | Commit → RenameMap | Per-entry committed-update flag (entry `i` → `cmt_map_arch_reg[i]`/`cmt_map_phys_reg[i]`) |
 | `cmt_map_set_ack` | 1 | RenameMap → Commit | Single accept for the whole commit bundle |
-| `cmt_map_old_phys_reg[N_commit × PhysRegIdWidth]` | N_commit × PhysRegIdWidth | RenameMap → Commit | Per-slot old physical register returned by the write-with-acknowledgment (M6 Option B). Commit uses this as `prevPhysReg` for FreeList reclamation. |
+| `cmt_map_old_phys_reg[N_commit × PhysRegIdWidth]` | N_commit × PhysRegIdWidth | RenameMap → Commit | Per-slot old physical register returned by the write-with-acknowledgment (M6 Option B; bulk one-call-per-cycle protocol since 2026-09-28 — one call carries the whole batch, entry `i`'s old_phys includes intra-call forwarding across entries `0..i-1`). Commit uses this as `prevPhysReg` for FreeList reclamation. |
 
 > **`cmt_map_set_ack` vs `cmt_map_old_phys_reg` (M6 Option B):** `cmt_map_set_ack` remains 1-bit (atomic bundle accept). `cmt_map_old_phys_reg` is a per-slot DATA vector, not a per-slot accept vector.
 
@@ -293,9 +294,9 @@ Guard for non-spec and fault paths: `inst_num == 0` **and** `!iew_has_stores_to_
 
 For each committed instruction:
 
-1. **RenameMap update**: for each destination `d`, drive `cmt_map_set_req_valid` with `arch_reg = flattenedDestIdx(d)`, `phys_reg = renamedDestIdx(d)`; assert `cmt_map_is_commit`.
+1. **RenameMap update**: fill the request vectors — for each destination `d`, set `cmt_map_arch_reg[i] = flattenedDestIdx(d)`, `cmt_map_phys_reg[i] = renamedDestIdx(d)`, `cmt_map_is_commit[i] = 1` (`i` = entry index in program order) — then issue ONE `cmt_map_set_req` call at batch end with `cmt_map_count` = number of filled entries (bulk one-call-per-cycle protocol, user ruling 2026-09-28; per-dest calls within a cycle are not allowed).
 2. **MiscReg / CSR update**: if the instruction writes architectural CSRs, `updateMiscRegs(head_inst)`.
-3. **FreeList reclamation + architectural map update**: Read `prevPhysReg = cmt_map_old_phys_reg[i]` (returned by the RenameMap write-with-acknowledgment when Commit issues `cmt_map_set_req` with `arch_reg + new_phys_reg`). Push `prevPhysReg` to FreeList for reclamation. Then `setEntry(arch, new_phys_reg)` updates the architectural map. (Per ADR 0005, `prev_phys_reg` is removed from the ROB entry format; `prevPhysReg` is no longer read from the ROB entry.)
+3. **FreeList reclamation + architectural map update**: Read `prevPhysReg = cmt_map_old_phys_reg[i]` (returned by the RenameMap write-with-acknowledgment for the batch's single bulk `cmt_map_set_req` call; response entry `i` corresponds to request entry `i`). Push `prevPhysReg` to FreeList for reclamation. Then `setEntry(arch, new_phys_reg)` updates the architectural map. (Per ADR 0005, `prev_phys_reg` is removed from the ROB entry format; `prevPhysReg` is no longer read from the ROB entry.)
 4. **ROB retire**: advance head pointer by the number of committed entries.
 5. **Broadcast**: `bc_done_seqnum[tid] = head_inst.seqNum` (broadcast to Fetch/BAC, IEW, Rename — §1.6).
 6. **Store flag**: if store/atomic, `committedStores[tid] = 1`.

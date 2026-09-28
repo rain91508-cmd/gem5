@@ -69,15 +69,21 @@ def make_set_req(valid_list, arch_reg_list, phys_reg_list):
 
 
 def make_commit_req(arch_reg, phys_reg, is_commit=True):
-    """Create a CommitRenameMapReq."""
+    """Create a bulk CommitRenameMapReq carrying ONE entry.
+
+    Bulk one-call-per-cycle protocol (user ruling 2026-09-28): the
+    request vectors are N_commit-wide; this helper fills entry 0 and
+    sets cmt_map_count = 1.
+    """
     from o3.interfaces.commit_renamemap_ifc import CommitRenameMapReq
 
-    return CommitRenameMapReq(
-        cmt_map_set_req_valid=True,
-        cmt_map_arch_reg=arch_reg,
-        cmt_map_phys_reg=phys_reg,
-        cmt_map_is_commit=is_commit,
-    )
+    req = CommitRenameMapReq()
+    req.cmt_map_set_req_valid = True
+    req.cmt_map_count = 1
+    req.cmt_map_arch_reg[0] = arch_reg
+    req.cmt_map_phys_reg[0] = phys_reg
+    req.cmt_map_is_commit[0] = is_commit
+    return req
 
 
 def make_ckpt_save_req(slot_id, tid=0, seqnum=0, rob_idx=0, gen=0):

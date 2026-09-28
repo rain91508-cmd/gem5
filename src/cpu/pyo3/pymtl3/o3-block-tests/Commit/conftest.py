@@ -292,9 +292,13 @@ class MockRenameMap(Component):
 
             resp = CommitRenameMapResp()
             resp.cmt_map_set_ack = True
+            # Bulk one-call-per-cycle protocol (user ruling 2026-09-28):
+            # entry i of the request batch gets next_old_phys_reg[i]
+            # (last element repeated if the configured list is shorter).
             if s.next_old_phys_reg is not None:
-                for d in range(len(s.next_old_phys_reg)):
-                    resp.cmt_map_old_phys_reg[d] = s.next_old_phys_reg[d]
+                for i in range(req.cmt_map_count):
+                    j = min(i, len(s.next_old_phys_reg) - 1)
+                    resp.cmt_map_old_phys_reg[i] = s.next_old_phys_reg[j]
             return resp
 
         def _commit_set_req_rdy():

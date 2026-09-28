@@ -182,7 +182,7 @@ class CLCsrWrite:
     csr_num: int
     value: int  # RESOLVED (post fold/WARL) value when available
     raw_value: int  # value as passed to the write port (pre fold)
-    source: str  # "entry_fflags" | "cmt_write" | "wb_write" | "trap_write"
+    source: str  # "entry_fflags" | "wb_write" | "trap_write"
 
 
 @dataclass
@@ -623,7 +623,7 @@ def read_sc_reservation(tb, tid: int = 0) -> Tuple[bool, int]:
 class CLCsrEvent:
     seq: int
     cycle: int
-    source: str  # "wb_write" | "cmt_write" | "trap_write"
+    source: str  # "wb_write" | "trap_write"
     tid: int
     csr_num: Optional[int]  # None for trap_write (multi-CSR dict payload)
     value: int
@@ -702,21 +702,6 @@ class CosimClReadout:
             return r
 
         self._wrap_method(wb.wb_csr_write, wb_spy)
-
-        orig_cmt = commit.cmt_csr_write.method
-
-        def cmt_spy(tid=0, csr_num=0, value=0):
-            r = orig_cmt(tid, csr_num, value)
-            self._record_csr(
-                "cmt_write",
-                tid,
-                csr_num,
-                value,
-                pending=csr_file._pending_cmt_write,
-            )
-            return r
-
-        self._wrap_method(commit.cmt_csr_write, cmt_spy)
 
         orig_trap = commit.trap_write.method
 
@@ -849,8 +834,9 @@ class CosimClReadout:
         Events with ``tid == head_entry.tid`` fired since the previous
         record are attributed to THIS record (trap/fflags events are in the
         head's own retire window by construction; see module docstring for
-        the non-spec CSR writeback ordering proof sketch).  cmt_write
-        duplicates of the entry-derived fflags write are suppressed.
+        the non-spec CSR writeback ordering proof sketch).  ADR 0050: the
+        cmt_write event source (and its duplicate suppression) is retired
+        with the D9-1 architectural-copy commit write.
         """
         rec = read_committed_write_set(
             self.tb, head_entry, include_excluded_csrs=True
@@ -858,11 +844,6 @@ class CosimClReadout:
         seen = {(w.csr_num, w.value) for w in rec.csr_writes}
         for e in self.csr_events[self._csr_drain_at :]:
             if e.tid != head_entry.tid:
-                continue
-            if e.source == "cmt_write" and head_entry.has_fflags_dest:
-                # Duplicate of the entry-derived (0x003, dest_fflags_val)
-                # write — Commit fires cmt_write only for the retiring
-                # head's FFLAGS dest; the entry is the authoritative copy.
                 continue
             if e.updates:
                 for k, v in e.updates.items():

@@ -73,8 +73,9 @@ class WBToROBUpdate:
     # D9: per-slot fflags dest value — the renamed fflags composite
     # (fcsr = frm[7:5]|fflags[4:0], 8-bit) written by a completing
     # instruction's fflags dest. Mirrors dest_misc_reg_val; stored in
-    # ROBEntry.dest_fflags_val and written to the architectural CSRFile
-    # by Commit's cmt_csr_write at retirement.
+    # ROBEntry.dest_fflags_val (ADR 0050: retire-time record; the
+    # committed value is read via the arch-map mapped read, no CSRFile
+    # commit write).
     wb_rob_update_fflags_val: List[int] = field(
         default_factory=lambda: [0] * P.MaxWidth
     )

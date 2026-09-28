@@ -87,19 +87,20 @@ Notation:
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
-| `cmt_map_set_req_valid[N_commit]` | `N_commit` | Commit → RenameMap | Combinational | Per-destination committed mapping valid |
+| `cmt_map_set_req_valid` | 1 | Commit → RenameMap | Combinational | Cycle-level request valid (asserted iff `cmt_map_count > 0`). Bulk one-call-per-cycle protocol: Commit issues at most ONE `commit_set_req` call per cycle (user ruling 2026-09-28; supersedes the M6 Option B per-dest call pattern). |
+| `cmt_map_count` | `ceil(log2(N_commit + 1))` | Commit → RenameMap | Combinational | Number of valid entries carried by this cycle's single call: entries `0 .. cmt_map_count-1` of the request vectors, in program order. |
 | `cmt_map_arch_reg[N_commit]` | `RegIdWidth × N_commit` | Commit → RenameMap | Combinational | Architectural destination register |
 | `cmt_map_phys_reg[N_commit]` | `PhysRegIdWidth × N_commit` | Commit → RenameMap | Combinational | Committed physical register |
-| `cmt_map_is_commit` | 1 | Commit → RenameMap | Combinational | Asserted for Commit-driven updates; when set, both speculative and architectural maps are written (shared-port RTL design — see §4.3 for the PyMTL3 CL model deviation). Deasserted for squash recovery (which uses `rmap_set_*` instead). |
+| `cmt_map_is_commit[N_commit]` | `N_commit` | Commit → RenameMap | Combinational | Per-destination committed-update flag; when set for entry `i`, the architectural map is updated to `cmt_map_phys_reg[i]` (shared-port RTL design — see §4.3 for the PyMTL3 CL model deviation). Deasserted for squash recovery (which uses `rmap_set_*` instead). |
 
 #### RenameMap → Commit (response)
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
-| `cmt_map_set_ack[N_commit]` | `N_commit` | RenameMap → Commit | Combinational | Per-destination set request accepted (write-with-acknowledgment, M6 Option B per ADR 0005) |
-| `cmt_map_old_phys_reg[N_commit × PhysRegIdWidth]` | `PhysRegIdWidth × N_commit` | RenameMap → Commit | Combinational | Per-slot old physical register returned when Commit issues `cmt_map_set_req` (the old mapping before the update). Commit uses this as `prevPhysReg` to free via the FreeList — no dedicated read port required. |
+| `cmt_map_set_ack` | 1 | RenameMap → Commit | Combinational | Batch accepted (atomic bundle accept for the cycle's single bulk call; write-with-acknowledgment per ADR 0005). |
+| `cmt_map_old_phys_reg[N_commit × PhysRegIdWidth]` | `PhysRegIdWidth × N_commit` | RenameMap → Commit | Combinational | Per-slot old physical register returned for entry `i` of the batch (the old mapping at `cmt_map_arch_reg[i]` BEFORE the update, INCLUDING the mapping effects of entries `0..i-1` of the same batch — intra-call forwarding). Commit uses this as `prevPhysReg` to free via the FreeList — no dedicated read port required. |
 
-> **Implementation note (CONTEXT.md item 16):** the spec declares `N_commit = commitWidth × MaxDestRegs`, but the current PyMTL3 CL model is single-slot (1 destination per cycle). The spec is correct; the implementation deviates.
+> **Implementation note (CONTEXT.md item 16, updated 2026-09-28):** the PyMTL3 CL model now implements the full N_commit-wide interface: ONE bulk `commit_set_req` call per cycle carries the whole commit batch (`cmt_map_count` entries in fixed N_commit-wide vectors); the RenameMap pending buffer is N_commit wide and full-cleared every cycle, so the whole batch is always accepted.
 
 ### 2.3 Checkpoint Save/Restore
 
@@ -162,7 +163,7 @@ These signals mirror `renamemap_checkpoint_ifc.py`. Checkpoint-based squash reco
 - Updated only when Commit asserts `cmt_map_is_commit`.
 - Separate SRAM from the speculative map to avoid port conflicts.
 
-> **Architectural map read port for Commit (M6 Option B, ADR 0005):** Commit derives `prevPhysReg` via write-with-acknowledgment: when Commit issues `cmt_map_set_req`, RenameMap returns `cmt_map_old_phys_reg[N_commit × PhysRegIdWidth]` (the old mapping before the update). No dedicated read port is needed.
+> **Architectural map read port for Commit (M6 Option B, ADR 0005; protocol updated 2026-09-28):** Commit derives `prevPhysReg` via write-with-acknowledgment: when Commit issues the cycle's ONE bulk `cmt_map_set_req` call, RenameMap returns `cmt_map_old_phys_reg[N_commit × PhysRegIdWidth]` (per entry: the old mapping before the update, with intra-call forwarding across the batch). No dedicated read port is needed. The M6 "Option B per-dest write-with-acknowledgment" protocol (one call per destination) is superseded by the bulk one-call vector protocol (user ruling 2026-09-28: calling an interface multiple times in one cycle is not allowed — an interface needing multiple requests per cycle must carry them in ONE call).
 
 > **Architectural map verification (deferred RTL feature):** A background diagnostic scan comparing the speculative map's committed-prefix entries against the architectural map (per gem5 ref §2.8, with `ArchVerifyStealInterval` cycle-stealing) is not implemented in the CL model (CONTEXT.md item 15). The `rmap_arch_verify_fail` fault signal and the scan logic are deferred to the RTL derivation. The architectural map is still maintained (updated at commit) so the verification scan can be added without spec changes.
 
@@ -281,6 +282,22 @@ if is_commit:
 - Commit-driven calls assert `is_commit` and update both maps.
 - Squash-recovery calls use `rmap_set_*` and update only the speculative map.
 - Commit and squash recovery are mutually exclusive (see §8 Constraint 2).
+
+> **Bulk one-call-per-cycle protocol (2026-09-28):** the M6 "Option B
+> per-dest write-with-acknowledgment" protocol — one `commit_set_req`
+> call per destination per cycle — is superseded (user ruling
+> 2026-09-28: calling an interface multiple times in one cycle is not
+> allowed; an interface needing multiple requests per cycle must carry
+> them in ONE call).  Commit issues at most ONE `commit_set_req` call
+> per cycle, carrying the whole commit batch as `cmt_map_count` entries
+> in the fixed N_commit-wide request vectors (§2.2).  RenameMap
+> consumes all entries in that single call: entry `i`'s returned
+> `cmt_map_old_phys_reg[i]` reflects the mapping effects of entries
+> `0..i-1` of the same batch (intra-call forwarding — back-to-back
+> commits of the same architectural register inside one batch must not
+> read a stale map).  Entries are appended to the N_commit-wide pending
+> buffer and applied by `@update_ff` (step 0), which full-clears the
+> buffer every cycle.
 
 > **Shared-port RTL design note:** the unconditional `spec_map` write in
 > the pseudo-code above models an RTL implementation where commit
@@ -431,7 +448,8 @@ Decode → Rename
 ```
 Commit reads ROB head
             │
-            ├── cmt_map_set_req(arch_reg, phys_reg) with cmt_map_is_commit=1
+            ├── cmt_map_set_req(arch_reg[0..count-1], phys_reg[0..count-1])
+            │       with cmt_map_is_commit=1 — ONE bulk call per cycle
             │       ├── spec_map updated
             │       └── arch_map updated
             │

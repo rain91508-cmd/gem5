@@ -79,6 +79,7 @@ from .interfaces.renamemap_checkpoint_ifc import (
     RenameMapCheckpointSaveResp,
 )
 from .interfaces.types import (
+    REG_CLASS_FFLAGS,
     REG_CLASS_MISC,
     PhysRegId,
     RegId,
@@ -472,7 +473,7 @@ class RenameMapCL(Component):
             classifies s._pre_commit_data as a sub-component (not a
             tracked variable).
             """
-            _n = s._cfg_max_dest_regs
+            _n = s._cfg_commit_width * s._cfg_max_dest_regs
             return CommitEntryData(
                 valid=[False] * _n,
                 reg_class=[0] * _n,
@@ -608,21 +609,25 @@ class RenameMapCL(Component):
         # set_req: None = idle, int = tid to apply set entries for
         s._pending_set_apply = None
 
-        # commit_set_req: fixed-size pending commit buffer (up to
-        #   cfg_max_dest_regs entries).  D9 (2026-08-10): a committing
-        #   instruction can have TWO dests (the injected fflags dest + the
-        #   ISA dest), so the buffer must hold up to MaxDestRegs entries.
-        #   The single-slot design blocked the second dest's setEntry
-        #   (rdy()=False after the first), so the fflags old phys was never
-        #   freed → fflags free-list drain → rename stall → deadlock.
-        #   The payload lives in the pre-allocated CommitEntryData object
-        #   (s._pre_commit_data) so its per-slot field writes are not
-        #   tracked as separate pending vars (avoids R20/R14a on the bulk
-        #   payload — same idiom as s._pre_bypass_data).  The single
-        #   composite pending var s._pending_commit_count tracks occupancy
-        #   (R20: the rdy guard references it).  The buffer is FULL-CLEARED
-        #   every cycle (count = 0) after step 5 of up_rename_map.
-        _n_commit = s._cfg_max_dest_regs
+        # commit_set_req: fixed-size pending commit buffer.  HD-5
+        #   (plan-set 2026-09-26, Revision 3): widened to N_commit =
+        #   commitWidth x MaxDestRegs = 16 slots so a full N-wide commit
+        #   batch (8 instructions x 2 dests) is always accepted whole
+        #   (whole batch accepted or batch throttled — no silent drop),
+        #   aligning the implementation with RenameMap spec §2.2 (which
+        #   already declares N_commit).  D9 (2026-08-10) history: the
+        #   original single-slot design blocked the second dest's setEntry
+        #   (rdy()=False after the first), so the fflags old phys was
+        #   never freed → fflags free-list drain → rename stall →
+        #   deadlock.  The payload lives in the pre-allocated
+        #   CommitEntryData object (s._pre_commit_data) so its per-slot
+        #   field writes are not tracked as separate pending vars (avoids
+        #   R20/R14a on the bulk payload — same idiom as
+        #   s._pre_bypass_data).  The single composite pending var
+        #   s._pending_commit_count tracks occupancy (R20: the rdy guard
+        #   references it).  The buffer is FULL-CLEARED every cycle
+        #   (count = 0) after step 5 of up_rename_map.
+        _n_commit = s._cfg_commit_width * s._cfg_max_dest_regs
         s._pre_commit_data = CommitEntryData(
             valid=[False] * _n_commit,
             reg_class=[0] * _n_commit,
@@ -988,80 +993,137 @@ class RenameMapCL(Component):
 
         # ------------------------------------------------------------------
         # CalleeIfcCL -- commit_set_req (Spec Section 4.3)
-        # Commit-driven setEntry.  When is_commit=True: updates arch_map
-        # only (spec_map is owned by rename, not commit — see step 5 in
-        # up_rename_map for rationale).  Stale ckpt_map entries
-        # referencing the freed phys reg are also updated.  When
-        # is_commit=False (squash recovery via commit path): updates
-        # spec_map only.
+        # Commit-driven setEntry — BULK one-call-per-cycle protocol (user
+        # ruling 2026-09-28; supersedes the M6 Option B per-dest
+        # write-with-acknowledgment call pattern of ADR 0005).  ONE call
+        # per cycle carries the whole commit batch (cmt_map_count entries
+        # in fixed N_commit-wide vectors).  When is_commit=True: updates
+        # arch_map only (spec_map is owned by rename, not commit — see
+        # step 5 in up_rename_map for rationale).  Stale ckpt_map entries
+        # referencing the freed phys reg are also updated (@update_ff
+        # step 0).  When is_commit=False (squash recovery via commit
+        # path): updates spec_map only (deferred to @update_ff step 5).
         # ------------------------------------------------------------------
 
         def _commit_set_req_method(req, tid=0):
-            """Process Commit-driven setEntry request.
+            """Process Commit-driven setEntry request (BULK, one call/cycle).
 
             Spec reference: RenameMap_Block_Spec.md Section 4.3, 2.2
-            (M6 Option B per ADR 0005).
+            (bulk one-call vector protocol; supersedes M6 Option B
+            per-dest write-with-acknowledgment, user ruling 2026-09-28).
 
-            Buffers a single setEntry operation in pending_* for
-            @update_ff to apply.  When cmt_map_is_commit is asserted,
-            arch_map is updated to commit_phys_reg.  spec_map is NOT
-            written — rename is the sole writer of speculative state
-            during normal operation (Spec §4.3's unconditional
-            spec_map write models a shared-port RTL design; see step 5
-            in up_rename_map).  Stale ckpt_map entries referencing the
-            freed phys reg are updated to prevent use-after-free on
-            squash restore.  When is_commit=False (squash recovery via
-            commit path), only spec_map is updated.
+            Consumes ALL ``req.cmt_map_count`` entries in one call,
+            appending each to the pending commit buffer for @update_ff
+            to apply.  Entry ``i`` whose ``cmt_map_is_commit[i]`` is
+            asserted updates ``arch_map`` to ``cmt_map_phys_reg[i]``.
 
-            M6 Option B (write-with-acknowledgment): returns the OLD
-            phys reg that was at ``arch_reg`` in ``arch_map`` via
-            ``cmt_map_old_phys_reg[0]`` so Commit can free it without
-            a dedicated read port.
+            Intra-call forwarding: the OLD phys reg returned for entry i
+            (``resp.cmt_map_old_phys_reg[i]``) must reflect the mapping
+            effects of entries 0..i-1 of the SAME batch — back-to-back
+            commits of the same architectural register inside one batch
+            would otherwise read a STALE arch_map (the update only lands
+            in @update_ff).  A local per-call forward map provides this
+            (it replaces the former cross-call pending walk-back
+            "intra-bypass", which is deleted).
 
-            rdy(): always True.
+            rdy(): pending buffer has free slots (the buffer is
+            N_commit = commitWidth x MaxDestRegs wide and FULL-CLEARED
+            every cycle; Commit issues at most one call per cycle, so
+            the whole batch is always accepted).
             """
             resp = s._pre_commit_resp
             resp.cmt_map_set_ack = False
-            # Reset old_phys_reg vector for this call (single-slot).
-            for i in range(s._cfg_commit_width):
+            # Reset old_phys_reg vector for this call (HD-5: the vector
+            # is N_commit = commitWidth x MaxDestRegs wide).
+            for i in range(len(resp.cmt_map_old_phys_reg)):
                 resp.cmt_map_old_phys_reg[i] = _make_phys_reg_id()
-            if req.cmt_map_set_req_valid:
-                arch_reg = req.cmt_map_arch_reg
-                c = arch_reg.reg_class
-                a = arch_reg.index
-                if (
-                    c < s._cfg_num_renameable_classes
-                    and a < s._cfg_num_arch_regs_per_class[c]
-                ):
-                    # M6 Option B: read OLD phys reg from arch_map before
-                    # the update is applied (Spec Section 2.2, 3.2).
-                    old_phys_reg = s._state_arch_map[tid][c][a]
-                    resp.cmt_map_old_phys_reg[0] = old_phys_reg
-                    # Fixed-size buffer: write the payload fields at the
-                    # current occupancy index, then advance the count.
-                    # @update_ff reads the fields by index and applies to
-                    # arch_map (is_commit=True) or spec_map (is_commit=False).
-                    # D9: supports back-to-back setEntry calls for 2-dest
-                    # instructions (buffer cap = cfg_max_dest_regs).  The
-                    # payload lives in the pre-allocated CommitEntryData
-                    # object so these per-slot field writes are not tracked
-                    # as separate pending vars (R20/R14a — same idiom as
-                    # _pre_bypass_data).
-                    _idx = s._pending_commit_count
-                    s._pre_commit_data.valid[_idx] = True
-                    s._pre_commit_data.reg_class[_idx] = c
-                    s._pre_commit_data.arch_idx[_idx] = a
-                    s._pre_commit_data.is_commit[_idx] = req.cmt_map_is_commit
-                    s._pre_commit_data.tid[_idx] = tid
-                    s._pre_commit_data.phys_reg[_idx] = req.cmt_map_phys_reg
-                    s._pending_commit_count = _idx + 1
+            if req.cmt_map_set_req_valid and req.cmt_map_count > 0:
+                count = req.cmt_map_count
+                assert count <= (
+                    len(s._pre_commit_data.valid) - s._pending_commit_count
+                ), (
+                    "commit_set_req bulk batch exceeds pending buffer "
+                    "capacity (whole-batch-accepted violated)"
+                )
+                # Local per-call forward map (intra-call forwarding):
+                # (tid, reg_class, arch_idx) -> newest committed phys
+                # among entries 0..i-1 of THIS call (is_commit=True
+                # entries only — the same semantics the deleted
+                # cross-call pending walk-back implemented).
+                fwd = {}
+                _processed = 0
+                for i in range(count):
+                    arch_reg = req.cmt_map_arch_reg[i]
+                    c = arch_reg.reg_class
+                    a = arch_reg.index
+                    if (
+                        c < s._cfg_num_renameable_classes
+                        and a < s._cfg_num_arch_regs_per_class[c]
+                    ):
+                        # Read OLD phys reg from arch_map before the
+                        # update is applied (Spec Section 2.2, 3.2),
+                        # overridden by the newest earlier same-batch
+                        # entry for this (tid, arch_reg) if any.
+                        old_phys_reg = fwd.get(
+                            (tid, c, a), s._state_arch_map[tid][c][a]
+                        )
+                        resp.cmt_map_old_phys_reg[i] = old_phys_reg
+                        # Fixed-size buffer: write the payload fields at
+                        # the current occupancy index, then advance the
+                        # count.  @update_ff reads the fields by index
+                        # and applies to arch_map (is_commit=True) or
+                        # spec_map (is_commit=False).  The payload lives
+                        # in the pre-allocated CommitEntryData object so
+                        # these per-slot field writes are not tracked as
+                        # separate pending vars (R20/R14a — same idiom
+                        # as _pre_bypass_data).
+                        _idx = s._pending_commit_count
+                        s._pre_commit_data.valid[_idx] = True
+                        s._pre_commit_data.reg_class[_idx] = c
+                        s._pre_commit_data.arch_idx[_idx] = a
+                        s._pre_commit_data.is_commit[_idx] = (
+                            req.cmt_map_is_commit[i]
+                        )
+                        s._pre_commit_data.tid[_idx] = tid
+                        s._pre_commit_data.phys_reg[_idx] = (
+                            req.cmt_map_phys_reg[i]
+                        )
+                        s._pending_commit_count = _idx + 1
+                        if req.cmt_map_is_commit[i]:
+                            fwd[(tid, c, a)] = req.cmt_map_phys_reg[i]
+                        _processed += 1
+                if _processed > 0:
                     resp.cmt_map_set_ack = True
             return resp
 
         s.commit_set_req = CalleeIfcCL(
             method=_commit_set_req_method,
-            rdy=lambda: s._pending_commit_count < s._cfg_max_dest_regs,
+            rdy=lambda: s._pending_commit_count
+            < s._cfg_commit_width * s._cfg_max_dest_regs,
             Type=CommitRenameMapResp,
+        )
+
+        # ------------------------------------------------------------------
+        # D9 revision (ADR 0050): fflags_arch_read — combinational read of
+        # the ARCH map's committed fflags phys-reg flat index. CSRFileCL's
+        # FP-CSR view read (fflags/frm/fcsr) calls this to fetch the
+        # committed value from the physical fflags SRAM: the arch map's
+        # committed phys fflags reg is never overwritten by younger
+        # instructions (the old phys is freed only at commit, when the arch
+        # map moves to the new phys), so the mapped read is semantically
+        # exact and the D9-1 architectural copy (_state_csr[tid][0x003]) is
+        # retired. Pure combinational read of committed state — no pending
+        # buffer, no constraint (callee methods run in the @update_once
+        # phase, after up_rename_map's @update_ff has committed the map).
+        # ------------------------------------------------------------------
+
+        def _fflags_arch_read_method(tid=0):
+            _phys = s._state_arch_map[tid][REG_CLASS_FFLAGS][0]
+            return _phys.flat_index
+
+        s.fflags_arch_read = CalleeIfcCL(
+            method=_fflags_arch_read_method,
+            rdy=lambda: True,
         )
 
         # ------------------------------------------------------------------
@@ -1387,7 +1449,7 @@ class RenameMapCL(Component):
                     # D9: process ALL buffered setEntry slots (up to
                     # MaxDestRegs per commit). The is_commit=False entries
                     # are left for step 5.
-                    for _ci in range(s._cfg_max_dest_regs):
+                    for _ci in range(len(s._pre_commit_data.valid)):
                         if _ci < s._pending_commit_count:
                             if s._pre_commit_data.is_commit[_ci]:
                                 c = s._pre_commit_data.reg_class[_ci]
@@ -1568,7 +1630,7 @@ class RenameMapCL(Component):
                 if s._pending_commit_count > 0:
                     # D9: process the is_commit=False (spec_map) entries
                     # deferred from step 0.
-                    for _ci in range(s._cfg_max_dest_regs):
+                    for _ci in range(len(s._pre_commit_data.valid)):
                         if (
                             _ci < s._pending_commit_count
                             and not s._pre_commit_data.is_commit[_ci]

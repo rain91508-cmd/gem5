@@ -811,10 +811,12 @@ class WriteBackCL(Component):
                         # D9: fcsr-family CSR ops (csr_num ∈ {0x001, 0x002,
                         # 0x003}) SKIP wb_csr_write — their new value flows
                         # through the physical fflags chain (result_data[1] =
-                        # new_csr_val → fflags_write port → fflags SRAM) and
-                        # reaches the architectural CSRFile via Commit's
-                        # cmt_csr_write at retirement. Non-fcsr CSR ops write
-                        # the CSRFile directly as before (ADR 0011).
+                        # new_csr_val → fflags_write port → fflags SRAM).
+                        # ADR 0050: the committed value is exact at the
+                        # arch-map-pointed phys reg (read via the mapped
+                        # read); no CSRFile commit write exists. Non-fcsr
+                        # CSR ops write the CSRFile directly as before
+                        # (ADR 0011).
                         _is_fcsr_family = bundle.wbinfo.csr_num in (
                             0x001,
                             0x002,
@@ -1066,9 +1068,9 @@ class WriteBackCL(Component):
             # D9 (2026-08-10): the D3 OR-accrual path (bundle.fp_flags →
             # WB _fp_flags_or → csr_read + wb_csr_write) is REMOVED. The
             # fflags OR-accrual now happens at the FUPool, writing the
-            # renamed fflags phys dest (result_data[1]); the architectural
-            # CSRFile is written by Commit's cmt_csr_write at retirement.
-            # The _fp_flags_or accumulator is gone.
+            # renamed fflags phys dest (result_data[1]); ADR 0050: the
+            # committed value is read via the arch-map mapped read (no
+            # CSRFile commit write). The _fp_flags_or accumulator is gone.
 
         s.up_process = up_process
 

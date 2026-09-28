@@ -751,8 +751,9 @@ class TestE2EWbCsrWritePath:
 
         D9 (2026-08-10): fcsr-family CSRs (0x001/0x002/0x003) now SKIP
         wb_csr_write — their new value flows through the renamable fflags
-        physical chain to Commit's cmt_csr_write. Use a NON-fcsr CSR
-        (mepc 0x341) to exercise the unchanged wb_csr_write path.
+        physical chain (ADR 0050: the committed value is read via the
+        arch-map mapped read). Use a NON-fcsr CSR (mepc 0x341) to
+        exercise the unchanged wb_csr_write path.
         """
         dut = make_iew()
         csr_calls = []
