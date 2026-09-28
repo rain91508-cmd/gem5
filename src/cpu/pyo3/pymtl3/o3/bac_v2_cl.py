@@ -163,7 +163,6 @@ class BACV2(Component):
         cfg_initial_pc=0,
         cfg_ftq_entries=P.FTQEntries,
         cfg_cpred_type="gshare",
-        cfg_cpred_train_mode="squash",
     ):
         s._cfg_num_threads = cfg_num_threads
         s._cfg_initial_pc = cfg_initial_pc
@@ -178,7 +177,6 @@ class BACV2(Component):
         s.bpu = BPredUnitV2CL(
             cfg_num_threads=cfg_num_threads,
             cfg_cpred_type=cfg_cpred_type,
-            cfg_cpred_train_mode=cfg_cpred_train_mode,
         )
         s.ftq = FTQCL(  # cl_check: allow=R30
             cfg_ftq_entries=cfg_ftq_entries,
@@ -245,6 +243,10 @@ class BACV2(Component):
         s.predict_ft = CallerIfcCL(Type=None)
         s.update_req = CallerIfcCL(Type=None)
         s.squash_req = CallerIfcCL(Type=None)
+        # ADR-0048 §1.7: the RESOLVE event's route to the BPU.  BAC is the only
+        # caller of the BPU (v2's ownership law), so training rides this bus like
+        # the corrective does -- it is not a second producer for the BPU.
+        s.resolve_req = CallerIfcCL(Type=None)
         s.ftq_insert = CallerIfcCL(Type=None)
         s.ftq_squash = CallerIfcCL(Type=None)
         s.ftq_reset_state = CallerIfcCL(Type=None)
@@ -260,6 +262,8 @@ class BACV2(Component):
         s.predict_ft //= s.bpu.predict_ft
         s.update_req //= s.bpu.update_req
         s.squash_req //= s.bpu.squash_req
+        # ADR-0048: by-name child connection, same pattern as the four above.
+        s.resolve_req //= s.bpu.resolve_req
         s.bpu_drain_complete //= s.bpu.drain_complete_req
         s.ftq_insert //= s.ftq.bac_to_ftq
         s.ftq_squash //= s.ftq.squash
@@ -552,6 +556,31 @@ class BACV2(Component):
             """
             old_status = s._next_bacStatus[tid]
             ci = tick_req.commit_info[tid]
+
+            # -- ADR-0048 P2.5: the resolve, delivered BEFORE the corrective ---
+            # Ordered above every leg that can truncate the row the resolve
+            # names: a branch's own train must see its anchor row and the H0
+            # image alive.  Training is not a redirect, so unlike a squash it is
+            # never deferred by status -- including Squashing -- and it must not
+            # be dropped: `rdy()` False here is a stall to report, not to absorb
+            # (§3.5's install may be abandoned; training may not).
+            resolve = ci.resolve
+            if resolve is not None and resolve.bc_resolve_valid:
+                _anchor_or_fail(
+                    tid,
+                    resolve.bc_resolve_bb_idx,
+                    "resolve (bc_resolve_bb_idx)",
+                )
+                if not s.resolve_req.rdy():
+                    raise AssertionError(
+                        "BACV2CL ADR-0048 §3.8: the BPU's resolve slot is full "
+                        f"(tid={tid}, pc=0x{resolve.bc_resolve_pc:x}). A dropped "
+                        "resolve is lost training that no correctness test can "
+                        "see; this is a plan gap (depth-1 per tid assumed one "
+                        "resolve per cycle at IssueWidth_Branch=1), not a "
+                        "condition to swallow."
+                    )
+                s.resolve_req(resolve)
 
             # -- P2 (moved ABOVE P1): commit BB-end / train trigger ------------
             # "Non-exclusive; falls through" (§3.2) has to mean *through P1 too*,

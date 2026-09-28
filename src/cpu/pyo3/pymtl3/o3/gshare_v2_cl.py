@@ -101,14 +101,8 @@ class GshareV2CL(Component):
         cfg_inst_shift=2,
         cfg_num_threads=1,
         cfg_hist_depth=64,
-        cfg_cpred_train_mode="squash",
         cfg_max_pending_updates=None,
     ):
-        if cfg_cpred_train_mode not in ("squash", "commit"):
-            raise ValueError(
-                f"GshareV2CL: cfg_cpred_train_mode must be 'squash' or "
-                f"'commit', got {cfg_cpred_train_mode!r}"
-            )
         s._cfg_ghr_width = cfg_ghr_width
         s._cfg_num_counters = cfg_num_counters
         if cfg_num_counters & (cfg_num_counters - 1) != 0:
@@ -118,7 +112,6 @@ class GshareV2CL(Component):
         s._cfg_inst_shift = cfg_inst_shift
         s._cfg_num_threads = cfg_num_threads
         s._cfg_hist_depth = cfg_hist_depth
-        s._cfg_cpred_train_mode = cfg_cpred_train_mode
         if cfg_max_pending_updates is None:
             cfg_max_pending_updates = cfg_hist_depth + 4
         s._cfg_max_pending_updates = cfg_max_pending_updates
@@ -259,9 +252,15 @@ class GshareV2CL(Component):
             # Leaving a squashed-arm `chkpt_squash_to` here would DUPLICATE
             # the BPU's issue in the same tick and overflow the chkpt SM
             # (`cfg_max_squashes_per_cycle=1` -> "squash buffer full").
-            if 0 <= req.ckpt_idx < s.chkpt_depth():
-                if not req.squashed:
-                    s.chkpt_release_head(s._cfg_tid_implicit)
+            # [ADR-0048] NO RELEASE HERE.  This arm used to be
+            # `if not req.squashed: chkpt_release_head(...)`, which was sound
+            # only while `squashed=0` meant "the commit arm, whose row is
+            # retiring".  ADR-0048 makes every train a RESOLVE train, and a
+            # resolved branch is hundreds of cycles from retiring: freeing the
+            # list HEAD here would release some *other* row's checkpoint.
+            # Releases belong solely to the BPU's commit walk
+            # (`cpred_train_release_head`).  `req.squashed` is now unused and is
+            # deleted with the CPredTrainReqV2 field.
 
         def _set_ghr_req_method(req):
             """Buffer `{g}` (corrective §3.4-3) for `up_process`."""
@@ -536,8 +535,13 @@ class GshareV2CL(Component):
         the live register: by the time a member trains, the register has
         advanced past its BB.
         """
-        if (s._cfg_cpred_train_mode == "squash") != req.squashed:
-            return
+        # [ADR-0048 R2] No mode gate, no `squashed` test.  There is exactly one
+        # train caller in the model — the BPU's `_do_resolve` — and a branch
+        # resolves once, so one write per occurrence is structural.  The old
+        # line was `if (mode == "squash") != req.squashed: return`, which
+        # silently DISCARDED every counter write whose flag disagreed with the
+        # configured mode: leaving it in place would have made the new
+        # resolve-time train a no-op that no correctness test could see.
         ghr = s._pending_train_ghr[slot]
         if ghr is None:
             # No live ckpt at `ckpt_idx` (out-of-range / already released):

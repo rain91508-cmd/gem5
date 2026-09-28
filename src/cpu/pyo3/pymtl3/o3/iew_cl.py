@@ -177,6 +177,11 @@ class IEWCL(Component):
         # fires iew_to_commit with the squash target.
         s.pending_mem_violation = None  # (tid, load_seq, load_pc) or None
 
+        # ADR-0048 P2.3: the resolve event of this cycle, one per thread.
+        # Written by the WB resolve handler (below), attached to whatever
+        # request `up_mispredict` sends, and cleared there.
+        s.pending_resolve = [None] * s.cfg_max_threads
+
         # P1: the handler also buffers the branch's rob_idx (ROB slot
         # identity) so the commit-side recovery matches on rob_idx.
         def _wb_mispredict_handler(
@@ -190,6 +195,27 @@ class IEWCL(Component):
                 rob_idx,
                 sre_id,
             )
+
+        def _wb_resolve_handler(tid, rob_idx, taken, target, mispredict):
+            """ADR-0048 P2.3: buffer a resolved branch (correct included).
+
+            A mispredicting branch fires BOTH WB handlers from the same
+            completion scan, so its resolve rides the same request as its
+            corrective -- which is what lets the single writer (R2) train it
+            without the corrective training a second time.
+            """
+            import os as _os_r
+
+            if _os_r.environ.get("BGE_DEBUG"):
+                print(
+                    f"[IEW_RESOLVE] tid={tid} rob_idx={rob_idx} "
+                    f"taken={taken} target=0x{target:x} mispred={mispredict}",
+                    flush=True,
+                )
+            assert (
+                s.pending_resolve[tid] is None
+            ), f"IEWCL: resolve slot already occupied (tid={tid})"
+            s.pending_resolve[tid] = (rob_idx, taken, target, mispredict)
 
         s.lsq = LSQParentCL(
             cfg_max_threads=cfg_max_threads
@@ -257,6 +283,7 @@ class IEWCL(Component):
         s.write_back = WriteBackCL(  # cl_check: allow=R30
             cfg_max_threads=cfg_max_threads,
             cfg_wb_mispredict_handler=_wb_mispredict_handler,
+            cfg_wb_resolve_handler=_wb_resolve_handler,
         )
 
         # R26: CallerIfcCL ports for ic_squash fan-out (replaces direct calls)
@@ -1093,10 +1120,41 @@ class IEWCL(Component):
         # Spec §2.5: memory violation > branch mispredict. Only ONE squash
         # direction per thread per cycle (avoids iew_to_commit multi-writer).
         # ================================================================
+        def _attach_pending_resolve(req):
+            """ADR-0048 P2.3: put this cycle's resolve on the request.
+
+            The resolve rides whatever `up_mispredict` already sends, so the
+            mispredicting branch's own train and its corrective reach Commit
+            in one message -- which is what keeps the SINGLE writer honest
+            (R2): the corrective no longer writes counters, so if the resolve
+            were dropped here, a mispredicting branch would never train.
+            """
+            for tid in range(s.cfg_max_threads):
+                rv = s.pending_resolve[tid]
+                if rv is None:
+                    continue
+                # Local import: matches this file's existing pattern of
+                # function-scope imports inside update blocks, and avoids
+                # threading a new name through the interface import list.
+                from .interfaces.backward_ctrl_ifc import BranchResolve
+
+                rob_idx, taken, target, mispred = rv
+                br = BranchResolve(
+                    bc_resolve_valid=True,
+                    bc_resolve_tid=tid,
+                    bc_resolve_rob_idx=rob_idx,
+                    bc_resolve_taken=taken,
+                    bc_resolve_target=target,
+                    bc_resolve_mispredict=mispred,
+                )
+                req.ic_resolve = br
+                s.pending_resolve[tid] = None
+                return True
+            return False
+
         @update_once
         def up_mispredict():
-            # Priority 1: memory-ordering violation (Spec §2.5).
-            # Squash the violating load AND younger instructions, then
+            # Priority 1: memory-ordering violation (Spec §2.5).            # Squash the violating load AND younger instructions, then
             # re-fetch from load_pc. The load is re-fetched clean and
             # re-executed: by now the older store's PA is known, so
             # forward_query will forward the store's data to the load.
@@ -1138,6 +1196,7 @@ class IEWCL(Component):
                         f"load_pc=0x{load_pc:x} (memory violation)",
                         flush=True,
                     )
+                _attach_pending_resolve(req)
                 s.iew_to_commit(req)
                 s.pending_mem_violation = None
             # Priority 2: branch mispredict (R29).
@@ -1178,8 +1237,19 @@ class IEWCL(Component):
                         sre_id,
                     )
                 ]
+                _attach_pending_resolve(req)
                 s.iew_to_commit(req)
                 s.pending_mispredict = None
+
+            # ADR-0048 P2.3: a CORRECTLY predicted branch never enters the
+            # squash chain above, so the resolve must be able to produce a
+            # message on its own -- otherwise training stays mispredict-only,
+            # which is exactly the defect ADR-0048 removes.  `ic_squash` stays
+            # all-False: a resolve is not a redirect.
+            else:
+                req = _make_iew_to_commit_req()
+                if _attach_pending_resolve(req):
+                    s.iew_to_commit(req)
 
         s.up_mispredict = up_mispredict
         s.add_constraints(

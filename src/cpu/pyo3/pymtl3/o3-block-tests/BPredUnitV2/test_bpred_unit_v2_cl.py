@@ -57,7 +57,6 @@ def make_bpu_v2(
     inst_shift=INST_SHIFT,
     ras_depth=8,
     ipred=False,
-    train_mode="squash",
 ):
     """Build a BPredUnitV2CL DUT ready for interface calls."""
     from o3.bpred_unit_v2_cl import BPredUnitV2CL
@@ -71,7 +70,6 @@ def make_bpu_v2(
         cfg_num_threads=N_TID,
         cfg_ras_depth=ras_depth,
         cfg_ipred_enabled=ipred,
-        cfg_cpred_train_mode=train_mode,
     )
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
@@ -846,42 +844,6 @@ class TestL4Release:
         assert ckpt_count(b) == 1
 
 
-class TestL4ModeRouting:
-    """§3.3 / D4: `cfg_cpred_train_mode` is the SINGLE routing decision."""
-
-    def test_squash_mode_does_not_train_at_commit(self):
-        """L4.7: in the default squash mode NO member trains at commit — for
-        any member (leading, terminal or mispredicted).  The counter table is
-        byte-identical across the commit event."""
-        b = make_bpu_v2(num_counters=256)
-        recs = [mk_rec(0), mk_rec(4, target=0x9000)]
-        keys = [
-            last2byte_key(0x1000 + 2 * r.offset, r.inst_size) for r in recs
-        ]
-        set_counter(b, keys[1], 0, 3)  # terminal taken
-        resp = predict(b, 0x1000, recs)
-        b.sim_tick()
-        before = counters_snapshot(b)
-        commit(b, resp.bb_idx)
-        b.sim_tick()
-        b.sim_tick()
-        assert (
-            counters_snapshot(b) == before
-        ), "squash mode trained a counter at commit"
-
-    def test_commit_mode_raises_at_construct(self):
-        """L4.4 (D11): commit mode is DEFERRED, so the config raises at
-        construct rather than shipping an untested routing arm."""
-        import pytest
-        from o3.bpred_unit_v2_cl import BPredUnitV2CL
-        from pymtl3 import DefaultPassGroup
-
-        # pymtl3 re-runs `construct` at elaboration, so the gate fires there.
-        with pytest.raises(ValueError, match="cfg_cpred_train_mode"):
-            dut = BPredUnitV2CL(cfg_cpred_train_mode="commit")
-            dut.apply(DefaultPassGroup())
-
-
 class TestL4BitmapResidency:
     """L4.8 — the F-16 regression: the bitmap must be ROW-RESIDENT."""
 
@@ -1626,13 +1588,14 @@ def squash(
 class TestL5CorrectiveTrain:
     """§3.4-1: train Z at `R.ckpt.ghr` — NEVER the live register."""
 
-    def test_the_corrective_trains_at_the_rows_ckpt_image_not_the_live_ghr(
+    def test_the_resolve_trains_at_the_rows_ckpt_image_not_the_live_ghr(
         self,
     ):
-        """L5.1 / the H0 reader rule (§0): by the time Z resolves, the live
+        """ADR-0048 / the H0 reader rule (§0): by the time Z resolves, the live
         register has advanced past Z's BB, so the training image MUST come from
-        the retained row's checkpoint.  The test makes the two images DIFFER so
-        a live-register read is caught."""
+        the retained row's checkpoint -- and training is now the RESOLVE event's
+        (§3.8), not the corrective's. The test makes the two images DIFFER so a
+        live-register read is caught."""
         b = make_bpu_v2(ghr_width=8, num_counters=256)
         h0 = 0b101
         b.cpred._state_ghr[0] = h0
@@ -1661,8 +1624,27 @@ class TestL5CorrectiveTrain:
         before_h0 = b.cpred._state_counters[idx_h0]
         before_live = b.cpred._state_counters[idx_live]
 
+        # ADR-0048 R2: the resolve is the only counter writer, so it -- not the
+        # corrective -- is what must read the row's H0. Drive the resolve, then
+        # the corrective it rides alongside in the real chain.
+        from o3.interfaces.backward_ctrl_ifc import BranchResolve
+
+        b.resolve_req(
+            BranchResolve(
+                bc_resolve_valid=True,
+                bc_resolve_bb_idx=r_n.bb_idx,
+                bc_resolve_pc=z_pc,
+                bc_resolve_inst_size=1,
+                bc_resolve_taken=True,
+                bc_resolve_target=0x9000,
+                # The class gate (A2) refuses to train a non-conditional, and
+                # NoBranch is the field's default -- so it must be stated.
+                bc_resolve_branch_type=int(BranchType.DirectCond),
+                bc_resolve_mispredict=True,
+            )
+        )
         squash(b, r_n.bb_idx, z_pc, 0x9000, True)
-        b.sim_tick()  # up_process: the train writes _next_counters
+        b.sim_tick()  # up_process: resolve drains, then the corrective
         b.sim_tick()  # up_gshare commits _next_counters -> _state_counters
         b.sim_tick()
         after_h0 = b.cpred._state_counters[idx_h0]
@@ -1888,7 +1870,7 @@ class TestL5TruncationAndAnb:
         #      corrective path (a ckpt-pool leak); it does now.
         #   2. the corrective `train_req` issued `chkpt_release_head`, which
         #      frees the list HEAD -- after that truncation, R itself.  It is
-        #      now gated on `not squashed`: the release belongs to the COMMIT
+        # ADR-0048: a train releases NOTHING; release belongs to the COMMIT
         #      arm, where the row is genuinely retiring.
         assert ckpt_ghr_of(b, r_n.bb_idx) is not None, (
             "R's H0 checkpoint was freed by the corrective: the anchor must "
@@ -2973,7 +2955,7 @@ class TestBulkSquashTruncatesCpredChain:
     RAS/iPred squash_to`), or every freed row strands its checkpoint.
 
     A CORRECTIVE gets its ckpt truncation through its own `train_req`
-    (gshare's squashed arm calls `chkpt_squash_to` internally) — issuing
+    (a train used to route its StorageManager op by arm) — issuing
     the port as well there would be a same-tick DUPLICATE and die with
     "StorageManager: squash buffer full" (the known plan-Fix-5 gap,
     escalated in bac/bpred step-5 comments).  A BULK (type-0) squash trains

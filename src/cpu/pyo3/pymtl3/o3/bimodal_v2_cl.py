@@ -51,15 +51,8 @@ class BimodalV2CL(Component):
         cfg_inst_shift=2,
         cfg_num_threads=1,
         cfg_hist_depth=64,
-        cfg_cpred_train_mode="squash",
         cfg_max_pending_updates=None,
     ):
-        if cfg_cpred_train_mode not in ("squash", "commit"):
-            raise ValueError(
-                f"BimodalV2CL: cfg_cpred_train_mode must be 'squash' or "
-                f"'commit', got {cfg_cpred_train_mode!r}"
-            )
-        s._cfg_cpred_train_mode = cfg_cpred_train_mode
         s._cfg_num_entries = cfg_num_entries
         s._cfg_inst_shift = cfg_inst_shift
         s._cfg_num_threads = cfg_num_threads
@@ -160,12 +153,31 @@ class BimodalV2CL(Component):
             )
 
         def _train_req_method(req):
-            """Buffer a training request for `up_process`; release the ckpt.
+            """Buffer a training request for `up_process`. Counter write ONLY.
 
-            The StorageManager release is issued NOW, in the combinational
-            phase, so alloc and release land in the same `@update_ff` pass —
-            the same shape as v1 `bimodal_cl.py:204` / `gshare_cl.py:342`.
-            `up_process` (not this method) owns the counter write.
+            ADR-0048 §3.8 makes the resolve event the model's only train
+            caller, and a train mutates nothing but the counter table.  Two
+            side effects used to hang off this method, both selected by the
+            old `squashed`/mode arm exactly as v1 did
+            (`gshare_cl.py:368-371`):
+
+              * `release_head` — sound only while `squashed=0` meant "the
+                commit arm, whose row is retiring".  A resolved branch is
+                hundreds of cycles from retiring, so this freed some OTHER
+                row's checkpoint;
+              * `squash_to(anchor)` — TRUNCATED the checkpoint list from a
+                training call, which is strictly worse than the leak it was
+                written to avoid.
+
+            Truncation belongs to the BPU's `_do_squash` and release to its
+            commit walk (`cpred_train_release_head`); both already issue them,
+            so a train issuing either would double-claim a pool slot.
+
+            `up_process` (not this method) owns the counter write, and bimodal
+            indexes by `key` alone — no GHR — so unlike gshare it captures no
+            image here.  It still maintains the GHR shadow because §1.6.2 makes
+            `chkpt_alloc{ghr}`/`chkpt_ghr_at` part of the contract and the BPU's
+            per-predict I1 comparison reads that image back.
             """
             slot = s._pending_train_count
             assert slot < s._cfg_max_pending_updates, (
@@ -174,18 +186,18 @@ class BimodalV2CL(Component):
             )
             s._pending_train_req[slot] = req
             s._pending_train_count = slot + 1
-            bb_idx = req.ckpt_idx
             # The StorageManager op is SELECTED BY THE ARM, exactly as v1 does
             # (`gshare_cl.py:368-371`) — see gshare_v2_cl.py for the full
             # reasoning.  corrective -> `squash_to(anchor)` keeps R's H0 while
             # freeing the younger ckpts; commit -> `release_head` (the row is
             # retiring).  `release_head` for both would free R itself (F-2);
             # neither would leak the younger ckpts.
-            if 0 <= bb_idx < s.chkpt_depth():
-                if req.squashed:
-                    s.chkpt_squash_to(s._cfg_tid_implicit, bb_idx)
-                else:
-                    s.chkpt_release_head(s._cfg_tid_implicit)
+            # [ADR-0048] A train is a COUNTER WRITE ONLY.  Both arms of the old
+            # mode-selected StorageManager op are removed: `release_head` freed a
+            # row hundreds of cycles before it retires, and `squash_to` TRUNCATED
+            # the checkpoint list from a training call.  Truncation belongs to the
+            # BPU's `_do_squash` and release to its commit walk -- both already
+            # issue it (`cpred_train_release_head`).
 
         def _set_ghr_req_method(req):
             """Buffer `{g}` (corrective §3.4-3) for `up_process`."""
@@ -414,10 +426,6 @@ class BimodalV2CL(Component):
         arm is live per mode, so each occurrence gets exactly one update and
         no `trained[]` flag is needed.
         """
-        squashed = req.squashed
-        trains = (s._cfg_cpred_train_mode == "squash") == squashed
-        if not trains:
-            return
         idx = s._counter_index(req.key)
         counter = s._next_counters[idx]
         if req.taken:

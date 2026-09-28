@@ -124,7 +124,7 @@ Internal Frontend signals for BPU correction on early mispredict. BAC consumes t
 | `dec_bpu_branch_taken` | 1 | Decode → BAC | Actual branch direction |
 | `dec_bpu_bb_idx` | BasicBlockIdxWidth | Decode → BAC | `bb_idx` of decode-squashed branch |
 | `dec_bpu_next_pc` | PCStateWidth | Decode → BAC | Corrected PC from decode mispredict |
-| `dec_bpu_btb_miss` | — | — | **DELETED (2026-09-25)** — there is no decode-time BTB-miss signal (v2 delta §3.1: Case 3 is deferred to resolve). The BPU *derives* a direct conditional's BTB residency from its own row instead (BPredUnit v2 §3.5 condition 5b) |
+| `dec_bpu_btb_miss` | — | — | **DELETED (2026-09-25)** — there is no decode-time BTB-miss signal (v2 delta §3.1: Case 3 is deferred to resolve). The BPU *derives* a direct conditional's BTB residency from its own row instead (BPredUnit v2 §3.5 condition 5b). **ADR-0048 ruling:** Decode keeps **install** authority and trains **nothing** — it can hold ground truth for a direct branch's *target* (the immediate) but never for a conditional's *direction*, which only the resolve supplies. Double-install is impossible because §3.6 reuses the allocated slot in place |
 
 > **Note:** These are internal Frontend signals (not backward bus). Only one thread can squash per cycle. BPU correction uses `bb_idx` directly.
 

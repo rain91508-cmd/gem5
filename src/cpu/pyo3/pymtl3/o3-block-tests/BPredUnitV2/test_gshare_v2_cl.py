@@ -35,7 +35,6 @@ def make_gshare_v2(
     inst_shift=2,
     num_threads=1,
     hist_depth=16,
-    train_mode="squash",
 ):
     """Build a GshareV2CL DUT ready for interface calls."""
     from o3.gshare_v2_cl import GshareV2CL
@@ -46,7 +45,6 @@ def make_gshare_v2(
         cfg_inst_shift=inst_shift,
         cfg_num_threads=num_threads,
         cfg_hist_depth=hist_depth,
-        cfg_cpred_train_mode=train_mode,
     )
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
@@ -383,13 +381,13 @@ class TestIntraUpProcessOrder:
 
 
 class TestTrainReq:
-    """§1.6.2: `train_req{key, taken, squashed, ckpt_idx}` updates the counter
+    """§1.6.2: `train_req{key, taken, ckpt_idx}` (ADR-0048) updates the counter
     at `hash(key, ckpt[ckpt_idx].ghr)` — the image is the CKPT's, not the live
     register (the H0 reader rule, §0).  Asserts the INDEX, not just the value.
     """
 
     def test_train_updates_the_counter_at_the_ckpt_image_index(self):
-        g = make_gshare_v2(ghr_width=8, num_counters=16, train_mode="squash")
+        g = make_gshare_v2(ghr_width=8, num_counters=16)
         ck = g.chkpt_alloc(CPredChkptAllocReq(ghr=0x11))
         g.sim_tick()
         g.sim_tick()
@@ -402,7 +400,7 @@ class TestTrainReq:
         assert ckpt_idx != live_idx, "the test needs the two images to differ"
 
         g.train_req(
-            CPredTrainReqV2(key=key, taken=True, squashed=True, ckpt_idx=ck)
+            CPredTrainReqV2(key=key, taken=True, ckpt_idx=ck)
         )
         g.sim_tick()
         g.sim_tick()
@@ -418,7 +416,7 @@ class TestTrainReq:
 
     def test_train_is_a_single_step_per_occurrence(self):
         """Exactly one counter update per occurrence (±1), not a jump."""
-        g = make_gshare_v2(ghr_width=8, num_counters=16, train_mode="squash")
+        g = make_gshare_v2(ghr_width=8, num_counters=16)
         ck = g.chkpt_alloc(CPredChkptAllocReq(ghr=0))
         g.sim_tick()
         g.sim_tick()
@@ -427,14 +425,14 @@ class TestTrainReq:
         g._state_counters[idx] = 1
         g._next_counters[idx] = 1
         g.train_req(
-            CPredTrainReqV2(key=key, taken=True, squashed=True, ckpt_idx=ck)
+            CPredTrainReqV2(key=key, taken=True, ckpt_idx=ck)
         )
         g.sim_tick()
         g.sim_tick()
         assert g._state_counters[idx] == 2
 
     def test_train_saturates_at_both_ends(self):
-        g = make_gshare_v2(ghr_width=8, num_counters=16, train_mode="squash")
+        g = make_gshare_v2(ghr_width=8, num_counters=16)
         ck = g.chkpt_alloc(CPredChkptAllocReq(ghr=0))
         g.sim_tick()
         g.sim_tick()
@@ -444,7 +442,7 @@ class TestTrainReq:
         g._state_counters[idx] = 3
         g._next_counters[idx] = 3
         g.train_req(
-            CPredTrainReqV2(key=key, taken=True, squashed=True, ckpt_idx=ck)
+            CPredTrainReqV2(key=key, taken=True, ckpt_idx=ck)
         )
         g.sim_tick()
         g.sim_tick()
@@ -453,53 +451,23 @@ class TestTrainReq:
         g._state_counters[idx] = 0
         g._next_counters[idx] = 0
         g.train_req(
-            CPredTrainReqV2(key=key, taken=False, squashed=True, ckpt_idx=ck)
+            CPredTrainReqV2(key=key, taken=False, ckpt_idx=ck)
         )
         g.sim_tick()
         g.sim_tick()
         assert g._state_counters[idx] == 0, "saturates at 0"
 
-    def test_squash_mode_does_not_train_on_a_non_squashed_event(self):
-        """Mode routing (D4/§3.3): in `squash` mode the commit arm does NOT
-        write counters."""
-        g = make_gshare_v2(ghr_width=8, num_counters=16, train_mode="squash")
-        ck = g.chkpt_alloc(CPredChkptAllocReq(ghr=0))
-        g.sim_tick()
-        g.sim_tick()
-        key = 0x100
-        g.train_req(
-            CPredTrainReqV2(key=key, taken=True, squashed=False, ckpt_idx=ck)
-        )
-        g.sim_tick()
-        g.sim_tick()
-        assert g._state_counters[v2_index(g, key, 0)] == 0
-
-    def test_commit_mode_does_not_train_on_a_squashed_event(self):
-        """Mode routing (D4/§3.3): in `commit` mode the corrective arm does NOT
-        write — the exact reverse of the default."""
-        g = make_gshare_v2(ghr_width=8, num_counters=16, train_mode="commit")
-        ck = g.chkpt_alloc(CPredChkptAllocReq(ghr=0))
-        g.sim_tick()
-        g.sim_tick()
-        key = 0x100
-        g.train_req(
-            CPredTrainReqV2(key=key, taken=True, squashed=True, ckpt_idx=ck)
-        )
-        g.sim_tick()
-        g.sim_tick()
-        assert g._state_counters[v2_index(g, key, 0)] == 0
-
     def test_train_does_not_write_the_register(self):
         """The register is written ONLY by `set_ghr_req` and the
         `update_hist` drain (§1.6.2) — training is not a GHR replay."""
-        g = make_gshare_v2(ghr_width=8, num_counters=16, train_mode="squash")
+        g = make_gshare_v2(ghr_width=8, num_counters=16)
         ck = g.chkpt_alloc(CPredChkptAllocReq(ghr=0))
         g.sim_tick()
         g.sim_tick()
         g._state_ghr[0] = 0x77
         g._next_ghr[0] = 0x77
         g.train_req(
-            CPredTrainReqV2(key=0x100, taken=True, squashed=True, ckpt_idx=ck)
+            CPredTrainReqV2(key=0x100, taken=True, ckpt_idx=ck)
         )
         g.sim_tick()
         g.sim_tick()

@@ -899,6 +899,53 @@ class ROBCL(Component):
         )
 
         # ------------------------------------------------------------------
+        # rob_peek — ADR-0048 P2.1: O(1) resolve-join read, combinational
+        # ------------------------------------------------------------------
+
+        def _rob_peek_method(req):
+            # cl_check: allow=R32
+            """Address a slot directly by its `rob_idx` for the resolve join.
+
+            `rob_find` matches on `rob_idx` too (P8 re-keyed it), but it walks
+            the whole active window from the head.  That is affordable for the
+            rare corrective lookup and not for an event that arrives at branch
+            rate.  A branch's `rob_idx` IS its logical pointer (insert sets
+            `entry.rob_idx = logical_ptr`), so the slot needs no search: the
+            identity check `entry.rob_idx == req.rob_idx` is free because the
+            value is a stored field, and it is what makes a slot recycled
+            across a wrap read as NOT-FOUND instead of as the wrong instruction
+            — the failure ADR-0048 §5 risk 3 exists to prevent.
+
+            No state is read that the insert path has not already committed,
+            and none is written.
+            """
+            resp = ROBFindResp()
+            tid = req.tid
+            if tid >= s._cfg_max_threads:
+                return resp
+            count = s._state_count[tid]
+            max_e = s._state_max_entries[tid]
+            if max_e <= 0 or count <= 0:
+                return resp
+            lp = req.rob_idx % max_e
+            entry = s._state_rob_entries[s._phys_index(tid, lp)]
+            in_window = ((lp - s._state_head_ptr[tid]) % max_e) < count
+            if (
+                entry.rob_idx == req.rob_idx
+                and in_window
+                and not entry.is_squashed
+            ):
+                s._fill_head_inst(resp.inst, entry)
+                resp.found = True
+            return resp
+
+        s.rob_peek = CalleeIfcCL(
+            method=_rob_peek_method,
+            rdy=lambda: True,
+            Type=ROBFindResp,
+        )
+
+        # ------------------------------------------------------------------
         # rob_retire — state mutation, buffered
         # ------------------------------------------------------------------
 

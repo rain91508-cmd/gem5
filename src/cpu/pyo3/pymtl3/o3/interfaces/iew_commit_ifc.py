@@ -6,9 +6,11 @@ from typing import (
     Any,
     Dict,
     List,
+    Optional,
 )
 
 from ..params import O3Params as P
+from .backward_ctrl_ifc import BranchResolve
 from .types import (
     FaultInfo,
     PhysRegId,
@@ -93,6 +95,15 @@ class IEWToCommitReq:
     ic_squash_sre_id: List[int] = field(default_factory=list)
     ic_include_squash_inst: List[bool] = field(default_factory=list)
     ic_branch_taken: List[bool] = field(default_factory=list)
+    # ADR-0048 P2.3: the RESOLVE event. A SCALAR + embedded tid, not a per-tid
+    # list: `IssueWidth_Branch = 1` (params.py:220) bounds branch resolution to
+    # one per cycle, and the Decode squash signals already use this shape
+    # ("Decode squash can only occur for one thread per cycle (scalar + tid)").
+    # IEW fills the OUTCOME half (tid, rob_idx, taken, target, mispredict);
+    # Commit fills the STATIC half (pc, size, branch_type, is_uncond, bb_idx)
+    # from its O(1) ROB peek -- which is why the join exists at all: the
+    # completion bundle carries no pc and the ROB carries no outcome.
+    ic_resolve: Optional["BranchResolve"] = None
 
     def __post_init__(self):
         # Size per-thread lists to max_threads, preserving explicitly-passed

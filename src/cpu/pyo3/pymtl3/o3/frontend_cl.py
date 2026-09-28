@@ -90,7 +90,6 @@ class FrontendV2(Component):
         cfg_decode_rename_buf_size=16,
         cfg_initial_pc=0,
         cfg_cpred_type="gshare",
-        cfg_cpred_train_mode="squash",
     ):
         s._cfg_max_threads = cfg_max_threads
         s._cfg_ftq_entries = cfg_ftq_entries
@@ -143,7 +142,6 @@ class FrontendV2(Component):
                     cfg_initial_pc=cfg_initial_pc,
                     cfg_ftq_entries=cfg_ftq_entries,
                     cfg_cpred_type=cfg_cpred_type,
-                    cfg_cpred_train_mode=cfg_cpred_train_mode,
                 ),
             )
             # cl_check: allow=R30

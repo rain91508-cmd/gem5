@@ -77,6 +77,7 @@ class WriteBackCL(Component):
         cfg_writeback_width=P.WritebackWidth,
         cfg_write_ports_per_class=None,
         cfg_wb_mispredict_handler=None,
+        cfg_wb_resolve_handler=None,
     ):
         s.cfg_max_width = cfg_max_width
         s.cfg_max_dest_regs = cfg_max_dest_regs
@@ -92,6 +93,12 @@ class WriteBackCL(Component):
         # G5 pattern: optional handler for mispredict interception.
         # When set (by IEW), called in addition to wb_mispredict CallerIfcCL.
         s._cfg_wb_mispredict_handler = cfg_wb_mispredict_handler
+        # ADR-0048 P2.2: same G5 pattern for the RESOLVE event -- every branch
+        # completion, correct included.  Deliberately a SECOND callable rather
+        # than widening the mispredict one: the mispredict handler drives the
+        # corrective (squash + re-application), this drives training, and a
+        # branch that resolves correctly must train without squashing.
+        s._cfg_wb_resolve_handler = cfg_wb_resolve_handler
 
         # R32: Local wrapper for the external handler callable.
         # Undecorated helpers in construct() are not checked by R32.
@@ -110,6 +117,18 @@ class WriteBackCL(Component):
                     branch_taken,
                     rob_idx,
                     sre_id,
+                )
+
+        def _invoke_resolve_handler(tid, rob_idx, taken, target, mispredict):
+            """ADR-0048 P2.2: report a resolved branch to the frontend trainer.
+
+            Mirrors `_invoke_mispredict_handler` (same G5 pattern, R32-exempt
+            helper).  An absent handler is a no-op, so the standalone WriteBack
+            tests keep building a DUT with no IEW attached.
+            """
+            if s._cfg_wb_resolve_handler is not None:
+                s._cfg_wb_resolve_handler(
+                    tid, rob_idx, taken, target, mispredict
                 )
 
         # -------------------------------------------------------------------
@@ -854,6 +873,27 @@ class WriteBackCL(Component):
                             else 0,
                             # SRE-cancel: epoch id for the commit cancel test.
                             getattr(bundle, "sre_id", -1),
+                        )
+                    # ADR-0048 P2.2: report EVERY resolved branch, correct
+                    # included -- training is no longer a mispredict-only event.
+                    # `not squashed` is the wrong-path filter the pre-scan above
+                    # already computed (a completion younger than the oldest
+                    # mispredict is marked squashed), so a flushed branch never
+                    # becomes a resolve.  `not fault_detect` because a faulting
+                    # branch never established its direction: FUPool deliberately
+                    # leaves branch_mispredict clear for it and the trap owns the
+                    # redirect (`fu_pool_cl.py:1330-1341`).
+                    if (
+                        bundle.is_branch
+                        and not bundle.squashed
+                        and not bundle.fault_detect
+                    ):
+                        _invoke_resolve_handler(
+                            bundle.tid,
+                            bundle.rob_idx,
+                            bundle.branch_taken,
+                            bundle.actual_target,
+                            bundle.branch_mispredict,
                         )
                     if bundle.fault_detect:
                         s.wb_fault(

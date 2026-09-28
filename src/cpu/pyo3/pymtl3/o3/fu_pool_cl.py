@@ -1217,6 +1217,17 @@ class FUPoolCL(Component):
                         bundle.fault_type = extracted.fault_type
                         bundle.branch_taken = extracted.branch_taken
                         bundle.actual_target = extracted.actual_target
+                        # ADR-0048 P2.2: the resolve event's ground truth. Set
+                        # from the OP CLASS, not from `branch_taken`/
+                        # `actual_target`: a conditional resolving not-taken
+                        # carries a zero target and would otherwise be read as a
+                        # non-branch and silently skip its training.
+                        bundle.is_branch = getattr(
+                            req.inst, "op_class", ""
+                        ) in (
+                            P.OpClass_CondBranch,
+                            P.OpClass_DirectBranch,
+                        )
                         # D9 (2026-08-10): the fflags dest is populated HERE
                         # at the FUPool — the OR-accrual moved from WriteBack
                         # (the old D3 bundle.fp_flags → WB _fp_flags_or path

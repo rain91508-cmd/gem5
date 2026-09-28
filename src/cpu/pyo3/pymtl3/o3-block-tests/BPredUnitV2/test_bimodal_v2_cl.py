@@ -67,11 +67,10 @@ def make_bimodal_v2(
     inst_shift=2,
     num_threads=1,
     hist_depth=8,
-    train_mode=None,
 ):
     """Build a BimodalV2CL DUT ready for interface calls.
 
-    `train_mode=None` leaves the DUT's default (config §7: `squash`).
+    there is no train-mode knob (ADR-0048: one writer, §3.8)
     """
     from o3.bimodal_v2_cl import BimodalV2CL
     from pymtl3 import DefaultPassGroup
@@ -82,8 +81,6 @@ def make_bimodal_v2(
         "cfg_num_threads": num_threads,
         "cfg_hist_depth": hist_depth,
     }
-    if train_mode is not None:
-        kwargs["cfg_cpred_train_mode"] = train_mode
     dut = BimodalV2CL(**kwargs)
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
@@ -282,11 +279,11 @@ def _seed_counter(dut, key, value):
     dut._next_counters[_counter_index(dut, key)] = value
 
 
-def _train(dut, key, taken, squashed, ckpt_idx=0):
+def _train(dut, key, taken, ckpt_idx=0):
     """Drive one train_req and advance the 2 ticks needed to commit it."""
     dut.train_req(
         CPredTrainReqV2(
-            key=key, taken=taken, squashed=squashed, ckpt_idx=ckpt_idx
+            key=key, taken=taken, ckpt_idx=ckpt_idx
         )
     )
     tick(dut, 2)
@@ -308,22 +305,22 @@ class TestBimodalCounterSaturation:
     def test_saturates_at_strong_taken_3(self):
         """The taken end: three increments reach 3 and a fourth does not
         wrap it back to 0."""
-        dut = make_bimodal_v2(num_entries=16, train_mode="commit")
+        dut = make_bimodal_v2(num_entries=16)
         for n in range(1, 4):
-            _train(dut, 0x40, taken=True, squashed=False)
+            _train(dut, 0x40, taken=True)
             assert dut.counter_at(0x40, 0) == n, f"increment {n} of 3"
-        _train(dut, 0x40, taken=True, squashed=False)
+        _train(dut, 0x40, taken=True)
         assert dut.counter_at(0x40, 0) == 3, "strong-taken must saturate, not wrap"
 
     def test_saturates_at_strong_not_taken_0(self):
         """The not-taken end: three decrements reach 0 and a fourth does not
         wrap it back to 3."""
-        dut = make_bimodal_v2(num_entries=16, train_mode="commit")
+        dut = make_bimodal_v2(num_entries=16)
         _seed_counter(dut, 0x40, 3)
         for n in (2, 1, 0):
-            _train(dut, 0x40, taken=False, squashed=False)
+            _train(dut, 0x40, taken=False)
             assert dut.counter_at(0x40, 0) == n, f"decrement to {n}"
-        _train(dut, 0x40, taken=False, squashed=False)
+        _train(dut, 0x40, taken=False)
         assert dut.counter_at(0x40, 0) == 0, "strong-NT must saturate, not wrap"
 
     def test_weak_and_strong_taken_boundary_flips_the_prediction(self):
@@ -341,10 +338,10 @@ class TestBimodalCounterSaturation:
 
     def test_counters_are_per_branch_not_global(self):
         """Two branches with distinct keys train independently."""
-        dut = make_bimodal_v2(num_entries=16, train_mode="commit")
-        _train(dut, 0x40, taken=True, squashed=False)
+        dut = make_bimodal_v2(num_entries=16)
+        _train(dut, 0x40, taken=True)
         _seed_counter(dut, 0x44, 3)
-        _train(dut, 0x44, taken=False, squashed=False)
+        _train(dut, 0x44, taken=False)
         assert dut.counter_at(0x40, 0) == 1
         assert dut.counter_at(0x44, 0) == 2
 
@@ -352,56 +349,6 @@ class TestBimodalCounterSaturation:
 # ---------------------------------------------------------------------------
 # 2b.4 — train_req routes by cfg_cpred_train_mode (§3.3 / D4)
 # ---------------------------------------------------------------------------
-
-
-class TestTrainModeRouting:
-    """§3.3: `cfg_cpred_train_mode` is the SINGLE routing decision for which
-    arm writes counters — exactly as landed v1 does.  There is NO `trained[]`
-    flag (D4): `squashed=1` is the resolve-time corrective arm, `squashed=0`
-    the commit arm, and the mode makes them mutually exclusive, so every
-    occurrence gets exactly one counter update."""
-
-    def test_squash_mode_trains_only_the_squashed_arm(self):
-        dut = make_bimodal_v2(num_entries=16, train_mode="squash")
-        _train(dut, 0x40, taken=True, squashed=True)
-        assert dut.counter_at(0x40, 0) == 1, "squash mode: squashed arm trains"
-
-        _train(dut, 0x44, taken=True, squashed=False)
-        assert dut.counter_at(0x44, 0) == 0, (
-            "squash mode: the commit (non-squashed) arm must NOT train"
-        )
-
-    def test_commit_mode_trains_only_the_commit_arm(self):
-        dut = make_bimodal_v2(num_entries=16, train_mode="commit")
-        _train(dut, 0x40, taken=True, squashed=False)
-        assert dut.counter_at(0x40, 0) == 1, "commit mode: commit arm trains"
-
-        _train(dut, 0x44, taken=True, squashed=True)
-        assert dut.counter_at(0x44, 0) == 0, (
-            "commit mode: the squashed (resolve) arm must NOT train"
-        )
-
-    def test_default_mode_is_squash(self):
-        """§7: `cfg_cpred_train_mode` defaults to `squash` — the commit arm
-        is inert out of the box."""
-        dut = make_bimodal_v2(num_entries=16)
-        _train(dut, 0x40, taken=True, squashed=False)
-        assert dut.counter_at(0x40, 0) == 0
-
-    def test_one_counter_update_per_occurrence_in_both_modes(self):
-        """The D4 property: per occurrence the counter delta is exactly +-1
-        in BOTH arms of BOTH modes — never two updates for one occurrence."""
-        for mode, squashed in (("squash", True), ("commit", False)):
-            dut = make_bimodal_v2(num_entries=16, train_mode=mode)
-            _train(dut, 0x40, taken=True, squashed=squashed)
-            assert dut.counter_at(0x40, 0) == 1, f"{mode}: exactly one update"
-
-    def test_an_unknown_train_mode_is_a_loud_construct_failure(self):
-        with pytest.raises(Exception) as exc:
-            make_bimodal_v2(train_mode="tage")
-        assert "tage" in str(exc.value), (
-            f"the error must name the offending value; got: {exc.value}"
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -565,9 +512,9 @@ class TestReset:
         )
 
     def test_reset_clears_every_counter(self):
-        dut = make_bimodal_v2(num_entries=16, train_mode="commit")
-        _train(dut, 0x40, taken=True, squashed=False)
-        _train(dut, 0x44, taken=True, squashed=False)
+        dut = make_bimodal_v2(num_entries=16)
+        _train(dut, 0x40, taken=True)
+        _train(dut, 0x44, taken=True)
         assert dut.counter_at(0x40, 0) == 1, "precondition: counter trained"
 
         dut.sim_reset()
@@ -580,8 +527,8 @@ class TestReset:
     def test_reset_clears_the_next_counter_shadow(self):
         """Same shadow rule as the GHR: a `_next_counters` left populated
         would be committed by the first post-reset `@update_ff`."""
-        dut = make_bimodal_v2(num_entries=16, train_mode="commit")
-        _train(dut, 0x40, taken=True, squashed=False)
+        dut = make_bimodal_v2(num_entries=16)
+        _train(dut, 0x40, taken=True)
         dut.sim_reset()
         assert all(c == 0 for c in dut._next_counters)
 
@@ -598,9 +545,9 @@ class TestReset:
         """The pending buffers are cleared by reset, not merely drained: a
         `train_req` that lands in the reset cycle must not be applied by the
         post-flip `up_process` and committed on the next edge."""
-        dut = make_bimodal_v2(num_entries=16, train_mode="commit")
+        dut = make_bimodal_v2(num_entries=16)
         dut.train_req(
-            CPredTrainReqV2(key=0x40, taken=True, squashed=False, ckpt_idx=0)
+            CPredTrainReqV2(key=0x40, taken=True, ckpt_idx=0)
         )
         # Drive the reset cycle EXPLICITLY: sim_reset()'s own final tick
         # already drains the buffer, so a `sim_reset()`-only test cannot see
@@ -625,8 +572,8 @@ class TestReset:
 
     def test_the_dut_still_predicts_after_a_reset(self):
         """A reset must leave a usable predictor, not a wedged one."""
-        dut = make_bimodal_v2(num_entries=16, train_mode="commit")
-        _train(dut, 0x40, taken=True, squashed=False)
+        dut = make_bimodal_v2(num_entries=16)
+        _train(dut, 0x40, taken=True)
         dut.sim_reset()
         resp = dut.batch_lookup_req(
             CPredBatchLookupReq(keys=[0x40], count=1)

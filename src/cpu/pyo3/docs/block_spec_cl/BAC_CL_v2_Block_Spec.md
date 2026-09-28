@@ -321,6 +321,23 @@ tick():
 v1's Phase-0 placeholder retry deleted.
 
 ### 3.2 Signal checking (`checkSignalsAndUpdate`)
+
+> **ADR-0048 — the resolve is checked FIRST, above every leg that can truncate
+> a row.** Per tid, `commit_info[tid].resolve` (BPredUnit v2 §1.7) is validated
+> through the same `_anchor_or_fail` a corrective uses and handed to
+> `resolve_req` **before** the resteer/squash legs run, because a branch's own
+> train must see its anchor row and its `H₀` image alive. Two things follow,
+> and both are load-bearing:
+>
+> 1. **Training is never deferred or dropped by status.** A squash may be
+>     retried (R9) and an install may be abandoned (§3.5 condition 6), but a
+>     *dropped resolve is lost training that no correctness test can detect*.
+>     So `resolve_req.rdy() == False` is a hard error naming the condition as a
+>     plan gap, not a stall to absorb.
+> 2. **It runs even while the thread is `Squashing`.** The resolve is not a
+>     redirect; suppressing it during a squash would silently re-create the
+>     mispredict-only training regime ADR-0048 removes.
+
 Priority chain identical to v1 §3.2 **minus P3b (btb-miss placeholder)**:
 
 ```
@@ -588,6 +605,7 @@ modeled in the transition table as "Running + predict reject → Running
 |---|---|
 | `bpu_predict_req` per branch; direct `bpu.btb.access_req` probe loop (≤16/cycle) | `predict_ft` per FT + one `btb_window_req` |
 | `bpu_squash_req` + separate `bpu_squash_to` | single `squash_req` (type 0/1) |
+| (new, ADR-0048) | `resolve_req` — BAC→BPU, one call per resolved branch, the model's only predictor-training site (§3.8). Validated by `_anchor_or_fail` like a corrective; a dead anchor **raises** |
 | type-2/PlaceholderOnly + retry buffer + `get_last_valid_bb_idx` | deleted |
 | `ftq_get_by_bb_idx`, `update_predecode` | deleted (dead) |
 | `bc_commit_end_of_bb` (FT-exit) | **no counterpart** — no end-of-BB bit exists (§0.1-3) |
