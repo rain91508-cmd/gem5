@@ -1,0 +1,190 @@
+# Plan 2A — L1/L2 multi-cycle BPU transport (cPred-L2 = gshare)
+
+Date: 2026-09-28. Status: **authorized to implement** (user ruling).
+Design record: [ADR-0049](../o3_core/adr/0049-l1-l2-multicycle-bpu-design.md) —
+this file is the *sequencing*, not the design. Derivations of the rulings
+S1–S21: [2026-09-26-plan-set-l1-l2-tage.md](2026-09-26-plan-set-l1-l2-tage.md).
+
+## 0. Baseline
+
+`0abdf70e93` (S21 2-byte counter index + S18 `maxFTPerCycle = 1`) and
+`adf89f3e07` (ADR-0049 + spec de-stale) are committed; the tree is clean.
+Already true of the model: resolve-time training with one writer, the slot-folded
+counter index, `maxFTPerCycle = 1`. **Not** in the model: everything in this plan.
+Out of scope for 2A (phase 2B): TAGE, real banks, the `gindex`/`gtag` folded
+history — so nothing in 2A may depend on a bank existing.
+
+## 1. The three items ADR-0049 §14 left open — closed here
+
+| # | Item | Ruling for 2A | Why it is not a punt |
+|---|---|---|---|
+| O-1 | Dense-window member count vs bank count: does the arbiter extend the in-flight bound? | **Deferred to 2B.** No answer needed now. | Banks exist only for TAGE's tagged tables (S14); 2A's cPred-L2 is gshare, which keeps the combinational batch read that the one-cycle configuration already assumes. The question is a property of the bank count, so it is answered when the bank count exists. |
+| O-2 | L2 eviction/replacement policy | **L2 inherits §3.6's policy verbatim**: whole-window admission, no reference counts, invalid-way-first then LRU victim, in-place slot reuse. | L2 is specified as "the same window structure with more capacity" (ADR-0049 §2), so a second policy would contradict that. `L1 ⊆ L2` (allocate-always-in-L2) is what makes L1 eviction loss-free, and it depends on the *array* semantics, not on which way is chosen — so the inheritance is safe and the choice is not load-bearing yet. |
+| O-3 | Provisional taken-returns / indirects: RAS + iPred at stage 1, or stall? | **Stage 1, with the shadow RAS and the read-only iPred lookup.** Accepted cost: 1 FT/2c for those classes (already ADR-0049 §8). | Deferring them to finalize would mean the lookahead PC cannot advance past a taken return or an indirect — which is the entire purpose of run-ahead. ADR-0049 §3 already establishes that a predictor's *history* gets a lookahead view and its *table* does not, and S8 verified the iPred read path writes nothing, so stage 1 needs no restore leg for it. |
+
+## 2. Design correction to my own spec text, found while planning 2A.0
+
+§3.5 as committed says the **resolve** emits an install "only if the stored record
+disagrees". That is not implementable at the resolve: the row is pointer-only
+(§2.1) and holds `ft_wbase` + `ft_bitmap` — **not** the record's target or class —
+and reading the BTB window again at the resolve would be a second read-port use
+per cycle on an array this design declares 1R1W (ADR-0049 §9), for a value the
+predict already read cycles earlier.
+
+**Correction (recorded, not silently implemented): the agreement test is evaluated
+by the BTB's update path, which is the only holder of the record.** Hardware-
+faithful (a matched-way write compares before writing), it preserves in-place slot
+reuse and never re-allocates, and the port-pressure motive survives because
+installs now fire at ≤1 per resolve (the resolve is scalar), so the pending buffer
+is not the constraint it was when the commit walk issued per-member installs.
+Consequences: `_do_resolve`'s `arms` becomes `taken` (no residency term at all for
+issuance), `btb_resident()` stays as the *training* predicate, and §3.5's condition
+5b becomes a property of `btb_update_req`'s effect rather than of emission.
+Spec §3.5/§3.8 + ADR-0049 §9/§10 get that wording in 2A.0.
+
+## 3. Work packages
+
+Ordered so that **every package through 2A.4 is cycle-exact against the baseline**
+— the machinery is introduced at zero latency first. After 2A.4 any cycle movement
+is attributable to the new mechanism alone, which is the only way the gate ELFs
+stay informative.
+
+### 2A.0 — S6: update-if-disagreeing — **DONE**, measured cycle-neutral
+- **Files:** `o3/btb_v2_cl.py` (`_write_cell` / update path: skip the write when
+  `target`, `br_type` and the class flags already match), `o3/bpred_unit_v2_cl.py`
+  (`_do_resolve`'s `arms` per §2 above), `o3-block-tests/BPredUnitV2/`
+  (`TestDirectCondResidencyFilter` — 4 tests flip from "emits nothing" to
+  "agrees → no write, disagrees → repair write"), new BTBv2 pins.
+- **Exit (met):** suites green and every gate ELF at its HEAD value — add 2453,
+  bne 2482, ld_st 4452, mi-csr 3527, ua-p-lrsc 17416, uc-p-rvc 1666.
+- **What the exit criterion caught.** The first implementation put the agreement
+  test inside `_write_cell` and cost **+1874 cycles on `rv64ua-p-lrsc`**
+  (17416 → 19290). Not from the extra requests (restoring the old emission rule
+  reproduced the same number) and not from the skipped cell write — from the
+  install request's **admission side effects**: it re-marks the way live and
+  promotes it in the set's LRU. A hot loop branch re-installing its own identical
+  record every iteration was re-ordering replacement state for the whole set.
+  Dropping the agreeing group before admission restored every value exactly. Both
+  directions are now pinned through the victim choice they imply.
+- **Method note, because it nearly misled the diagnosis:** a single gate-ELF run is
+  not determinism evidence — the runner prints `det=0`, and `rv64mi-p-csr` was read
+  as both 3552 and 3527 from identical code. ×3 repeats plus one fixed hash seed are
+  what separated the real +1874 from a ±25 noise band.
+- **Also fixed en route:** `_do_update`'s docstring still described the commit-time
+  train arm and `cfg_cpred_train_mode` routing that ADR-0048 deleted; the stale
+  "Called ONLY from the corrective path" note on `_do_btb_install` too.
+- **Design consequence carried into 2A.6:** an install's port cost is not just a
+  pending slot — the array's admission/replacement state is part of what a request
+  buys. The write-priority rule must count requests that were DROPPED as no-ops
+  separately from those that wrote, or the census will hide this exact bug class.
+
+### 2A.1 — Configuration surface + the L2 array, inert
+- **Files:** `o3/params.py` (`L2Enable=false`, `predict_latency=2`, `L2Entries`,
+  `L2Ways`), `o3/bpred_unit_v2_cl.py` (instantiate a second `BTBv2CL` as `l2`;
+  with `L2Enable=false` it is constructed but never probed), BPU §7.1 wiring note.
+- **Exit:** elaborates with `L2Enable` both ways; **all suites and gate ELFs
+  byte-identical with the flag off** — the no-op proof for this package.
+
+### 2A.2 — In-flight window record + finalize stage at **latency 0**
+- **Files:** `o3/bpred_unit_v2_cl.py`. New state: the in-flight record
+  `{in_flight_id, window_base, tag_image, saved_tos}` (a skid array sized
+  `predict_latency × maxFTPerCycle`), the provisional-response latch, and
+  `_do_finalize()` that **runs in the same cycle it accepts** when
+  `predict_latency == 1`. Allocation moves *into* finalize even though nothing
+  yet runs ahead — so the allocation sites relocate without a behavior change.
+- **Rule check:** `tag_image` must be captured at stage-1 accept (S3). I1 parity
+  moves to the finalize point (§0 I1's multi-cycle clause); `i1_violation`
+  re-pointed, and a new instrument `zero_provisional_alloc` asserted (a stage-1
+  accept must change no SM occupancy).
+- **Exit:** cycle-exact; `finalize_count == predict_accept_count`; the
+  zero-provisional-allocation assert is **severable** (break it deliberately once
+  to prove it bites).
+
+### 2A.3 — BAC lookahead PC, advance-on-finalize (still latency 0)
+- **Files:** `o3/bac_v2_cl.py` (`_state_lookaheadPC` per tid, `_next_*` mirrors,
+  P0/P1 order), `o3/interfaces/bpu_predict_ifc_v2.py` (`BPUPredictFTReq` → accept
+  bit; new `BPUProvisionalResp` and `BPUFinalizedRecord` shapes), BAC §4.6/§3.1,
+  BPU §1.1/§1.8.
+- **The two-PC discipline** (ADR-0049 §3, BAC §4.6): `bacPC`/FTQ/committed history
+  move **only** on finalized records; the lookahead PC advances on provisional
+  responses. At latency 0 the two are the same cycle, so behavior is unchanged and
+  the *plumbing* is what lands.
+- **Exit:** cycle-exact; a new pin proving `lookaheadPC == bacPC` at every
+  finalize when latency is 0.
+
+### 2A.4 — Retry leg + kill set, still latency 0
+- **Files:** `o3/bac_v2_cl.py` (retry consume **before** generation; restore
+  `lookaheadPC ← bacPC`; discard younger in-flight window records),
+  `o3/bpred_unit_v2_cl.py` (`_do_finalize`'s triple compare → retry instead of
+  assume-agree; squash/resteer void all in-flight), BPU §3.9, BAC §4.6.
+- **Exit:** cycle-exact **by construction at latency 0 the L1 and finalize results
+  are the same read**, so the comparison must never fire: instrument
+  `retry_count == 0` as a *pin*, not an aspiration, and add a unit test that forces
+  a disagreement by hand-injecting a different provisional triple.
+
+### 2A.5 — Open the latency: L2 probe in parallel, retries real
+- **Files:** `o3/bpred_unit_v2_cl.py` (accept up to the bound; L2 probed with the
+  same window key the same cycle, response consumed at `predict_latency`; the
+  finalize compare now genuinely compares L2-vetted vs provisional),
+  `o3/btb_v2_cl.py` (pipelined-response latch: in-order, latency-generic).
+- **Now the behavior changes.** Expect cycle movement on branch-dense ELFs and
+  retries > 0. Acceptance is NOT "unchanged cycles" but: correctness suites pass,
+  `retry_count`/`fill_count`/`in_flight_max ≤ bound` behave as designed, and a
+  `PYMTL3_SCHED_PERM_SEED` sweep is seed-identical.
+- **Constraint risk (Traps #14/#16/#17):** the new same-cycle edges are
+  `M(bpu.provisional_resp) < U(bac.up_tick)`, `M(bpu.finalized_record) <
+  U(bac.up_tick)`, `M(bpu.retry) < U(bac.up_tick)`, and BAC's window read before
+  `predict_req`. Load `pymtl3-modeling` before touching these; a cycle here will
+  present as `UpblkCyclicError`, and the fix is an edge removal or a phase split,
+  never a `@update_ff` doing interface work.
+
+### 2A.6 — Write law, ports, `ready`/Busy, the bound and the skid
+- **Files:** BPU (`ready`, Busy/FinalizeStall/Retrying states per §6.1; FTQ-full
+  check moves from BAC's post-insert leg to a **finalize stall**; `hist_full`
+  predict-reject retired for this configuration), `o3/btb_v2_cl.py` (1R1W
+  read-first accounting; write priority older-squash → younger-resteer → L1 fill →
+  L1 update, with `l1_update_dropped` counted not asserted), BAC §4.5/§4.6,
+  BPU §1.8/§3.9/§6.1/§7.1, **and** `o3_control`/`frontend` wiring for the new
+  caller/callee pairs.
+- **Note the spec dependency:** retiring the `hist_full` reject changes a
+  *documented deadlock guard* ("never emit a fall-through FT through a rejected
+  predict"), so its replacement (a window that cannot finalize never touches
+  committed state) must land in the same package, and BACV2's rewritten reject-protocol
+  tests are the ones that will argue — expect to re-derive them, and keep them as
+  one-cycle-configuration tests if `L2Enable=false` still supports the leg.
+
+### 2A.7 — Acceptance and instruments
+- Instruments (all already declared in the design): `predict_accept_count`,
+  `finalize_count`, `retry_count` **by reason** (L2-hit / shape / target),
+  `fill_count`, `l1_update_dropped`, `in_flight_max`, `zero_provisional_alloc`,
+  `i1_violation` at finalize, and the **no-functional-seqnum** assertion (D1).
+- Gates: install-visibility (ADR-0049 §9) re-run; composed riscv-tests `-p-`
+  suite locally; the `-v-` farm owns the wide regression (standing rule: do not
+  run it locally); branch-dense microbench reporting restart rate and effective
+  FT/cycle; 5-seed sweep.
+
+## 4. What each package does to the specs
+
+2A.0 rewrites §3.5 condition 5b's evaluation site (§2 above). 2A.2/2A.4 extend
+BPU §3.9 with the record fields and the retry comparison actually implemented.
+2A.3 re-derives BAC §3.1's phase table and §4.2's enqueue-to-consumption table
+(the 2 becomes a floor). 2A.5 makes ADR-0049 §8's bound observable. 2A.6 retires
+BAC §4.5 for this configuration and lands §6.1/§7.1. Implementation status stays
+in this file; the specs state only the functional rule.
+
+## 5. Risks
+
+1. **Constraint cycles** at every new BPU⇄BAC edge (Traps #14/#16/#17) — the
+   highest-probability blocker, and the reason 2A.2–2A.4 run at latency 0.
+2. **BACV2 suite re-derivation**: 2A.6 removes a backpressure mechanism those tests
+   pin; if `L2Enable=false` keeps the old leg alive, both configurations need
+   coverage and the test file must be split by configuration, not edited in place.
+3. **`_anchor_or_fail` stage move**: anchors now name finalize-created rows; a
+   squash arriving while a window is in flight must not reference a row that does
+   not exist yet — the kill set (2A.4) is what makes this safe, so 2A.4 must land
+   before any latency is opened.
+4. **Slot-reuse interactions**: 2A.0 changes write behavior on a path that P3
+   fixed for double-allocation; the BTBv2 slot-pool exhaustion pin must stay green.
+5. **Measurement honesty**: after 2A.4 the cycle-exact property is the only
+   regression signal available; if it breaks early, stop and diagnose rather than
+   "re-baseline" — re-baselining at 2A.5 is legitimate, at 2A.2 it is a bug.

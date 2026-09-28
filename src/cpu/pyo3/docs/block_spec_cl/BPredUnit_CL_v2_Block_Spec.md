@@ -790,7 +790,7 @@ The complete rule, in evaluation order:
 | 3 | `is_uncond` or `is_call` | install |
 | 4 | `br_type ∈ {Return, CallIndirect, IndirectCond, IndirectUncond, DirectUncond}` | install |
 | 5 | otherwise a **direct conditional** | install — on its first actually-taken resolve, and again whenever the resident record is **stale** (condition 5b) |
-| 5b | *within condition 5 only*: the branch is **already BTB-resident** in its own FT | install **only if the stored record disagrees** with the resolved outcome — its target differs from `actual_target` or its branch class differs. An agreeing resident record emits **no** request; the port-pressure saving that motivated the filter survives for the common case, and a stale record is repaired instead of being suppressed |
+| 5b | *within condition 5 only*: the **stored record already says this** (target, branch class and flags all match) | the whole window group is **dropped before admission** — no cell write, no way re-mark, no LRU promotion. The comparison is evaluated by the BTB, the only site that holds the record — see "Where the agreement test is evaluated" — so the resolve emits and the array keeps or repairs. A stale record is repaired instead of being suppressed |
 | 6 | the BTB install port is **free this cycle** | else the install is **abandoned** (no retry, no buffer — see the note) |
 
 Conditions 3–4 exist because those classes are taken by definition, so a
@@ -820,14 +820,31 @@ branch keeps mispredicting until a free cycle arrives", which is exactly the
 behaviour a not-yet-admitted branch already has. There is no unbounded loss and
 no separate retry buffer is required.
 
-**DirectCond residency test on install *emission*.** Applies to **condition 5
-only**: a resident direct conditional emits a request **only when its record is
-stale** (condition 5b) and emits nothing when the record agrees with the resolved
-outcome. Every other class is in the ending FT by construction and always
-installs. The motive is port pressure: `btb_update_req` has few write ports, and
-a filter at the *source* is cheaper than coalescing at the sink — but a filter at
-the source may only drop **redundant** writes, never a **repair**, which is why
-the agreement test is part of the rule rather than an optimisation on top of it.
+**Where the agreement test is evaluated.** Condition 5b is a property of the
+**array**, not of emission: the resolve emits on every taken resolution
+(condition 1), and `BTBv2CL` drops the whole window group **before admission**
+when every member of it already matches. This is forced, not stylistic — the BB row is pointer-only (§2.1:
+`ft_wbase` + `ft_bitmap`, never a target or a class), so a resolve could compare
+only by taking a second read of an array this design declares 1R1W (§1.6.1), for a
+value the predict read cycles earlier.
+
+Two independent reasons the earlier source-side filter was wrong, both found by
+implementing this: `btb_resident()` answers a question about the **row bitmap**,
+not about the array, so a row can call a branch resident while the array holds
+nothing (evicted, or never landed) — suppressing there lost the allocation, and a
+branch the BTB does not hold is predicted not-taken, so it mispredicted forever;
+and a taken terminal's offset is in `ft_bitmap` by construction, so
+residency-only suppression blocked every target repair as well.
+
+**The no-op must reach admission, not only the cell.** An install request is not
+free even when its content matches: it re-marks the way live and promotes it in
+the set's LRU, which changes every later victim choice. Suppressing only the cell
+write was measured to cost **+1874 cycles on `rv64ua-p-lrsc`** — a hot loop branch
+re-installing its own identical record every iteration was re-ordering the whole
+set's replacement state. A agreeing group is therefore dropped before the way is
+marked or promoted; a *repair* keeps the ordinary install behavior, promotion
+included. Both directions are pinned (`test_an_agreeing_reinstall_leaves_replacement_state_untouched`,
+`test_a_disagreeing_reinstall_still_promotes_its_way`).
 
 **Residency is DERIVED, never signalled** — the same law as FT membership
 (§1.3 F-3). At the corrective, against the anchor row `R`, in this order:
@@ -836,10 +853,11 @@ the agreement test is part of the rule rather than an optimisation on top of it.
 window = pc - (pc % cfg_ft_size)
 window != R.ft_wbase                ->  not in the ending FT -> was a BTB miss -> INSTALL
 ((R.ft_bitmap >> ((pc - R.ft_wbase) >> 1)) & 1) == 0  ->  miss                  -> INSTALL
-otherwise -> resident:
-    record.target != ev.actual_target  or  record.br_type != ev.class
-                                      ->  stale record       -> INSTALL (repair)
-    otherwise                         ->  record agrees      -> emit nothing
+otherwise -> resident (row-level; governs TRAINING only):
+    the install is EMITTED, and the array decides:
+        cell.target != actual_target  or  cell.class != resolved class
+                                  ->  stale  -> WRITE (repair)
+        otherwise                 ->  agrees -> no write
 ```
 
 The window test comes **first** and is not optional: the membership helper
@@ -875,7 +893,8 @@ missing the harmful one; compare against the **resolved** outcome instead.)
 
 **An install that is *not needed* is not a *dropped* install.** The retry argument
 above (condition 6) is about the port; nothing there applies to the agree case,
-which is intentional and has no pending effect to lose.
+which has no pending effect to lose — and because the decision is taken inside the
+array, an agreeing install also consumes no pending slot for a second cycle.
 
 Condition 5b's residency test is exposed on the block surface as
 `BPU.btb_resident(row, pc)` (next to `btb_install_allowed`) so the arm can be
@@ -954,15 +973,16 @@ resolve(ev):
   R = rows[ev.bb_idx]
   ASSERT R live and reachable-from-head      # §6 failure law; raises in BAC
   resident = (window(ev.pc) == R.ft_wbase) and bit(R.ft_bitmap, off(ev.pc))
-  stale    = resident and (record.target != ev.target or record.class != ev.class)
-  arms     = ev.taken and (class(ev) != DirectCond or not resident or stale)  # §3.5 1-5b
+             # ROW-level residency: a property of the anchor row's bitmap, and the
+             # training predicate only. 5b's agreement test is the array's job.
+  arms     = ev.taken                                        # §3.5 condition 1
   if class(ev) is conditional and (resident or arms):
         cPred.train_req{ key  = _last2byte_key(ev.pc, ev.size),
                          taken = ev.taken,
                          ckpt_idx = R.ckpt_idx }        # I1/H0-reader, unchanged
   if arms:
-        §3.5 conditions 3-6 → btb_update_req(...)       # port-polled; 5b's
-                                                        # agreement test applies
+        §3.5 conditions 3-6 → btb_update_req(...)       # port-polled; the array
+                                                        # applies 5b on the write
 ```
 
 **Why `R.ckpt_idx` is the right image for *any* member.** `batch_lookup` reads
@@ -983,8 +1003,8 @@ an interior member exactly as it does the terminal's — which is what makes
 | Case | Trains cPred | Installs BTB |
 |---|---|---|
 | Resident member, correct NT | **yes** — pulls toward weak-NT | no (condition 1 fails) |
-| Resident member, correct taken, record **agrees** | **yes** — **saturates** | no request — 5b's agreement test |
-| Resident member, correct taken, record **stale** | **yes** — **saturates** | **yes — the repair** |
+| Resident member, correct taken, record **agrees** | **yes** — **saturates** | request issued, **write suppressed** (5b, in the array) |
+| Resident member, correct taken, record **stale** | **yes** — **saturates** | request issued, **write repairs the cell in place** |
 | BTB-miss, resolves taken | **yes** — seeds the counter the install asserts | yes (allocate) |
 | BTB-miss, resolves NT | **no** | no |
 | Always-taken class | **no** | yes (conditions 3-4) |

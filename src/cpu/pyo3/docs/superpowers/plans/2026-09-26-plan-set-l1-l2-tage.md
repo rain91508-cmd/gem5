@@ -169,12 +169,13 @@ contradictions until fixed:
 
 **Code and tests (outstanding — implementation status, so it stays here):**
 
-- `bpred_unit_v2_cl._do_resolve`: implement the `stale` arm (compare the window
-  record's target and `br_type` against the resolved outcome) and emit the repair
-  install. Until then the model keeps §3.5's OLD suppression.
-- `test_bpu_v2_btb_install.py::TestDirectCondResidencyFilter` — 4 tests assert the
-  suppression; they become "resident-and-agreeing emits nothing" plus a new
-  "resident-and-disagreeing re-installs". BACV2's pins from task #15 re-check too.
+- ~~`bpred_unit_v2_cl._do_resolve`: implement the stale arm~~ and ~~the 4
+  `TestDirectCondResidencyFilter` tests~~ — **done in 2A.0**
+  (`2026-09-28-plan-2a-l1-l2-transport.md`), implemented at the **array** rather
+  than at the resolve, and with the agreement drop moved before admission after a
+  +1874-cycle `rv64ua-p-lrsc` regression. The class is now `TestInstallIssuance`
+  (emission) plus 11 new pins in `test_btb_v2_cl.py` (agreement, per-field
+  differences, in-place repair, replacement-state no-op).
 - `predict_latency` fixed vs generic — **settled by S18**: `maxFTPerCycle = 1` is
   now the single value in `params.py` and `Fetch/test_fetch_cl.py` F-341 pins it, so
   §5's Little's-law bound is `predict_latency × 1`.

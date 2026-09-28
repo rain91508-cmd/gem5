@@ -227,7 +227,7 @@ than drops — keep the two mechanisms separate in the block specs.
 
 | Trigger | Site | Effect |
 |---|---|---|
-| **Outcome-driven** | the **resolve** | **L2: allocate-if-absent** (evict-to-admit). **L1: update-if-present *and* disagreeing.** |
+| **Outcome-driven** | the **resolve** | **L2: allocate-if-absent** (evict-to-admit). **L1: update-if-present *and* disagreeing.** The disagreement test is evaluated by each array's **write path** — the resolve emits, the array keeps or repairs (§10). |
 | **Capacity-driven** | the **finalize** | **L1 ← L2 fill** when the window hit in L2 and missed in L1 — fired **independently of the retry decision**. |
 
 The fill must not be keyed on "a retry fired": a branch L2 sees **beyond** L1's
@@ -254,12 +254,30 @@ filled L1 entry.
 - **Training is the resolve event, unchanged from ADR-0048**: one writer, correct
   resolutions included, no history mutation, image read from the retained row
   (I1 / the H₀-reader rule). Configuration-independent.
-- **Install arm as amended (S6):** a resident direct conditional emits an install
-  when its record is **stale** (`record.target ≠ actual_target` or
-  `record.br_type ≠ resolved class`), and nothing when it agrees. In this
-  configuration the stale case is not a one-off accuracy loss but a **recurring
-  retry**, because the finalize comparison fails on every pass while the stale
-  copy is held — which is the reason the suppression was lifted.
+- **Install arm as amended (S6):** the resolve emits on **every** taken
+  resolution, and the array's write path suppresses the write when the live cell
+  already matches (`target`, branch class and flags) and performs it otherwise —
+  in place, reusing the slot the record already holds. In this configuration the
+  stale case is not a one-off accuracy loss but a **recurring retry**, because the
+  finalize comparison fails on every pass while the stale copy is held, which is
+  the reason the suppression was lifted.
+- **An agreeing install is a no-op for ADMISSION and REPLACEMENT too, not only for
+  the cell.** The request itself re-marks the way live and promotes it in the set's
+  LRU, so suppressing only the write still perturbs every later victim choice:
+  measured **+1874 cycles on `rv64ua-p-lrsc`** from a hot loop branch re-installing
+  its own identical record each iteration. The whole window group is therefore
+  dropped before admission; a repair keeps the ordinary install behavior, promotion
+  included. This is the L1/L2-relevant half of the rule, because L1 receives an
+  update per resolve and a churning L1 would silently rewrite the replacement
+  history the fill/eviction policy depends on.
+- **Why the test cannot live at the resolve (found by implementing it).** The row
+  is pointer-only and stores no target or class, so a source-side comparison needs
+  a second read of a 1R1W array for a value the predict read cycles earlier. Worse,
+  the predicate that was there (`btb_resident`) answers a question about the row's
+  **bitmap**, not about the array: a row can call a branch resident while the array
+  holds nothing, so suppressing on it lost the allocation — and a branch the BTB
+  does not hold is predicted not-taken, so it then mispredicts forever. Both facts
+  are pinned, the second by `test_a_resident_directcond_still_emits_an_install`.
 - **Per-member vetting (S15):** the L2 stage predicts **every** BTB-resident
   member of the window, not only the nominated terminal — an interior member must
   be able to disagree, since I-B promotes it to terminal. Conflicts are
