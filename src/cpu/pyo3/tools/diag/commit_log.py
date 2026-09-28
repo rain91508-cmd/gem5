@@ -40,9 +40,9 @@ sys.path.insert(0, PYMTL3_DIR)
 sys.path.insert(0, os.path.join(PYMTL3_DIR, "pyisa"))
 sys.path.insert(0, os.path.join(PYMTL3_DIR, "pyisa", "out"))
 
-# riscv-tests ELFs live at ../../riscv-tests/isa/
+# riscv-tests ELFs live at <pyo3>/riscv-tests/isa/ — tools/diag/../../
 RISCV_TESTS_DIR = os.path.abspath(
-    os.path.join(_HERE, "..", "..", "..", "riscv-tests", "isa")
+    os.path.join(_HERE, "..", "..", "riscv-tests", "isa")
 )
 
 from o3_testbench.o3_core_bare_metal_tb_cl import (

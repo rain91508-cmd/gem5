@@ -170,6 +170,10 @@ class BPredUnitV2CL(Component):
         cfg_btb_ways=4,
         cfg_btb_tag_bits=16,
         cfg_ft_size=FT_SIZE,
+        cfg_l2_enable=False,
+        cfg_predict_latency=2,
+        cfg_l2_sets_multiplier=16,
+        cfg_l2_ways=8,
     ):
         if cfg_cpred_type not in SUPPORTED_CPRED_TYPES:
             raise ValueError(
@@ -190,7 +194,18 @@ class BPredUnitV2CL(Component):
         s._cfg_k_cnt_mask = (1 << K_CNT_WIDTH) - 1
         s._cfg_requires_btb_hit = True  # §7: unchanged
         s._cfg_update_btb_at_resolve = True  # §7 composed default
-        s._cfg_bpu_latency = 1  # §7: fixed
+        s._cfg_bpu_latency = 1  # §7: L1 stage is 1 cycle, not a knob (S9)
+        # ADR-0049 §12. `predict_latency` is the L2 latency AND, with
+        # maxFTPerCycle = 1 (S18), the in-flight bound and the skid depth.
+        if cfg_l2_enable and cfg_predict_latency < 1:
+            raise ValueError(
+                "BPredUnitV2CL §7.1: cfg_predict_latency must be >= 1 when "
+                f"cfg_l2_enable is set (got {cfg_predict_latency})"
+            )
+        s._cfg_l2_enable = cfg_l2_enable
+        s._cfg_predict_latency = cfg_predict_latency
+        s._cfg_l2_sets_multiplier = cfg_l2_sets_multiplier
+        s._cfg_l2_ways = cfg_l2_ways
         s._cfg_INVALID = StorageManager.INVALID
         # R_FV02 house style (v1 `s.cfg_num_threads`): a `range()` bound must
         # name a cfg_ variable, not a bare construct local.
@@ -426,6 +441,20 @@ class BPredUnitV2CL(Component):
             cfg_ft_size=cfg_ft_size,
             cfg_num_threads=cfg_num_threads,
         )
+        # L2 (ADR-0049 §2): the SAME window structure with more capacity —
+        # 16 x L1 sets, 8 ways.  Constructed ONLY when enabled, so the default
+        # tree is bit-identical to the one-cycle configuration; a probe-less
+        # 131k-record array would slow every block test for nothing.
+        # 2A.1 stops here: nothing reads or writes `l2` until 2A.5 opens the
+        # latency, and 2A.5's exit is the first place a cycle value may move.
+        if cfg_l2_enable:
+            s.l2 = BTBv2CL(  # cl_check: allow=R30
+                cfg_num_sets=cfg_btb_num_sets * cfg_l2_sets_multiplier,
+                cfg_ways=cfg_l2_ways,
+                cfg_tag_bits=cfg_btb_tag_bits,
+                cfg_ft_size=cfg_ft_size,
+                cfg_num_threads=cfg_num_threads,
+            )
         if cfg_cpred_type == "gshare":
             s.cpred = GshareV2CL(
                 cfg_ghr_width=cfg_ghr_width,

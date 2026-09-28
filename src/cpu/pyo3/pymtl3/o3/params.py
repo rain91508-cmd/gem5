@@ -136,6 +136,14 @@ class O3Params:
     BTBTagBits = 16
     BTBReplPolicy = "lru"  # Replacement policy
 
+    # L1/L2 multi-cycle BPU (ADR-0049 12). Off by default: with L2Enable False
+    # the v2 blocks are exactly the one-cycle configuration, and no L2 array is
+    # constructed at all.
+    L2Enable = False
+    PredictLatency = 2  # L2 response latency = in-flight bound = skid depth
+    L2SetsMultiplier = 16  # L2Entries = 16 x L1Entries (ways are separate)
+    L2Ways = 8
+
     # RAS configuration (Spec Section 8.2)
     RASDepth = 32
     RASCheckpointWithAddr = (

@@ -163,9 +163,15 @@ class BACV2(Component):
         cfg_initial_pc=0,
         cfg_ftq_entries=P.FTQEntries,
         cfg_cpred_type="gshare",
+        cfg_l2_enable=False,
+        cfg_predict_latency=2,
     ):
         s._cfg_num_threads = cfg_num_threads
         s._cfg_initial_pc = cfg_initial_pc
+        # ADR-0049 §12 pass-through: BAC owns the BPU, so the L1/L2 knobs reach
+        # it here. Defaults keep the one-cycle configuration.
+        s._cfg_l2_enable = cfg_l2_enable
+        s._cfg_predict_latency = cfg_predict_latency
         s.cfg_ft_size = FT_SIZE
         s.cfg_slot_count = FT_SIZE // MIN_INST_SIZE
         s.cfg_ft_max_branches = CFG_FT_MAX_BRANCHES
@@ -177,6 +183,8 @@ class BACV2(Component):
         s.bpu = BPredUnitV2CL(
             cfg_num_threads=cfg_num_threads,
             cfg_cpred_type=cfg_cpred_type,
+            cfg_l2_enable=cfg_l2_enable,
+            cfg_predict_latency=cfg_predict_latency,
         )
         s.ftq = FTQCL(  # cl_check: allow=R30
             cfg_ftq_entries=cfg_ftq_entries,

@@ -2298,3 +2298,26 @@ class TestSquashAnchorFreesTheFlushedRows:
             f"the flush discarded {sorted(flushed)}; freed-younger must equal "
             f"flushed-anchor {sorted(flushed - {anchor})} (else F-73 orphans)"
         )
+
+
+# ---------------------------------------------------------------------------
+# 2A.1 — the L1/L2 knobs reach the BPU through BAC, which owns it (ADR-0049 12)
+# ---------------------------------------------------------------------------
+
+
+class TestL2ConfigPassThrough:
+    """BAC constructs the BPU, so the L2 knobs are BAC's to thread (§7.1)."""
+
+    def test_the_default_leaves_the_bpu_one_cycle(self):
+        dut = make_bac_v2()
+        assert dut.bpu._cfg_l2_enable is False
+        assert getattr(dut.bpu, "l2", None) is None
+
+    def test_enabling_at_bac_reaches_the_bpu(self):
+        """A knob with no producer is the Step-1 lesson (`dec_bpu_btb_miss`:
+        a field with no producer, an arm with no test, both green), so the
+        pass-through is pinned rather than assumed."""
+        dut = make_bac_v2(cfg_l2_enable=True, cfg_predict_latency=3)
+        assert dut.bpu._cfg_l2_enable is True
+        assert dut.bpu._cfg_predict_latency == 3
+        assert getattr(dut.bpu, "l2", None) is not None
