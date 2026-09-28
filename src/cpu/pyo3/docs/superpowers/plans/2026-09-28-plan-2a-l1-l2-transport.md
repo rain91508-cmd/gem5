@@ -162,17 +162,39 @@ trees.
   guessed.** Three gated variants, each differing from the previous by one thing:
   marks/counters inline (**passes**) → same marks, allocation moved into
   `_finalize_window()` (**fails bge**) → plus the accept-side `cpred_curr_ghr`
-  read removed (**still fails**). So the payload source is excluded, the extra
-  read is excluded, and the counters/record are excluded: what breaks it is
-  **merely executing the allocation statements inside a nested helper instead of
-  in the `_predict_ft` body.** Leading hypothesis for the retry: the composed
-  harness runs `CLLineTracePass`, whose wrapper rebinds `CalleeIfcCL` methods and
-  routes them through `wrapped_method`/`driver_method` — a call-frame boundary
-  between the callee body and a nested function may therefore change when the
-  writes land. Test that first (run bge with tracing off, or inline the two
-  stages as labelled blocks rather than functions); if it is the tracer, the
-  split needs no model change at all and this whole note becomes a harness
-  finding worth handing to the scheduling investigation.
+  read removed (**still fails**).
+- **The hypothesis above was WRONG, and two probes close it (2026-09-29).** The
+  composed gate does not run `CLLineTracePass` at all: `run_elf` applies
+  `DefaultPassGroup()` and nothing else, and the pass appears in this tree only
+  in `tools/run_o3_trace.py` behind `--line-trace`. So no wrapper rebinding is in
+  the loop. The two probes separate *call frame* from *placement*:
+  - **Probe 1 — frame only.** The five allocation statements moved verbatim into
+    a nested `_finalize_window()` called at exactly the same point in
+    `_predict_ft`, returning `(row_idx, ckpt_idx, h0_image)`. **bge/bne/bgeu 3
+    passed.** A deeper frame changes nothing.
+  - **Probe 2 — placement only.** The same helper hoisted to `construct` scope,
+    with the callee marking `_pending_accept[tid]` and `up_process` — which
+    composition puts LATER in the same cycle (this file's own ordering note at
+    `:1129-1139`) — doing the allocation. **3 failed in 3.08 s** with
+    `AssertionError: StorageManager: peek-advance buffer full
+    (cfg_max_peek_advances=1)` (`o3/storage_manager_cl.py:1503`).
+  **Verdict: the blocker is WHEN the allocation runs, not how it is framed.**
+  Deferring it past the callee's return is not a behavior-neutral relocation,
+  because (a) `predict_ft` returns `row_idx`/`allocated` synchronously and the
+  callee body then reads the fresh row twice more in the same call (`i1_row`
+  §0-I1, `wrow["ft_wbase"]`), and (b) the admission check `_can_cover_entry()`
+  is evaluated on the *callee-side* SM view, so an allocation performed in
+  `up_process` spends a second per-cycle pending-alloc credit the check never
+  accounted for.
+- **Consequence for the package split (a plan change, not a code bug).** The
+  relocation is inseparable from the **provisional-response latch**: allocation
+  can only move to the finalize stage once the response no longer has to carry a
+  row index. At `predict_latency == 0` the two stages are the same cycle by
+  definition, so 2A.2 was never a behavior-neutral step — it is 2A.5's step. Two
+  options for the retry, in order of preference: keep the allocation in the
+  callee and split only the *census* until the latency opens (part A is exactly
+  that, and it is committed), or build the latch first — provisional response
+  without `row_idx`, finalize installs it — and move the allocation with it.
 - **Outcome of attempt 1: reverted.** It passed the predictor suites, all three block suites and
   the retire-log comparison — and still **broke `rv64ui-p-bge`** deterministically
   in the composed ISA gate (2/2 runs; `bne` also failed once, then passed: two
@@ -184,6 +206,10 @@ trees.
   (`_next_accept_count` etc. were inserted next to a `_next_* = _state_*` block
   whose loads sit inside a conditional, so the counters may not be loaded every
   pass — a census bug at worst, and that is the next thing to check).
+  *(Attempt 1's suspect list is now closed by the probes above: the second one is
+  the right site, but nothing is wrong with it — an allocation moved there is a
+  timing change, not a census bug, and the first one is innocent.)*
+
 - **Process lesson, adopted as a rule for 2A.3+: `rv64ui-p-bge` takes 5 seconds.**
   The composed ISA tests for the branch classes are the cheapest real gate this
   model has, and they go in the loop *from the first edit*, not after a suite
