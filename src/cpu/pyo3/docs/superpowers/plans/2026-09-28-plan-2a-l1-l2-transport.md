@@ -44,10 +44,17 @@ Spec §3.5/§3.8 + ADR-0049 §9/§10 get that wording in 2A.0.
 
 ## 3. Work packages
 
-Ordered so that **every package through 2A.4 is cycle-exact against the baseline**
-— the machinery is introduced at zero latency first. After 2A.4 any cycle movement
-is attributable to the new mechanism alone, which is the only way the gate ELFs
-stay informative.
+Ordered so that **every package through 2A.4 is behaviourally inert against the
+baseline** — the machinery is introduced at zero latency first, so any deviation
+after it is attributable to the new mechanism alone.
+
+**Criterion revised by measurement (2A.1).** The original wording was
+"cycle-exact", and 2A.1 falsified it as a usable criterion: adding state that no
+code path reads moved `rv64ua-p-lrsc` by +1874 cycles and `rv64mi-p-csr` by +25
+while the **commit streams were byte-identical** (10509 and 301 lines,
+`tools/diag/commit_log.py`, same `PYMTL3_SCHED_PERM_SEED`). The invariant signal
+is therefore the **commit stream**, not the cycle count; 2A.1b is the defect that
+exposed and why it must be pinned before 2A.5.
 
 ### 2A.0 — S6: update-if-disagreeing — **DONE**, measured cycle-neutral
 - **Files:** `o3/btb_v2_cl.py` (`_write_cell` / update path: skip the write when
@@ -78,12 +85,51 @@ stay informative.
   buys. The write-priority rule must count requests that were DROPPED as no-ops
   separately from those that wrote, or the census will hide this exact bug class.
 
-### 2A.1 — Configuration surface + the L2 array, inert
+### 2A.1 — Configuration surface + the L2 array, inert — **DONE** (inert proven by commit stream)
 - **Files:** `o3/params.py` (`L2Enable=false`, `predict_latency=2`, `L2Entries`,
   `L2Ways`), `o3/bpred_unit_v2_cl.py` (instantiate a second `BTBv2CL` as `l2`;
   with `L2Enable=false` it is constructed but never probed), BPU §7.1 wiring note.
-- **Exit:** elaborates with `L2Enable` both ways; **all suites and gate ELFs
-  byte-identical with the flag off** — the no-op proof for this package.
+- **Exit (met, on a criterion 2A.1 itself revised):** suites green (BPredUnitV2
+  293+1xf, BACV2 84) and the **commit streams identical to HEAD** for `rv64ua-p-lrsc`
+  and `rv64mi-p-csr` at a fixed permutation seed. Three things the measurement
+  forced:
+  * **`l2` is constructed only when enabled — no `None` placeholder.** A `None`
+    attribute alone cost `lrsc` +1874 cycles with a byte-identical stream, because
+    it perturbs the CL schedule ordering.
+    `test_the_default_configuration_builds_no_l2_array` pins its ABSENCE for that
+    reason, not for tidiness.
+  * **Guard placement:** `predict_latency >= 1` raises only when L2 is enabled, so
+    the one-cycle configuration stays constructible with a parameter it ignores
+    (`test_latency_below_one_without_l2_is_not_rejected`).
+  * **Pass-through pinned, not assumed.** BAC owns the BPU, so `cfg_l2_enable` /
+    `cfg_predict_latency` are BAC's to thread — and pinned in BACV2, because Step
+    1's `dec_bpu_btb_miss` lesson is that a knob with no producer stays invisible to
+    every test.
+  * Tooling: `tools/diag/commit_log.py` looked for the ELFs three directories too
+    high (`src/cpu/riscv-tests`) and could not have run as checked in.
+
+### 2A.1b — Pin the frontend's same-cycle order (NEW; required before 2A.5)
+
+**The defect.** The v2 frontend's *timing* is not invariant to incidental changes
+in component/attribute layout: adding state that nothing reads changed cycle counts
+while retiring exactly the same instructions. So at least one same-cycle dependency
+is being resolved by the CL schedule's permutation rather than by an explicit
+`M < U` / `U < U` edge — the Trap #13/#14/#16/#17 family, and precisely what BPU
+v2 §6's composition-order sweep exists to catch.
+
+**Why it blocks 2A.** Every package from 2A.5 onward claims "the cycle movement is
+the new mechanism". That claim is unfalsifiable while the baseline floats, and
+2A.2–2A.6 keep adding components and edges that perturb it.
+
+**Work.** SCHED_BISECT playbook: introduce a deliberately inert perturbation (an
+unused attribute), confirm the counts move, bisect the realized order between the
+two trees, and add the missing edges. Candidates: the BPU ⇄ BAC same-tick
+predict/finalize ordering, `up_process` versus the children's `_next_*` reads, and
+the §4.6 resolve-before-corrective chain.
+
+**Exit:** cycle counts invariant to an inert attribute addition, and a 5-seed
+`PYMTL3_SCHED_PERM_SEED` sweep giving identical counts **and** identical commit
+streams on the same code.
 
 ### 2A.2 — In-flight window record + finalize stage at **latency 0**
 - **Files:** `o3/bpred_unit_v2_cl.py`. New state: the in-flight record
