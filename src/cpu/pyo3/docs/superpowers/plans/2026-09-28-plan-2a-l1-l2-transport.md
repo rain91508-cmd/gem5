@@ -49,12 +49,24 @@ baseline** — the machinery is introduced at zero latency first, so any deviati
 after it is attributable to the new mechanism alone.
 
 **Criterion revised by measurement (2A.1).** The original wording was
-"cycle-exact", and 2A.1 falsified it as a usable criterion: adding state that no
-code path reads moved `rv64ua-p-lrsc` by +1874 cycles and `rv64mi-p-csr` by +25
-while the **commit streams were byte-identical** (10509 and 301 lines,
-`tools/diag/commit_log.py`, same `PYMTL3_SCHED_PERM_SEED`). The invariant signal
-is therefore the **commit stream**, not the cycle count; 2A.1b is the defect that
-exposed and why it must be pinned before 2A.5.
+"cycle-exact", and 2A.1 replaced it with the instrument that actually holds:
+**commit-stream identity**. `rv64mi-p-csr` moved +25 cycles and the merged tree
+moves `rv64ua-p-lrsc` +1874 relative to pre-merge, and in both cases the retire
+logs are **byte-identical** (10509 and 301 lines, `tools/diag/commit_log.py`,
+same `PYMTL3_SCHED_PERM_SEED`): the same instructions, in the same order, with
+the same register values — only the timing differs. So a package is inert when
+its stream matches, and a stream mismatch is the only signal that may not be
+explained away.
+
+**A claim this plan made and then retracted.** The first version of 2A.1's note
+said the shift came from the placeholder `s.l2 = None` perturbing the CL
+schedule. Measured properly on the merged tree, that is **false**: the
+placeholder form, an inert private attribute and an inert public attribute all
+give the same count *and* the same `DUMP_SCHED` schedule dump as the clean tree.
+The +1874 was a confound in my own A/B (I had restored `btb_v2_cl.py` from a
+snapshot taken before the 2A.0 admission fix, which is the change that really
+moves that number). Consequence: **2A.1b is withdrawn** — the schedule-float
+thesis it was built on had no evidence behind it.
 
 ### 2A.0 — S6: update-if-disagreeing — **DONE**, measured cycle-neutral
 - **Files:** `o3/btb_v2_cl.py` (`_write_cell` / update path: skip the write when
@@ -93,11 +105,10 @@ exposed and why it must be pinned before 2A.5.
   293+1xf, BACV2 84) and the **commit streams identical to HEAD** for `rv64ua-p-lrsc`
   and `rv64mi-p-csr` at a fixed permutation seed. Three things the measurement
   forced:
-  * **`l2` is constructed only when enabled — no `None` placeholder.** A `None`
-    attribute alone cost `lrsc` +1874 cycles with a byte-identical stream, because
-    it perturbs the CL schedule ordering.
-    `test_the_default_configuration_builds_no_l2_array` pins its ABSENCE for that
-    reason, not for tidiness.
+  * **`l2` is constructed only when enabled — no `None` placeholder**, because an
+    idle 16× array is pure elaboration and memory cost in every block test. The
+    original justification (schedule perturbation) was measured and withdrawn;
+    see the preamble.
   * **Guard placement:** `predict_latency >= 1` raises only when L2 is enabled, so
     the one-cycle configuration stays constructible with a parameter it ignores
     (`test_latency_below_one_without_l2_is_not_rejected`).
@@ -108,28 +119,20 @@ exposed and why it must be pinned before 2A.5.
   * Tooling: `tools/diag/commit_log.py` looked for the ELFs three directories too
     high (`src/cpu/riscv-tests`) and could not have run as checked in.
 
-### 2A.1b — Pin the frontend's same-cycle order (NEW; required before 2A.5)
+### 2A.1b — **WITHDRAWN** (its evidence was a confound; kept as a method note)
 
-**The defect.** The v2 frontend's *timing* is not invariant to incidental changes
-in component/attribute layout: adding state that nothing reads changed cycle counts
-while retiring exactly the same instructions. So at least one same-cycle dependency
-is being resolved by the CL schedule's permutation rather than by an explicit
-`M < U` / `U < U` edge — the Trap #13/#14/#16/#17 family, and precisely what BPU
-v2 §6's composition-order sweep exists to catch.
+Filed as "the frontend's timing is not invariant to incidental layout, so an
+unpinned same-cycle edge must exist". The controls kill it: placeholder, private
+and public inert attributes each reproduce the clean tree's cycle count **and**
+its `DUMP_SCHED` schedule dump exactly, and the two shifts I attributed to float
+have other explanations — one was my own file-restore confound, the other is
+upstream's merge (a real +1874 timing change with an identical retire stream).
 
-**Why it blocks 2A.** Every package from 2A.5 onward claims "the cycle movement is
-the new mechanism". That claim is unfalsifiable while the baseline floats, and
-2A.2–2A.6 keep adding components and edges that perturb it.
-
-**Work.** SCHED_BISECT playbook: introduce a deliberately inert perturbation (an
-unused attribute), confirm the counts move, bisect the realized order between the
-two trees, and add the missing edges. Candidates: the BPU ⇄ BAC same-tick
-predict/finalize ordering, `up_process` versus the children's `_next_*` reads, and
-the §4.6 resolve-before-corrective chain.
-
-**Exit:** cycle counts invariant to an inert attribute addition, and a 5-seed
-`PYMTL3_SCHED_PERM_SEED` sweep giving identical counts **and** identical commit
-streams on the same code.
+**What survives from it, and is adopted:** `DUMP_SCHED=<file>` plus
+`commit_log.py` under `PYO3_PYMTL3_COPY` are now the standard pair for any "the
+cycles moved" claim — stream first, schedule dump if the stream matches and the
+count doesn't, and a copy-tree run before attributing anything across two
+trees.
 
 ### 2A.2 — In-flight window record + finalize stage at **latency 0**
 - **Files:** `o3/bpred_unit_v2_cl.py`. New state: the in-flight record

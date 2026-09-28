@@ -64,11 +64,12 @@ class TestL2ConfigurationSurface:
         b = build()
         assert b._cfg_l2_enable is False
         assert getattr(b, "l2", None) is None, (
-            "L2Enable=false must construct NOTHING — not even a `None` "
-            "attribute. Measured: assigning `s.l2 = None` when disabled moved "
-            "rv64ua-p-lrsc by +1874 cycles with a BYTE-IDENTICAL commit stream, "
-            "because the extra component attribute changed the CL schedule "
-            "ordering. See plan 2A.1b."
+            "L2Enable=false constructs no L2 array. NOTE the reason for the "
+            "conditional form is memory/elaboration cost, not the timing story "
+            "first written here: a `None` placeholder was measured (merged tree, "
+            "fixed perm seed, plus a schedule dump) to change NEITHER the cycle "
+            "count NOR the realized order — as do inert public and private "
+            "attributes. The +1874 I attributed to it was my own A/B confound."
         )
 
     def test_enabling_builds_the_l2_geometry(self):
