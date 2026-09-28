@@ -1,6 +1,6 @@
 # ADR 0034: Squash Range Entry (SRE) for Lazy IQ Squash
 
-**Status:** Implemented (verified live 2026-09-16 by the `fv-sre-dup-audit` trace: SRE issue-time checks fire on all ISA runs; see ADR 0045 for the boundary of responsibility vs the ROB free-walk range ledger and the deferred consolidation). Original: Draft (design finalized through grill session)
+**Status:** Implemented (verified live 2026-09-16 by the `fv-sre-dup-audit` trace: SRE issue-time checks fire on all ISA runs; see ADR 0045 for the boundary of responsibility vs the ROB free-walk range ledger and the deferred consolidation). Original: Draft (design finalized through grill session). **Amended 2026-09-26 (P7): the range key is an allocation position, not a seqnum — see the Amendment section below and ADR 0010.**
 **Date:** 2026-07-29
 **Author:** Grill session with Kimi
 **Scope:** O3 Execute — IQ lazy squash detection, ROB squash state management
@@ -8,6 +8,35 @@
 - **D2** (`state_squash_max_seqnum` field in int_iq_cl.py / mem_iq_cl.py) — replaced by SRE's `[oldest, youngest]` range
 - **D3** (sticky per-entry `squashed` flag in int_iq_cl.py / mem_iq_cl.py) — replaced by dynamic issue-time check against SRE boundary
 - `state_squash_boundary[tid]` per-cluster arrays — replaced by per-SRE `boundary` field in ROB
+
+## Amendment (P7, 2026-09-26) — range key is a position, not a seqnum
+
+**Status of this amendment: Implemented.** The SRE *mechanism* below is still
+live and unchanged in shape; only the **key** of its range predicate changed.
+Read every `inst.seqnum > sre.boundary` / `oldest` / `youngest` formulation
+below as the historical (pre-P7) spelling.
+
+The seqnum-removal plan's P7
+(`docs/superpowers/plans/2026-09-05-plan-set-seqnum-removal.md`) re-keyed all
+functional squash-range predicates onto the ROB **allocation position** — the
+`(rob_idx, window-generation)` packed counter of **ADR 0010**
+(`o3_control/adr/0010-p7-squash-positions-robidx.md`). Concretely:
+
+| ADR 0034 (historical, seqnum) | P7 (live, position) |
+|---|---|
+| `SRE = {state, oldest, youngest, boundary}` seqnums | `SRE = {state, youngest_pos, boundary_pos}` positions (§1) |
+| `inst.seqnum > sre.boundary` (§5 issue check) | `alloc_no(inst) > sre.boundary_pos` |
+| membership `oldest ≤ seqnum ≤ youngest` (§3 SRE-scan) | `boundary_pos < x ≤ youngest_pos`, by `rob_idx` membership |
+| drain `committed_seqnum ≥ youngest` (§2 drain) | `last_retired_pos ≥ youngest_pos` |
+| boundary set from `squash_seqnum` (§3) | boundary derived from the origin's `(instruction slot, prev)` |
+
+The seqnum fields are still computed and carried **diagnostically** (trace
+payload / gold-diff), but nothing functional reads them. Any future change to
+this ADR must re-key against ADR 0010, not reintroduce a seqnum comparison.
+
+Note also that the `Supersedes` list above names `state_squash_max_seqnum`; that
+field survives in the IQ only as inert plumbing (see the plan's Phase-4
+closeout), with no functional read.
 
 ## Problem
 
@@ -183,6 +212,8 @@ boundary updated, SRE goes IDLE). Routed through the existing `ic_squash` signal
 **For CL modeling:** The IQ parent can query ROB's SRE state combinationally via a
 `rob_sre_query(tid) -> List[SRE]` CalleeIfcCL. This avoids the broadcast plumbing — the
 IQ parent calls the query each cycle (or at issue time) to refresh its shadow.
+
+> **Amendment (2026-09-26, Design A′ of the seqnum age-key removal, ADR 0042): the query now has a SECOND consumer — Commit.** The IEW-originated squash age guard at Commit was re-keyed from the retired seqnum compare (`ic_squash_seqnum ≤ rob_youngest_seqnum`) onto an **SRE cancel test**: the report carries the requesting instruction's `sre_id` (`ic_mispredict_inst[0].ic_misp_sre_id` on the branch path, `ic_squash_sre_id[tid]` on the memory-violation path), Commit reads `rob_sre_query()` and **indexes that one SRE** (a direct 4:1 lookup, not a scan/CAM), and rejects iff `state == SQUASHING and req_pos > SRE[sre_id].boundary_pos`. So `rob_sre_query` is now read by **both** the IQ (issue-time shadow) and Commit (IEW-squash guard); the ROB exposes a single combinational CalleeIfcCL and both consumers alias it. This makes the SRE list load-bearing for Commit, not just the IQ — the reason ADR 0042 is a standalone ADR rather than a footnote here. The seqnum-`boundary` payload remains in the query for diagnostics; the position predicate uses `boundary_pos`.
 
 ### 7. What This Eliminates
 

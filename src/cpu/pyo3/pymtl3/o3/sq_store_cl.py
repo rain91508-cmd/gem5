@@ -140,6 +140,11 @@ class SQStoreCL(Component):
                     # P1 (plan-set 2026-09-05): ROB slot index (identity key).
                     "rob_idx": 0,
                     "alloc_no": 0,
+                    # Design B (2026-09-26): this store's own MONOTONE SQ
+                    # allocation index (set at insert from
+                    # state_sq_alloc_count).  The functional age key operand
+                    # of the store->load violation scan; -1 = never inserted.
+                    "sq_alloc": -1,
                     "phys_addr": 0,
                     "size": 0,
                     "store_data": 0,
@@ -182,17 +187,18 @@ class SQStoreCL(Component):
                     # ADR 0041: is_fence_store entries are SQ barrier
                     # PLACEHOLDERS (FENCE anchors + plain-aq-load anchors).
                     # The is_store_barred scan and fence_complete CAM are
-                    # deleted; the placeholder disables (barrier=False +
-                    # clear_youngest_pointer) at its trigger's completion
-                    # event — FENCE: the skip-writeback commit path;
-                    # aq load: parent execute → disable_barrier.
+                    # deleted; the placeholder disables (barrier=False) at its
+                    # trigger's completion event — FENCE: the skip-writeback
+                    # commit path; aq load: parent execute → disable_barrier.
+                    # Design B §14: barrier=False is the whole release — the
+                    # derived sq_oldest_unscanned skips disabled placeholders.
                     "is_fence_store": False,
                     # ADR 0041: barrier bit. True while the placeholder is
-                    # ACTIVE (bars younger loads via the dispatch-time
-                    # youngest-older-store computation + the LQ commit-pop
-                    # hold). Cleared at the placeholder's disable event
+                    # ACTIVE (bars younger loads: it is un-scanned, so it
+                    # becomes sq_oldest_unscanned and holds them at the LQ
+                    # pop gate). Cleared at the placeholder's disable event
                     # (FENCE commit / aq execute); a disabled placeholder is
-                    # transparent to the dispatch-time walk (guard:
+                    # transparent to the un-scanned scan (guard:
                     # is_fence_store && !barrier → skip).
                     "barrier": False,
                     # Hypervisor (plan-set 2026-08-13): FORCE_VIRT flag for
@@ -340,6 +346,29 @@ class SQStoreCL(Component):
         s.state_store_head = [0] * s.cfg_max_threads  # local head index
         s.state_store_tail = [0] * s.cfg_max_threads  # local tail index
         s.state_store_count = [0] * s.cfg_max_threads
+        # Design B (2026-09-26, plan-set seqnum-age-key-removal §13.1/§14):
+        # per-thread MONOTONE SQ allocation counter.  Incremented on EVERY SQ
+        # insert (in up_clear, next to state_store_tail) and NEVER reset or
+        # recycled by squash.  This is the KEY SOURCE for the two keys of
+        # Design B:
+        #   * each SQ entry stores its own allocation index `sq_alloc`
+        #     (written at insert, carried in the violation_check payload);
+        #   * each LQ entry stores `sq_snap` = this counter's value at the
+        #     load's dispatch point (taken in LSQParentCL.up_process from
+        #     this register — the same value the SQ would assign to the next
+        #     store allocated after that point).
+        # HW contract (documented, model keeps a plain int — exactly how P7
+        # modelled the ROB position, ADR 0010): the counter's low 6 bits ARE
+        # the packed key {generation (1 bit), SQ index (5 bits)} with modulus
+        # 2*SQSize = 64 for SQSize=32; ordering uses the wrap-aware
+        # half-range rule 0 < ((a - b) mod 2*SQSize) < SQSize.  The rule is
+        # exact because the true distance between a load's dispatch point and
+        # any still-live older store is <= SQSize: every store allocated in
+        # between is younger than that store, and a store cannot commit (hence
+        # cannot be freed) while an older store is still un-translated, so
+        # fewer than SQSize live stores can intervene.  See the assert in
+        # LQCoreCL.up_once_violation_process for the bound.
+        s.state_sq_alloc_count = [0] * s.cfg_max_threads
 
         # C1 (Cycle C fix): round-robin cursor for up_once_dependents_broadcast.
         # Limits per-cycle broadcast scans to cfg_load_ports entries. Persisted
@@ -507,9 +536,10 @@ class SQStoreCL(Component):
         s.pending_non_spec_release_rob_idx = 0
         s.pending_non_spec_release_wb_tid = [False] * s.cfg_max_threads
         # ADR 0041: disable_barrier(sq_idx) — the aq load's execute event.
-        # Clears the placeholder's barrier bit + fires clear_youngest_pointer
-        # (the Revision-6b release channel) so younger held loads unblock.
-        # Applied in up_process_insert (same cycle, single-slot buffer).
+        # Clears the placeholder's barrier bit, which makes it TRANSPARENT to
+        # the derived sq_oldest_unscanned (Design B §14 release) so younger
+        # held loads unblock.  Applied in up_process_insert (same cycle,
+        # single-slot buffer).
         s.pending_disable_barrier = False
         s.pending_disable_barrier_idx = 0
         # ADR 0041: fence-pop request — the FENCE placeholder commits via the
@@ -607,6 +637,12 @@ class SQStoreCL(Component):
         s.pending_violation_push_seqnums = [0] * (s.cfg_sq_size * 2)
         s.pending_violation_push_pcs = [0] * (s.cfg_sq_size * 2)
         s.pending_violation_push_tids = [0] * (s.cfg_sq_size * 2)
+        # Design B (2026-09-26): the store's own monotone SQ allocation index
+        # (the FUNCTIONAL age key — the LQ test is `load.sq_snap > store_alloc`)
+        # plus the store's canWB flag (ASSERT-ONLY input: the distance-bound
+        # assert is valid only while the store is uncommitted, §13.1).
+        s.pending_violation_push_sq_allocs = [0] * (s.cfg_sq_size * 2)
+        s.pending_violation_push_canwbs = [False] * (s.cfg_sq_size * 2)
 
         # CallerIfcCL outputs
         # ADR 0022 (G5): dcache_store_pa_req now carries a 5th `tag` arg
@@ -647,13 +683,24 @@ class SQStoreCL(Component):
         # Wired by parent: s.sq_store.clear_lfst //= s.store_set.clear_lfst
         s.clear_lfst = CallerIfcCL()  # @export  (ssid, sq_idx)
 
-        # Revision 6b (2026-08-29, USER-DIRECTED): clear_youngest_pointer
-        # CallerIfcCL — fires (sq_idx,) to LQCoreCL when a store completes
-        # TRANSLATION (eff_addr_valid=True, its violation scan ran), so
-        # LQCoreCL releases loads whose youngest_older_store_sq_idx points at
-        # this store.  Wired by parent:
-        # s.sq_store.clear_youngest_pointer //= s.lq_core.clear_youngest_pointer
-        s.clear_youngest_pointer = CallerIfcCL()  # @export  (sq_idx,)
+        # Design B (2026-09-26, plan-set §14): oldest_unscanned_update
+        # CallerIfcCL — fires (tid, alloc_idx) to LQCoreCL when the OLDEST
+        # un-scanned live store's allocation index CHANGES (including to the
+        # -1 "no un-scanned store" sentinel).  Replaces the retired
+        # clear_youngest_pointer push: the LQ pop gate no longer caches a
+        # per-entry hold pointer; it derives the hold from this one per-thread
+        # value.  "Un-scanned" = the SQ entry's eff_addr_valid is False, with
+        # the ADR 0041 rule that an ACTIVE barrier placeholder counts as
+        # un-scanned (it never translates) and a DISABLED one is transparent
+        # (skipped) — the identical rule the retired dispatch-time hold walk
+        # used in LSQParentCL.  Wired by parent:
+        # s.sq_store.oldest_unscanned_update //= s.lq_core.oldest_unscanned_update
+        s.oldest_unscanned_update = CallerIfcCL()  # @export  (tid, alloc_idx)
+        # Last value pushed (change detection).  Committed in up_clear.
+        # `pending_*` uses None as the "no new value staged" sentinel because
+        # -1 is itself a legal value ("no un-scanned store").
+        s.state_sq_oldest_unscanned_sent = [-1] * s.cfg_max_threads
+        s.pending_sq_oldest_unscanned_sent = [None] * s.cfg_max_threads
 
         # rv64ua: SC/AMO completion outputs — mirror the LQCore pattern so the
         # SQStore can write the SC result (0/1) to WriteBack and fire the IQ
@@ -780,9 +827,9 @@ class SQStoreCL(Component):
         )
 
         # ADR 0041: disable_barrier CalleeIfcCL — the aq load's EXECUTE event.
-        # Clears the placeholder's barrier bit and fires clear_youngest_pointer
-        # (the Revision-6b release channel) so younger loads held on the
-        # placeholder unblock.  Applied in up_process_insert (same cycle).
+        # Clears the placeholder's barrier bit; the placeholder then becomes
+        # TRANSPARENT to sq_oldest_unscanned (Design B §14), releasing younger
+        # loads held on it.  Applied in up_process_insert (same cycle).
         # The seqnum-CAM fence_complete (ADR 0029) is deleted — the disable is
         # identified by sq_idx (the aq load's LQ entry carries its placeholder's
         # sq_idx, per the AMO-pair analogy).
@@ -1447,6 +1494,12 @@ class SQStoreCL(Component):
                 entry["seqnum"] = s.pending_insert_seqnum
                 entry["rob_idx"] = s.pending_insert_rob_idx  # P1
                 entry["alloc_no"] = s.pending_insert_alloc_no  # P7
+                # Design B (2026-09-26): this store's OWN monotone SQ
+                # allocation index — the pre-increment value of the committed
+                # counter (up_clear increments it after this insert commits).
+                # This is the `store_alloc` operand of the LQ violation-scan
+                # age key (`load.sq_snap > store_alloc`).
+                entry["sq_alloc"] = s.state_sq_alloc_count[tid]
                 entry["phys_addr"] = 0
                 # ADR 0024 D1: size/vaddr are EXECUTE-time fields owned by
                 # execute_store (written directly to the entry by parent's
@@ -1610,6 +1663,14 @@ class SQStoreCL(Component):
                                         s.pending_violation_push_tids[_c] = (
                                             entry["tid"]
                                         )
+                                        # Design B: functional age key + the
+                                        # assert-only canWB qualifier.
+                                        s.pending_violation_push_sq_allocs[
+                                            _c
+                                        ] = entry["sq_alloc"]
+                                        s.pending_violation_push_canwbs[
+                                            _c
+                                        ] = entry["canWB"]
                                         s.pending_violation_push_count = _c + 1
                                         _c = s.pending_violation_push_count
                                         s.pending_violation_push_paddrs[_c] = (
@@ -1628,10 +1689,20 @@ class SQStoreCL(Component):
                                         s.pending_violation_push_tids[_c] = (
                                             entry["tid"]
                                         )
+                                        # Design B: functional age key + the
+                                        # assert-only canWB qualifier.
+                                        s.pending_violation_push_sq_allocs[
+                                            _c
+                                        ] = entry["sq_alloc"]
+                                        s.pending_violation_push_canwbs[
+                                            _c
+                                        ] = entry["canWB"]
                                         s.pending_violation_push_count = _c + 1
-                                    # Revision 6b: translation complete — release
-                                    # loads retained on this store.
-                                    s.clear_youngest_pointer(idx)
+                                    # Design B (§14): no clear to fire — the
+                                    # LQ hold is now DERIVED from the SQ's
+                                    # per-thread sq_oldest_unscanned, which
+                                    # up_once_oldest_unscanned_push updates
+                                    # once this eff_addr_valid commits.
                                     if entry["fsm"] == "idle":
                                         entry["fsm"] = "translated"
                                         if entry["ssid"] != 0:
@@ -1679,6 +1750,14 @@ class SQStoreCL(Component):
                                         s.pending_violation_push_tids[_c] = (
                                             entry["tid"]
                                         )
+                                        # Design B: functional age key + the
+                                        # assert-only canWB qualifier.
+                                        s.pending_violation_push_sq_allocs[
+                                            _c
+                                        ] = entry["sq_alloc"]
+                                        s.pending_violation_push_canwbs[
+                                            _c
+                                        ] = entry["canWB"]
                                         s.pending_violation_push_count = _c + 1
                                         _c = s.pending_violation_push_count
                                         s.pending_violation_push_paddrs[_c] = (
@@ -1697,10 +1776,20 @@ class SQStoreCL(Component):
                                         s.pending_violation_push_tids[_c] = (
                                             entry["tid"]
                                         )
+                                        # Design B: functional age key + the
+                                        # assert-only canWB qualifier.
+                                        s.pending_violation_push_sq_allocs[
+                                            _c
+                                        ] = entry["sq_alloc"]
+                                        s.pending_violation_push_canwbs[
+                                            _c
+                                        ] = entry["canWB"]
                                         s.pending_violation_push_count = _c + 1
-                                    # Revision 6b: translation complete — release
-                                    # loads retained on this store.
-                                    s.clear_youngest_pointer(idx)
+                                    # Design B (§14): no clear to fire — the
+                                    # LQ hold is now DERIVED from the SQ's
+                                    # per-thread sq_oldest_unscanned, which
+                                    # up_once_oldest_unscanned_push updates
+                                    # once this eff_addr_valid commits.
                                     if entry["fsm"] == "idle":
                                         entry["fsm"] = "translated"
                                         if entry["ssid"] != 0:
@@ -1744,11 +1833,19 @@ class SQStoreCL(Component):
                                 s.pending_violation_push_tids[_c] = entry[
                                     "tid"
                                 ]
+                                # Design B: functional age key + the
+                                # assert-only canWB qualifier.
+                                s.pending_violation_push_sq_allocs[_c] = entry[
+                                    "sq_alloc"
+                                ]
+                                s.pending_violation_push_canwbs[_c] = entry[
+                                    "canWB"
+                                ]
                                 s.pending_violation_push_count = _c + 1
-                            # Revision 6b (USER-DIRECTED): the store completed
-                            # translation — its violation scan has run, so
-                            # release loads retained on this store's sq_idx.
-                            s.clear_youngest_pointer(idx)
+                            # Design B (§14): no clear to fire — the LQ hold
+                            # is derived from sq_oldest_unscanned, which
+                            # up_once_oldest_unscanned_push updates once this
+                            # eff_addr_valid commits.
                             if entry["fsm"] == "idle":
                                 entry["fsm"] = "translated"
                                 # ADR 0024 D5 REVERSAL: fire clear_lfst on the
@@ -1822,23 +1919,22 @@ class SQStoreCL(Component):
                 s.pending_force_complete_processed = True
 
             # ADR 0041: Process disable_barrier — the aq load's EXECUTE event.
-            # Clear the placeholder's barrier bit (un-barring FUTURE loads via
-            # the dispatch-time walk guard) and fire clear_youngest_pointer so
-            # ALREADY-held younger loads release (Revision-6b channel, fired
-            # from up_process_insert like the set_phys_addr path).  The
-            # entry-idempotent: a re-executed aq load re-fires harmlessly.
-            # The pointer release fires ONLY for placeholders: an aq-AMO
-            # anchors on its REAL store half, whose release must stay on the
-            # translate-time channel (the Revision-6b contract fires
-            # clear_youngest_pointer only after the store's violation scan
-            # has run).  The FENCE placeholder's disable fires directly in
-            # the skip-writeback path (its own commit event).
+            # Clear the placeholder's barrier bit; that single bit flip both
+            # un-bars FUTURE loads (the un-scanned scan skips a disabled
+            # placeholder) and releases ALREADY-held younger loads (the same
+            # scan stops reporting it, so sq_oldest_unscanned advances and the
+            # next oldest_unscanned_update push releases them).  Design B §14:
+            # there is NO clear broadcast left to fire — the hold is derived.
+            # Entry-idempotent: a re-executed aq load re-fires harmlessly.
+            # Note this releases only PLACEHOLDERS (is_fence_store entries):
+            # an aq-AMO anchors on its REAL store half, whose hold is released
+            # by the normal translate-time scan (eff_addr_valid), never here.
+            # The FENCE placeholder's disable fires in the skip-writeback
+            # path (its own commit event).
             if s.pending_disable_barrier:
                 _db_idx = s.pending_disable_barrier_idx
                 if _db_idx < s.cfg_sq_size and s.next_sq_A[_db_idx]["valid"]:
                     s.next_sq_A[_db_idx]["barrier"] = False
-                    if s.next_sq_A[_db_idx]["is_fence_store"]:
-                        s.clear_youngest_pointer(_db_idx)
                 s.pending_disable_barrier = False
                 s.pending_disable_barrier_idx = 0
 
@@ -2056,9 +2152,69 @@ class SQStoreCL(Component):
                     s.pending_violation_push_seqnums[i],
                     s.pending_violation_push_pcs[i],
                     s.pending_violation_push_tids[i],
+                    # Design B (2026-09-26): the store's own monotone SQ
+                    # allocation index (FUNCTIONAL age key) + its canWB flag
+                    # (assert-only qualifier for the distance bound).
+                    store_sq_alloc=s.pending_violation_push_sq_allocs[i],
+                    store_canwb=s.pending_violation_push_canwbs[i],
                 )
 
         s.up_once_violation_push = up_once_violation_push
+
+        # Design B (2026-09-26, plan-set §14): up_once_oldest_unscanned_push —
+        # derive the LQ's commit hold from ONE per-thread SQ-side value.
+        #
+        # sq_oldest_unscanned[tid] = the allocation index of the OLDEST live
+        # store of `tid` that is still UN-SCANNED, or -1 when none is.  A
+        # store is "scanned" once its translate-time violation scan has run —
+        # the existing SQ entry state `eff_addr_valid`.  ADR 0041 barrier
+        # placeholders: one that is still ACTIVE (barrier=True) never
+        # translates, so it counts as un-scanned (its unconditional ld->ld
+        # edge holds younger loads); a DISABLED one (barrier=False, awaiting
+        # its pop) is TRANSPARENT and is skipped — exactly the rule the
+        # retired dispatch-time hold walk applied in LSQParentCL.
+        #
+        # HW shape: a small priority-encoder-like min-selection over the live
+        # SQ window (implemented here as a scan, as agreed for the model) plus
+        # a 6-bit change-detect register.  It is pushed to LQCoreCL only when
+        # the value changes, mirroring the retired clear_youngest_pointer
+        # broadcast (chosen over a CalleeIfcCL query: the LQ pop gate then
+        # needs no new combinational cross-block path, and a registered
+        # 6-bit replica per thread is cheaper than a combinational priority
+        # encoder fanned out to the LQ's commit logic).
+        #
+        # Reads COMMITTED state_sq on purpose: the LQ's copy can then never be
+        # fresher than the scan state it describes, so a load is never
+        # released before its scanning store's scan ran (at worst it is held
+        # one cycle longer).
+        @update_once
+        def up_once_oldest_unscanned_push():
+            for tid in range(s.cfg_max_threads):
+                oldest = -1
+                base = tid * s.cfg_sq_per_thread
+                for local in range(s.cfg_sq_per_thread):
+                    entry = s.state_sq[base + local]
+                    if not entry["valid"] or entry["tid"] != tid:
+                        continue
+                    if entry["eff_addr_valid"]:
+                        continue
+                    if entry["is_fence_store"] and not entry["barrier"]:
+                        # ADR 0041: disabled placeholder is transparent.
+                        continue
+                    alloc = entry.get("sq_alloc", -1)
+                    if alloc < 0:
+                        continue
+                    if oldest < 0 or alloc < oldest:
+                        oldest = alloc
+                if oldest != s.state_sq_oldest_unscanned_sent[tid]:
+                    # Stage the new change-detect value (committed in
+                    # up_clear) and tell the LQ.  The LQ applies it one cycle
+                    # later; a stale value can only over-hold, never
+                    # under-hold.
+                    s.pending_sq_oldest_unscanned_sent[tid] = oldest
+                    s.oldest_unscanned_update(tid, oldest)
+
+        s.up_once_oldest_unscanned_push = up_once_oldest_unscanned_push
 
         # ADR 0027: up_once_waiting_data_to_executed — transitions SQ entries
         # from fsm='waiting_data' to fsm='executed' when STD data has arrived
@@ -2355,12 +2511,12 @@ class SQStoreCL(Component):
                 # D-Cache write.  No storeInFlight (no D-Cache access to wait).
                 # ADR 0041: this is the PLACEHOLDER's commit event (FENCE
                 # anchors; canWB was set by commit_stores at the fence's ROB
-                # commit).  The disable fires HERE — clear the barrier bit and
-                # fire clear_youngest_pointer (the Revision-6b release
-                # channel) so younger loads held on this placeholder unblock;
-                # the request is guaranteed to precede the up_clear fence-pop
-                # of this entry.  The entry never sees a D-Cache ack, so the
-                # store-complete batch-pop would never fire — buffer a
+                # commit).  The disable fires HERE — clear the barrier bit,
+                # which makes the placeholder TRANSPARENT to the SQ's derived
+                # sq_oldest_unscanned and thereby releases younger loads held
+                # on it (Design B §14; the Revision-6b clear_youngest_pointer
+                # channel is retired).  The entry never sees a D-Cache ack, so
+                # the store-complete batch-pop would never fire — buffer a
                 # per-tid fence-pop request for up_clear to free the slot
                 # (commit "like any SQ entry").  The fence.i / iew_has_stores
                 # / storesToWB accounting above is preserved unchanged.
@@ -2370,7 +2526,6 @@ class SQStoreCL(Component):
                     entry["fsm"] = "committed"
                     if entry.get("barrier", False):
                         entry["barrier"] = False
-                        s.clear_youngest_pointer(idx)
                     s.pending_fence_pop_tid[tid] = True
                     s.next_storeWBIt[tid] = (
                         local_wb_it + 1
@@ -2963,6 +3118,13 @@ class SQStoreCL(Component):
                 s.state_store_head = [0] * s.cfg_max_threads
                 s.state_store_tail = [0] * s.cfg_max_threads
                 s.state_store_count = [0] * s.cfg_max_threads
+                # Design B: reset the monotone SQ allocation counter + the
+                # sq_oldest_unscanned change-detect registers.
+                s.state_sq_alloc_count = [0] * s.cfg_max_threads
+                s.state_sq_oldest_unscanned_sent = [-1] * s.cfg_max_threads
+                s.pending_sq_oldest_unscanned_sent = [
+                    None
+                ] * s.cfg_max_threads
                 s.pending_insert = False
                 s.pending_insert_sq_idx = 0  # ADR 0024 D1
                 s.pending_insert_seqnum = 0
@@ -3113,6 +3275,9 @@ class SQStoreCL(Component):
                 s.pending_violation_push_seqnums = [0] * (s.cfg_sq_size * 2)
                 s.pending_violation_push_pcs = [0] * (s.cfg_sq_size * 2)
                 s.pending_violation_push_tids = [0] * (s.cfg_sq_size * 2)
+                # Design B: reset the two new parallel payload arrays.
+                s.pending_violation_push_sq_allocs = [0] * (s.cfg_sq_size * 2)
+                s.pending_violation_push_canwbs = [False] * (s.cfg_sq_size * 2)
             else:
                 # ANALYZER-DIAG (env-gated): cycle counter for LRSC debug
                 # traces.  Written here (the sole @update_ff) so the prefix
@@ -3184,8 +3349,33 @@ class SQStoreCL(Component):
                     tid = s.pending_insert_tid
                     s.state_store_tail[tid] = s.pending_insert_tail
                     s.state_store_count[tid] = s.pending_insert_count
+                    # Design B (2026-09-26): advance the MONOTONE per-thread
+                    # SQ allocation counter — one increment per SQ insert,
+                    # never reset/recycled by squash (only by full reset).
+                    # Its low 6 bits are the HW {generation, index} key.
+                    s.state_sq_alloc_count[tid] = (
+                        s.state_sq_alloc_count[tid] + 1
+                    )
+                    # Cross-check (cheap model-side invariant): the monotone
+                    # counter and the ring tail must advance in lockstep, so
+                    # the counter's low bits ARE the ring index.
+                    assert (
+                        s.state_sq_alloc_count[tid] % s.cfg_sq_per_thread
+                        == s.state_store_tail[tid]
+                    ), (
+                        "Design B: SQ alloc counter drifted from the ring "
+                        f"tail (tid={tid} count={s.state_sq_alloc_count[tid]} "
+                        f"tail={s.state_store_tail[tid]})"
+                    )
                     s.pending_insert = False
                     s.pending_insert_processed = False
+                # Design B: commit sq_oldest_unscanned change-detect values.
+                for _tid in range(s.cfg_max_threads):
+                    if s.pending_sq_oldest_unscanned_sent[_tid] is not None:
+                        s.state_sq_oldest_unscanned_sent[_tid] = (
+                            s.pending_sq_oldest_unscanned_sent[_tid]
+                        )
+                        s.pending_sq_oldest_unscanned_sent[_tid] = None
                 if s.pending_set_phys_addr_processed:
                     s.pending_set_phys_addr = False
                     s.pending_set_phys_addr_processed = False
@@ -3222,7 +3412,9 @@ class SQStoreCL(Component):
                             # at store-ack (the Flavor B stale-identity window).
                             entry["wb_done"] = True
                         s.pending_amo_data_ready[_idx] = False
-                # Process commit_stores (Spec §3.5) — set canWB for entries with seqnum <= youngest
+                # Process commit_stores (Spec §3.5) — set canWB for entries up
+                # to the retiring head's allocation position (P7, ADR 0010;
+                # pre-P7: seqnum <= youngest)
                 # Per-thread partition walk (Spec §2.1)
                 if s.pending_commit_stores:
                     tid = s.pending_commit_stores_tid

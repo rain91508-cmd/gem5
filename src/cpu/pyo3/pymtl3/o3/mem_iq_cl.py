@@ -285,7 +285,7 @@ class MemIQCL(Component):
         # cl_check: const_func
         def _make_iq_issue_req(
             inst, fu_idx, squashed, uop_type, lq_idx, sq_idx,
-            rob_idx=0, alloc_no=0,
+            rob_idx=0, alloc_no=0, sre_id=-1,
         ):
             return IQIssueReq(
                 inst=inst,
@@ -296,6 +296,7 @@ class MemIQCL(Component):
                 sq_idx=sq_idx,
                 rob_idx=rob_idx,
                 alloc_no=alloc_no,
+                sre_id=sre_id,
             )
 
         # -------------------------------------------------------------------
@@ -1043,6 +1044,7 @@ class MemIQCL(Component):
                         sq_idx=entry.get("sq_idx", -1),
                         rob_idx=entry.get("rob_idx", 0),
                         alloc_no=entry.get("alloc_no", 0),
+                        sre_id=entry.get("sre_id", -1),
                     )
                 )
                 # Buffer issue op for @update_ff section 1.

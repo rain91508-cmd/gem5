@@ -146,8 +146,25 @@ cross-checks every re-keyed site against that map.
   guard `ic_squash_seqnum ≤ rob_youngest` (ADR 0001) and `_state_youngest_seqnum`
   / `_state_committed_seqnum` exports, which feed the diagnostic seqnum
   payload (`bc_rename_squash_seqnum`, `commit_squash_seqnum`).
+  **Amended 2026-09-26 (ADR 0042):** the commit IEW-squash age guard is no longer
+  a functional seqnum read — it was re-keyed onto the SRE cancel test (indexing
+  the request's `sre_id`), and `ic_squash_seqnum ≤ rob_youngest` survives only as
+  a **raising checker**. The seqnum exports remain diagnostic payload.
 - **Diagnostics** — `ROB_FWALK`/`ROB_STAMP`/`BGE_DEBUG` prints, seqnum fields
   kept as trace payload.
+
+> **Key-space extensions (2026-09-26, ADR 0042).** ADR 0010 defines the ROB
+> allocation-position key for **squash ranges**. The seqnum age-key removal
+> introduced **two further narrow order keys**, deliberately **not** folded into
+> this ADR (they are not ROB positions and not squash ranges): the **SQ
+> allocation snapshot** (`sq_snap`, LSQ store→load violation age) and the
+> **dispatch slot** (Dispatch's `view_idx`, same-cycle load/store age). They are
+> specified in **ADR 0042** (`o3_execute/adr/0042-seqnum-age-keys-positions.md`),
+> together with the Load-Order invariant and the SRE→Commit consumer. A new ADR
+> was chosen over extending this one because the change spans three blocks
+> (Commit, LSQ, Dispatch) and adds a new invariant ("LQ deallocation order is
+> program order ⇒ a committed store's valid LQ entries are all younger"), which
+> is not a statement about squash-position keys.
 
 ## Consequences
 

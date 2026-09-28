@@ -148,7 +148,11 @@ IEWControl originates (mispredict from WriteBack, violation from LSQ) and consum
 Originating:
     Branch mispredict (FUPool computes → WriteBack aggregates via ADR 0009) → IEWControl.squashDueToBranch
     Memory violation (LSQ, sticky+ack per ADR 0003) → IEWControl.squashDueToMemOrder
-    → iew_to_commit: ic_squash=1, ic_squash_is_mispredict, ic_squash_seqnum, ic_next_pc
+    → iew_to_commit: ic_squash=1, ic_squash_is_mispredict, ic_squash_seqnum, ic_next_pc,
+                      ic_squash_rob_idx, ic_squash_sre_id
+      (ADR 0042: `ic_squash_seqnum` is a diagnostic/checker payload; the functional
+       squash boundary key is `ic_squash_sre_id` + the SRE cancel test, resp.
+       `ic_squash_rob_idx`/`ic_misp_rob_idx` for the position derivation)
     → Commit (1 cycle) → backward bus → Fetch/BAC redirect
 
 Consuming + broadcast:

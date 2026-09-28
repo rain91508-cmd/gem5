@@ -123,6 +123,9 @@ def make_iew_squash_req(
     req.ic_include_squash_inst[tid] = include_squash_inst
     req.ic_next_pc[tid] = next_pc
     req.ic_branch_taken[tid] = branch_taken
+    # Design A'/B: every squash report names an SRE; 0 is a legal epoch (the
+    # ROB's SREs are IDLE at these tests' start, so the cancel test accepts).
+    req.ic_squash_sre_id[tid] = 0
     return req
 
 

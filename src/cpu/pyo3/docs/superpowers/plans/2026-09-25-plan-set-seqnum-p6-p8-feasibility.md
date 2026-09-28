@@ -467,6 +467,9 @@ fu_pool (both ic_squash loops: force-match by `alloc_no == boundary_pos`
 consumers raise now; `max_sn = 0` inert). The only remaining seqnum
 reads are by-design (P2 equality identity, P5 positional store-set, P8
 checkpoint machinery, latch-as-activity-flags, diagnostics).
+**[Superseded in part — see "PHASE 4 CLOSEOUT AUDIT" at the end: sites #2/#3
+(LQ violation scan + pending-insert age guard) are a P5 plan-vs-implementation
+gap, not by-design.]**
 Re-gate after the directive: **add 2453 EXACT, bne 2482 EXACT, illegal
 4575, lrsc 18308 — all PASS, no raise fired** (B1/B2 stream findings
 from Gate Round 2 remain open).
@@ -548,7 +551,11 @@ Leftover seqnum reads are by-design only: P2 equality identity, P5 store-set,
 P8 ckpt machinery, activity/age flags (commit's IEW age guard
 `ic_squash_seqnum ≤ rob_youngest` plus the `_state_youngest_seqnum` /
 `_state_committed_seqnum` exports that feed the diagnostic seqnum payload), and
-diagnostics.
+diagnostics. **[Amended by "PHASE 4 CLOSEOUT AUDIT" at the end: the LQ
+store→load violation scan (`lq_core_cl.py`) and the same-cycle pending-insert
+age guard (`lsq_parent_cl.py`) are functional seqnum age compares, i.e. a P5
+gap — the "P5 store-set" label above covers only the store-set tag and the
+store-side LFST recompute.]**
 **Canonical gate (PYO3_PYMTL3_COPY unset, PYTHONHASHSEED=1, seed 42):** add
 2453 / bne 2482 / illegal 4575 / lrsc 19290 — all PASS exit=1 and
 **cycle-identical to pristine HEAD** under `PYMTL3_DETERMINISTIC_SCHED=1` (the
@@ -636,3 +643,51 @@ its `sa-{problem}-pymtl3` copy, strict serialization (every problem touches
 9. `robhi_rob_idx` ALREADY EXISTS on ROBHeadInst (P1 plumbing, rob_cl
    `_fill_head_inst`) — the P8 analyzer's "field to add" for trap/squashAfter
    boundary keys is unnecessary; use it as-is.
+
+## PHASE 4 CLOSEOUT AUDIT (2026-09-26) — grep sweep
+
+**Method.** Over `pymtl3/o3/` (excluding `o3-block-tests/`): every code line
+(cmt-stripped) containing `seqnum` was filtered to the *functional* shapes —
+comparisons (`< > <= >= == !=`), arithmetic, `min/max/sorted(key=)`, and
+keyed indexing. Pure assignments, dataclass fields, `to_dict`/`from_dict`,
+`_u48` normalisation, and `print`/trace payload are out of scope by the
+plan's Phase-0 carve-out (payload kept).
+
+**Result — the functional surface is five sites, in four categories:**
+
+| # | Site | Shape | Ruling |
+|---|---|---|---|
+| 1 | `commit_cl.py` IEW-squash age guard: `iew.ic_squash_seqnum[tid] <= rob_resp.rob_youngest_seqnum[tid]` | age compare, gates whether the squash is accepted | **By-design (documented)** — the ADR 0001 invariant (`squashedSeqNum <= youngestSeqNum`). Re-keying needs a ROB-exported *youngest position*; no `rob_youngest_pos` exists today → new ROB/interface plumbing. **Filed** (see below). |
+| 2 | `lq_core_cl.py` store→load violation scan: `entry["seqnum"] <= pending_violation_store_seq` ("only younger loads can be violators") and `entry["seqnum"] < violator_seqnum` (oldest-wins) | age compare ×2 | **GAP — not what P5 intended.** P5's mechanism text says "Violation oldest-wins: wrap-aware SQ-order distance from the tail"; P5's scope lists `lq_core_cl.py`. The P5 commit (`31098fb056`) touched only `lsq_parent_cl.py` + `store_set_cl.py`; this scan still compares seqnums. But spec §3.4 phrases the predicate itself in seqnums (`le.seqnum < violator.seqnum`) and the `violation_check` CalleeIfcCL carries only `store_seqnum` — so re-keying = **spec §3.4 amendment + a store-position transport + a grill**. |
+| 3 | `lsq_parent_cl.py` same-cycle pending store/load age guard: `pending_insert_store_seqnum < pending_insert_load_seqnum` (the rvc-freeze fix) | age compare ×2 | Same class as #2: the pending insert slots carry no alloc position; needs dispatch→LSQ position plumbing. **Filed** with #2. |
+| 4 | Activity/validity **flags**: `iew_cl.py` `if seqnum > 0` (ic_squash latch) and WB `state_squash_boundary[tid] > 0` / `pending_squash_boundary[tid] > 0` | read only as "window active" booleans; every functional comparison behind them is position-based (`..._pos is not None`, position windows) | **Accepted as-is; prune candidate.** Equivalent position-only flag exists, so these can be retired with the dead-plumbing batch. |
+| 5 | Equality/identity: `lsq_parent_cl.py` P3 recycled-slot guard `entry["seqnum"] == slot["seqnum"]` | equality | **By-design** (P2 owns equality identity; P3 demoted it to an assertion-grade guard). |
+
+Diagnostic payload only (no functional read): `ckpt_seqnum`,
+`ckpt_restore_seqnum`, `rob_squash_walk_ckpt_seqnum` (request field read only
+to build the walk response's seqnum payload), `robhi_seqnum`, `_state_youngest_seqnum`
+/ `_state_committed_seqnum` (exported for the diagnostic payload).
+
+**Verdict.** The plan's exit criterion — "no functional seqnum **range** reads"
+— held for P7's scope (all squash-range predicates are positional; verified in
+the merged gate). The **goal statement** ("seqnum is debug-only") is *not* fully
+reached: sites #1–#3 are functional **age** comparisons, and #1 is an explicitly
+accepted leftover while #2/#3 are a P5 plan-vs-implementation gap that the
+earlier "by-design (P5 store-set)" shorthand mis-described (P5's positional
+ruling covered the store-set tag and the *store-side* LFST recompute; the
+*LQ-side* scan was left on seqnum).
+
+**Filed (needs a grill before any code):** re-key the LSQ violation-scan age
+predicates (#2) and the pending-insert age guard (#3) onto allocation
+positions — LSQ spec §3.4/§1.1 amendment, `violation_check` payload extension,
+and a distance-bound analysis (a load and the overlapping older store can be
+farther apart than the ROB half-window in principle, so the raw-`rob_idx`
+half-range rule is not automatically sound; this is the decision the grill must
+settle). Also filed with it: expose `rob_youngest_pos` to retire #1.
+
+**Docs touched in this pass:** ADR 0034 amendment (range key → ADR 0010),
+`commit_rob_ifc.py` ckpt save/restore docstrings, `iq_issue_ifc.py` `squashed`
+field, `rob_cl.py` ckpt save/restore docstrings + walk header, `write_back_cl.py`
+insert-mark comment, `commit_cl.py`/`lq_core_cl.py`/`sq_store_cl.py`/
+`lsq_parent_cl.py` commit-pop comments.
+

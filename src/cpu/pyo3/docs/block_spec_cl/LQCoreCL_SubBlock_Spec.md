@@ -39,7 +39,7 @@ The LQCoreCL is a sub-block of the LSQ responsible for load queue management, me
 
 | Method | Args | Description |
 |--------|------|-------------|
-| `violation_check` | `store_pa: int, store_size: int, lq_head: int, store_seq=0, store_pc=0` | Scan LQ for address overlap with executing store. Sets sticky violation state on match. |
+| `violation_check` | `store_pa: int, store_size: int, lq_head: int, store_seqnum=0, store_pc=0, tid=0, store_sq_alloc=0, store_canwb=False` | Scan LQ for address overlap with executing store. Sets sticky violation state on match. **Design B (ADR 0042 correction):** the FUNCTIONAL selector is the load's materialised `older_stores_scanned` bit — a bit-SET load is skipped without any snapshot compare; only a **bit-UNSET** load is a candidate, iff `load.sq_snap > store_sq_alloc` (the store's monotone SQ allocation index). `store_canwb` qualifies the two-sided distance-bound assert (the bound relies on the scanning store being uncommitted; it is NOT the age selector). `store_seqnum` is diagnostic only — it feeds the raising seqnum checker, never a functional decision. `lq_head` (the store's SQ index, passed as `idx`) is dead for the scan bounds; the scan walks the full per-thread LQ range with `valid`/`tid` guards. |
 
 ### 1.4 IEWControl → LQCore: Violation Ack (CalleeIfcCL)
 
@@ -119,7 +119,9 @@ The LQCoreCL is a sub-block of the LSQ responsible for load queue management, me
 
 | Variable | Type | Description |
 |----------|------|-------------|
-| `state_lq[idx]` | dict | LQ entry: `{valid, seqnum, vaddr, phys_addr, size, eff_addr_valid, completed, sq_head, data, pc, strictly_ordered, possible_load_violation, split, fsm, predicted_producer_seqnum, pending_producers, stalled, stalling_store_seq, pending_resp, resp_data, has_stale_translation, frag0_data, frag0_fault, frag0_received, frag1_data, frag1_fault, frag1_received, sqIt, is_atomic, inst_list_idx, squashed, force_virt}` |
+| `state_lq[idx]` | dict | LQ entry: `{valid, seqnum, vaddr, phys_addr, size, eff_addr_valid, completed, sq_head, data, pc, strictly_ordered, possible_load_violation, split, fsm, predicted_producer_seqnum, pending_producers, stalled, stalling_store_seq, pending_resp, resp_data, has_stale_translation, frag0_data, frag0_fault, frag0_received, frag1_data, frag1_fault, frag1_received, sqIt, sq_snap, older_stores_scanned, sre_id, is_atomic, inst_list_idx, squashed, force_virt}` |
+>
+> **Design B (2026-09-26, ADR 0042) — new entry fields:** `sq_snap` = the SQ's monotone per-thread allocation counter at this load's dispatch (the age-key operand of the store→load violation scan, replacing the retired `youngest_older_store_sq_idx` hold pointer); `older_stores_scanned` = the materialised load-side selector bit (True iff every store older than this load has completed translation), re-derived each cycle in `up_process` from the committed SQ watermark `state_sq_oldest_unscanned[tid]` (`bit = watermark == -1 or sq_snap <= watermark`), cleared on every insert; it gates the commit hold and is the functional selector of the violation scan (§3.3); `sre_id` = the load's SRE id, persisted so both violation fire sites can name the invalidated load's epoch to IEW/Commit. |
 
 > **plan-set 2026-08-13 update (hypervisor):** one new entry field:
 >
@@ -235,13 +237,17 @@ Returns `(outcome, fault_val)` to the parent; the parent fires the side effects 
 >
 > <!-- ADR 0024 --> Multi-core atomicity is a known limitation (requires D-Cache AMO support for true atomicity; the LSQ TSO ordering provides single-core correctness).
 
-### 3.3 `violation_check(store_pa, store_size, lq_head, store_seq, store_pc)` — Violation Detection
+### 3.3 `violation_check(store_pa, store_size, lq_head, store_seqnum, store_pc, tid, store_sq_alloc, store_canwb)` — Violation Detection
 
-1. Scan LQ from `lq_head` to tail (younger loads)
-2. Skip entries with `eff_addr_valid=False`, `strictly_ordered=True`, or `completed=False`. Only **completed** loads need violation checking — they may have read stale data from D-Cache before this older store's PA was known. Non-completed loads haven't read data yet; they will forward from the store (whose PA is now known) via `forward_query` or stall until store data arrives.
-3. Compare PA ranges for overlap
-4. On match: set `state_violation_valid=True`, store `{store_seq, store_pc, load_seq, load_pc}`, send `violation_signal`
-5. Oldest matching load wins
+1. Scan the **full per-thread LQ range** with `valid`/`tid` guards (skip holes). Ring index order is **not** program order, so the scan does not walk from `lq_head`; `lq_head` (the store's SQ index) is dead for the bounds.
+2. Skip entries with `eff_addr_valid=False` or `strictly_ordered=True`. **Do NOT filter on `completed`** — matching the code and LSQ §3.4 Stage C: any valid younger load overlapping the store is a violator and triggers a full squash+refetch (a not-yet-completed load is conservatively included; recovery re-fetches and re-executes it). *(This supersedes the earlier “completed loads only” claim, which was inconsistent with the code — see the ADR 0042 / plan §7 note.)*
+3. **Selector (Design B, ADR 0042 correction) — the load-side bit, not the store's `canWB`:** read the entry's materialised `older_stores_scanned` bit.
+   - **Bit SET:** every store older than the load has completed translation, so the store scanning now (it is translating) cannot be older than the load — the load is OLDER and cannot be a violator. **Skip WITHOUT comparing snapshots.** This is what makes the packed 6-bit key exact: these lingering loads are the large/negative-distance ones.
+   - **Bit UNSET:** some store `O` older than the load (`sq_alloc(O) < sq_snap`) is un-translated, hence cannot complete, hence cannot pop, hence is resident; the SQ frees in order so the live set is a contiguous allocation-order window of length `≤ SQSize` with `head ≤ sq_alloc(O) < sq_snap`; the scanning store is resident (it is uncommitted), so `store_alloc − sq_snap < SQSize`; every store between them is younger than the uncommitted scanning store, hence live, so `sq_snap − store_alloc < SQSize`. The gap is thus `< SQSize` in **both** directions and only there is the entry a candidate, iff `d_sq = entry.sq_snap − store_sq_alloc ≥ 1`. The two-sided distance-bound assert (`−SQSize < d_sq < SQSize`) applies to exactly these compared (bit-unset, uncommitted-store) candidates.
+   Equal/lower-snapshot entries are committed or the AMO's own paired LQ entry. The retired seqnum compare survives only as a raising checker, evaluated for **every** valid candidate (bit set or not); a bit-SET entry's seqnum verdict must agree (bit set ⇒ older ⇒ `seqnum(L) < seqnum(S)`).
+4. Compare PA ranges for overlap
+5. On match: set `state_violation_valid=True`, store `{store_seq, store_pc, load_seq, load_pc}`, send `violation_signal(tid, load_seq, load_pc, load_rob_idx, load_sre_id)`
+6. **Oldest-wins = the minimum age key**: among overlapping candidates, the one with the smallest `sq_snap` is the violator (`min(sq_snap)`), not a positional first-match.
 
 ### 3.4 `violation_ack(tid)` — Violation Ack
 

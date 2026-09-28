@@ -97,8 +97,10 @@ class WriteBackCL(Component):
         # Undecorated helpers in construct() are not checked by R32.
         # P1: carries the completing branch's rob_idx (ROB slot identity)
         # so Commit's mispredict recovery keys rob_find on it.
+        s._probe_b_wb_reports = 0
+
         def _invoke_mispredict_handler(
-            seqnum, tid, actual_target, branch_taken, rob_idx=0
+            seqnum, tid, actual_target, branch_taken, rob_idx=0, sre_id=-1
         ):
             if s._cfg_wb_mispredict_handler is not None:
                 s._cfg_wb_mispredict_handler(
@@ -107,6 +109,7 @@ class WriteBackCL(Component):
                     actual_target,
                     branch_taken,
                     rob_idx,
+                    sre_id,
                 )
 
         # -------------------------------------------------------------------
@@ -826,6 +829,7 @@ class WriteBackCL(Component):
                                     bundle.wbinfo.new_csr_val,
                                 )
                     if bundle.branch_mispredict:
+                        s._probe_b_wb_reports += 1
                         # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL
                         # removed — IEWCL (merged IEWControl) consumes via the
                         # G5 cfg_wb_mispredict_handler callable exclusively.
@@ -848,6 +852,8 @@ class WriteBackCL(Component):
                             bundle.rob_idx
                             if hasattr(bundle, "rob_idx")
                             else 0,
+                            # SRE-cancel: epoch id for the commit cancel test.
+                            getattr(bundle, "sre_id", -1),
                         )
                     if bundle.fault_detect:
                         s.wb_fault(
@@ -1066,10 +1072,12 @@ class WriteBackCL(Component):
                 #
                 # BUGFIX (rv64ui-p-bge): If ic_squash fired THIS cycle
                 # (pending_squash_boundary[tid] > 0), mark bundles in
-                # pending_completion_inserts whose seqnum > boundary as
-                # squashed. These bundles were in the FUPool pipeline
-                # BEFORE the squash — they are pre-squash (wrong-path)
-                # completions. Without this, they arrive in
+                # pending_completion_inserts that are YOUNGER than the
+                # boundary as squashed (P7: by allocation position,
+                # `alloc_no > pending_squash_pos[tid]`; the pre-P7 spelling
+                # was `seqnum > boundary`). These bundles were in the FUPool
+                # pipeline BEFORE the squash — they are pre-squash
+                # (wrong-path) completions. Without this, they arrive in
                 # state_completion_buf with squashed=False in the next
                 # cycle, and up_process fires their mispredict BEFORE
                 # the ic_squash's boundary is committed. Post-squash

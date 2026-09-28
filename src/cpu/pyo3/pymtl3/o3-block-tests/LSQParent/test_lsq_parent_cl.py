@@ -5,7 +5,11 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 import pytest
-from conftest import make_lsq_parent
+from conftest import (
+    fabricate_unscanned_older_store,
+    load_sq_hold,
+    make_lsq_parent,
+)
 from o3.interfaces.lsq_dcache_ifc import (
     LoadDCacheResp,
     LoadToDCacheReq,
@@ -666,6 +670,18 @@ class TestADR0017:
         dut.sim_tick()  # set phys_addr on LQ entry
         # Set the load's PC for verification
         dut.lq_core.state_lq[0]["pc"] = 0x5000
+        # Design B (2026-09-26): the age key is the SQ allocation snapshot —
+        # the load is YOUNGER than the injected store iff its sq_snap exceeds
+        # the store's own allocation index.  The load was dispatched with no
+        # store in the SQ (sq_snap=0), so the manually injected older store
+        # is modelled with store_sq_alloc=0 and the load's snapshot raised to
+        # 1 (a white-box poke, the same style as the PC poke above).
+        dut.lq_core.state_lq[0]["sq_snap"] = 1
+        # Design B load-side selector: the synthetic older store has no real
+        # SQ entry, so the watermark stays -1 and the materialised
+        # `older_stores_scanned` bit would be True (scan skips the candidate).
+        # Clear it to express the fabricated store's un-scanned presence.
+        fabricate_unscanned_older_store(dut, 0)
         # Simulate an OLDER store (seqnum=1) overlapping the younger load
         dut.lq_core.violation_check(
             store_pa=0x1000,
@@ -674,6 +690,7 @@ class TestADR0017:
             store_seqnum=1,
             store_pc=0x8000,
             tid=0,
+            store_sq_alloc=0,
         )
         dut.sim_tick()  # LQCoreCL detects violation, LSQParent fires store_set.violation
         # store_set.violation (CalleeIfcCL) buffered the request to pending_*
@@ -691,9 +708,11 @@ class TestADR0017:
         vsignal_fired = []
 
         def capture_vs(
-            tid, load_seq, load_pc, violator_rob_idx
-        ):  # C9: separate args (tid, load_seq, load_pc, violator_rob_idx)
-            vsignal_fired.append((tid, load_seq, load_pc, violator_rob_idx))
+            tid, load_seq, load_pc, violator_rob_idx, violator_sre_id
+        ):  # C9: separate args (tid, load_seq, load_pc, rob_idx, sre_id)
+            vsignal_fired.append(
+                (tid, load_seq, load_pc, violator_rob_idx, violator_sre_id)
+            )
 
         dut.violation_signal.method = capture_vs
         # YOUNGER load (seqnum=2) in LQ; OLDER store (seqnum=1) triggers violation
@@ -702,6 +721,13 @@ class TestADR0017:
         dut.sim_tick()
         dut.translate_result(0, 0x1000, 0, False, 0)
         dut.sim_tick()
+        # Design B: load is younger than the injected store (snap 1 > alloc 0)
+        dut.lq_core.state_lq[0]["sq_snap"] = 1
+        # Design B load-side selector: the synthetic older store has no real
+        # SQ entry, so the watermark stays -1 and the materialised
+        # `older_stores_scanned` bit would be True (scan skips the candidate).
+        # Clear it to express the fabricated store's un-scanned presence.
+        fabricate_unscanned_older_store(dut, 0)
         dut.lq_core.violation_check(
             store_pa=0x1000,
             store_size=4,
@@ -709,6 +735,7 @@ class TestADR0017:
             store_seqnum=1,
             store_pc=0x8000,
             tid=0,
+            store_sq_alloc=0,
         )
         dut.sim_tick()
         assert len(vsignal_fired) == 1  # squash path still fires
@@ -826,6 +853,13 @@ class TestWiringIntegration:
         dut.translate_result(0, 0x1000, 0, False, 0)
         dut.sim_tick()
         dut.lq_core.state_lq[0]["pc"] = 0x5000
+        # Design B: load younger than the injected store (snap 1 > alloc 0)
+        dut.lq_core.state_lq[0]["sq_snap"] = 1
+        # Design B load-side selector: the synthetic older store has no real
+        # SQ entry, so the watermark stays -1 and the materialised
+        # `older_stores_scanned` bit would be True (scan skips the candidate).
+        # Clear it to express the fabricated store's un-scanned presence.
+        fabricate_unscanned_older_store(dut, 0)
         dut.lq_core.violation_check(
             store_pa=0x1000,
             store_size=4,
@@ -833,6 +867,7 @@ class TestWiringIntegration:
             store_seqnum=1,
             store_pc=0x8000,
             tid=0,
+            store_sq_alloc=0,
         )
         dut.sim_tick()
         # store_set.violation buffered (store_pc, load_pc) as separate fields
@@ -856,8 +891,10 @@ class TestWiringIntegration:
         dut = make_lsq_parent()
         fired = []
 
-        def capture(tid, load_seq, load_pc, violator_rob_idx):
-            fired.append((tid, load_seq, load_pc, violator_rob_idx))
+        def capture(tid, load_seq, load_pc, violator_rob_idx, violator_sre_id):
+            fired.append(
+                (tid, load_seq, load_pc, violator_rob_idx, violator_sre_id)
+            )
 
         dut.violation_signal.method = capture
         # YOUNGER load (seqnum=2) in LQ; OLDER store (seqnum=1) triggers violation
@@ -867,6 +904,13 @@ class TestWiringIntegration:
         dut.translate_result(0, 0x1000, 0, False, 0)
         dut.sim_tick()
         dut.lq_core.state_lq[0]["pc"] = 0x5000
+        # Design B: load younger than the injected store (snap 1 > alloc 0)
+        dut.lq_core.state_lq[0]["sq_snap"] = 1
+        # Design B load-side selector: the synthetic older store has no real
+        # SQ entry, so the watermark stays -1 and the materialised
+        # `older_stores_scanned` bit would be True (scan skips the candidate).
+        # Clear it to express the fabricated store's un-scanned presence.
+        fabricate_unscanned_older_store(dut, 0)
         dut.lq_core.violation_check(
             store_pa=0x1000,
             store_size=4,
@@ -874,23 +918,25 @@ class TestWiringIntegration:
             store_seqnum=1,
             store_pc=0x8000,
             tid=0,
+            store_sq_alloc=0,
         )
         dut.sim_tick()
         assert (
             len(fired) == 1
         ), f"violation_signal not delivered (fired={fired})"
         # Push carries the squash target: (tid=0, load_seq=2, load_pc=0x5000),
-        # plus the violator's ROB slot as a 4th element — Commit resolves that
-        # slot to the load's BB row, which is what the 2026-09-25 anchor law
-        # needs so the violation squash names a real row. The slot value is
-        # LQ-internal, so only its presence is pinned here.
+        # plus the violator's ROB slot (4th) and SRE id (5th) — Commit resolves
+        # the slot to the load's BB row (2026-09-25 anchor law) and indexes the
+        # load's own SRE in the cancel test (Design B/A', no seqnum fall-back).
+        # Both values are LQ-internal, so only their presence is pinned here.
         assert fired[0][:3] == (0, 2, 0x5000), (
             f"violation_signal args mismatch: expected (0, 2, 0x5000, …) "
-            f"(tid, load_seq, load_pc, violator_rob_idx), got {fired[0]}"
+            f"(tid, load_seq, load_pc, violator_rob_idx, violator_sre_id), "
+            f"got {fired[0]}"
         )
-        assert len(fired[0]) == 4, (
-            f"violation_signal must carry the violator's rob_idx, got "
-            f"{fired[0]}"
+        assert len(fired[0]) == 5, (
+            f"violation_signal must carry the violator's rob_idx + sre_id, "
+            f"got {fired[0]}"
         )
 
     def test_violation_signal_aliased_to_lq_core(self):
@@ -1714,6 +1760,13 @@ class TestStoreSetIntegration:
         # Verify load is set up
         assert dut.lq_core.state_lq[0]["valid"] is True
         assert dut.lq_core.state_lq[0]["pc"] == 0x5000
+        # Design B: load younger than the injected store (snap 1 > alloc 0)
+        dut.lq_core.state_lq[0]["sq_snap"] = 1
+        # Design B load-side selector: the synthetic older store has no real
+        # SQ entry, so the watermark stays -1 and the materialised
+        # `older_stores_scanned` bit would be True (scan skips the candidate).
+        # Clear it to express the fabricated store's un-scanned presence.
+        fabricate_unscanned_older_store(dut, 0)
         # Simulate an OLDER store (seqnum=1) overlapping the younger load
         dut.lq_core.violation_check(
             store_pa=0x1000,
@@ -1722,6 +1775,7 @@ class TestStoreSetIntegration:
             store_seqnum=1,
             store_pc=0x8000,
             tid=0,
+            store_sq_alloc=0,
         )
         dut.sim_tick()  # LQCoreCL detects violation, parent calls store_set.violation
         # After 1 tick: pending_violation_valid is True but SSIT not yet trained
@@ -1986,10 +2040,12 @@ class TestNonSpeculativeHandling:
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()  # insert processed + committed
-        assert (
-            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
-            == ph_idx
-        ), "younger load must be held on the active placeholder"
+        # Design B (§14): the per-entry pointer is retired; the hold is now
+        # DERIVED from SQStoreCL's per-thread sq_oldest_unscanned (the active
+        # placeholder is un-scanned and older than the load's snapshot).
+        assert load_sq_hold(dut, lq_idx), (
+            "younger load must be held on the active placeholder"
+        )
 
     def test_younger_load_proceeds_at_execute_while_held(self):
         """ADR 0041: the old is_load_barred execute-skip is deleted — the
@@ -2014,10 +2070,7 @@ class TestNonSpeculativeHandling:
         dut.sim_tick()  # up_clear frees the processed slot
         assert all(slot is None for slot in dut.pending_exec_load_slots)
         # ... but the entry is still HELD on the active placeholder.
-        assert (
-            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
-            == ph_idx
-        )
+        assert load_sq_hold(dut, lq_idx)
 
     def test_disabled_placeholder_transparent_to_new_loads(self):
         """ADR 0041: a DISABLED placeholder (barrier=False, awaiting pop)
@@ -2036,26 +2089,24 @@ class TestNonSpeculativeHandling:
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()
-        assert (
-            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
-            == -1
-        ), "disabled placeholder must not hold a younger load"
+        assert not load_sq_hold(dut, lq_idx), (
+            "disabled placeholder must not hold a younger load"
+        )
 
     def test_no_placeholder_no_hold(self):
-        """Control: without an older un-translated entry, a younger load's
-        hold pointer is INVALID (-1)."""
+        """Control: without an older un-translated entry, a younger load is
+        not held (the derived hold is False)."""
         dut = make_lsq_parent()
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()
-        assert (
-            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"] == -1
-        )
+        assert not load_sq_hold(dut, lq_idx)
 
     def test_placeholder_commit_releases_held_load(self):
         """ADR 0041: the FENCE placeholder's COMMIT is its disable event —
-        commit_stores sets canWB, the skip-writeback path clears barrier +
-        fires clear_youngest_pointer, and the held load's pointer resets."""
+        commit_stores sets canWB, the skip-writeback path clears barrier, and
+        the DERIVED hold (Design B §14: sq_oldest_unscanned, which skips a
+        disabled placeholder) stops holding the load."""
         dut = make_lsq_parent()
         ph_idx = dut.insert_store(
             seqnum=5, tid=0, pc=0x2000, mem_size=0,
@@ -2066,10 +2117,7 @@ class TestNonSpeculativeHandling:
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()
-        assert (
-            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
-            == ph_idx
-        )
+        assert load_sq_hold(dut, lq_idx)
         # The placeholder commits (fence ROB head): commit_stores covers it.
         dut.commit_stores(tid=0, youngest_seqnum=5)
         dut.sim_tick()  # commit_stores applied: canWB=True
@@ -2078,9 +2126,9 @@ class TestNonSpeculativeHandling:
         assert (
             dut.sq_store.state_sq[ph_idx]["valid"] is False
         ), "placeholder must pop like any SQ entry after its commit"
-        assert (
-            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"] == -1
-        ), "held load must be released by the placeholder's commit-disable"
+        assert not load_sq_hold(dut, lq_idx), (
+            "held load must be released by the placeholder's commit-disable"
+        )
 
     def test_younger_store_not_execute_gated_commit_order_release(self):
         """ADR 0041: younger stores are NOT gated at execute (the old
@@ -2142,9 +2190,9 @@ class TestNonSpeculativeHandling:
     def test_aq_load_execute_disables_placeholder(self):
         """ADR 0041: a plain aq load's LQ entry keeps is_acquire=True AND
         carries its SQ placeholder's sq_idx (the AMO-pair handle).  The aq
-        load's EXECUTE is the placeholder's disable event: barrier=False +
-        clear_youngest_pointer — younger loads held on the placeholder are
-        released."""
+        load's EXECUTE is the placeholder's disable event: barrier=False,
+        which makes it TRANSPARENT to the derived sq_oldest_unscanned —
+        younger loads held on the placeholder are released."""
         dut = make_lsq_parent()
         # The barrier placeholder at the aq load's dispatch position
         # (dispatch allocates it; here driven via the parent ifc).
@@ -2165,20 +2213,18 @@ class TestNonSpeculativeHandling:
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()
-        assert (
-            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
-            == ph_idx
-        )
+        assert load_sq_hold(dut, lq_idx)
         # The aq load executes → disable event.
         dut.execute_load(aq_lq_idx, vaddr=0x1000, tid=0)
-        dut.sim_tick()  # disable fires + clear_youngest buffered
-        dut.sim_tick()  # pointer reset committed to state_lq
+        dut.sim_tick()  # disable fires (barrier=False staged/committed)
+        dut.sim_tick()  # SQ change-detect sees it -> push fired
+        dut.sim_tick()  # release committed to the LQ (derived hold latency)
         assert (
             dut.sq_store.state_sq[ph_idx]["barrier"] is False
         ), "aq execute must disable the placeholder"
-        assert (
-            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"] == -1
-        ), "younger load must be released at the aq's execute-disable"
+        assert not load_sq_hold(dut, lq_idx), (
+            "younger load must be released at the aq's execute-disable"
+        )
 
     def test_placeholder_commit_drains_storesToWB_accounting(self):
         """ADR 0041: the placeholder's commit path preserves the fence.i /
@@ -2216,10 +2262,7 @@ class TestNonSpeculativeHandling:
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()
-        assert (
-            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
-            == ph_idx
-        )
+        assert load_sq_hold(dut, lq_idx)
         # Squash at boundary 5: entries with seqnum > 5 die (placeholder
         # seqnum=5 survives; the younger load dies — matching the ROB walk).
         dut.ic_squash(squashed_num=5, tid=0)
@@ -2430,6 +2473,13 @@ class TestViolationAckParent:
         dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB response
         dut.sim_tick()  # set phys_addr on LQ entry
         # Trigger a memory-ordering violation (OLDER store seqnum=1 overlaps load's PA).
+        # Design B: load younger than the injected store (snap 1 > alloc 0)
+        dut.lq_core.state_lq[0]["sq_snap"] = 1
+        # Design B load-side selector: the synthetic older store has no real
+        # SQ entry, so the watermark stays -1 and the materialised
+        # `older_stores_scanned` bit would be True (scan skips the candidate).
+        # Clear it to express the fabricated store's un-scanned presence.
+        fabricate_unscanned_older_store(dut, 0)
         dut.lq_core.violation_check(
             store_pa=0x1000,
             store_size=4,
@@ -2437,6 +2487,7 @@ class TestViolationAckParent:
             store_seqnum=1,
             store_pc=0x3000,
             tid=0,
+            store_sq_alloc=0,
         )
         dut.sim_tick()  # @update_once processes, stages commit
         dut.sim_tick()  # @update_ff commits sticky violation state
@@ -2526,11 +2577,17 @@ class TestAmoLqSqPair:
         )
         # AMO LQ first (sq_head=0), then a normal store with a different
         # seqnum (5 < 10 = "older" in program order, dispatched after the load).
+        # Design C: the inserts are called load-first but the intended program
+        # order is store-older, so pass EXPLICIT within-bundle slots:
+        # store slot 0 (older) < load slot 1 (younger) — matching the seqnum
+        # verdict the test asserts (the conftest's call-order fallback would
+        # mislabel them).
         lq_idx = dut.insert_load(
-            seqnum=10, tid=0, pc=0x200, is_atomic=True, mem_size=4
+            seqnum=10, tid=0, pc=0x200, is_atomic=True, mem_size=4,
+            dispatch_slot=1,
         )
         sq_idx = dut.insert_store(
-            seqnum=5, tid=0, pc=0x100, mem_size=4
+            seqnum=5, tid=0, pc=0x100, mem_size=4, dispatch_slot=0,
         )  # NOT is_atomic
         dut.sim_tick()  # D1: dispatch tick — entries valid before execute
         dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
@@ -2565,11 +2622,14 @@ class TestAmoLqSqPair:
         dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
         dut.lq_core.dcache_load_pa_req.method = lambda *a, **k: None
         # Normal load first (sq_head=0), then AMO store (different seqnum).
+        # Design C: intended program order is store-older (seq 5 < 10), so
+        # pass explicit slots — store slot 0 < load slot 1.
         lq_idx = dut.insert_load(
-            seqnum=10, tid=0, pc=0x200, mem_size=4
+            seqnum=10, tid=0, pc=0x200, mem_size=4, dispatch_slot=1,
         )  # NOT is_atomic
         sq_idx = dut.insert_store(
-            seqnum=5, tid=0, pc=0x100, is_atomic=True, mem_size=4
+            seqnum=5, tid=0, pc=0x100, is_atomic=True, mem_size=4,
+            dispatch_slot=0,
         )
         dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
@@ -2886,18 +2946,15 @@ class TestPerPortExecuteArrays:
             f"active barrier, got {len(translate_calls)} calls"
         )
         # The load is nonetheless HELD on the active placeholder.
-        assert (
-            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
-            == ph_idx
-        )
+        assert load_sq_hold(dut, lq_idx)
         # Placeholder commits → disable → hold released.
         dut.commit_stores(tid=0, youngest_seqnum=5)
         dut.sim_tick()  # commit_stores applied
         dut.sim_tick()  # skip-writeback disable (+1 fence-pop)
-        dut.sim_tick()  # pointer reset committed
-        assert (
-            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"] == -1
-        ), "hold must release at the placeholder's commit-disable"
+        dut.sim_tick()  # release committed
+        assert not load_sq_hold(dut, lq_idx), (
+            "hold must release at the placeholder's commit-disable"
+        )
 
     def test_existing_single_load_still_works(self):
         """Regression: a single execute_load (backward-compat) still issues a
@@ -3735,7 +3792,15 @@ class TestEndToEndIntegration:
         dut.lsq_execute_resp.method = lambda *a: None
         dut.violation_signal.method = lambda *a: None
 
-        # Younger load (seqnum=2) executes before older store (seqnum=1) PA known
+        # Older store (seqnum=1) is dispatched FIRST (program order): the
+        # load's dispatch-time SQ allocation snapshot is then ABOVE the
+        # store's allocation index, which is what the Design B age key needs
+        # to classify the load as younger.
+        sq_v = dut.insert_store(seqnum=1, tid=0, pc=STORE_PC, mem_size=4)
+        dut.sim_tick()
+        dut.sim_tick()
+
+        # Younger load (seqnum=2) executes before the older store's PA is known
         lq_v = dut.insert_load(seqnum=2, tid=0, pc=LOAD_PC, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()
@@ -3746,9 +3811,7 @@ class TestEndToEndIntegration:
         dut.sim_tick()
         dut.sim_tick()
 
-        sq_v = dut.insert_store(seqnum=1, tid=0, pc=STORE_PC, mem_size=4)
-        dut.sim_tick()
-        dut.sim_tick()
+        # The older store translates → violation_check → violation → SSIT
         dut.execute_store_addr(sq_v, vaddr=PA, tid=0)
         dut.execute_store_data(sq_v, data=0xDEAD, tid=0)
         dut.sim_tick()
@@ -4048,10 +4111,9 @@ class TestEndToEndIntegration:
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
         dut.sim_tick()  # load inserted
         dut.sim_tick()  # insert committed
-        assert (
-            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
-            == ph_idx
-        ), "younger load must be held on the active placeholder"
+        assert load_sq_hold(dut, lq_idx), (
+            "younger load must be held on the active placeholder"
+        )
         # The load executes fully while the placeholder is active.
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()  # DTLB req fires (execute NOT gated)
@@ -4067,7 +4129,7 @@ class TestEndToEndIntegration:
             dut.lq_core.state_lq[lq_idx]["completed"] is True
         ), "Load completes normally under the active barrier"
         # Commit boundary covers the load but NOT the placeholder:
-        # commit_loads cannot pop the held load (youngest pointer set).
+        # commit_loads cannot pop the held load (derived hold true).
         dut.commit_loads(tid=0, youngest_seqnum=10)
         dut.sim_tick()
         assert (
@@ -4077,11 +4139,11 @@ class TestEndToEndIntegration:
         dut.commit_stores(tid=0, youngest_seqnum=FENCE_SEQ)
         dut.sim_tick()  # commit_stores applied: canWB=True
         dut.sim_tick()  # skip-writeback: committed + disable (+1 fence-pop)
-        dut.sim_tick()  # fence-pop frees the placeholder; pointer released
+        dut.sim_tick()  # fence-pop frees the placeholder; hold released
         assert dut.sq_store.state_sq[ph_idx]["valid"] is False
-        assert (
-            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"] == -1
-        ), "disable event must release the held load"
+        assert not load_sq_hold(dut, lq_idx), (
+            "disable event must release the held load"
+        )
         # Now the load pops at the next commit_loads.
         dut.commit_loads(tid=0, youngest_seqnum=10)
         dut.sim_tick()
@@ -4176,6 +4238,13 @@ class TestEndToEndIntegration:
         dut.dcache_store_pa_req.method = lambda *a, **k: None
 
         PA = 0x2000
+        # Older store (seqnum=1) is dispatched FIRST (program order): the
+        # load's dispatch-time SQ allocation snapshot is then ABOVE the
+        # store's allocation index (Design B age key).
+        sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x200, mem_size=4)
+        dut.sim_tick()
+        dut.sim_tick()  # insert commits
+
         # Younger load (seqnum=2): dispatch + execute + DTLB → LQ with PA
         lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x100, mem_size=4)
         dut.sim_tick()
@@ -4186,10 +4255,7 @@ class TestEndToEndIntegration:
         dut.sim_tick()  # parent up_process: translate→pending set_phys_addr on LQ
         dut.sim_tick()  # LQ up_process: set_phys_addr → eff_addr_valid=True, fsm='translated'
 
-        # Older store (seqnum=1): dispatch + execute + DTLB
-        sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x200, mem_size=4)
-        dut.sim_tick()
-        dut.sim_tick()  # insert commits
+        # Older store: execute + DTLB
         dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()  # process execute → DTLB req
@@ -4477,7 +4543,14 @@ class TestEndToEndIntegration:
         PA_L = 0x2000
         PA_S = 0x2001
 
-        # Younger load (seqnum=2) executes first; older store (seqnum=1) triggers violation
+        # Older store (seqnum=1) is dispatched FIRST (program order) so the
+        # load's snapshot is above the store's allocation index (Design B
+        # age key); it triggers the violation once translated.
+        sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x200, mem_size=4)
+        dut.sim_tick()
+        dut.sim_tick()
+
+        # Younger load (seqnum=2) executes BEFORE the store's PA is known
         lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x100, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()
@@ -4488,9 +4561,6 @@ class TestEndToEndIntegration:
         dut.sim_tick()
         dut.sim_tick()
 
-        sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x200, mem_size=4)
-        dut.sim_tick()
-        dut.sim_tick()
         dut.execute_store_addr(sq_idx, vaddr=PA_S, tid=0)
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
@@ -4939,6 +5009,12 @@ class TestEndToEndIntegration:
 
         PA = 0x1000
 
+        # Older store (seqnum=1) is dispatched FIRST (program order) so the
+        # load's dispatch snapshot is above the store's allocation index
+        # (Design B age key).  It is translated later, WITHOUT an execute.
+        sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x200, mem_size=4)
+        dut.sim_tick()  # insert processed → fsm="idle"
+
         # Younger load (seqnum=2): in-flight (eff_addr_valid=True, completed=False)
         lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x100, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0, inst_list_idx=0)
@@ -4949,10 +5025,8 @@ class TestEndToEndIntegration:
         assert dut.lq_core.state_lq[lq_idx]["eff_addr_valid"] is True
         assert dut.lq_core.state_lq[lq_idx]["completed"] is False
 
-        # Older store (seqnum=1) at overlapping PA — translate BEFORE STA so
-        # violation_check fires from up_once_store_translated (PA known before execute).
-        sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x200, mem_size=4)
-        dut.sim_tick()  # insert processed → fsm="idle"
+        # Store translation BEFORE its STA so violation_check fires from
+        # up_once_store_translated (PA known before execute).
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
         dut.translate_result(sq_tag, PA, 0, False, 0)
         dut.sim_tick()  # set_phys_addr → fsm="translated", eff_addr_valid=True
@@ -5136,10 +5210,9 @@ class TestEndToEndIntegration:
         )
         dut.sim_tick()
         dut.sim_tick()
-        assert (
-            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
-            == ph_idx
-        ), "younger load held on the active placeholder"
+        assert load_sq_hold(dut, lq_idx), (
+            "younger load held on the active placeholder"
+        )
 
         # The placeholder commits like any SQ entry: commit_stores sets
         # canWB, the skip-writeback path commits it + fires the disable,
@@ -5151,9 +5224,9 @@ class TestEndToEndIntegration:
         assert dut.sq_store.state_sq[ph_idx]["valid"] is False, (
             "placeholder pops like any SQ entry after its commit"
         )
-        assert (
-            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"] == -1
-        ), "younger load released at the placeholder's commit-disable"
+        assert not load_sq_hold(dut, lq_idx), (
+            "younger load released at the placeholder's commit-disable"
+        )
         # No D-Cache write may ever fire for the placeholder.
         # (dcache_store_pa_req mock captures nothing for it; the skip path
         # advances without a request — verified by the store-free SQ.)
@@ -5841,10 +5914,14 @@ class TestEndToEndIntegration:
             PA = 0x1000
             SIZE = 4
             # Insert LQ FIRST (sq_head=0 so SQ is in forward scan range)
-            lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x4000, mem_size=SIZE)
+            lq_idx = dut.insert_load(
+                seqnum=2, tid=0, pc=0x4000, mem_size=SIZE,
+                dispatch_slot=1,  # Design C: load younger (slot 1 > store 0)
+            )
             # Insert SQ (at index 0, dispatched after load)
             sq_idx = dut.insert_store(
-                seqnum=1, tid=0, pc=0x8000, mem_size=SIZE
+                seqnum=1, tid=0, pc=0x8000, mem_size=SIZE,
+                dispatch_slot=0,  # Design C: store older (slot 0 < load 1)
             )
             dut.sim_tick()
             dut.sim_tick()
@@ -5899,9 +5976,13 @@ class TestEndToEndIntegration:
             SIZE = 4
             DATA = 0xBEEF
             # Insert LQ FIRST (sq_head=0 so SQ is in forward scan range)
-            lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x4000, mem_size=SIZE)
+            lq_idx = dut.insert_load(
+                seqnum=2, tid=0, pc=0x4000, mem_size=SIZE,
+                dispatch_slot=1,  # Design C: load younger (slot 1 > store 0)
+            )
             sq_idx = dut.insert_store(
-                seqnum=1, tid=0, pc=0x8000, mem_size=SIZE
+                seqnum=1, tid=0, pc=0x8000, mem_size=SIZE,
+                dispatch_slot=0,  # Design C: store older (slot 0 < load 1)
             )
             dut.sim_tick()
             dut.sim_tick()
@@ -5961,10 +6042,14 @@ class TestEndToEndIntegration:
             PA = 0x2000
             SIZE = 4
             # Insert LQ FIRST (sq_head=0 so SQ is in forward scan range)
-            lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x4000, mem_size=SIZE)
+            lq_idx = dut.insert_load(
+                seqnum=2, tid=0, pc=0x4000, mem_size=SIZE,
+                dispatch_slot=1,  # Design C: load younger (slot 1 > store 0)
+            )
             # Insert SQ (at index 0, dispatched after load)
             sq_idx = dut.insert_store(
-                seqnum=1, tid=0, pc=0x8000, mem_size=SIZE
+                seqnum=1, tid=0, pc=0x8000, mem_size=SIZE,
+                dispatch_slot=0,  # Design C: store older (slot 0 < load 1)
             )
             dut.sim_tick()
             dut.sim_tick()
@@ -6077,15 +6162,15 @@ class TestADR0041BarrierPlaceholder:
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()
-        assert (
-            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
-            == ph_idx
-        ), "active placeholder holds younger loads regardless of address"
+        assert load_sq_hold(dut, lq_idx), (
+            "active placeholder holds younger loads regardless of address"
+        )
 
     def test_disabled_placeholder_not_counted_by_dispatch_walk(self):
         """ADR 0041: a DISABLED placeholder (barrier=False, awaiting pop)
-        is transparent to the dispatch-time walk — no hold, and it does not
-        mask an older un-translated store (the walk keeps scanning)."""
+        is transparent to the un-scanned scan (Design B §14, was the
+        dispatch-time walk) — no hold from it, and it does not mask an older
+        un-translated store (the scan keeps going)."""
         dut = make_lsq_parent()
         # An older REAL store, still un-translated.
         st_idx = dut.insert_store(seqnum=3, tid=0, pc=0x2000, mem_size=4)
@@ -6106,20 +6191,20 @@ class TestADR0041BarrierPlaceholder:
         dut.sim_tick()
         dut.sim_tick()
         assert (
-            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
-            == st_idx
+            dut.lq_core.state_sq_oldest_unscanned[0]
+            == dut.sq_store.state_sq[st_idx]["sq_alloc"]
         ), "disabled placeholder is transparent; the older real store holds"
+        assert load_sq_hold(dut, lq_idx)
 
     def test_no_barrier_entries_no_hold(self):
-        """No older un-translated entries -> the younger load's hold pointer
-        is INVALID (-1)."""
+        """No older un-translated entries -> the derived hold is False
+        (sq_oldest_unscanned = -1)."""
         dut = make_lsq_parent()
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()
-        assert (
-            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"] == -1
-        )
+        assert dut.lq_core.state_sq_oldest_unscanned[0] == -1
+        assert not load_sq_hold(dut, lq_idx)
 
     def test_placeholder_commit_marks_completed_and_clears_barrier(self):
         """The FENCE placeholder's commit path (commit_stores → canWB →
@@ -6156,17 +6241,13 @@ class TestADR0041BarrierPlaceholder:
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()
-        assert (
-            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"]
-            == ph_idx
-        )  # held
+        assert load_sq_hold(dut, lq_idx)  # held
         dut.sq_store.disable_barrier(ph_idx)
         dut.sim_tick()  # request buffered + applied
-        dut.sim_tick()  # pointer reset committed to state_lq
+        dut.sim_tick()  # SQ change-detect sees barrier=False -> push fired
+        dut.sim_tick()  # release committed to the LQ (derived hold latency)
         assert dut.sq_store.state_sq[ph_idx]["barrier"] is False
-        assert (
-            dut.lq_core.state_lq[lq_idx]["youngest_older_store_sq_idx"] == -1
-        )  # unblocked
+        assert not load_sq_hold(dut, lq_idx)  # unblocked
 
     def test_no_fence_complete_chain_anywhere(self):
         """ADR 0041 removes the fence_complete chain: no callee on either

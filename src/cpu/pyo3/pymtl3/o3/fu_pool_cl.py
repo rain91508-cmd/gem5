@@ -723,6 +723,7 @@ class FUPoolCL(Component):
                     # P1: carry the ROB slot identity on the completion.
                     bundle.rob_idx = req.rob_idx
                     bundle.alloc_no = req.alloc_no
+                    bundle.sre_id = getattr(req, "sre_id", -1)
                     bundle.tid = getattr(req.inst, "tid", 0) if req.inst else 0
                     bundle.squashed = True
                     bundle.inst_list_idx = req.inst_list_idx
@@ -1168,6 +1169,7 @@ class FUPoolCL(Component):
                     # P1: carry the ROB slot identity on the completion.
                     bundle.rob_idx = req.rob_idx
                     bundle.alloc_no = req.alloc_no
+                    bundle.sre_id = getattr(req, "sre_id", -1)
                     bundle.tid = getattr(req.inst, "tid", 0)
                     bundle.squashed = False
                     bundle.inst_list_idx = req.inst_list_idx
@@ -1406,6 +1408,7 @@ class FUPoolCL(Component):
                     # P1: carry the ROB slot identity on the completion.
                     bundle.rob_idx = req.rob_idx
                     bundle.alloc_no = req.alloc_no
+                    bundle.sre_id = getattr(req, "sre_id", -1)
                     bundle.tid = getattr(req.inst, "tid", 0) if req.inst else 0
                     bundle.squashed = False
                     bundle.dest_count = req.dest_count

@@ -110,6 +110,39 @@ def make_lsq_parent(**kwargs):
     return dut
 
 
+def fabricate_unscanned_older_store(dut, idx):
+    """White-box fixture precondition for a SYNTHETIC store->load violation.
+
+    These tests call ``violation_check`` directly with a fabricated older store
+    that has no real SQ entry.  With no real store the SQ watermark
+    ``state_sq_oldest_unscanned`` stays -1, so up_process materialises the
+    load's load-side ``older_stores_scanned`` bit as True and the scan would
+    (correctly) skip the candidate.  Clearing the bit expresses the fabricated
+    store's un-scanned presence exactly as the real SQ state would, so the
+    age-key path under test is actually exercised.
+    """
+    dut.lq_core.state_lq[idx]["older_stores_scanned"] = False
+
+
+def load_sq_hold(dut, lq_idx, tid=0):
+    """Design B (2026-09-26, plan §14): the DERIVED commit hold for an LQ entry.
+
+    Replaces the retired per-entry `youngest_older_store_sq_idx` pointer.  A
+    load may not pop from the LQ head while the SQ's per-thread
+    `sq_oldest_unscanned` (the allocation index of the OLDEST live store whose
+    translate-time violation scan has not run yet; -1 = none) is older than
+    the load's own dispatch-time SQ allocation snapshot (`sq_snap`).
+
+    This computes the same predicate the LQ's materialised
+    `older_stores_scanned` bit encodes (its complement), freshly from the
+    committed watermark — i.e. it is the bit's oracle, immune to the bit's
+    one-cycle materialisation lag.
+    """
+    le = dut.lq_core.state_lq[lq_idx]
+    oldest = dut.lq_core.state_sq_oldest_unscanned[tid]
+    return oldest >= 0 and oldest < le.get("sq_snap", 0)
+
+
 def _p7_identity_positions(dut):
     """P7 fixture convention: allocation position ≡ seqnum.
 
@@ -143,5 +176,26 @@ def _p7_identity_positions(dut):
     _wrap(dut.commit_stores, "retire_pos", "youngest_seqnum")
     _wrap(dut.commit_loads, "retire_pos", "youngest_seqnum")
     _wrap(dut.ic_squash, "boundary_pos", "squashed_num")
+
+    # Design C fixture convention: the CALL ORDER of insert_store /
+    # insert_load within a test is the within-bundle dispatch order, so the
+    # slot supplied is a per-DUT monotone counter.  It is deliberately
+    # INDEPENDENT of seqnum, so the seqnum shadow checker remains a real
+    # cross-check.  A test can still pass dispatch_slot= explicitly.
+    _slot = [0]
+
+    def _wrap_slot(port):
+        orig = port.method
+
+        def wrapper(*args, **kwargs):
+            if kwargs.get("dispatch_slot", -1) < 0:
+                kwargs["dispatch_slot"] = _slot[0]
+            _slot[0] += 1
+            return orig(*args, **kwargs)
+
+        port.method = wrapper
+
+    _wrap_slot(dut.insert_load)
+    _wrap_slot(dut.insert_store)
     return dut
 

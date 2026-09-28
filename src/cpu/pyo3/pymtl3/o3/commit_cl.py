@@ -257,6 +257,11 @@ class CommitCL(Component):
         # ANALYZER-DIAG (env-gated, LRSC_DEBUG): commit-stall detector state.
         # fv-strict P6/R_VAR: the real write context is @update_once, so the
         # counters carry the _next_ prefix (R17 resets added in up_commit_ff).
+        # SRE-cancel prototype counters.
+        s._probe_b_checks = 0
+        s._probe_b_sn_rej = 0
+        s._probe_b_sre_rej = 0
+        s._probe_b_disagree = 0
         s._next_diag_cycle = 0
         s._next_diag_last_cmt = -1
         s._next_diag_stall = 0
@@ -558,11 +563,15 @@ class CommitCL(Component):
         # These fire from up_commit at the appropriate commit-stage transitions
         # and are wired (via O3Control aliases) to IEW's matching CalleeIfcCL
         # inputs.
-        # commit_stores(tid, youngest_seqnum): fire after every normal commit
-        # to pop SQ entries with seqnum <= youngest_seqnum.
+        # commit_stores(tid, youngest_seqnum, retire_pos): fire after every
+        # normal commit to pop SQ entries up to the retiring head's allocation
+        # position (P7, ADR 0010; pre-P7: seqnum <= youngest_seqnum).
+        # SRE-cancel: combinational read of the ROB's SRE shadow
+        # (the same callee the IQ parent uses).
+        s.rob_sre_query = CallerIfcCL()
         s.commit_stores = CallerIfcCL(Type=None)
-        # commit_loads(tid, youngest_seqnum): fire after every normal commit
-        # to pop LQ entries with seqnum <= youngest_seqnum.
+        # commit_loads(tid, youngest_seqnum, retire_pos): fire after every
+        # normal commit to pop LQ entries up to that position (P7).
         s.commit_loads = CallerIfcCL(Type=None)
         # nonSpecInstReady(seqnum): fire when a non-speculative instruction
         # reaches commit head (ADR 0006: replaces the prior scheduleNonSpec
@@ -1131,7 +1140,95 @@ class CommitCL(Component):
                             if rob_resp is not None
                             else 0
                         )
-                        if iew.ic_squash_seqnum[tid] <= rob_youngest:
+                        # ---- SRE cancel test (indexed by sre_id): FUNCTIONAL ----
+                        # This decides the guard for EVERY request,
+                        # unconditionally.  The seqnum boundary read below is
+                        # never consulted for the decision — it is only a
+                        # checker that must agree.
+                        _misp_rob = (
+                            iew.ic_mispredict_inst[0].ic_misp_rob_idx
+                            if iew.ic_mispredict_inst
+                            else iew.ic_squash_rob_idx[tid]
+                        )
+                        # The requesting instruction's SRE id: the mispredict
+                        # payload's on the branch path, the LSQ-threaded
+                        # ic_squash_sre_id on the memory-violation path.  There
+                        # is no seqnum fall-back: a missing id is a hard error
+                        # (sre_id 0 is a legal epoch, so -1 is the sentinel).
+                        _sre_id = (
+                            iew.ic_mispredict_inst[0].ic_misp_sre_id
+                            if iew.ic_mispredict_inst
+                            else iew.ic_squash_sre_id[tid]
+                        )
+                        if _sre_id < 0:
+                            raise RuntimeError(
+                                "Commit IEW-squash guard (commit_cl.py IEW "
+                                "squash block): request carries no sre_id "
+                                f"(mispredict_inst={len(iew.ic_mispredict_inst)}, "
+                                f"ic_squash_sre_id={iew.ic_squash_sre_id[tid]}) "
+                                "— the seqnum fall-back was removed by "
+                                "directive; every squash report must name an SRE"
+                            )
+                        # The requesting instruction's own (unoffset) position.
+                        _req_pos = _p7_boundary_pos(tid, _misp_rob, False)
+                        _sre_rej = False
+                        _row = None
+                        _sre_sh = s.rob_sre_query()
+                        if _sre_sh is not None:
+                            _row = _sre_sh[tid]
+                        if (
+                            _row is not None
+                            and _sre_id < len(_row["sres"])
+                        ):
+                            _r = _row["sres"][_sre_id]
+                            if (
+                                _r is not None
+                                and _r["state"] == 2
+                                and _req_pos > _r["boundary_pos"]
+                            ):
+                                _sre_rej = True
+                        # GUARD DECISION: the SRE cancel test, unconditional.
+                        _guard_reject = _sre_rej
+                        # ---- seqnum boundary: PURE CHECKER (always on) ----
+                        # The retired 48-bit compare is computed on every
+                        # request solely to CHECK the SRE verdict, and must
+                        # agree.  Counters are state (not env-dependent); only
+                        # the per-request trace print is env-gated.
+                        _sn_rej = iew.ic_squash_seqnum[tid] > rob_youngest
+                        s._probe_b_checks += 1
+                        if _sn_rej:
+                            s._probe_b_sn_rej += 1
+                        if _sre_rej:
+                            s._probe_b_sre_rej += 1
+                        if _sn_rej != _sre_rej:
+                            s._probe_b_disagree += 1
+                            raise RuntimeError(
+                                "Commit IEW-squash CHECKER MISMATCH: the SRE "
+                                "cancel test and the seqnum boundary test "
+                                "disagree "
+                                f"(sn={iew.ic_squash_seqnum[tid]} "
+                                f"youngest={rob_youngest} sre_id={_sre_id} "
+                                f"req_pos={_req_pos} "
+                                f"sre_rej={int(_sre_rej)} "
+                                f"sn_rej={int(_sn_rej)})"
+                            )
+                        if os.environ.get("SEQNUM_SRE_PROBE"):
+                            print(
+                                f"[SRE_CANCEL] sn={iew.ic_squash_seqnum[tid]}"
+                                f" youngest={rob_youngest}"
+                                f" misp={len(iew.ic_mispredict_inst)}"
+                                f" sre_id={_sre_id}"
+                                f" req_pos={_req_pos}"
+                                f" sn_rej={int(_sn_rej)}"
+                                f" sre_rej={int(_sre_rej)}"
+                                f" chk={s._probe_b_checks}"
+                                f" snr={s._probe_b_sn_rej}"
+                                f" srer={s._probe_b_sre_rej}"
+                                f" dis={s._probe_b_disagree}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        if not _guard_reject:
                             squashed_inst = iew.ic_squash_seqnum[tid]
                             if iew.ic_include_squash_inst[tid]:
                                 squashed_inst -= 1

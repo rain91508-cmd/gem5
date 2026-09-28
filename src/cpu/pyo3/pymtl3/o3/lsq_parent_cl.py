@@ -26,6 +26,8 @@ Features implemented (Round 7-10):
 
 import os
 import sys
+_C = {"checks": 0, "seq_older": 0, "slot_older": 0, "mismatch": 0}
+
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
@@ -141,10 +143,11 @@ class LSQParentCL(Component):
         # (SQ CallerIfcCL -> LQ CalleeIfcCL).  LQ un-stalls loads waiting
         # on a partial-forwarding store that has now completed (Spec §3.6).
         s.sq_store.store_complete_notify //= s.lq_core.store_complete_notify
-        # Revision 6b (USER-DIRECTED): SQStoreCL fires clear_youngest_pointer
-        # (sq_idx) when a store completes TRANSLATION; LQCoreCL resets the
-        # gated loads' youngest_older_store_sq_idx to INVALID.
-        s.sq_store.clear_youngest_pointer //= s.lq_core.clear_youngest_pointer
+        # Design B (2026-09-26, plan §14): SQStoreCL pushes (tid, alloc_idx)
+        # whenever its per-thread sq_oldest_unscanned changes; LQCoreCL uses
+        # it to derive the commit hold (replaces the retired Revision-6b
+        # clear_youngest_pointer CAM broadcast).
+        s.sq_store.oldest_unscanned_update //= s.lq_core.oldest_unscanned_update
         # C3: SQ broadcasts dependents bit vector to LQ when a store reaches
         # fsm='executed' (SQ CallerIfcCL -> LQ CalleeIfcCL).  LQ decrements
         # pending_producers on matching entries and un-stalls when 0
@@ -478,6 +481,11 @@ class LSQParentCL(Component):
         s.pending_insert_load_seqnum = 0
         s.pending_insert_load_rob_idx = 0  # P1
         s.pending_insert_load_alloc_no = 0  # P7
+        s.pending_insert_load_dispatch_slot = -1  # Design C
+        # SRE-cancel (B): the load's SRE id (from Dispatch).  Sentinel -1 so a
+        # load that never carries one is a hard error at Commit's guard rather
+        # than a silent key on epoch 0 (which is legal).
+        s.pending_insert_load_sre_id = -1
         s.pending_insert_load_tid = 0
         s.pending_insert_load_pc = 0
         s.pending_insert_load_strictly_ordered = False
@@ -513,11 +521,12 @@ class LSQParentCL(Component):
         s.pending_insert_load_producer_seq = (
             0  # seqnum tag (set in up_process)
         )
-        # Revision 6b (2026-08-29, USER-DIRECTED): youngest older store
-        # sq_idx for the load, computed at dispatch (up_process) from the SQ
-        # tail + count.  INVALID (-1) when no older store exists.  The load's
-        # LQ entry is retained until this store TRANSLATES.
-        s.pending_insert_load_youngest_older_store_sq_idx = -1
+        # Design B (2026-09-26): SQ allocation snapshot for the load, computed
+        # at dispatch (up_process) from SQStoreCL's monotone per-thread
+        # allocation counter.  This is the functional age key of the
+        # store->load violation scan (replaces the retired Revision-6b
+        # youngest_older_store_sq_idx).
+        s.pending_insert_load_sq_snap = 0
         # C3: Two-phase dependents setup (Spec §1.13, ADR 0024 D3).  In
         # Cycle N, up_process forwards insert to LQCoreCL, probes the
         # producer's liveness at sq[producer_sq_idx], and buffers the
@@ -541,6 +550,7 @@ class LSQParentCL(Component):
         s.pending_insert_store_seqnum = 0
         s.pending_insert_store_rob_idx = 0  # P1
         s.pending_insert_store_alloc_no = 0  # P7
+        s.pending_insert_store_dispatch_slot = -1  # Design C
         s.pending_insert_store_tid = 0
         s.pending_insert_store_pc = 0
         s.pending_insert_store_is_atomic = False
@@ -762,6 +772,13 @@ class LSQParentCL(Component):
                 force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
                 rob_idx=0,  # P1: ROB slot index (identity key for WB/ROB)
                 alloc_no=0,  # P7: alloc position (range-check key)
+                # Design C: within-bundle program-order slot
+                # (Dispatch's view_idx). -1 = not supplied (loud error
+                # if a same-cycle pair is ever evaluated with it).
+                dispatch_slot=-1,
+                # SRE-cancel (B): the load's SRE id (Dispatch threads it from
+                # the rename bundle; -1 = not supplied).
+                sre_id=-1,
             ):
                 lq_idx = tid * s.cfg_lq_per_thread + s.state_lq_alloc[tid]
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
@@ -800,6 +817,8 @@ class LSQParentCL(Component):
                 s.pending_insert_load_sq_idx = sq_idx  # rv64ua
                 s.pending_insert_load_rob_idx = rob_idx  # P1
                 s.pending_insert_load_alloc_no = alloc_no  # P7
+                s.pending_insert_load_dispatch_slot = dispatch_slot  # Design C
+                s.pending_insert_load_sre_id = sre_id  # SRE-cancel (B)
                 s.pending_insert_load_lq_idx = lq_idx
                 s.pending_insert_load_processed = False
                 return lq_idx
@@ -845,6 +864,10 @@ class LSQParentCL(Component):
                 force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
                 rob_idx=0,  # P1: ROB slot index (identity key for WB/ROB)
                 alloc_no=0,  # P7: alloc position (range-check key)
+                # Design C: within-bundle program-order slot
+                # (Dispatch's view_idx). -1 = not supplied (loud error
+                # if a same-cycle pair is ever evaluated with it).
+                dispatch_slot=-1,
             ):
                 sq_idx = tid * s.cfg_sq_per_thread + s.state_sq_alloc[tid]
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
@@ -889,6 +912,7 @@ class LSQParentCL(Component):
                 s.pending_insert_store_force_virt = force_virt  # Hypervisor
                 s.pending_insert_store_rob_idx = rob_idx  # P1
                 s.pending_insert_store_alloc_no = alloc_no  # P7
+                s.pending_insert_store_dispatch_slot = dispatch_slot  # Design C
                 s.pending_insert_store_sq_idx = sq_idx
                 s.pending_insert_store_processed = False
                 # rv64ua (D2): PLAIN atomics are SPECULATIVE — drop the blanket
@@ -921,8 +945,9 @@ class LSQParentCL(Component):
         # P1 R30: 1-level alias to SQStoreCL.commit_stores (checker-recognized
         # exposure form).  commit_stores is the entry point for the two-stage
         # commit-writeback pipeline:
-        #   Stage 1 (commit_stores): sets canWB=True for entries with
-        #     seqnum <= youngest_seqnum (Spec §3.6).
+        #   Stage 1 (commit_stores): sets canWB=True for entries up to the
+        #     retiring head's allocation position (P7; Spec §3.6 pre-P7
+        #     spelling: seqnum <= youngest_seqnum).
         #   Stage 2 (up_once_writeback_stores): autonomously sends canWB
         #     stores to D-Cache in strict SQ program order, serialized by
         #     storeInFlight under TSO (Spec §3.10).
@@ -1217,82 +1242,97 @@ class LSQParentCL(Component):
             if s.pending_insert_load and not s.pending_insert_load_processed:
                 tid = s.pending_insert_load_tid
                 sq_head = tid * s.cfg_sq_per_thread + s.state_sq_alloc[tid]
-                if (
+                # Same-cycle ordering decision (also used for the sq_snap
+                # adjustment below): a pending store for this thread is an
+                # OLDER store ONLY when it was dispatched earlier in the same
+                # batch.  A YOUNGER same-cycle store must be excluded — the
+                # load reads memory / older stores; the younger store is
+                # handled by violation detection when its PA is known.
+                # Including a younger store stalls the load on a store that
+                # depends on it (ld->addi->sd->ld cycle) → full-ROB deadlock.
+                # NOTE (flagged, out of Design B scope): this decision itself
+                # still uses the same-cycle seqnum compare (plan-set site C,
+                # Ruling C re-keys it on pending_insert_*_alloc_no).
+                # Design C: the within-bundle slot index decides the
+                # same-cycle age; the seqnum verdict is kept as a shadow
+                # checker (plan §13) that raises on mismatch.  The checker
+                # only evaluates when a real same-cycle pair exists, so the
+                # `checks` count is the non-vacuity number.
+                _c_pair = (
                     s.pending_insert_store
                     and s.pending_insert_store_tid == tid
                     and not s.pending_insert_store_processed
-                    # Age-guard (rvc freeze fix): include the pending store in
-                    # the load's forward scan ONLY when the store is OLDER than
-                    # the load (dispatched earlier in the same batch). A
-                    # YOUNGER same-cycle store must be excluded — the load
-                    # reads memory / older stores; the younger store is
-                    # handled by violation detection when its PA is known.
-                    # Including a younger store stalls the load on a store
-                    # that depends on it (ld->addi->sd->ld cycle) → full-ROB
-                    # deadlock.
-                    and s.pending_insert_store_seqnum
-                    < s.pending_insert_load_seqnum
-                ):
-                    sq_head += 1
-                # Revision 6b (USER-DIRECTED): record the SQ index of the
-                # YOUNGEST store before this load (the SQ tail at dispatch),
-                # or INVALID (-1) if no older store exists.  `sq_head` (after
-                # the same-cycle adjustment) is the next SQ slot to allocate —
-                # the youngest older store is sq_head-1.  The ALREADY-
-                # COMPLETED guard (vs the old writeback-keyed mechanism): do
-                # NOT point at a store that has already TRANSLATED
-                # (eff_addr_valid=True — its violation scan already ran, so
-                # the load need not be retained for it).  Only retain for
-                # stores still un-translated.  Walk the window (sq_head-1 down
-                # to store_head) and pick the youngest un-translated store; if
-                # all older stores are translated, INVALID.
-                _base_young = tid * s.cfg_sq_per_thread
-                _local_head = s.sq_store.state_store_head[tid]
-                _youngest_sq_idx = -1
-                # Same-cycle older pending store (sq_head was adjusted +1):
-                # not yet in state_sq, but it IS an older store and is by
-                # definition not yet translated — it is the youngest.
-                _same_cycle_older = (
-                    s.pending_insert_store
-                    and s.pending_insert_store_tid == tid
-                    and not s.pending_insert_store_processed
-                    and s.pending_insert_store_seqnum
+                )
+                _c_seq = _c_pair and (
+                    s.pending_insert_store_seqnum
                     < s.pending_insert_load_seqnum
                 )
-                if _same_cycle_older:
-                    _youngest_sq_idx = _base_young + (
-                        (sq_head - _base_young - 1) % s.cfg_sq_per_thread
-                    )
-                else:
-                    for _off in range(s.cfg_sq_per_thread):
-                        _li = (sq_head - _base_young - 1 - _off) % (
-                            s.cfg_sq_per_thread
+                _c_slot = False
+                if _c_pair:
+                    _c_ss = s.pending_insert_store_dispatch_slot
+                    _c_ls = s.pending_insert_load_dispatch_slot
+                    if _c_ss < 0 or _c_ls < 0:
+                        raise RuntimeError(
+                            "Design C: same-cycle load/store pair without a "
+                            f"dispatch_slot (store={_c_ss} load={_c_ls}) — a "
+                            "missing slot is a hard error (plan Ruling C)"
                         )
-                        if _li == (_local_head - 1) % s.cfg_sq_per_thread:
-                            break
-                        _se = s.sq_store.state_sq[_base_young + _li]
-                        if not _se.get("valid", False):
-                            continue
-                        # ADR 0041: a barrier PLACEHOLDER (is_fence_store)
-                        # is a real store-order entry for this walk ONLY
-                        # while ACTIVE (barrier=True) — it never translates,
-                        # so an active placeholder is counted as the load's
-                        # youngest-older-store (the unconditional ld→ld /
-                        # st→ld edge, positional, regardless of address).  A
-                        # DISABLED placeholder (barrier=False, awaiting its
-                        # pop) is transparent — skip it and keep scanning
-                        # (an older un-translated store may still need the
-                        # hold).
-                        if _se.get("is_fence_store", False) and not _se.get(
-                            "barrier", False
-                        ):
-                            continue
-                        if not _se.get("eff_addr_valid", False):
-                            _youngest_sq_idx = _base_young + _li
-                            break
-                s.pending_insert_load_youngest_older_store_sq_idx = (
-                    _youngest_sq_idx
-                )
+                    _c_slot = _c_ss < _c_ls
+                    _C["checks"] += 1
+                    if _c_seq:
+                        _C["seq_older"] += 1
+                    if _c_slot:
+                        _C["slot_older"] += 1
+                    # UNCONDITIONAL checker (not env-dependent): the dispatch
+                    # slot decides the same-cycle age, and the seqnum verdict
+                    # must agree.  Only the trace print below is env-gated.
+                    if _c_slot != _c_seq:
+                        _C["mismatch"] += 1
+                        raise RuntimeError(
+                            "Design C checker: dispatch_slot order disagrees "
+                            "with seqnum order ("
+                            f"slot {_c_ss}<{_c_ls} = {_c_slot}, seq "
+                            f"{s.pending_insert_store_seqnum}<"
+                            f"{s.pending_insert_load_seqnum} = {_c_seq})"
+                        )
+                    if os.environ.get("LSQ_SLOT_CHECK"):
+                        print(
+                            f"[DESC] store_slot={_c_ss}"
+                            f" load_slot={_c_ls}"
+                            f" slot_older={int(_c_slot)}"
+                            f" seq_older={int(_c_seq)}"
+                            f" checks={_C['checks']}"
+                            f" so={_C['seq_older']}"
+                            f" lo={_C['slot_older']}"
+                            f" mism={_C['mismatch']}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                _same_cycle_older = _c_pair and _c_slot
+                if _same_cycle_older:
+                    sq_head += 1
+                # Design B (2026-09-26, plan §13.1/§14): SQ ALLOCATION
+                # SNAPSHOT for this load = the SQ's MONOTONE per-thread
+                # allocation counter at the load's dispatch point — i.e. the
+                # index that the next store allocated after this point will
+                # receive.  This is the functional age key of the store->load
+                # violation scan ("this load is younger than the scanning
+                # store" ⟺ load.sq_snap > store.sq_alloc).
+                #
+                # The same-cycle older pending store has NOT been committed to
+                # the SQ counter yet (its insert commits in the SQ's up_clear
+                # after this cycle), so add 1 exactly as `sq_head` does above;
+                # that store's own sq_alloc is then snap-1, classifying it as
+                # older.  A same-cycle YOUNGER store gets sq_alloc == snap and
+                # is correctly classified as not-older.  This retires the
+                # Revision-6b youngest_older_store_sq_idx walk entirely: the
+                # commit hold is now DERIVED in the LQ pop gate from
+                # SQStoreCL's per-thread sq_oldest_unscanned (which applies
+                # the same ADR 0041 placeholder-transparency rule, there at
+                # the SQ side).
+                s.pending_insert_load_sq_snap = s.sq_store.state_sq_alloc_count[
+                    tid
+                ] + (1 if _same_cycle_older else 0)
                 # C2 + ADR 0024 D5 REVERSAL: snapshot the StoreSet predicted
                 # producer's liveness (valid && not translated) at dispatch —
                 # at dispatch the producer is guaranteed alive (LFST valid ⟺
@@ -1319,6 +1359,7 @@ class LSQParentCL(Component):
                     s.pending_insert_load_seqnum,
                     rob_idx=s.pending_insert_load_rob_idx,  # P1
                     alloc_no=s.pending_insert_load_alloc_no,  # P7
+                    sre_id=s.pending_insert_load_sre_id,  # SRE-cancel (B)
                     tid=tid,
                     pc=s.pending_insert_load_pc,
                     strictly_ordered=s.pending_insert_load_strictly_ordered,
@@ -1340,9 +1381,7 @@ class LSQParentCL(Component):
                     predicted_producer_sq_idx=producer_sq_idx,  # ADR 0024 D5
                     predicted_producer_seq=producer_seqnum,  # ADR 0024 D5
                     force_virt=s.pending_insert_load_force_virt,  # Hypervisor
-                    youngest_older_store_sq_idx=(
-                        s.pending_insert_load_youngest_older_store_sq_idx
-                    ),
+                    sq_snap=s.pending_insert_load_sq_snap,  # Design B
                 )
                 # C3: Buffer dependents setup for Cycle N+1 (two-phase
                 # pattern).  LQCoreCL's insert handler resets
@@ -1544,8 +1583,10 @@ class LSQParentCL(Component):
                     # placeholder's sq_idx (the AMO-pair handle; dispatch
                     # allocates the placeholder before the load).  At the aq
                     # load's execute the placeholder is DISABLED: the child
-                    # clears barrier + fires clear_youngest_pointer, releasing
-                    # younger loads held on it.  AMOs share the handle shape
+                    # clears its barrier bit, which makes it TRANSPARENT to the
+                    # SQ's derived sq_oldest_unscanned and thereby releases
+                    # younger loads held on it (Design B; was
+                    # clear_youngest_pointer).  AMOs share the handle shape
                     # (sq_idx = their own store-half anchor) and disable at
                     # their load-leg execute too; plain loads carry sq_idx=-1
                     # and never fire.  Idempotent on re-execution.
@@ -2258,6 +2299,8 @@ class LSQParentCL(Component):
                 s.pending_insert_load_seqnum = 0
                 s.pending_insert_load_rob_idx = 0  # R17 (P1: missing reset)
                 s.pending_insert_load_alloc_no = 0  # R17 (P7)
+                s.pending_insert_load_dispatch_slot = -1
+                s.pending_insert_load_sre_id = -1  # R17 (SRE-cancel B)
                 s.pending_insert_load_tid = 0
                 s.pending_insert_load_pc = 0
                 s.pending_insert_load_strictly_ordered = False
@@ -2281,8 +2324,8 @@ class LSQParentCL(Component):
                 # fields (siblings *_producer_seq / *_lq_idx reset above).
                 s.pending_insert_load_producer_sq_idx = 0
                 s.pending_insert_load_dependents_producer_sq_idx = 0
-                # Revision 6b: reset youngest older store pending.
-                s.pending_insert_load_youngest_older_store_sq_idx = -1
+                # Design B: reset the SQ allocation snapshot pending value.
+                s.pending_insert_load_sq_snap = 0
                 # C3: reset two-phase dependents setup pending state
                 s.pending_insert_load_dependents_setup = False
                 s.pending_insert_load_dependents_lq_idx = 0
@@ -2290,6 +2333,7 @@ class LSQParentCL(Component):
                 s.pending_insert_store_seqnum = 0
                 s.pending_insert_store_rob_idx = 0  # R17 (P1: missing reset)
                 s.pending_insert_store_alloc_no = 0  # R17 (P7)
+                s.pending_insert_store_dispatch_slot = -1
                 s.pending_insert_store_tid = 0
                 s.pending_insert_store_pc = 0
                 s.pending_insert_store_is_atomic = False

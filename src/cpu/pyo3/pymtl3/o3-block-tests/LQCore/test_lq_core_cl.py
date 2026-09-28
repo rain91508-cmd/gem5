@@ -11,6 +11,25 @@ from o3.interfaces.lsq_dcache_ifc import (
 )
 
 
+def _fabricate_unscanned_older_store(dut, idx=None):
+    """White-box fixture precondition for a SYNTHETIC store->load violation.
+
+    These tests call ``violation_check`` directly with a fabricated older store
+    that has no real SQ entry.  With no real store the SQ watermark
+    ``state_sq_oldest_unscanned`` stays -1, so up_process materialises each
+    valid load's load-side ``older_stores_scanned`` bit as True, and the scan
+    would (correctly) skip the candidate.  Clearing the bit expresses the
+    fabricated store's un-scanned presence exactly as the real SQ state would,
+    so the age-key path under test is actually exercised.
+    """
+    if idx is None:
+        for _e in dut.state_lq:
+            if _e.get("valid"):
+                _e["older_stores_scanned"] = False
+    else:
+        dut.state_lq[idx]["older_stores_scanned"] = False
+
+
 class TestReset:
     def test_after_reset_all_empty(self):
         dut = make_lq_core()
@@ -55,11 +74,14 @@ class TestViolationCheck:
     def test_violation_detected_on_overlap(self):
         """Store and load at same PA -> violation.
 
-        Per ADR-0034: a violation fires only for a load that is younger than
-        the store (load_seqnum > store_seqnum) AND already completed.
+        Design B (2026-09-26): a violation fires only for a load that is
+        YOUNGER than the store — the age key is now the SQ allocation
+        snapshot (load.sq_snap > store.sq_alloc; here 5 > 2), replacing the
+        retired `load.seqnum > store.seqnum` compare (which the same fixture
+        used to encode as the same 5 > 2).
         """
         dut = make_lq_core()
-        dut.insert(0, seqnum=5, size=4, sq_head=0)
+        dut.insert(0, seqnum=5, size=4, sq_head=0, sq_snap=5)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
@@ -68,8 +90,13 @@ class TestViolationCheck:
             LoadDCacheResp(idx=0, is_frag1=False, data=0xDEAD, fault=0)
         )
         dut.sim_tick()  # load reaches fsm="complete", completed=True
+        _fabricate_unscanned_older_store(dut, 0)
         dut.violation_check(
-            store_pa=0x1000, store_size=4, lq_head=0, store_seqnum=2
+            store_pa=0x1000,
+            store_size=4,
+            lq_head=0,
+            store_seqnum=2,
+            store_sq_alloc=2,
         )
         dut.sim_tick()
         assert dut.pending_violation_detected is True
@@ -78,13 +105,26 @@ class TestViolationCheck:
     def test_no_violation_on_different_addr(self):
         """Store and load at different PA -> no violation."""
         dut = make_lq_core()
-        dut.insert(0, seqnum=1, size=4, sq_head=0)
+        # Design B: keep the diagnostic seqnum consistent with the functional
+        # sq_snap key (the checker is unconditional, so the two must agree on
+        # the age verdict: both say "load younger").
+        dut.insert(0, seqnum=1, size=4, sq_head=0, sq_snap=1)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
         dut.sim_tick()
-        dut.violation_check(store_pa=0x5000, store_size=4, lq_head=0)
+        # Same fixture precondition: the synthetic older store must present as
+        # un-scanned so the age verdict is computed (and agrees) before the
+        # address-overlap check rejects it.
+        _fabricate_unscanned_older_store(dut, 0)
+        dut.violation_check(
+            store_pa=0x5000,
+            store_size=4,
+            lq_head=0,
+            store_seqnum=0,
+            store_sq_alloc=0,
+        )
         dut.sim_tick()
         assert dut.pending_violation_detected is False
 
@@ -117,7 +157,7 @@ class TestViolationPayload:
     def test_violation_sticky_until_ack(self):
         """Violation state stays asserted until violation_ack (Spec §3.7 ADR 0003)."""
         dut = make_lq_core()
-        dut.insert(0, seqnum=5, size=4, sq_head=0, pc=0x2000)
+        dut.insert(0, seqnum=5, size=4, sq_head=0, pc=0x2000, sq_snap=5)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
@@ -126,12 +166,14 @@ class TestViolationPayload:
             LoadDCacheResp(idx=0, is_frag1=False, data=0xDEAD, fault=0)
         )
         dut.sim_tick()  # younger load completed
+        _fabricate_unscanned_older_store(dut, 0)
         dut.violation_check(
             store_pa=0x1000,
             store_size=4,
             lq_head=0,
             store_seqnum=2,
             store_pc=0x3000,
+            store_sq_alloc=2,
         )
         dut.sim_tick()  # @update_once processes, stages commit
         dut.sim_tick()  # @update_ff commits sticky state
@@ -150,7 +192,7 @@ class TestViolationPayload:
     def test_violation_dropped_if_already_valid(self):
         """Second violation before ack is dropped (oldest-store-wins, Spec §3.7)."""
         dut = make_lq_core()
-        dut.insert(0, seqnum=5, size=4, sq_head=0, pc=0x2000)
+        dut.insert(0, seqnum=5, size=4, sq_head=0, pc=0x2000, sq_snap=5)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
@@ -159,25 +201,30 @@ class TestViolationPayload:
             LoadDCacheResp(idx=0, is_frag1=False, data=0xDEAD, fault=0)
         )
         dut.sim_tick()  # younger load completed
+        _fabricate_unscanned_older_store(dut, 0)
         dut.violation_check(
             store_pa=0x1000,
             store_size=4,
             lq_head=0,
             store_seqnum=2,
             store_pc=0x3000,
+            store_sq_alloc=2,
         )
         dut.sim_tick()
         dut.sim_tick()
         # First violation captured
         assert dut.state_violation_valid[0] is True
         assert dut.state_violator_store_seq[0] == 2
-        # Second violation dropped (already valid)
+        # Second violation dropped (already valid).  Its age key still says
+        # "younger" (5 > 2), so the drop is genuinely the sticky guard.
+        _fabricate_unscanned_older_store(dut, 0)
         dut.violation_check(
             store_pa=0x1000,
             store_size=4,
             lq_head=0,
             store_seqnum=5,
             store_pc=0x4000,
+            store_sq_alloc=2,
         )
         dut.sim_tick()
         dut.sim_tick()
@@ -226,7 +273,7 @@ class TestMultiThreadInsert:
         """Sticky violation state is per-thread (Spec §3.7, ADR 0003)."""
         dut = make_lq_core(cfg_lq_size=8, cfg_max_threads=2)
         # tid=0: insert + translate + complete younger load + violate
-        dut.insert(0, seqnum=5, size=4, sq_head=0, pc=0x2000, tid=0)
+        dut.insert(0, seqnum=5, size=4, sq_head=0, pc=0x2000, tid=0, sq_snap=5)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
@@ -235,6 +282,7 @@ class TestMultiThreadInsert:
             LoadDCacheResp(idx=0, is_frag1=False, data=0xDEAD, fault=0)
         )
         dut.sim_tick()  # younger load completed
+        _fabricate_unscanned_older_store(dut, 0)
         dut.violation_check(
             store_pa=0x1000,
             store_size=4,
@@ -242,6 +290,7 @@ class TestMultiThreadInsert:
             store_seqnum=2,
             store_pc=0x3000,
             tid=0,
+            store_sq_alloc=2,
         )
         dut.sim_tick()
         dut.sim_tick()
@@ -2079,3 +2128,128 @@ class TestDependentsUpdate:
         dut.dependents_update(sq_idx=7, dependents=bv)
         dut.sim_tick()
         assert dut.state_lq[0]["pending_producers"] == 0
+
+
+class TestDesignBComputeAgeKey:
+    """Design B (2026-09-26, plan-set seqnum-age-key-removal §13.1/§14)
+    directed tests for the RE-KEYED store->load violation scan.
+
+    The functional age key is now the LQ entry's SQ allocation snapshot
+    (`sq_snap`) compared against the scanning store's own monotone SQ
+    allocation index (`store_sq_alloc`):
+        load is YOUNGER than the store  <=>  sq_snap > store_sq_alloc
+    replacing the retired `load.seqnum > store.seqnum` compare.
+
+    These tests exercise the new key NON-VACUOUSLY — the ELF gate cannot
+    (§12 measured the address-overlap branch as cold in the local tests), so
+    this is the acceptance artifact for the key swap.
+    """
+
+    def _complete_load(self, dut, idx, seqnum, snap, pa=0x1000, pc=0x3000):
+        """Insert + translate + complete one LQ entry (the same 5-tick
+        sequence the other violation tests use)."""
+        dut.insert(
+            idx, seqnum=seqnum, size=4, sq_head=0, sq_snap=snap, pc=pc
+        )
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.set_phys_addr(idx=idx, phys_addr=pa)
+        dut.sim_tick()
+        dut.dcache_resp(
+            LoadDCacheResp(idx=idx, is_frag1=False, data=0xDEAD, fault=0)
+        )
+        dut.sim_tick()
+        assert dut.state_lq[idx]["completed"] is True
+
+    def test_oldest_younger_wins_and_older_load_excluded(self):
+        """Two loads at different snapshots vs one older store:
+        oldest-wins is now `min(sq_snap)`, and a load whose snapshot is BELOW
+        the store's allocation index is not a candidate at all.
+
+        Ring order is deliberately adversarial: idx0 snap=5, idx1 snap=3,
+        idx2 snap=1.  With a store at allocation index 2, idx0 and idx1 are
+        younger (5>2, 3>2) and idx2 is older (1<2, excluded).  Oldest-wins
+        must pick idx1 (snap=3, seqnum=30) — NOT the ring-order first match
+        (idx0, snap=5).
+
+        The diagnostic seqnums are ordered consistently with the snapshots
+        (50,30,10 vs store 20) so the unconditional seqnum shadow checker
+        agrees (the new key, not the seqnum, selects the winner)."""
+        dut = make_lq_core()
+        self._complete_load(dut, 0, seqnum=50, snap=5, pc=0x3000)
+        self._complete_load(dut, 1, seqnum=30, snap=3, pc=0x3100)
+        self._complete_load(dut, 2, seqnum=10, snap=1, pc=0x3200)
+
+        _fabricate_unscanned_older_store(dut)
+        dut.violation_check(
+            store_pa=0x1000,
+            store_size=4,
+            lq_head=0,
+            store_seqnum=20,
+            store_pc=0x4000,
+            tid=0,
+            store_sq_alloc=2,
+        )
+        dut.sim_tick()
+        assert dut.pending_violation_detected is True
+        assert dut.pending_violation_seqnum == 30, (
+            "oldest-wins over sq_snap must select the snap=3 load "
+            f"(got seqnum {dut.pending_violation_seqnum})"
+        )
+
+    def test_all_loads_older_than_store_no_violation(self):
+        """Negative control for the age key: every overlapping load's
+        snapshot is at or below the store's allocation index -> no violator
+        (the retired seqnum test used `>` as well: an AMO's own paired LQ
+        entry has an EQUAL snapshot and must be excluded).
+
+        Diagnostic seqnums (21, 1 vs store 21) mirror the snapshots so the
+        unconditional seqnum checker agrees."""
+        dut = make_lq_core()
+        self._complete_load(dut, 0, seqnum=21, snap=2, pc=0x3000)
+        self._complete_load(dut, 1, seqnum=1, snap=0, pc=0x3100)
+        _fabricate_unscanned_older_store(dut)
+        dut.violation_check(
+            store_pa=0x1000,
+            store_size=4,
+            lq_head=0,
+            store_seqnum=21,
+            store_pc=0x4000,
+            tid=0,
+            store_sq_alloc=2,
+        )
+        dut.sim_tick()
+        assert dut.pending_violation_detected is False
+
+    def test_committed_store_rescan_distance_beyond_sqsize(self):
+        """§12 open corner — the TLBI re-scan of a COMMITTED store.
+
+        A stale re-translation re-runs the scan with store_canwb=True at an
+        allocation distance beyond SQSize (here d = 100-40 = 60 > SQSize=32),
+        where the packed 6-bit HW key's half-range rule would no longer be
+        exact.  The model keeps a plain monotone key, so the scan stays exact
+        and must still find the younger overlapping load AND still exclude the
+        older-snapshot one.  (The distance bound assert is deliberately not
+        applied on this path — see the gate in lq_core_cl.py.)
+
+        Diagnostic seqnums (100, 1 vs store 40) mirror the snapshots so the
+        unconditional seqnum checker agrees."""
+        dut = make_lq_core()
+        self._complete_load(dut, 0, seqnum=100, snap=100, pc=0x3000)
+        self._complete_load(dut, 1, seqnum=1, snap=1, pc=0x3100)
+        _fabricate_unscanned_older_store(dut)
+        dut.violation_check(
+            store_pa=0x1000,
+            store_size=4,
+            lq_head=0,
+            store_seqnum=40,
+            store_pc=0x4000,
+            tid=0,
+            store_sq_alloc=40,
+            store_canwb=True,
+        )
+        dut.sim_tick()
+        assert dut.pending_violation_detected is True
+        assert dut.pending_violation_seqnum == 100, (
+            "the far-younger load must still win the re-scan"
+        )

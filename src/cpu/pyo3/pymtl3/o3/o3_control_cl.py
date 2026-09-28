@@ -223,6 +223,9 @@ class O3ControlCL(Component):
         # so no constraint cycle (Trap #14/#16/#17 avoidance). Wired at
         # O3CoreCL level: s.iew.rob_sre_query //= s.control.rob_sre_query.
         s.rob_sre_query = s.rob.rob_sre_query
+        # SRE-cancel prototype: Commit reads the same shadow (sibling
+        # wiring inside the control block, not multi-level //=).
+        s.commit.rob_sre_query //= s.rob.rob_sre_query
 
         # rename_to_iew: pass-through from Rename's CallerIfcCL to an
         # externally-wired CallerIfcCL. Rename fires its CallerIfcCL →

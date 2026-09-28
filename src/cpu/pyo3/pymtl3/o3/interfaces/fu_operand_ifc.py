@@ -83,6 +83,8 @@ class FUOperandReq:
     # P7: the instruction's alloc position (mirrors rob_idx threading) —
     # ReadOperand buffers and FU in-flight squash checks compare positions.
     alloc_no: int = 0
+    # SRE-cancel: the instruction's SRE id (mirrors alloc_no threading).
+    sre_id: int = -1
     # ADR 0025 - WBInfo sub-bundle populated by ReadOperand at dispatch time.
     # Forwarded through FUPool to WriteBack on the completion bundle.
     wbinfo: "WBInfo" = None  # set by ReadOperand at dispatch (lazy import below)
@@ -110,5 +112,44 @@ class FUOperandReq:
             "sq_idx": int(self.sq_idx),
             "rob_idx": int(self.rob_idx),
             "alloc_no": int(self.alloc_no),
+            "sre_id": int(self.sre_id),
             "wbinfo": self.wbinfo.to_dict() if self.wbinfo is not None else {},
         }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "FUOperandReq":
+        # D1 audit: to_dict had no inverse at all, so this request could not
+        # be round-tripped (unlike every sibling interface).  ``inst`` is a
+        # Python object reference and is intentionally not serialized;
+        # round-trip it as None.  uop_type is restored by name (ADR 0030).
+        from .fu_complete_ifc import WBInfo
+        from .iq_issue_ifc import MemUopType
+
+        _uop = d.get("uop_type", None)
+        if isinstance(_uop, str):
+            if _uop.startswith("MemUopType."):
+                _uop = _uop.split(".", 1)[1]
+            try:
+                _uop = MemUopType[_uop]
+            except KeyError:
+                _uop = None
+        return cls(
+            valid=d.get("valid", False),
+            inst=None,
+            operands_data=[
+                int(x) for x in d.get("operands_data", [0] * 4)
+            ],
+            op_class=d.get("op_class", "No_OpClass"),
+            seqnum=d.get("seqnum", 0),
+            dest_count=d.get("dest_count", 0),
+            fu_idx=d.get("fu_idx", 0),
+            squashed=d.get("squashed", False),
+            inst_list_idx=d.get("inst_list_idx", 0),
+            uop_type=_uop,
+            lq_idx=d.get("lq_idx", -1),
+            sq_idx=d.get("sq_idx", -1),
+            rob_idx=d.get("rob_idx", 0),
+            alloc_no=d.get("alloc_no", 0),
+            sre_id=d.get("sre_id", -1),
+            wbinfo=WBInfo.from_dict(d.get("wbinfo", {})),
+        )

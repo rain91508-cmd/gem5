@@ -536,8 +536,26 @@ class TestIEWSquash:
         assert c.get_bc_squash(0) == True
 
     def test_iew_squash_too_young_ignored(self):
-        h, c, _, _, _, _ = make_commit()
-        c.rob_resp(make_rob_resp(youngest_seqnum=[50]))
+        h, c, rob, _, _, _ = make_commit()
+        resp = make_rob_resp(youngest_seqnum=[50])
+        # Export a real ROB position window so the requesting instruction's
+        # allocation position is derived (slot 0 -> position 5 at
+        # alloc_count=10, window 16).  Without it _p7_boundary_pos falls back
+        # to last-retired = -1 and the SRE test has nothing to compare.
+        resp.rob_alloc_ptr_per_thread = [5]
+        resp.rob_alloc_count_per_thread = [10]
+        resp.rob_max_entries_per_thread = [16]
+        resp.rob_last_retired_alloc_no_per_thread = [0]
+        h.rob_mock.next_resp = resp
+        c.rob_resp(resp)
+        # Design A': the SRE cancel test decides.  Advertise a SQUASHING epoch
+        # whose boundary (4) is below the request's own position (5), so the
+        # request is rejected — the seqnum boundary checker (100 > 50) agrees.
+        h.sre_mock.sres_shadow[0][0] = {
+            "state": 2,
+            "boundary_pos": 4,
+            "boundary": 4,
+        }
         iew = make_iew_req(squash=True, tid=0, seqnum=100, next_pc=0x200)
         c.iew_from(iew)
         h.sim_tick()
@@ -569,7 +587,12 @@ class TestIEWSquash:
         from o3.interfaces.iew_commit_ifc import IEWCommitMispredictInst
 
         mp = IEWCommitMispredictInst(
-            ic_misp_inst_seqnum=50, ic_misp_inst_tid=0, ic_misp_inst_pc=0x100
+            ic_misp_inst_seqnum=50,
+            ic_misp_inst_tid=0,
+            ic_misp_inst_pc=0x100,
+            # Design A' (B): a squash report must name its SRE; the guard
+            # hard-errors on the -1 sentinel.  0 is a legal epoch.
+            ic_misp_sre_id=0,
         )
         iew = make_iew_req(
             squash=True,

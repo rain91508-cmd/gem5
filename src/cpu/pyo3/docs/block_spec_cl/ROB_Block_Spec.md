@@ -102,6 +102,7 @@ Commit issues read/retire/clear as combinational operations; squash is a one-cyc
 | `rob_clear_can_commit_req` | 1 | Clear `can_commit` on the head entry (non-speculative scheduling) |
 | `rob_clear_can_commit_thread` | ThreadIdWidth | Thread whose head entry is targeted |
 | `rob_clear_can_commit_seqnum` | SeqNumWidth | Sequence number of the head entry being cleared; used for debug / consistency checks |
+| `rob_sre_query()` | — | Combinational CalleeIfcCL read of the per-thread SRE list: per-thread `{sres: [{state, boundary, boundary_pos}], alloc_count, tail_ptr, max_entries}`, always ready. **Two consumers:** the IQ's issue-time squash shadow (ADR 0034 §6) and, since the IEW-squash guard was re-keyed onto the SRE cancel test, **Commit** (§3.7 of the Commit spec). Commit indexes one SRE by `sre_id` (direct 4:1 lookup, not a scan) to reject a stale squash whose instruction sits above that SRE's `boundary_pos`. Asserts F2 (a SQUASHING SRE's `youngest_pos` is within `2·max_entries` of `alloc_count`). |
 | `bc_thread_exiting[MaxThreads]` | MaxThreads | Commit-driven per-thread "thread is exiting" flag. When asserted, the squash invalidation walk overrides per-cycle walk count to `count[tid]` (Section 3.5) |
 
 **Squash-source agnostic.** All squash types (branch mispredict, memory violation, fault/trap, TC-write, `SquashAfter`) arrive via the same `rob_squash_req` interface. The ROB does not distinguish between squash sources — it only processes `rob_squash_seqnum` and `rob_squash_thread`. Commit drives the appropriate seqnum value depending on the source.
@@ -125,7 +126,7 @@ Head read and find responses are combinational. Retire and squash acknowledgemen
 | `rob_free_entries[MaxThreads]` | log2(ROBSize+1) × MaxThreads | Per-thread free entries |
 | `rob_is_empty[MaxThreads]` | MaxThreads | Per-thread structural empty |
 | `rob_entries_changed[MaxThreads]` | MaxThreads | One-cycle pulse when `count[tid]` changes (insert or retire); drives `bc_used_rob` |
-| `rob_youngest_seqnum[MaxThreads]` | SeqNumWidth × MaxThreads | Per-thread sequence number of the most recently inserted (or squash-updated) instruction; replaces Commit's internal `youngestSeqNum`. Updated on insert (Section 3.1) and on `rob_squash_req` (Section 3.5.1). ROB owns this state (ADR 0001) |
+| `rob_youngest_seqnum[MaxThreads]` | SeqNumWidth × MaxThreads | Per-thread sequence number of the most recently inserted (or squash-updated) instruction; replaces Commit's internal `youngestSeqNum`. Updated on insert (Section 3.1) and on `rob_squash_req` (Section 3.5.1). ROB owns this state (ADR 0001). **Checker/diagnostic only** since the SRE cancel test became the functional age guard: Commit reads it solely to raise on disagreement with the SRE verdict (Commit §3.7, ADR 0042). |
 
 **`rob_is_empty` vs `bc_rob_empty`.** `rob_is_empty[tid]` (structural, `count[tid] == 0`) is distinct from `bc_rob_empty` (Commit's four-way conjunction including store-WB completion and `committedStores` — see Commit_Block_Spec.md §3.6). The ROB only exposes the structural signal; the store-aware empty is a Commit derivation.
 
@@ -392,6 +393,8 @@ When `rob_squash_req` is asserted, the ROB overrides the insert-time update of `
 | 3 | `squashAll` | `rob_squash_req` (thread exit/reset) | `lastCommitedSeqNum[tid]` (driven by Commit on `rob_squash_seqnum`) | Highest |
 
 Scenarios 2 and 3 both arrive via `rob_squash_req`; Commit drives the appropriate seqnum on `rob_squash_seqnum` for each case. The invariant `squashedSeqNum <= youngestSeqNum` (gem5 `commit.cc:788`) must hold after every update. (ADR 0001 — ROB owns `youngest_seqnum`.)
+
+> **`youngest_seqnum` is diagnostic/checker-only (plan-set 2026-09-26, ADR 0042).** The gem5 invariant above is preserved as a **checker**, not as the functional age guard: the IEW-squash age decision is now the SRE cancel test (Commit §3.7), and Commit reads `rob_youngest_seqnum` only to raise if the retired seqnum verdict disagrees with the SRE verdict. The ROB still maintains `youngest_seqnum` on insert and squash so the checker and the seqnum trace payload remain valid; nothing in the squash path gates on it.
 
 ### 3.6 Squash Recovery Walk — 3-Phase Forward Replay (ADR 0005)
 
@@ -698,7 +701,8 @@ Commit retries retirement
 | `rob_status[tid]` | `Idle` |
 | `done_squashing[tid]` | 1 |
 | `squashed_seqnum[tid]` | 0 |
-| `youngest_seqnum[tid]` | 0 |
+| `youngest_seqnum[tid]` | 0 (checker/diagnostic only — §3.5.1) |
+| `_state_sre_list[tid][sid]` | All SREs `IDLE` (`{state: IDLE, youngest_pos: 0, boundary_pos: 0}`); `_state_dispatching_sre_id[tid] = -1`. Reset because the SRE list is now read by **both** the IQ and Commit (`rob_sre_query`, §1.6). |
 | `replay_walk_in_progress[tid]` | 0 |
 | `free_walk_in_progress[tid]` | 0 |
 | `replay_walk_ptr[tid]` | 0 (don't-care while `rob_status == Idle`) |

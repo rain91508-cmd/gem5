@@ -41,8 +41,10 @@ Dispatch-allocated fields captured per entry (Section 2.1). `is_atomic`/`is_sc` 
 >
 > | Method | Refined signature | Returns | `rdy()` |
 > |--------|-------------------|---------|---------|
-> | `insert_load` | `(seqnum, tid, pc, strictly_ordered=False) → lq_idx` | allocated `lq_idx` (combinational read of `state_lq_alloc[tid]`) | `state_lq_count[tid] < LQSize` |
-> | `insert_store` | `(seqnum, tid, pc, is_atomic=False, is_sc=False, mem_size=0) → sq_idx` | allocated `sq_idx` (combinational read of `state_sq_alloc[tid]`) | `state_sq_count[tid] < SQSize` |
+> | `insert_load` | `(seqnum, tid, pc, strictly_ordered=False, is_atomic=False, is_lr=False, is_signed=False, is_data_prefetch=False, force_virt=False, dest_phys_reg=0, is_acquire=False, sq_idx=-1, rob_idx=0, alloc_no=0, dispatch_slot=-1, sre_id=-1) → lq_idx` | allocated `lq_idx` (combinational read of `state_lq_alloc[tid]`) | `state_lq_count[tid] < LQSize` |
+> | `insert_store` | `(seqnum, tid, pc, is_atomic=False, mem_size=0, is_sc=False, is_fence_store=False, cache_maintenance=False, cbo_type=0, is_release=False, barrier=False, dest_phys_reg=0, amo_op="", force_virt=False, rob_idx=0, alloc_no=0, dispatch_slot=-1) → sq_idx` | allocated `sq_idx` (combinational read of `state_sq_alloc[tid]`) | `state_sq_count[tid] < SQSize` |
+>
+> **Design B/C fields (plan-set 2026-09-26, ADR 0042):** `dispatch_slot` is the within-bundle program-order slot (Dispatch's `view_idx`), used to decide same-cycle load/store age in `up_process` (Design C; default `-1` = not supplied, a **hard error** if a genuine same-cycle pair is ever evaluated with it). `sre_id` is the load's SRE id, latched for the store→load and load-on-load violation fire sites so Commit's SRE cancel test can index the load's epoch (Design B; `-1` = not supplied). The SQ entry's own monotone allocation index `sq_alloc` is not an insert argument — it is captured from `state_sq_alloc_count` at insert (§2.2).
 >
 > IEW stores the returned `lq_idx`/`sq_idx` in the DynInst and passes it to `execute_load`/`execute_store` at execute time. The `inst` DynInst argument on the legacy table above is superseded — the LSQ no longer takes the DynInst at insert; the per-entry `inst`/DynInstPtr is captured at execute via the `inst_list_idx` carried on the execute-time request (§1.2). See "Dispatch-time LSQ allocation (refined)" in CONTEXT.md (LSQ Round 10).
 
@@ -81,8 +83,8 @@ Called by the IQ when a memory instruction is issued (all register dependencies 
 
 | Method | Args | `rdy()` | Buffered to | Committed by |
 |--------|------|---------|-------------|--------------|
-| `commit_loads` | `(tid, youngest_seqnum)` | always | `pending_commit_load[tid]` | `@update_ff`: pop LQ head entries with `seqNum ≤ youngest_seqnum` (frees LQ entries) |
-| `commit_stores` | `(tid, youngest_seqnum)` | always | `pending_commit_store[tid]` | `@update_ff`: walk SQ forward, set `state_sq_canWB = 1` for entries with `seqNum ≤ youngest_seqnum`; increment `state_storesToWB`. **SC entries (`is_sc`) are EXCLUDED** — an SC's `canWB` is RELEASE-ONLY, set only by `nonSpecInstReady`→`non_spec_release` at the ROB head (lrsc Revision 6). |
+| `commit_loads` | `(tid, youngest_seqnum, retire_pos)` | always | `pending_commit_load[tid]` | `@update_ff`: pop LQ head entries up to the retiring head's allocation **position** (`retire_pos`; P7/ADR 0010 — a pop with `retire_pos < 0` is a hard error, no seqnum fall-back), additionally held while the entry's materialised `older_stores_scanned` bit is UNSET (some older store is un-scanned — the bit is the complement of `sq_snap <= state_sq_oldest_unscanned[tid]`, §3.10). `youngest_seqnum` is a diagnostic mirror. |
+| `commit_stores` | `(tid, youngest_seqnum, retire_pos)` | always | `pending_commit_store[tid]` | `@update_ff`: walk SQ forward, set `state_sq_canWB = 1` for entries up to `retire_pos`, increment `state_storesToWB`. **SC entries (`is_sc`) are EXCLUDED** — an SC's `canWB` is RELEASE-ONLY, set only by `nonSpecInstReady`→`non_spec_release` at the ROB head (lrsc Revision 6). |
 | `nonSpecInstReady` | `(seqnum)` | always | `pending_non_spec_ready` | `@update_ff`: clears the `non_spec` stall on the SQ entry matching `seqnum` (atomics / load-acquire / store-release). Replaces the prior IQ→MDU `nonSpecInstReady` path — Commit now signals the LSQ directly (ADR 0020 decision 4). See §1.13. |
 | `fence_complete` | `(seqnum)` | always | `pending_fence_complete` | **DELETED per ADR 0041 (implemented 2026-09-26, `c30271d5f5`)** — FENCE anchors an SQ barrier placeholder; see ADR 0041 §6. Historical: `@update_ff`: removes `seqnum` from `loadBarrierSNs`/`storeBarrierSNs` (§1.13), unblocking younger memory ops of matching type. FENCE does NOT allocate an LQ/SQ entry; it is tracked only in the barrier SN sets (moved from MDU per ADR 0020 decision 4). |
 | `ic_squash` | `(tid, squashed_seqnum)` | always | `pending_squash[tid]` | `@update_ff`: walk LQ tail→head invalidating entries with `seqNum > squashed_seqnum`; walk SQ tail→head invalidating uncommitted (`canWB==0`) entries, **stop** at first `canWB==1` (committed stores survive). Walks `SquashWidth` entries/cycle. (Renamed from `squash` per ADR 0007; source is IEW Control.) |
@@ -103,7 +105,7 @@ Called by the IQ when a memory instruction is issued (all register dependencies 
 > bundle — the trap never fired (rv64si-p-dirty/napot depend on store
 > page-fault traps). The `fault` payload is the ADR 0039 fault descriptor.
 | `ro_inst_executed` | `(seqnum, tid)` | WriteBack | Load/store execute completes — signals WriteBack's in-flight tracking state machine (issued/executed/completed per ADR 0007). |
-| `violation` | `(tid, violator_seqnum, violator_pc, load_seqnum, load_pc)` | IEW Control | Same-cycle as store execute when the violation CAM finds a younger overlapping load. **Sticky+ack** (ADR 0003): the signal and its full payload are held asserted from cycle N (detection) until `violation_ack(tid)` is received (§1.1). IEW Control may assert `violation_ack` any cycle after consuming the payload. Payload carries **both seqnum + PC**: `violator_seqnum` (squash boundary), `violator_pc` (SSIT training), `load_seqnum` (alternative squash target), `load_pc` (LFST training) — resolution [D2]. Oldest-store-wins arbitration when multiple stores detect violations the same cycle; a second violation on the same thread before `violation_ack` is dropped (not queued). Also drives StoreSet training via LSQ→StoreSetCL (ADR 0017, ADR 0020). |
+| `violation_signal` (spec alias `violation`) | `(tid, load_seq, load_pc, load_rob_idx, load_sre_id)` | IEW Control | Same-cycle as store execute when the violation CAM finds a younger overlapping load. **Sticky+ack** (ADR 0003): the signal and its full payload are held asserted from cycle N (detection) until `violation_ack(tid)` is received (§1.1); IEW Control may assert `violation_ack` any cycle after consuming the payload. The **invalidated (younger) load** is the squash target: `load_seq`/`load_pc` are its diagnostic identity (SSIT/LFST training), `load_rob_idx` is the identity anchor for `rob_find` (P1/P7 — 2026-09-25 anchor law), and `load_sre_id` lets Commit's SRE cancel test index the load's own epoch (ADR 0042; `-1` = never supplied is a hard error). Oldest-store-wins arbitration when multiple stores detect violations the same cycle; a second violation on the same thread before `violation_ack` is dropped (not queued). Also drives StoreSet training via LSQ→StoreSetCL (ADR 0017, ADR 0020). |
 | `load_retry` | `(seqnum, tid)` | IEW Control | D-Cache NAK, cache not blocked — instructs IQ to re-issue next cycle. |
 | `load_block` | `(seqnum, tid)` | IEW Control | D-Cache NAK, cache blocked — IQ holds on blocked list until `cache_unblocked`. |
 | `cache_unblocked` | `()` | IEW Control | One-cycle pulse when D-Cache transitions blocked→unblocked. |
@@ -314,8 +316,11 @@ LQ and SQ are **per-thread circular SRAM buffers** with head/tail/count register
 | `resp_data` | DataWidth | Buffered D-Cache/forwarded load data |
 | `possible_load_violation` | 1 | Snoop-tracking bit for load-on-load ordering |
 | `has_stale_translation` | 1 | TLBI invalidated this entry's translation; re-translate before re-issue (Issue 6, gem5 §2.13). |
-| `sqIt` | SQIdxW | Iterator into sibling SQ — youngest store at load dispatch (`= state_sq_tail[tid]` at insert). Stored on the DynInst in gem5; may be an auxiliary per-entry field in CL. |
-| `youngest_older_store_sq_idx` | SQIdxW | **lrsc FINAL mechanism (2026-08-28):** SQ index of the youngest store before this load at dispatch (the SQ tail at dispatch), or INVALID (−1) if no older store exists. Set at `insert_load`. A load may **not** commit (pop from the LQ head / retire) while this pointer is valid; it is cleared to INVALID by the in-order store writeback scan (§3.5/§3.3 note) when the pointed-to store's writeback completes, which — because stores write back in strict program order — implies ALL older stores have committed (thus translated + violation-checked). One pointer per LQ entry, no counter. |
+| `sqIt` | SQIdxW | Iterator into sibling SQ — youngest store at load dispatch (`= state_sq_tail[tid]` at insert). Stored on the DynInst in gem5; the implemented LQ-entry field is **`sq_head`**, populated from the SQ allocation index at dispatch. |
+| `sq_snap` | SQIdxLocalW + 1 | **Design B (2026-09-26, ADR 0042): age-key operand + selector input.** The SQ's monotone per-thread allocation counter at this load's dispatch (`= sq_alloc` the next store would receive), including the same-cycle older pending store. For the **bit-unset** candidates of the store→load violation scan the load is younger than the scanning store iff `sq_snap > store.sq_alloc`. HW contract: 5-bit SQ index + 1 generation bit, modulus `2·SQSize`, half-range rule `0 < ((sq_snap − store_sq_alloc) mod 2·SQSize) < SQSize`; the true distance magnitude is `< SQSize` in **both** directions on the compared (bit-unset, uncommitted-store) path (two-sided assert). `sq_snap` is also the input of the materialised `older_stores_scanned` bit. Replaces the retired `youngest_older_store_sq_idx` hold pointer. |
+| `older_stores_scanned` | 1 | **Design B load-side selector (2026-09-26, ADR 0042 correction).** Materialised per-entry bit: True iff every store older than this load (`sq_alloc < sq_snap`) has completed translation — i.e. `state_sq_oldest_unscanned[tid] == -1` or `sq_snap <= state_sq_oldest_unscanned[tid]`, the exact complement of the retired pop-gate comparison. Re-derived every cycle in the LQ entry-writer chain from the committed watermark (cleared on every insert; a stale value can only be UNSET-extra, which over-holds one cycle and forces a snapshot comparison — never an early release or a missed violator). It gates the commit hold (§3.10) and is the FUNCTIONAL selector of the violation scan (§3.4 Stage C): a bit-SET entry is provably older than any later-scanning store and is skipped WITHOUT a snapshot compare. |
+| `sre_id` | SREIdW | **SRE-cancel (ADR 0042):** the load's SRE id (from Dispatch's `iq_req.sre_id`), persisted so both violation fire sites can hand the invalidated load's epoch to IEW/Commit (`ic_squash_sre_id`). `-1` = not supplied (a missing id at Commit's guard is a hard error). |
+| `youngest_older_store_sq_idx` | SQIdxW | **RETIRED/SUPERSEDED (2026-09-26, plan §14).** Historical Rev-6b hold: SQ index of the youngest older store, cleared by `clear_youngest_pointer`'s LQ-wide equality scan. Deleted from the code — replaced by the per-entry materialised `older_stores_scanned` bit, re-derived from the SQ's per-thread `sq_oldest_unscanned` and read by the LQ pop gate (§3.10) and the violation scan (§3.4). The field, the −1 sentinel, and the clear CAM no longer exist. |
 | `split` | SplitState | Two-fragment split/unaligned tracking (ADR 0005): `{frag0_valid, frag1_valid, frag0_fault, frag1_fault, frag0_paddr, frag1_paddr}`. Load completes only when both fragments return. |
 | `pending_producers` | log2(SQSize+1) | <!-- ADR 0024 --> Counter of predicted producer stores still in-flight (StoreSetCL prediction at dispatch, §1.12). Incremented at `insert_load` when StoreSetCL predicts a producer; decremented when a producer SQ entry broadcasts its `dependents` bit vector (FSM reaches `executed`). LQ entry un-stalls when counter reaches 0. |
 | `inst_list_idx` | InstListIdxWidth | <!-- ADR 0024 --> IQ instList entry index (carried from `execute_load` per §1.2 refined signature). Stored on the LQ entry so `fu_or_lsq_done_idx(inst_list_idx)` can be called at every completion (§1.10) without re-reading the DynInst. |
@@ -346,9 +351,10 @@ Downstream consumers (forwarding CAM §2.4, violation CAM §2.5, snoop scan §1.
 | `size` | SizeWidth | Access size in bytes |
 | `flags` | FlagsWidth | LLSC/strictly-ordered/release/masked/... (mirrors LQ §2.1; required so store execute can save `flags` across DTLB translation — issues 1.2/2.1) |
 | `data` | MaxDataBytes×8 | Store data payload (written at execute edge) |
-| `canWB` | 1 | Eligible for D-Cache writeback (set at commit for regular stores; at execute for AMO; **RELEASE-ONLY for SC** — set by `nonSpecInstReady`→`non_spec_release` at the ROB head, never by `commit_stores`, per lrsc Revision 6). Once set, entry is **squash-immune**. |
+| `canWB` | 1 | Eligible for D-Cache writeback (set at commit for regular stores; at execute for AMO; **RELEASE-ONLY for SC** — set by `nonSpecInstReady`→`non_spec_release` at the ROB head, never by `commit_stores`, per lrsc Revision 6). Once set, entry is **squash-immune**. It is **not** the violation-scan age selector (that is the load's `older_stores_scanned` bit, ADR 0042 correction); it only qualifies the model's two-sided distance-bound assert (the bound holds while the scanning store is UNCOMMITTED, i.e. `canWB == 0`). |
 | `committed` | 1 | Packet has been sent to D-Cache |
 | `completed` | 1 | D-Cache acknowledged the store (frees entry on head pop) |
+| `sq_alloc` | SQIdxLocalW + 1 | **Design B (2026-09-26, ADR 0042): age-key operand.** This store's own monotone SQ allocation index (pre-increment value of `state_sq_alloc_count` at insert). In the store→load violation scan, for a **bit-unset** load the load is younger than this store iff `load.sq_snap > sq_alloc`; bit-set loads are excluded before any compare (ADR 0042 correction — the selector is the LOAD's `older_stores_scanned` bit, **not** this store's `canWB`). `-1` = never inserted. |
 | `is_atomic` / `is_sc` | 1+1 | Atomic / store-conditional (set at insert) |
 | `is_all_zeros` | 1 | `STORE_NO_DATA` zero-fill store |
 | `has_stale_translation` | 1 | TLBI invalidated this entry's translation (Issue 6). |
@@ -378,6 +384,8 @@ Downstream consumers (forwarding CAM §2.4, violation CAM §2.5, snoop scan §1.
 | `state_violator_store_seq[tid]` / `state_violator_load_seq[tid]` | SeqNumWidth | Violator store / victim load seqNum (held stable while `state_violation_valid=1`) |
 | `state_violator_store_pc[tid]` / `state_violator_load_pc[tid]` | PCWidth | Violator store PC (SSIT training) / victim load PC (LFST training) — resolution [D2] |
 | `state_ignored_responses[tid]` | log2(LQSize+1) (or wider) | Stat counter for D-Cache responses discarded because the LQ entry was squashed/freed (C++ `stats.ignoredResponses` at `:1107`; Issue 8). |
+| `state_sq_alloc_count[tid]` | SQIdxLocalW + 1 | **Design B (ADR 0042):** monotone per-thread SQ allocation counter (the `sq_alloc` stamp and the `sq_snap` snapshot source). Not a ring pointer — never wraps modulo the ring. |
+| `state_sq_oldest_unscanned[tid]` | SQIdxLocalW + 1 | **Design B (ADR 0042):** allocation index of the OLDEST live store of `tid` that is still un-scanned (`eff_addr_valid == 0`), or `-1`. An ACTIVE ADR-0041 barrier placeholder counts as un-scanned; a DISABLED one is transparent. SQStoreCL pushes it to the LQ on change; LQCoreCL materialises each LQ entry's `older_stores_scanned` bit from it every cycle (`bit = (watermark == -1) or (sq_snap <= watermark)`), and that bit — not a direct compare — is read by the LQ pop gate (§3.10) and the violation scan (§3.4). Replaces the retired `youngest_older_store_sq_idx` + `clear_youngest_pointer` broadcast. |
 
 ### 2.4 SQ Forwarding CAM (combinational read of `state_sq`)
 
@@ -395,7 +403,9 @@ The forwarding search is a **content-addressable** read of the SQ between the lo
 
 ### 2.5 Violation CAM (combinational read of `state_lq` / `state_sq`)
 
-When a store executes, a combinational scan of younger LQ entries (`store.lqIt` → LQ tail) checks for address overlap. When a load executes (gated by `LSQCheckLoads`), younger LQ entries are scanned for snoop-tracked overlaps. Both scans read committed `state_*` in `@update_once`.
+When a store executes, a combinational scan of the **full per-thread LQ range** (guarded by `valid`/`tid`/`eff_addr_valid`/`not strictly_ordered`, skipping holes) checks for address overlap. **Selector (Design B, ADR 0042 correction):** the scan first reads the load's materialised `older_stores_scanned` bit. A **bit-SET** load has all older stores already translated, so the store scanning now cannot be older than it (`sq_alloc >= sq_snap`) — it is skipped **without a snapshot compare**. A **bit-UNSET** load has some older store un-translated, hence resident (contiguous live SQ window of length `≤ SQSize`), which bounds the snapshot distance in both directions; only there is the load a candidate, iff `d_sq = load.sq_snap − store.sq_alloc ≥ 1`. This split is what makes the packed 6-bit key exact: bit-SET entries are the large/negative-distance ones. The retired 48-bit seqnum compare survives only as a raising checker, evaluated for every valid candidate (bit set or not). A load whose snapshot is equal or lower is committed (no recovery possible) or the store's own paired AMO entry. **Oldest-wins** the age key's minimum: the winner is the overlapping candidate with the smallest `sq_snap` (`min(sq_snap)`), not a positional first-match — ring index order is not program order. The scan deliberately does not filter on `completed` (a non-completed load may still have read stale data; see §3.4 Stage C).
+
+When a load executes (gated by `LSQCheckLoads`), younger LQ entries are scanned for snoop-tracked overlaps. Both scans read committed `state_*` in `@update_once`.
 
 ### 2.6 Pending Buffers (Layer 1 / Layer 4 staging)
 
@@ -759,7 +769,7 @@ def up_once_dcache_resp():
 >
 > **Stale-translation re-translation:** when `has_stale_translation=1` is set on an entry, the next `execute_load`/`execute_store` (or the next attempt to re-issue a stalled load) clears `eff_addr_valid` and re-issues `dtlb_req`; the entry remains in `Idle`/`Stalled` until re-translation completes (then follows the normal `Translating → Translated → …` resume path, §6.1/§6.2). Commit is gated: a store whose `has_stale_translation=1` may not be freed by `commit_stores` until re-translation completes (§3.5 commit gate). When all entries for `tid` have `has_stale_translation=0` (re-translated or invalidated by squash), the LSQ asserts `tlbi_sync_comp(tid)` (CallerIfcCL → TLBI controller), completing the sync barrier (ADR 0013). Until then, the TLBI controller holds the TLBI operation pending.
 
-> **Load-commit gating behind uncommitted older stores (lrsc FINAL mechanism, 2026-08-28):** a load may not commit past an uncommitted (not-yet-written-back) older store. Each LQ entry carries a `youngest_older_store_sq_idx` pointer (§2.1), set at `insert_load` to the SQ index of the youngest store before the load (the SQ tail at dispatch), or INVALID if no older store exists. The `commit_loads` head-pop (§1.3) refuses to pop a load while its pointer is valid — the load commits only when the pointer is INVALID. The in-order store writeback scan (§3.5) clears the pointer to INVALID for every load whose `youngest_older_store_sq_idx` equals the writing-back store's SQ index; because stores write back in strict program order, a store's writeback completing implies ALL older stores have committed (thus translated + violation-checked), so one pointer suffices — no counter. A load dispatched with no older store (INVALID) is never gated. This serializes the SC-success loop (each load-reserved waits for the previous store-conditional's writeback) but does not deadlock it — the SCs do commit.
+> **Load-commit hold behind un-scanned older stores — MATERIALISED BIT (Design B, 2026-09-26, ADR 0042 correction; supersedes the lrsc FINAL mechanism of 2026-08-28).** A load may not pop from the LQ head while any **older store has not yet run its translate-time violation scan** — otherwise that store's scan could no longer find the load. The hold is no longer a per-LQ-entry pointer: the SQ publishes a per-thread `state_sq_oldest_unscanned[tid]` (the allocation index of the oldest live store with `eff_addr_valid == 0`; an ACTIVE ADR-0041 barrier placeholder counts as un-scanned, a DISABLED one is transparent), pushed to the LQ on change, and LQCoreCL **materialises** each valid entry's `older_stores_scanned` bit from it every cycle (set iff `state_sq_oldest_unscanned[tid] == -1` or `sq_snap <= state_sq_oldest_unscanned[tid]`). The `commit_loads` head-pop (§1.3) refuses to pop a valid head whose bit is UNSET (i.e. some older store is still un-scanned). The bit is the complement of the retired direct comparison, one cycle behind the SQ state it describes; the lag can only over-hold a load, never release it early. Because the store's `eff_addr_valid` and the scan are set by the same translation event, a released load was already visible to its scanning store. This retires the `youngest_older_store_sq_idx` pointer, its −1 sentinel, and `clear_youngest_pointer`'s LQ-wide equality scan; the hold is now a materialised bit (no per-entry pointer, no clear CAM), and the same bit is the scan's functional selector (§3.4). It preserves the SC-success serialization (a load-reserved waits for the previous SC's translation) without deadlock.
 
 ### 3.4 Store Execute (Issue → EA + Data Capture → Violation Scan)
 
@@ -802,24 +812,39 @@ def up_once_store():
     execute_resp(inst.seqnum, tid, is_load=0, fault=NoFault, result=0, forwarding_valid=0)
 
     # Stage C: violation scan — younger loads overlapping this store.
-    # Iterate lqi from store.lqIt forward (& (LQSize-1) wrap) to state_lq_tail[tid]
-    # (exclusive) — concrete form of `lq_range_youngest(store.lqIt)` (Issue 15).
+    # Full per-thread LQ range with valid/tid/eff_addr_valid guards (Part B
+    # hardening); ring index order is NOT program order, so “oldest wins” is the
+    # minimum AGE KEY (sq_snap), not a positional first-match.
     # Violation-scan guard (issue 2.2, HIGH): skip strictly-ordered loads, NOT
     # possible_load_violation loads — a snoop-marked load is still a valid
     # store-on-load violation victim (matches gem5 checkViolations lsq_unit.cc:539).
-    violator = None
-    lqi = state_sq[sq_idx].lqIt
-    while lqi != state_lq_tail[tid]:
-        le = state_lq[lqi]
-        if le.valid and le.eff_addr_valid and not le.strictly_ordered:
-            ls = le.phys_addr >> LSQDepCheckShift
-            le2 = (le.phys_addr + le.size - 1) >> LSQDepCheckShift
-            ss = paddr >> LSQDepCheckShift
-            se2 = (paddr + size - 1) >> LSQDepCheckShift
-            if (ls <= se2) and (ss <= le2):
-                if violator is None or le.seqnum < violator.seqnum:
-                    violator = le.inst
-        lqi = (lqi + 1) & (LQSize-1)
+    # Do NOT filter on `completed` (see §3.7) — a non-completed load may still
+    # have read stale D-Cache data.
+    # Design B selector (ADR 0042 correction): FIRST read the load's materialised
+    # `older_stores_scanned` bit. BIT SET => every older store already translated
+    # => this store (scanning now) cannot be older => skip WITHOUT a snapshot compare.
+    # BIT UNSET => some older store un-translated (hence resident) => bounded
+    # snapshot distance in BOTH directions => compare:
+    #   load younger than this store  <=>  d_sq = le.sq_snap − state_sq[sq_idx].sq_alloc >= 1
+    # (the retired `le.seqnum > store.seqnum` compare survives only as a raising
+    # uint64 checker, run for every valid candidate; d_sq == 0 is an AMO's own
+    # paired LQ entry and is excluded).
+    violator = None; violator_snap = None
+    base = tid * LQSize_per_thread
+    for local_idx in range(LQSize_per_thread):
+        le = state_lq[base + local_idx]
+        if not le.valid or le.tid != tid: continue
+        if not le.eff_addr_valid or le.strictly_ordered: continue
+        if le.older_stores_scanned: continue
+        d_sq = le.sq_snap - state_sq[sq_idx].sq_alloc
+        if d_sq < 1: continue
+        ls = le.phys_addr >> LSQDepCheckShift
+        le2 = (le.phys_addr + le.size - 1) >> LSQDepCheckShift
+        ss = paddr >> LSQDepCheckShift
+        se2 = (paddr + size - 1) >> LSQDepCheckShift
+        if (ls <= se2) and (ss <= le2):
+            if violator is None or le.sq_snap < violator_snap:
+                violator = le; violator_snap = le.sq_snap
     if violator is not None and not state_violation_valid[tid]:
         # Sticky violation (ADR 0003): held until violation_ack. A second
         # violation before ack is dropped (oldest-store-wins, not queued).
@@ -828,8 +853,8 @@ def up_once_store():
         next_violator_store_pc[tid]    = inst.pc                # SSIT training
         next_violator_load_seq[tid]    = violator.seqnum
         next_violator_load_pc[tid]     = violator.pc            # LFST training
-        violation(tid, inst.seqnum, inst.pc,
-                  violator.seqnum, violator.pc)                 # CallerIfcCL → IEW Control → IQ → MemDepUnit
+        violation_signal(tid, violator.seqnum, violator.pc,
+                         violator.rob_idx, violator.sre_id)     # CallerIfcCL → IEW Control → IQ
     pending_exec_store = None
 
 # @update_once continuation: resume stores whose DTLB translation just completed
@@ -861,27 +886,30 @@ def up_once_store_translated():
     # cycle, squashing any younger load that read stale D-Cache before the SC's
     # PA was known. This is the backstop that closes the stale-read race at its
     # source; the load-commit gate (§3.3/§3.10) prevents the wrong commit.
-        violator = None
-        lqi = state_sq[sq_idx].lqIt
-        while lqi != state_lq_tail[tid]:
-            le = state_lq[lqi]
-            if le.valid and le.eff_addr_valid and not le.strictly_ordered:
-                ls = le.phys_addr >> LSQDepCheckShift
-                le2 = (le.phys_addr + le.size - 1) >> LSQDepCheckShift
-                ss = paddr >> LSQDepCheckShift
-                se2 = (paddr + size - 1) >> LSQDepCheckShift
-                if (ls <= se2) and (ss <= le2):
-                    if violator is None or le.seqnum < violator.seqnum:
-                        violator = le.inst
-            lqi = (lqi + 1) & (LQSize-1)
+        violator = None; violator_snap = None
+        base = tid * LQSize_per_thread
+        for local_idx in range(LQSize_per_thread):
+            le = state_lq[base + local_idx]
+            if not le.valid or le.tid != tid: continue
+            if not le.eff_addr_valid or le.strictly_ordered: continue
+            if le.older_stores_scanned: continue   # bit SET => older => not a violator
+            d_sq = le.sq_snap - state_sq[sq_idx].sq_alloc
+            if d_sq < 1: continue
+            ls = le.phys_addr >> LSQDepCheckShift
+            le2 = (le.phys_addr + le.size - 1) >> LSQDepCheckShift
+            ss = paddr >> LSQDepCheckShift
+            se2 = (paddr + size - 1) >> LSQDepCheckShift
+            if (ls <= se2) and (ss <= le2):
+                if violator is None or le.sq_snap < violator_snap:
+                    violator = le; violator_snap = le.sq_snap
         if violator is not None and not state_violation_valid[tid]:
             next_violation_valid[tid]      = 1
             next_violator_store_seq[tid]   = inst.seqnum
             next_violator_store_pc[tid]    = inst.pc
             next_violator_load_seq[tid]    = violator.seqnum
             next_violator_load_pc[tid]     = violator.pc
-            violation(tid, inst.seqnum, inst.pc,
-                      violator.seqnum, violator.pc)
+            violation_signal(tid, violator.seqnum, violator.pc,
+                             violator.rob_idx, violator.sre_id)
 ```
 
 > **`depCheckShift`:** addresses are right-shifted by `LSQDepCheckShift` before comparison (default 0) to reduce false violations at cache-line granularity.
@@ -1013,10 +1041,10 @@ See Section 3.3 Stage B and the SQ CAM (Section 2.4). Summary of invariants:
 
 ### 3.7 Memory Ordering Violation Detection
 
-- **Store-on-load violation** (Section 3.4 Stage C): when a store executes, scan younger loads; if any overlaps, raise `violation` (sticky) → full pipeline squash. **Oldest-store-wins** arbitration when multiple stores detect violations the same cycle.
-- **Load-on-load violation** (gated by `LSQCheckLoads`): when a load executes, younger loads overlapping a snoop-marked older load are flagged `possible_load_violation` so a later snoop triggers re-execution.
+- **Store-on-load violation** (Section 3.4 Stage C): when a store executes (or re-translates after TLBI), scan the full per-thread LQ for younger overlapping loads; if any overlaps, raise `violation_signal` (sticky) → full pipeline squash. **Selector (Design B, ADR 0042 correction):** a load whose materialised `older_stores_scanned` bit is SET is skipped without a snapshot compare (it is provably older than any store scanning later); only a **bit-UNSET** load is a candidate, iff `d_sq = sq_snap − store.sq_alloc ≥ 1`, and **oldest-wins** is the minimum `sq_snap` among overlapping candidates. The retired 48-bit seqnum comparison survives only as a raising checker, evaluated for every valid candidate; it never selects the violator. **Oldest-store-wins** arbitration also applies when multiple stores detect violations the same cycle.
+- **Load-on-load violation** (gated by `LSQCheckLoads`): when a load executes, younger loads overlapping a snoop-marked older load are flagged `possible_load_violation` so a later snoop triggers re-execution. Its fire site carries the invalidated load's `rob_idx` and `sre_id` on `violation_signal` (ADR 0042), so Commit's SRE cancel test works for this origin too.
 - **Snoop-driven re-execution** (Section 1.7): always active regardless of `LSQCheckLoads`; under TSO all loads younger than a matching load are force-squashed.
-- **StoreSet training:** `{store_pc, load_pc, store_seq, load_seq}` forwarded LSQ→IEW Control→IQ→MemDepUnit via `violation`.
+- **StoreSet training:** `{store_pc, load_pc, store_seq, load_seq}` forwarded LSQ→IEW Control→IQ via `violation_signal`.
 
 > **Snoop recovery path vs. `violation` (issue 1.5, cross-ref §1.7):** the snoop-driven re-execution above does **not** raise the `violation` CallerIfcCL (§1.4). `checkSnoop` sets a `ReExec` fault on the matching load (`lsq_unit.cc:496-502`) and does **not** set `memDepViolator`; the fault propagates to Commit via the standard writeback path, and Commit originates the squash of the faulting load (and, under TSO, younger loads). The sticky `violation` signal is reserved for the **store-on-load** and **load-on-load** CAMs above; the two recovery mechanisms are distinct. StoreSet training (the bullet above) is fed only by the `violation` path, not by snoop re-execution.
 
@@ -1085,7 +1113,7 @@ A second violation detected on the same thread before `violation_ack` is **dropp
 - **Predicated-false load** (`memAccPredicate=0`): bypass DTLB/CAM/D-Cache; `execute_resp` combinational same cycle with zero result.
 - **Strictly-ordered load** not at LQ/ROB commit head: **polls internally** (GAP-4B/ADR 0020: LSQ-owns-re-execution). The load stays in `fsm='translated'` with `eff_addr_valid=True`, re-checking `local_idx == lq_head` each cycle. When `commit_loads` advances the head past this entry, it proceeds to forward/D-Cache. The old `reschedule_to_iq` path (which cleared `eff_addr_valid` and notified the IQ to re-issue) has been removed — the IQ is no longer in the re-execution loop. Note: `eff_addr_valid` remains True while polling, so the entry is visible to CAM/snoop scans (a divergence from gem5's `effAddrValid(false)` + `rescheduleMemInst()` pattern at `lsq_unit.cc:1361`).
 - **Data-prefetch load:** skips SQ CAM scan, still accesses D-Cache.
-- **Load-commit gating (lrsc FINAL mechanism, 2026-08-28):** independent of the polling above, the `commit_loads` head-pop is additionally gated by the LQ entry's `youngest_older_store_sq_idx` pointer (§2.1): a load whose pointer is valid (points at an uncommitted, not-yet-written-back older store) may not pop from the LQ head / commit. The in-order store writeback scan clears the pointer to INVALID when the pointed-to store writes back (§3.5), releasing the load. A load dispatched with no older store (INVALID) is never gated.
+- **Load-commit hold (Design B, 2026-09-26, ADR 0042 correction; supersedes the lrsc FINAL mechanism of 2026-08-28):** independent of the polling above, the `commit_loads` head-pop is gated by the entry's **materialised `older_stores_scanned` bit**: a load whose bit is UNSET (some older store has not yet run its violation scan) may not pop from the LQ head / commit. The bit is re-derived each cycle from the SQ's per-thread `state_sq_oldest_unscanned[tid]`; it becomes SET when the oldest un-scanned store translates and the SQ pushes the advanced value. The retired `youngest_older_store_sq_idx` pointer and its `clear_youngest_pointer` broadcast no longer exist.
 
 ### 3.11 Squashed Bypass (pyisa ADR 0002, lazy squash at issue time)
 

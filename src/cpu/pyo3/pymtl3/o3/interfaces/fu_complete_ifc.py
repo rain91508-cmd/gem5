@@ -178,6 +178,8 @@ class FUCompleteBundle:
     # P7: the instruction's alloc position (mirrors rob_idx threading) —
     # FU/WB squash-window range checks compare positions, not seqnums.
     alloc_no: int = 0
+    # SRE-cancel: the instruction's SRE id, carried to the commit guard.
+    sre_id: int = -1
     squashed: bool = False
     result_data: List[FUDestResult] = field(
         default_factory=lambda: [
@@ -243,6 +245,7 @@ class FUCompleteBundle:
             "tid": int(self.tid),
             "rob_idx": int(self.rob_idx),
             "alloc_no": int(self.alloc_no),
+            "sre_id": int(self.sre_id),
             "squashed": bool(self.squashed),
             "result_data": [r.to_dict() for r in self.result_data],
             "dest_count": int(self.dest_count),
@@ -255,7 +258,7 @@ class FUCompleteBundle:
             "inst_list_idx": int(self.inst_list_idx),
             "decr_wb_outstanding": bool(self.decr_wb_outstanding),
             "uop_type": (
-                str(self.uop_type) if self.uop_type is not None else None
+                self.uop_type.name if self.uop_type is not None else None
             ),
             "lq_idx": int(self.lq_idx),
             "sq_idx": int(self.sq_idx),
@@ -270,12 +273,26 @@ class FUCompleteBundle:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "FUCompleteBundle":
+        # D1 audit: uop_type was serialized by NAME in to_dict but dropped
+        # here (set to None), so a round-trip lost the ADR 0030 memory-uop
+        # routing.  Restore it by name so the round-trip is lossless.
+        _uop = d.get("uop_type", None)
+        if isinstance(_uop, str):
+            from .iq_issue_ifc import MemUopType
+
+            if _uop.startswith("MemUopType."):
+                _uop = _uop.split(".", 1)[1]
+            try:
+                _uop = MemUopType[_uop]
+            except KeyError:
+                _uop = None
         return cls(
             valid=d.get("valid", False),
             seqnum=d.get("seqnum", 0),
             tid=d.get("tid", 0),
             rob_idx=d.get("rob_idx", 0),
             alloc_no=d.get("alloc_no", 0),
+            sre_id=d.get("sre_id", -1),
             squashed=d.get("squashed", False),
             result_data=[
                 FUDestResult.from_dict(r)
@@ -290,7 +307,7 @@ class FUCompleteBundle:
             actual_target=d.get("actual_target", 0),
             inst_list_idx=d.get("inst_list_idx", 0),
             decr_wb_outstanding=d.get("decr_wb_outstanding", False),
-            uop_type=None,  # MemUopType not serializable; skip on from_dict
+            uop_type=_uop,
             lq_idx=d.get("lq_idx", -1),
             sq_idx=d.get("sq_idx", -1),
             wbinfo=WBInfo.from_dict(d.get("wbinfo", {})),

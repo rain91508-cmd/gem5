@@ -137,7 +137,9 @@ class ReadOperandBaseCL(Component):
                 fault_addr=fault_addr,
             )
 
-        def _make_direct_complete_bundle(inst, rob_idx, wbinfo, fault):
+        def _make_direct_complete_bundle(
+            inst, rob_idx, wbinfo, fault, sre_id=-1
+        ):
             return FUCompleteBundle(
                 valid=True,
                 seqnum=inst.seqnum if inst else 0,
@@ -145,6 +147,7 @@ class ReadOperandBaseCL(Component):
                 rob_idx=rob_idx,
                 # P7: alloc position (dispatch-stamped inst attribute).
                 alloc_no=getattr(inst, "alloc_no", 0),
+                sre_id=sre_id,
                 dest_count=inst.numDestRegs if inst else 0,
                 wbinfo=wbinfo,
                 fault_detect=(fault is not None),
@@ -525,6 +528,8 @@ class ReadOperandBaseCL(Component):
             _alloc_no = getattr(
                 req, "alloc_no", getattr(inst, "alloc_no", 0) if inst else 0
             )
+            # SRE-cancel: SRE id (mirrors the _alloc_no fallback chain).
+            _sre_id = getattr(req, "sre_id", -1)
 
             # direct_complete: short-circuit for NoNeedFU / pre-exec fault /
             # predicate-false (bypasses FUPool compute).
@@ -549,7 +554,7 @@ class ReadOperandBaseCL(Component):
                 # R32: construction moved to _make_direct_complete_bundle
                 # (construct-local helper).
                 bundle = _make_direct_complete_bundle(
-                    inst, _rob_idx, wbinfo, fault
+                    inst, _rob_idx, wbinfo, fault, _sre_id
                 )
                 s.direct_complete(bundle)
                 # plan-set 2026-08-23 Problem 2, Route A (completion-guarantee):
@@ -606,6 +611,7 @@ class ReadOperandBaseCL(Component):
                     sq_idx=req.sq_idx,  # ADR 0030
                     rob_idx=_rob_idx,  # P1: ROB slot identity
                     alloc_no=_alloc_no,  # P7: alloc position
+                    sre_id=_sre_id,  # SRE-cancel: epoch id
                     wbinfo=wbinfo,
                 )
                 s.fu_operand(fu_req)
