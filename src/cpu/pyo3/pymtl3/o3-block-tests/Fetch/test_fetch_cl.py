@@ -1229,10 +1229,15 @@ class TestDesignParameters:
         assert hasattr(O3Params, "maxFTPerCycle")
 
     def test_f341_max_ft_per_cycle_default(self):
-        """F-341: O3Params.maxFTPerCycle defaults to 4."""
+        """F-341: O3Params.maxFTPerCycle defaults to 1.
+
+        Amended with ADR-0021 Step 2 (ruling S18): BAC v2 §9 generates one FT
+        per cycle, and that value was already asserted by
+        BACV2/test_bac_v2_cl.py while this test pinned the stale v1 number 4.
+        """
         from o3.params import O3Params
 
-        assert O3Params.maxFTPerCycle == 4
+        assert O3Params.maxFTPerCycle == 1
 
     def test_f342_max_taken_pred_per_cycle_exists(self):
         """F-342: O3Params has maxTakenPredPerCycle attribute."""

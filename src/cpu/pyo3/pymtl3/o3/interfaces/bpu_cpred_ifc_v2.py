@@ -4,6 +4,10 @@ FROZEN at Layer 0 (plan §3/L0.3).  This module IS the cPred_v2 PORT CONTRACT
 (plan D8): `gshare_v2_cl.py` (L2) and `bimodal_v2_cl.py` (L2b) are two
 implementations of it, and must expose the same port names and signatures.
 
+The module also carries the one piece of the §1.6.2 counter-index rule both
+implementations must share (`SLOT_FOLD_MASK`): the contract is the arbiter of the
+rule, not the two files.
+
 Field sets are exactly the spec's §1.6.2 table.  Deliberate absences, each
 normative:
 
@@ -25,6 +29,25 @@ from typing import (
 )
 
 from .types import _u64
+
+#: §1.6.2 / S21: the constant XORed into the counter-index group when the key's
+#: 2-byte slot bit (`key[1]`) is set.  It must be ODD: reduced into a power-of-2
+#: table an odd mask is then never 0, which is exactly the property that keeps
+#: the two branches of one 4-byte group in different counters.  Bit-spread
+#: rather than 1 so a pair does not land in adjacent entries and alias once the
+#: table is banked.
+SLOT_FOLD_MASK = 0x01000193  # FNV-1a 32-bit prime
+
+
+def slot_fold_for(num_entries: int) -> int:
+    """The fold term for a table of `num_entries`, reduced into its address bits."""
+    fold = SLOT_FOLD_MASK % num_entries
+    if fold == 0:
+        raise ValueError(
+            f"counter table size {num_entries} divides SLOT_FOLD_MASK: the "
+            "2-byte slot could not be folded into the index (§1.6.2 / S21)"
+        )
+    return fold
 
 
 @dataclass

@@ -20,6 +20,7 @@ from pymtl3 import DefaultPassGroup  # noqa: E402
 
 
 from o3.interfaces.bpu_cpred_ifc_v2 import (  # noqa: E402
+    SLOT_FOLD_MASK,
     CPredBatchLookupReq,
     CPredChkptAllocReq,
     CPredSetGhrReq,
@@ -55,12 +56,16 @@ def v2_index(dut, key, ghr):
     """The v2 counter index for (key, ghr), recomputed independently here.
 
     Deliberately NOT `dut._counter_index`: the test must pin the INDEX the
-    spec's hash names, not echo whatever the DUT computes.  §1.6.2's train key
-    is `_last2byte_key(pc, inst_size)` derived by the caller and the index rule
-    is v1's (`gshare_cl.py:_compute_index`): `((key >> cfg_inst_shift) ^ ghr)
-    % cfg_num_counters`.
+    spec's hash names, not echo whatever the DUT computes.  §1.6.2's rule is
+    `((key >> cfg_inst_shift) ^ fold ^ ghr) % cfg_num_counters`, where `fold`
+    is the S21 slot term — `SLOT_FOLD_MASK % N` when `key[1]` (the 2-byte slot
+    inside the 4-byte group) is set, else 0.  Only the constant's VALUE comes
+    from the contract module; the rule is restated here.
     """
-    return ((key >> dut._cfg_inst_shift) ^ ghr) % dut._cfg_num_counters
+    group = key >> dut._cfg_inst_shift
+    if (key >> 1) & 1:
+        group ^= SLOT_FOLD_MASK % dut._cfg_num_counters
+    return (group ^ ghr) % dut._cfg_num_counters
 
 
 # ---------------------------------------------------------------------------

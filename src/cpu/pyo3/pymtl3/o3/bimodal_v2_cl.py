@@ -38,6 +38,7 @@ from .interfaces.bpu_cpred_ifc_v2 import (
     CPredSquashToReqV2,
     CPredTrainReqV2,
     CPredUpdateHistReqV2,
+    slot_fold_for,
 )
 from .storage_manager_cl import StorageManager
 
@@ -55,6 +56,8 @@ class BimodalV2CL(Component):
     ):
         s._cfg_num_entries = cfg_num_entries
         s._cfg_inst_shift = cfg_inst_shift
+        # §1.6.2 / S21: the odd fold term, reduced into this table's addresses.
+        s._cfg_slot_fold = slot_fold_for(cfg_num_entries)
         s._cfg_num_threads = cfg_num_threads
         s._cfg_hist_depth = cfg_hist_depth
         if cfg_max_pending_updates is None:
@@ -446,9 +449,15 @@ class BimodalV2CL(Component):
 
         v1 `bimodal_cl.py` uses `(pc >> inst_shift) % num_entries` on the raw
         pc; v2's key is already the caller-derived `_last2byte_key(pc, size)`,
-        so the shift is not re-applied.
+        so the shift is not re-applied.  The §1.6.2 slot fold (`key[1]`, S21)
+        IS applied: bimodal has the same 4-byte-group alias this removes, and
+        no history to distinguish the pair, so it needs the fold more than
+        gshare does.
         """
-        return (key >> s._cfg_inst_shift) % s._cfg_num_entries
+        group = key >> s._cfg_inst_shift
+        if (key >> 1) & 1:
+            group ^= s._cfg_slot_fold
+        return group % s._cfg_num_entries
 
     def _compute_batch_mask(s, keys, count):
         """Read the counter table for the first `count` keys (pure read)."""

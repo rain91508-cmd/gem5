@@ -58,6 +58,7 @@ from .interfaces.bpu_cpred_ifc_v2 import (
     CPredSquashToReqV2,
     CPredTrainReqV2,
     CPredUpdateHistReqV2,
+    slot_fold_for,
 )
 from .storage_manager_cl import StorageManager
 
@@ -73,7 +74,8 @@ class GshareV2CL(Component):
         Number of 2-bit saturating counters (power of 2).
     cfg_inst_shift : int
         Log2 of instruction size, applied to the KEY before the GHR xor
-        (§7 `instShiftAmt`).
+        (§7 `instShiftAmt`).  The 4-byte group it creates is made 2-byte
+        distinguishable by the §1.6.2 slot fold, NOT by reducing this shift.
     cfg_num_threads : int
         Number of hardware threads.
     cfg_hist_depth : int
@@ -110,6 +112,8 @@ class GshareV2CL(Component):
                 f"cfg_num_counters must be a power of 2, got {cfg_num_counters}"
             )
         s._cfg_inst_shift = cfg_inst_shift
+        # §1.6.2 / S21: the odd fold term, reduced into this table's addresses.
+        s._cfg_slot_fold = slot_fold_for(cfg_num_counters)
         s._cfg_num_threads = cfg_num_threads
         s._cfg_hist_depth = cfg_hist_depth
         if cfg_max_pending_updates is None:
@@ -473,12 +477,19 @@ class GshareV2CL(Component):
         return (pc + sz - 1) & ~1
 
     def _counter_index(s, key, ghr):
-        """`index = ((key >> cfg_inst_shift) ^ ghr) % cfg_num_counters`.
+        """`index = ((group ^ slot_fold) ^ ghr) % cfg_num_counters` (§1.6.2).
 
-        The key is already the caller-derived `_last2byte_key(pc, inst_size)`
-        (§1.6.2), so no pc shift beyond `cfg_inst_shift` is applied.
+        `group = key >> cfg_inst_shift` (4-byte granularity) and `slot_fold` is
+        `s._cfg_slot_fold` when the key's 2-byte slot bit `key[1]` is set, else
+        0 — S21: without the fold a 2B branch at offset 0 and one at offset 2 of
+        the same 4-byte group share a counter, which resolve-time training and
+        the L2 per-member prediction (S15) cannot tolerate.  Dropping the shift
+        instead is not the fix — see §1.6.2's parity-hole note.
         """
-        return ((key >> s._cfg_inst_shift) ^ ghr) % s._cfg_num_counters
+        group = key >> s._cfg_inst_shift
+        if (key >> 1) & 1:
+            group ^= s._cfg_slot_fold
+        return (group ^ ghr) % s._cfg_num_counters
 
     def checkpoint_count(s, tid):
         """Live checkpoint entries for `tid` (debug/trace only: O(N) walk).

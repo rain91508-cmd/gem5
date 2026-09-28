@@ -19,9 +19,10 @@ resolve, is where the train-with-side-effect hazard hid: its train issued
 than gshare's `release_head` of the list head.
 
 Index rules differ per predictor and are recomputed here, not read from the DUT,
-so a wrong-index bug fails a pin instead of becoming a tautology:
-  gshare  `((key >> shift) ^ ghr) % num_counters`  (gshare_v2_cl.py:475-481)
-  bimodal `(key >> shift) % num_entries`, no GHR   (bimodal_v2_cl.py:444-451)
+so a wrong-index bug fails a pin instead of becoming a tautology.  Both carry the
+§1.6.2 S21 slot fold (`key[1]` XORs the reduced odd mask into the 4-byte group):
+  gshare  `((key >> shift) ^ fold ^ ghr) % num_counters`   in `_counter_index`
+  bimodal `((key >> shift) ^ fold) % num_entries`, no GHR  in `_counter_index`
 Counters are 2-bit saturating (`min(c+1,3)` / `max(c-1,0)`), taken threshold
 `>= 2`, so "saturated" means exactly 3.
 """
@@ -32,6 +33,7 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 
 import pytest  # noqa: E402
+from o3.interfaces.bpu_cpred_ifc_v2 import SLOT_FOLD_MASK  # noqa: E402
 from o3.interfaces.types import BranchType  # noqa: E402
 from test_bpu_v2_btb_install import correct, one_member_bb  # noqa: E402
 from test_bpred_unit_v2_cl import (  # noqa: E402
@@ -57,9 +59,12 @@ def bpu(request):
 def cidx(dut, key, ghr):
     """The counter index for THIS predictor, per its own normative rule."""
     n = dut._cfg_num_counters
+    group = key >> INST_SHIFT
+    if (key >> 1) & 1:
+        group ^= SLOT_FOLD_MASK % n
     if dut.cfg_cpred_type == "bimodal":
-        return (key >> INST_SHIFT) % n
-    return ((key >> INST_SHIFT) ^ ghr) % n
+        return group % n
+    return (group ^ ghr) % n
 
 
 def seed(dut, key, ghr, value):

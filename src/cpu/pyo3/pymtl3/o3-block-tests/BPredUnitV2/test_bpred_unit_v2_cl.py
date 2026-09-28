@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 #: BPU v2 §1.1/A-3 `pred_target = 0` sentinel for a terminal-less FT.
 from o3.bpred_unit_v2_cl import NO_PRED_TARGET  # noqa: E402
 from o3.interfaces.bpu_btb_ifc_v2 import BTBWindowRecord  # noqa: E402
+from o3.interfaces.bpu_cpred_ifc_v2 import SLOT_FOLD_MASK  # noqa: E402
 from o3.interfaces.bpu_predict_ifc_v2 import (  # noqa: E402
     BPUPredictFTReq,
 )
@@ -160,10 +161,13 @@ def index_of(dut, key, ghr):
     """The normative v2 counter index (§1.6.2 F-23), recomputed in the test.
 
     Deliberately NOT `dut._cpred._counter_index`: the test pins the rule the
-    spec names — `((key >> cfg_inst_shift) ^ ghr) % cfg_num_entries` — not
-    whatever the DUT happens to compute.
+    spec names — `((key >> cfg_inst_shift) ^ fold ^ ghr) % cfg_num_entries`,
+    `fold` being the S21 slot term — not whatever the DUT happens to compute.
     """
-    return ((key >> INST_SHIFT) ^ ghr) % dut._cfg_num_counters
+    group = key >> INST_SHIFT
+    if (key >> 1) & 1:
+        group ^= SLOT_FOLD_MASK % dut._cfg_num_counters
+    return (group ^ ghr) % dut._cfg_num_counters
 
 
 def last2byte_key(pc, inst_size):

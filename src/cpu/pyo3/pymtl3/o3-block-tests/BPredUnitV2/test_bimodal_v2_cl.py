@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from conftest import tick  # noqa: E402
 
 from o3.interfaces.bpu_cpred_ifc_v2 import (  # noqa: E402
+    SLOT_FOLD_MASK,
     CPredBatchLookupReq,
     CPredBatchLookupResp,
     CPredChkptAllocReq,
@@ -265,8 +266,15 @@ class TestBatchLookupIsPureRead:
 
 
 def _counter_index(dut, key):
-    """The bimodal index for a caller-derived key (PC alone, no GHR)."""
-    return (key >> dut._cfg_inst_shift) % dut._cfg_num_entries
+    """The bimodal index for a caller-derived key (PC alone, no GHR).
+
+    Restated here rather than read from the DUT: §1.6.2's rule, including the
+    S21 slot fold (`key[1]` XORs the reduced odd mask into the group).
+    """
+    group = key >> dut._cfg_inst_shift
+    if (key >> 1) & 1:
+        group ^= SLOT_FOLD_MASK % dut._cfg_num_entries
+    return group % dut._cfg_num_entries
 
 
 def _seed_counter(dut, key, value):

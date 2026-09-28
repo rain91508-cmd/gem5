@@ -73,7 +73,12 @@ class O3Params:
     # fromIQ[] at Execute via @update_ff).
     RF_READ_LATENCY = 0
     FTQEntries = 8
-    maxFTPerCycle = 4
+    maxFTPerCycle = 1  # BAC v2 §9: one fetch target generated per cycle. Was 4
+    # (a v1-era/gem5 number that no v2 block enforced — only
+    # bac_v2_cl.py:1020's comment and BAC v2 §9 asserted 1, while
+    # test_fetch_cl F-341 asserted 4, so the contradiction was tested on both
+    # sides and never reconciled). ADR-0021 §5's in-flight bound reads
+    # predict_latency x maxFTPerCycle, so this value is load-bearing now.
     maxTakenPredPerCycle = 1
     IssueWidth = 8
     SquashCheckpointInterval = 16
