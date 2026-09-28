@@ -134,7 +134,7 @@ cycles moved" claim — stream first, schedule dump if the stream matches and th
 count doesn't, and a copy-tree run before attributing anything across two
 trees.
 
-### 2A.2 — In-flight window record + finalize stage at **latency 0**
+### 2A.2 — In-flight window record + finalize stage at latency 0 — **REVERTED**, it broke an ISA test
 - **Files:** `o3/bpred_unit_v2_cl.py`. New state: the in-flight record
   `{in_flight_id, window_base, tag_image, saved_tos}` (a skid array sized
   `predict_latency × maxFTPerCycle`), the provisional-response latch, and
@@ -145,9 +145,48 @@ trees.
   moves to the finalize point (§0 I1's multi-cycle clause); `i1_violation`
   re-pointed, and a new instrument `zero_provisional_alloc` asserted (a stage-1
   accept must change no SM occupancy).
-- **Exit:** cycle-exact; `finalize_count == predict_accept_count`; the
-  zero-provisional-allocation assert is **severable** (break it deliberately once
-  to prove it bites).
+- **Exit (met, on the revised criterion):** the FULL retire log — PCs, order,
+  architectural register values, `seq=` numbers and physical-register labels — is
+  **byte-identical to HEAD** on `rv64ui-p-add`, `rv64mi-p-csr` and
+  `rv64ua-p-lrsc` at a fixed permutation seed, with the other tree supplied by a
+  real checkout through `PYO3_PYMTL3_COPY`. `accept_count == finalize_count ==
+  alloc_total` is pinned per window; `provisional_alloc` is the should-never-fire
+  counter, and its severability is structural: only an allocation performed while
+  the accept guard is set, or a finalize with no record in flight, can raise it.
+
+- **Outcome: reverted.** It passed the predictor suites, all three block suites and
+  the retire-log comparison — and still **broke `rv64ui-p-bge`** deterministically
+  in the composed ISA gate (2/2 runs; `bne` also failed once, then passed: two
+  *different* tests across runs, so treat any single-run pass there as noise). At
+  HEAD all three of bge/bne/bgeu pass. Bisect got one step: the checkpoint payload
+  source is **excluded** — forcing `_finalize_window` to read the live register
+  again, exactly as before the split, still failed. Untouched suspects are the
+  accept-side read of `cpred_curr_ghr` and the new `up_process` load/pay sites
+  (`_next_accept_count` etc. were inserted next to a `_next_* = _state_*` block
+  whose loads sit inside a conditional, so the counters may not be loaded every
+  pass — a census bug at worst, and that is the next thing to check).
+- **Process lesson, adopted as a rule for 2A.3+: `rv64ui-p-bge` takes 5 seconds.**
+  The composed ISA tests for the branch classes are the cheapest real gate this
+  model has, and they go in the loop *from the first edit*, not after a suite
+  pass. Retire-log identity on three sampled ELFs is evidence about those three
+  ELFs. 2A.1/2A.2 both illustrate it: the criterion is right, the *sampling* was
+  the weak part.
+- **The R19 finding — a discipline rule that turned out to be load-bearing.** The
+  first implementation had stage 1 write `_next_inflight_id` and a persistent
+  `_inflight` list from inside the `predict_ft` **callee**, which this file's own
+  comments forbid (R19/R_FV05: a CalleeIfcCL may write `_pending_*`, never
+  `_next_*`). Measured consequences, none of them stylistic: the retire log
+  diverged from HEAD on `rv64mi-p-csr` in **132 lines** (same PCs, same
+  architectural values, different `seq=` and phys-reg labels), and the composed
+  Testbench **failed an ISA test, `rv64ui-p-bgeu`**. Moving the record into a
+  `_pending_inflight[tid]` buffer paid and cleared by `up_process` made all three
+  retire logs bit-identical again and the failure disappear.
+- **Datum for the parallel scheduling investigation:** so a callee writing
+  `_next_*` produces real timing divergence in this model, while genuinely inert
+  perturbations (an unread attribute, private or public; a new pending buffer; a
+  new payment loop) produce none in the schedule dump or the counts. That points
+  at same-cycle visibility of `_next_*` state rather than at block-order
+  permutation per se.
 
 ### 2A.3 — BAC lookahead PC, advance-on-finalize (still latency 0)
 - **Files:** `o3/bac_v2_cl.py` (`_state_lookaheadPC` per tid, `_next_*` mirrors,
