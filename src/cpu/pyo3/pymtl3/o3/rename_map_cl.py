@@ -1365,87 +1365,13 @@ class RenameMapCL(Component):
                 s._pending_ckpt_restore = None
                 s._pending_arch_restore = None
             else:
-                # 0a. Phys reg invariant assertion (always on, FIP-gated).
-                #     Checks at START of @update_ff (before any updates),
-                #     so both spec_map and FreeList reflect the same
-                #     committed state from the previous cycle.  This
-                #     avoids false positives from pending alloc/bypass
-                #     that haven't been applied yet.
-                #     For each class c: no phys reg in BOTH FreeList and
-                #     spec_map (double-allocation).  Reports in_flight
-                #     count (regs neither free nor mapped - in ROB as
-                #     prev_phys).  Negative in_flight = double-counting.
-                #     SKIPPED when FreeList has pending frees (FIP), since
-                #     those regs are neither in the free list nor in the
-                #     spec_map yet, causing false in_flight positives.
-                _has_pending_frees = any(s.free_list._pending_free_valid)
-                if not _has_pending_frees:
-                    for _c in range(s._cfg_num_renameable_classes):
-                        if s._cfg_num_phys_regs_per_class[_c] == 0:
-                            continue
-                        _depth = max(1, s._cfg_num_phys_regs_per_class[_c])
-                        _fl_count = s.free_list._state_count[_c]
-                        _mapped = set()
-                        for _t in range(s._cfg_max_threads):
-                            for _a in range(s._cfg_max_arch_regs):
-                                if _a < s._cfg_num_arch_regs_per_class[_c]:
-                                    _pr = s._state_spec_map[_t][_c][_a]
-                                    _mapped.add(_pr.flat_index)
-                        _free = set()
-                        for _k in range(s._cfg_max_phys_regs):
-                            if _k < _fl_count:
-                                _idx = (
-                                    s.free_list._state_head[_c] + _k
-                                ) % _depth
-                                _free.add(
-                                    s.free_list._state_free_list[_c][
-                                        _idx
-                                    ].flat_index
-                                )
-                        _overlap = _free & _mapped
-                        if _overlap:
-                            # Pre-allocated per-source detail (R24-clean):
-                            # the source list feeds only the assert message.
-                            _src = [None] * (
-                                s._cfg_max_threads * s._cfg_max_arch_regs
-                            )
-                            _src_count = 0
-                            for _t in range(s._cfg_max_threads):
-                                for _a in range(s._cfg_max_arch_regs):
-                                    if _a < s._cfg_num_arch_regs_per_class[_c]:
-                                        _pr = s._state_spec_map[_t][_c][_a]
-                                        if _pr.flat_index in _overlap:
-                                            _src[_src_count] = (_t, _a)
-                                            _src_count += 1
-                            assert False, (
-                                f"BGE_DBG PHYS_REG_INVARIANT cyc={_dbg_top._sim.simulated_cycles}: "
-                                f"DOUBLE-ALLOC class={_c} "
-                                f"phys_regs={_overlap} "
-                                f"free_count={_fl_count} "
-                                f"mapped_count={len(_mapped)} "
-                                f"arch_src={_src[:_src_count]} "
-                                f"fl_head={s.free_list._state_head[_c]} "
-                                f"fl_tail={s.free_list._state_tail[_c]} "
-                                f"pend_bypass={s._pending_bypass_apply is not None} "
-                                f"pend_set={s._pending_set_apply is not None} "
-                                f"pend_commit={s._pending_commit_count > 0} "
-                                f"pend_ckpt_restore={s._pending_ckpt_restore is not None} "
-                                f"pend_arch_restore={s._pending_arch_restore is not None} "
-                                f"restore_done={s._state_restore_done} "
-                                f"save_done={s._state_save_done} "
-                                f"ckpt_valid={s._state_ckpt_valid}",
-                            )
-                        _total = s._cfg_num_phys_regs_per_class[_c]
-                        _in_flight = _total - _fl_count - len(_mapped)
-                        if _in_flight < 0:
-                            assert False, (
-                                f"BGE_DBG PHYS_REG_INVARIANT: "
-                                f"class={_c} total={_total} "
-                                f"free={_fl_count} mapped={len(_mapped)} "
-                                f"in_flight={_in_flight} "
-                                f"(NEGATIVE - double counting!)",
-                            )
-
+                # 0a. Phys reg invariant: MOVED to the comb phase — see
+                #     check_phys_reg_invariant(), called from rename's
+                #     up_rename.  The @update_ff must stay a pure Layer-5
+                #     latch: reading another component's flip-time state
+                #     here (free_list._state_*/_pending_free_valid) made
+                #     the ff schedule order load-bearing, and register
+                #     updates have no order.
                 # 0. Apply pending commit setEntry (is_commit=True path ONLY).
                 #    MUST run BEFORE arch_map_restore (1a) and
                 #    checkpoint_restore (1b) so that:
@@ -1728,6 +1654,99 @@ class RenameMapCL(Component):
                     s._state_ckpt_overflow = False
 
         s.up_rename_map = up_rename_map
+
+        def check_phys_reg_invariant():
+            """Phys reg invariant (FIP-gated), comb-phase form.
+
+            Runs from rename's up_rename (comb), where spec_map and
+            FreeList are the same committed vintage BY CONSTRUCTION
+            (both only change at the ff boundary).  The old placement
+            at the top of up_rename_map read free_list flip-time state
+            cross-component, making the ff schedule order load-bearing.
+            """
+            # 0a. Phys reg invariant assertion (always on, FIP-gated).
+            #     Checks at START of @update_ff (before any updates),
+            #     so both spec_map and FreeList reflect the same
+            #     committed state from the previous cycle.  This
+            #     avoids false positives from pending alloc/bypass
+            #     that haven't been applied yet.
+            #     For each class c: no phys reg in BOTH FreeList and
+            #     spec_map (double-allocation).  Reports in_flight
+            #     count (regs neither free nor mapped - in ROB as
+            #     prev_phys).  Negative in_flight = double-counting.
+            #     SKIPPED when FreeList has pending frees (FIP), since
+            #     those regs are neither in the free list nor in the
+            #     spec_map yet, causing false in_flight positives.
+            _has_pending_frees = any(s.free_list._pending_free_valid)
+            if not _has_pending_frees:
+                for _c in range(s._cfg_num_renameable_classes):
+                    if s._cfg_num_phys_regs_per_class[_c] == 0:
+                        continue
+                    _depth = max(1, s._cfg_num_phys_regs_per_class[_c])
+                    _fl_count = s.free_list._state_count[_c]
+                    _mapped = set()
+                    for _t in range(s._cfg_max_threads):
+                        for _a in range(s._cfg_max_arch_regs):
+                            if _a < s._cfg_num_arch_regs_per_class[_c]:
+                                _pr = s._state_spec_map[_t][_c][_a]
+                                _mapped.add(_pr.flat_index)
+                    _free = set()
+                    for _k in range(s._cfg_max_phys_regs):
+                        if _k < _fl_count:
+                            _idx = (
+                                s.free_list._state_head[_c] + _k
+                            ) % _depth
+                            _free.add(
+                                s.free_list._state_free_list[_c][
+                                    _idx
+                                ].flat_index
+                            )
+                    _overlap = _free & _mapped
+                    if _overlap:
+                        # Pre-allocated per-source detail (R24-clean):
+                        # the source list feeds only the assert message.
+                        _src = [None] * (
+                            s._cfg_max_threads * s._cfg_max_arch_regs
+                        )
+                        _src_count = 0
+                        for _t in range(s._cfg_max_threads):
+                            for _a in range(s._cfg_max_arch_regs):
+                                if _a < s._cfg_num_arch_regs_per_class[_c]:
+                                    _pr = s._state_spec_map[_t][_c][_a]
+                                    if _pr.flat_index in _overlap:
+                                        _src[_src_count] = (_t, _a)
+                                        _src_count += 1
+                        assert False, (
+                            f"BGE_DBG PHYS_REG_INVARIANT cyc={_dbg_top._sim.simulated_cycles}: "
+                            f"DOUBLE-ALLOC class={_c} "
+                            f"phys_regs={_overlap} "
+                            f"free_count={_fl_count} "
+                            f"mapped_count={len(_mapped)} "
+                            f"arch_src={_src[:_src_count]} "
+                            f"fl_head={s.free_list._state_head[_c]} "
+                            f"fl_tail={s.free_list._state_tail[_c]} "
+                            f"pend_bypass={s._pending_bypass_apply is not None} "
+                            f"pend_set={s._pending_set_apply is not None} "
+                            f"pend_commit={s._pending_commit_count > 0} "
+                            f"pend_ckpt_restore={s._pending_ckpt_restore is not None} "
+                            f"pend_arch_restore={s._pending_arch_restore is not None} "
+                            f"restore_done={s._state_restore_done} "
+                            f"save_done={s._state_save_done} "
+                            f"ckpt_valid={s._state_ckpt_valid}",
+                        )
+                    _total = s._cfg_num_phys_regs_per_class[_c]
+                    _in_flight = _total - _fl_count - len(_mapped)
+                    if _in_flight < 0:
+                        assert False, (
+                            f"BGE_DBG PHYS_REG_INVARIANT: "
+                            f"class={_c} total={_total} "
+                            f"free={_fl_count} mapped={len(_mapped)} "
+                            f"in_flight={_in_flight} "
+                            f"(NEGATIVE - double counting!)",
+                        )
+
+        s.check_phys_reg_invariant = check_phys_reg_invariant
+
 
         # ==================================================================
         # Public accessors (for testing and external wiring)
