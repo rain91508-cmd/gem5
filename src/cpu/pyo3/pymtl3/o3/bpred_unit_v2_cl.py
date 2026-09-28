@@ -606,6 +606,25 @@ class BPredUnitV2CL(Component):
         s._state_predict_refused = [0] * cfg_num_threads
         s._next_predict_refused = [0] * cfg_num_threads
         s._pending_predict_refused = [False] * cfg_num_threads
+
+        # --- 2A.2 step 1: the accept record + censuses, no reordering ------
+        # Nothing moves yet: the allocation statements stay exactly where they
+        # are.  This step only adds the window record and the counters, so a
+        # failure here implicates the addition itself and not the split.
+        # R19/R_FV05: a CalleeIfcCL may write `_pending_*` but never `_next_*`,
+        # so both stages mark pending buffers and `up_process` pays them.
+        # `in_flight_id` is the tid slot index, never a seqnum (ADR-0049 §4 D1).
+        s._cfg_inflight_bound = cfg_predict_latency if cfg_l2_enable else 1
+        s._pending_inflight = [None] * cfg_num_threads
+        s._state_accept_count = 0
+        s._state_finalize_count = 0
+        s._state_provisional_alloc = 0
+        s._next_accept_count = 0
+        s._next_finalize_count = 0
+        s._next_provisional_alloc = 0
+        s._pending_accept = [0] * cfg_num_threads
+        s._pending_finalize = [0] * cfg_num_threads
+        s._pending_provisional_alloc = [0] * cfg_num_threads
         s._state_stall_cycles = [0] * cfg_num_threads
         s._next_stall_cycles = [0] * cfg_num_threads
         # The detector needs two facts this block does not own: the ROB is
@@ -1153,10 +1172,9 @@ class BPredUnitV2CL(Component):
                         -1,
                         NO_PRED_TARGET,
                     )
+                h0_image = s.cpred_curr_ghr(tid)
                 row_idx = s.hist_alloc(tid, _make_row(tid))
-                ckpt_idx = s.cpred_chkpt_alloc(
-                    _make_ckpt_req(s.cpred_curr_ghr(tid))
-                )
+                ckpt_idx = s.cpred_chkpt_alloc(_make_ckpt_req(h0_image))
                 # The row's own H0 image (I1): the row records WHICH
                 # checkpoint holds its H0, so a later commit/squash trains at
                 # exactly the image this BB looked up with — never the live
@@ -1165,6 +1183,20 @@ class BPredUnitV2CL(Component):
                 alloc_row = _row_at(row_idx)
                 alloc_row["ckpt_idx"] = ckpt_idx
                 allocated = 1
+                # 2A.2 step 1: mark the window that was accepted and finalized
+                # in this call, and the censuses that prove the two stages stay
+                # 1:1 once 2A.5 separates them in time.
+                # The record is the value the checkpoint was allocated WITH, read
+                # once at that point — so when 2A.2's relocation lands (it is
+                # BLOCKED; see the note in the plan) the record and the payload
+                # cannot disagree.
+                s._pending_inflight[tid] = {
+                    'in_flight_id': tid,
+                    'window_base': req.window_base,
+                    'tag_image': h0_image,
+                }
+                s._pending_accept[tid] = 1
+                s._pending_finalize[tid] = 1
 
             # --- §0 I1, evaluated AT THIS PREDICT (§1.5, 2026-09-24) --------
             # `row.ckpt.ghr != live _ghr` on the SAME two settled views this
@@ -2280,6 +2312,9 @@ class BPredUnitV2CL(Component):
                 s._next_predict_refused[tid] = s._state_predict_refused[tid]
                 s._next_stall_cycles[tid] = s._state_stall_cycles[tid]
             s._next_alloc_total = s._state_alloc_total
+            s._next_accept_count = s._state_accept_count
+            s._next_finalize_count = s._state_finalize_count
+            s._next_provisional_alloc = s._state_provisional_alloc
             s._next_rel_commit = s._state_rel_commit
             s._next_rel_squash = s._state_rel_squash
             s._next_predicted_ft = s._state_predicted_ft
@@ -2356,6 +2391,17 @@ class BPredUnitV2CL(Component):
                     s._pending_predict_refused[tid] = False
                 else:
                     s._next_predict_refused[tid] = 0
+
+            # --- 2A.2 step 1: pay the accept/finalize marks ----------------
+            for tid in range(s.cfg_num_threads):
+                if s._pending_inflight[tid] is not None:
+                    s._pending_inflight[tid] = None
+                s._next_accept_count += s._pending_accept[tid]
+                s._next_finalize_count += s._pending_finalize[tid]
+                s._next_provisional_alloc += s._pending_provisional_alloc[tid]
+                s._pending_accept[tid] = 0
+                s._pending_finalize[tid] = 0
+                s._pending_provisional_alloc[tid] = 0
 
             # --- update() (§3.3) ----------------------------------------
             # Plan Fix 7: this loop was DUPLICATED verbatim.  The first copy
@@ -2498,6 +2544,12 @@ class BPredUnitV2CL(Component):
                 s._state_stall_cycles = [0] * cfg_num_threads
                 s._next_stall_cycles = [0] * cfg_num_threads
                 s._next_alloc_total = 0
+                s._next_accept_count = 0
+                s._next_finalize_count = 0
+                s._next_provisional_alloc = 0
+                s._state_accept_count = 0
+                s._state_finalize_count = 0
+                s._state_provisional_alloc = 0
                 s._next_rel_commit = 0
                 s._next_rel_squash = 0
                 s._next_predicted_ft = 0
@@ -2517,6 +2569,9 @@ class BPredUnitV2CL(Component):
                     s._state_ANB[tid] = s._next_ANB[tid]
                     s._state_cur_bb_idx[tid] = s._next_cur_bb_idx[tid]
                 s._state_alloc_total = s._next_alloc_total
+                s._state_accept_count = s._next_accept_count
+                s._state_finalize_count = s._next_finalize_count
+                s._state_provisional_alloc = s._next_provisional_alloc
                 s._state_rel_commit = s._next_rel_commit
                 s._state_rel_squash = s._next_rel_squash
                 s._state_predicted_ft = s._next_predicted_ft
