@@ -233,17 +233,38 @@ trees.
   at same-cycle visibility of `_next_*` state rather than at block-order
   permutation per se.
 
-### 2A.3 — BAC lookahead PC, advance-on-finalize (still latency 0)
+### 2A.3 — BAC lookahead PC, advance-on-finalize (still latency 0) — **DONE, cycle-exact**
 - **Files:** `o3/bac_v2_cl.py` (`_state_lookaheadPC` per tid, `_next_*` mirrors,
-  P0/P1 order), `o3/interfaces/bpu_predict_ifc_v2.py` (`BPUPredictFTReq` → accept
-  bit; new `BPUProvisionalResp` and `BPUFinalizedRecord` shapes), BAC §4.6/§3.1,
-  BPU §1.1/§1.8.
+  P0/P1 order), BAC §4.6/§3.1, BPU §1.1/§1.8.
 - **The two-PC discipline** (ADR-0049 §3, BAC §4.6): `bacPC`/FTQ/committed history
   move **only** on finalized records; the lookahead PC advances on provisional
   responses. At latency 0 the two are the same cycle, so behavior is unchanged and
   the *plumbing* is what lands.
-- **Exit:** cycle-exact; a new pin proving `lookaheadPC == bacPC` at every
-  finalize when latency is 0.
+- **`BPUProvisionalResp` / `BPUFinalizedRecord` are DEFERRED to 2A.5** (revision of
+  this section's original file list). Two reasons: `bpu_predict_ifc_v2.py` declares
+  itself FROZEN at Layer 0, and this package has no consumer for either shape, so
+  adding them now buys a dead dataclass — the same class of surface step 1 spent a
+  whole pass deleting ("a field with no producer, an arm with no test, both
+  green"). The accept bit is deferred with them for the same reason.
+- **What landed instead:** generation now *reads* `lookaheadPC`; the provisional
+  response advances it; `ftq_insert` + the `bacPC` advance are the finalize leg.
+  Seven committed-PC reset sites were enumerated and paired (`_squash`, `set_pc`,
+  `clear_states`, deactivate, the `up_commit` reset mirror) — that enumeration is
+  the actual content of this package, and the §4.6 parity check is what proves it
+  complete.
+- **Exit met:** cycle-exact. `rv64ui-p-bge` 2727 / `rv64ui-p-add` 2454, FULL retire
+  logs byte-identical to HEAD under a HEAD worktree via `PYO3_PYMTL3_COPY`; gate
+  bge/bne/bgeu 3 passed; BACV2 91 (7 new `TestBACV2LookaheadPC` pins), Fetch 208,
+  Decode 115, FrontEnd 16, FTQ 168, BPredUnitV2 293+1xf.
+- **The parity check has teeth — mutation-verified, and the mutation caught me.**
+  Dropping the `_squash` mirror makes `rv64ui-p-bge`/`bgeu` fail in 2.3 s with
+  `BAC §4.6: lookaheadPC 0x800000e0 != bacPC 0x80000050`, i.e. the check names the
+  split rather than corrupting silently. Restoring it by `cp good ../bac_v2_cl.py`
+  from inside `Testbench/` did **not** restore the model (wrong `..`) — it wrote a
+  stray file into `o3-block-tests/` and left the mutation in place, which is why
+  the new squash pin failed. A block test caught a mistake an ISA run would also
+  have caught but attributed to something else; the stray is removed and the final
+  bytes are the ones re-verified above.
 
 ### 2A.4 — Retry leg + kill set, still latency 0
 - **Files:** `o3/bac_v2_cl.py` (retry consume **before** generation; restore
