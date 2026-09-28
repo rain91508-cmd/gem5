@@ -1467,13 +1467,15 @@ class BPredUnitV2CL(Component):
             The predicate (R5/R7/A2), one law for the three cases:
 
                 resident = pc's branch was a BTB-resident member of this row's FT
-                arms     = resolved taken and not (DirectCond and resident)
-                                                         # §3.5 conditions 1-5b
+                arms     = resolved taken                  # §3.5 condition 1;
+                          5b's agreement test moved to BTBv2CL._write_cell (S6)
                 trains   = conditional class and (resident or arms)
 
             `arms` doubles as "this resolve creates the entry", which is why a
             taken-after-miss trains: the install it issues asserts a taken
-            direction, and an untrained counter would contradict it.
+            direction, and an untrained counter would contradict it.  For a branch
+            that is ALREADY resident the same request is a no-op write or a repair,
+            decided by the array — the resolve does not and cannot know which.
             """
             anchor = ev.bc_resolve_bb_idx
             # Range/None guards BEFORE the row read. `_row_at` indexes the hist
@@ -1513,9 +1515,13 @@ class BPredUnitV2CL(Component):
             taken = bool(ev.bc_resolve_taken)
             bt = int(ev.bc_resolve_branch_type)
             resident = _btb_resident(row, pc)
-            arms = taken and not (
-                bt == int(BranchType.DirectCond) and resident
-            )
+            # ADR-0049 §9 / ruling S6 as implemented: condition 5b's agreement test
+            # is evaluated by `BTBv2CL._write_cell`, which is the only holder of the
+            # record, so every taken resolve EMITS an install and the array keeps or
+            # repairs.  The residency term survives only where it belongs -- the
+            # training predicate below, which decides whether a counter exists to
+            # train at all.
+            arms = taken
             if _is_cond_class(bt) and (resident or arms):
                 import os as _os_res
 
@@ -1554,28 +1560,22 @@ class BPredUnitV2CL(Component):
                 s._next_resolve_install = s._next_resolve_install + 1
 
         def _do_update(tid, ev):
-            """§3.3 `update()` — commit-time release (+ the DEFERRED train).
+            """§3.3 `update()` — commit-time release, and nothing else.
 
             ```
             row = hist_get(ev.bb_idx)
-            if ev.train_member and row.valid:
-                if cfg_cpred_train_mode == "commit":   # <-- MODE GATE
-                    ft_off = (ev.pc - row.ft_wbase) >> 1
-                    if row.ft_bitmap[ft_off]:
-                        train{key, taken=ev.pred, squashed=0,
-                              ckpt_idx=row.ckpt_idx}     # row's own H0 (I1)
             if row.valid and ev.bb_idx != hist.head(tid):
                 release the head row + its ckpts             # I4, once
             ```
 
-            **Mode routing (D4).**  `cfg_cpred_train_mode` is the SINGLE
-            routing decision for which arm writes counters (§3.3's table):
-            `squash` (default) -> the §3.4-1 corrective only; `commit` -> this
-            arm only.  There is no per-member "already trained" state and none
-            is needed, because the two arms are mutually exclusive per mode.
-            **Plan D11 defers commit mode**, so at this landing the arm is
-            unreachable — but the gate is written here, in the one place it
-            belongs, so the routing is total rather than absent.
+            **ADR-0048 deleted this arm's train step.**  It once carried a
+            per-member counter write gated by `cfg_cpred_train_mode`; that knob,
+            `SUPPORTED_TRAIN_MODES` and the request's `train_member`/`squashed`
+            payload are all gone, because §3.8's resolve is the model's only
+            counter writer — a commit that wrote counters would double-write the
+            ones a correct prediction produced, which is exactly the event the
+            old mispredict-only arm could not see.  Release stays here: it belongs
+            to the retire, not to the direction.
 
             **Release rule (§3.3 REVISED 2026-09-22, plan Fix 1).**  A commit
             whose `bb_idx` DISAGREES with the hist head releases the head row:

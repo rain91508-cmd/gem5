@@ -194,7 +194,11 @@ class TestCensusIsNonVacuous:
         assert census(bpu)[0] == 0, "census must start clean"
         for _ in range(5):
             resolve_only(bpu, bb, WBASE, 0x9000, taken=True)
-        assert census(bpu) == (5, 0), f"expected 5 trains, got {census(bpu)}"
+        # 5 trains, and 5 installs ISSUED: under S6 as implemented the resolve
+        # emits on every taken resolution and `BTBv2CL._write_cell` decides
+        # whether the cell changes, so the install census counts requests, not
+        # writes (the write-level agreement test is pinned in test_btb_v2_cl.py).
+        assert census(bpu) == (5, 5), f"expected 5 trains / 5 emits, got {census(bpu)}"
 
     def test_severing_the_arm_by_class_drives_the_census_to_zero(self, bpu):
         """Non-vacuity per §6's assertion-A discipline: a constructed case that

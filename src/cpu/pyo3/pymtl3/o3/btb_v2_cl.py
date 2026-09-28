@@ -801,6 +801,42 @@ class BTBv2CL(Component):
                 need = need + 1
             return need
 
+        def _record_agrees(old, inst, set_idx):
+            """§3.5 condition 5b: does the live cell already say what this install says?
+
+            The test lives in the ARRAY because it is the only holder of the
+            record.  The BB row is pointer-only (BPU v2 §2.1) — it carries
+            `ft_wbase`/`ft_bitmap`, never a target or a branch class — so a
+            resolve could not compare without taking a second read of an array the
+            design declares 1R1W (ADR-0049 §9), for a value the predict read
+            cycles earlier.
+
+            Per cell this decides only whether the cell is rewritten; the same
+            predicate drives `_group_agrees`, and that is the one that removes the
+            admission and LRU side effects.  A mismatch is the REPAIR ruling S6
+            exists to allow: residency alone must never block it.
+            """
+            if not old.valid:
+                return False
+            if (
+                old.br_type != inst.br_type
+                or old.is_call != inst.is_call
+                or old.is_return != inst.is_return
+                or old.is_indirect != inst.is_indirect
+                or old.is_uncond != inst.is_uncond
+                or old.inst_size != inst.inst_size
+            ):
+                return False
+            if _wants_slot(inst):
+                # Slot consumers keep the address in the per-set pool.
+                if not old.is_valid or old.slot == 0:
+                    return False
+                held = s._next_targets[set_idx * s._cfg_pool + old.slot]
+                return int(held.target) == int(inst.target)
+            # Metadata-only incoming record (return / indirect): the class fields
+            # above are its whole payload.
+            return True
+
         def _write_cell(i, set_idx, way, off):
             """Write one install into a way cell, claiming a pool slot if needed.
 
@@ -823,6 +859,8 @@ class BTBv2CL(Component):
             old = s._next_records[
                 (set_idx * s._cfg_ways + way) * s._cfg_slots + off
             ]
+            if _record_agrees(old, inst, set_idx):
+                return
             newrec = _make_record(
                 off,
                 0,
@@ -957,6 +995,32 @@ class BTBv2CL(Component):
                     row[j] = lru[j]
             s._next_lru[set_idx] = row
 
+        def _drop_group(set_idx, tag):
+            """Invalidate every pending install of the given window group."""
+            for j in range(s._cfg_update_pending):
+                if _same_window(j, set_idx, tag):
+                    s._pending_installs[j].valid = False
+
+        def _group_agrees(set_idx, way, tag):
+            """Does the way already hold EVERY member of this group, unchanged?
+
+            Uses the same per-cell test as `_write_cell`, so a group that
+            pre-admission-drops and a cell that `_write_cell` skips can never
+            disagree about what "already says this" means.
+            """
+            for j in range(s._cfg_update_pending):
+                if not _same_window(j, set_idx, tag):
+                    continue
+                off = _cell_offset(j)
+                if off >= s._cfg_slots:
+                    continue
+                old = s._next_records[
+                    (set_idx * s._cfg_ways + way) * s._cfg_slots + off
+                ]
+                if not _record_agrees(old, s._pending_installs[j], set_idx):
+                    return False
+            return True
+
         def _apply_installs():
             """§3.6 admission 1-4 for this pass's pending installs."""
             for i in range(s._cfg_update_pending):
@@ -980,6 +1044,18 @@ class BTBv2CL(Component):
                 # hits a way whose siblings fill the pool is itself the dense
                 # sibling set to rebuild, so that way is destroyed and re-created
                 # from the group.
+                # S6 pre-admission no-op: a group whose every member already
+                # lives in a matching way with matching content is not a write at
+                # all.  Dropping it BEFORE the admission work matters: an install
+                # request is not free -- it re-marks the way live and promotes it
+                # in the LRU -- so a hot loop branch that re-installs its own
+                # identical record every iteration would perturb replacement state
+                # for the whole set.  Measured on rv64ua-p-lrsc: suppressing only
+                # the cell write (inside `_write_cell`) cost +1874 cycles exactly
+                # because that churn stayed.
+                if way >= 0 and _group_agrees(set_idx, way, tag):
+                    _drop_group(set_idx, tag)
+                    continue
                 if way < 0 or _free_slot_count(set_idx) < needed:
                     if way >= 0:
                         s._evict_way_next(set_idx, way)

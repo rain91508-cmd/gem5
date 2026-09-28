@@ -282,28 +282,40 @@ class TestL5BtbInstall:
 # ---------------------------------------------------------------------------
 
 
-class TestDirectCondResidencyFilter:
-    """§3.5 condition 5b (ruled 2026-09-25): a DIRECT CONDITIONAL that was
-    already a BTB-resident member of its own predict-time FT emits NO install
-    request.  The motive is the BTB's few write ports; the predicate is
-    DERIVED from the row (`ft_wbase` + `ft_bitmap`), never signalled (§1.3
-    F-3).  Every other class is in the ending FT by construction and always
-    installs.
+class TestInstallIssuance:
+    """§3.5 as IMPLEMENTED under ruling S6 (ADR-0049 §9): condition 1 arms the
+    install on every taken resolution, and the AGREEMENT test lives in
+    `BTBv2CL._write_cell` — the only site that holds the record.  Pinned here is
+    EMISSION; the write/no-write decision is pinned in `test_btb_v2_cl.py`.
 
-    The accepted consequence — recorded in §3.5 as (b), not hidden here — is
-    that a resident record holding a WRONG target can no longer be repaired by
-    an install, because every target-repair case is resident by construction
-    (the taken terminal's offset is in the bitmap).
+    Two facts the old emission filter got wrong, both found by 2A.0:
+
+      * `btb_resident()` is BITMAP residency — a property of the anchor row
+        (`ft_wbase` + `ft_bitmap`), not of the array.  A row can call a branch
+        resident while the array holds no such record (evicted, or never landed),
+        and suppressing on that test lost the allocation outright: a branch the
+        BTB does not hold is predicted not-taken, so it mispredicted forever.
+      * a taken terminal's offset is in `ft_bitmap` BY CONSTRUCTION, so a
+        residency-only suppression also blocked every target REPAIR — §3.5's
+        consequence (b), the exposure S6 exists to close.
     """
 
-    def test_a_resident_directcond_installs_nothing(self):
+    def test_a_resident_directcond_still_emits_an_install(self):
         b = make_bpu_v2()
         r = one_member_bb(b)  # the member IS pc 0x1000
         assert b.btb_resident(row_of(b, r.bb_idx), 0x1000) is True
-        correct(b, r.bb_idx, 0x1000, 0x9000, True)
         assert probe_btb_window(b, WBASE) == [], (
-            "condition 5b: a resident DirectCond must emit no install request "
+            "precondition: the row calls the branch resident while the ARRAY "
+            "holds nothing — the case the old filter could not distinguish"
+        )
+        correct(b, r.bb_idx, 0x1000, 0x9000, True)
+        assert len(probe_btb_window(b, WBASE)) == 1, (
+            "condition 1 arms the install and the array writes, because "
+            f"residency alone must never block a record this array lacks "
             f"(got {len(probe_btb_window(b, WBASE))} record(s))"
+        )
+        assert b._state_resolve_install == 1, (
+            "the emission census must count the request that was issued"
         )
 
     def test_a_nonresident_directcond_installs(self):

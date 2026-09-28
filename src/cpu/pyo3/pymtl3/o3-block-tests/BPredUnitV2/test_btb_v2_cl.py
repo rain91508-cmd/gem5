@@ -27,6 +27,8 @@ v1 BTB contract (`btb_cl.py`, `test_btb_cl.py::test_access_hit_after_install`).
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(__file__))
 
 from conftest import tick
@@ -1047,3 +1049,181 @@ def test_metadata_only_records_do_not_trip_the_slot_claim_assertion():
     resp = read(btb, a)
     assert resp.count == 3
     assert all(r.slot == 0 and r.is_valid is False for r in resp.records)
+
+
+# ---------------------------------------------------------------------------
+# L1.6c — §3.5 condition 5b as IMPLEMENTED under ruling S6 (ADR-0049 §9): the
+# agreement test lives in the WRITE path, because `_write_cell` is the only site
+# that holds the record.  The BB row is pointer-only (BPU v2 §2.1) and carries no
+# target or class, so a resolve could not compare without a second read of an
+# array the design declares 1R1W.
+# ---------------------------------------------------------------------------
+
+
+def _cell_of(resp, off):
+    for r in resp.records:
+        if r.offset == off:
+            return r
+    raise AssertionError(f"no record at offset {off}: {resp.records}")
+
+
+def test_an_identical_reinstall_leaves_the_record_undisturbed():
+    """Agreement -> the record still says exactly what it said.
+
+    Pinned as an EFFECT, not as a mechanism: a suppressed write and a redundant
+    write of identical values are indistinguishable from outside the array, so
+    what this guarantees is the requirement itself.  The direction where a real
+    bug would live -- a FALSE agreement swallowing a repair -- is pinned by the
+    parametrized test below, which is the non-vacuity half.
+    """
+    btb = make_btb(cfg_num_sets=1)
+    base = 0x6200
+    install(btb, base + 2 * 5, target=0xCCCC, br_type=int(BranchType.DirectCond))
+    settle(btb)
+    before = _cell_of(read(btb, base), 5)
+    snapshot = (before.offset, before.target, before.br_type, before.inst_size,
+                before.slot, before.is_valid)
+
+    install(btb, base + 2 * 5, target=0xCCCC, br_type=int(BranchType.DirectCond))
+    settle(btb)
+    after = _cell_of(read(btb, base), 5)
+    assert (
+        after.offset,
+        after.target,
+        after.br_type,
+        after.inst_size,
+        after.slot,
+        after.is_valid,
+    ) == snapshot, "an agreeing re-install must not disturb the record"
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("target", 0xDDDD),
+        ("br_type", int(BranchType.DirectUncond)),
+        ("is_call", True),
+        ("is_return", True),
+        ("is_indirect", True),
+        ("is_uncond", True),
+        ("inst_size", 0),
+    ],
+    ids=["target", "br_type", "is_call", "is_return", "is_indirect",
+         "is_uncond", "inst_size"],
+)
+def test_a_difference_in_any_compared_field_always_writes(field, value):
+    """Every field `_record_agrees` reads must be able to force a write ALONE.
+
+    Ruling S6 exists to let a stale record be repaired, so the comparison may
+    only ever suppress the case that genuinely agrees: a branch whose target
+    moved, whose class changed, or whose size (and therefore slot alignment)
+    changed must all reach the cell.  A false agreement is silent -- the record
+    keeps mispredicting and no correctness suite sees it -- which is why this is
+    seven pins rather than one.
+    """
+    btb = make_btb(cfg_num_sets=1)
+    base = 0x6400
+    off = 3
+    install(
+        btb,
+        base + 2 * off,
+        target=0x1111,
+        br_type=int(BranchType.DirectCond),
+        inst_size=1,
+    )
+    settle(btb)
+    kwargs = {
+        "target": 0x1111,
+        "br_type": int(BranchType.DirectCond),
+        "is_call": False,
+        "is_return": False,
+        "is_indirect": False,
+        "is_uncond": False,
+        "inst_size": 1,
+    }
+    kwargs[field] = value
+    install(btb, base + 2 * off, **kwargs)
+    settle(btb)
+    rec = _cell_of(read(btb, base), off)
+    assert getattr(rec, field) == value, (
+        f"a {field} change was agreed with: the repair never reached the cell "
+        f"(read back {getattr(rec, field)!r})"
+    )
+
+
+def test_a_target_repair_keeps_the_slot_it_already_held():
+    """S6's repair is an IN-PLACE write: the pool slot is not re-claimed.
+
+    P3's slot-reuse rule (`_write_cell` reuses `old.slot` for a slot consumer)
+    and the agreement test must not fight: disagreeing content takes the same
+    slot, so a repair can never exhaust the per-set pool.
+    """
+    btb = make_btb(cfg_num_sets=1)
+    base = 0x6600
+    install(btb, base + 2 * 7, target=0x1111, br_type=int(BranchType.DirectCond))
+    settle(btb)
+    old_slot = _cell_of(read(btb, base), 7).slot
+    assert old_slot > 0, "precondition: the record holds a pool slot"
+
+    install(btb, base + 2 * 7, target=0x2222, br_type=int(BranchType.DirectCond))
+    settle(btb)
+    rec = _cell_of(read(btb, base), 7)
+    assert rec.slot == old_slot, "the repair must reuse the slot, not claim one"
+    assert rec.target == 0x2222
+
+
+def test_an_agreeing_reinstall_leaves_replacement_state_untouched():
+    """S6's no-op must be a no-op AT THE ARRAY, not merely a skipped cell write.
+
+    This is the mechanism behind a +1874-cycle `rv64ua-p-lrsc` regression found
+    while implementing 2A.0: an install request re-marks its way live and
+    promotes it in the LRU even when the payload is identical, so a hot loop
+    branch re-installing its own record every iteration perturbed replacement
+    state for the whole set.  An agreeing group is therefore dropped BEFORE
+    admission.  Pinned through the victim choice that preserving LRU implies.
+    """
+    btb = make_btb(cfg_num_sets=1, cfg_ways=2)
+    a, b, c = 0x000, 0x020, 0x040  # tags 0, 1, 2 into a 2-way set
+    install(btb, a, target=0xA000)
+    settle(btb)
+    install(btb, b, target=0xB000)
+    settle(btb)
+
+    # `a` is LRU.  Re-installing it with IDENTICAL content must not promote it.
+    install(btb, a, target=0xA000)
+    settle(btb)
+    install(btb, c, target=0xC000)
+    settle(btb)
+
+    assert read(btb, a).records == [], (
+        "an agreeing re-install promoted its way and changed the victim: the "
+        "no-op reached the cell but not the admission path"
+    )
+    assert read(btb, b).records[0].target == 0xB000
+
+
+def test_a_disagreeing_reinstall_still_promotes_its_way():
+    """Non-vacuity for the pin above: a REAL write keeps the old behavior.
+
+    Same three windows; now `a` is re-installed with a different target, which
+    is a repair, and a repair is an ordinary install — its way is promoted, so
+    the next admission evicts `b` instead.
+    """
+    btb = make_btb(cfg_num_sets=1, cfg_ways=2)
+    a, b, c = 0x000, 0x020, 0x040
+    install(btb, a, target=0xA000)
+    settle(btb)
+    install(btb, b, target=0xB000)
+    settle(btb)
+
+    install(btb, a, target=0xA111)  # repair: same cell, new target
+    settle(btb)
+    install(btb, c, target=0xC000)
+    settle(btb)
+
+    assert read(btb, a).records[0].target == 0xA111, (
+        "the repair itself must land"
+    )
+    assert read(btb, b).records == [], (
+        "a repairing install must promote its way exactly as any install does"
+    )
