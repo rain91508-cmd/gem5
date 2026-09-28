@@ -499,8 +499,9 @@ event carries the per-member train fields (BPU v2 §1.3).
 
 Structural statement: window SRAM read, ≤8 batch counter reads, terminal
 select and target mux all fit in P1 — v1's repeated-probe accumulation is
-gone; and v2 defines **no multi-cycle BPU path** (`bpuLatency=1` fixed; a
-two-cycle split with deferred allocation is ADR-0021 scope, not v2's).
+gone. **The single-stage shape above is the one-cycle configuration.** The
+multi-cycle (L1/L2) configuration is specified in BPU v2 §1.8/§3.9/§6.1
+(ADR-0049) and changes BAC's generation loop as §4.6 states.
 
 ### 4.2 Enqueue-to-Consumption (2 cycles, as v1 §4.3)
 
@@ -531,7 +532,7 @@ Corrective add-on: `squash_resp` is same-tick O(1); the redirected BB's row
 allocates at the first post-redirect predict (BPU §4.2), which observes the
 `set_ghr` value committed at S+1.
 
-### 4.5 Reject (hist_full) Timeline
+### 4.5 Reject (hist_full) Timeline — one-cycle configuration
 
 ```
 Cycle N:   predict_ft → {valid=0, hist_full=1}   (side-effect-free)
@@ -542,6 +543,43 @@ Cycle N+1: retry identical call; on pools-cover, entry-allocates and the FT
            "never emit a fall-through FT through a rejected predict" —
            carries over verbatim.)
 ```
+
+### 4.6 Generation loop under the multi-cycle (L1/L2) configuration (ADR-0049)
+
+Everything above stays the normative one-cycle specification; these are its deltas
+when `L2Enable` is set (message shapes in BPU v2 §1.8, finalize law in §3.9):
+
+| Mechanism | One-cycle (specified above) | Multi-cycle |
+|---|---|---|
+| Prediction answer | same-tick callee return | accepted bit + **provisional** response |
+| `bacPC` advance | from the callee response, same cycle | from the **finalized record only**; the **lookahead PC** advances on provisional responses |
+| FTQ insert | post-`predict_ft`, at P2 of the same tick | the finalized record's `FTQInsertReq` shape, inserted verbatim |
+| Row identity `bb_idx` | returned by the callee | present **only** on finalized records; a provisional response carries none |
+| Pools short | `hist_full` reject: emit nothing, hold `bacPC` (§4.5) | **finalize stall** deasserting `ready`. The reject protocol does not apply: a window that cannot finalize never touches committed state, so the hazard "never emit a fall-through FT through a rejected predict" existed to prevent cannot arise |
+| FTQ full | checked **after** the insert (§3.1's P2 rule) | checked at **finalize**; a full FTQ stalls finalize and transitively `ready` |
+| Retry | n/a | BAC restores `lookaheadPC` and discards its younger in-flight window records. `bacPC`, the FTQ and committed history are untouched — nothing younger than the retry point had finalized |
+| Squash / resteer | §3.2 P1 / P0 | law unchanged; the anchor names a **finalize-created** row |
+| `ready` | always True (backpressure was `hist_full`) | **the** stall signal; `generateFetchTarget` is gated by it |
+
+**Lookahead state set (new, per thread).** BAC owns exactly one new view:
+`lookaheadPC`. The other speculative views (direction GHR, path history, RAS tos,
+iPred history) belong to the predictor. Two rules follow from that split and are
+load-bearing:
+
+1. **No provisional value ever enters the committed PC.** Committed `bacPC`,
+   `bacStatus`, the FTQ and `_state_*` history advance only on finalized records —
+   which is what makes `lookahead ← front` on retry an *exact* restore rather than
+   an argument.
+2. **BAC holds no row concept for a window in flight.** `bb_idx`, ANB and
+   `cur_bb_idx` are finalize-domain state (BPU §3.9), so nothing provisional can
+   be stamped, released or anchored.
+
+**Consequence for §3.1 and §4.2.** The per-tick phase order keeps its shape; what
+changes is which message drives each phase: P1 issues `predict_req` and consumes a
+provisional response for an **older** window; P2 latches `bacPC`/FTQ insert from a
+finalized record; the retry signal is consumed **before** generation. Because
+finalize can stall, §4.2's "enqueue-to-consumption = 2 cycles" becomes a **floor**
+in this configuration, not a fixed latency.
 
 ## 5. Major Data Flows
 
@@ -561,16 +599,19 @@ Commit/decode signal → §3.2 P1/P3 → FTQ flush + `squash_req` (BPU v2 §3.4/
 Retiring inst → P2 `update_req(bb_idx)` →
 BPU v2 §3.3 frees the row once.
 
-### 5.4 BTB-miss branch lifecycle (replaces v1 §5.4 placeholder flow)
+### 5.4 BTB-miss branch lifecycle
 ```
 Z (no BTB entry, no slot) fetches in a branch-less FT or interior to an
 ending FT: pred=NT, end flag per position rule, bb_idx = its BB row.
-resolve taken → commit-origin P1 corrective: BPU trains Z at row ckpt
-(H₀, I1), overwrites register (`k_cnt`-exact, derived from the row bitmap),
-ANB←1, truncates younger rows. Z is **promoted to inherit its BB and become
-its BB end** (R2), so Z retires marked ② and that commit releases its row
-(BPU v2 §3.3/§3.4).
-resolve not-taken → nothing (correct prediction of an invisible branch).
+resolve taken → the RESOLVE event (§1.7, BPU v2 §3.8) trains Z at its row's ckpt
+image (H₀, I1) and arms the BTB install. The corrective that follows (P1)
+overwrites the history register (`k` derived from the row bitmap — there is no
+`k_cnt` field), sets ANB←1, truncates younger rows. Z is **promoted to inherit
+its BB and become its BB end** (R2), so Z retires marked ② and that commit
+releases its row (BPU v2 §3.3/§3.4).
+resolve not-taken → the resolve is still delivered and writes nothing: a branch
+that was never in the BTB and resolved not-taken has no counter to strengthen
+(BPU v2 §3.8's predicate), and no resteer fires.
 ```
 
 ## 6. Control FSM
@@ -623,6 +664,7 @@ modeled in the transition table as "Running + predict reject → Running
 | `minInstSize` | 2 | RVC granularity (16-bit); slot count = FT_SIZE/2 = 16 |
 | `cfg_ft_max_branches` | **16** | Slice cap = `FT_SIZE/minInstSize` (all FT slots may be NT members) = max corrective shift. No 4-bit `k_cnt` field exists; the BPU-derived local is **5 bits** = `ceil(log2(cap+1))`. At this default `len(recs) ≤ cap` always, so A-2's over-cap split is unreachable |
 | `maxFTPerCycle` | 1 | Asserted (v1 CL kept ≤1 too) |
+| `L2Enable` / `predict_latency` | false / 2 | Multi-cycle configuration; BAC's only coupling to them is the `ready` gate (§4.6). No BAC-local parameter — see BPU v2 §7.1 |
 | `maxTakenPredPerCycle` | 1 | Unchanged |
 | `FTQSize` | 8 | Sizing relation as v1 §7 |
 | `BBRowIdxWidth` | log2(BBRowDepth) | Row idx width; depth from BPU sizing §7 |

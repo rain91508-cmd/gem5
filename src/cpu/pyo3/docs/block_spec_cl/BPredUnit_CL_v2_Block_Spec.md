@@ -3,13 +3,15 @@
 > **Implements:** [ADR-0047](../superpowers/o3_core/adr/0047-ft-window-btb-combined-ft-prediction.md) (+ V2 amendment). **Replaces:** [BPredUnit_Block_Spec.md](BPredUnit_Block_Spec.md); **no v1 back-compat required.**
 > **Parent:** [Frontend_Block_Spec.md](Frontend_Block_Spec.md) · **Companion:** [BAC_CL_v2_Block_Spec.md](BAC_CL_v2_Block_Spec.md)
 > Self-contained: every rule needed to implement this block is stated here.
-> Sub-blocks specified in this document: **BTB_v2** (§3.6) and **cPred_v2**
-> (gshare first; TAGE/bimodal deferred §9). RAS/iPred interfaces unchanged
-> (§1.6.3/§1.6.4) and restated here in full.
+> Sub-blocks specified in this document: **BTB_v2** (§3.6) and **cPred_v2**, which
+> has two implementations here — **gshare** and **bimodal** (§1.6.2). A TAGE
+> cPred is ADR-0021's cPred-L2 and is specified there, not here. RAS/iPred
+> interfaces unchanged (§1.6.3/§1.6.4) and restated here in full.
 
 **Model files:** `o3/bpred_unit_v2_cl.py`, `o3/btb_v2_cl.py`,
-`o3/gshare_v2_cl.py`; types `o3/interfaces/bpu_predict_ifc_v2.py`,
-`bpu_btb_ifc_v2.py`, `bpu_cpred_ifc_v2.py`.
+`o3/gshare_v2_cl.py`, `o3/bimodal_v2_cl.py`; types
+`o3/interfaces/bpu_predict_ifc_v2.py`, `bpu_btb_ifc_v2.py`,
+`bpu_cpred_ifc_v2.py`.
 
 ## 0. Semantics and invariants (normative)
 
@@ -34,6 +36,16 @@ table is part of this spec by inclusion.
   that merely verifies the checkpoint EXISTS is vacuous precisely under the
   lagged-drain schedule this invariant forbids (measured 2026-09-24: 239
   stale-`ghr` predicts fired an existence-only check at 0).
+  - **Multi-cycle configuration (ADR-0049):** the equality becomes
+    `row.ckpt.ghr == the image the window carried at its stage-1 accept`, and it
+    is checked at **finalize**, because no row exists at stage 1 (§3.9). It
+    still reproduces the lookups because the parity argument survives the move
+    intact: a BB is its leading **branch-less** FTs plus exactly one
+    member-bearing FT (I-A), a branch-less FT has no members so it pushes zero
+    history bits in either domain, therefore the image the BB's first window
+    carried equals the image the member-bearing window looked up with. §1.5's
+    `i1_violation` must switch evaluation point with the configuration, or it
+    fires spuriously on every provisional lookup.
 - **H₀ reader rule** — the row is **retained past its BB's predict window**
   (freed at the BB-end commit, §3.3), by which time the register has advanced.
   A consumer of a *retained* row must therefore read **`row.ckpt.ghr`**, never
@@ -68,6 +80,13 @@ Widths: `AddrWidth`, `ThreadIdWidth`, `BBRowIdxWidth = log2(BBRowDepth)`,
 `CkIdxWidth = log2(CkDepth)`, `BranchTypeWidth = 3`, `SlotCount = 16`.
 
 ### 1.1 BAC → BPU: `predict_ft` (callee-comb; exactly one call per FT)
+
+> **Configuration scope.** This synchronous callee-comb shape is the **one-cycle**
+> configuration. The multi-cycle (L1/L2) configuration keeps the same request
+> payload but replaces the single return with an asynchronous accepted bit plus
+> **two** messages — the provisional response and the finalized record — because
+> no response carrying an allocated `bb_idx` can exist at stage 1 (§1.8,
+> ADR-0049 §6).
 
 **Request `BPUPredictFTReq`:**
 
@@ -149,45 +168,23 @@ be constructed, which is why no test ever noticed.
 |---|---|---|
 | `valid`, `tid` | 1, Tw | |
 | `type` | 1 | `0` = bulk (resteer/trap/drain), `1` = corrective. (v1 type=2 placeholder: **deleted**) |
-| `bb_idx` | BBRowIdxWidth | **The squash's FLUSH POINT — never the live in-flight row.**
-  - **type 1 (mispredict):** the mispredicting branch's own row, carried by
-    `bc_commit_bb_idx` (the ROB head's row latched when the squash was set).
-    If that value is absent (`None`), negative, or not `is_reachable`, the
-    squash is a **hard error** raised by BAC's `_anchor_or_fail` — there is no
-    fallback (2026-09-25 anchor law).
-  - **type 0 (bulk: resteer / trap):** the `bb_idx` of the **FT that contains
-    the branch (or resume PC) the resteer refers to**. Absent/unreachable is
-    likewise a hard error. A drain-stall sender supplies no row and that leg no
-    longer exists (§3.2 P5 deleted).
-  - **Normative rule:** PENDING (grill 2026-09-25) — the equation
-    `{rows strictly younger than bb_idx} == {rows whose FTs this squash
-    flushed} − {bb_idx}` is retained verbatim below for the pending ruling;
-    it is known to be unsatisfiable for rows whose FT entries popped before
-    the flush, which is the strand this session chased. |
->
-> **Normative rule (both types):** `bb_idx` = the row such that
-> ```
-> {rows strictly younger than bb_idx}  ==  {rows whose FTs this squash
->                                              flushed via ftq_squash(tid)} − {bb_idx}
-> ```
->
-> * **type 1 (mispredict)** — the **mispredicting branch's own row**, carried
->   by `bc_bb_idx` (the ROB head's row latched at trap/squashAfter SET); if that
->   latch is absent, negative, or not `is_reachable` the squash **fails the run**
->   in BAC's `_anchor_or_fail` — the former "fall back to the FTQ's oldest
->   queued row" was removed on 2026-09-25: that fallback routinely named the
->   arena's newest row, and `squash_to` frees only rows strictly younger, so it
->   released nothing. Consistent with §3.4's `anchor row R = Z's stamped row`.
-> * **type 0 (bulk: resteer / trap)** — the row of the FT that **contains** the
->   resteered branch or resume PC, supplied by the sender
->   (`dec_bpu_bb_idx` / `bac_resteer_req_bb_idx` / `bc_bb_idx`). Senders **can**
->   and must supply a row of their own; the drain leg is deleted.
->
-> **The anchor's own row survives by design** (§3.4: R's BB is the
-> mispredicting one); it is excluded from the flush set above. |
+| `bb_idx` | BBRowIdxWidth | **The squash's FLUSH POINT — never the live in-flight row.** The law is a **naming** rule: the anchor is the row stamped by the **instruction that caused the squash**, supplied by that instruction's own producer and validated by BAC's `_anchor_or_fail` before the request reaches this port (BAC §1.3/§1.4). Absent (`None`), negative, or not `is_reachable` is a **hard error**; there is no fallback. |
+| | | - **type 1 (mispredict):** the mispredicting branch's own row, from `bc_commit_bb_idx` — the ROB head's row latched when the squash was set. |
+| | | - **type 0 (bulk: resteer / trap):** the row of the FT that **contains** the resteered branch or resume PC, from its producer (`dec_bpu_bb_idx` / `bac_resteer_req_bb_idx` / `bc_bb_idx`). Senders **can** and must supply a row of their own; the drain leg is deleted. |
 | `pc, target, taken` | Addr, Addr, 1 | Corrective payload (type 1) / redirect pc (type 0 informational) |
 | `br_type, is_call, is_uncond, inst_size` | 3,1,1,1b | Corrected branch class (`inst_size` 0/1 per §1.2) |
 | ~~`k_cnt`~~ | — | **DELETED** — derived at use from the row bitmap (§0). No `k_cnt` field on this or any other port |
+
+**Why the anchor is named, not derived.** The tempting definition —
+`{rows strictly younger than bb_idx} == {rows whose FTs this squash flushed via
+ftq_squash(tid)} − {bb_idx}` — is **unsatisfiable**, and is therefore not the
+rule: FT entries pop at fetch while rows free at commit, so a wrong-path burst
+leaves flushed FTs whose rows are already gone, and unflushed rows that are
+younger than any of them. Two corollaries follow from the same law: the FTQ's
+`get_oldest_bpu_anchor()` is **not** a permitted anchor (it names a near-tail row
+whose strictly-younger set is empty), and neither is the live `cur_bb_idx`. The
+anchor's **own** row survives by design (§3.4: R's BB is the mispredicting one);
+it is excluded from the flush set.
 
 **Backpressure (R9).** `rdy()=False` ⇒ the caller **retries**; a squash is never
 dropped. The corrective's register write uses its own `H₀`, so a discarded
@@ -206,7 +203,9 @@ perf pulses: `predicted_ft`, `mispred_squash`, `btb_window_hit`, plus v2:
 `k_cnt_nonzero` (proves corrections actually fold leading members),
 `i1_violation` / `release_accounting_mismatch` (R15: should-never-fire assert
 counters — a non-zero value fails the run). `i1_violation` is evaluated AT
-EACH `predict_ft` as `row.ckpt.ghr != curr_ghr` (§0 I1 verbatim);
+EACH `predict_ft` as `row.ckpt.ghr != curr_ghr` (§0 I1 verbatim; in the
+multi-cycle configuration at EACH FINALIZE against the window's carried image —
+see §0 I1's multi-cycle clause);
 existence-only checks are explicitly NOT an implementation of it (§0's
 2026-09-24 note).
 
@@ -224,7 +223,7 @@ inst_size}` — ≤8/cycle pending, coalesced per window; `btb_flush`
 |---|---|---|
 | `batch_lookup_req` | `{keys[16], count} → {taken_mask[16]}` | **Pure read** of counters at `(index(key_i, _ghr))`; zero SM touches; no `_next_*` writes (occupancy-unchanged is a §6 test). Replaces v1 fused `lookup_req` (alloc removed). `index()` is normative — see the index rule below |
 | `update_hist_req` | `{taken_bit}` ×k ordered | Buffered into the existing pending array; applied in issue order by `up_process` (1 bit each, program order = records order) |
-| `train_req` | `{key, taken, ckpt_idx}` | Per-event counter training; image = ckpt at `ckpt_idx` (I1). **The key is `_last2byte_key(pc, inst_size)` with `pc = row.ft_wbase + 2*ft_off`** — derived by the caller (§3.3/§3.4), never carried. Under the BAC §0.2 migration this collapses to the slot directly (`row.ft_wbase + 2*ft_off`, no `inst_size`) once `ft_off` is an l2b slot; until then the double-round form is the correct one. Replaces v1's payload (`pc/uncond/bb_idx/restore_ghr/update_ghr/no_lookup/...` deleted — mode routing per §3.3) |
+| `train_req` | `{key, taken, ckpt_idx}` | Per-event counter training; image = ckpt at `ckpt_idx` (I1). **The key is `_last2byte_key(pc, inst_size)` with `pc = row.ft_wbase + 2*ft_off`** — derived by the caller (§3.3/§3.4), never carried. Where a slot is already last-2-byte addressed (BAC §0.2), the key is that slot directly; applying `_last2byte_key` to an already-l2b address double-rounds and is wrong for every 32-bit branch. Replaces v1's payload (`pc/uncond/bb_idx/restore_ghr/update_ghr/no_lookup/...` deleted — mode routing per §3.3) |
 | `set_ghr_req` | `{g}` | **v2 new**: overwrite `_next_ghr ← g` (corrective §3.4-3; single writer besides the `update_hist` drain). **Intra-`up_process` order is normative: `update_hist` → `set_ghr` → `squash_to` → `train`** — truncation is last and touches no register state |
 | `squash_to_req` | `{ckpt_idx}` | **Truncate ckpt list strictly younger ONLY — no GHR write**. The register is written solely by `set_ghr_req` (§3.4-3) and by the `update_hist` drain, so §3.4's `g'` cannot be clobbered by a same-pass truncation |
 | `chkpt_alloc` | `{ghr} → idx` | ANB entry-alloc path only (§3.1 entry) |
@@ -234,26 +233,62 @@ inst_size}` — ≤8/cycle pending, coalesced per window; `btb_flush`
 
 ```
 key_i   = _last2byte_key(pc_i, inst_size_i) = (pc_i + sz_i - 1) & ~1   # ADR-0018
-index_i = ((key_i >> cfg_inst_shift) ^ ghr) % cfg_num_entries          # gshare
-index_i = ( key_i >> cfg_inst_shift)        % cfg_num_entries          # bimodal
+group_i = key_i >> cfg_inst_shift                    # 4-byte group at the default
+slot_i  = (key_i >> 1) & 1                           # 2-byte slot inside that group
+fold_i  = SLOT_FOLD_MASK % N  if slot_i else 0       # the slot fold; N = table size
+index_i = (group_i ^ fold_i ^ ghr) % N              # gshare
+index_i = (group_i ^ fold_i)       % N              # bimodal
 ```
 
-The index is computed by `_compute_index` and the key by
-`_compute_index_keyed` — **one rule for both**.
+The index is computed by each cPred's `_counter_index` and the key by
+`last2byte_key` — **one rule for both**.  `SLOT_FOLD_MASK` and its reduction
+(`slot_fold_for`) live in `interfaces/bpu_cpred_ifc_v2.py`, the contract both
+implementations share, so the fold cannot drift between them; TAGE's future
+`gindex` folds the same term.
 
 - **The `>> cfg_inst_shift` is NOT redundant** with the `_last2byte_key`
-  normalisation and **must not be dropped**. A 4B branch's key is always *even*,
-  so `key % N` would address only even indices — **odd indices become
-  unreachable**, halving effective capacity. Measured: 2048 distinct 4B branches
-  map to **1024** indices without the shift vs **2048** with it; one 32B window's
+  normalisation and **must not be dropped**. A 4B branch's key is always
+  `≡ 2 (mod 4)`, so an unshifted `key % N` reaches only a quarter of the table —
+  three quarters of the counters become **unaddressable**. One 32B window's
   8 branches collapse to `{2, 6, 10, …}`. The shift is the independent
   "2 branches per 4 bytes" density factor.
+- **The slot fold exists because the shift has the opposite defect**: it
+  makes the counter granularity a 4-byte *group*, so a 2B branch at offset 0 and
+  a 2B branch at offset 2 of the same group share one counter.  The BTB never
+  had this asymmetry — §3.6's records are **per 2B slot** (`pc = wbase +
+  2*offset`, `offset` = 0..15), so the window could already hold both branches of
+  a group as distinct members while the counter table collapsed them; the counter
+  table was the last 4-byte stage.  Under a
+  capacity-only view that is a minor alias; under **resolve-time training**
+  (§3.8) plus the L2 stage's per-member prediction (ADR-0049 §10 vets *every*
+  BTB-resident member of an FT) it is a correctness hole — the two members can
+  never hold different predictions, and the younger resolve overwrites the
+  stronger state the older one just built.  Measured on 500 in-group 2B pairs:
+  pre-fold **500/500 collide**, post-fold **0/500**.
+- **The fold is an XOR of an odd constant, not a reduction of the shift.** All
+  four candidate rules measured on one setup — 4096 distinct 4B branch keys at
+  N = 1024 and ghr = 0, plus 500 co-located 2B pairs (`4g`, `4g + 2`):
+
+  | index rule | distinct indices reached | those indices are | pair collisions |
+  |---|---|---|---|
+  | `key % N` (shift dropped) | 256 | all `≡ 2 (mod 4)` | 0/500 |
+  | `(key >> 1) % N` | 512 | all odd | 0/500 |
+  | `(key >> 2) % N` — group only | 1024 | both parities | **500/500** |
+  | `(key >> 2) ^ fold` — folded | 1024 | both parities | 0/500 |
+
+  Only the last row carries both properties. The constant must be **odd**, so its
+  reduction mod a power-of-2 N is never 0, which is the distinctness proof; it is
+  deliberately bit-spread rather than `1` so a pair does not land in adjacent
+  entries and alias once the table is banked. §6 pins the two properties as tests.
 - **The v2 split into `batch_lookup_req` + `set_ghr_req` does not touch the
   index rule** — index is a function of `(key, ghr)` alone, so the "pure read"
   property and `I1` hold regardless.
 - `ghr` at lookup is **`H₀`, the live register** (§3.1 step 2 carries no
   `ckpt_idx` argument — that is correct; see the H₀ reader rule in §0). At
   training it is **`row.ckpt.ghr`**, the retained row's image (§3.3/§3.4-1).
+- **iPred is outside this rule.** `indirect_pred_cl.py` keeps its own
+  `(pc >> cfg_inst_shift)` indexing with no fold: an FT has at most one terminal
+  and indirect targets are not per-slot trainable counters.
 
 **Branch-type encoding (normative).** `br_type` everywhere in v2 — BTB
 records, `squash_req`, the BTB install port — is **the `BranchType`
@@ -330,6 +365,36 @@ reports only mispredicts) → **Commit assembles**, joining the ROB by direct
 suppressing the resolve in any cycle it publishes a squash or trap — both are
 born in Commit, so there is no cross-block in-flight window → backward bus →
 BAC validates the anchor (§6) → BPU.
+
+### 1.8 Multi-cycle (L1/L2) configuration — interface deltas (ADR-0049)
+
+The same block, one stage later: stage 1 answers the window it was asked about,
+finalize answers the window it commits. Message shapes:
+
+| Message | Direction | Payload | Law |
+|---|---|---|---|
+| `predict_req` | BAC → BPU | `{window_base, tid}` (= §1.1's request payload) | **Accepted, not answered.** Valid only while `ready` is asserted |
+| **provisional response** | BPU → BAC | `{in_flight_id, window_base, terminal_idx, end_pc, pred_target}` | Advances the lookahead FT PC **only**. Carries **no `bb_idx`, no slot fields** — those require allocation |
+| **finalized record** | BPU → BAC | the `FTQInsertReq` shape: `{bb_idx, start_pc, end_pc, pred_target, is_branch, branch_taken, window_base, slots_valid, slot_size}` | The **only** message that touches `bacPC`, `bacStatus`, the FTQ or committed history |
+| **retry** | BPU → BAC | `{in_flight_id, window_base}` | BAC restores its lookahead FT PC and discards younger in-flight window records |
+| `ready` | BPU → BAC | 1 | Deasserted at the in-flight bound, and transitively when finalize stalls (§3.9) |
+| `btb_window_req` (L1) / L2 probe | BPU internal | same window key, **same cycle** | An L1 hit does **not** cancel the L2 probe: discarding the L2 response would break `L1 ⊆ L2` |
+| `btb_update_req` | resolve / finalize | unchanged shape | **Two triggers, one priority** (§3.9); a lost write is dropped, and only an *update* may be dropped |
+
+**Identity law (normative, configuration-independent in force).** `seqnum` is a
+**diagnostic** value only — debug prints, assertions and mirrors. It is never an
+identity, comparison key, selection predicate or control input. Consequently the
+in-flight window record is `{in_flight_id, window_base, tag_image, saved_tos}`
+where `in_flight_id` is a **BPU-local skid-slot index**, and *order* is carried by
+the pipeline's FIFO structure rather than by a tag. Row identity and the resolve
+tag are unchanged (`bb_idx`; `(rob_idx, window-generation)` per ADR-0048 §2).
+
+**Arrays.** Both L1 and L2 are this block's storage: same window organization
+(§3.6), `L2Entries = 16 × L1Entries`, `L2Ways = 8`, **1R1W per array, read-first**
+(§7.1). cPred is likewise two-stage: **cPred-L1** = gshare or bimodal as §1.6.2;
+**cPred-L2** = selectable {gshare, TAGE} and it vets **every** BTB-resident member
+of the window with the bank/slot partition of §1.6.2's fold rule extended to the
+TAGE `gindex` (ADR-0049 §10/§11).
 
 ## 2. Internal Data Structures
 
@@ -436,7 +501,7 @@ Branch-less FTs invoke nothing. `requiresBTBHit=true` unchanged.
 
 ## 3. Functionalities
 
-### 3.1 `predict_ft` — one call per FT (replaces v1 §3.1)
+### 3.1 `predict_ft` — one call per FT (replaces v1 §3.1) — one-cycle configuration
 
 ```
 entry (ANB):
@@ -464,7 +529,7 @@ if count == 0:
    # still the start slot** -- applying `_last2byte_key` to an already-l2b
    # address double-rounds and yields key+2 for every 32-bit branch.
 2  taken_mask = cPred.batch_lookup_req(keys, count)   # pure reads at H₀ (I1)
-   #    index_i = index(keys[i], H₀)  -- the normative rule below
+   #    index_i = index(keys[i], H₀)  -- §1.6.2's normative rule
    force taken_mask[i]=1 for always-taken classes (§2.4)
 3  terminal_idx = lowest i with taken_mask[i]
 4  # terminal target mux (terminal only; providers as v1 §3.1 Phase 2):
@@ -508,7 +573,7 @@ Lazy-at-entry: allocations happen only when a predict actually needs a row
 (a redirect followed by no FT allocates nothing — no orphans). Pools-full
 pins PENDING; BAC stalls (§1.1 reject protocol).
 
-### 3.3 `update()` — commit-time release (+ optional train)
+### 3.3 `update()` — commit-time release only
 
 _pending_update{bb_idx}` → `up_bpu_comb` steps.
 
@@ -694,26 +759,26 @@ retained row (§0 H₀ reader rule).
 
 ### 3.5 BTB training policy (NORMATIVE — the admission rule stated in full)
 
-> **Evaluation site moved to the resolve event (ADR-0048 R6/R7, 2026-09-26).**
-> Every condition below is evaluated at §3.8, not at §3.4. Conditions 1 and 3-6
-> keep their wording verbatim — only their subject ("the corrective") changes;
-> condition 2 is rewritten. **The install SET is provably unchanged by the
-> move**, and that is a checked claim, not an assumption: §3.5's allocation arms
-> are conditions 2 and 3, both of which mean "resolved taken after a not-taken
-> prediction", i.e. always a mispredict, i.e. they already had a corrective; and
-> a correct prediction of a resident branch rewrites the target it already holds
-> (§6's install-count-equality pin enforces this). What the move buys is 1-2
+> **Evaluation site moved to the resolve event (ADR-0048 R6/R7).** Every
+> condition below is evaluated at §3.8, not at §3.4. Conditions 1 and 3-6 keep
+> their wording verbatim — only their subject ("the corrective") changes;
+> condition 2 is rewritten. **The *allocation* arms of the install SET are
+> unchanged by the move** — that much is checked, not assumed: they are
+> conditions 2 and 3, both of which mean "resolved taken after a not-taken
+> prediction", i.e. always a mispredict, i.e. they already had a corrective.
+> **The move does ADD one arm**: the repair of a *stale* record behind a correct
+> direction prediction (condition 5b), a case that produced no corrective at all
+> and was therefore unreachable from the old site. What the move also buys is 1-2
 > cycles of earlier visibility, which ADR-0021 §7's install-visibility gate
 > wants, and one evaluation site for the residency predicate of §3.8.
 
 **Install admission is CLASS-ONLY.** There is **no direction-counter gate**:
 the v1 `counter_at(...) >= 2` check and its `PYO3_INSTALL_ON_FIRST_TAKEN`
-knob are **removed**. Admission is a **one-time** decision — a branch that is
-not admitted is never re-considered (the corrective only fires on a mispredict,
-which requires the branch to already be in the BTB), and a branch that *is*
-admitted is trained on **every** subsequent resolve (a correct resolve trains
-through the normal path, a mispredict re-enters the corrective). So admission
-needs no counter image and no snapshot: the two gates answered a question that
+knob are **removed**. There is also **no sticky admission state**: conditions 1-6
+are re-evaluated at every resolve of every branch, so a not-yet-admitted branch
+re-attempts on each execution (see the retry note under condition 6) and an
+admitted one is trained on **every** subsequent resolve. So admission needs no
+counter image and no snapshot: the two gates answered a question that
 only matters *after* admission.
 
 The complete rule, in evaluation order:
@@ -724,8 +789,8 @@ The complete rule, in evaluation order:
 | 2 | `cfg_update_btb_at_resolve` is true (composed default; **renamed from `cfg_update_btb_at_squash`**, whose name became false at R6) | the **resolve** path installs; the commit/walk path does **not** (`_do_update` installs nothing — a second path would re-claim a pool slot per commit) and the **corrective does not either** (R6: it re-applies, it does not train) |
 | 3 | `is_uncond` or `is_call` | install |
 | 4 | `br_type ∈ {Return, CallIndirect, IndirectCond, IndirectUncond, DirectUncond}` | install |
-| 5 | otherwise a **direct conditional** | install — on its first actually-taken resolve, **subject to the residency filter below** |
-| 5b | *within condition 5 only*: the branch was **already BTB-resident** in its own predict-time FT | install **suppressed** — see "DirectCond residency filter" |
+| 5 | otherwise a **direct conditional** | install — on its first actually-taken resolve, and again whenever the resident record is **stale** (condition 5b) |
+| 5b | *within condition 5 only*: the branch is **already BTB-resident** in its own FT | install **only if the stored record disagrees** with the resolved outcome — its target differs from `actual_target` or its branch class differs. An agreeing resident record emits **no** request; the port-pressure saving that motivated the filter survives for the common case, and a stale record is repaired instead of being suppressed |
 | 6 | the BTB install port is **free this cycle** | else the install is **abandoned** (no retry, no buffer — see the note) |
 
 Conditions 3–4 exist because those classes are taken by definition, so a
@@ -740,29 +805,29 @@ POLLED** — it silently drops a request issued while its pending buffer is full
 (`rdy()` false), so the caller must check `rdy()` and must not assume the install
 was accepted.
 
-**A dropped install is NOT a permanent loss — it RETRIES.** *(Corrected
-2026-09-22; the earlier text claimed permanence and was wrong.)* The retry
-follows from the admission rule's own structure: an unadmitted taken conditional
-is predicted **not-taken**, so it **mispredicts on every execution**. Each
-mispredict enters the corrective (§3.4), and every corrective re-attempts the
-install (§3.5 condition 1 — the *outer conjunct* is "actually resolved taken").
-So while a branch remains unadmitted it presents a fresh install attempt on
-**every execution**, and the port needs to be free on only **one** of them.
+**A dropped install is NOT a permanent loss — it RETRIES.** The retry follows from
+the admission rule's own structure: an unadmitted taken conditional is predicted
+**not-taken**, so it **mispredicts on every execution**. Each execution produces a
+**resolve** (§3.8) and every resolve re-attempts the install — condition 1's *outer
+conjunct* is "actually resolved taken". It is the **resolve** that installs, not
+§3.4's corrective, which re-applies history and never writes the BTB. So while a
+branch remains unadmitted it presents a fresh attempt on **every execution**, and
+the port needs to be free on only **one** of them.
 
-the double install is the retry mechanism observed working, not a drop.
-
-**Consequence for §3.5 condition 6:** the port being busy contributes only
-**latency**, never a permanent gap. The bounded, self-healing failure mode is
-"the branch keeps mispredicting until a free cycle arrives", which is exactly the
+**Consequence for condition 6:** the port being busy contributes only
+**latency**, never a permanent gap. The bounded, self-healing failure mode is "the
+branch keeps mispredicting until a free cycle arrives", which is exactly the
 behaviour a not-yet-admitted branch already has. There is no unbounded loss and
 no separate retry buffer is required.
 
-**DirectCond residency filter on install *emission* (ruled 2026-09-25).** Applies
-to **condition 5 only**. A direct conditional whose branch was already a
-**BTB-resident member of its own predict-time FT** emits **no** install request;
-every other class is in the ending FT by construction and always installs. The
-motive is port pressure: `btb_update_req` has few write ports, and a filter at
-the *source* is cheaper than coalescing at the sink.
+**DirectCond residency test on install *emission*.** Applies to **condition 5
+only**: a resident direct conditional emits a request **only when its record is
+stale** (condition 5b) and emits nothing when the record agrees with the resolved
+outcome. Every other class is in the ending FT by construction and always
+installs. The motive is port pressure: `btb_update_req` has few write ports, and
+a filter at the *source* is cheaper than coalescing at the sink — but a filter at
+the source may only drop **redundant** writes, never a **repair**, which is why
+the agreement test is part of the rule rather than an optimisation on top of it.
 
 **Residency is DERIVED, never signalled** — the same law as FT membership
 (§1.3 F-3). At the corrective, against the anchor row `R`, in this order:
@@ -771,7 +836,10 @@ the *source* is cheaper than coalescing at the sink.
 window = pc - (pc % cfg_ft_size)
 window != R.ft_wbase                ->  not in the ending FT -> was a BTB miss -> INSTALL
 ((R.ft_bitmap >> ((pc - R.ft_wbase) >> 1)) & 1) == 0  ->  miss                  -> INSTALL
-                                          otherwise  ->  resident                 -> SUPPRESS
+otherwise -> resident:
+    record.target != ev.actual_target  or  record.br_type != ev.class
+                                      ->  stale record       -> INSTALL (repair)
+    otherwise                         ->  record agrees      -> emit nothing
 ```
 
 The window test comes **first** and is not optional: the membership helper
@@ -779,40 +847,40 @@ The window test comes **first** and is not optional: the membership helper
 *a different branch's* bit 0 as a false "resident". Residency must therefore be
 its own primitive with the explicit window compare.
 
-**Two consequences, both accepted by ruling (not oversights):**
+**Why the agreement test belongs in the rule and not in an optimisation on top of
+it.** Residency alone cannot see a stale record: a branch predicted taken *was*
+its FT's terminal, and the terminal's offset is in `ft_bitmap` by construction
+(§3.1 step 6 writes a bit for every record) — so **every** case that needs a
+target or class repair presents as "resident". Decode Case 2 keeps control flow
+architecturally correct meanwhile (it compares the record's target against the
+decode-computed target and resteers to the true one), but the record itself would
+never be fixed, leaving a DirectCond that mispredicts once per iteration until its
+window is evicted. Under the L1/L2 configuration (ADR-0021) the same case stops
+being a one-off accuracy loss and becomes a **recurring retry**, because the
+finalize comparison fails on every pass while the stale copy is held. Condition 5b
+therefore gates on *agreement*, not on residency. (A `pred_target` conjunct was
+considered and rejected: the row never stores `pred_target` — it is emitted to the
+FTQ only, §3.1 step 7 — and carrying it would admit the harmless case while
+missing the harmful one; compare against the **resolved** outcome instead.)
+
+**Two consequences:**
 
 - **(a) Eviction is self-healing.** A record lost to a way re-tag no longer
-  answers the next lookup, so the prediction misses, the test above returns
-  *miss*, and the install is re-attempted. Cost is latency only.
-- **(b) A resident record holding a WRONG target is never repaired by an
-  install.** This is the real hazard and it is **not** self-healing: a branch
-  predicted taken *was* its FT's terminal, and the terminal's offset is in
-  `ft_bitmap` by construction (§3.1 step 6 writes a bit for every record) — so
-  **every** case that would need a target repair is "resident" and is therefore
-  suppressed. Decode Case 2 still fires (it compares the record's target against
-  the decode-computed target and resteers fetch to the true one), so control flow
-  stays architecturally correct; what is lost is the record fix, leaving a
-  DirectCond that mispredicts once per iteration until its window is evicted.
-  A predicted-target conjunct was considered and rejected: the row never stores
-  `pred_target` (it is emitted to the FTQ only, §3.1 step 7), and carrying it on
-  the request would admit the dangerous case (a taken terminal with a wrong
-  target *is* `pred != actual`) while still installing the merely redundant one
-  (an interior member predicted not-taken and resolved taken carries
-  `pred_target == fallthrough`). It suppresses nothing that matters and repairs
-  nothing that must be repaired.
-  Grounds for accepting the exposure: after §3.6's in-place slot reuse and the
-  way-exclusivity destroy-on-re-tag rule (both 2026-09-25), a resident record's
-  target is correct by construction, so case (b) should be unreachable. If a run
-  ever shows a DirectCond re-mispredicting with a stable, non-evicting window,
-  case (b) is the first suspect and this filter is what to lift.
+  answers the next lookup, so the test above returns *miss* and the install is
+  re-attempted. Cost is latency only.
+- **(b) The common case uses no port.** A resident record that agrees with the
+  resolved outcome emits nothing, which is the port-pressure saving the filter
+  exists for: the saving comes from skipping *redundant* writes, not from
+  skipping repairs.
 
-**A *suppressed* install is not a *dropped* install.** The retry argument above
-(condition 6) is about the port; it does not apply to residency suppression, which
-is intentional and permanent until the record is evicted.
+**An install that is *not needed* is not a *dropped* install.** The retry argument
+above (condition 6) is about the port; nothing there applies to the agree case,
+which is intentional and has no pending effect to lose.
 
-Condition 5b is exposed on the block surface as `BPU.btb_resident(row, pc)` (next to
-`btb_install_allowed`) so the rule can be pinned directly rather than inferred from a
-run; the pinning test is outstanding (plan-set 2026-09-24, task list).
+Condition 5b's residency test is exposed on the block surface as
+`BPU.btb_resident(row, pc)` (next to `btb_install_allowed`) so the arm can be
+pinned directly rather than inferred from a run; the stale-record comparison reads
+the same window record.
 
 **Target-slot consumption per §3.6/A-4.**
 
@@ -886,13 +954,15 @@ resolve(ev):
   R = rows[ev.bb_idx]
   ASSERT R live and reachable-from-head      # §6 failure law; raises in BAC
   resident = (window(ev.pc) == R.ft_wbase) and bit(R.ft_bitmap, off(ev.pc))
-  arms     = ev.taken and not (class(ev) == DirectCond and resident)   # §3.5 1-5b
+  stale    = resident and (record.target != ev.target or record.class != ev.class)
+  arms     = ev.taken and (class(ev) != DirectCond or not resident or stale)  # §3.5 1-5b
   if class(ev) is conditional and (resident or arms):
         cPred.train_req{ key  = _last2byte_key(ev.pc, ev.size),
                          taken = ev.taken,
                          ckpt_idx = R.ckpt_idx }        # I1/H0-reader, unchanged
   if arms:
-        §3.5 conditions 3-6 → btb_update_req(...)       # port-polled, 5b applies
+        §3.5 conditions 3-6 → btb_update_req(...)       # port-polled; 5b's
+                                                        # agreement test applies
 ```
 
 **Why `R.ckpt_idx` is the right image for *any* member.** `batch_lookup` reads
@@ -912,8 +982,9 @@ an interior member exactly as it does the terminal's — which is what makes
 
 | Case | Trains cPred | Installs BTB |
 |---|---|---|
-| Resident member, correct NT | **yes** — pulls toward weak-NT | no |
-| Resident member, correct taken | **yes** — **saturates**; impossible before ADR-0048 | suppressed by 5b |
+| Resident member, correct NT | **yes** — pulls toward weak-NT | no (condition 1 fails) |
+| Resident member, correct taken, record **agrees** | **yes** — **saturates** | no request — 5b's agreement test |
+| Resident member, correct taken, record **stale** | **yes** — **saturates** | **yes — the repair** |
 | BTB-miss, resolves taken | **yes** — seeds the counter the install asserts | yes (allocate) |
 | BTB-miss, resolves NT | **no** | no |
 | Always-taken class | **no** | yes (conditions 3-4) |
@@ -937,6 +1008,62 @@ here — the backend gates the whole verdict on `not bundle.fault_detect`. A tra
 suppresses pending resolves at the producer (Commit), which is also the only
 legitimate drop site: WriteBack's pre-scan and squash-boundary filter already
 discard wrong-path completions before an event exists.
+
+### 3.9 Finalize and retry — multi-cycle configuration (ADR-0049 §5/§7)
+
+**Stage 1 allocates nothing.** It reads L1/L2, batch-predicts on the lookahead
+views, forms the provisional FT and records
+`{in_flight_id, window_base, tag_image, saved_tos}`. It mutates lookahead state
+only (§1.8's identity law).
+
+**Finalize (strictly in order, one window per cycle).**
+
+```
+finalize(w):                       # w = oldest in-flight window
+  if pools_short or ftq_full: STALL finalize; deassert ready   # no predict reject
+  if (terminal_idx, end_pc, pred_target)_L2 != (…)_provisional:
+        RETRY:  lookahead views ← front; kill w and every younger window
+                (and BAC's younger in-flight window records, §1.8)
+                re-form w from the L2 results already computed  # no 2nd lookup
+        return                     # w re-enters stage 1 at the L2 shape
+  allocate  BB row + per-predictor checkpoints FROM w.tag_image
+            # the row is created at the BB's FIRST finalize (ANB set by the previous
+            # BB's member-bearing FT), and a later window of the same BB — which is
+            # branch-less, so it reads no counters — reuses front_cur_bb_idx
+            # unchanged. Its carried image equals this one, because a branch-less
+            # window pushes zero bits (§0 I1's multi-cycle clause)
+  advance   front GHR / path history with the FINAL direction bits, program order
+  absorb    the terminal's RAS operations into front RAS
+  emit      the FTQInsertReq-shaped finalized record (§1.8)
+  drop      w's in-flight record
+  if L2_hit and L1_miss: L1 ← L2 fill        # capacity-driven, INDEPENDENT of the
+                                             # retry decision above
+```
+
+- **The triple subsumes every trigger.** I-B (a predicted-taken conditional *must*
+  be the terminal) turns a direction disagreement into a shape change, so no
+  per-member direction vector travels from the L2 stage; the only non-shape
+  difference is a target for the same terminal.
+- **`hist_full` is not a reject here.** Pools-short stalls **finalize** and
+  transitively deasserts `ready`; §3.1 step 0's side-effect-free reject is a
+  one-cycle mechanism and does not apply, because a window that cannot finalize
+  never touches committed state — the anchor-chain hazard it was written to avoid
+  cannot arise.
+- **Kill set:** a commit **squash** or a **resteer** voids all in-flight windows.
+  A **resolve does not** — it trains a committed-path FT and disturbs nothing
+  (§3.8 unchanged).
+- **No allocation rollback exists** (nothing to roll back), so **I2/I4's 1:1
+  accounting keeps its strict form**: every allocation is on a committed path.
+- **Anchor law moves stage, not substance** (§1.4): the row a squash/resteer/
+  resolve names is one **finalize** created; `_anchor_or_fail`'s rules — name it
+  or fail the run, never derive it from the flush set — are unchanged.
+- **Write priority** on a shared port: older squash → younger resteer → **L1
+  refill → L1 update**. Dropping an *update* is safe because the refill path
+  recovers it on the next mismatch; a **fill** is never dropped, because a record
+  L1 lacks is invisible to L1 forever. **L2 is authoritative**; `L1 ⊆ L2` holds by
+  allocate-always-in-L2, so L1 eviction never loses a branch.
+- **Retries target the oldest in-flight window only** — this is what makes
+  `lookahead ← front` an exact restore rather than an argument.
 
 ## 4. Timing Information
 
@@ -1137,7 +1264,22 @@ collapsed into I2's single pending-check).
 |---|---|---|
 | Ready | ANB=0 or pools cover | accepts `predict_ft` |
 | Stalled | ANB=1 ∧ pools short | `hist_full` reject; BAC holds; recovers on any release/truncate |
-| Draining / Drained | rows+ckpts outstanding / all empty | as v1 §6.1–6.2 (transitional semantics identical; Busy state deleted — v2 has no multi-cycle pipe) |
+| Draining / Drained | rows+ckpts outstanding / all empty | as v1 §6.1–6.2 (transitional semantics identical; **Busy is deleted in this configuration** — there is no pipe to fill. The multi-cycle configuration reintroduces `Busy`/`idle` per §6.1 and ADR-0049 §8) |
+
+### 6.1 Multi-cycle configuration — added states (ADR-0049 §8)
+
+| State | Condition | Behavior |
+|---|---|---|
+| Busy | an accepted window is still in flight | `ready` stays asserted until the bound; stage 1 runs at 1 window/cycle |
+| **FinalizeStall** | pools short **or** FTQ full | finalize holds; `ready` **deasserts**; stage 1 keeps filling to the bound, then stalls. **No predict reject exists in this configuration** (§3.9) |
+| Retrying | one cycle | `lookahead ← front`, kill the oldest in-flight window and every younger one, re-form from the L2 results already computed. Never a squash of committed state |
+
+- **Bound:** `in_flight ≤ predict_latency × maxFTPerCycle`, with `maxFTPerCycle = 1`
+  — so the bound, the latency and the skid depth are one number.
+- **Response validation** is an occupancy test on the in-flight slot (§1.8's
+  identity law); responses for windows killed by a retry or a squash are dropped,
+  and a global squash clears the skid and all in-flight records.
+- `Busy` exists **only** here; §6's table remains the one-cycle truth.
 
 **Failure modes (ADR-0048 §6).** Three conditions are **raises**, not states,
 because every legitimate path that could produce them is filtered upstream: a
@@ -1166,7 +1308,8 @@ test).
 | bitmap write isolation | BB_{n+1}'s alloc does not disturb BB_n's `ft_bitmap` (I-E), and a pre-Z member trained after BB_{n+1} began predicting still reads BB_n's image |
 | reachability assert | a squash at an in-range-but-unreleased anchor **fails** rather than silently no-op'ing (R15) |
 | no-drop | a `squash_req` under `rdy()=False` is retried (R9), never discarded |
-| per-member train | each member of a multi-member FT is indexed at its own `H₀ << k_i | 0^k_i`; exactly one counter update per occurrence in **both** train modes |
+| per-member train | each member of a multi-member FT is indexed at its own `H₀ << k_i | 0^k_i`; exactly one counter update per occurrence, written **only** by the resolve event (§3.8, ADR-0048 — the train modes this row once named are deleted) |
+| **index-rule pair** | two arithmetic properties of `_counter_index`, per cPred: **all-4B reachability** — N distinct 4B branches map to N distinct indices (kills any rule that drops `>> cfg_inst_shift`), and **in-group distinctness** — the two 2B slots of one 4-byte group never share an index (kills any rule that drops the `key[1]` fold). Pinned as arithmetic tests because weakening either term is *silent*: the counters still read and write, only accuracy moves |
 | **composition-order sweep** (2026-09-24) | across a `PYMTL3_SCHED_PERM_SEED` sweep: `i1_violation == 0` AND seed-identical cycle/commit counts — pins the two §4.6 parent edges. Required because the block suites pass under the WRONG drain placement (unit tests are schedule-blind to edge 2; measured 2026-09-24) |
 
 **No-fallback posture (R15).** These are **assertions that fail the
@@ -1194,8 +1337,21 @@ BPU's pre-call assert makes it unreachable from this block.
 | `updateBTBAtResolve` | true | composed default (§3.5). **Renamed from `updateBTBAtSquash`** — ADR-0048 R6 moved the install to the resolve event, so the old name became false on the day it moved |
 | ~~`cfg_cpred_train_mode`~~ | — | **DELETED (ADR-0048).** One writer (§3.8); `commit` mode was never constructible, and the "`commit` required for TAGE" rationale is void (§3.3, ADR-0048 §4) |
 | `cpred_table_ports` | 1R1W | §3.8/§7: one batch read + one train write per cycle; **read-first**, collisions counted not asserted |
-| `bpuLatency` | 1 | **fixed**; multi-cycle config = ADR-0021, out of scope |
-| `instShiftAmt` | 1 (cPred key path) | BTB uses FT_SHIFT=5 window math instead |
+| `bpuLatency` | 1 | **fixed for the one-cycle configuration.** The multi-cycle (L1/L2) configuration replaces it with `L2Enable` + `predict_latency` and an L1 stage of 1 cycle — §7.1, ADR-0049 §12 |
+| `instShiftAmt` | 2 | cPred key path only; BTB uses FT_SHIFT=5 window math instead. It sets the counter table's group granularity to 4 bytes; the slot fold above (§1.6.2) is what restores 2-byte resolution |
+| `SLOT_FOLD_MASK` | 0x01000193 (odd, fixed) | §1.6.2: XORed into the counter-index group when `key[1]` is set. Not a config knob — the oddness is the property the tests pin |
+
+### 7.1 Multi-cycle configuration parameters (ADR-0049 §12)
+
+| Parameter | Default | Description |
+|---|---|---|
+| `L2Enable` | false | Selects §1.8/§3.9/§6.1; off = the one-cycle specification above stands unchanged |
+| `predict_latency` | 2 | L2 response latency, **also** the in-flight bound and the skid depth. L1's stage is **1** and is not a knob |
+| `L2Entries` / `L2Ways` | 16 × `L1Entries` / 8 | L2 capacity and associativity; same window/slot organization as L1 (§3.6) |
+| `cPred_L2_type` | `gshare` | **{gshare, TAGE}**. No single-cycle TAGE configuration exists (GK-2); TAGE arrives with phase 2B |
+| array ports | 1R1W each, **read-first** | Write priority and drop rules in §3.9; a lost L1 *update* is recoverable, a lost *fill* is not |
+| `maxFTPerCycle` | **1** | Asserted by BAC; the §6.1 bound is `predict_latency × 1` |
+| TAGE: `numTables`, per-table lengths, banks | typical values, all configurable | The bank bit comes from the PC's 2-byte slot field; folded path history touches index bits **above** it (§1.6.2, ADR-0049 §10/§11) |
 
 Acceptance perf axis (§6): FT/BB counts and row-occupancy vs v1 on the
 **required** branch-dense microbench (§6 test table); correctness =
@@ -1228,11 +1384,12 @@ liveness proof that the folding path actually ran.
 | `hist_alloc / release_head / squash_to / get_by_index / head / tail / next / is_full / is_empty / write_entry / is_reachable` | kept (§2.2) |
 | `btb_update_req`, `btb_flush` | kept (§1.6.1) |
 
-## 9. Deleted / deferred vs v1
+## 9. Deleted vs v1, and what this document does not cover
 **Supersedes ADR-0047 §5's payload wording.** The ADR still states
 `stored = (H₀ << k) | member-bits-in-program-order`. **The rule is
 `ckpt.ghr = H₀(BB)`** (§2.1/§3.1 entry): the advance is *computed* at the
-corrective from the row bitmap (§3.4-2), never stored. `(H₀<<k)|bits` is
+corrective from the row bitmap (§3.4-2), never stored, so `(H₀<<k)|bits` is not a
+value that exists anywhere in v2.
 
 **Deleted:** every `k_cnt`/`ft_off` interface field (derived at use from the row
 bitmap, §0); per-branch predict & fused lookup+alloc; successor prealloc
@@ -1240,23 +1397,15 @@ bitmap, §0); per-branch predict & fused lookup+alloc; successor prealloc
 (`chkpt_write_entry`) + FIXC hand-off; type-2 placeholder + decode Case-3 +
 `endBlocked` + per-branch ownership flags; commit-time GHR replay; probe path
 & `addr+2` double-probe; atomic pool gate (I2 subsumes; trivial pools-cover
-check remains, §3.1 entry); `bpu_predict_req_ready`/Busy (no pipe).
-**Deferred:** ADR-0021 multi-cycle config; TAGE (per-member **path bits from
-slot positions** + pending-array port parity + the two-history correction of
-ADR-0048; ~~`commit` mode~~ is **not** among these — it is deleted, and TAGE
-trains at §3.8 like every other cPred); ~~bimodal
-composability (elaboration fails today — unit-level batch tests only)~~ **is not
-a deferral — that claim was FALSE and is corrected 2026-09-26.**
-`BPredUnitV2CL(cfg_cpred_type="bimodal")` elaborates, three existing tests
-already compose it, and the ADR-0048 acceptance pins
-(`o3-block-tests/BPredUnitV2/test_bpu_v2_resolve_train.py`) are parametrized
-over **both** cPreds and pass on both. What bimodal genuinely lacked was never
-composability but **resolve-time coverage**: its `train_req` selected a
-StorageManager op by the old arm flag and issued `squash_to(anchor)` on the
-corrective arm — truncating the checkpoint list from a *training* call, strictly
-worse than gshare's `release_head` of the head. Deleted by ADR-0048 (a train is
-now counter-write only); bimodal keeps a GHR shadow only because §1.6.2 puts
-`chkpt_alloc{ghr}`/`chkpt_ghr_at` on the shared port surface and the BPU's per-
-predict I1 comparison reads that image back — its own counter index ignores the
-GHR entirely.
-`o3_rtl`/FV BTB counterparts (RTL pass after CL lands).
+check remains, §3.1 entry); `bpu_predict_req_ready`/Busy (no pipe); the
+`cfg_cpred_train_mode` knob and every arm it routed (§3.3/§3.8 — there is one
+writer, so there is nothing to route).
+
+**Not covered here.** Both cPred implementations specified in §1.6.2 — gshare and
+bimodal — are complete and conform to the same port surface; a conditional
+predictor has no training-mode configuration, and `train_req` is a counter write
+and nothing else (it mutates no checkpoint list in either implementation). The
+**multi-cycle L1/L2 configuration and a TAGE cPred are ADR-0049's scope** (§1.8,
+§3.9, §6.1, §7.1), together with the rules they add (per-member L2 vetting, the bank/slot index partition,
+the two-view path history, and the `bpu_predict_req_ready`/Busy reinstatement);
+this document describes the one-cycle configuration and stays silent about them.

@@ -1,6 +1,11 @@
 # ADR 0021: Multi-Cycle BPU — L1/L2 BTB, Deferred Allocation, Finalize/Retry
 
-**Status: Proposed (2026-09-06)**
+**Status: SUPERSEDED by [ADR-0049](0049-l1-l2-multicycle-bpu-design.md) (2026-09-28),
+which merges this ADR and its amendment below into one complete design record.
+Read this document as history: the amendment block below lists what ADR-0048 and
+the 2026-09-27/28 grill made false, and ADR-0049 §4 additionally deletes the
+`issue_seqnum` field this ADR's §5 used (seqnum is diagnostic-only).
+Originally: Proposed (2026-09-06); amended 2026-09-28. Never implemented.**
 
 > **Re-anchor (2026-09-19):** ADR-0019/0020 were superseded by **ADR-0047**
 > (merged, written against the landed 0023/0042/0043/0044/0046 stack). Every
@@ -9,6 +14,67 @@
 > members predict/vet "against the shared **pre-FT** image", read it per
 > ADR-0047 §4: the row stores the **advanced** (next-FT-start) image and the
 > one-pass-delayed train convention of ADR-0023/0042 extends unchanged.
+
+> **Amendment (2026-09-27/28 grill).** Rulings S1–S21 and ground rules GK-1/GK-2
+> are recorded in
+> [`2026-09-26-plan-set-l1-l2-tage.md`](../../plans/2026-09-26-plan-set-l1-l2-tage.md)
+> — the derivations live there; this ADR stays the decision record. ADR-0048
+> (resolve-time training) invalidated several sentences below, and the grill
+> superseded several more:
+>
+> 1. **§1 "Training and installs" names events that no longer train.** Both the
+>    commit walk and the corrective squash ceased to be training events under
+>    ADR-0048; the antecedent of "always allocates in L2" is the **resolve event**
+>    (`resolve_req`, BPU v2 §3.8). Not cosmetic — `L1 ⊆ L2` is maintained by
+>    whichever event allocates.
+> 2. **§4's "one stored image serves both predictors' training" is false for a
+>    path-history TAGE** (ADR-0048's two-history correction). Direction GHR and TAGE
+>    path history are two registers with two advance rules; only the direction image
+>    is shared. §2's "against the **lookahead GHR** pre-FT image" now names the
+>    *direction* view; TAGE indexes on the **lookahead path history** (S2).
+> 3. **§6's BPU→BAC path list omits the provisional response**, which S1 makes
+>    unavoidable: stage 1 returns `{in_flight_id, window_base, terminal_idx, end_pc,
+>    pred_target}` so BAC's lookahead advances before finalize. BAC keeps a separate
+>    lookahead state set and its `bacPC`/FTQ react **only** to finalized results, so
+>    `shadow ← front` on retry is exact by construction rather than by argument.
+> 4. **§5's in-flight record lacks the path-history image** (S3): it is
+>    `{aligned_base, saved_tos, issue_seqnum, tag_image}`, and finalize allocates the
+>    row checkpoint **from that copy** — `front@finalize ≠ image@issue` whenever more
+>    than one window is in flight, which is the steady state.
+> 5. **§2/§4 never said the obvious negative:** today's `_next_ghr` is *not* usable
+>    as the lookahead view (it is re-initialised from `_state_ghr` every pass), so
+>    the lookahead registers are new state, ~`numTables × log2(tableSize)` for a TAGE
+>    path history.
+> 6. **§9's configuration surface is stale.** There is **no single-cycle TAGE**
+>    (GK-2 — TAGE and the multi-cycle configuration land together); cPred-L2 is
+>    **selectable {gshare, TAGE}**, gshare first (S20: phase 2A builds the transport
+>    with a gshare L2, phase 2B adds TAGE); cPred-L1 is gshare **or** bimodal
+>    (composed and tested both ways); and **L1 answers in the cycle it is asked** —
+>    `predict_latency` is L2's and stays latency-generic (S9).
+> 7. **§5's bound carries a factor**: in-flight windows ≤ `predict_latency ×
+>    maxFTPerCycle`, with `maxFTPerCycle = 1` (S18, the value the frontend asserts),
+>    so the product is `predict_latency` as written.
+> 8. **Deferred allocation is a ruling, re-confirmed against a contrary ground-rule
+>    draft** (GK-1 as amended): the BB row **and** its checkpoints allocate at
+>    finalize from the carried image; in-flight windows own no row, so nothing needs
+>    a speculative-row release path, I2/I4's 1:1 accounting is unchanged, and
+>    `hist_full` becomes a **finalize stall** rather than a predict reject (S7a). The
+>    **anchor law moves stage** with it: every squash/resteer anchor names a row that
+>    finalize created, and the lookahead domain holds **no row concept at all** (S7).
+> 9. **Two rules below depend on and did not state**: the L2 stage **vets every
+>    BTB-resident member** (S15), with the conflict-free partition — **bank bit from
+>    the PC's 2-byte slot field, folded history only in index bits above it** — and
+>    the same 2-byte resolution on the L1 counter side via the slot fold (S21, BPU v2
+>    §1.6.2, landed). Interior members recompute provider/alternate; only the
+>    terminal's are stored (S16). TAGE update policy is classic uroom-gated
+>    allocation with no global useful-bit reset (S17).
+> 10. **Installs are two triggers, one priority** (S5/S19, gated by §7's
+>    visibility law): *outcome-driven* at the **resolve** — allocate-if-absent in L2,
+>    update-if-**disagreeing** in L1 (this is BPU v2 §3.5 condition 5b as amended by
+>    S6) — and *capacity-driven* at the **finalize**, an L2-hit/L1-miss fill that
+>    fires **independently of the retry decision**. On a port collision the fill wins
+>    and the update is dropped, because L2 is the authoritative copy and L1 can
+>    refill on the next mismatch (S19).
 
 ## Context
 

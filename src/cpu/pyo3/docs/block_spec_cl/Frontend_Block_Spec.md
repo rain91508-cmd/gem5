@@ -3,6 +3,19 @@
 > **Child specs:** [BAC_Block_Spec.md](BAC_Block_Spec.md), [BPredUnit_Block_Spec.md](BPredUnit_Block_Spec.md), [FTQ_Block_Spec.md](FTQ_Block_Spec.md), [Fetch_Block_Spec.md](Fetch_Block_Spec.md), [Decode_Block_Spec.md](Decode_Block_Spec.md)
 > **Parent spec:** [HW_Friendly_O3_Architecture_Spec.md](../top_spec/HW_Friendly_O3_Architecture_Spec.md)
 >
+> **Scope of this document.** The flows below (§3–§6) are the frontend's original
+> single-array shape. The window-BTB/combined-FT frontend has its own companion
+> specs — [BAC_CL_v2_Block_Spec.md](BAC_CL_v2_Block_Spec.md) and
+> [BPredUnit_CL_v2_Block_Spec.md](BPredUnit_CL_v2_Block_Spec.md) — which are
+> self-contained and supersede this document's predictor, BAC and BTB-prediction
+> statements wherever they differ (notably ADR-0048's resolve-time training,
+> which removed the commit-walk train/install arms described here). Parameters in
+> §8 are shared, so they reflect the current value regardless of configuration.
+> The multi-cycle L1/L2 predictor configuration is a further change on top of the
+> v2 shape and is recorded in
+> [ADR-0049](../superpowers/o3_core/adr/0049-l1-l2-multicycle-bpu-design.md), with
+> its block-level deltas in BPU v2 §1.8/§3.9/§6.1/§7.1 and BAC v2 §4.6.
+>
 > **Update (ADR o3_core 0003, 2026-07-23):** `ICache_Block_Spec.md` removed from the child specs list above. ICacheCL is NOT instantiated in FrontendCL — Fetch's `icache_req`/`icache_resp` are aliased directly to O3CoreCL's external I-side interface, and ITLB translation is handled by the external memory system (pyo3_cpu_cl.py). The ICache spec remains valid as a standalone component spec; only the parent-child relationship is removed. See `../changes/o3_core/adr/0003-skip-icache.md`.
 > **gem5 reference:** `src/cpu/o3/bac.hh`, `src/cpu/o3/bac.cc`, `src/cpu/o3/ftq.hh`, `src/cpu/o3/ftq.cc`, `src/cpu/o3/fetch.hh`, `src/cpu/o3/fetch.cc`, `src/cpu/o3/decode.hh`, `src/cpu/o3/decode.cc`, `src/cpu/pred/bpred_unit.hh`, `src/cpu/pred/bpred_unit.cc`
 
@@ -938,7 +951,7 @@ linked-list StorageManager, makes the middle insertion O(1).
 | `MaxThreads` | 1 | Maximum hardware threads (power of 2) |
 | `BPULatency` | 1 | BPU pipeline depth (1 or 2 cycles) |
 | `fetchTargetWidth` | 32 | Maximum bytes per fetch target |
-| `maxFTPerCycle` | 4 | Maximum fetch targets generated per cycle |
+| `maxFTPerCycle` | 1 | Maximum fetch targets generated per cycle. One shared parameter across the frontend configurations — the v2 frontend asserts it (`BAC_CL_v2` §7) |
 | `maxTakenPredPerCycle` | 1 | Maximum taken predictions per cycle |
 | `commitWidth` | 8 | Maximum branches committed per cycle |
 | `renameWidth` | 8 | Maximum instructions sent to Rename per cycle |

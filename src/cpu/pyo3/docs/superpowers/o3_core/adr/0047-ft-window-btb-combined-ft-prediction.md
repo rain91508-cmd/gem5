@@ -3,6 +3,20 @@
 **Status: Proposed (grilled 2026-09-19). Supersedes and merges ADR-0019 and
 ADR-0020** into one ADR written against the landed post-0046 code.
 
+> **ADR-0048 AMENDMENT (2026-09-26/28), three statements below are superseded:**
+> (1) **`cfg_cpred_train_mode` is DELETED.** There is no squash/commit routing and
+> no "optional commit-mode"; §3.8's resolve event is the model's only
+> counter-write and BTB-install site, so the commit walk is release-only in every
+> configuration, not "in the default mode". (2) **A correct prediction is a
+> training event.** "One occurrence gets one update" survives, but the writer is
+> the resolve, and it also fires when the prediction was right — which is what
+> lets a counter strengthen at all. (3) **The per-member train index gained a
+> 2-byte slot term**: `hash(key_i, stored image)` is
+> `((key >> cfg_inst_shift) ^ fold ^ ghr) % N` with `fold` the odd
+> `SLOT_FOLD_MASK` when `key[1]` is set (BPredUnit v2 §1.6.2). Sites: §"Training
+> extends today's scheme, per member", §"commit walk" step 2, and the §"Test
+> plan" §5 line.
+
 > **V2 AMENDMENT (grill 2026-09-19, later same day):** implementation pivots
 > to **from-scratch v2 BAC + BPredUnit** (no v1 back-compat), specified in
 > `docs/block_spec_cl/BAC_CL_v2_Block_Spec.md` and
@@ -175,7 +189,11 @@ per-branch `predict()`; a single-member FT is the degenerate list.
   built on the ending FT and written at the ending-FT predict cycle; see BPU v2
   §2.1/§3.1 and the review record
   `docs/reviews/review_2026-09-19-adr47-v2-bac-bpu-specs.md`.
-- **Training extends today's scheme, per member.** Train image = the row's
+- **Training extends today's scheme, per member.** *(Superseded in its routing
+  by ADR-0048 §3/§5: the knob below is deleted and the sole writer is the resolve
+  event, correct prediction included. What stands: one occurrence gets exactly one
+  update, no per-member trained state, and the image is the row's.)* Train image =
+  the row's
   stored image; no pre-FT reconstruction (that alternative was rejected, D7).
   Each member's counter write is routed **by `cfg_cpred_train_mode` alone**
   (default `"squash"`; `bpred_unit_cl.py:406`, `gshare_cl.py:684/714`) — the
@@ -237,8 +255,10 @@ per-branch `predict()`; a single-member FT is the degenerate list.
 1. Terminal commits at its block end (ADR-0016/0022 gate) → walk starts on
    that row.
 2. Consume consecutive ROB entries carrying the shared `bb_idx` in program
-   order; per member: counter arm per `cfg_cpred_train_mode`, index
-   `hash(key_i, stored image)`; GHR replay per the landed arm logic.
+   order; per member: ~~counter arm per `cfg_cpred_train_mode`~~ **(ADR-0048: the
+   walk trains nothing; the resolve does)**, index
+   `hash(key_i, stored image)` **(the index gained the 2-byte slot fold — BPredUnit
+   v2 §1.6.2)**; GHR replay per the landed arm logic.
 3. Free the row **exactly once** at the owner (P3 discipline: inherited
    `bb_idx` never releases). Mid-BB commits: hold, train nothing.
 
@@ -292,12 +312,13 @@ lands)
   all-members-same-image assertion; ordered k-bit push via pending array;
   terminal-only RAS/iPred.
 - **§5:** k=1 bit-parity (existing single-branch suites reused unchanged);
-  advanced-payload per-member train index; `cfg_cpred_train_mode` routing per
-  member (both modes).
+  advanced-payload per-member train index; ~~`cfg_cpred_train_mode` routing per
+  member (both modes)~~ → **ADR-0048's resolve-predicate pins instead** (the modes
+  are deleted).
 - **§3/§6:** formation (terminal / window-edge / over-cap split); bitmap FTQ
   round-trip incl. terminal = highest valid slot; fetch direct-index attach;
   BTB-miss promote-unchanged assertions.
-- **§7/§8:** walk train-all/free-once; member mispredict row survival +
+- **§7/§8:** walk ~~train-all~~/free-once *(ADR-0048: release-only)*; member mispredict row survival +
   squash_to shared anchor; terminal target correction.
 - **Regression:** full riscv-tests + `PYMTL3_SCHED_PERM_SEED` sweep over the
   new batch-call edges; branch-dense microbenchmarks for multi-member FTs;

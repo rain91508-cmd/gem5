@@ -6,6 +6,16 @@ Supersedes `BPredUnit_CL_v2_Block_Spec.md:577-579` (the commit-mode/TAGE
 training claim) and amends ADR-0021 §4 (the one-image claim). Prerequisite for
 ADR-0021's L1/L2 configuration.
 
+> **Modified by the L1/L2 grill (2026-09-27/28),**
+> [`2026-09-26-plan-set-l1-l2-tage.md`](../../plans/2026-09-26-plan-set-l1-l2-tage.md):
+> **ruling S6 reverses this ADR's §3 `install_arms` residency suppression** (and
+> with it Step 1's ruling R8, which had kept it): a resident direct conditional
+> installs when its record is **stale**, not never. The training column of §3's
+> table is unaffected — only the install arm. **Ruling S21** adds the 2-byte slot
+> fold to the index this ADR's §4 argument relies on; the argument is unchanged
+> because the fold is a pure function of the key, applied identically at predict
+> and at resolve.
+
 ## Context
 
 v2 trains its predictors on **mispredictions only**. The sole reachable cPred
@@ -89,10 +99,15 @@ install_arms = resolved_taken and not (class DirectCond and resident_now)   # §
 trains_cpred = conditional_class(pc) and (resident_now or install_arms)
 ```
 
+*(Install arm superseded by ruling S6 — `install_arms` additionally holds when the
+resident record is **stale** (`record.target != ev.actual_target` or
+`record.br_type != ev.class`); `trains_cpred` is exactly as written here. The
+normative form is BPredUnit v2 §3.5/§3.8.)*
+
 | Case | Trains cPred | Installs BTB |
 |---|---|---|
 | Resident member, correct NT | **yes** (pulls toward weak-NT) | no |
-| Resident member, correct taken | **yes** (saturates) | suppressed by 5b |
+| Resident member, correct taken | **yes** (saturates) | ~~suppressed by 5b~~ **only when the record agrees** (S6) |
 | BTB-miss, resolves taken | **yes** (seeds the counter the install asserts) | yes (allocate) |
 | BTB-miss, resolves NT | **no** | no |
 | Always-taken class | **no** (counter unreadable) | yes (conditions 3-4) |
