@@ -270,3 +270,15 @@ sets run in parallel; same-file problems serialize in the listed order.
   `.seqnum` remain (grep audit; optional CI gate — user deferred),
   prune seqnum fields from messages that no longer carry them
   functionally (keep trace-payload fields), update status.md/spec docs.
+  **Status (2026-09-26): DONE except two filed follow-ons.** The grep
+  audit is written up in
+  `docs/superpowers/plans/2026-09-25-plan-set-seqnum-p6-p8-feasibility.md`
+  §"PHASE 4 CLOSEOUT AUDIT (2026-09-26)": no functional seqnum **range**
+  reads remain; three functional seqnum **age** compares survive — the
+  commit IEW-squash age guard (by-design, ADR 0001) and the two LSQ sites
+  (store→load violation scan, same-cycle pending-insert guard), which are
+  a P5 plan-vs-implementation gap needing an LSQ spec §3.4 amendment +
+  grill. The message-field pruning is filed (WB `state_squash_max_seqnum`
+  / `state_squash_boundary` are flag-only, but their removal rewrites 12
+  WriteBack block-test assertions). ADR 0034 amended; stale seqnum-spelling
+  comments corrected; re-gate cycle-identical. Nothing committed.

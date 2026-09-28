@@ -4366,6 +4366,10 @@ class TestE2EPureMemViolationToCommit:
         lq["pc"] = 0x2000
         lq["tid"] = 0
         lq["fsm"] = "translated"
+        # Design B (2026-09-26): the FUNCTIONAL age key is the SQ allocation
+        # snapshot — this load is younger than the store iff
+        # sq_snap > store_sq_alloc.
+        lq["sq_snap"] = 10
 
         # Per-thread head/tail/count so up_process scan loop works
         dut.lsq.lq_core.state_lq_head[0] = 0
@@ -4374,7 +4378,9 @@ class TestE2EPureMemViolationToCommit:
 
         # pending_violation: simulates violation_check being called by SQ
         # with an OLDER store (seqnum=5) whose PA overlaps the in-flight
-        # YOUNGER load (seqnum=10).
+        # YOUNGER load (snapshot=10).  The store's allocation index (5) is
+        # below the load's snapshot — Design B's "older store" test; the
+        # seqnum payload is diagnostic (shadow checker) only.
         # pending_violation_processed=False so @update_ff does NOT clear
         # pending_violation before up_process (@update_once) reads it.
         dut.lsq.lq_core.pending_violation = True
@@ -4382,6 +4388,7 @@ class TestE2EPureMemViolationToCommit:
         dut.lsq.lq_core.pending_violation_store_size = 4
         dut.lsq.lq_core.pending_violation_lq_head = 0
         dut.lsq.lq_core.pending_violation_store_seq = 5
+        dut.lsq.lq_core.pending_violation_store_sq_alloc = 5
         dut.lsq.lq_core.pending_violation_store_pc = 0x3000
         dut.lsq.lq_core.pending_violation_tid = 0
         dut.lsq.lq_core.pending_violation_processed = False
@@ -4460,13 +4467,15 @@ def test_violation_push_sink_to_mempending():
     commit_calls = _capture_iew_to_commit(dut)
 
     # Simulate the sink having captured a push
-    # (tid, load_seq, load_pc, violator_rob_idx) — the squash target plus the
-    # ROB slot of the violating load. This is exactly what LQCoreCL's
-    # s.violation_signal(vtid, violator_seqnum, violator_pc, violator_rob_idx)
-    # produces; the rob_idx is what lets Commit name the load's BB row as the
-    # squash anchor instead of falling back to a near-tail row (2026-09-25
-    # anchor law).
-    dut.violation_sink.pending_violation = (0, 42, 0x80000123, 7)
+    # (tid, load_seq, load_pc, violator_rob_idx, violator_sre_id) — the squash
+    # target plus the ROB slot and SRE id of the violating load. This is exactly
+    # what LQCoreCL's
+    # s.violation_signal(vtid, violator_seqnum, violator_pc, violator_rob_idx,
+    #                    violator_sre_id)
+    # produces; the rob_idx lets Commit name the load's BB row as the squash
+    # anchor (2026-09-25 anchor law) and the sre_id lets Commit's SRE cancel
+    # test index the load's own epoch (Design B/A' — no seqnum fall-back).
+    dut.violation_sink.pending_violation = (0, 42, 0x80000123, 7, 3)
 
     # One tick: up_violation buffers (constraint: up_violation < up_mispredict),
     # then up_mispredict consumes pending_mem_violation and fires iew_to_commit.
@@ -4494,6 +4503,13 @@ def test_violation_push_sink_to_mempending():
     assert req.ic_squash_rob_idx[0] == 7, (
         f"ic_squash_rob_idx[0]: expected 7 (violator_rob_idx from push), "
         f"got {req.ic_squash_rob_idx[0]}"
+    )
+
+    # ic_squash_sre_id[0] = 3 (violator's SRE id — Commit's SRE cancel test
+    # indexes the load's own epoch; Design B/A' removed the seqnum fall-back)
+    assert req.ic_squash_sre_id[0] == 3, (
+        f"ic_squash_sre_id[0]: expected 3 (violator_sre_id from push), "
+        f"got {req.ic_squash_sre_id[0]}"
     )
 
     # ic_next_pc[0] = 0x80000123 (load PC — re-fetch from the load onwards)
@@ -6554,6 +6570,9 @@ class TestE2EPureViolationBeatsMispredict:
         lq["pc"] = 0x2000
         lq["tid"] = 0
         lq["fsm"] = "translated"
+        # Design B: functional age key = SQ allocation snapshot (load younger
+        # than the store iff sq_snap > store_sq_alloc).
+        lq["sq_snap"] = 10
 
         dut.lsq.lq_core.state_lq_head[0] = 0
         dut.lsq.lq_core.state_lq_tail[0] = 1
@@ -6564,6 +6583,7 @@ class TestE2EPureViolationBeatsMispredict:
         dut.lsq.lq_core.pending_violation_store_size = 4
         dut.lsq.lq_core.pending_violation_lq_head = 0
         dut.lsq.lq_core.pending_violation_store_seq = 5
+        dut.lsq.lq_core.pending_violation_store_sq_alloc = 5
         dut.lsq.lq_core.pending_violation_store_pc = 0x3000
         dut.lsq.lq_core.pending_violation_tid = 0
         dut.lsq.lq_core.pending_violation_processed = False

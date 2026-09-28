@@ -1063,9 +1063,11 @@ class ROBCL(Component):
         def _rob_ckpt_save_method(req):
             """Buffer checkpoint save metadata for @update_ff (spec §1.5).
 
-            On save, ``ckpt_seqnum[tid] = seqnum`` and
-            ``ckpt_slot_index[tid] = tail_ptr[tid]`` (slot where the
-            trigger will be inserted; pre-rename capture per ADR 0005 §8).
+            On save, ``ckpt_seqnum[tid] = seqnum`` (diagnostic since P8) and
+            ``ckpt_alloc_no[tid] = alloc_no`` — the trigger's allocation
+            position, the Phase-2 walk START bound (P7).  ``ckpt_slot_index``
+            is the trigger's SRAM slot (``rob_idx % max_entries``), supplied
+            by Rename from the insert response (ADR 0005 C5).
             """
             # cl_check: allow=R32
             resp = ROBCkptSaveResp()
@@ -1086,10 +1088,11 @@ class ROBCL(Component):
         def _rob_ckpt_restore_method(req):
             """Buffer checkpoint restore metadata for @update_ff (spec §1.5).
 
-            On restore, ``ckpt_seqnum[tid] = seqnum`` and
-            ``ckpt_slot_index[tid]`` is recomputed by scanning from head
-            for the first entry with ``seqnum > seqnum`` (oldest surviving
-            entry, matching Phase 2 walk start per spec §3.6.1).
+            On restore, ``ckpt_seqnum[tid] = seqnum`` (diagnostic since P8)
+            and the functional bound ``ckpt_alloc_no[tid]`` is derived per
+            ROBCkptRestoreReq (checkpoint slot position / boundary position /
+            last-retired).  ``ckpt_slot_index`` is the diagnostic mirror: the
+            first surviving entry strictly younger than that bound.
             """
             # cl_check: allow=R32
             resp = ROBCkptRestoreResp()
@@ -1120,8 +1123,10 @@ class ROBCL(Component):
         # ------------------------------------------------------------------
         # rob_squash_walk -- Spec Section 3.6: 3-Phase Forward Replay (ADR 0005)
         #
-        # Phase 2 (forward replay): ckpt_seqnum < seqnum <= SQ, oldest->youngest
-        # Phase 3 (free collection): seqnum > SQ, youngest->oldest (default)
+        # Phase 2 (forward replay): ckpt_pos < pos <= SQ_pos, oldest->youngest
+        # Phase 3 (free collection): pos > SQ_pos, youngest->oldest (default)
+        # (P7: bounded by allocation positions, ADR 0010; the pre-P7 spelling
+        # was `ckpt_seqnum < seqnum <= SQ` / `seqnum > SQ`.)
         # Both proceed simultaneously at CL (Pure Pending-Process Pattern).
         # cmt_fip_full stalls Phase 3 only; Phase 2 is NOT FIP-limited.
         # ------------------------------------------------------------------
@@ -1129,9 +1134,10 @@ class ROBCL(Component):
         def _rob_squash_walk_method(req):
             """Process squash recovery walk (spec Section 3.6, ADR 0005).
 
-            Two simultaneous walks over disjoint entry regions:
-              Phase 2 (replay): ckpt_seqnum < seqnum <= SQ, oldest->youngest
-              Phase 3 (free):   seqnum > SQ, youngest->oldest
+            Two simultaneous walks over disjoint entry regions (P7: bounds
+            are allocation positions, ADR 0010):
+              Phase 2 (replay): ckpt_pos < pos <= SQ_pos, oldest->youngest
+              Phase 3 (free):   pos > SQ_pos, youngest->oldest
             Beats [0..N2-1] from Phase 2, [N2..N2+N3-1] from Phase 3.
             """
             resp = s._pre_walk_resp
@@ -1771,8 +1777,10 @@ class ROBCL(Component):
         def _rob_sre_query_method():
             """P7: the shadow now carries the position-domain state the
             issue-time squash checks need — per-thread alloc counters plus
-            per-SRE {state, boundary_pos} (the seqnum `boundary` stays as a
-            diagnostic payload).
+            per-SRE {state, boundary_pos} (the `boundary` key mirrors
+            boundary_pos).  Since ADR 0042 this query has TWO consumers: the
+            IQ parent's issue-time shadow AND Commit's IEW-squash SRE cancel
+            test, which indexes the requesting instruction's own SRE.
 
             HW contract (F2): in hardware a position is the packed pair
             `gen * max_e + idx` — a counter of modulus 4*max_e (2-bit
@@ -2178,11 +2186,13 @@ class ROBCL(Component):
                         )
                 s._pending_ckpt_save_req = None
 
-            # Restore: ckpt_seqnum = restored seqnum; recompute
-            # ckpt_slot_index by scanning from head for first entry with
-            # seqnum > restore_seqnum (oldest surviving entry, matching
-            # Phase 2 walk start per spec §3.6.1).  Fall back to head_ptr
-            # if no such entry exists (empty ROB or all entries older).
+            # Restore: ckpt_seqnum = restored seqnum (diagnostic); the
+            # FUNCTIONAL bound is the trigger's allocation position
+            # (ckpt_alloc_no, derived below per restore_ckpt_id / the
+            # (rob_idx, rob_idx_prev) boundary / last-retired fallback).
+            # ckpt_slot_index is then the diagnostic mirror: the first
+            # surviving entry at a position strictly younger than that
+            # bound (the P8 image of "first entry with seqnum > restore").
             if s._pending_ckpt_restore_req is not None:
                 rreq = s._pending_ckpt_restore_req
                 rtid = rreq.tid

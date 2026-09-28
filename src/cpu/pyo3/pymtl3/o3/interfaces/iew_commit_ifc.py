@@ -33,6 +33,9 @@ class IEWCommitMispredictInst:
     # Commit keys its rob_find recovery on rob_idx; seqnum stays as a
     # diagnostic payload.
     ic_misp_rob_idx: int = 0
+    # SRE-cancel: the mispredicted branch's SRE id, so Commit's cancel test
+    # indexes that SRE directly (a 4:1 lookup, not a 4-way scan).
+    ic_misp_sre_id: int = -1
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -41,6 +44,7 @@ class IEWCommitMispredictInst:
             "ic_misp_inst_pc": _u64(self.ic_misp_inst_pc),
             "ic_misp_inst_pred_pc": _u64(self.ic_misp_inst_pred_pc),
             "ic_misp_rob_idx": int(self.ic_misp_rob_idx),
+            "ic_misp_sre_id": int(self.ic_misp_sre_id),
         }
 
     @classmethod
@@ -51,6 +55,7 @@ class IEWCommitMispredictInst:
             ic_misp_inst_pc=d.get("ic_misp_inst_pc", 0),
             ic_misp_inst_pred_pc=d.get("ic_misp_inst_pred_pc", 0),
             ic_misp_rob_idx=d.get("ic_misp_rob_idx", 0),
+            ic_misp_sre_id=d.get("ic_misp_sre_id", -1),
         )
 
 
@@ -82,6 +87,12 @@ class IEWToCommitReq:
     # per replay (`rv64ua-p-lrsc` arena pin).  Mirrors `ic_misp_rob_idx` on the
     # mispredict path, which already resolves its anchor this way.
     ic_squash_rob_idx: List[int] = field(default_factory=list)
+    # SRE-cancel: the requesting instruction's SRE id, per thread.  On the
+    # branch-mispredict path the id rides `ic_mispredict_inst[0].ic_misp_sre_id`;
+    # on the memory-violation path (empty ic_mispredict_inst) it is plumbed
+    # LSQ -> IEW here.  Sentinel -1 = "not supplied" and is a HARD ERROR at
+    # Commit's guard (sre_id 0 is a legal epoch, so 0 must not be a sentinel).
+    ic_squash_sre_id: List[int] = field(default_factory=list)
     ic_include_squash_inst: List[bool] = field(default_factory=list)
     ic_branch_taken: List[bool] = field(default_factory=list)
     # ADR-0048 P2.3: the RESOLVE event. A SCALAR + embedded tid, not a per-tid
@@ -113,6 +124,12 @@ class IEWToCommitReq:
             self.ic_squash_rob_idx.extend(
                 [0] * (self.max_threads - len(self.ic_squash_rob_idx))
             )
+        # Sentinel -1: a request that never sets its SRE id must NOT silently
+        # key on epoch 0 (a legal id), so the default list is -1-filled.
+        if len(self.ic_squash_sre_id) < self.max_threads:
+            self.ic_squash_sre_id.extend(
+                [-1] * (self.max_threads - len(self.ic_squash_sre_id))
+            )
         if len(self.ic_include_squash_inst) < self.max_threads:
             self.ic_include_squash_inst.extend(
                 [False] * (self.max_threads - len(self.ic_include_squash_inst))
@@ -131,6 +148,7 @@ class IEWToCommitReq:
             "ic_next_pc": [_u64(v) for v in self.ic_next_pc],
             "ic_squash_seqnum": [_u48(v) for v in self.ic_squash_seqnum],
             "ic_squash_rob_idx": [int(v) for v in self.ic_squash_rob_idx],
+            "ic_squash_sre_id": [int(v) for v in self.ic_squash_sre_id],
             "ic_include_squash_inst": [
                 bool(v) for v in self.ic_include_squash_inst
             ],
@@ -147,6 +165,14 @@ class IEWToCommitReq:
             ],
             ic_next_pc=d.get("ic_next_pc", [0] * P.MaxThreads),
             ic_squash_seqnum=d.get("ic_squash_seqnum", [0] * P.MaxThreads),
+            # D1 audit: ic_squash_rob_idx was present in to_dict but MISSING
+            # here, so a serialize round-trip silently dropped the squash
+            # anchor.  Restored alongside ic_squash_sre_id (same class of
+            # defect that dropped ic_misp_sre_id in the earlier merge).
+            ic_squash_rob_idx=d.get("ic_squash_rob_idx", [0] * P.MaxThreads),
+            ic_squash_sre_id=d.get(
+                "ic_squash_sre_id", [-1] * P.MaxThreads
+            ),
             ic_include_squash_inst=d.get(
                 "ic_include_squash_inst", [False] * P.MaxThreads
             ),

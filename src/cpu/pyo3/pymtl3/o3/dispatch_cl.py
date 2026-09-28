@@ -1074,6 +1074,10 @@ class DispatchCL(Component):
                             head_pc,
                             rob_idx=head_rob_idx,
                             alloc_no=head_alloc_no,
+                            # Design C: within-bundle program-order
+                            # slot (== view_idx) for the LSQ's
+                            # same-cycle load/store age decision.
+                            dispatch_slot=view_idx,
                             is_atomic=_is_atomic,
                             mem_size=head_mem_size,
                             is_sc=_is_sc,
@@ -1110,6 +1114,10 @@ class DispatchCL(Component):
                             head_pc,
                             rob_idx=head_rob_idx,
                             alloc_no=head_alloc_no,
+                            # Design C: within-bundle program-order
+                            # slot (== view_idx) for the LSQ's
+                            # same-cycle load/store age decision.
+                            dispatch_slot=view_idx,
                             is_fence_store=True,
                             barrier=True,
                         )
@@ -1136,6 +1144,10 @@ class DispatchCL(Component):
                                 head_pc,
                                 rob_idx=head_rob_idx,
                             alloc_no=head_alloc_no,
+                            # Design C: within-bundle program-order
+                            # slot (== view_idx) for the LSQ's
+                            # same-cycle load/store age decision.
+                            dispatch_slot=view_idx,
                                 is_fence_store=True,
                                 barrier=True,
                             )
@@ -1145,6 +1157,16 @@ class DispatchCL(Component):
                             head_pc,
                             rob_idx=head_rob_idx,
                             alloc_no=head_alloc_no,
+                            # Design C: within-bundle program-order
+                            # slot (== view_idx) for the LSQ's
+                            # same-cycle load/store age decision.
+                            dispatch_slot=view_idx,
+                            # SRE-cancel (B): the load's SRE id — the exact
+                            # value the IQ dispatch carries (`iq_req.sre_id`,
+                            # stamped by _build_iq_req from ri_inst_sre_id),
+                            # plumbed to the LQ entry so a memory-violation
+                            # squash report names the load's own SRE at Commit.
+                            sre_id=iq_req.sre_id,
                             mem_size=head_mem_size,
                             is_lr=_is_lr,
                             is_atomic=_is_atomic,

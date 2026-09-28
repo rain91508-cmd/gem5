@@ -36,3 +36,5 @@ Serializing all loads at commit would eliminate load-load violations but destroy
 - `possible_load_violation` flag must be set by snoop invalidation (requires D-Cache snoop interface)
 - Violation signal uses the same sticky+ack path as store→load violations
 - Pipeline squash and replay from the violating older load
+
+> **Amendment (2026-09-26, seqnum age-key removal, ADR 0042): the load-on-load fire site now carries the invalidated load's `rob_idx` and `sre_id`.** The violation signal is `violation_signal(tid, load_seq, load_pc, load_rob_idx, load_sre_id)`: `load_rob_idx` is the load's `rob_find` identity anchor (P1/P7), and `load_sre_id` is its SRE epoch so Commit's IEW-squash guard (now an SRE cancel test, not a seqnum compare) works for the load-on-load origin too. `load_seq`/`load_pc` remain as diagnostic identity. Without `sre_id` on this fire site, a load-on-load violation would hard-error at Commit's guard.

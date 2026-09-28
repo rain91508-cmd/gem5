@@ -433,9 +433,11 @@ class TestBranchForwarding:
         dut.sim_tick()
 
         assert len(calls) == 1
-        # P1 (plan-set 2026-09-05): the handler also carries rob_idx
-        # (ROB slot identity) as a 5th arg.
-        assert calls[0] == (42, 0, 0x2000, True, 0)
+        # P1 (plan-set 2026-09-05): the handler also carries rob_idx (ROB slot
+        # identity) as a 5th arg; the SRE-cancel work adds `sre_id` as the 6th,
+        # read as `getattr(bundle, "sre_id", -1)` — -1 for a bundle that carries
+        # no SRE epoch.
+        assert calls[0] == (42, 0, 0x2000, True, 0, -1)
 
     def test_no_mispredict_no_call(self):
         calls = []
@@ -1278,12 +1280,13 @@ class TestIndividualParams:
         )
 
     def test_wb_mispredict_called_with_four_individual_args(self):
-        """cfg_wb_mispredict_handler(seqnum, tid, target, taken, rob_idx) — 5 individual args.
+        """cfg_wb_mispredict_handler(seqnum, tid, target, taken, rob_idx, sre_id) — 6 args.
 
         R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL was REMOVED;
         mispredict now flows via the G5 cfg_wb_mispredict_handler callable.
         P1 (plan-set 2026-09-05): rob_idx (ROB slot identity) added as the
-        5th arg so Commit keys rob_find/set_end_of_bb on it.
+        5th arg so Commit keys rob_find/set_end_of_bb on it; the SRE-cancel
+        change added the 6th, `sre_id`.
         """
         arg_counts = []
         dut = make_write_back(
@@ -1299,8 +1302,9 @@ class TestIndividualParams:
         dut.fu_complete(b)
         dut.sim_tick()
 
-        assert arg_counts == [5], (
-            f"WB-NEW-2 + P1: cfg_wb_mispredict_handler should pass 5 args (incl rob_idx), got {arg_counts}"
+        assert arg_counts == [6], (
+            f"WB-NEW-2 + P1 + SRE: cfg_wb_mispredict_handler should pass 6 args "
+            f"(incl rob_idx, sre_id), got {arg_counts}"
         )
 
     def test_wb_fault_called_with_three_individual_args(self):

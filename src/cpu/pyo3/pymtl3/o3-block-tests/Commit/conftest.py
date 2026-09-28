@@ -438,6 +438,49 @@ class MockCsrRead(Component):
 # ---------------------------------------------------------------------------
 
 
+class MockSREQuery(Component):
+    """Mock ROB callee for Commit's ``rob_sre_query`` CallerIfcCL.
+
+    A1 (Design A'): Commit's IEW-squash guard indexes the requesting
+    instruction's own SRE via this combinational query.  The mock returns
+    all-IDLE SREs (state=1 = DISPATCHING, no boundary), so the SRE cancel
+    test never rejects on its own — the block tests then still exercise the
+    accept path.  A test can override ``sres_shadow[tid][sid]`` to advertise
+    a SQUASHING epoch and drive the reject path.
+    """
+
+    def construct(s, max_threads=1, num_sres=4):
+        s._max_threads = max_threads
+        s._num_sres = num_sres
+        # Per-thread list of per-SRE {state, boundary_pos}.
+        s.sres_shadow = [
+            [
+                {"state": 1, "boundary_pos": 0, "boundary": 0}
+                for _ in range(num_sres)
+            ]
+            for _ in range(max_threads)
+        ]
+
+        def _rob_sre_query_method():
+            return [
+                {
+                    "sres": list(s.sres_shadow[t]),
+                    "alloc_count": 0,
+                    "tail_ptr": 0,
+                    "max_entries": 0,
+                }
+                for t in range(s._max_threads)
+            ]
+
+        s.rob_sre_query = CalleeIfcCL(
+            method=_rob_sre_query_method,
+            rdy=lambda: True,
+        )
+
+    def line_trace(s):
+        return "MockSREQuery"
+
+
 class CommitTestHarness(Component):
     """Test harness that connects CommitCL to mock callees.
 
@@ -450,6 +493,10 @@ class CommitTestHarness(Component):
 
         s.commit = CommitCL(**kwargs)
         s.rob_mock = MockROB(max_threads=kwargs.get("cfg_max_threads", 1))
+        # Design A': Commit's IEW-squash guard reads the SRE shadow through
+        # rob_sre_query.  Without this wire the CallerIfcCL is unconnected;
+        # the mock makes every SRE IDLE so the accept path is exercised.
+        s.sre_mock = MockSREQuery(max_threads=kwargs.get("cfg_max_threads", 1))
         s.rmap_mock = MockRenameMap()
         s.fl_mock = MockFreeList()
         s.trap_mock = MockCpuTrap()
@@ -465,6 +512,8 @@ class CommitTestHarness(Component):
         s.commit.rob_retire //= s.rob_mock.rob_retire
         s.commit.rob_squash //= s.rob_mock.rob_squash
         s.commit.rob_clear_can_commit //= s.rob_mock.rob_clear_can_commit
+        # Design A': the SRE shadow query consumed by the IEW-squash guard.
+        s.commit.rob_sre_query //= s.sre_mock.rob_sre_query
         # Legacy rob_req (kept for backward compat; CommitCL no longer drives it)
         s.commit.rob_req //= s.rob_mock.rob_commit
         s.commit.cmt_rmap_req //= s.rmap_mock.commit_set_req
@@ -546,8 +595,14 @@ def make_iew_req(
     include_squash_inst=False,
     branch_taken=False,
     mispredict_inst=None,
+    sre_id=0,
 ):
-    """Create an IEWToCommitReq for squash injection."""
+    """Create an IEWToCommitReq for squash injection.
+
+    ``sre_id`` is the memory-violation path's SRE id (ic_squash_sre_id);
+    a branch mispredict carries its own id on ``mispredict_inst``.  The
+    default 0 is a legal epoch; the guard hard-errors on the -1 sentinel.
+    """
     from o3.interfaces.iew_commit_ifc import IEWToCommitReq
 
     req = IEWToCommitReq()
@@ -556,6 +611,7 @@ def make_iew_req(
     req.ic_next_pc[tid] = next_pc
     req.ic_include_squash_inst[tid] = include_squash_inst
     req.ic_branch_taken[tid] = branch_taken
+    req.ic_squash_sre_id[tid] = sre_id
     if mispredict_inst is not None:
         req.ic_mispredict_inst = [mispredict_inst]
     return req

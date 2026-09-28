@@ -33,9 +33,11 @@ Carries only squash/redirect information. Instruction completion is written dire
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `ic_squash[MaxThreads]` | MaxThreads | Squash request valid |
-| `ic_mispredict_inst[MaxThreads]` | BranchInfoWidth | Non-null for branch mispredict; null for memory violation |
+| `ic_mispredict_inst[MaxThreads]` | BranchInfoWidth | Non-null for branch mispredict; null for memory violation. The mispredict payload's `ic_misp_sre_id` names the mispredicting branch's SRE (§1.2, §3.7). |
 | `ic_next_pc[MaxThreads]` | PCStateWidth | Corrected PC after squash |
-| `ic_squash_seqnum[MaxThreads]` | SeqNumWidth | Squash all instructions younger than this |
+| `ic_squash_seqnum[MaxThreads]` | SeqNumWidth | Squash boundary seqNum; **checker/diagnostic only** (§3.7) — it never decides the squash and must agree with the SRE cancel test. |
+| `ic_squash_rob_idx[MaxThreads]` | ROBIdxWidth | ROB slot of the instruction the squash is anchored at. Authoritative for the **memory-violation** path (`ic_mispredict_inst` empty); on the mispredict path the anchor comes from `ic_mispredict_inst[0].ic_misp_rob_idx` (ADR 0010). |
+| `ic_squash_sre_id[MaxThreads]` | SREIdWidth | SRE id of the requesting instruction, plumbed LSQ → IEW on the memory-violation path (the branch path carries it on `ic_mispredict_inst[0].ic_misp_sre_id`). Sentinel `-1` = not supplied; a missing id is a **hard error** at Commit's guard (SRE id 0 is a legal epoch). |
 | `ic_include_squash_inst[MaxThreads]` | MaxThreads | If true, include the squashing instruction in the squash |
 | `ic_branch_taken[MaxThreads]` | MaxThreads | Actual branch direction (mispredict only) |
 
@@ -70,7 +72,8 @@ Carries only squash/redirect information. Instruction completion is written dire
 | `rob_is_empty[MaxThreads]` | MaxThreads | ROB → Commit | Structural ROB empty (`count[tid] == 0`); distinct from `bc_rob_empty` (§3.9) |
 | `rob_squash_done[MaxThreads]` | MaxThreads | ROB → Commit | ROB squash walk complete |
 | `rob_entries_changed[MaxThreads]` | MaxThreads | ROB → Commit | One-cycle pulse when `count[tid]` changes (insert or retire); drives `bc_used_rob` |
-| `rob_youngest_seqnum[MaxThreads]` | SeqNumWidth × MaxThreads | ROB → Commit | Per-thread youngest valid seqNum (ADR 0001: ROB owns `youngest_seqnum`, single source of truth) |
+| `rob_youngest_seqnum[MaxThreads]` | SeqNumWidth × MaxThreads | ROB → Commit | Per-thread youngest valid seqNum (ADR 0001: ROB owns `youngest_seqnum`). **Checker/diagnostic only** since the SRE cancel test became the functional age guard (§3.7): Commit computes the retired seqnum verdict solely to raise on disagreement with the SRE verdict. |
+| `rob_sre_query()` | — | ROB → Commit | Combinational CalleeIfcCL read of the per-thread SRE list: `[{state, boundary, boundary_pos}]` per SRE (plus `alloc_count`, `tail_ptr`, `max_entries`). Always ready. Commit indexes **that one SRE** (`sre_id`, a 4:1 lookup — explicitly NOT a scan/CAM) to evaluate its IEW-squash cancel test (§3.7). This is the query's **second** consumer; the IQ's issue-time squash shadow was the first (ADR 0034 §6). |
 
 ### 1.3 Commit ↔ RenameMap (Combinational)
 
@@ -200,7 +203,7 @@ During squash recovery Rename walks the ROB and pushes squashed instructions' ne
 | `avoidQuiesceLiveLock[tid]` | 1 | Force `squashAfter` on next interrupt enable after a dropped interrupt (per-thread) |
 | `fip_fifo[tid]` | FIFO | `freeingInProgress` buffer of physical registers |
 
-> **`youngestSeqNum` is NOT Commit state** (ADR 0001): ROB owns `rob_youngest_seqnum[MaxThreads]`; Commit consumes it as a ROB→Commit input (§1.2).
+> **`youngestSeqNum` is NOT Commit state** (ADR 0001): ROB owns `rob_youngest_seqnum[MaxThreads]`; Commit consumes it as a ROB→Commit input (§1.2). Since the IEW-squash guard was re-keyed onto the SRE cancel test (§3.7), Commit uses it **only** as a raising checker against the SRE verdict — it never gates a squash.
 >
 > **`changedROBNumEntries` is NOT Commit state**: `bc_used_rob` is sourced directly from `rob_entries_changed` (ROB input).
 >
@@ -365,15 +368,27 @@ Processed at the start of each cycle in priority order (TC squash removed — ou
 2. `commitStatus[tid] == SquashAfterPending`
 3. `ic_squash[tid]` (IEW-originated)
 
-For IEW squashes (branch mispredicts, memory violations, etc.):
+For IEW squashes (branch mispredicts, memory violations, etc.) the age guard is
+an **SRE cancel test**, not a seqnum boundary compare. Every squash report names
+the requesting instruction's SRE (`ic_mispredict_inst[0].ic_misp_sre_id` on the
+mispredict path, `ic_squash_sre_id[tid]` on the memory-violation path); Commit
+indexes **that one SRE** in the ROB's SRE list via the combinational
+`rob_sre_query` (a direct 4:1 indexed lookup — explicitly NOT a scan/CAM) and
+rejects iff that SRE is SQUASHING and the instruction sits above its boundary:
 
 ```
-if ic_squash[tid] && commitStatus[tid] != TrapPending
-   && ic_squash_seqnum[tid] <= rob_youngest_seqnum[tid]:
-    squashed_inst = ic_squash_seqnum[tid]
-    if ic_include_squash_inst[tid]:
-        squashed_inst -= 1
-    rob_squash_req = 1; rob_squash_seqnum = squashed_inst
+sre_id = ic_mispredict_inst[0].ic_misp_sre_id if ic_mispredict_inst else ic_squash_sre_id[tid]
+assert sre_id >= 0                         # missing id is a HARD ERROR (no seqnum fall-back)
+req_pos = pos(requesting instruction)      # its own unoffset allocation position (ADR 0010)
+sre     = rob_sre_query()[tid]["sres"][sre_id]
+guard_reject = (sre["state"] == SQUASHING) and (req_pos > sre["boundary_pos"])
+
+if ic_squash[tid] && commitStatus[tid] != TrapPending && !guard_reject:
+    # boundary anchor: mispredict path = payload rob_idx (ic_misp_rob_idx,
+    # with the P8 include offset); violation path = ic_squash_rob_idx.
+    squashed_inst = boundary seqNum (diagnostic mirror of the slot below)
+    rob_squash_req = 1; rob_squash_rob_idx = anchor
+    rob_squash_boundary_prev = ic_include_squash_inst[tid]
     bc_commit_pc[tid] = ic_next_pc[tid]
     bc_squash_inst[tid] = rob_find_inst(tid, squashed_inst)   # set for every IEW squash
     if ic_mispredict_inst[tid] valid:
@@ -385,6 +400,8 @@ if ic_squash[tid] && commitStatus[tid] != TrapPending
     # fip_fifo[tid] carried — no clear, no re-initiation assert (§3.10, M-C)
     commitStatus[tid] = ROBSquashing
 ```
+
+> **SRE cancel test supersedes the seqnum age guard (plan-set 2026-09-26, Design A′, ADR 0042).** The retired guard `ic_squash_seqnum[tid] <= rob_youngest_seqnum[tid]` is now a **checker only**: Commit computes that seqnum verdict on every request and **raises** if it disagrees with the SRE verdict (`rob_youngest_seqnum` never gates a squash). The load-bearing reason the SRE form is faithful is that the SRE and the mispredict-report path agree by the time the report reaches Commit: `rob_squash` writes the SQUASHING transition in the ROB's tick-N `@update_ff`, so the SRE is authoritative from N+1, and IEW's single `pending_mispredict` slot guarantees two reports are ≥1 tick apart (zero margin, asserted). `sre_id` rides the same path `rob_idx`/`alloc_no` already take (ADR 0010); on the memory-violation path it is plumbed LSQ → IEW → `ic_squash_sre_id`. A request whose position is at or below the SRE's `boundary_pos` is NOT rejected, which is what lets a legitimate post-redirect report through (the mispredicting branch keeps its own boundary, `include=False`). See ADR 0042 for the soundness argument and the ADR 0034 §6 consumer note.
 
 `trapSquash` calls `squashAll(tid)`, which uses `lastCommitedSeqNum[tid]` if the ROB is empty, otherwise `rob_head_seqnum - 1`. It does **not** drive `bc_squash_inst`. `trapSquash` does **not** clear `fip_fifo[tid]` — the FIP FIFO is carried across superseding squashes (§3.10, M-C 2026-09-07). There is deliberately **no** point-in-time check at this site (a ring carried across a squash is legitimate, not a leak); the conservation asserts live at the real discard sites in §3.10 instead.
 
@@ -511,7 +528,7 @@ ROB head → rob_head_ready
 ```
 IEW detects mispredict / memory violation
     → ic_squash captured at IEW→Commit register (1 cycle)
-    → Commit reads ic_squash, validates age (rob_youngest_seqnum)
+    → Commit reads ic_squash, runs the SRE cancel test (rob_sre_query[sre_id])
     → rob_squash_req + rob_squash_seqnum → ROB
     → rob_find_req → rob_find_inst → bc_squash_inst
     → bc_squash, bc_rob_squashing, bc_commit_pc, bc_mispredict_inst → backward bus

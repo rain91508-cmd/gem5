@@ -88,9 +88,10 @@ class ViolationSink(Component):
     """
 
     def construct(s):
-        s.pending_violation = None  # (tid, load_seq, load_pc, load_rob_idx)
+        # (tid, load_seq, load_pc, load_rob_idx, load_sre_id)
+        s.pending_violation = None
 
-        def _capture(tid, load_seq, load_pc, load_rob_idx):
+        def _capture(tid, load_seq, load_pc, load_rob_idx, load_sre_id=-1):
             # Single-slot pulse: mirrors LQCoreCL's pending_violation_commit
             # semantics (a second fire in the same cycle overwrites;
             # up_violation consumes and clears it each cycle). rdy is always
@@ -102,7 +103,16 @@ class ViolationSink(Component):
             # the causing instruction instead of falling back to the arena's
             # newest row (whose strictly-younger set is empty -> the
             # `rv64ua-p-lrsc` row strand).
-            s.pending_violation = (tid, load_seq, load_pc, load_rob_idx)
+            # SRE-cancel (B): `load_sre_id` is the violating load's SRE id, so
+            # Commit's cancel test indexes the load's own epoch on the
+            # memory-violation path too (no seqnum fall-back).
+            s.pending_violation = (
+                tid,
+                load_seq,
+                load_pc,
+                load_rob_idx,
+                load_sre_id,
+            )
 
         # rdy=True is intentional: this is a single-slot last-wins pulse, not a
         # bounded queue. The buffer is consumed every cycle by IEWCL.up_violation
@@ -175,7 +185,7 @@ class IEWCL(Component):
         # P1: the handler also buffers the branch's rob_idx (ROB slot
         # identity) so the commit-side recovery matches on rob_idx.
         def _wb_mispredict_handler(
-            seqnum, tid, actual_target, branch_taken, rob_idx=0
+            seqnum, tid, actual_target, branch_taken, rob_idx=0, sre_id=-1
         ):
             s.pending_mispredict = (
                 seqnum,
@@ -183,6 +193,7 @@ class IEWCL(Component):
                 actual_target,
                 branch_taken,
                 rob_idx,
+                sre_id,
             )
 
         def _wb_resolve_handler(tid, rob_idx, taken, target, mispredict):
@@ -1045,7 +1056,7 @@ class IEWCL(Component):
 
         # cl_check: const_func
         def _make_iew_commit_mispredict_inst(
-            seqnum, tid, pc, pred_pc, rob_idx=0
+            seqnum, tid, pc, pred_pc, rob_idx=0, sre_id=-1
         ):
             mp = IEWCommitMispredictInst(
                 ic_misp_inst_seqnum=seqnum,
@@ -1053,6 +1064,7 @@ class IEWCL(Component):
                 ic_misp_inst_pc=pc,
                 ic_misp_inst_pred_pc=pred_pc,
                 ic_misp_rob_idx=rob_idx,
+                ic_misp_sre_id=sre_id,
             )
             return mp
 
@@ -1071,14 +1083,19 @@ class IEWCL(Component):
         @update_once
         def up_violation():
             if s.violation_sink.pending_violation is not None:
-                tid, load_seq, load_pc, load_rob_idx = (
-                    s.violation_sink.pending_violation
-                )
+                (
+                    tid,
+                    load_seq,
+                    load_pc,
+                    load_rob_idx,
+                    load_sre_id,
+                ) = s.violation_sink.pending_violation
                 s.pending_mem_violation = (
                     tid,
                     load_seq,
                     load_pc,
                     load_rob_idx,
+                    load_sre_id,
                 )
                 s.violation_sink.pending_violation = None  # consume the pulse
                 if os.environ.get("BGE_DEBUG"):
@@ -1145,7 +1162,13 @@ class IEWCL(Component):
             # re-execution. Standard squash+refetch is used instead.)
             # ic_mispredict_inst stays empty (not a branch mispredict).
             if s.pending_mem_violation is not None:
-                tid, load_seq, load_pc, load_rob_idx = s.pending_mem_violation
+                (
+                    tid,
+                    load_seq,
+                    load_pc,
+                    load_rob_idx,
+                    load_sre_id,
+                ) = s.pending_mem_violation
                 import os as _os_mv
 
                 if _os_mv.environ.get("DF_TRACE_P175"):
@@ -1160,6 +1183,9 @@ class IEWCL(Component):
                 # 2026-09-25 anchor law: carry the violating load's ROB slot so
                 # Commit can resolve its BB row (see ic_squash_rob_idx).
                 req.ic_squash_rob_idx[tid] = load_rob_idx
+                # SRE-cancel (B): carry the violating load's SRE id so Commit's
+                # cancel test indexes the load's own epoch (no seqnum fall-back).
+                req.ic_squash_sre_id[tid] = load_sre_id
                 req.ic_next_pc[tid] = load_pc
                 req.ic_include_squash_inst[tid] = True
                 # ic_mispredict_inst stays [] (memory violation, not mispredict)
@@ -1177,9 +1203,14 @@ class IEWCL(Component):
             # The mispredicted branch itself has already executed, so
             # ic_include_squash_inst=False (keep branch, squash younger only).
             elif s.pending_mispredict is not None:
-                seqnum, tid, actual_target, branch_taken, rob_idx = (
-                    s.pending_mispredict
-                )
+                (
+                    seqnum,
+                    tid,
+                    actual_target,
+                    branch_taken,
+                    rob_idx,
+                    sre_id,
+                ) = s.pending_mispredict
                 import os as _os_mp
 
                 if _os_mp.environ.get("BGE_DEBUG") or _os_mp.environ.get(
@@ -1203,6 +1234,7 @@ class IEWCL(Component):
                         0,
                         0,
                         rob_idx,
+                        sre_id,
                     )
                 ]
                 _attach_pending_resolve(req)

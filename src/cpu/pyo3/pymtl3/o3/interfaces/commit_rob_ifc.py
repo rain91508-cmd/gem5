@@ -471,8 +471,11 @@ class ROBCkptSaveReq:
     On save, the ROB records:
       - ``ckpt_seqnum[tid] = seqnum`` (the trigger instruction's seqNum;
         diagnostic payload since P8)
-      - ``ckpt_slot_index[tid] = rob_idx`` (SRAM slot where the trigger
-        is inserted)
+      - ``ckpt_slot_index[tid] = rob_idx % max_entries`` (SRAM slot where
+        the trigger is inserted; diagnostic mirror since P8)
+      - ``ckpt_alloc_no[tid] = alloc_no`` and
+        ``ckpt_alloc_no_slots[ckpt_id] = alloc_no`` — the trigger's
+        allocation position, the functional Phase-2 walk START bound (P7)
 
     P8 (plan-set 2026-09-25): ``rob_idx`` carries the trigger's assigned
     ROB slot (``rob_insert_resp.rob_idx[ckpt_trigger_offset]``).  The
@@ -532,12 +535,17 @@ class ROBCkptRestoreReq:
     """Rename -> ROB checkpoint restore metadata (spec §1.5, ADR 0005).
 
     On restore, the ROB records:
-      - ``ckpt_seqnum[tid] = seqnum`` (the restored checkpoint's seqNum)
-      - ``ckpt_slot_index[tid]`` recomputed by scanning from head for the
-        first entry with ``seqnum > seqnum`` (oldest surviving entry,
-        matching Phase 2 walk start per spec §3.6.1).  Falls back to
-        ``head_ptr[tid]`` if no such entry exists (empty ROB or all
-        entries older than the checkpoint).
+      - ``ckpt_seqnum[tid] = seqnum`` (the restored checkpoint's seqNum;
+        diagnostic payload since P8)
+      - the **functional** restore bound ``ckpt_alloc_no[tid]`` — an
+        allocation position (P7), taken from the selected checkpoint
+        slot's stored trigger position (mispredict path) or derived from
+        the ``(rob_idx, rob_idx_prev)`` boundary (trap path), falling back
+        to the last-retired position on an empty ROB
+      - ``ckpt_slot_index[tid]`` — diagnostic mirror, recomputed as the
+        first surviving entry at a position strictly younger than the
+        restore bound (the P8 spelling of "first entry with
+        ``seqnum > seqnum``" per spec §3.6.1)
     """
 
     tid: int = 0

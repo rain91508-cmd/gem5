@@ -67,7 +67,7 @@ The LSQParentCL is the top-level LSQ component that instantiates and wires the t
 
 | Signal | Args | Description |
 |--------|------|-------------|
-| `violation_signal` | `(store_seq, store_pc, load_seq, load_pc)` | Memory-ordering violation detected. |
+| `violation_signal` | `(tid, load_seq, load_pc, load_rob_idx, load_sre_id)` | Memory-ordering violation detected: the invalidated younger load is the squash target. `load_rob_idx` is its `rob_find` identity anchor (P1/P7); `load_sre_id` lets Commit's SRE cancel test index the load's epoch (ADR 0042). (Owned by LQCoreCL and aliased up by the parent; both the store→load scan and the load-on-load snoop fire it.) |
 
 ### 1.10 LSQParent → IQ: Done Index (CallerIfcCL)
 
@@ -133,8 +133,10 @@ The LSQParentCL is the top-level LSQ component that instantiates and wires the t
 >
 > | Method | Refined signature | Returns |
 > |--------|-------------------|---------|
-> | `insert_load` | `(seqnum, tid, pc, strictly_ordered=False) → lq_idx` | allocated `lq_idx` (combinational read of `state_lq_alloc[tid]`; tail increment committed by `@update_ff`) |
-> | `insert_store` | `(seqnum, tid, pc, is_atomic=False, is_sc=False, mem_size=0) → sq_idx` | allocated `sq_idx` (combinational read of `state_sq_alloc[tid]`; tail increment committed by `@update_ff`) |
+> | `insert_load` | `(seqnum, tid, pc, strictly_ordered=False, … , rob_idx=0, alloc_no=0, dispatch_slot=-1, sre_id=-1) → lq_idx` | allocated `lq_idx` (combinational read of `state_lq_alloc[tid]`; tail increment committed by `@update_ff`) |
+> | `insert_store` | `(seqnum, tid, pc, is_atomic=False, is_sc=False, mem_size=0, … , rob_idx=0, alloc_no=0, dispatch_slot=-1) → sq_idx` | allocated `sq_idx` (combinational read of `state_sq_alloc[tid]`; tail increment committed by `@update_ff`) |
+>
+> **Design B/C fields (plan-set 2026-09-26, ADR 0042):** `dispatch_slot` is Dispatch's within-bundle slot (`view_idx`), deciding same-cycle load/store age (Design C; `-1` is a hard error for a genuine same-cycle pair). `sre_id` is the load's SRE id, latched for both violation fire sites (Design B). The full argument lists are the top-level spec's LSQ_Block_Spec.md §1.1 table. The SQ entry's own `sq_alloc` is not an argument — it is captured from `state_sq_alloc_count` at insert.
 >
 > The CL 5-Layer violation (CalleeIfcCL reading `state_lq_alloc[tid]`) is acceptable because the method only READS the tail pointer (doesn't write it) — the write still happens in `@update_ff`. Same-cycle double-insert is not a concern (dispatch is single-issue per thread). IEW stores the returned `lq_idx`/`sq_idx` in the DynInst and passes it to `execute_load`/`execute_store` at execute time (§1.1/§1.2). See "Dispatch-time LSQ allocation (refined)" in CONTEXT.md (LSQ Round 10) and LSQ_Block_Spec.md §1.1.
 
@@ -146,7 +148,7 @@ The LSQParentCL is the top-level LSQ component that instantiates and wires the t
 |--------|------|-------------|
 | `nonSpecInstReady` | `seqnum: int` | Commit signals that a non-speculative instruction (atomic / load-acquire / store-release) is ready to execute. Clears the `non_spec` stall on the matching SQ entry. Replaces IQ→MDU `nonSpecInstReady`. (P2, plan-set 2026-09-05: the payload is the instruction's **rob_idx** — entries match on their `rob_idx`, not seqnum.) |
 | `fence_complete` | `seqnum: int` | **DELETED per ADR 0041 (implemented 2026-09-26, `c30271d5f5`)** — FENCE anchors an SQ barrier placeholder; the disable event is the placeholder's own commit (see ADR 0041 §6). Historical: Commit signals that a FENCE has reached commit. Removes `seqnum` from `loadBarrierSNs`/`storeBarrierSNs`, unblocking younger memory ops of matching type. FENCE does NOT allocate an LQ/SQ entry. Replaces MDU barrier SN set handling. |
-| `commit_loads` | `tid: int, youngest_seqnum: int` | Commit signals load retirement. Frees LQ head entries with `seqnum ≤ youngest_seqnum`. (Was already in the top-level spec §1.3; added here for completeness of the sub-block interface list.) |
+| `commit_loads` | `tid: int, youngest_seqnum: int, retire_pos: int` | Commit signals load retirement. Pops LQ head entries up to the retiring head's allocation **position** (`retire_pos`; P7/ADR 0010 — no seqnum fall-back, a missing position is a hard error), held while an older store is un-scanned (`sq_snap > sq_oldest_unscanned[tid]`, ADR 0042). `youngest_seqnum` is a diagnostic mirror. (Was already in the top-level spec §1.3; added here for completeness of the sub-block interface list.) |
 
 <!-- ADR 0024 -->
 > **ADR 0024 update (2026-07-07) — confirms nonSpecInstReady/fence_complete (gap C4):** these two CalleeIfcCL methods are confirmed as the sole non-speculative-handling interface (the MDU is deleted per ADR 0024 Decision 2). `nonSpecInstReady(seqnum)` clears the `non_spec` stall on the SQ entry — the SQ entry's `non_spec` flag (§2.2 in LSQ_Block_Spec.md) gates execution until this signal arrives. `fence_complete(seqnum)` removes the seqnum from the LSQ-owned `loadBarrierSNs`/`storeBarrierSNs` CAMs (§2 Internal State below) — FENCE does NOT allocate an LQ/SQ entry, tracked only in barrier SN sets. See "LSQ-owned non-speculative handling (refined)" in CONTEXT.md (LSQ Round 10).
@@ -235,6 +237,7 @@ The LSQParentCL is the top-level LSQ component that instantiates and wires the t
 |------------|-----------|---------|
 | `lq_core.forward_query //= sq_store.forward_query` | LQ → SQ | Load queries store forwarding |
 | `sq_store.violation_check //= lq_core.violation_check` | SQ → LQ | Store triggers violation scan |
+| `sq_store.oldest_unscanned_update //= lq_core.oldest_unscanned_update` | SQ → LQ | **Design B (2026-09-26, ADR 0042):** SQStoreCL pushes the per-thread `sq_oldest_unscanned` allocation index on change; LQCoreCL latches it and the pop gate derives the commit hold from it. Replaces the retired `clear_youngest_pointer` broadcast. |
 | `dtlb_probe.translate_result //= translate_result` | DTLB → Parent | Translation completion to parent |
 | `store_set.check_inst //= parent.storeset_query` | Parent → StoreSet | Dispatch-time StoreSet prediction (called from `insert_load`/`insert_store`, §1.16). Combinational SSIT+LFST lookup returning `(valid, producer_seqnum)`. |
 | `lq_core.storeset_violation //= store_set.violation` | LQ → StoreSet | LQCoreCL trains StoreSet on violation detection (ADR 0017 — direct LSQ→predictor training; the prior `mdu_violation` port is renamed/repurposed as `storeset_violation` internal to the LSQ). Called with `(store_pc, load_pc)`. |

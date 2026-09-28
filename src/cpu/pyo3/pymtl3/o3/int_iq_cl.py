@@ -285,7 +285,7 @@ class IntIQCL(Component):
         # R32: Local helper wrapping external constructor.
         # cl_check: const_func
         def _make_iq_issue_req(
-            inst, fu_idx, squashed, rob_idx=0, alloc_no=0
+            inst, fu_idx, squashed, rob_idx=0, alloc_no=0, sre_id=-1
         ):
             return IQIssueReq(
                 inst=inst,
@@ -293,6 +293,7 @@ class IntIQCL(Component):
                 squashed=squashed,
                 rob_idx=rob_idx,
                 alloc_no=alloc_no,
+                sre_id=sre_id,
             )
 
         # -------------------------------------------------------------------
@@ -1032,6 +1033,7 @@ class IntIQCL(Component):
                         squashed=squashed,
                         rob_idx=entry.get("rob_idx", 0),
                         alloc_no=entry.get("alloc_no", 0),
+                        sre_id=entry.get("sre_id", -1),
                     )
                 )
                 # ADR 0033 §9: Buffer "mark issued" op for @update_ff.

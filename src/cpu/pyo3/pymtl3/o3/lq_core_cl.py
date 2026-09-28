@@ -13,6 +13,7 @@ Physical addresses only for violation CAM (CONTEXT.md mandate).
 import os
 import sys
 
+
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
@@ -38,6 +39,19 @@ from .interfaces.types import (
     fault_code_of,
 )
 from .params import O3Params as P
+
+
+# TEMPORARY verification counters (Design B load-side `older_stores_scanned`
+# selector non-vacuity; task 3d of the ADR-0042 correction).  Module-level
+# ints, deliberately NOT model state (the same probe idiom plan §15 used for
+# the OCC_PROBE), so they add no registered variables.  Read by the
+# LSQ_AGE_CHECK periodic summary in up_process_lq_dump; a fresh process per
+# test is assumed (sun/sched_bisect runner), so they start at zero.
+_BIT_PROBE = {
+    "pop_blocked": 0,  # LQ pops held because the entry bit was UNSET
+    "pop_released": 0,  # LQ pops that proceeded (bit SET)
+    "scan_skipped": 0,  # scan candidates skipped because the bit was SET
+}
 
 
 class LQCoreCL(Component):
@@ -130,6 +144,11 @@ class LQCoreCL(Component):
                     # P1 (plan-set 2026-09-05): ROB slot index (identity key).
                     "rob_idx": 0,
                     "alloc_no": 0,
+                    # SRE-cancel (B): the load's SRE id (from Dispatch, via the
+                    # insert ifc).  Threaded out with the violation report so
+                    # Commit's SRE cancel test can index the load's own epoch on
+                    # the memory-violation squash path.  -1 = unknown sentinel.
+                    "sre_id": -1,
                     "phys_addr": 0,
                     "size": 0,
                     "is_signed": False,  # sign-extend load data (lb/lh/lw)
@@ -199,17 +218,44 @@ class LQCoreCL(Component):
                     # by forward_query (which was an R15 violation and created
                     # constraint Cycle C).
                     "waiting_sq_idx": -1,
-                    # Revision 6b (2026-08-29, USER-DIRECTED): SQ index of the
-                    # YOUNGEST store before this load at dispatch (the SQ tail
-                    # at dispatch), or INVALID (-1) if no older store exists.
-                    # Set at insert_load. A load may NOT commit (pop from the
-                    # LQ head) while this pointer != INVALID — the load's LQ
-                    # entry is retained until the youngest older store has
-                    # TRANSLATED (its translate-time violation scan ran), so
-                    # the scan can still find the load. Cleared to INVALID by
-                    # SQStoreCL's clear-on-translate (clear_youngest_pointer)
-                    # when the store completes translation.
-                    "youngest_older_store_sq_idx": -1,
+                    # Design B (2026-09-26, plan-set seqnum-age-key-removal
+                    # §13.1/§14): SQ ALLOCATION SNAPSHOT at this load's
+                    # dispatch = the SQ's monotone per-thread allocation
+                    # counter value at the load's insert point (including the
+                    # same-cycle older pending store — the identical
+                    # adjustment the SQ ring tail / `sq_head` receives in
+                    # LSQParentCL).  Replaces the retired
+                    # `youngest_older_store_sq_idx` hold pointer.
+                    # FUNCTIONAL KEY: in the store->load violation scan "this
+                    # load is younger than the scanning store" is
+                    #     entry["sq_snap"] > store_sq_alloc
+                    # HW contract: 5-bit SQ index + 1 generation bit = 6 bits,
+                    # modulus 2*SQSize, ordered with the wrap-aware half-range
+                    # rule 0 < ((sq_snap - store_sq_alloc) mod 2*SQSize)
+                    # < SQSize.  The true distance is <= SQSize because every
+                    # store allocated after this load's dispatch point is
+                    # still live (stores commit in order, and a store behind
+                    # an un-translated store cannot commit) — see the bound
+                    # assert in up_once_violation_process.  The model keeps a
+                    # PLAIN MONOTONE INT (exactly how P7 modelled the ROB
+                    # position, ADR 0010) and compares with `>`.
+                    "sq_snap": 0,
+                    # Design B load-side selector (2026-09-26, ADR 0042
+                    # correction): True iff every store older than this load
+                    # (sq_alloc < sq_snap) had already completed its
+                    # translate-time violation scan when the SQ's per-thread
+                    # watermark was last committed.  It is the MATERIALISED
+                    # form of the (now retired) pop-gate predicate
+                    # `state_sq_oldest_unscanned >= 0 and
+                    # state_sq_oldest_unscanned < sq_snap` — i.e. exactly its
+                    # complement — and is re-derived every cycle in
+                    # up_process from the committed watermark.  Cleared on
+                    # every (re)allocation at insert (a recycled entry must
+                    # start UNSET).  Used by BOTH the LQ pop hold (sampled by
+                    # the later staged writers) and the store->load violation
+                    # scan (set => the load is older than any store scanning
+                    # later => skip WITHOUT comparing snapshots).
+                    "older_stores_scanned": False,
                     # C3: TLBI stale re-translation (Spec §3.8, §3.9,
                     # LQCoreCL_SubBlock_Spec.md §1.10-§1.12, §3.8, §3.9).
                     # has_stale_translation is set by tlbi_inv @update_ff on
@@ -453,6 +499,25 @@ class LQCoreCL(Component):
                 s.pending_push_l2_spec_iq_local_id = 0
                 s.pending_push_l2_spec_seqnum = 0
 
+        # Design B (2026-09-26, §14): the DERIVED commit hold.  Per-thread
+        # copy of SQStoreCL's `sq_oldest_unscanned` — the allocation index of
+        # the oldest live un-scanned store (see the push in SQStoreCL), or -1
+        # when no un-scanned store exists.  The LQ pop gate holds a load while
+        # `sq_oldest_unscanned` is older than the load's own `sq_snap`.  No
+        # per-entry hold state and no clear CAM: the value is a pure function
+        # of the SQ's live state, delivered by a change-triggered push.
+        s.state_sq_oldest_unscanned = [-1] * s.cfg_max_threads
+        # Shadow checker counters (plan §13.3) — DIAGNOSTIC ONLY, incremented
+        # inside the env-gated scan; plain Python ints (same pattern as the
+        # retired §12 YOUNGEST_PROBE counters).
+        s._b_agechk_evals = 0
+        s._b_agechk_scans = 0
+        s._b_agechk_mismatch = 0
+        s._b_agechk_old_younger = 0
+        s._b_agechk_new_younger = 0
+        s._b_agechk_violations = 0
+        s._b_agechk_printed_scans = 0
+
         # Sticky violation state (Spec §3.7, ADR 0003) — per-thread
         s.state_violation_valid = [False] * s.cfg_max_threads
         # GAP-R3-3: ignored-responses stat counter (C++ stats.ignoredResponses)
@@ -494,6 +559,9 @@ class LQCoreCL(Component):
         s.pending_insert_seqnum = 0
         s.pending_insert_rob_idx = 0  # P1
         s.pending_insert_alloc_no = 0  # P7
+        # SRE-cancel (B): the load's SRE id carried through the insert ifc.
+        # -1 = not supplied (hard error at Commit's guard).
+        s.pending_insert_sre_id = -1
         s.pending_insert_size = 0
         s.pending_insert_is_signed = False  # sign-extend for lb/lh/lw
         s.pending_insert_sq_head = 0
@@ -516,19 +584,18 @@ class LQCoreCL(Component):
         s.pending_insert_predicted_producer_sq_idx = 0  # ADR 0024 D5
         s.pending_insert_predicted_producer_seq = 0  # ADR 0024 D5
         s.pending_insert_force_virt = False  # Hypervisor: hlv/hsv
-        # Revision 6b (2026-08-29): youngest older store sq_idx carried
-        # through the insert ifc (set at dispatch by the parent, applied in
-        # up_process).  INVALID (-1) when no older store exists.
-        s.pending_insert_youngest_older_store_sq_idx = -1
-        # Revision 6b (2026-08-29): clear_youngest_pointer pending buffer.
-        # SQStoreCL fires clear_youngest_pointer(sq_idx) when a store
-        # completes TRANSLATION (eff_addr_valid=True / fsm='translated' —
-        # its violation scan has run); LQCoreCL scans the LQ and resets
-        # every load's youngest_older_store_sq_idx matching sq_idx to
-        # INVALID, releasing the load's commit gate.  Multi-slot buffer
-        # (R24): multiple stores can translate in one cycle.
-        s.pending_clear_youngest_sq_idx = [-1] * s.cfg_sq_size
-        s.pending_clear_youngest_count = 0
+        # Design B (2026-09-26): SQ allocation snapshot carried through the
+        # insert ifc (computed at dispatch by the parent, applied in
+        # up_process).  Replaces the retired youngest_older_store_sq_idx.
+        s.pending_insert_sq_snap = 0
+        # Design B (2026-09-26, §14): oldest_unscanned_update pending buffer.
+        # SQStoreCL pushes the per-thread allocation index of the OLDEST
+        # un-scanned live store whenever that value changes (-1 = none), and
+        # LQCoreCL derives each load's commit hold from it in up_clear.  This
+        # replaces the retired clear_youngest_pointer CAM broadcast: no
+        # per-entry pointer state, no LQ-wide equality scan.
+        s.pending_oldest_unscanned_valid = [False] * s.cfg_max_threads
+        s.pending_oldest_unscanned_val = [-1] * s.cfg_max_threads
         # P1 class F/G: set_execute_fields — execute-load vaddr + mem-IQ
         # identity + split.  Multi-slot buffer (up to cfg_load_ports loads
         # issue per cycle).  Applied in up_process.
@@ -567,6 +634,12 @@ class LQCoreCL(Component):
         s.pending_violation_store_pa = 0
         s.pending_violation_store_size = 0
         s.pending_violation_lq_head = 0
+        # Design B: the FUNCTIONAL age key (the store's own monotone SQ
+        # allocation index) plus the canWB flag, which is ASSERT-ONLY (the
+        # distance-bound assert is valid only for an uncommitted store).
+        s.pending_violation_store_sq_alloc = 0
+        s.pending_violation_store_canwb = False
+        # DIAGNOSTIC-ONLY (shadow checker, plan §13): the retired seqnum key.
         s.pending_violation_store_seq = 0
         s.pending_violation_store_pc = 0
         s.pending_violation_tid = 0
@@ -785,17 +858,21 @@ class LQCoreCL(Component):
                 predicted_producer_sq_idx=0,  # ADR 0024 D5 REVERSAL
                 predicted_producer_seq=0,  # ADR 0024 D5 REVERSAL
                 force_virt=False,  # Hypervisor: hlv/hsv two-stage walk
-                # Revision 6b: youngest older store sq_idx (set at dispatch).
-                youngest_older_store_sq_idx=-1,
+                # Design B: SQ allocation snapshot at dispatch (the functional
+                # age key of the store->load violation scan).
+                sq_snap=0,
                 # P1 (plan-set 2026-09-05): ROB slot index (identity key).
                 rob_idx=0,
                 alloc_no=0,
+                # SRE-cancel (B): the load's SRE id (mirrors rob_idx/alloc_no).
+                sre_id=-1,
             ):
                 s.pending_insert = True
                 s.pending_insert_lq_idx = lq_idx  # ADR 0024 D1
                 s.pending_insert_seqnum = seqnum
                 s.pending_insert_rob_idx = rob_idx  # P1
                 s.pending_insert_alloc_no = alloc_no  # P7
+                s.pending_insert_sre_id = sre_id  # SRE-cancel (B)
                 s.pending_insert_size = size
                 s.pending_insert_is_signed = is_signed
                 s.pending_insert_sq_head = sq_head
@@ -817,9 +894,7 @@ class LQCoreCL(Component):
                     predicted_producer_seq
                 )
                 s.pending_insert_force_virt = force_virt  # Hypervisor
-                s.pending_insert_youngest_older_store_sq_idx = (
-                    youngest_older_store_sq_idx
-                )
+                s.pending_insert_sq_snap = sq_snap
                 s.pending_insert_processed = False
 
             return method
@@ -983,6 +1058,12 @@ class LQCoreCL(Component):
         )
 
         # Layer 1: violation_check CalleeIfcCL (called by SQ)
+        # Design B (2026-09-26): payload extended with the store's own
+        # monotone SQ allocation index (`store_sq_alloc`, FUNCTIONAL — the age
+        # key) and `store_canwb` (ASSERT-ONLY qualifier: the distance-bound
+        # assert holds only while the store is uncommitted).  `store_seqnum`
+        # is now DIAGNOSTIC ONLY — it feeds the env-gated shadow checker
+        # (plan §13), never a functional decision.
         def _violation_method():
             def method(
                 store_pa,
@@ -991,6 +1072,8 @@ class LQCoreCL(Component):
                 store_seqnum=0,
                 store_pc=0,
                 tid=0,
+                store_sq_alloc=0,
+                store_canwb=False,
             ):
                 s.pending_violation = True
                 s.pending_violation_store_pa = store_pa
@@ -999,6 +1082,8 @@ class LQCoreCL(Component):
                 s.pending_violation_store_seq = store_seqnum
                 s.pending_violation_store_pc = store_pc
                 s.pending_violation_tid = tid
+                s.pending_violation_store_sq_alloc = store_sq_alloc
+                s.pending_violation_store_canwb = store_canwb
                 s.pending_violation_processed = False
 
             return method
@@ -1070,7 +1155,8 @@ class LQCoreCL(Component):
 
         # Layer 1: commit_loads CalleeIfcCL (Spec §1.3, C2)
         # Called by Commit to retire loads. Buffers to pending_commit_load[tid];
-        # @update_ff pops LQ head entries with seqnum <= youngest_seqnum.
+        # @update_ff pops LQ head entries up to the retiring head's allocation
+        # position (P7, ADR 0010; pre-P7: seqnum <= youngest_seqnum).
         def _commit_loads_method():
             def method(tid=0, youngest_seqnum=0, retire_pos=-1):
                 s.pending_commit_load[tid] = True
@@ -1100,27 +1186,27 @@ class LQCoreCL(Component):
             method=_store_complete_notify_method(), rdy=lambda: True
         )
 
-        # Layer 1: clear_youngest_pointer CalleeIfcCL (Revision 6b,
-        # USER-DIRECTED 2026-08-29).  Called by SQStoreCL when a store
-        # completes TRANSLATION (eff_addr_valid=True / fsm='translated' —
-        # its translate-time violation scan has run).  Buffers the
-        # translating store's sq_idx; up_process scans the LQ and resets
-        # every load's youngest_older_store_sq_idx that matches to INVALID
-        # (-1), releasing the load's commit gate (load retained until the
-        # younger-older-store translate scan can find it).
-        def _clear_youngest_pointer_method():
-            def method(sq_idx=-1):
-                if sq_idx < 0 or sq_idx >= s.cfg_sq_size:
+        # Layer 1: oldest_unscanned_update CalleeIfcCL (Design B, 2026-09-26,
+        # plan §14).  Replaces the retired clear_youngest_pointer.  SQStoreCL
+        # pushes (tid, alloc_idx) every time its per-thread
+        # `sq_oldest_unscanned` changes; alloc_idx is the allocation index of
+        # the oldest live store that has not yet had its violation scan run,
+        # or -1 when there is none.  Buffered here; up_clear commits it to
+        # state_sq_oldest_unscanned, which the LQ pop gate compares against
+        # each head load's sq_snap.  A stale (older) value can only over-hold
+        # a load, never release it early, because the pushed value is derived
+        # from COMMITTED SQ state one cycle behind the scan itself.
+        def _oldest_unscanned_update_method():
+            def method(tid=-1, alloc_idx=-1):
+                if not (0 <= tid < s.cfg_max_threads):
                     return
-                # R24: pre-allocated array + count (no .append).
-                c = s.pending_clear_youngest_count
-                s.pending_clear_youngest_sq_idx[c] = sq_idx
-                s.pending_clear_youngest_count = c + 1
+                s.pending_oldest_unscanned_valid[tid] = True
+                s.pending_oldest_unscanned_val[tid] = alloc_idx
 
             return method
 
-        s.clear_youngest_pointer = CalleeIfcCL(
-            method=_clear_youngest_pointer_method(), rdy=lambda: True
+        s.oldest_unscanned_update = CalleeIfcCL(
+            method=_oldest_unscanned_update_method(), rdy=lambda: True
         )
 
         # Layer 1: dependents_update CalleeIfcCL (Spec §1.13, §3.6, ADR 0024 D3)
@@ -1354,6 +1440,43 @@ class LQCoreCL(Component):
             # Seed A's buffer from B (shallow alias: same dict objects, preserving
             # any external pokes captured by B's state_lq alias).
             s.next_lq_A = list(s.next_lq_B)
+            # Design B load-side selector (2026-09-26, ADR 0042 correction):
+            # materialise each valid LQ entry's `older_stores_scanned` bit
+            # from the SQ's per-thread watermark.  The watermark
+            # `state_sq_oldest_unscanned[tid]` is the allocation index of the
+            # OLDEST live store with `eff_addr_valid == 0` (ADR 0041
+            # placeholder semantics: an ACTIVE placeholder counts as
+            # unscanned, a DISABLED one is transparent), or -1 when no
+            # un-scanned store exists.  The bit is SET iff no store older than
+            # this load is un-scanned:
+            #     watermark == -1  or  entry.sq_snap <= watermark
+            # exactly the complement of the retired pop-gate comparison
+            # (`watermark >= 0 and watermark < sq_snap`), and the materialised
+            # form the pop gate and the violation scan now read.
+            #
+            # Written on next_lq_A so every later staged writer observes it.
+            # It reads COMMITTED `state_sq_oldest_unscanned` (up_clear, the
+            # @update_ff, runs before this block), so the value is one cycle
+            # behind the SQ state it describes.  The lag is conservative: a
+            # stale bit can only be UNSET-extra, which holds a pop one cycle
+            # longer and routes a scan candidate into the (bounded) snapshot
+            # comparison rather than skipping it — never an early release and
+            # never a missed violator.  That lag is also load-bearing for the
+            # scan: the store currently scanning had its own scan pending when
+            # the previous cycle's bit was computed, so its presence keeps the
+            # candidate's bit UNSET and the comparison runs.
+            for _bst in range(s.cfg_max_threads):
+                _bwm = s.state_sq_oldest_unscanned[_bst]
+                _bbase = _bst * s.cfg_lq_per_thread
+                for _bl in range(s.cfg_lq_size):
+                    if _bl >= s.cfg_lq_per_thread:
+                        break
+                    _be = s.next_lq_A[_bbase + _bl]
+                    if not _be["valid"]:
+                        continue
+                    _be["older_stores_scanned"] = (
+                        _bwm < 0 or _be.get("sq_snap", 0) <= _bwm
+                    )
             # Process insert — dispatch insert (phys_addr set later by set_phys_addr)
             # ADR 0024 D1: lq_idx is passed in from the parent (dispatch-time
             # allocation).  state_lq_tail is kept as a mirror (advanced in
@@ -1366,6 +1489,7 @@ class LQCoreCL(Component):
                 entry["seqnum"] = s.pending_insert_seqnum
                 entry["rob_idx"] = s.pending_insert_rob_idx  # P1
                 entry["alloc_no"] = s.pending_insert_alloc_no  # P7
+                entry["sre_id"] = s.pending_insert_sre_id  # SRE-cancel (B)
                 entry["phys_addr"] = 0
                 # ADR 0024 D1: size/vaddr/is_lr are EXECUTE-time fields owned
                 # by execute_load (written directly to the entry by parent's
@@ -1439,11 +1563,15 @@ class LQCoreCL(Component):
                     s.pending_insert_predicted_producer_seq
                 )
                 entry["force_virt"] = s.pending_insert_force_virt  # Hypervisor
-                # Revision 6b: youngest older store sq_idx set at dispatch.
-                # Entry-reuse safety: reset on every insert.
-                entry["youngest_older_store_sq_idx"] = (
-                    s.pending_insert_youngest_older_store_sq_idx
-                )
+                # Design B: SQ allocation snapshot set at dispatch.
+                # Entry-reuse safety: overwritten on every insert.
+                entry["sq_snap"] = s.pending_insert_sq_snap
+                # Design B load-side selector: a recycled entry must start
+                # with the bit UNSET.  The per-cycle watermark block at the
+                # top of up_process runs BEFORE this insert processing, so a
+                # fresh insert is evaluated on the NEXT cycle — the accepted
+                # 1-cycle lag (see that block's comment).
+                entry["older_stores_scanned"] = False
                 s.pending_insert_tail = (
                     s.state_lq_tail[tid] + 1
                 ) % s.cfg_lq_per_thread
@@ -1491,26 +1619,10 @@ class LQCoreCL(Component):
                         entry["split"] = None
             s.pending_execute_fields_count = 0
 
-            # Revision 6b: consume clear_youngest_pointer requests — scan the
-            # LQ and reset every load's youngest_older_store_sq_idx that
-            # matches the translating store's sq_idx to INVALID (-1).  The
-            # store has completed translation (its violation scan ran), so
-            # those loads may proceed.  Scans next_lq_A (the same-cycle
-            # working copy) — must run before the commit_loads pop gate.
-            if s.pending_clear_youngest_count > 0:
-                for _cl in range(s.cfg_sq_size):
-                    if _cl >= s.pending_clear_youngest_count:
-                        break
-                    _sq_idx = s.pending_clear_youngest_sq_idx[_cl]
-                    for _lq in range(s.cfg_lq_size):
-                        _le = s.next_lq_A[_lq]
-                        if (
-                            _le.get("valid", False)
-                            and _le.get("youngest_older_store_sq_idx", -1)
-                            == _sq_idx
-                        ):
-                            _le["youngest_older_store_sq_idx"] = -1
-                s.pending_clear_youngest_count = 0
+            # Design B (§14): the clear_youngest_pointer CAM consumption block
+            # is DELETED.  There is no per-entry hold pointer left to clear —
+            # the hold is derived in up_clear from the single per-thread
+            # state_sq_oldest_unscanned value (pushed by SQStoreCL).
 
             # Process set_phys_addr — DTLB translation completed.  P1 class K:
             # extended to cover the split-frag / fault / fsm / eff_addr_valid
@@ -1913,9 +2025,12 @@ class LQCoreCL(Component):
                                         # LSQ-owns-reexec): the push is the
                                         # FUNCTIONAL LSQ→IEW delivery path and
                                         # carries the squash target
-                                        # (tid, load_seq, load_pc). `older_*` is
-                                        # the invalidated load = squash target
-                                        # (matches pending_violation_commit_load_*).
+                                        # (tid, load_seq, load_pc) plus the
+                                        # invalidated load's rob_idx AND sre_id
+                                        # (SRE-cancel B: Commit's guard indexes
+                                        # the load's own epoch — no seqnum
+                                        # fall-back). `older_*` is the
+                                        # invalidated load = squash target.
                                         # pending_violation_commit* state below
                                         # stays LSQ-internal (StoreSet training +
                                         # sticky-guard commit).
@@ -1924,6 +2039,7 @@ class LQCoreCL(Component):
                                             older_seq,
                                             older_pc,
                                             older["rob_idx"],
+                                            older.get("sre_id", -1),
                                         )
                                         break
                         s.pending_dcache_resp_processed = True
@@ -2056,6 +2172,12 @@ class LQCoreCL(Component):
         #   U(up_once_violation_process) < U(parent.up_process)  [violation flow]
         # No cycle because up_process and up_once_violation_process are
         # different @update_once blocks with no data flow between them.
+        #
+        # Design B: per-thread SQ size (the SQ key's half-range limit).  Plain
+        # closure constant (not an `s.` attribute) so the checker's cfg_*
+        # registration rules do not apply to it.
+        _B_SQ_PER_THREAD = s.cfg_sq_size // s.cfg_max_threads
+
         @update_once
         def up_once_violation_process():
             # FIRST writer in the staged chain: alias state_lq (shallow: each
@@ -2084,9 +2206,17 @@ class LQCoreCL(Component):
                     ) >> shift
                     violation_found = False
                     violator_seqnum = 0
+                    violator_snap = 0  # Design B: age key of the winner
                     violator_pc = 0
                     violator_idx = -1
                     violator_rob_idx = 0
+                    violator_sre_id = -1  # SRE-cancel (B): winner's SRE id
+                    # Design B shadow checker (plan §13): the retired seqnum
+                    # verdict is computed side-by-side from the same inputs at
+                    # the same site and MUST AGREE.  The counters and the raise
+                    # are UNCONDITIONAL (counter state is not env-dependent);
+                    # only the per-event trace print is env-gated.
+                    s._b_agechk_scans += 1
 
                     # Part B (defensive hardening, plan §3.3, Spec §3.7
                     # snoop-scan pattern): scan the FULL per-thread LQ range
@@ -2103,11 +2233,13 @@ class LQCoreCL(Component):
                     # the head (1 entry) when the ring was malformed
                     # (head<tail, count>>tail-head), missing all 30 valid
                     # younger loads for rv64ui-p-sh test 22.
-                    # PRESERVES all per-entry overlap/seqnum/TSO logic
-                    # unchanged — only the ITERATION SCHEDULE changes
-                    # (full-range + guards vs head/tail-bounded). The
-                    # `lq_head` parameter of `violation_check` is now fully
-                    # dead (kept in the signature for interface stability).
+                    # Design B (2026-09-26) keeps the SAME full-range guarded
+                    # iteration and the same overlap/TSO guards; only the AGE
+                    # KEY changed (seqnum -> sq_snap) and the oldest-wins
+                    # minimum moved to that key.  The `lq_head` parameter of
+                    # `violation_check` carries the store's SQ index (the
+                    # push site passes `idx`); it was already fully dead for
+                    # the scan bounds and stays dead there.
                     # R_FV02: cfg_lq_per_thread is assigned inside an if/else
                     # in construct, so the checker's cfg registration (which
                     # does not recurse into If bodies) does not register it.
@@ -2129,11 +2261,133 @@ class LQCoreCL(Component):
                         strictly_ordered = entry.get("strictly_ordered", False)
                         if strictly_ordered:
                             continue
-                        # Only YOUNGER loads (seqnum > store_seqnum)
-                        # can be violators. Older/same-seqnum loads
-                        # are committed (no recovery possible) or are
-                        # the store itself (AMO LQ+SQ pair).
-                        if entry["seqnum"] <= s.pending_violation_store_seq:
+                        # Design B load-side selector (2026-09-26, ADR 0042
+                        # correction).  The FUNCTIONAL age verdict is decided
+                        # by the load's materialised bit, NOT by the scanning
+                        # store's canWB:
+                        #   * bit SET  — every store older than this load has
+                        #     completed translation, so a store that scans
+                        #     later (the one scanning now is translating) must
+                        #     have sq_alloc >= sq_snap, i.e. this load is OLDER
+                        #     and cannot be a violator.  SKIP it WITHOUT
+                        #     comparing snapshots.  This is exactly what makes
+                        #     the packed 6-bit key exact: these lingering loads
+                        #     are the large / negative-distance ones.
+                        #   * bit UNSET — some store O older than the load is
+                        #     un-translated, hence resident (un-translated =>
+                        #     cannot complete => cannot be popped; the SQ frees
+                        #     in order, so the live set is a contiguous window
+                        #     of length <= SQSize with head <= sq_alloc(O) <
+                        #     sq_snap).  With the scanning store also resident
+                        #     (it is uncommitted), store_alloc - sq_snap and
+                        #     sq_snap - store_alloc are BOTH < SQSize, so the
+                        #     snapshot comparison below is exact in both
+                        #     directions (asserted).
+                        d_sq = (
+                            entry["sq_snap"]
+                            - s.pending_violation_store_sq_alloc
+                        )
+                        bit_set = entry.get("older_stores_scanned", False)
+                        if bit_set:
+                            # TEMPORARY probe (task 3d): candidate excluded
+                            # by the bit rather than by the snapshot compare.
+                            _BIT_PROBE["scan_skipped"] += 1
+                        if (
+                            not bit_set
+                            and not s.pending_violation_store_canwb
+                        ):
+                            # Distance-bound assert (plan §5 assert (b)), now
+                            # TWO-SIDED.  The proof above bounds the MAGNITUDE
+                            # of d_sq for the compared (bit-unset) candidates
+                            # in BOTH directions: |d_sq| < SQSize.  Strict `<`
+                            # because the packed key is exact only while the
+                            # true distance is strictly inside the half range
+                            # (|d_sq| == SQSize is the ambiguous boundary).
+                            # Deliberately NOT asserted for a committed store
+                            # (store_canwb, the TLBI re-translation re-scan):
+                            # the proof's bound needs the scanning store
+                            # resident because it is UNCOMMITTED; a committed
+                            # re-scan may have freed stores, so the raw
+                            # distance is unbounded — plan §2 case 2's
+                            # Load-Order argument covers that path instead
+                            # (every valid LQ entry is younger).  The retired
+                            # one-sided `d_sq <= SQSize` (only inside d_sq >= 1)
+                            # could never see the negative direction.
+                            assert (
+                                -_B_SQ_PER_THREAD
+                                < d_sq
+                                < _B_SQ_PER_THREAD
+                            ), (
+                                "Design B: sq_snap distance magnitude exceeds "
+                                "SQSize "
+                                f"(d={d_sq} load_sq_snap={entry['sq_snap']} "
+                                f"store_alloc="
+                                f"{s.pending_violation_store_sq_alloc} "
+                                f"store_canwb="
+                                f"{s.pending_violation_store_canwb} "
+                                f"bit_set={bit_set} "
+                                f"load_sn={entry['seqnum']} "
+                                f"load_rob={entry.get('rob_idx', -1)} "
+                                f"store_sn={s.pending_violation_store_seq} "
+                                f"store_sq_idx="
+                                f"{s.pending_violation_lq_head})"
+                            )
+                        # ---- Design B shadow checker (plan §13) ------------
+                        # The RETIRED seqnum verdict is computed side-by-side
+                        # from the same inputs at the same site for EVERY valid
+                        # candidate (bit set or not).  UNCONDITIONAL (counter
+                        # state + raise are not env-dependent): the seqnum read
+                        # feeds no functional decision, only this check, and a
+                        # divergence is a HARD RAISE with full context.  Only
+                        # the verbose print is env-gated.  A bit-SET entry's
+                        # seqnum verdict must agree (bit set => the load is
+                        # older => seqnum(L) < seqnum(S), so old_younger=False
+                        # == load_younger).
+                        load_younger = (not bit_set) and (d_sq >= 1)
+                        s._b_agechk_evals += 1
+                        old_younger = (
+                            entry["seqnum"] > s.pending_violation_store_seq
+                        )
+                        if old_younger:
+                            s._b_agechk_old_younger += 1
+                        if load_younger:
+                            s._b_agechk_new_younger += 1
+                        if old_younger != load_younger:
+                            s._b_agechk_mismatch += 1
+                            if os.environ.get("LSQ_AGE_CHECK"):
+                                print(
+                                    "[LSQ_AGE_CHECK] MISMATCH "
+                                    f"load_sn={entry['seqnum']} "
+                                    f"load_rob_idx={entry.get('rob_idx', -1)} "
+                                    f"load_sq_idx={idx} "
+                                    f"load_sq_snap={entry['sq_snap']} "
+                                    f"store_sn={s.pending_violation_store_seq} "
+                                    f"store_sq_idx="
+                                    f"{s.pending_violation_lq_head} "
+                                    f"store_sq_alloc="
+                                    f"{s.pending_violation_store_sq_alloc} "
+                                    f"store_canwb="
+                                    f"{s.pending_violation_store_canwb} "
+                                    f"seqnum_verdict={old_younger} "
+                                    f"snapshot_verdict={load_younger} "
+                                    f"d_sq={d_sq}",
+                                    flush=True,
+                                )
+                            raise RuntimeError(
+                                "Design B shadow-checker MISMATCH: the "
+                                "retired seqnum age key and the new "
+                                "sq_snap age key disagree "
+                                f"(load_sn={entry['seqnum']} "
+                                f"store_sn="
+                                f"{s.pending_violation_store_seq} "
+                                f"load_sq_snap={entry['sq_snap']} "
+                                f"store_sq_alloc="
+                                f"{s.pending_violation_store_sq_alloc} "
+                                f"d_sq={d_sq} "
+                                f"seqnum_verdict={old_younger} "
+                                f"snapshot_verdict={load_younger})"
+                            )
+                        if not load_younger:
                             continue
                         ls = entry["phys_addr"] >> shift
                         le2 = (entry["phys_addr"] + entry["size"] - 1) >> shift
@@ -2155,23 +2409,34 @@ class LQCoreCL(Component):
                             # reset trick dropped the squash and
                             # could leave a pending stale D-Cache
                             # response in flight.
-                            # Oldest-wins: explicit seqnum minimum
-                            # over the whole range (Spec §3.4,
-                            # `le.seqnum < violator.seqnum`), not
-                            # positional first-match.
+                            # Oldest-wins (Spec §3.4): explicit minimum of the
+                            # AGE KEY over the whole range — now the SQ
+                            # allocation snapshot, `min(sq_snap)`.  The re-key
+                            # is a pure replacement of the seqnum minimum
+                            # (plan §6 Q2b option (a)).  NOT a positional
+                            # first-match: the scan deliberately walks the
+                            # FULL per-thread range with guards (Part B), and
+                            # ring index order is not program order (valid
+                            # entries start at the ring head, not at index 0),
+                            # so a positional first-match would re-import the
+                            # head/tail-bounded hazard that once cost this scan
+                            # 30 missed violators (rv64ui-p-sh test 22).
                             if (
                                 not violation_found
-                                or entry["seqnum"] < violator_seqnum
+                                or entry["sq_snap"] < violator_snap
                             ):
                                 violation_found = True
+                                violator_snap = entry["sq_snap"]
                                 violator_seqnum = entry["seqnum"]
                                 violator_pc = entry["pc"]
                                 violator_idx = idx
                                 violator_rob_idx = entry["rob_idx"]
+                                violator_sre_id = entry["sre_id"]
 
                     s.pending_violation_detected = violation_found
                     s.pending_violation_seqnum = violator_seqnum
                     if violation_found:
+                        s._b_agechk_violations += 1
                         if os.environ.get("DF_TRACE_P175"):
                             import os as _os_lq
 
@@ -2210,6 +2475,7 @@ class LQCoreCL(Component):
                             violator_seqnum,
                             violator_pc,
                             violator_rob_idx,
+                            violator_sre_id,
                         )
                 else:
                     s.pending_violation_detected = False
@@ -2763,11 +3029,14 @@ class LQCoreCL(Component):
         s.add_constraints(
             U(up_process) < U(up_once_load_translated),
             M(s.commit_loads) < U(up_process),
-            # Revision 6b: clear_youngest_pointer stores before up_process
-            # consumes it (same-cycle scan of next_lq_A).  The caller side
-            # (SQStoreCL clear-on-translate) propagates U(SQ...) < U(up_process).
-            M(s.clear_youngest_pointer) < U(up_process),
-            M(s.clear_youngest_pointer.rdy) < U(up_process),
+            # Design B (§14): oldest_unscanned_update stores before up_process
+            # (same-cycle ordering; up_clear then commits the buffered value to
+            # state_sq_oldest_unscanned, which the pop gate reads).  The caller
+            # side (SQStoreCL up_once_oldest_unscanned_push) propagates
+            # U(SQ...) < U(up_process) exactly like the retired Revision-6b
+            # clear_youngest_pointer constraint did.
+            M(s.oldest_unscanned_update) < U(up_process),
+            M(s.oldest_unscanned_update.rdy) < U(up_process),
             # C1: store_complete_notify stores before un-stall block reads
             M(s.store_complete_notify) < U(up_once_unstall_partial_forward),
             # C1: un-stall runs before load_translated so un-stalled entries
@@ -2946,6 +3215,7 @@ class LQCoreCL(Component):
                 s.pending_insert_seqnum = 0
                 s.pending_insert_rob_idx = 0  # P1
                 s.pending_insert_alloc_no = 0  # P7
+                s.pending_insert_sre_id = -1  # R17 (SRE-cancel B)
                 s.pending_insert_size = 0
                 s.pending_insert_is_signed = False
                 s.pending_insert_sq_head = 0
@@ -2979,9 +3249,25 @@ class LQCoreCL(Component):
                 s.pending_violation_store_pa = 0
                 s.pending_violation_store_size = 0
                 s.pending_violation_lq_head = 0
-                s.pending_violation_store_seq = 0
+                s.pending_violation_store_sq_alloc = 0  # Design B
+                s.pending_violation_store_canwb = False  # Design B
+                s.pending_violation_store_seq = 0  # DIAGNOSTIC (checker)
                 s.pending_violation_store_pc = 0
                 s.pending_violation_tid = 0
+                # Design B (§14): reset the derived-hold registers + the
+                # shadow-checker counters.
+                s.state_sq_oldest_unscanned = [-1] * s.cfg_max_threads
+                s.pending_oldest_unscanned_valid = [
+                    False
+                ] * s.cfg_max_threads
+                s.pending_oldest_unscanned_val = [-1] * s.cfg_max_threads
+                s._b_agechk_evals = 0
+                s._b_agechk_scans = 0
+                s._b_agechk_mismatch = 0
+                s._b_agechk_old_younger = 0
+                s._b_agechk_new_younger = 0
+                s._b_agechk_violations = 0
+                s._b_agechk_printed_scans = 0
                 s.pending_violation_ack = False
                 s.pending_violation_ack_tid = 0
                 s.pending_violation_commit = False
@@ -3017,11 +3303,9 @@ class LQCoreCL(Component):
                 s.pending_insert_predicted_producer_sq_idx = 0
                 s.pending_insert_predicted_producer_seq = 0
                 s.pending_insert_force_virt = False  # Hypervisor
-                # Revision 6b: reset youngest older store pending + clear
-                # buffer.
-                s.pending_insert_youngest_older_store_sq_idx = -1
-                s.pending_clear_youngest_count = 0
-                s.pending_clear_youngest_sq_idx = [-1] * s.cfg_sq_size
+                # Design B: reset the SQ allocation snapshot pending field.
+                # The clear_youngest_pointer pending buffer is deleted (§14).
+                s.pending_insert_sq_snap = 0
                 s.pending_dcache_resp = False
                 s.pending_dcache_resp_idx = 0
                 s.pending_dcache_resp_is_frag1 = False
@@ -3258,6 +3542,21 @@ class LQCoreCL(Component):
                 # oldest VALID LQ entry for tid (or equals state_lq_tail[tid]
                 # when empty). Bounded loop (still capped at cfg_lq_size) —
                 # cannot livelock.
+                #
+                # Design B (§14): commit the SQ's pushed sq_oldest_unscanned
+                # BEFORE the pop loop so the derived hold uses the freshest
+                # value in the same cycle it arrives.  Safe to apply
+                # immediately: SQStoreCL computes it from COMMITTED SQ state
+                # (eff_addr_valid already set), and the corresponding
+                # translate-time violation scan was fired one cycle BEFORE
+                # that state committed — so any load released here was already
+                # visible to its scanning store's scan.
+                for _tid in range(s.cfg_max_threads):
+                    if s.pending_oldest_unscanned_valid[_tid]:
+                        s.state_sq_oldest_unscanned[_tid] = (
+                            s.pending_oldest_unscanned_val[_tid]
+                        )
+                        s.pending_oldest_unscanned_valid[_tid] = False
                 for cl_tid in range(s.cfg_max_threads):
                     if s.pending_commit_load[cl_tid]:
                         cl_seq = s.pending_commit_load_seqnum[cl_tid]
@@ -3294,17 +3593,21 @@ class LQCoreCL(Component):
                                 > s.pending_commit_load_pos[cl_tid]
                             ):
                                 break
-                            # Revision 6b (USER-DIRECTED): a load may not pop
-                            # while its youngest_older_store_sq_idx is valid
-                            # (points at an un-translated older store).  The
-                            # store's translate-time violation scan must run
-                            # while the load is still LQ-resident.  Cleared
-                            # by clear_youngest_pointer when the store
-                            # completes translation.
-                            if (
-                                entry.get("youngest_older_store_sq_idx", -1)
-                                != -1
-                            ):
+                            # Design B load-side selector (2026-09-26, ADR
+                            # 0042 correction): the commit hold is the
+                            # materialised `older_stores_scanned` bit.  A load
+                            # may not pop while some OLDER store has not yet
+                            # run its translate-time violation scan (the scan
+                            # must still be able to find this load in the LQ),
+                            # i.e. while the bit is UNSET.  The bit is derived
+                            # every cycle in up_process from the SQ's
+                            # per-thread `state_sq_oldest_unscanned` watermark
+                            # (previously compared here directly; the bit is
+                            # that predicate's complement in materialised
+                            # form).  A stale bit can only over-hold by one
+                            # cycle.
+                            if not entry.get("older_stores_scanned", False):
+                                _BIT_PROBE["pop_blocked"] += 1
                                 break
                             # Case (2): pop the entry.
                             entry["valid"] = False
@@ -3315,6 +3618,9 @@ class LQCoreCL(Component):
                             ) % s.cfg_lq_per_thread
                             s.state_lq_count[cl_tid] -= 1
                             cl_popped += 1
+                            # TEMPORARY probe (task 3d): a pop proceeded with
+                            # the bit set (i.e. released).
+                            _BIT_PROBE["pop_released"] += 1
                         s.pending_commit_load[cl_tid] = False
                         s.pending_commit_load_seqnum[cl_tid] = 0
                         s.pending_commit_load_pos[cl_tid] = -1
@@ -3338,7 +3644,13 @@ class LQCoreCL(Component):
                 # (@update_once) because print() in @update_ff is R_FV08.
                 # The counter is now a registered variable (renamed per
                 # R_VAR advice), so plain reads replace the getattr() guards.
-                if os.environ.get("LRSC_DEBUG"):
+                # Design B shadow checker: the cycle counter also advances
+                # under LSQ_AGE_CHECK so the periodic checker summary below is
+                # guaranteed to print (a zero-evaluation run must still be
+                # quotable — plan §13.3 non-vacuity).
+                if os.environ.get("LRSC_DEBUG") or os.environ.get(
+                    "LSQ_AGE_CHECK"
+                ):
                     s._state_diag_cycle = s._state_diag_cycle + 1
 
         s.up_clear = up_clear
@@ -3364,7 +3676,7 @@ class LQCoreCL(Component):
                                 f"i{_i}:s{_le['seqnum']}:{_le['fsm']}"
                                 f"{'E' if _le.get('eff_addr_valid') else 'e'}"
                                 f"{'S' if _le.get('stalled') else ''}"
-                                f"p{_le.get('youngest_older_store_sq_idx', -1)}"
+                                f"snap{_le.get('sq_snap', 0)}"
                                 f"pp{_le.get('pending_producers', 0)}"
                                 f"w{_le.get('waiting_sq_idx', -1)}"
                                 f"sss{_le.get('stalling_store_seq', 0)}"
@@ -3378,6 +3690,28 @@ class LQCoreCL(Component):
                         f"{' '.join(_parts[:min(_pn, 14)])}",
                         flush=True,
                     )
+            # Design B shadow-checker periodic summary (plan §13.3): printed
+            # under LSQ_AGE_CHECK every 2000 cycles AND at cycle 0, so even a
+            # run with ZERO evaluations yields a quotable line (silence must
+            # never be mistaken for agreement).  `mismatches` MUST be 0.
+            if os.environ.get("LSQ_AGE_CHECK") and (
+                s._state_diag_cycle % 2000
+            ) == 0:
+                print(
+                    f"[LSQ_AGE_CHECK] cyc={s._state_diag_cycle} "
+                    f"scans={s._b_agechk_scans} "
+                    f"evals={s._b_agechk_evals} "
+                    f"seqnum_younger={s._b_agechk_old_younger} "
+                    f"snapshot_younger={s._b_agechk_new_younger} "
+                    f"mismatches={s._b_agechk_mismatch} "
+                    f"violations={s._b_agechk_violations} "
+                    # TEMPORARY probe (task 3d): load-side selector
+                    # non-vacuity.
+                    f"bit_pop_blocked={_BIT_PROBE['pop_blocked']} "
+                    f"bit_pop_released={_BIT_PROBE['pop_released']} "
+                    f"bit_scan_skipped={_BIT_PROBE['scan_skipped']}",
+                    flush=True,
+                )
 
         s.up_process_lq_dump = up_process_lq_dump
 

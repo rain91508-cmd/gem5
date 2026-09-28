@@ -34,7 +34,7 @@ Carries **squash/redirect signals only**. Produced by IEW Control's squash origi
 | `ic_squash[MaxThreads]` | MaxThreads | Squash request flag (per thread) |
 | `ic_squash_is_mispredict[MaxThreads]` | MaxThreads | 1 = branch mispredict; 0 = memory ordering violation |
 | `ic_mispredict_inst[MaxThreads]` | BranchInfoWidth | Mispredicted branch info (seqNum, tid, pc, branchType, predictedTarget, branchTaken). Valid only when `ic_squash_is_mispredict = 1` |
-| `ic_squash_seqnum[MaxThreads]` | SeqNumWidth | Squash all instructions younger than this seqNum |
+| `ic_squash_seqnum[MaxThreads]` | SeqNumWidth | Squash boundary seqNum — **diagnostic/checker only since ADR 0042**: the functional boundary key is the SRE cancel test (the request's `ic_squash_sre_id` + the indexed SRE `state`/`boundary_pos` lookup at Commit §3.7), with `ic_squash_rob_idx` supplying the instruction position. This value is retained for the raising checker and for traces. |
 | `ic_next_pc[MaxThreads]` | PCStateWidth | Redirect target (correct PC for Fetch). Mispredict: `advancePC(inst.pcState)`; violation: violator load's PC (no advance) |
 | `ic_branch_taken[MaxThreads]` | MaxThreads | Actual branch direction (valid when `ic_squash_is_mispredict = 1`) |
 | `ic_include_squash_inst[MaxThreads]` | MaxThreads | Include the squash-causing instruction (true for memory violations, false for branch mispredicts) |
@@ -520,7 +520,7 @@ Cycle N+2 (backward bus):       bc_iew_squash registered (commitToIEWDelay)
 
 | Category | Timing | Examples |
 |----------|--------|----------|
-| `iew_to_commit` squash bundle | Registered (`iewToCommitDelay = 1`) | `ic_squash`, `ic_squash_seqnum`, `ic_next_pc`, ... |
+| `iew_to_commit` squash bundle | Registered (`iewToCommitDelay = 1`) | `ic_squash`, `ic_squash_seqnum`, `ic_squash_rob_idx`, `ic_squash_sre_id`, `ic_next_pc`, ... |
 | `ic_squash` broadcast to sub-blocks | Combinational (control cycle) | `ic_squash` (§1.3) |
 | `ic_drain` / `ic_retry` to sub-blocks | Registered (1-cycle delay; buffered in `pending_ic_drain`/`pending_ic_retry`, §2.5) | `ic_drain`, `ic_retry` (round-3 CR3/L2) |
 | `bc_iew_*` from Commit | Registered (`commitToIEWDelay`) | `bc_iew_squash`, `bc_iew_squash_seqnum`, `bc_iew_rob_squashing`, `bc_non_spec_seqnum`, `bc_strictly_ordered_*` |
@@ -612,7 +612,8 @@ IEW Control.detect_squash(tid):
     ↓ §3.2 priority resolution + fetchRedirect guard
     ↓ pending_ic_squash[tid]
     ↓ @update_ff commit
-iew_to_commit: ic_squash=1, ic_squash_is_mispredict=1, ic_next_pc=advancePC, ic_squash_seqnum=inst.seqNum
+iew_to_commit: ic_squash=1, ic_squash_is_mispredict=1, ic_next_pc=advancePC, ic_squash_seqnum=inst.seqNum,
+               ic_squash_rob_idx=inst.rob_idx, ic_squash_sre_id=inst.sre_id  # ADR 0042 keys
     → Commit (iewToCommitDelay = 1 cycle)
     → backward bus (commitToIEWDelay) → Fetch/BAC redirect (1 cycle)
 Total: 2 cycles from detection to fetch redirect
