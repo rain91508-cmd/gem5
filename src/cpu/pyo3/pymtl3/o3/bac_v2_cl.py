@@ -26,6 +26,7 @@ from pymtl3 import (
     CalleeIfcCL,
     CallerIfcCL,
     Component,
+    U,
     update_ff,
     update_once,
 )
@@ -180,7 +181,7 @@ class BACV2(Component):
         # --- Child blocks (BAC OWNS them; see the module docstring) -------
         # Construction order = the documented attachment contract
         # (BPU -> FTQ -> BAC -> Fetch -> Decode): BPU first, then FTQ.
-        s.bpu = BPredUnitV2CL(
+        s.bpu = BPredUnitV2CL(  # cl_check: allow=R30
             cfg_num_threads=cfg_num_threads,
             cfg_cpred_type=cfg_cpred_type,
             cfg_l2_enable=cfg_l2_enable,
@@ -209,6 +210,22 @@ class BACV2(Component):
         # the two stages are the same tick, so the two registers hold the same
         # value at every finalize.
         s._state_lookaheadPC = [s._cfg_initial_pc] * s._cfg_num_threads
+        # --- 2A.4' T2: the two books the consume leg needs and the §4.6
+        # weak check reads.  Both exist ONLY to serve the transport; with L2
+        # off nothing writes them and the strong parity assert stays the law.
+        #   `_state_windows_in_flight` — windows ACCEPTED and not yet inserted.
+        #     §4.6 lets `lookaheadPC` diverge from `bacPC` only while this is
+        #     non-zero, and ADR-0049 §8 bounds it at
+        #     `predict_latency x maxFTPerCycle`.
+        #   `_state_consumed_record` — the finalized record BAC has already
+        #     taken delivery of.  `finalized_record(tid)` is a level, not a
+        #     pulse: the BPU's skid holds its entry until the next finalize
+        #     overwrites it, so the consumer marks what it took or the same FT
+        #     is inserted twice.  Object identity of the MESSAGE, never a
+        #     payload field — §1.8's identity law forbids comparing
+        #     `in_flight_id` (or a seqnum) to decide freshness.
+        s._state_windows_in_flight = [0] * s._cfg_num_threads
+        s._state_consumed_record = [None] * s._cfg_num_threads
         s._state_bacStatus = [BACStatusV2.Idle] * s._cfg_num_threads
         s._state_next_resteer_ack = [False] * s._cfg_num_threads
         s._state_resteer_ack_output = [False] * s._cfg_num_threads
@@ -244,6 +261,8 @@ class BACV2(Component):
         # --- Per-thread next-state wires (committed by up_commit) ---------
         s._next_bacPC = [s._cfg_initial_pc] * s._cfg_num_threads
         s._next_lookaheadPC = [s._cfg_initial_pc] * s._cfg_num_threads
+        s._next_windows_in_flight = [0] * s._cfg_num_threads
+        s._next_consumed_record = [None] * s._cfg_num_threads
         s._next_bacStatus = [BACStatusV2.Idle] * s._cfg_num_threads
         s._next_next_resteer_ack = [False] * s._cfg_num_threads
         s._next_resteer_ack_output = [False] * s._cfg_num_threads
@@ -558,6 +577,10 @@ class BACV2(Component):
             on `bacStatus == Running`, setting Squashing here is *by itself* the
             guarantee that this cycle's prediction does not run — "No separate
             cancel mechanism exists or is needed" (§3.2).
+
+            2A.4' T2: under the transport the redirect also has to discard the
+            speculation that the flush invalidates — §3.9's kill set restricted
+            to its squash/resteer trigger (`_void_transport`).
             """
             s.ftq_squash(tid)
             s._next_bacPC[tid] = new_pc
@@ -565,6 +588,117 @@ class BACV2(Component):
             # same front — nothing younger than the squash had finalized.
             s._next_lookaheadPC[tid] = new_pc
             s._next_bacStatus[tid] = BACStatusV2.Squashing
+            if s._cfg_l2_enable:
+                _void_transport(tid)
+
+        def _void_transport(tid):
+            """2A.4' T2 §3.9 kill set / ADR-0049 §8: discard the transport's
+            two outstanding halves for this tid.
+
+            A squash flushes the FTQ, so a record that finalizes AFTER the
+            redirect would re-insert a dead path.  Two sites hold one:
+              * the BPU's accepted-but-unfinalized window — dropped through the
+                BPU's own `void_inflight` callee (a caller may not write a
+                child's state; the BPU applies it in `up_process`, ahead of
+                `_do_finalize`, so the killed window emits nothing);
+              * the record already latched in the BPU's skid, which BAC cannot
+                clear — so BAC marks it as taken delivery of and never inserts
+                it.  That is the SAME bookkeeping the consume leg uses, which
+                is why no second clearing mechanism is needed here.
+            The window count and the two PCs are reset together: after the
+            void the front is the redirect PC and nothing is in flight, so the
+            §4.6 weak check re-arms from a clean state.
+
+            The retry leg (the other §3.9 trigger) and the L2-vs-provisional
+            triple compare are T3, not this.
+            """
+            # BAC owns the BPU, so it calls the child's port directly and never
+            # re-exports it as its own — the `s.bpu.hist_is_reachable(...)` form
+            # this file already uses at three sites.
+            # cl_check: allow=R26  (child CalleeIfcCL; hist_is_reachable form)
+            s.bpu.void_inflight(tid)
+            # `finalized_record` is the BPU's spec-visible read of its own skid,
+            # the same plain-method shape as `cur_bb_idx_value`.  Reading the
+            # child's COMMITTED view is exactly what makes this a one-cycle
+            # consume; a port would not change that, it would only add an M-node
+            # to the schedule.
+            # cl_check: allow=R26  (child accessor; bpred_unit_v2_cl.py:3027)
+            s._next_consumed_record[tid] = s.bpu.finalized_record(tid)
+            s._next_windows_in_flight[tid] = 0
+
+        def _consume_finalized(tid):
+            """2A.4' T2 §4.6: the finalize-consume leg, run BEFORE generation.
+
+            Reads the COMMITTED finalized view (`finalized_record`), never
+            `_next_finalized`.  The documented composition edge
+            `U(bac.up_tick) < U(bpu.up_process)` (`bpred_unit_v2_cl.py`'s
+            `_predict_ft` note) means a record the BPU produced THIS cycle is
+            not readable THIS cycle, so this is a one-cycle consume — which is
+            exactly what `predict_latency >= 1` means.
+
+            What it does is the §3.3 order with the predict call replaced by the
+            record: INSERT verbatim (§1.8's finalized-record law — no
+            re-derivation, no field edits) -> advance `bacPC` by the SAME
+            terminal/no-terminal rule the one-cycle path uses -> FTQFull latch
+            AFTER the insert.  Nothing else in BAC moves: the row effects
+            (`cur_bb_idx`/ANB) and the allocation are the BPU's finalize
+            domain (BPU §3.9), and a squash/resteer discards what this leg
+            would otherwise insert (`_void_transport`).
+
+            Returns True when the post-insert FTQFull latch fired.
+            """
+            # BAC reads the child's committed skid view — the same accessor the
+            # BPU's own unit tests call (`finalized_record`, a plain method).
+            # cl_check: allow=R26  (child accessor; bpred_unit_v2_cl.py:3027)
+            rec = s.bpu.finalized_record(tid)
+            if rec is None or rec is s._next_consumed_record[tid]:
+                # Nothing to take, or this exact record was already delivered
+                # (the skid is a LEVEL: it holds its entry until the next
+                # finalize overwrites it).
+                return False
+            s._next_consumed_record[tid] = rec
+
+            # §4.6 rule 1's real form under the transport: the committed front
+            # continues EXACTLY where the record starts.  A gap here means the
+            # lookahead ran ahead of `bacPC` and something was skipped.
+            assert rec.start_pc == s._next_bacPC[tid], (
+                f"BAC §4.6: the finalized record starts at "
+                f"{rec.start_pc:#x} but the committed front `bacPC` is at "
+                f"{s._next_bacPC[tid]:#x} (tid={tid}) — `lookaheadPC` lagged "
+                "`bacPC`, so a window was lost or double-consumed"
+            )
+            if s._next_windows_in_flight[tid] > 0:
+                s._next_windows_in_flight[tid] -= 1
+
+            # The record's own terminal decides the advance, exactly as §3.3
+            # does for the one-cycle response.
+            if rec.terminal_idx >= 0:
+                next_pc = rec.pred_target
+            else:
+                next_pc = rec.end_pc
+
+            # --- INSERT (predicted program order), THEN re-check fullness.
+            s.ftq_insert(
+                FTQInsertReq(
+                    ftq_tid=rec.tid,
+                    ftq_start_pc=rec.start_pc,
+                    ftq_end_pc=rec.end_pc,
+                    ftq_pred_target=rec.pred_target,
+                    ftq_is_branch=rec.is_branch,
+                    ftq_branch_taken=rec.branch_taken,
+                    ftq_bb_idx=rec.bb_idx,
+                    ftq_window_base=rec.window_base,
+                    ftq_slots_valid=rec.slots_valid,
+                    ftq_slot_size=rec.slot_size,
+                )
+            )
+            s._next_bacPC[tid] = next_pc
+
+            # --- FTQFull check AFTER the insert (§3.3's normative order).
+            if s.ftq_is_full(tid):
+                s._next_bacStatus[tid] = BACStatusV2.FTQFull
+                return True
+            return False
 
         def _check_signals_and_update(tid, tick_req):
             """BAC v2 §3.2 priority chain P1–P10 (v1 §3.2 minus P3b).
@@ -886,6 +1020,38 @@ class BACV2(Component):
                     f"bacPC {s._next_bacPC[tid]:#x} at tid={tid} under the "
                     f"one-cycle configuration"
                 )
+            else:
+                # 2A.4' T2: the parity assert is DISARMED here.  It is a
+                # one-cycle invariant, and with the transport armed the two
+                # PCs legitimately differ by the windows in flight — the
+                # consume leg moves `bacPC`, generation moves `lookaheadPC`.
+                # What replaces it is the pair of statements the plan names,
+                # both of which can actually fail:
+                #   (a) divergence is only legal while a window IS in flight
+                #       (so a lost consume cannot leave the two PCs split with
+                #       nothing outstanding — the deadlock/pc-skew form);
+                #   (b) the in-flight count never exceeds the bound ADR-0049 §8
+                #       sets (`predict_latency x maxFTPerCycle`), which is what
+                #       "differ by AT MOST the windows in flight" means with
+                #       one FT per cycle.
+                # "lookaheadPC never lags bacPC" is checked at the consume
+                # itself (`_consume_finalized`'s start_pc == bacPC), which is
+                # the only place the two are comparable: program order here is
+                # not numeric order — a taken terminal jumps the lookahead to a
+                # LOWER address than the committed front every time a loop
+                # iterates, and that is legal.
+                bound = s._cfg_predict_latency * s.cfg_max_ft_per_cycle
+                assert s._next_windows_in_flight[tid] <= bound, (
+                    f"BAC §4.6/ADR-0049 §8: {s._next_windows_in_flight[tid]} "
+                    f"windows in flight at tid={tid} exceed the bound {bound}"
+                )
+                if s._next_lookaheadPC[tid] != s._next_bacPC[tid]:
+                    assert s._next_windows_in_flight[tid] > 0, (
+                        f"BAC §4.6: lookaheadPC {s._next_lookaheadPC[tid]:#x} "
+                        f"and bacPC {s._next_bacPC[tid]:#x} differ at tid={tid} "
+                        "with nothing in flight — a finalized record was "
+                        "consumed without advancing the committed front"
+                    )
 
             start_pc = s._next_lookaheadPC[tid]
             # align_down(start_pc, FT_SIZE).  FT_SIZE is a power of two, so the
@@ -938,6 +1104,29 @@ class BACV2(Component):
                 # hold `bacPC`, stay Running, end generation for the tick.  A
                 # fall-through FT through a rejected predict poisons the anchor
                 # chain and deadlocks, so it is never emitted.
+                return False
+
+            if s._cfg_l2_enable:
+                # 2A.4' T2 §4.6: with the transport ARMED the response above is
+                # the PROVISIONAL one (BPU §1.8) — it ACCEPTED the window, it
+                # did not answer it.  Generation therefore advances
+                # `lookaheadPC` and NOTHING else: no `ftq_insert`, no `bacPC`,
+                # no `bacStatus` write.  The triple that moves it is the
+                # response's own `terminal_idx/end_pc/pred_target`, with the
+                # same terminal/no-terminal rule the one-cycle path applies
+                # below — no re-derivation from `recs`, because the stage that
+                # answers for the FTQ is finalize, not this one.
+                # `accepted=0` is the bound/ready refusal: the lookahead holds
+                # and generation ends for the tick, exactly as §4.5's reject
+                # holds the committed PC.
+                if not presp.accepted:
+                    return False
+                s._next_lookaheadPC[tid] = (
+                    presp.pred_target
+                    if presp.terminal_idx >= 0
+                    else presp.end_pc
+                )
+                s._next_windows_in_flight[tid] += 1
                 return False
 
             term = presp.terminal_idx
@@ -1014,6 +1203,10 @@ class BACV2(Component):
         def set_pc(tid, pc):
             s._next_bacPC[tid] = pc
             s._next_lookaheadPC[tid] = pc
+            # 2A.4' T2: a committed-front reset under the transport discards
+            # the speculation younger than it, same law as `_squash`.
+            if s._cfg_l2_enable:
+                _void_transport(tid)
 
         def set_status(tid, status):
             s._next_bacStatus[tid] = status
@@ -1038,6 +1231,9 @@ class BACV2(Component):
             s._next_next_resteer_ack[tid] = False
             s._next_resteer_ack_output[tid] = False
             s.ftq_reset_state(tid)
+            # 2A.4' T2: §3.5's reset is a committed-front reset too.
+            if s._cfg_l2_enable:
+                _void_transport(tid)
 
         def drain_complete():
             """§1.7 quiescence query."""
@@ -1161,7 +1357,34 @@ class BACV2(Component):
                     s._next_lookaheadPC[tid] = 0
                     s._next_resteer_ack_output[tid] = False
                     s.ftq_reset_state(tid)
+                    # 2A.4' T2: this is one of the committed-PC reset sites,
+                    # so under the transport it also discards the in-flight
+                    # window and the latched record (§3.9's kill set).
+                    if s._cfg_l2_enable:
+                        _void_transport(tid)
                     status_change = True
+
+                # P1.5 of §4.6 (2A.4' T2): the FINALIZE-CONSUME leg, strictly
+                # BEFORE generation and strictly after every leg that can
+                # redirect this thread.  Ordering is the whole point:
+                #  - after P0/P1, because a squash or resteer voids the record
+                #    it is about to insert (§3.9's kill set);
+                #  - before P2, because a window cannot consume a record
+                #    finalized in its own cycle — `bac.up_tick` runs before
+                #    `bpu.up_process`, so what this reads is last cycle's
+                #    finalize.  §4.6's phase table names this leg P2 and moves
+                #    generation behind it.
+                # Gated on `Running` exactly like generation: an FTQFull or
+                # Squashing thread must NOT take delivery, and the skid holds
+                # the record until it is re-armed (§3.3's "the insert MUST
+                # precede the fullness check" is why the latch below runs after
+                # the insert rather than screening it).
+                if (
+                    s._cfg_l2_enable
+                    and s._next_bacStatus[tid] == BACStatusV2.Running
+                ):
+                    sc = _consume_finalized(tid)
+                    status_change = status_change or sc
 
                 # P2: generateFetchTarget — only while Running (§3.3).  A
                 # squash taken at P1/P3a set Squashing, so this test is False
@@ -1185,6 +1408,15 @@ class BACV2(Component):
                 s._next_bacPC = [s._cfg_initial_pc] * s._cfg_num_threads
                 s._state_lookaheadPC = [s._cfg_initial_pc] * s._cfg_num_threads
                 s._next_lookaheadPC = [s._cfg_initial_pc] * s._cfg_num_threads
+                # 2A.4' T2: R17 — the consume leg's two books mirror their
+                # construct initializers exactly.  `_state_consumed_record`
+                # resets to `None` together with the BPU's `_state_finalized`
+                # (the same `sim_reset()` reaches both), so no record can be
+                # marked delivered before it exists.
+                s._state_windows_in_flight = [0] * s._cfg_num_threads
+                s._next_windows_in_flight = [0] * s._cfg_num_threads
+                s._state_consumed_record = [None] * s._cfg_num_threads
+                s._next_consumed_record = [None] * s._cfg_num_threads
                 s._state_bacStatus = [BACStatusV2.Idle] * s._cfg_num_threads
                 s._next_bacStatus = [BACStatusV2.Idle] * s._cfg_num_threads
                 s._state_next_resteer_ack = [False] * s._cfg_num_threads
@@ -1204,6 +1436,14 @@ class BACV2(Component):
                 for tid in range(s._cfg_num_threads):
                     s._state_bacPC[tid] = s._next_bacPC[tid]
                     s._state_lookaheadPC[tid] = s._next_lookaheadPC[tid]
+                    # 2A.4' T2: the ONLY writer of `state_*` (R14/R15) commits
+                    # the consume leg's two books the same way.
+                    s._state_windows_in_flight[tid] = (
+                        s._next_windows_in_flight[tid]
+                    )
+                    s._state_consumed_record[tid] = s._next_consumed_record[
+                        tid
+                    ]
                     s._state_bacStatus[tid] = s._next_bacStatus[tid]
                     s._state_next_resteer_ack[tid] = s._next_next_resteer_ack[
                         tid
@@ -1229,3 +1469,19 @@ class BACV2(Component):
         # `dut.tick_req_ifc(req)` then `dut.sim_tick()`.
         s.up_tick = up_tick
         s.up_commit = up_commit
+
+        # 2A.4' T2: the composition edge the consume leg's ONE-cycle latency is
+        # defined by.  `U(bac.up_tick) < U(bpu.up_process)` is what makes "read
+        # the COMMITTED finalized view" a one-cycle consume instead of a
+        # same-cycle one, and the BPU documents it in `_predict_ft`'s note;
+        # `frontend_cl.py:385` adds it for the composed core.  It is declared
+        # here as well because BAC owns the BPU: the parent's copy of the edge
+        # is then a duplicate (harmless), and a standalone BACV2 block test —
+        # which has no parent to add it — schedules the same way the composed
+        # core does.  Without it the BPU drain may land BEFORE BAC's tick (the
+        # order of unconstrained blocks is a shuffle), which silently turns the
+        # one-cycle consume into a two-cycle one.
+        # Scoped to the transport: with `cfg_l2_enable` off this edge is not
+        # added, so the one-cycle configuration's schedule is untouched.
+        if s._cfg_l2_enable:
+            s.add_constraints(U(up_tick) < U(s.bpu.up_process))

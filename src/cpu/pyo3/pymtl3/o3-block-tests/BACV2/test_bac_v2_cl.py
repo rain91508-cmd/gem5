@@ -216,7 +216,12 @@ def _alias_harness(child, harness):
 
 
 def make_bac_v2(
-    bpu=None, ftq=None, bpu_script=None, ftq_script=None, **kwargs
+    bpu=None,
+    ftq=None,
+    bpu_script=None,
+    ftq_script=None,
+    real_predict=False,
+    **kwargs,
 ):
     """Construct a BACV2 (which OWNS its real BPU/FTQ children), install the
     port-interception harness, DefaultPassGroup + sim_reset.
@@ -226,6 +231,19 @@ def make_bac_v2(
     is an attribute of this `dut`, so it dies with the dut (nothing can leak
     into the next test).  `bpu_script` / `ftq_script` are applied AFTER
     elaboration (same contract as the old stub flow).
+
+    `real_predict=True` (2A.4' T2) switches the `predict_ft` egress from SCRIPT
+    to RECORD: the call is still logged in `bpu.predict_calls` but it FORWARDS
+    to the child BPU instead of answering from `bpu.predict_hook`.  The L2
+    transport lives inside the real BPU — accept, `_do_finalize`, the finalize
+    skid — so a test that pins what BAC consumes has to let the callee run.
+    The WINDOW read stays scripted either way: that is how a test names the
+    members the predictor sees without re-implementing the BTB.
+
+    A BACV2 built with the transport armed carries its own
+    `U(bac.up_tick) < U(bpu.up_process)` edge (`bac_v2_cl.py`, mirroring
+    `frontend_cl.py:385`), which is what makes the finalize skid readable exactly
+    one cycle after an accept — the latency every T2 pin below quotes.
     """
     from o3.bac_v2_cl import BACV2
 
@@ -296,7 +314,14 @@ def make_bac_v2(
         bpu.predict_calls.append(req)
         return bpu.predict_response(req)
 
-    dut.predict_ft.method.method = _script_predict
+    def _record_predict(req):
+        # 2A.4' T2: record AND forward — the real BPU runs its accept leg.
+        bpu.predict_calls.append(req)
+        return orig_predict(req)
+
+    dut.predict_ft.method.method = (
+        _record_predict if real_predict else _script_predict
+    )
 
     orig_window = dut.btb_window_req.method.method
 
@@ -2419,14 +2444,48 @@ class TestBACV2LookaheadPC:
     def test_generation_reads_the_lookahead_pc(self):
         """With the split armed (L2Enable), the window read and the predict
         request both take their start PC from the lookahead; `bacPC` stays at
-        the committed front until a record finalizes."""
+        the committed front until a record finalizes.
+
+        2A.4' T2 re-derived the DRIVE, not the pin.  This test used to fabricate
+        the divergence by writing `_next_lookaheadPC` directly and to answer the
+        armed configuration with §1.1's one-cycle response shape.  Neither is
+        representable now: under the transport a lookahead may only run ahead by
+        a window that was ACCEPTED (§4.6's replacement check names it), and an
+        accept answers with `BPUProvisionalResp` (§1.8).  So the divergence is
+        created the way the mechanism creates it — one accepted cycle — and the
+        pin is unchanged: the NEXT cycle's window read and predict request start
+        at the advanced lookahead while `bacPC` has not moved yet."""
+        from o3.interfaces.types import BranchType
+
         bpu, ftq = make_stubs()
         dut = make_bac_v2(
-            bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000, cfg_l2_enable=True
+            bpu=bpu,
+            ftq=ftq,
+            cfg_initial_pc=0x1000,
+            cfg_l2_enable=True,
+            cfg_predict_latency=1,
+            real_predict=True,
+            bpu_script={
+                "window_records": [
+                    mk_rec(
+                        4,
+                        target=0x3000,
+                        br_type=int(BranchType.DirectUncond),
+                    )
+                ]
+            },
         )
         dut.set_status(0, FTP_RUNNING)
-        dut._next_lookaheadPC[0] = 0x3000
-        bpu.script(predict_hook=not_taken())
+        # Cycle 0: the window is ACCEPTED at the committed front, so the
+        # lookahead moves and nothing else does.
         cycle(dut, make_tick_req())
-        assert bpu.window_calls[0].start_pc == 0x3000
-        assert bpu.predict_calls[0].start_pc == 0x3000
+        assert bpu.window_calls[0].start_pc == 0x1000
+        assert bpu.predict_calls[0].start_pc == 0x1000
+        assert dut.get_pc(0) == 0x1000, "the accept leg cannot move bacPC"
+        lookahead = dut._next_lookaheadPC[0]
+        assert lookahead == 0x3000
+        # Cycle 1: generation reads the lookahead, and only the lookahead.
+        cycle(dut, make_tick_req())
+        assert bpu.window_calls[1].start_pc == lookahead
+        assert bpu.predict_calls[1].start_pc == lookahead
+        assert bpu.window_calls[1].start_pc != bpu.window_calls[0].start_pc

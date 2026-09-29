@@ -626,6 +626,12 @@ class BPredUnitV2CL(Component):
         # `in_flight_id` is the tid slot index, never a seqnum (ADR-0049 §4 D1).
         s._cfg_inflight_bound = cfg_predict_latency if cfg_l2_enable else 1
         s._pending_inflight = [None] * cfg_num_threads
+        # 2A.4' T2 §3.9's kill set: BAC's squash/resteer leg asks this block to
+        # void the window it accepted but has not finalized. Like every other
+        # inbound request the callee only MARKS the pending slot and
+        # `up_process` (the pending buffer's last consumer) applies it — a
+        # CalleeIfcCL may write `_pending_*`, never `_next_*` (R19/R_FV05).
+        s._pending_void_inflight = [False] * cfg_num_threads
         s._state_accept_count = 0
         s._state_finalize_count = 0
         s._state_provisional_alloc = 0
@@ -1796,6 +1802,24 @@ class BPredUnitV2CL(Component):
                     return False
             return True
 
+        def _void_inflight(tid):
+            """2A.4' T2 §3.9 kill set / ADR-0049 §8: BAC voids this tid's
+            outstanding window and the record latched in the skid.
+
+            A squash flushes the FTQ, so a window that finalizes AFTER the
+            redirect would re-insert a dead path.  BAC owns the redirect
+            (BAC §3.2 P1/P0), so it is the caller that names the tid whose
+            in-flight record dies.  Like every other inbound request this only
+            MARKS the pending slot; `up_process` — the last consumer of both
+            buffers — applies it BEFORE `_do_finalize`, so the killed window
+            emits nothing and the carried-over skid entry is cleared.
+
+            No allocation is rolled back (§3.9: "no allocation rollback
+            exists"), because a killed window never allocated: the pair is
+            spent by finalize and finalize is what this void pre-empts.
+            """
+            s._pending_void_inflight[tid] = True
+
         # --- rdy() guards -------------------------------------------------
         def _predict_rdy():
             # §1.1: `rdy()` is True for the one call per FT per cycle; TRUE
@@ -1855,6 +1879,16 @@ class BPredUnitV2CL(Component):
         )
         s.predict_ft = CalleeIfcCL(
             method=_predict_ft, rdy=_predict_rdy, Type=BPUPredictFTReq
+        )
+        # 2A.4' T2: the §3.9 kill-set port BAC drives on a squash/resteer.
+        # Always ready — it is a one-bit mark, not a slot with an occupancy
+        # protocol, so a second void for the same tid is idempotent.
+        # cl_check: allow=R20  (same shape as `btb_window_req`'s waiver above:
+        # `_pending_void_inflight` is an accumulator-style mark that the
+        # consumers zero every pass, not a buffer that can be overwritten; there
+        # is no occupancy for a guard to screen, and the void is idempotent.)
+        s.void_inflight = CalleeIfcCL(
+            method=_void_inflight, rdy=lambda: True, Type=None
         )
 
         s.update_req = CalleeIfcCL(
@@ -2723,6 +2757,21 @@ class BPredUnitV2CL(Component):
                 )
                 s._pending_btb_window_hit = 0
 
+            # --- 2A.4' T2: apply the kill set BEFORE the finalize stage ----
+            # A void must leave BOTH halves of the transport empty: the window
+            # that was accepted but not yet finalized (so it emits nothing) and
+            # the record the shadow just carried over from `_state_finalized`
+            # (ADR-0049 §8: "a global squash clears the skid and all in-flight
+            # records").  Ordering is load-bearing: this runs ahead of
+            # `_do_finalize`, so a window accepted in the SAME cycle as a
+            # consume-void is not mistaken for the killed one.
+            if s._cfg_l2_enable:
+                for tid in range(s.cfg_num_threads):
+                    if s._pending_void_inflight[tid]:
+                        s._pending_void_inflight[tid] = False
+                        s._pending_inflight[tid] = None
+                        s._next_finalized[tid] = None
+
             # --- 2A.4' T1: the FINALIZE stage (cfg_l2_enable only) -------
             # BEFORE the predict drain on purpose: `_do_finalize` allocates the
             # row the accept leg could not allocate, and hands the register
@@ -2874,6 +2923,13 @@ class BPredUnitV2CL(Component):
         s.add_constraints(
             M(s.btb_window_req) < U(up_process),
             M(s.predict_ft) < U(up_process),
+            # 2A.4' T2: `void_inflight` marks `_pending_void_inflight[tid]`,
+            # which `up_process` drains ahead of `_do_finalize` — the same
+            # M-before-U edge the other callee ports carry (Traps #14: without
+            # it the drain order is a coin flip and a killed window can
+            # finalize anyway).
+            M(s.void_inflight) < U(up_process),
+            M(s.void_inflight.rdy) < U(up_process),
             M(s.update_req) < U(up_process),
             M(s.squash_req) < U(up_process),
             M(s.resolve_req) < U(up_process),
@@ -2956,6 +3012,8 @@ class BPredUnitV2CL(Component):
                 s._pending_squash = [None] * cfg_num_threads
                 s._pending_resolve = [None] * cfg_num_threads
                 s._pending_btb_window_hit = 0
+                # 2A.4' T2: R17 mirror for the kill-set mark.
+                s._pending_void_inflight = [False] * cfg_num_threads
                 # 2A.4' T1: the finalize skid.  R17 — mirrored exactly with the
                 # construct initializers; `_next_finalized` is loaded from here
                 # every pass, so the register can never hold a value the edge
@@ -2966,7 +3024,22 @@ class BPredUnitV2CL(Component):
                 for tid in range(s.cfg_num_threads):
                     s._state_ANB[tid] = s._next_ANB[tid]
                     s._state_cur_bb_idx[tid] = s._next_cur_bb_idx[tid]
-                    s._state_finalized[tid] = s._next_finalized[tid]
+                    # 2A.4' T2: the clock edge is the LAST consumer of the
+                    # kill-set mark when the void was raised BETWEEN ticks (BAC
+                    # drives `clear_states`/`set_pc` that way).  Honoring it here
+                    # is the only way to stop a record that already sits in
+                    # `_next_finalized` from becoming visible in the view BAC
+                    # reads, and clearing the mark here is what keeps this pass's
+                    # `up_process` from re-applying the same void to a window
+                    # accepted AFTER it — which would silently lose an FT.  A void
+                    # raised INSIDE a tick (the squash/resteer legs, which run
+                    # ahead of `up_process`) is drained there instead; see the
+                    # kill-set block in `up_process`.
+                    if s._pending_void_inflight[tid]:
+                        s._pending_void_inflight[tid] = False
+                        s._state_finalized[tid] = None
+                    else:
+                        s._state_finalized[tid] = s._next_finalized[tid]
                 s._state_alloc_total = s._next_alloc_total
                 s._state_accept_count = s._next_accept_count
                 s._state_finalize_count = s._next_finalize_count
@@ -3027,11 +3100,14 @@ class BPredUnitV2CL(Component):
     def finalized_record(s, tid=0):
         """2A.4' T1: the one-deep finalize skid, as a settled `_state_*` read.
 
-        The record `_do_finalize` emitted, or `None`.  Nothing in the model
-        reads this yet — T2's consume leg is the first consumer, which is also
-        what turns the skid from a latch into a queue (ADR-0049 §8).  A read of
-        committed state, exactly like `cur_bb_idx_value`/the F-72.1 evaluator,
-        so it is only meaningful between passes.
+        The record `_do_finalize` emitted, or `None`.  T2's consume leg
+        (`bac_v2_cl._consume_finalized`) is its consumer and reads THIS view,
+        never `_next_finalized`: the composition edge `U(bac.up_tick) <
+        U(bpu.up_process)` means a record the BPU produced in the same cycle is
+        not readable by BAC until the next one, which is what
+        `predict_latency >= 1` means.  A read of committed state, exactly like
+        `cur_bb_idx_value`/the F-72.1 evaluator, so it is only meaningful
+        between passes.
         """
         return s._state_finalized[tid]
 
