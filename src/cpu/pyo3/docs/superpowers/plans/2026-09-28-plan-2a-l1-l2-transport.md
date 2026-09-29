@@ -266,31 +266,103 @@ trees.
   have caught but attributed to something else; the stray is removed and the final
   bytes are the ones re-verified above.
 
-### 2A.4 — Retry leg + kill set, still latency 0
-- **Files:** `o3/bac_v2_cl.py` (retry consume **before** generation; restore
-  `lookaheadPC ← bacPC`; discard younger in-flight window records),
-  `o3/bpred_unit_v2_cl.py` (`_do_finalize`'s triple compare → retry instead of
-  assume-agree; squash/resteer void all in-flight), BPU §3.9, BAC §4.6.
-- **Exit:** cycle-exact **by construction at latency 0 the L1 and finalize results
-  are the same read**, so the comparison must never fire: instrument
-  `retry_count == 0` as a *pin*, not an aspiration, and add a unit test that forces
-  a disagreement by hand-injecting a different provisional triple.
+### 2A.4 / 2A.5 — **SUPERSEDED by ruling A (2026-09-29): merged into 2A.4′ below**
+- Their grill premise was that the accept/finalize split is inert at latency 0.
+  2A.2's probes plus `bpred_unit_v2_cl.py:1129-1139` show it is not (see 2A.2's
+  verdict). What cannot be staged cannot be sequenced, so the two packages become
+  one. Their file lists, their constraint-risk note and their acceptance criterion
+  are adopted below unchanged.
 
-### 2A.5 — Open the latency: L2 probe in parallel, retries real
-- **Files:** `o3/bpred_unit_v2_cl.py` (accept up to the bound; L2 probed with the
-  same window key the same cycle, response consumed at `predict_latency`; the
-  finalize compare now genuinely compares L2-vetted vs provisional),
-  `o3/btb_v2_cl.py` (pipelined-response latch: in-order, latency-generic).
-- **Now the behavior changes.** Expect cycle movement on branch-dense ELFs and
-  retries > 0. Acceptance is NOT "unchanged cycles" but: correctness suites pass,
-  `retry_count`/`fill_count`/`in_flight_max ≤ bound` behave as designed, and a
-  `PYMTL3_SCHED_PERM_SEED` sweep is seed-identical.
-- **Constraint risk (Traps #14/#16/#17):** the new same-cycle edges are
-  `M(bpu.provisional_resp) < U(bac.up_tick)`, `M(bpu.finalized_record) <
-  U(bac.up_tick)`, `M(bpu.retry) < U(bac.up_tick)`, and BAC's window read before
-  `predict_req`. Load `pymtl3-modeling` before touching these; a cycle here will
-  present as `UpblkCyclicError`, and the fix is an edge removal or a phase split,
-  never a `@update_ff` doing interface work.
+### 2A.4′ — The transport package: provisional accept, finalize-domain allocation, real retry — **IN PROGRESS**
+- **Ruling (A).** One package, `predict_latency >= 1`, **scoped behind
+  `cfg_l2_enable`** the way §4.6 scopes it: the one-cycle path stays normative and
+  byte-identical when L2 is off, and the split legs exist only when it is on.
+  Acceptance is therefore two things, not one — the existing composed gate must
+  not move (L2 off, `rv64ui-p-bge/bne/bgeu` + retire logs), and an **L2-enabled
+  run must be correct** with censuses behaving as designed.
+- **Files:** `o3/interfaces/bpu_predict_ifc_v2.py` (accept bit on the request;
+  `BPUProvisionalResp`, `BPUFinalizedRecord`), `o3/bpred_unit_v2_cl.py` (accept
+  path, `_do_finalize` in `up_process`, triple compare → retry),
+  `o3/bac_v2_cl.py` (finalize-consume leg: insert + `bacPC` advance; retry leg:
+  restore `lookaheadPC`, discard younger records; generation gated by `ready`),
+  `o3/btb_v2_cl.py` (pipelined-response latch, in-order and latency-generic),
+  `o3_control`/frontend wiring for the new caller/callee pairs. BPU §1.1/§1.8/§3.9,
+  BAC §3.1/§4.5/§4.6.
+- **Ordering inside BAC's tick** is what makes the split legal, and it is fixed by
+  the composition fact: retry consume → **finalize consume (insert, `bacPC`
+  advance)** → generate (provisional only, `lookaheadPC` advance). Generation can
+  never consume a record finalized in its own cycle, because `bac.up_tick` runs
+  before `bpu.up_process`.
+- **The frozen-interface note:** `bpu_predict_ifc_v2.py` declares itself FROZEN at
+  Layer 0. This package widens it. That is authorized by S1/S7 (plan-set
+  `2026-09-26-plan-set-l1-l2-tage.md` §4 — a provisional response carries no
+  `bb_idx`, the finalized record carries it), and the header's freeze note is
+  amended with it rather than silently violated.
+- **Constraint risk (Traps #14/#16/#17), adopted from 2A.5:** the new same-cycle
+  edges are `M(bpu.provisional_resp) < U(bac.up_tick)`,
+  `M(bpu.finalized_record) < U(bac.up_tick)`, `M(bpu.retry) < U(bac.up_tick)`, and
+  BAC's window read before `predict_req`. A cycle here presents as
+  `UpblkCyclicError`; the fix is an edge removal or a phase split, never a
+  `@update_ff` doing interface work.
+- **Stages, each gated:** **T1** BPU accept/finalize + the two message shapes
+  (BAC untouched, so the composed gate is the control); **T2** BAC's
+  finalize-consume leg + `ready` gating; **T3** retry leg, kill set, squash/resteer
+  void all in-flight; **T4** instruments and acceptance — censuses
+  (`retry_count`, `fill_count`, `in_flight_max <= bound`), a
+  `PYMTL3_SCHED_PERM_SEED` sweep, and the L2-enabled correctness run.
+
+#### T1 — the mechanism (authorized 2026-09-29, ruling A)
+
+**T1 deliberately does not re-read the tables at finalize, and does not retry.**
+The reason is a dependency, not a shortcut: §3.9's `RETRY: lookahead views ← front`
+is an *exact* restore only if every speculative view has a `front` register to
+restore to — direction GHR, RAS tos, iPred history, path history (ADR-0049 §7's
+five views). Today each has exactly one register, advanced at predict. Inventing
+the retry before those registers exist would make "lookahead ← front" restore to
+whatever the predict-time advance left behind, which is not the law. So:
+
+1. **Accept (the `predict_ft` callee, only when `cfg_l2_enable`).** Everything
+   today's callee does — steps 1-4b, the terminal mux, the RAS push/pop, the iPred
+   lookup, the GHR bit push — stays at accept and keeps mutating the single view.
+   What is *removed* from the callee is the allocation pair
+   (`hist_alloc` + `cpred_chkpt_alloc`) and the row stamping; what is *added* is
+   the provisional triple `(terminal_idx, end_pc, pred_target)` and `count` into
+   the `_pending_inflight[tid]` record that part A already carries, plus
+   `_pending_accept[tid]`. The callee returns the provisional shape: `valid=True`,
+   `accepted=True`, **`bb_idx` absent** (`NO_BB_IDX`), `hist_full` never set.
+2. **Finalize (`up_process`, one window per cycle, strictly in order).** Reads
+   `_pending_inflight[tid]`, performs the allocation part A deferred —
+   `hist_alloc`/`cpred_chkpt_alloc` from the record's `tag_image`, ANB/`cur_bb_idx`
+   exactly as §3.1 — stamps `ckpt_idx`, and latches an
+   `FTQInsertReq`-shaped **finalized record**. It re-derives nothing: the record's
+   own provisional triple is what is emitted. `_pending_provisional_alloc` becomes
+   the should-never-fire census (an allocation outside finalize raises it).
+3. **In-order latch.** A one-deep per-tid skid holds the finalized record until
+   BAC consumes it in T2; until T2 lands, **nothing consumes it**, so with L2 off
+   (every composed run today) BAC's synchronous path is untouched and the control
+   gate stays byte-identical.
+4. **Bound.** In-flight capacity is `_cfg_inflight_bound = predict_latency ×
+   maxFTPerCycle`; `ready` (T2 consumes it) is deasserted at the bound.
+
+**T1's acceptance is not "cycles unchanged with L2 on" — L2 on has no consumer
+yet.** It is: (a) L2-off composed gate + retire logs byte-identical; (b) new BPU
+unit pins driving the callee with `cfg_l2_enable=True`, asserting accept allocates
+nothing, finalize allocates exactly once, the emitted record's triple equals the
+provisional one, and `provisional_alloc` stays 0; (c) BPredUnitV2's existing suite
+still green.
+
+**Known debt this leaves, stated rather than hidden:** with one view per predictor,
+accept and finalize mutate the *same* GHR, so the "allocate from `w.tag_image`"
+line of §3.9 is honored only because part A snapshots the image at accept. T3 must
+either add the front registers or re-grill that clause.
+
+- **Carried over from 2A.2:** part B's relocation is not a separate step any more;
+  it is T1. Part A's record and censuses are its already-landed substrate.
+- **Carried over from 2A.4:** the `retry_count == 0` pin is retired as an
+  aspiration — at latency >= 1 the comparison is real and may fire; what stays is a
+  unit test that hand-injects a disagreeing provisional triple and proves the
+  retry leg is exercised.
+
 
 ### 2A.6 — Write law, ports, `ready`/Busy, the bound and the skid
 - **Files:** BPU (`ready`, Busy/FinalizeStall/Retrying states per §6.1; FTQ-full
