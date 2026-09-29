@@ -311,7 +311,42 @@ trees.
   (`retry_count`, `fill_count`, `in_flight_max <= bound`), a
   `PYMTL3_SCHED_PERM_SEED` sweep, and the L2-enabled correctness run.
 
-#### T1 — the mechanism (authorized 2026-09-29, ruling A)
+#### T1 — the mechanism (authorized 2026-09-29, ruling A) — **DONE `fdb952715e`**
+
+- **Landed as written**, with three decisions the mechanism text left open:
+  1. `_alloc_pair(tid, tag_image, stage)` is the **single** site that spends
+     `hist_alloc`+`cpred_chkpt_alloc`; the `provisional_alloc` census is raised
+     *inside* it when `cfg_l2_enable and stage != FINALIZE`, so the census and the
+     rule share one code path — the census cannot be bypassed by a fourth call.
+  2. `_can_cover_entry()` **stays at accept**. It is a read of the SM's pending
+     view, and with `maxFTPerCycle = 1` nothing else can spend the credit between
+     accept and finalize — which is also exactly the accounting that probe 2
+     violated when it allocated from `up_process` without moving the check.
+  3. The row effects (`cur_bb_idx`/ANB) ride the **existing** `_pending_predict`
+     channel, emitted by finalize, so one-cycle and multi-cycle publish them from
+     the same code. The `i1_violation` instrument moved to finalize with them
+     (ADR-0049 §5).
+  4. The bound is the one-deep `_pending_inflight[tid]` slot itself: an occupied
+     slot refuses a second accept, **side-effect free**, before any lookup or push.
+- **Amended two 2A.1 pins** in `test_bpu_v2_l2_config.py`, because ruling A
+  supersedes their premise — "enabling L2 changes NO prediction" is no longer the
+  contract, "the answer may not change; the allocation carrier does" is. The
+  strong half of the second pin (the L2 array stays empty) is kept, and its drive
+  now names the finalize's row — with the armed path its `correct()` call was
+  raising the §1.4 anchor law on `bb_idx=-1`, which is the law working, not a bug.
+- **Verified.** L2-off is the control and it is unmoved: `bge` 2727 / `add` 2454
+  with **0-line retire-log diffs** against the pre-T1 tree, gate bge/bne/bgeu
+  pass, BACV2 91, FTQ 168, Fetch 208, Decode 115, FrontEnd 16, BPredUnitV2
+  **305+1xf** (12 new `test_bpu_v2_transport_t1.py` pins).
+- **Frozen-interface note applied, not bypassed:** `bpu_predict_ifc_v2.py`'s
+  header now says the freeze holds for §1.1's two shapes (which stay exactly as
+  frozen and remain the one-cycle response) and is superseded **for the transport
+  shapes only**, citing plan-set §4 / spec §1.8 / ADR-0049 §6.
+- **Still open after T1 (that is T2, not a defect):** nobody consumes
+  `finalized_record(tid)`, so an L2-on run cannot yet drive the composed core —
+  `bacPC`, the FTQ and BAC's status must move to the finalize-consume leg, and
+  `ready` must become a port instead of a callee-side refusal.
+
 
 **T1 deliberately does not re-read the tables at finalize, and does not retry.**
 The reason is a dependency, not a shortcut: §3.9's `RETRY: lookahead views ← front`
