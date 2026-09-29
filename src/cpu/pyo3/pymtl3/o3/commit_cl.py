@@ -122,6 +122,7 @@ class CommitCL(Component):
         cfg_squash_width=P.SquashWidth,
         cfg_rmap_squash_width=P.SquashWidth,
         cfg_rob_size=P.ROBSize,
+        cfg_num_sres=4,
         cfg_initial_pc=0,
     ):
 
@@ -137,6 +138,11 @@ class CommitCL(Component):
         s._cfg_commit_policy = COMMIT_POLICY_ROUND_ROBIN
         s._cfg_trap_latency = cfg_trap_latency
         s._cfg_max_width = cfg_max_width
+        # P1 (plan-set 2026-09-29): the SRE count mirrors ROBCL's default so
+        # the stale-resolve classification can bound its rob_sre_query scan
+        # with a compile-time constant (R_FV02).  o3_control wires both from
+        # the same default; a custom count must be passed to BOTH.
+        s._cfg_num_sres = cfg_num_sres
         s._cfg_max_dest_regs = cfg_max_dest_regs
         s._cfg_squash_width = cfg_squash_width
         # ADR 0005 §0.3 / Spec §1.5: N_fip tracks the RenameMap-side walk
@@ -261,6 +267,12 @@ class CommitCL(Component):
         s._probe_b_sn_rej = 0
         s._probe_b_sre_rej = 0
         s._probe_b_disagree = 0
+        # P1 (plan-set 2026-09-29): resolve_stale_drop census counter —
+        # incremented unconditionally at the Commit drop arm (reported, NOT
+        # gated).  _next_ prefix: written by up_commit (@update_once) and
+        # reset in up_commit_ff, like the _next_diag_* mirrors; it is never
+        # committed to state (census read-out only).
+        s._next_resolve_stale_drop = 0
         s._next_diag_cycle = 0
         s._next_diag_last_cmt = -1
         s._next_diag_stall = 0
@@ -366,6 +378,11 @@ class CommitCL(Component):
         # P7: computed squash-boundary POSITION (fan-out key) + the window
         # state it is derived from (refreshed from rob_resp every cycle).
         s._next_bc_rename_squash_pos = [-1] * s._cfg_max_threads
+        # P2 (plan-set 2026-09-29, ruling D3): the ROB's tail position at
+        # squash time (alloc_count - 1, the walk's own upper bound) — fanned
+        # out on the bc bus at every squash origin so IEW/FUPool/WB mark the
+        # full pre-squash in-flight population regardless of IQ residency.
+        s._next_bc_rename_squash_tail_pos = [-1] * s._cfg_max_threads
         s._next_bc_rob_alloc_count = [0] * s._cfg_max_threads
         s._next_bc_rob_max_entries = [0] * s._cfg_max_threads
         s._next_bc_last_retired = [-1] * s._cfg_max_threads
@@ -629,6 +646,7 @@ class CommitCL(Component):
             # 1. Copy state → next, clear per-cycle flags (Spec 3.1)
             # --------------------------------------------------------------
 
+
             for tid in range(s._cfg_max_threads):
                 s._next_commit_status[tid] = s._state_commit_status[tid]
                 s._next_pc[tid] = s._state_pc[tid]
@@ -748,6 +766,7 @@ class CommitCL(Component):
                 s._next_bc_rename_squash_instr_rob_idx[tid] = -1
                 s._next_bc_rename_squash_boundary_prev[tid] = False
                 s._next_bc_rename_squash_pos[tid] = -1
+                s._next_bc_rename_squash_tail_pos[tid] = -1
                 s._next_bc_rob_alloc_ptr[tid] = 0
                 s._next_bc_rob_gen[tid] = 0
                 s._next_bc_rob_alloc_count[tid] = 0
@@ -1002,6 +1021,12 @@ class CommitCL(Component):
                     s._next_bc_rename_squash_pos[tid] = _p7_boundary_pos(
                         tid, _c_bidx, _c_prev
                     )
+                    # P2 (D3): the ROB's tail position at squash time — the
+                    # walk kills (boundary_pos, tail_pos]; fan it out so
+                    # FUPool/WB mark the full pre-squash in-flight population.
+                    s._next_bc_rename_squash_tail_pos[tid] = (
+                        s._next_bc_rob_alloc_count[tid] - 1
+                    )
                     commit_new_status[tid] = CommitStatus.ROBSquashing
                     # M-C fix (plan-set 2026-09-07 §Problem M-C): NO FIP ring
                     # clear on superseding squash (replaces the old Spec
@@ -1087,6 +1112,11 @@ class CommitCL(Component):
                     s._next_bc_rename_squash_pos[tid] = _p7_boundary_pos(
                         tid, s._state_squash_after_rob_idx[tid], False
                     )
+                    # P2 (D3): ROB tail position at squash time (see trap
+                    # origin).
+                    s._next_bc_rename_squash_tail_pos[tid] = (
+                        s._next_bc_rob_alloc_count[tid] - 1
+                    )
                     commit_new_status[tid] = CommitStatus.ROBSquashing
                     # M-C fix (plan-set 2026-09-07 §Problem M-C): FIP ring
                     # carried across superseding squashes — no clear (see the
@@ -1164,38 +1194,94 @@ class CommitCL(Component):
                         # A stale or window-outside slot means the identity that
                         # reached us is not the instruction in that slot: raise
                         # rather than silently train the wrong branch.
+                        # P1 (plan-set 2026-09-29, ruling D2): on a peek miss,
+                        # CLASSIFY instead of raising unconditionally.  A
+                        # resolve whose branch position (P7 allocation-position
+                        # domain, the same plain monotone int the SRE
+                        # boundary_pos logic compares) is STRICTLY YOUNGER than
+                        # the thread's active/most-recent squash boundary
+                        # position is a legitimate wrong-path resolve: the walk
+                        # for an older boundary already killed its slot (the
+                        # walk marks is_squashed over (boundary_pos, tail]),
+                        # its BB row was truncated, so training it would
+                        # violate ADR-0048 I1 — count it and DROP (never
+                        # train, never raise).  The boundary operand is
+                        # Commit's EXISTING squash/walk state: the minimum
+                        # boundary_pos over the thread's SQUASHING SREs via
+                        # rob_sre_query (superseding squashes lower SRE
+                        # boundaries monotonically, ADR 0034 §3.2, so the min
+                        # IS the most recent walk's boundary; SREs stay
+                        # SQUASHING until drain, which covers a walk that has
+                        # already finished but not yet drained — the exact
+                        # 1–3-tick window this bug lives in).  Keep the raise
+                        # when no SQUASHING SRE covers the position (Running
+                        # with no active/recent walk): true identity bug —
+                        # ADR-0048 §6 law preserved.
+                        _stale_drop = False
                         if not _pk.found:
-                            raise AssertionError(
-                                "CommitCL ADR-0048 §5: a resolve named a ROB "
-                                f"slot that is not live (tid={_rtid} "
-                                f"rob_idx={_br.bc_resolve_rob_idx}). WriteBack "
-                                "filters wrong-path completions before an event "
-                                "exists, so this is a bug, not a race."
+                            _res_pos = _p7_boundary_pos(
+                                _rtid, _br.bc_resolve_rob_idx, False
                             )
-                        _inst = _pk.inst
-                        _br.bc_resolve_pc = _inst.robhi_pc
-                        # ONE producer converts to the frontend's 0/1 enum
-                        # (BPredUnit v2 §1.2): the ROB and the backend both
-                        # carry a raw byte count.
-                        _br.bc_resolve_inst_size = (
-                            0 if int(_inst.robhi_inst_size) == 2 else 1
-                        )
-                        _br.bc_resolve_branch_type = int(
-                            _inst.robhi_branch_type
-                        )
-                        _br.bc_resolve_is_uncond = bool(
-                            _inst.robhi_is_uncond
-                        )
-                        # `is_call` is in no record on this path; it is derived
-                        # from the branch type rather than added as a field.
-                        from .interfaces.types import BranchType as _BT
+                            _st_sh = s.rob_sre_query()
+                            _st_row = (
+                                _st_sh[_rtid] if _st_sh is not None else None
+                            )
+                            _st_bnd = None
+                            if _st_row is not None:
+                                for _st_sid in range(s._cfg_num_sres):
+                                    if _st_sid >= len(_st_row["sres"]):
+                                        continue
+                                    _st_r = _st_row["sres"][_st_sid]
+                                    if (
+                                        _st_r is not None
+                                        and _st_r["state"] == 2
+                                    ):
+                                        if (
+                                            _st_bnd is None
+                                            or _st_r["boundary_pos"] < _st_bnd
+                                        ):
+                                            _st_bnd = _st_r["boundary_pos"]
+                            if _st_bnd is not None and _res_pos > _st_bnd:
+                                _stale_drop = True
+                                # resolve_stale_drop: diagnostic census counter
+                                # (plan-set §2 P1) — reported, NOT gated.
+                                s._next_resolve_stale_drop += 1
+                            else:
+                                raise AssertionError(
+                                    "CommitCL ADR-0048 §5: a resolve named a ROB "
+                                    f"slot that is not live (tid={_rtid} "
+                                    f"rob_idx={_br.bc_resolve_rob_idx}). WriteBack "
+                                    "filters wrong-path completions before an event "
+                                    "exists, so this is a bug, not a race."
+                                )
+                        if not _stale_drop:
+                            _inst = _pk.inst
+                            # ONE producer converts to the frontend's 0/1 enum
+                            # (BPredUnit v2 §1.2): the ROB and the backend both
+                            # carry a raw byte count.
+                            _br.bc_resolve_pc = _inst.robhi_pc
+                            _br.bc_resolve_inst_size = (
+                                0 if int(_inst.robhi_inst_size) == 2 else 1
+                            )
+                            _br.bc_resolve_branch_type = int(
+                                _inst.robhi_branch_type
+                            )
+                            _br.bc_resolve_is_uncond = bool(
+                                _inst.robhi_is_uncond
+                            )
+                            # `is_call` is in no record on this path; it is derived
+                            # from the branch type rather than added as a field.
+                            from .interfaces.types import BranchType as _BT
 
-                        _br.bc_resolve_is_call = _br.bc_resolve_branch_type in (
-                            int(_BT.CallDirect),
-                            int(_BT.CallIndirect),
-                        )
-                        _br.bc_resolve_bb_idx = _inst.robhi_bb_idx
-                        s._next_bc_resolve[_rtid] = _br
+                            _br.bc_resolve_is_call = (
+                                _br.bc_resolve_branch_type
+                                in (
+                                    int(_BT.CallDirect),
+                                    int(_BT.CallIndirect),
+                                )
+                            )
+                            _br.bc_resolve_bb_idx = _inst.robhi_bb_idx
+                            s._next_bc_resolve[_rtid] = _br
                 if os.environ.get("BGE_DEBUG"):
                     for tid in range(s._cfg_max_threads):
                         if iew.ic_squash[tid]:
@@ -1343,6 +1429,12 @@ class CommitCL(Component):
                                     iew.ic_squash_rob_idx[tid],
                                     bool(iew.ic_include_squash_inst[tid]),
                                 )
+                            )
+                            # P2 (D3): ROB tail position at squash time (see
+                            # trap origin).  The branch-mispredict overwrite
+                            # below moves only the boundary, not the tail.
+                            s._next_bc_rename_squash_tail_pos[tid] = (
+                                s._next_bc_rob_alloc_count[tid] - 1
                             )
                             commit_squash_triggered[tid] = True
                             commit_new_status[tid] = CommitStatus.ROBSquashing
@@ -3466,6 +3558,8 @@ class CommitCL(Component):
                 s._next_diag_cycle = 0
                 s._next_diag_last_cmt = -1
                 s._next_diag_stall = 0
+                # P1 census counter: reset to the construct init (R17).
+                s._next_resolve_stale_drop = 0
                 s._next_interrupt = _make_fault_info_list()
                 s._next_selected_thread = 0
                 s._next_rr_ptr = 0
@@ -3498,6 +3592,9 @@ class CommitCL(Component):
                     [False] * s._cfg_max_threads
                 )
                 s._next_bc_rename_squash_pos = [-1] * s._cfg_max_threads
+                # P2 (plan-set 2026-09-29, ruling D3): reset the squash-tail
+                # position export (see construct comment).
+                s._next_bc_rename_squash_tail_pos = [-1] * s._cfg_max_threads
                 s._next_bc_rob_alloc_ptr = [0] * s._cfg_max_threads
                 s._next_bc_rob_alloc_count = [0] * s._cfg_max_threads
                 s._next_bc_rob_max_entries = [0] * s._cfg_max_threads

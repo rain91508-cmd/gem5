@@ -326,6 +326,7 @@ class O3ControlCL(Component):
                 bus.bc_rename_squash_instr_rob_idx = [-1] * nt
                 bus.bc_rename_squash_boundary_prev = [False] * nt
                 bus.bc_rename_squash_pos = [-1] * nt
+                bus.bc_rename_squash_tail_pos = [-1] * nt
                 bus.bc_rob_alloc_ptr = [0] * nt
                 bus.bc_rob_gen = [0] * nt
                 bus.bc_rename_rob_squashing = [False] * nt
@@ -440,6 +441,11 @@ class O3ControlCL(Component):
                 )
                 bus.bc_rename_squash_pos[tid] = (
                     s.commit._next_bc_rename_squash_pos[tid]
+                )
+                # P2 (D3): the ROB tail position at squash time rides the
+                # same bus (consumed by IEW's ic_squash fan-out).
+                bus.bc_rename_squash_tail_pos[tid] = (
+                    s.commit._next_bc_rename_squash_tail_pos[tid]
                 )
                 bus.bc_rob_alloc_ptr[tid] = s.commit._next_bc_rob_alloc_ptr[
                     tid

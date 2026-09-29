@@ -309,6 +309,10 @@ class IEWCL(Component):
         s.ic_squash_lsq //= s.lsq.ic_squash
         s.ic_squash_wb //= s.write_back.ic_squash
         s.ic_squash_fu_pool //= s.fu_pool.ic_squash
+        # P2 (b): walk-active level into WriteBack — holds its squash window
+        # until the thread leaves ROBSquashing (see up_control forward).
+        s.ic_rob_squash_hold_wb = CallerIfcCL(Type=None)
+        s.ic_rob_squash_hold_wb //= s.write_back.ic_rob_squash_hold
         s.ic_squash_ro_int //= s.ro_int.ic_squash
         s.ic_squash_ro_float //= s.ro_float.ic_squash
         s.ic_squash_ro_branch //= s.ro_branch.ic_squash
@@ -676,6 +680,17 @@ class IEWCL(Component):
         # the seqnum (same gate: bc_iew_squash[tid]).  The fan-out passes it
         # to every downstream method; seqnum stays as the fixture/legacy path.
         s.pending_ic_squash_pos = [0] * s.cfg_max_threads
+        # P2 (plan-set 2026-09-29, ruling D3): the ROB's tail position at
+        # squash time, latched from the bc bus with the boundary — the
+        # fan-out's COMPLETE pre-squash upper bound (the walk kills
+        # (boundary_pos, tail_pos] regardless of IQ residency).  Replaces
+        # the IQ-residency-derived max snapshot for the WB/FUPool legs.
+        s.pending_ic_squash_tail_pos = [-1] * s.cfg_max_threads
+        # P2 (b): the per-thread "walk active" level (bc_iew_rob_squashing),
+        # latched every bus delivery and forwarded to WriteBack so its
+        # squash window is HELD until the thread leaves ROBSquashing
+        # (no auto-clear on in-flight drain).
+        s.pending_rob_squash_hold = [False] * s.cfg_max_threads
 
         # --- Exported CalleeIfcCL ports (inputs from external blocks) ---
         # rename_to_iew: pass-through to dispatch.rename_to_iew.
@@ -721,6 +736,19 @@ class IEWCL(Component):
                         if tid < len(bus.bc_rename_squash_pos)
                         else -1
                     )
+                    # P2 (D3): the ROB tail position rides the same gate.
+                    s.pending_ic_squash_tail_pos[tid] = (
+                        bus.bc_rename_squash_tail_pos[tid]
+                        if tid < len(bus.bc_rename_squash_tail_pos)
+                        else -1
+                    )
+                # P2 (b): the walk-active level is latched on EVERY bus
+                # delivery (it is a multi-cycle level, not a pulse).
+                s.pending_rob_squash_hold[tid] = (
+                    bus.bc_iew_rob_squashing[tid]
+                    if tid < len(bus.bc_iew_rob_squashing)
+                    else False
+                )
                 if tid < len(bus.stalls_drain) and bus.stalls_drain[tid]:
                     s.pending_stalls_drain[tid] = True
 
@@ -839,6 +867,10 @@ class IEWCL(Component):
         @update_once
         def up_control():
             for tid in range(s.cfg_max_threads):
+                # P2 (b): forward the walk-active level to WriteBack EVERY
+                # cycle so its squash window is held until the thread leaves
+                # ROBSquashing (releases when the level drops).
+                s.ic_rob_squash_hold_wb(tid, s.pending_rob_squash_hold[tid])
                 seqnum = s.pending_ic_squash_seqnum[tid]
                 if seqnum > 0:
                     # P7: the boundary's alloc position (latched with the
@@ -862,56 +894,19 @@ class IEWCL(Component):
                     # P7: the SEQNUM max scan was REMOVED by directive (its
                     # consumers raise without positions); the arg stays 0
                     # as inert diagnostic plumbing.
+                    # P2 (plan-set 2026-09-29, ruling D3): the pre-squash
+                    # upper bound is the ROB's TAIL POSITION AT SQUASH TIME
+                    # (the walk's own upper bound — the walk kills everything
+                    # in (boundary_pos, tail_pos]), fanned out from Commit on
+                    # the bc bus.  This REPLACES the IQ-residency-derived
+                    # max-snapshot scan: an ISSUED instruction is no longer
+                    # IQ-resident, so the old snapshot excluded exactly the
+                    # issued-not-completed wrong-path population (the
+                    # stale-resolve bug at the squash-publication boundary).
+                    # Recovery-path bundles (allocated after the redirect)
+                    # have positions > tail_pos and survive, by construction.
                     max_sn = 0
-                    # P7: position-domain max scan — the youngest
-                    # PRE-squash position still resident in the IQs
-                    # (entry alloc positions are install-time payload).
-                    max_sn_pos = -1
-                    for _i in range(s.cfg_iq_size_int):
-                        _e = s.iq.int_iq.state_entries[_i]
-                        if (
-                            _e["valid"]
-                            and _e["tid"] == tid
-                            and _e.get("alloc_no", -1) > pos
-                            and _e.get("alloc_no", -1) > max_sn_pos
-                        ):
-                            max_sn_pos = _e["alloc_no"]
-                    for _i in range(s.cfg_iq_size_float):
-                        _e = s.iq.float_iq.state_entries[_i]
-                        if (
-                            _e["valid"]
-                            and _e["tid"] == tid
-                            and _e.get("alloc_no", -1) > pos
-                            and _e.get("alloc_no", -1) > max_sn_pos
-                        ):
-                            max_sn_pos = _e["alloc_no"]
-                    for _i in range(s.cfg_iq_size_branch):
-                        _e = s.iq.branch_iq.state_entries[_i]
-                        if (
-                            _e["valid"]
-                            and _e["tid"] == tid
-                            and _e.get("alloc_no", -1) > pos
-                            and _e.get("alloc_no", -1) > max_sn_pos
-                        ):
-                            max_sn_pos = _e["alloc_no"]
-                    for _i in range(s.cfg_iq_size_vector):
-                        _e = s.iq.vector_iq.state_entries[_i]
-                        if (
-                            _e["valid"]
-                            and _e["tid"] == tid
-                            and _e.get("alloc_no", -1) > pos
-                            and _e.get("alloc_no", -1) > max_sn_pos
-                        ):
-                            max_sn_pos = _e["alloc_no"]
-                    for _i in range(s.cfg_iq_size_mem):
-                        _e = s.iq.mem_iq.state_entries[_i]
-                        if (
-                            _e["valid"]
-                            and _e["tid"] == tid
-                            and _e.get("alloc_no", -1) > pos
-                            and _e.get("alloc_no", -1) > max_sn_pos
-                        ):
-                            max_sn_pos = _e["alloc_no"]
+                    max_sn_pos = s.pending_ic_squash_tail_pos[tid]
                     s.ic_squash_wb(tid, seqnum, max_sn, pos, max_sn_pos)
                     # ADR 0033 §12 Q16: FUPool force-early-complete on squash.
                     # FUPool iterates in-flight bundles matching (tid, seqnum)
@@ -930,6 +925,7 @@ class IEWCL(Component):
                     s.ic_squash_ro_mem(tid, seqnum, pos)
                     s.pending_ic_squash_seqnum[tid] = 0
                     s.pending_ic_squash_pos[tid] = 0
+                    s.pending_ic_squash_tail_pos[tid] = -1
 
         s.up_control = up_control
         s.add_constraints(
@@ -938,6 +934,7 @@ class IEWCL(Component):
             M(s.backward_ctrl_in) < U(up_control),
             M(s.backward_ctrl_in.rdy) < U(up_control),
             M(s.write_back.ic_squash) < U(up_control),
+            M(s.write_back.ic_rob_squash_hold) < U(up_control),
             M(s.write_back.ic_squash.rdy) < U(up_control),
             # ADR 0033 §12 Q16: fu_pool.ic_squash called by up_control.
             M(s.fu_pool.ic_squash) < U(up_control),
@@ -1255,6 +1252,9 @@ class IEWCL(Component):
         def up_iew():
             if s.reset:
                 s.pending_ic_squash_seqnum = [0] * s.cfg_max_threads
+                # R17: the P2 latches reset to their construct inits.
+                s.pending_ic_squash_tail_pos = [-1] * s.cfg_max_threads
+                s.pending_rob_squash_hold = [False] * s.cfg_max_threads
                 s.pending_mispredict = None
                 s.pending_mem_violation = None  # IEW Spec §2.5
                 s.pending_iq_bc = None  # W4 backward bus

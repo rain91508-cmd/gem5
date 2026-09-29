@@ -133,6 +133,7 @@ During squash recovery Rename walks the ROB and pushes squashed instructions' ne
 | `bc_rename_squash[MaxThreads]` | MaxThreads | Squash signal |
 | `bc_rename_commit_seqnum[MaxThreads]` | SeqNumWidth | Last committed seqNum (valid when `bc_rename_squash` is deasserted) |
 | `bc_rename_squash_seqnum[MaxThreads]` | SeqNumWidth | Squash boundary seqNum (valid when `bc_rename_squash` is asserted) |
+| `bc_rename_squash_tail_pos[MaxThreads]` | PositionWidth | Alloc position of the ROB tail **at squash time** (`alloc_count - 1`), driven at every squash origin (trap / `squashAfter` / IEW corrective). The walk kills `(boundary_pos, tail_pos]`; IEW forwards this as the pre-squash upper bound of the `ic_squash` fan-out so FUPool/WB mark the full pre-squash in-flight population regardless of IQ residency (ADR-0048 Amendment 2026-09-29). `-1` = no bound. |
 | `bc_rename_rob_squashing[MaxThreads]` | MaxThreads | ROB is actively squashing |
 | `bc_free_rob_entries[MaxThreads]` | log2(ROBSize+1) | Available ROB entries |
 | `bc_rob_empty[MaxThreads]` | MaxThreads | Single-cycle pulse: four-way conjunction (§3.9) |
@@ -417,6 +418,37 @@ In addition to calling `squashAll(tid)`, `trapSquash` processing clears the foll
 (Matches C++ `squashFromTrap` at `commit.cc:544-549`.)
 
 > **Squash boundary to IQ — lazy squash (ADR 0002):** For every squash source above (trap, `squashAfter`, IEW mispredict / memory violation), Commit drives `bc_squash_boundary[tid]` with the per-thread squash boundary seqNum (the same value driven on `rob_squash_seqnum` for IEW squashes; `lastCommitedSeqNum[tid]` / `rob_head_seqnum - 1` for trap / `squashAll`). This is a control signal: the IQ stores `squash_boundary[tid]` and uses it for issue-time squash detection — it does NOT walk `instList` on squash. Squashed instructions are bypassed at issue and still complete through WriteBack with a `squashed` flag (see ADR 0002 §"IQ internal architecture"). This replaces any "Commit walks IQ instList" or "IQ squash walk" behavior — Commit walks the ROB only.
+
+### 3.7.1 Resolve Assembly and the Stale-Drop Classification (ADR-0048 §5)
+
+On a branch resolve delivered by IEW, Commit joins the ROB through the O(1)
+`rob_peek(tid, rob_idx)` (an indexed lookup + self-check, not a window scan).
+The drop/raise classification is:
+
+1. **Owning-squash drop (ADR-0048 §5, original).** Drop the resolve only when
+   the accompanying squash names a different (`rob_idx`-mismatched, older)
+   instruction, or the thread is `TrapPending`. A mispredicting branch's own
+   corrective must let its resolve through (that is the training path).
+2. **Stale-wrong-path drop (2026-09-29 amendment).** On a `rob_peek` miss,
+   compute the resolve's branch position (unoffset allocation position, the SRE
+   `boundary_pos` domain) and the thread's active/most-recent squash boundary —
+   the minimum `boundary_pos` over the thread's SQUASHING SREs via
+   `rob_sre_query` (superseding squashes lower SRE boundaries monotonically,
+   ADR 0034 §3.2; an SRE stays SQUASHING until its epoch drains, which covers a
+   walk that has finished but not drained). If the resolve's position is
+   **strictly younger** than that boundary, it is a legitimate wrong-path
+   resolve — its BB row was truncated by the walk, so training it would violate
+   ADR-0048's I1 invariant: **count it** (`_next_resolve_stale_drop`, reported
+   not gated) and **drop it** (do not train, do not raise).
+3. **Identity-bug raise (ADR-0048 §6, preserved).** If no SQUASHING SRE covers
+   the position (thread `Running`, no active/recent walk), a dead slot has no
+   legitimate explanation: raise, naming the stage, tid, `rob_idx` and the
+   offending slot state.
+
+Both drop arms are last-line defences: the producer-side fix (ADR-0048
+Amendment 2026-09-29: ROB-tail-at-squash bound + WriteBack window hold) removes
+the stale population at the source, so these arms observe no events on the
+current test corpus.
 
 ### 3.8 `squashAfter` Two-Phase Handling
 

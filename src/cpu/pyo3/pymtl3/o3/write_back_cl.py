@@ -167,6 +167,16 @@ class WriteBackCL(Component):
         # seqnum-path fixture).
         s.state_squash_pos = [None] * s.cfg_max_threads
         s.state_squash_max_pos = [None] * s.cfg_max_threads
+        # P2 (plan-set 2026-09-29, ruling D3, arm b): the per-thread
+        # "ROB squash walk active" level, fed by IEW every cycle from
+        # bc_iew_rob_squashing.  While True, the squash window (state +
+        # pending) is HELD — no auto-clear on in-flight drain — so a
+        # pre-squash completion that escapes FUPool's marking is still
+        # filtered here until the thread leaves ROBSquashing.  The window
+        # is safe to hold: positions are monotone, so a post-squash
+        # completion (alloc > tail_pos) never falls inside (pos, max_pos].
+        s.state_rob_squash_hold = [False] * s.cfg_max_threads
+        s.pending_rob_squash_hold_flag = [False] * s.cfg_max_threads
 
         # -------------------------------------------------------------------
         # Pending — Layer 1 CalleeIfcCL → @update_ff
@@ -317,6 +327,26 @@ class WriteBackCL(Component):
             return method
 
         s.ic_squash = CalleeIfcCL(method=_ic_squash_method(), rdy=lambda: True)
+
+        # -------------------------------------------------------------------
+        # P2 (b): walk-active level input (IEW forwards bc_iew_rob_squashing
+        # here every cycle).  Buffered into pending; up_clear commits it to
+        # state_rob_squash_hold and gates the squash-window auto-clear on it.
+        #
+        # R20 WAIVED by the same rule as IEW's violation_signal
+        # (iew_cl.py "single-slot last-wins pulse"): this is a per-thread
+        # LEVEL, rewritten by IEW on every call and consumed unconditionally
+        # (committed to state_rob_squash_hold) every cycle, so a same-cycle
+        # overwrite is not possible and rdy() is legitimately always ready.
+        # -------------------------------------------------------------------
+        def _ic_rob_squash_hold_method(tid, active):
+            s.pending_rob_squash_hold_flag[tid] = active
+
+        # cl_check: allow=R20
+        s.ic_rob_squash_hold = CalleeIfcCL(
+            method=_ic_rob_squash_hold_method,
+            rdy=lambda: True,
+        )
 
         # -------------------------------------------------------------------
         # Layer 1: ic_drain CalleeIfcCL (Spec §1.6, §3.1)
@@ -1091,6 +1121,9 @@ class WriteBackCL(Component):
                 s.state_squash_max_seqnum = [0] * s.cfg_max_threads
                 s.state_squash_pos = [None] * s.cfg_max_threads
                 s.state_squash_max_pos = [None] * s.cfg_max_threads
+                # P2 (b): reset the walk-active hold level.
+                s.state_rob_squash_hold = [False] * s.cfg_max_threads
+                s.pending_rob_squash_hold_flag = [False] * s.cfg_max_threads
                 # R17: reset value matches construct init ([None]*cfg_max_width).
                 # .clear() empties the list so len() tracks the actual item
                 # count at runtime (matches the construct .clear() pattern).
@@ -1109,6 +1142,14 @@ class WriteBackCL(Component):
                 s.state_completion_buf = (
                     s.next_completion_buf
                 )  # commit next_ -> state_
+                # ---- 0. P2 (b): commit the walk-active level ----
+                # Committed FIRST so step 5's auto-clear gate sees the level
+                # latched from LAST cycle's bus delivery (the pending flag is
+                # stable across the ff phase).
+                for tid in range(s.cfg_max_threads):
+                    s.state_rob_squash_hold[tid] = (
+                        s.pending_rob_squash_hold_flag[tid]
+                    )
                 # ---- 1. Apply pending inserts → state_completion_buf ----
                 # R_FV02: use cfg_max_width bound (compile-time constant), not len()
                 #
@@ -1143,6 +1184,21 @@ class WriteBackCL(Component):
                                 "its position twin — the seqnum fallback "
                                 "was removed by directive"
                             )
+                        # P2 (c): while the thread's walk is active the HELD
+                        # state window spans the insert-mark too — a
+                        # pre-squash bundle completing during the walk is
+                        # marked here even after the 1-cycle pending window
+                        # has passed.  The upper bound makes this safe:
+                        # post-squash bundles have alloc > tail_pos
+                        # (positions are monotone).
+                        if (
+                            s.state_rob_squash_hold[_btid]
+                            and s.state_squash_pos[_btid] is not None
+                            and s.state_squash_pos[_btid]
+                            < getattr(bundle, "alloc_no", -1)
+                            <= s.state_squash_max_pos[_btid]
+                        ):
+                            bundle.squashed = True
                     else:
                         # P7: position-domain insert mark.
                         if getattr(bundle, "alloc_no", -1) > (
@@ -1210,8 +1266,16 @@ class WriteBackCL(Component):
                         s.pending_squash_max_pos[tid] = None
 
                 # ---- 5. Auto-clear squash boundary when drained ----
+                # P2 (b): NOT while the thread's squash walk is active — the
+                # window is HELD until the thread leaves ROBSquashing (no
+                # auto-clear on in-flight drain).  Safe: positions are
+                # monotone, so a post-squash completion (alloc > max_pos,
+                # the ROB tail at squash time) never falls inside the window.
                 for tid in range(s.cfg_max_threads):
-                    if s.state_in_flight_count[tid] == 0:
+                    if (
+                        s.state_in_flight_count[tid] == 0
+                        and not s.state_rob_squash_hold[tid]
+                    ):
                         has_pending = False
                         for slot in range(s.cfg_max_width):
                             buf = s.state_completion_buf[slot]
