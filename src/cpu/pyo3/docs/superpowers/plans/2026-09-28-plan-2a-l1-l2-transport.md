@@ -399,6 +399,61 @@ either add the front registers or re-grill that clause.
   retry leg is exercised.
 
 
+#### T2 — the mechanism: BAC consumes the finalized record (authorized 2026-09-29)
+
+**This is where cycles legitimately move**, with `cfg_l2_enable` on. Ruling A says
+so explicitly; the L2-off path stays the byte-identical control.
+
+1. **Consume leg, new P-level in BAC's tick, BEFORE generation.** Read
+   `bpu.finalized_record(tid)` — the **committed** `_state_finalized` view, not
+   `_next_finalized`. The documented composition edge `U(bac.up_tick) <
+   U(bpu.up_process)` means a record produced by the BPU this cycle is *not*
+   readable by BAC this cycle; reading the committed view is therefore a
+   one-cycle consume, which is exactly what `predict_latency >= 1` means. If a
+   record is present: `ftq_insert` it **verbatim** (§1.8's finalized-record law —
+   no re-derivation, no field edits), advance `bacPC ← end_pc | pred_target` by
+   the same terminal/no-terminal rule the one-cycle path uses today, then run the
+   post-insert FTQFull latch.
+2. **Generation becomes provisional-only when armed.** `start_pc` still comes
+   from `lookaheadPC`; the response's `terminal_idx/end_pc/pred_target` advance
+   `lookaheadPC` and **nothing else** — no `ftq_insert`, no `bacPC`, no status.
+   `§4.6`'s table is the authority for which leg owns what. The 2A.3 parity
+   assert is **disarmed under `cfg_l2_enable`** (it is a one-cycle invariant) and
+   replaced there by a weaker, real one: `lookaheadPC` is never behind `bacPC` in
+   program order, and the two may differ by at most the windows in flight.
+3. **`ready` becomes a port.** BAC gates generation on `bpu.ready(tid)`; the BPU
+   exports the predicate T1 currently hides inside the callee's refusal (skid
+   occupied). Keep the callee's refusal as the last line of defense — a `ready`
+   that lies must still not overwrite an outstanding record.
+4. **Squash / resteer discard is T2, not T3.** `ftq_squash` already flushes the
+   FTQ, so a record that finalizes after the squash would re-insert a dead path.
+   Therefore a squash or resteer **voids the outstanding in-flight window and the
+   latched finalized record** (§3.9's kill set, restricted to its squash/resteer
+   trigger). What stays in T3 is the *other* trigger — the L2-vs-provisional
+   triple compare that issues a retry.
+5. **The reject protocol retires only when armed.** §3.1/§4.5's side-effect-free
+   `hist_full` reject remains normative for the one-cycle configuration; under
+   the transport, pools-short and FTQ-full both stall *finalize* and transitively
+   deassert `ready` (§3.9, §4.6). The `predict_refused` pulse keeps its meaning
+   ("this cycle's predict was refused") and gains the bound as one of its causes.
+
+**Acceptance (T2).** Not cycle-exactness with L2 on. It is: (a) L2-off control —
+`bge`/`bne`/`bgeu` pass and `bge`+`add` retire logs stay 0-line-diff vs canonical;
+(b) L2-on **correctness** — at least `rv64ui-p-add`/`-bge`/`-bne` and
+`rv64mi-p-csr` reach `exit=1` on an L2-enabled build, even at a moved cycle count;
+(c) censuses — `accept_count == finalize_count == alloc_total`,
+`provisional_alloc == 0`, `in_flight_max <= bound`; (d) BACV2/BPredUnitV2/FTQ/
+Fetch/Decode/FrontEnd green at their new baselines; (e) a
+`PYMTL3_SCHED_PERM_SEED` sweep of one L2-on ELF reproducing itself.
+
+**How to get an L2-on build without touching params defaults:** every knob is a
+constructor kwarg (`cfg_l2_enable`, `cfg_predict_latency`) and `BACV2` already
+passes them through to the BPU it owns — so a diag/test driver can construct
+`BACV2(cfg_l2_enable=True, cfg_predict_latency=1)`; a composed-core run needs the
+same pass-through from `o3_control`/frontend, which is part of this package.
+
+
+
 ### 2A.6 — Write law, ports, `ready`/Busy, the bound and the skid
 - **Files:** BPU (`ready`, Busy/FinalizeStall/Retrying states per §6.1; FTQ-full
   check moves from BAC's post-insert leg to a **finalize stall**; `hist_full`
