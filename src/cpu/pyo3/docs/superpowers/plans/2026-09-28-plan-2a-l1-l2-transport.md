@@ -399,7 +399,37 @@ either add the front registers or re-grill that clause.
   retry leg is exercised.
 
 
-#### T2 — the mechanism: BAC consumes the finalized record (authorized 2026-09-29)
+#### T2 — the mechanism: BAC consumes the finalized record (authorized 2026-09-29) — **T2a DONE `577e4e7145`; T2b open**
+
+- **T2a landed** items 1, 2, 3 and 4 of the mechanism below: the consume leg at
+  P1.5 (after P0/P1, before generation), generation provisional-only under the
+  flag, the parity assert replaced under the flag, and `_void_transport(tid)` on
+  squash/resteer/clearStates/deactivate. `void_inflight` is a BPU callee the
+  BPU applies in `up_process` **ahead of** `_do_finalize`, so a killed window
+  emits nothing; the already-latched record is handled by the same
+  taken-delivery bookkeeping the consume leg uses, so there is no second
+  clearing mechanism to keep in sync.
+- **T2b remains:** `ready` as a port (today the bound is a refusal inside the
+  callee), the `o3_control`/frontend cfg pass-through, and the first **composed
+  L2-on run** — i.e. criterion (b) below, which T2a could not reach because the
+  core cannot yet be built with the flag on.
+- **T2a's acceptance, as measured.** L2-off is untouched: BACV2 110 (19 new pins),
+  BPredUnitV2 305+1xf, FTQ 168, Fetch 208, Decode 115, FrontEnd 16; gate passes at
+  perm seeds 1-2 and under `PYMTL3_DETERMINISTIC_SCHED=1`; `bge` 2727 / `add` 2454
+  with **0-line retire-log diffs** against the pre-T1 tree.
+- **A correction about the instrument, mine.** I first reported a 3-of-4 unpinned
+  `bgeu` failure as a T2a regression and said the differential was decisive. It
+  wasn't. Canonical at HEAD hits the same
+  `CommitCL ADR-0048 §5: a resolve named a ROB slot that is not live` assert in
+  **2 of 5** unpinned runs, and both trees pass every *specified* schedule
+  (perm 1-4; det=1 × hashseed 1-3). An unpinned run draws a random schedule, so
+  pass/fail counts at n≈4 measure the draw, not the change — the same sampling
+  mistake this plan already records twice. Filed as its own work item (task #32),
+  with the rates above, and probably the same scheduling issue the parallel
+  `rv64ua-p-lrsc` investigation is on. **Rule, restated with teeth: a gate result
+  is only evidence at a pinned seed, and a differential needs both trees run at
+  that seed.**
+
 
 **This is where cycles legitimately move**, with `cfg_l2_enable` on. Ruling A says
 so explicitly; the L2-off path stays the byte-identical control.
