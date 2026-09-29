@@ -93,8 +93,11 @@ from .interfaces.bpu_ipred_ifc import (
     IPredSquashToReq,
 )
 from .interfaces.bpu_predict_ifc_v2 import (
+    NO_BB_IDX,
     BPUPredictFTReq,
     BPUPredictFTResp,
+    BPUFinalizedRecord,
+    BPUProvisionalResp,
 )
 from .interfaces.bpu_ras_ifc import (
     RASCommitReq,
@@ -130,6 +133,13 @@ SUPPORTED_CPRED_TYPES = ("gshare", "bimodal")
 
 #: §2.4: the row's sentinel for "no allocation since" (RAS/iPred `-1`).
 NO_CKPT = -1
+
+#: 2A.4' T1 (§1.8/§3.9, ruling A): the two stages that may spend the entry
+#: allocation pair.  With `cfg_l2_enable` ONLY `_STAGE_FINALIZE may`; any other
+#: caller raises `_pending_provisional_alloc` (see `_alloc_pair`).  With L2 off
+#: the census is inert and the accept stage spends the pair, as today.
+_STAGE_ACCEPT = "accept"
+_STAGE_FINALIZE = "finalize"
 
 #: Ruling 6 of plan-set 2026-09-24 §"RESOLVED (2026-09-25 grill) — P2 lrsc
 #: row-strand": the CYCLE BUDGET of the forward-progress detector.  The detector
@@ -625,6 +635,13 @@ class BPredUnitV2CL(Component):
         s._pending_accept = [0] * cfg_num_threads
         s._pending_finalize = [0] * cfg_num_threads
         s._pending_provisional_alloc = [0] * cfg_num_threads
+        # --- 2A.4' T1: the one-deep per-tid finalize skid ----------------
+        # §3.9's EMIT line lands here and stays here until T2 gives BAC the
+        # consume leg: `l2` OFF never writes it (the finalize block is gated on
+        # `cfg_l2_enable`), so the control path sees no new register at all.
+        # R17: mirrored exactly in `up_commit`'s reset arm.
+        s._state_finalized = [None] * cfg_num_threads
+        s._next_finalized = [None] * cfg_num_threads
         s._state_stall_cycles = [0] * cfg_num_threads
         s._next_stall_cycles = [0] * cfg_num_threads
         # The detector needs two facts this block does not own: the ROB is
@@ -1116,8 +1133,125 @@ class BPredUnitV2CL(Component):
             `is_full`/`chkpt_alloc.rdy` both account for pending allocs, which
             is what the `U(<SM>.up_process) < U(bac.up_tick)` composition edge
             buys (§4.6).
+
+            2A.4' T1: this check STAYS at accept even when the transport is
+            armed.  It is a READ of the SM's pending view, and between accept
+            and finalize nothing else can spend the per-cycle budget
+            (`maxFTPerCycle = 1`, S18), so answering it at accept is exactly
+            what tells the finalize stage that its one allocation will fit.
             """
             return (not s.hist_is_full()) and s.cpred_chkpt_alloc.rdy()
+
+        def _inflight_at_bound(tid):
+            """2A.4' T1 §8: is the in-flight bound reached for this tid?
+
+            ADR-0049 §8: `in_flight <= predict_latency x maxFTPerCycle`, and
+            with `maxFTPerCycle = 1` (S18) "latency, bound and skid depth are
+            ONE configuration".  T1's accept-side in-flight storage is the
+            single `_pending_inflight[tid]` slot that 2A.2 part A landed — one
+            record per tid, which is AT the bound for the smallest legal
+            latency (§7.1 rejects `cfg_predict_latency < 1` when L2 is on, so
+            `_cfg_inflight_bound >= 1`) and can never hold more.  An occupied
+            slot therefore refuses: the bound is never exceeded AND the
+            outstanding record is never overwritten.
+
+            This is the future `ready` (§1.8/§6.1) and T1 deliberately does
+            NOT add a ready port: the refusal is the callee's own return, and
+            the widen-to-the-full-bound leg belongs to the stage that gives
+            the record somewhere to go (T2's consume, 2A.6's stall).
+            """
+            return s._pending_inflight[tid] is not None
+
+        def _alloc_pair(tid, tag_image, stage):
+            """§3.1 entry: the ONE site that spends `hist_alloc`+`chkpt_alloc`.
+
+            2A.4' T1 (ruling A).  With `cfg_l2_enable` the pair belongs to the
+            FINALIZE stage and to nothing else — an allocation spent anywhere
+            else is the `_pending_provisional_alloc` census, which `up_process`
+            pays into `_state_provisional_alloc` and
+            `assert_should_never_fire` fails on.  With the transport dark
+            (`cfg_l2_enable=False`, every composed run today) the census is
+            inert by construction, because the one-cycle configuration has no
+            finalize stage to move the pair to: `stage` is `_STAGE_ACCEPT`
+            there and the guard never looks at it.
+
+            `tag_image` is the H0 the checkpoint is allocated WITH.  Under the
+            transport it is the ACCEPT-time capture carried in the in-flight
+            record (§3.9 "allocate ... FROM `w.tag_image`"; S3: the image is
+            snapshotted at stage 1 precisely so finalize can spend it without
+            re-reading the live register).
+            """
+            if s._cfg_l2_enable and stage != _STAGE_FINALIZE:
+                s._pending_provisional_alloc[tid] = (
+                    s._pending_provisional_alloc[tid] + 1
+                )
+            row_idx = s.hist_alloc(tid, _make_row(tid))
+            ckpt_idx = s.cpred_chkpt_alloc(_make_ckpt_req(tag_image))
+            return row_idx, ckpt_idx
+
+        # cl_check: const_func
+        def _end_pc_of(req, terminal_idx):
+            """§1.8: the FT's exclusive end PC, the second element of the
+            provisional triple.
+
+            BAC's rule (BAC v2 §3.3) restated here because the triple is
+            formed at stage 1 and finalize may not re-derive it: a taken
+            terminal ends the FT at its OWN end, any other FT ends at the
+            window edge.
+            """
+            if terminal_idx >= 0:
+                rec = req.records[terminal_idx]
+                return (
+                    req.window_base
+                    + MIN_INST_SIZE * rec.offset
+                    + _size_bytes(rec.inst_size)
+                )
+            return req.window_base + FT_SIZE
+
+        # cl_check: const_func
+        def _slot_sizes_of(req, count):
+            """§1.1 `slot_size`: 2 bits x 16, field i = 0 (2B) / 1 (4B).
+
+            The BPU's own copy of BAC's `_slot_sizes` (BAC v2 A-1: copied
+            verbatim, no derivation, absolute slot indexing) — needed because
+            the finalized record is `FTQInsertReq`-shaped and BAC inserts it
+            unchanged.
+            """
+            out = 0
+            for j in range(s._cfg_ft_max_branches):
+                if j < count and req.records[j].inst_size:
+                    out = out | (1 << (2 * req.records[j].offset))
+            return out
+
+        def _make_provisional_resp(
+            req, valid, accepted, terminal_idx, end_pc, pred_target
+        ):
+            """§1.8: the stage-1 answer.  NO `bb_idx` (the dataclass default is
+            the `NO_BB_IDX` sentinel), no slot fields, and `hist_full` never
+            set on this leg.
+            """
+            return BPUProvisionalResp(
+                valid=valid,
+                accepted=accepted,
+                hist_full=False,
+                in_flight_id=req.tid,
+                window_base=req.window_base,
+                terminal_idx=terminal_idx,
+                end_pc=end_pc,
+                pred_target=pred_target,
+            )
+
+        def _make_predict_resp(
+            valid, hist_full, bb_idx, taken_mask, terminal_idx, pred_target
+        ):
+            return BPUPredictFTResp(
+                valid=valid,
+                hist_full=hist_full,
+                bb_idx=bb_idx,
+                taken_mask=taken_mask,
+                terminal_idx=terminal_idx,
+                pred_target=pred_target,
+            )
 
         def _predict_ft(req):
             """§3.1 `predict_ft` — one call per FT, INCLUDING `count == 0`.
@@ -1125,6 +1259,15 @@ class BPredUnitV2CL(Component):
             Returns the response SYNCHRONOUSLY; the register effects
             (`cur_bb_idx`, ANB) are applied by `up_process` this same tick
             (§4.1 "state applied at this pass's update").
+
+            2A.4' T1 (ruling A) splits this method into the two stages ONLY
+            when `cfg_l2_enable`.  With the transport DARK the body below is
+            the one-cycle path, byte-for-byte unchanged: it still allocates at
+            the entry and returns `bb_idx` synchronously.  With it ARMED this
+            method is the ACCEPT leg: every derivation stage 1 owns stays here
+            and it allocates NOTHING — it answers with `BPUProvisionalResp`
+            (no `bb_idx`, no slot fields, `hist_full` never set) and hands the
+            window to `_do_finalize` through `_pending_inflight[tid]`.
             """
             # **The ANB / `cur_bb_idx` registers are read through their LIVE
             # shadows, not their `_state_*` copies.**  Composition puts BAC's
@@ -1138,15 +1281,38 @@ class BPredUnitV2CL(Component):
             # committed above".  Reading `_state_*` instead would lag one
             # further cycle and let a second BB allocate on a stale ANB.
             tid = req.tid
+            l2 = s._cfg_l2_enable
             row_idx = s._next_cur_bb_idx[tid]
             ckpt_idx = NO_CKPT
             arm_anb = False
             allocated = 0
             i1_violation = 0
+            # 2A.4' T1 (the accept leg): what the finalize stage owes this
+            # window, decided HERE and carried in the record.  `needs_alloc`
+            # is §3.1's entry verdict; `h0_image` is the tag image stage 1
+            # snapshots so finalize can spend the checkpoint WITHOUT re-reading
+            # the live register (S3, §3.9 "allocate ... FROM w.tag_image").
+            needs_alloc = False
+            h0_image = None
             # This call is the cycle's predict: an ACCEPTED one clears the
             # refusal pulse (the pulse means "the predict of THIS cycle was
             # refused", which is what ruling 6's conjunct says).
             s._pending_predict_refused[tid] = False
+
+            if l2 and _inflight_at_bound(tid):
+                # ---- 2A.4' T1: the in-flight bound at accept ----------------
+                # `_cfg_inflight_bound` is `predict_latency x maxFTPerCycle`
+                # (ADR-0049 §8, S18) and `_pending_inflight[tid]` is that
+                # bound's accept-side face: ONE window may sit accepted-but-
+                # not-yet-finalized.  A second call while the record is
+                # outstanding therefore REFUSES, side-effect free — no lookup,
+                # no push, no RAS/iPred touch, no allocation.  This is §1.8's
+                # `ready` deassertion expressed inside the callee; T1 adds no
+                # ready port (that leg, and the finalize stall, are T2/2A.6).
+                s._pending_predict_refused[tid] = True
+                return _make_provisional_resp(
+                    req, False, False, -1, _end_pc_of(req, -1), NO_PRED_TARGET
+                )
 
             if s._next_ANB[tid]:
                 # --- entry (ANB) -----------------------------------------
@@ -1163,7 +1329,22 @@ class BPredUnitV2CL(Component):
                     # this return — not the rdy guard — is what a stalled
                     # frontend actually sees (measured on `rv64ua-p-lrsc`:
                     # 18082 of 18855 calls came back refused).
+                    #
+                    # 2A.4' T1: unchanged in the one-cycle configuration.  Under
+                    # `cfg_l2_enable` §3.9 retires the `hist_full` reject (the
+                    # finalize stall replaces it, 2A.6) — until that lands the
+                    # transport leg keeps the SAME side-effect-free refusal, so
+                    # no window can be accepted that finalize cannot cover.
                     s._pending_predict_refused[tid] = True
+                    if l2:
+                        return _make_provisional_resp(
+                            req,
+                            False,
+                            False,
+                            -1,
+                            _end_pc_of(req, -1),
+                            NO_PRED_TARGET,
+                        )
                     return _make_predict_resp(
                         False,
                         True,
@@ -1173,30 +1354,34 @@ class BPredUnitV2CL(Component):
                         NO_PRED_TARGET,
                     )
                 h0_image = s.cpred_curr_ghr(tid)
-                row_idx = s.hist_alloc(tid, _make_row(tid))
-                ckpt_idx = s.cpred_chkpt_alloc(_make_ckpt_req(h0_image))
-                # The row's own H0 image (I1): the row records WHICH
-                # checkpoint holds its H0, so a later commit/squash trains at
-                # exactly the image this BB looked up with — never the live
-                # register (the H0 reader rule, §0).  The SM keeps the dict
-                # reference it was handed, so this mutation IS the row write.
-                alloc_row = _row_at(row_idx)
-                alloc_row["ckpt_idx"] = ckpt_idx
-                allocated = 1
-                # 2A.2 step 1: mark the window that was accepted and finalized
-                # in this call, and the censuses that prove the two stages stay
-                # 1:1 once 2A.5 separates them in time.
-                # The record is the value the checkpoint was allocated WITH, read
-                # once at that point — so when 2A.2's relocation lands (it is
-                # BLOCKED; see the note in the plan) the record and the payload
-                # cannot disagree.
-                s._pending_inflight[tid] = {
-                    'in_flight_id': tid,
-                    'window_base': req.window_base,
-                    'tag_image': h0_image,
-                }
-                s._pending_accept[tid] = 1
-                s._pending_finalize[tid] = 1
+                if l2:
+                    # T1: NOTHING allocated at accept.  The pair is spent by
+                    # `_do_finalize` from the record's own `tag_image`.
+                    needs_alloc = True
+                    row_idx = NO_BB_IDX
+                else:
+                    row_idx, ckpt_idx = _alloc_pair(
+                        tid, h0_image, _STAGE_ACCEPT
+                    )
+                    # The row's own H0 image (I1): the row records WHICH
+                    # checkpoint holds its H0, so a later commit/squash trains
+                    # at exactly the image this BB looked up with — never the
+                    # live register (the H0 reader rule, §0).  The SM keeps the
+                    # dict reference it was handed, so this mutation IS the
+                    # row write.
+                    alloc_row = _row_at(row_idx)
+                    alloc_row["ckpt_idx"] = ckpt_idx
+                    allocated = 1
+                    # 2A.2 step 1: mark the window that was accepted and
+                    # finalized in this call, and the censuses that prove the
+                    # two stages stay 1:1 once the transport separates them.
+                    s._pending_inflight[tid] = {
+                        'in_flight_id': tid,
+                        'window_base': req.window_base,
+                        'tag_image': h0_image,
+                    }
+                    s._pending_accept[tid] = 1
+                    s._pending_finalize[tid] = 1
 
             # --- §0 I1, evaluated AT THIS PREDICT (§1.5, 2026-09-24) --------
             # `row.ckpt.ghr != live _ghr` on the SAME two settled views this
@@ -1233,6 +1418,42 @@ class BPredUnitV2CL(Component):
             if count == 0:
                 # §3.1 note: a branch-less FT returns `cur_bb_idx`, writes no
                 # bitmap and arms no ANB (the BB continues).
+                if l2:
+                    # 2A.4' T1: a branch-less window is still a WINDOW — it is
+                    # accepted, and what it owes finalize is the entry
+                    # allocation and nothing else (no row write: a branch-less
+                    # FT is never an ending FT, §3.1).  The provisional triple
+                    # is the no-terminal one: `terminal_idx = -1`, the window
+                    # edge, the A-3 sentinel target.
+                    s._pending_inflight[tid] = {
+                        'in_flight_id': tid,
+                        'window_base': req.window_base,
+                        'tag_image': h0_image,
+                        'terminal_idx': -1,
+                        'end_pc': req.window_base + FT_SIZE,
+                        'pred_target': NO_PRED_TARGET,
+                        'count': 0,
+                        'needs_alloc': needs_alloc,
+                        'row_idx': row_idx,
+                        'arm_anb': False,
+                        'bmap': 0,
+                        'ras_ck': NO_CKPT,
+                        'ind_ck': NO_CKPT,
+                        'i1_violation': i1_violation,
+                        'start_pc': req.start_pc,
+                        'slot_size': 0,
+                        'is_branch': False,
+                        'branch_taken': False,
+                    }
+                    s._pending_accept[tid] = 1
+                    return _make_provisional_resp(
+                        req,
+                        True,
+                        True,
+                        -1,
+                        req.window_base + FT_SIZE,
+                        NO_PRED_TARGET,
+                    )
                 s._pending_predict[tid] = (
                     row_idx,
                     arm_anb,
@@ -1365,6 +1586,51 @@ class BPredUnitV2CL(Component):
             for i in range(s._cfg_ft_max_branches):
                 if i < count:
                     bmap = bmap | (1 << req.records[i].offset)
+            arm_anb = True  # this FT ends the BB (§3.1 step 6)
+
+            if l2:
+                # ---- 2A.4' T1: the accept leg's hand-off --------------------
+                # Everything the row write and the allocation need travels in
+                # the record; `_do_finalize` spends it and NOTHING is
+                # re-derived here.  `_pending_predict` is deliberately NOT
+                # written by this leg: `cur_bb_idx`/ANB are the allocation's
+                # register effects and the row does not exist yet, so
+                # `_do_finalize` writes them (it runs later in this same
+                # `up_process`, before the census payment loop that drains
+                # `_pending_inflight`).
+                s._pending_inflight[tid] = {
+                    'in_flight_id': tid,
+                    'window_base': req.window_base,
+                    'tag_image': h0_image,
+                    # ---- the provisional triple (§1.8) + count ----
+                    'terminal_idx': terminal_idx,
+                    'end_pc': _end_pc_of(req, terminal_idx),
+                    'pred_target': pred_target,
+                    'count': count,
+                    # ---- the deferred allocation + row write ----
+                    'needs_alloc': needs_alloc,
+                    'row_idx': row_idx,
+                    'arm_anb': arm_anb,
+                    'bmap': bmap,
+                    'ras_ck': ras_ck,
+                    'ind_ck': ind_ck,
+                    'i1_violation': i1_violation,
+                    # ---- the FTQInsertReq-shaped emit payload ----
+                    'start_pc': req.start_pc,
+                    'slot_size': _slot_sizes_of(req, count),
+                    'is_branch': True,
+                    'branch_taken': terminal_idx >= 0,
+                }
+                s._pending_accept[tid] = 1
+                return _make_provisional_resp(
+                    req,
+                    True,
+                    True,
+                    terminal_idx,
+                    _end_pc_of(req, terminal_idx),
+                    pred_target,
+                )
+
             wrow = _row_at(row_idx)
             wrow["ft_wbase"] = req.window_base
             wrow["ft_bitmap"] = bmap
@@ -1373,7 +1639,6 @@ class BPredUnitV2CL(Component):
             if ind_ck != NO_CKPT:
                 wrow["indCkIdx"] = ind_ck
             s.hist_write_entry(row_idx, wrow)
-            arm_anb = True  # this FT ends the BB (§3.1 step 6)
 
             s._pending_predict[tid] = (
                 row_idx,
@@ -1385,6 +1650,96 @@ class BPredUnitV2CL(Component):
             return _make_predict_resp(
                 True, False, row_idx, taken_mask, terminal_idx, pred_target
             )
+
+        def _do_finalize(tid):
+            """2A.4' T1 §3.9: the FINALIZE stage — allocate, emit, drop.
+
+            ONE window per cycle, strictly in order: the accept latch
+            `_pending_inflight[tid]` is one record deep per tid and this is its
+            only consumer, so the hist/checkpoint pair is spent AT MOST once
+            per cycle — which is what keeps the StorageManager's
+            `cfg_max_allocs_per_cycle=1` budget honest (the coverage check that
+            authorised the window was evaluated at accept on the SAME pending
+            view this spends: nothing else can have taken the credit in
+            between, because the latch refuses a second accept).
+
+            It re-derives NOTHING.  The triple on the emitted record is the
+            triple the record carries, the bitmap/`rasCkIdx`/`indCkIdx` are the
+            ones the accept stage computed, and the checkpoint is allocated
+            FROM the record's `tag_image` (§3.9's allocate line; S3 is why the
+            image was snapshotted at stage 1).  The `advance` line is already
+            spent: the GHR pushes stayed at accept, so with one view per
+            predictor accept and finalize advance the same register — the debt
+            the plan states and T3 repays.
+
+            The `i1_violation` instrument moves HERE from the predict
+            (ADR-0049 §5: "left at the old point it fires on every provisional
+            lookup, because no row exists at stage 1"), and so does §3.1's
+            merged row write, which cannot run before the row does.
+            """
+            w = s._pending_inflight[tid]
+            if w is None:
+                return
+            row_idx = w['row_idx']
+            allocated = 0
+            if w['needs_alloc']:
+                row_idx, ckpt_idx = _alloc_pair(
+                    tid, w['tag_image'], _STAGE_FINALIZE
+                )
+                # The row's own H0 image (I1): the row records WHICH checkpoint
+                # holds its H0, so a later commit/squash trains at exactly the
+                # image this BB looked up with — never the live register (§0's
+                # H0 reader rule).  The SM keeps the dict reference it was
+                # handed, so this mutation IS the row write that the merged
+                # step-6 write below then carries.
+                alloc_row = _row_at(row_idx)
+                alloc_row["ckpt_idx"] = ckpt_idx
+                allocated = 1
+                if s.cpred_chkpt_ghr(tid, ckpt_idx) != s.cpred_curr_ghr(tid):
+                    s._next_i1_violation = s._next_i1_violation + 1
+            if w["count"] > 0:
+                wrow = _row_at(row_idx)
+                wrow["ft_wbase"] = w["window_base"]
+                wrow["ft_bitmap"] = w["bmap"]
+                if w["ras_ck"] != NO_CKPT:
+                    wrow["rasCkIdx"] = w["ras_ck"]
+                if w["ind_ck"] != NO_CKPT:
+                    wrow["indCkIdx"] = w["ind_ck"]
+                s.hist_write_entry(row_idx, wrow)
+            # --- EMIT (§3.9 / §1.8): the FTQInsertReq-shaped record ----------
+            # The one-deep per-tid skid.  `_next_*` because `up_process` is
+            # Layer 2-4 and `up_commit` is the ONLY `state_*` writer; nobody
+            # reads it before T2's consume leg, so with L2 off this register is
+            # never written and never non-None.
+            s._next_finalized[tid] = BPUFinalizedRecord(
+                valid=True,
+                tid=tid,
+                in_flight_id=w["in_flight_id"],
+                bb_idx=row_idx,
+                start_pc=w["start_pc"],
+                end_pc=w["end_pc"],
+                pred_target=w["pred_target"],
+                terminal_idx=w["terminal_idx"],
+                is_branch=w["is_branch"],
+                branch_taken=w["branch_taken"],
+                window_base=w["window_base"],
+                slots_valid=w["bmap"],
+                slot_size=w["slot_size"],
+            )
+            # The row effects ride the ONE channel `up_process` already drains
+            # for `predict_ft` (this block runs just before it), so the
+            # one-cycle configuration and this one publish `cur_bb_idx`/ANB from
+            # the same code.
+            s._pending_predict[tid] = (
+                row_idx,
+                w["arm_anb"],
+                allocated,
+                w["count"],
+                w["i1_violation"],
+            )
+            s._pending_finalize[tid] = 1
+            # --- DROP (§3.9): the window leaves the in-flight set ------------
+            s._pending_inflight[tid] = None
 
         def _buffer_update(req):
             """§1.3: buffer one commit event for this pass.
@@ -1447,8 +1802,24 @@ class BPredUnitV2CL(Component):
             # backpressure is the `hist_full` flag on the response.  The guard
             # rejects a SECOND call in the same tick (a protocol violation)
             # rather than silently overwriting the buffered request.
+            #
+            # 2A.4' T1: with the transport armed the accept leg does NOT write
+            # `_pending_predict` (the row it names does not exist yet), so the
+            # buffered request this guard protects is `_pending_inflight[tid]`:
+            # a window is outstanding from its accept until `_do_finalize`
+            # drops it, and the bound is that one slot.  R20 — `rdy()` checks
+            # the pending buffer the callee actually writes.
             for tid in range(s.cfg_num_threads):
                 if s._pending_predict[tid] is not None:
+                    return False
+                # 2A.4' T1 / R20: with the transport armed the request the
+                # callee buffers is `_pending_inflight[tid]` (one record per
+                # tid, which IS `_cfg_inflight_bound`'s accept-side face), so
+                # the guard has to look at it — the second call is refused
+                # through the port's own `rdy()` as well as through the
+                # callee's bound check.  Gated on the configuration, so the
+                # one-cycle answer cannot change.
+                if s._cfg_l2_enable and _inflight_at_bound(tid):
                     return False
             return True
 
@@ -1485,6 +1856,7 @@ class BPredUnitV2CL(Component):
         s.predict_ft = CalleeIfcCL(
             method=_predict_ft, rdy=_predict_rdy, Type=BPUPredictFTReq
         )
+
         s.update_req = CalleeIfcCL(
             method=_buffer_update, rdy=_update_rdy, Type=BPUUpdateReq
         )
@@ -2311,6 +2683,7 @@ class BPredUnitV2CL(Component):
                 ]
                 s._next_predict_refused[tid] = s._state_predict_refused[tid]
                 s._next_stall_cycles[tid] = s._state_stall_cycles[tid]
+                s._next_finalized[tid] = s._state_finalized[tid]
             s._next_alloc_total = s._state_alloc_total
             s._next_accept_count = s._state_accept_count
             s._next_finalize_count = s._state_finalize_count
@@ -2349,6 +2722,17 @@ class BPredUnitV2CL(Component):
                     s._next_btb_window_hit + s._pending_btb_window_hit
                 )
                 s._pending_btb_window_hit = 0
+
+            # --- 2A.4' T1: the FINALIZE stage (cfg_l2_enable only) -------
+            # BEFORE the predict drain on purpose: `_do_finalize` allocates the
+            # row the accept leg could not allocate, and hands the register
+            # effects over on the SAME `_pending_predict` channel the one-cycle
+            # callee uses, so `cur_bb_idx`/ANB/`alloc_total`/the pulses are
+            # applied by ONE piece of code in both configurations.  With L2
+            # dark this block does not exist.
+            if s._cfg_l2_enable:
+                for tid in range(s.cfg_num_threads):
+                    _do_finalize(tid)
 
             # --- predict_ft register effects (§3.1 entry / step 6) -------
             for tid in range(s.cfg_num_threads):
@@ -2467,6 +2851,14 @@ class BPredUnitV2CL(Component):
         # exactly why §6 lists it as a should-never-fire assert — and why the
         # property needs a synthetic violating sequence to be pinned at all.
         s.check_ib = _check_ib
+        # 2A.4' T1: the entry allocation pair, exposed for the SAME reason
+        # `check_ib` is.  Under `cfg_l2_enable` the pair may be spent only by
+        # `_do_finalize`; the census that catches any other caller is otherwise
+        # UNREACHABLE by construction, and an unreachable should-never-fire
+        # counter is an aspiration, not an instrument.  Calling this with a
+        # non-finalize stage is how the T1 pins show `_state_provisional_alloc`
+        # has teeth.
+        s.alloc_entry_pair = _alloc_pair
         # §3.5's install gating and the `btb_update_req` payload builder,
         # exposed so the policy can be pinned directly (the class rule and the
         # condition-5b residency filter are decisions, not emergent DUT
@@ -2564,10 +2956,17 @@ class BPredUnitV2CL(Component):
                 s._pending_squash = [None] * cfg_num_threads
                 s._pending_resolve = [None] * cfg_num_threads
                 s._pending_btb_window_hit = 0
+                # 2A.4' T1: the finalize skid.  R17 — mirrored exactly with the
+                # construct initializers; `_next_finalized` is loaded from here
+                # every pass, so the register can never hold a value the edge
+                # did not commit.
+                s._state_finalized = [None] * cfg_num_threads
+                s._next_finalized = [None] * cfg_num_threads
             else:
                 for tid in range(s.cfg_num_threads):
                     s._state_ANB[tid] = s._next_ANB[tid]
                     s._state_cur_bb_idx[tid] = s._next_cur_bb_idx[tid]
+                    s._state_finalized[tid] = s._next_finalized[tid]
                 s._state_alloc_total = s._next_alloc_total
                 s._state_accept_count = s._next_accept_count
                 s._state_finalize_count = s._next_finalize_count
@@ -2625,7 +3024,19 @@ class BPredUnitV2CL(Component):
         """
         return s._next_cur_bb_idx[0]
 
+    def finalized_record(s, tid=0):
+        """2A.4' T1: the one-deep finalize skid, as a settled `_state_*` read.
+
+        The record `_do_finalize` emitted, or `None`.  Nothing in the model
+        reads this yet — T2's consume leg is the first consumer, which is also
+        what turns the skid from a latch into a queue (ADR-0049 §8).  A read of
+        committed state, exactly like `cur_bb_idx_value`/the F-72.1 evaluator,
+        so it is only meaningful between passes.
+        """
+        return s._state_finalized[tid]
+
     def attach_sq_pair_ftq(s, ftq):
+
         """F-72.1 — hand the BPU a READ handle to the FTQ's flush record.
 
         Called once at construction time (BAC's construct holds BOTH
@@ -2869,6 +3280,18 @@ class BPredUnitV2CL(Component):
             "AND every training inside a BB; a mismatch trains counters at a "
             "cell the lookup never consulted."
         )
+        # 2A.4' T1 §3.9: stage 1 allocates NOTHING.  The census is raised by
+        # `_alloc_pair` when the transport is armed and the call is not the
+        # finalize stage's, so a non-zero count means an allocation reached
+        # committed state from a window that had not been vetted by finalize —
+        # the exact shape 2A.2's R19 incident produced by other means.  With
+        # `cfg_l2_enable=False` the one-cycle configuration allocates at the
+        # entry BY LAW and the counter cannot move (see `_alloc_pair`).
+        assert s._state_provisional_alloc == 0, (
+            "BPredUnitV2CL provisional-alloc census (should-never-fire, "
+            f"§3.9/2A.4' T1): {s._state_provisional_alloc} allocation(s) "
+            "happened outside the finalize stage while cfg_l2_enable was set."
+        )
         # F-72.1 squash-orphan detector — the leak check triggered on EVERY
         # squash event, not only on commits (user ruling: "the assertion is
         # event driven is OK, it should also be triggered after every
@@ -2931,6 +3354,20 @@ class BPredUnitV2CL(Component):
             # the budget is compared against, and reporting it is how the
             # margin over the passing workloads is measured.
             "predict_refused": sum(s._state_predict_refused),
+            # 2A.4' T1: the two transport censuses and the should-never-fire
+            # arm.  `accept_count` is marked by `predict_ft`, `finalize_count`
+            # by `_do_finalize`, so their equality is the pin that the split did
+            # not lose or duplicate a window; `provisional_alloc` is the
+            # allocation-outside-finalize census (it is 0 in every legal run,
+            # including the one-cycle configuration, whose allocation at accept
+            # is normative and therefore NOT counted — see `_alloc_pair`).
+            "accept_count": s._state_accept_count,
+            "finalize_count": s._state_finalize_count,
+            "provisional_alloc": s._state_provisional_alloc,
+            # §8's bound, exported so a run can be read against it without
+            # reaching into the model (the accept latch is the record this
+            # counts; `in_flight_max` itself is T4's instrument).
+            "in_flight_bound": s._cfg_inflight_bound,
             "stall_cycles": (
                 max(s._state_stall_cycles) if s._state_stall_cycles else 0
             ),

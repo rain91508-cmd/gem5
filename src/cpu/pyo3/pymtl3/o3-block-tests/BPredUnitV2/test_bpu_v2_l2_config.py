@@ -5,9 +5,13 @@ select).  ADR: 0049 §2/§12.  Plan: 2026-09-28-plan-2a-l1-l2-transport.md 2A.1.
 
 2A.1 adds ONLY the surface: the knobs, and an L2 array that exists when enabled
 and is touched by nothing.  That last part is what the inertness pins below
-prove, and it is the exit criterion for this package — the whole point of
-building the transport at zero latency through 2A.4 is that a cycle value may
-not move until 2A.5 opens the L2 latency.
+prove.  Their premise — that the transport could be built at zero latency and
+that no cycle value may move until the latency opens — was SUPERSEDED on
+2026-09-29 by ruling A: the accept/finalize split cannot be inert at latency 0
+(BAC's `up_tick` precedes the BPU's `up_process`), so `cfg_l2_enable` now selects
+the transport as well as the array.  What the pins still guard is the narrower,
+still-true half: the ANSWER must not change, and the L2 array must stay empty
+until a stage actually probes it.
 """
 
 import os
@@ -108,40 +112,56 @@ class TestL2ConfigurationSurface:
 class TestL2IsInertUntilLatencyOpens:
     """2A.1's exit criterion, pinned: enabling L2 changes NO prediction."""
 
-    def test_the_same_predict_gives_the_same_response_either_way(self):
+    def test_the_same_predict_gives_the_same_answer_either_way(self):
+        """RULING A (2A.4' T1) amends this 2A.1 pin. What may not change is the
+        ANSWER; what does change is the allocation carrier — with the transport
+        armed the accept leg returns a provisional response, whose `bb_idx` is
+        ABSENT by §1.8, and the row index appears for the first time on the
+        finalized record. `taken_mask`/`end_pc` are not comparable: the mask is
+        one-cycle-only and the end PC provisional-only."""
+        from o3.interfaces.bpu_predict_ifc_v2 import NO_BB_IDX
+
         off = build()
         on = build(cfg_l2_enable=True)
         r_off, r_on = one_predict(off), one_predict(on)
         assert (
             r_off.valid,
-            r_off.bb_idx,
             r_off.terminal_idx,
-            r_off.taken_mask,
             r_off.pred_target,
         ) == (
             r_on.valid,
-            r_on.bb_idx,
             r_on.terminal_idx,
-            r_on.taken_mask,
             r_on.pred_target,
+        )
+        assert r_off.bb_idx >= 0, "the one-cycle path answers WITH a row"
+        assert r_on.bb_idx == NO_BB_IDX, (
+            "§1.8: a provisional response carries no `bb_idx` — stage 1 "
+            "allocates nothing, so no row exists to name"
+        )
+        fin = on.finalized_record(0)
+        assert fin is not None and fin.bb_idx >= 0, (
+            "the finalized record is the first place a row index appears"
         )
 
     def test_nothing_ever_reaches_the_l2_array(self):
         """A predict plus a taken resolve/corrective must leave L2 EMPTY.
 
-        This is the strong form of inertness: not "the responses happen to
-        match" but "no request was ever served by the L2", so 2A.5's later
-        cycle movement can only come from opening the latency.
+        RULING A amends the *drive*, not the claim: with the transport armed the
+        resolve must name the row the FINALIZE produced, because the accept
+        response names none. The strong form stays — no request was ever served
+        by the L2 — because T1 implements the transport only; the L2 probe is a
+        later stage, so any L2 traffic here is a bug.
         """
         b = build(cfg_l2_enable=True)
-        resp = one_predict(b)
+        one_predict(b)
+        fin = b.finalized_record(0)
+        assert fin is not None, "the window must have finalized to be resolved"
         # The resolve + corrective pair a mispredict really produces: the one
         # path that writes an array today (ADR-0048 R2/R6).
-        correct(b, resp.bb_idx, WBASE, 0x9000, True)
+        correct(b, fin.bb_idx, WBASE, 0x9000, True)
         assert b.l2.window_req(BTBWindowReq(start_pc=WBASE, tid=0)).count == 0, (
             "the L2 array must still be empty after a predict + a taken "
-            "resolve/corrective pair; something probed or installed into it in "
-            "2A.1"
+            "resolve/corrective pair; something probed or installed into it"
         )
         # The L1 array, by contrast, did take the install.
         assert b.btb.window_req(BTBWindowReq(start_pc=WBASE, tid=0)).count == 1
