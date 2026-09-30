@@ -51,6 +51,13 @@ _BPU_FIELDS = (
     "fill_count",
     "l1_update_dropped",
     "l1_subset_violation",
+    # T6: cPred-L2. `member_disagreements > 0` is the non-vacuity condition for
+    # per-member vetting — at zero the second counter stage is dead weight.
+    "member_disagreements",
+    "cpred_l2_reads",
+    "cpred_train_l1",
+    "cpred_train_l2",
+    "cpred_train_pair_skew",
 )
 _BAC_FIELDS = (
     "windows_in_flight",

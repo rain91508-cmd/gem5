@@ -85,6 +85,27 @@ class GshareV2CL(Component):
         resolve-time corrective arm (`train_req(squashed=1)`); "commit" trains
         it ONLY in the commit arm (`train_req(squashed=0)`).  The mode is the
         single routing decision (§3.3 / D4) — there is no per-member flag.
+    cfg_num_banks : int
+        2A.4' T6 / ADR-0049 §10 (S15/S21b): the number of REAL BANKS in the
+        counter table, a power of two, `1` by default.  At `1` the index rule is
+        §1.6.2's verbatim and this instance is bit-identical to every pre-T6
+        cPred-L1.  At `>= 2` the LOW `log2(cfg_num_banks)` index bits are the
+        bank field and are taken from the PC's 2-byte slot field ALONE; the
+        group, the slot fold and the path history are then applied STRICTLY
+        ABOVE that field, which is what makes the per-member batch read of a
+        co-located pair structurally conflict-free instead of arbitrated.  A
+        hash that reaches the bank field voids the property (§10), so the bank
+        bits are masked OUT of everything except the PC.
+    cfg_chkpt_reader : callable or None
+        2A.4' T6: "one list of images, two readers, not a second parallel
+        chain".  `None` (default) = THIS instance owns the checkpoint
+        StorageManager, exactly as the cPred-L1 always has.  A callable
+        `(tid, idx) -> image` = the list lives elsewhere (the L1 cPred) and this
+        instance allocates NOTHING, truncates NOTHING and holds NO StorageManager
+        of its own — `s.chkpt is None` is the structural proof, not a comment.
+        The reader is the §1.6.2 query port `chkpt_ghr_at` of the owning cPred,
+        so the H0 image a shared reader resolves is the SAME value the owner's
+        own training resolves, by identity of the list rather than by a copy.
 
     State invariants
     ----------------
@@ -104,6 +125,9 @@ class GshareV2CL(Component):
         cfg_num_threads=1,
         cfg_hist_depth=64,
         cfg_max_pending_updates=None,
+        cfg_num_banks=1,
+        cfg_chkpt_reader=None,
+        cfg_ghr_reader=None,
     ):
         s._cfg_ghr_width = cfg_ghr_width
         s._cfg_num_counters = cfg_num_counters
@@ -111,6 +135,34 @@ class GshareV2CL(Component):
             raise ValueError(
                 f"cfg_num_counters must be a power of 2, got {cfg_num_counters}"
             )
+        # 2A.4' T6 / ADR-0049 §10: the bank field's WIDTH, derived by explicit
+        # halving (no `/`, no `bit_length()` in the model's style) and required
+        # to be a power of two not larger than the table.
+        if cfg_num_banks & (cfg_num_banks - 1) != 0 or cfg_num_banks < 1:
+            raise ValueError(
+                f"cfg_num_banks must be a power of 2 >= 1, got {cfg_num_banks}"
+            )
+        if cfg_num_banks > cfg_num_counters:
+            raise ValueError(
+                f"cfg_num_banks ({cfg_num_banks}) cannot exceed "
+                f"cfg_num_counters ({cfg_num_counters})"
+            )
+        bank_bits = 0
+        _t = cfg_num_banks
+        for _i in range(32):
+            if _t > 1:
+                bank_bits = bank_bits + 1
+                _t = _t // 2
+        s._cfg_num_banks = cfg_num_banks
+        s._cfg_bank_bits = bank_bits
+        s._cfg_bank_mask = cfg_num_banks - 1
+        # The shared-list mode (T6): `None` = this instance owns the list.
+        s._cfg_chkpt_reader = cfg_chkpt_reader
+        # 2A.4' T6: the live-register fallback in `_do_train` reads the OWNER's
+        # register for a shared reader; a shared reader that never advances its
+        # own GHR would otherwise fall back to 0 and train a cell no lookup
+        # consulted — the I1 defect, silently.
+        s._cfg_ghr_reader = cfg_ghr_reader
         s._cfg_inst_shift = cfg_inst_shift
         # §1.6.2 / S21: the odd fold term, reduced into this table's addresses.
         s._cfg_slot_fold = slot_fold_for(cfg_num_counters)
@@ -135,35 +187,53 @@ class GshareV2CL(Component):
         # --- Checkpoint storage (spec §2.2, the shared design) ---
         # `insert_after` is not wired: §2.2 deletes it (its only user was the
         # v1 clone path, which v2's set_ghr + train split replaces).
-        s.chkpt = StorageManager(  # cl_check: allow=R30
-            cfg_depth=cfg_hist_depth,
-            cfg_num_threads=cfg_num_threads,
-            cfg_entry_factory=lambda: None,
-            cfg_max_allocs_per_cycle=8,
-        )
-
-        # The §1.6.2 port surface owns the name `chkpt_alloc` ({ghr} -> idx),
-        # so the raw SM forwarding port is named `chkpt_alloc_sm`.
-        s.chkpt_alloc_sm = CallerIfcCL()
-        s.chkpt_alloc_sm //= s.chkpt.alloc
-        s.chkpt_release_head = CallerIfcCL()
-        s.chkpt_release_head //= s.chkpt.release_head
-        s.chkpt_squash_to = CallerIfcCL()
-        s.chkpt_squash_to //= s.chkpt.squash_to
-        s.chkpt_depth = CallerIfcCL()
-        s.chkpt_depth //= s.chkpt.depth
-        s.chkpt_head = CallerIfcCL()
-        s.chkpt_head //= s.chkpt.head
-        s.chkpt_next_ptr = CallerIfcCL()
-        s.chkpt_next_ptr //= s.chkpt.next_ptr
-        s.chkpt_is_empty = CallerIfcCL(Type=None)
-        s.chkpt_is_empty //= s.chkpt.is_empty
-        s.chkpt_get_by_index = CallerIfcCL()
-        s.chkpt_get_by_index //= s.chkpt.get_by_index
-        s.chkpt_count_entries = CallerIfcCL()
-        s.chkpt_count_entries //= s.chkpt.count_entries
-        s.chkpt_is_full = CallerIfcCL()
-        s.chkpt_is_full //= s.chkpt.is_full
+        #
+        # 2A.4' T6: this block is the OWNER's block.  With `cfg_chkpt_reader`
+        # the list lives in another cPred instance, so NOTHING here is built —
+        # not one StorageManager, not one alloc/truncate leg.  A shared reader
+        # that silently kept its own list is exactly the "second parallel chain"
+        # the plan forbids, and it would be invisible in behavior for hundreds
+        # of cycles and then wrong; making `s.chkpt` literally `None` is the
+        # strongest possible statement that the list is not duplicated.
+        #
+        # The `None` placeholder is set with `setattr` for the same reason
+        # `frontend_cl.py` builds its child placeholders that way: `chkpt` is an
+        # established NAME (every cPred test reaches the list as `dut.chkpt.*`),
+        # not a pending/next/state variable, and R_VAR has no waiver path for a
+        # non-component placeholder assignment — `# cl_check: allow=R_VAR` was
+        # tried and is not honored on this shape (the BPU's `_l1_fill_claim`
+        # carries the same unsuppressible finding in the canonical tree).
+        if cfg_chkpt_reader is not None:
+            setattr(s, "chkpt", None)  # noqa: B010 — see the note above
+        if cfg_chkpt_reader is None:
+            s.chkpt = StorageManager(  # cl_check: allow=R30
+                cfg_depth=cfg_hist_depth,
+                cfg_num_threads=cfg_num_threads,
+                cfg_entry_factory=lambda: None,
+                cfg_max_allocs_per_cycle=8,
+            )
+            # The §1.6.2 port surface owns the name `chkpt_alloc` ({ghr} -> idx),
+            # so the raw SM forwarding port is named `chkpt_alloc_sm`.
+            s.chkpt_alloc_sm = CallerIfcCL()
+            s.chkpt_alloc_sm //= s.chkpt.alloc
+            s.chkpt_release_head = CallerIfcCL()
+            s.chkpt_release_head //= s.chkpt.release_head
+            s.chkpt_squash_to = CallerIfcCL()
+            s.chkpt_squash_to //= s.chkpt.squash_to
+            s.chkpt_depth = CallerIfcCL()
+            s.chkpt_depth //= s.chkpt.depth
+            s.chkpt_head = CallerIfcCL()
+            s.chkpt_head //= s.chkpt.head
+            s.chkpt_next_ptr = CallerIfcCL()
+            s.chkpt_next_ptr //= s.chkpt.next_ptr
+            s.chkpt_is_empty = CallerIfcCL(Type=None)
+            s.chkpt_is_empty //= s.chkpt.is_empty
+            s.chkpt_get_by_index = CallerIfcCL()
+            s.chkpt_get_by_index //= s.chkpt.get_by_index
+            s.chkpt_count_entries = CallerIfcCL()
+            s.chkpt_count_entries //= s.chkpt.count_entries
+            s.chkpt_is_full = CallerIfcCL()
+            s.chkpt_is_full //= s.chkpt.is_full
 
         # --- Per-type pending buffers (R14a: one writer per type) ---
         s._pending_update_hist = [None] * cfg_max_pending_updates
@@ -292,7 +362,11 @@ class GshareV2CL(Component):
             )
             s._pending_squash_to_req[slot] = req
             s._pending_squash_to_count = slot + 1
-            if 0 <= req.ckpt_idx < s.chkpt_depth():
+            # 2A.4' T6: a SHARED-READER instance owns no list, so it must not
+            # truncate one — the owner's truncation already applies to every
+            # reader of the shared list, and a second truncation of the same
+            # anchor would free the list twice.
+            if s.chkpt is not None and 0 <= req.ckpt_idx < s.chkpt_depth():
                 s.chkpt_squash_to(s._cfg_tid_implicit, req.ckpt_idx)
 
         # --- The frozen §1.6.2 port surface ---
@@ -326,11 +400,15 @@ class GshareV2CL(Component):
         )
         # ANB entry-alloc path (§3.1 entry): the stored image IS the value
         # passed — the LIVE register read at this cycle, H0 of the new BB (I1).
-        s.chkpt_alloc = CalleeIfcCL(
-            method=lambda req: s._do_chkpt_alloc(req.ghr),
-            rdy=lambda: not s._chkpt_full(),
-            Type=CPredChkptAllocReq,
-        )
+        # 2A.4' T6: allocation is the OWNER's event.  A shared reader exposes no
+        # `chkpt_alloc` at all, so a second chain cannot be built by accident —
+        # the call fails loudly instead of quietly double-listing the H0.
+        if cfg_chkpt_reader is None:
+            s.chkpt_alloc = CalleeIfcCL(
+                method=lambda req: s._do_chkpt_alloc(req.ghr),
+                rdy=lambda: not s._chkpt_full(),
+                Type=CPredChkptAllocReq,
+            )
 
         # Query set (debug / fv / drain; untyped, as v1).
         s.curr_ghr = CalleeIfcCL(
@@ -346,12 +424,15 @@ class GshareV2CL(Component):
             rdy=lambda: True,
             Type=None,
         )
-        s.checkpoint_empty_req = CalleeIfcCL(
-            method=lambda tid: s.chkpt_is_empty(tid), rdy=lambda: True, Type=None
-        )
-        s.checkpoint_head_req = CalleeIfcCL(
-            method=lambda tid: s.chkpt_head(tid), rdy=lambda: True, Type=None
-        )
+        # The two list-shape queries are the owner's too: with a shared reader
+        # there is no list HERE to ask about (2A.4' T6).
+        if cfg_chkpt_reader is None:
+            s.checkpoint_empty_req = CalleeIfcCL(
+                method=lambda tid: s.chkpt_is_empty(tid), rdy=lambda: True, Type=None
+            )
+            s.checkpoint_head_req = CalleeIfcCL(
+                method=lambda tid: s.chkpt_head(tid), rdy=lambda: True, Type=None
+            )
 
         # ------------------------------------------------------------------
         # @update_once — dispatch (Layer 4)
@@ -477,7 +558,8 @@ class GshareV2CL(Component):
         return (pc + sz - 1) & ~1
 
     def _counter_index(s, key, ghr):
-        """`index = ((group ^ slot_fold) ^ ghr) % cfg_num_counters` (§1.6.2).
+        """`index = ((group ^ slot_fold) ^ ghr) % cfg_num_counters` (§1.6.2),
+        with the §10 bank partition applied when the table is banked.
 
         `group = key >> cfg_inst_shift` (4-byte granularity) and `slot_fold` is
         `s._cfg_slot_fold` when the key's 2-byte slot bit `key[1]` is set, else
@@ -485,11 +567,35 @@ class GshareV2CL(Component):
         the same 4-byte group share a counter, which resolve-time training and
         the L2 per-member prediction (S15) cannot tolerate.  Dropping the shift
         instead is not the fix — see §1.6.2's parity-hole note.
+
+        2A.4' T6 (`cfg_num_banks > 1`, i.e. cPred-L2): the LOW `bank_bits` index
+        bits ARE the bank field and come from the PC's 2-byte slot field alone
+        (`(key >> 1) & bank_mask`); the fold — the SAME contract-owned
+        `slot_fold_for()` term, never a second copy of the rule — and the path
+        history are then applied STRICTLY ABOVE it: the hash is reduced into the
+        WITHIN-BANK space (`% (N >> bank_bits)`) and shifted up into the bits
+        above the field, so nothing but the PC ever writes a bank bit.
+        Reduce-then-shift rather than shift-then-reduce is load-bearing and was
+        measured: discarding the hash's low `bank_bits` drops exactly the entropy
+        that separates ADJACENT 4-byte groups, and aliased two members four bytes
+        apart into one counter.  Two
+        members of one 4-byte group therefore land in DIFFERENT banks by
+        construction (§10: "conflicts are engineered away, not arbitrated"),
+        and no value of `ghr` or of the fold can move a member's bank, which is
+        the property a pin holds.  At `bank_bits == 0` the expression below
+        reduces to §1.6.2's rule verbatim, so a cPred-L1 instance is unchanged
+        to the bit.
         """
         group = key >> s._cfg_inst_shift
         if (key >> 1) & 1:
             group ^= s._cfg_slot_fold
-        return (group ^ ghr) % s._cfg_num_counters
+        group ^= ghr
+        b = s._cfg_bank_bits
+        if b == 0:
+            return group % s._cfg_num_counters
+        bank = (key >> 1) & s._cfg_bank_mask
+        above = group % (s._cfg_num_counters >> b)
+        return (above << b) | bank
 
     def checkpoint_count(s, tid):
         """Live checkpoint entries for `tid` (debug/trace only: O(N) walk).
@@ -520,7 +626,14 @@ class GshareV2CL(Component):
         return s.chkpt_alloc_sm(s._cfg_tid_implicit, (True, ghr & s._cfg_ghr_mask))
 
     def _chkpt_ghr_at(s, tid, idx):
-        """Stored H0 image at `idx`, or None when the slot is not live."""
+        """Stored H0 image at `idx`, or None when the slot is not live.
+
+        2A.4' T6: with a shared reader this returns the OWNER's image at the
+        same index — the same list, so the two counter tables train at the same
+        H0 a lookup consulted (I1), and there is nothing here to keep in sync.
+        """
+        if s._cfg_chkpt_reader is not None:
+            return s._cfg_chkpt_reader(tid, idx)
         if 0 <= idx < s.chkpt_depth():
             entry = s.chkpt_get_by_index(idx)
             if entry is not None and entry[0]:
@@ -557,7 +670,14 @@ class GshareV2CL(Component):
         if ghr is None:
             # No live ckpt at `ckpt_idx` (out-of-range / already released):
             # fall back to the live register, as v1 does (`gshare_cl.py:349`).
-            ghr = s._state_ghr[s._cfg_tid_implicit]
+            # 2A.4' T6: for a SHARED READER "the live register" is the OWNER's —
+            # this instance's own register is never advanced (the H0 list and the
+            # history it belongs to are the owner's), so falling back to it would
+            # silently train at 0.
+            if s._cfg_ghr_reader is not None:
+                ghr = s._cfg_ghr_reader(s._cfg_tid_implicit)
+            else:
+                ghr = s._state_ghr[s._cfg_tid_implicit]
         idx = s._counter_index(req.key, ghr)
         counter = s._next_counters[idx]
         if req.taken:

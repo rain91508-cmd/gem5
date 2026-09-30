@@ -82,6 +82,21 @@ class TestL2ConfigurationSurface:
             "count NOR the realized order — as do inert public and private "
             "attributes. The +1874 I attributed to it was my own A/B confound."
         )
+        # 2A.4' T6 (amend, not delete): the SAME law governs the second
+        # DIRECTION stage — cPred-L2 is constructed with the transport and by
+        # nothing else, so the one-cycle configuration still holds exactly ONE
+        # counter table and the dark tree stays bit-identical.
+        assert getattr(b, "cpred_l2", None) is None, (
+            "L2Enable=false constructs no cPred-L2 either (§7.1: the two-stage "
+            "direction path is selected by `L2Enable`, like the two-stage "
+            "target path); a second counter table in the dark configuration "
+            "would be an unused port elaborated into the gate tree"
+        )
+        assert b.cfg_cpred_l2_type == "gshare", (
+            "T6: the knob EXISTS and defaults to gshare even while inert — "
+            "validating it only when the transport is armed would leave its "
+            "failure mode unseen by every composed run"
+        )
 
     def test_enabling_builds_the_l2_geometry(self):
         """`L2Entries = 16 × L1Entries`, `L2Ways = 8`, same window structure."""
@@ -95,6 +110,26 @@ class TestL2ConfigurationSurface:
             b.l2._cfg_ft_size == b.btb._cfg_ft_size
         ), "L2 is the SAME window organization, not a second array design"
         assert b.l2._cfg_slots == b.btb._cfg_slots
+        # 2A.4' T6 (amend): the direction stage's own geometry — same engine
+        # CLASS (plan T6 point 1: "the same family at a larger geometry", which
+        # is what makes this gshare-vs-gshare rather than a TAGE landing), a
+        # LARGER table, and the bank field §10 requires.
+        assert getattr(b, "cpred_l2", None) is not None
+        assert type(b.cpred_l2) is type(b.cpred), (
+            "cPred-L2 is the same frozen cPred_v2 port surface at a different "
+            "geometry, not a second predictor design"
+        )
+        assert b.cpred_l2._cfg_num_counters > b.cpred._cfg_num_counters, (
+            "the L2 counter table is the larger geometry the plan names"
+        )
+        assert b.cpred_l2._cfg_num_banks >= 2, (
+            "ADR-0049 §10: the bank bit comes from the PC's 2-byte slot field, "
+            "which needs at least two banks to exist at all"
+        )
+        assert b.cpred._cfg_num_banks == 1, (
+            "cPred-L1 keeps §1.6.2's unbanked rule verbatim — the fold above "
+            "the bank bit is the L2 stage's law and must not reach L1"
+        )
 
     def test_predict_latency_is_stored_and_defaults_to_two(self):
         """2A.4' T3a restores §7.1's architectural default of 2.  T2b had

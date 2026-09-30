@@ -131,6 +131,14 @@ SQUASH_TYPE_CORRECTIVE = 1
 #: The supported cPred_v2 implementations (plan D8/§7).  No TAGE (§9).
 SUPPORTED_CPRED_TYPES = ("gshare", "bimodal")
 
+#: 2A.4' T6 / §7.1: the selectable cPred-L2 engines — the SAME frozen port
+#: surface at a larger, banked geometry, selected by `cfg_cpred_l2_type`.
+#: `TAGE` is deliberately NOT in this tuple: ADR-0049 §11 assigns it to phase
+#: 2B, and a `TAGE` configuration that silently built a bigger gshare table
+#: would make a run read a gshare for a tagged predictor.  It raises instead.
+SUPPORTED_CPRED_L2_TYPES = ("gshare", "bimodal")
+CPRED_L2_TYPES_NOT_IMPLEMENTED = ("TAGE",)
+
 #: §2.4: the row's sentinel for "no allocation since" (RAS/iPred `-1`).
 NO_CKPT = -1
 
@@ -184,13 +192,41 @@ class BPredUnitV2CL(Component):
         cfg_predict_latency=2,
         cfg_l2_sets_multiplier=16,
         cfg_l2_ways=8,
+        cfg_cpred_l2_type="gshare",
+        cfg_cpred_l2_num_counters=8192,
+        cfg_cpred_l2_ghr_width=20,
+        cfg_cpred_l2_num_banks=2,
     ):
         if cfg_cpred_type not in SUPPORTED_CPRED_TYPES:
             raise ValueError(
                 f"BPredUnitV2CL: unsupported cfg_cpred_type="
                 f"{cfg_cpred_type!r}; must be one of {SUPPORTED_CPRED_TYPES}"
             )
+        # 2A.4' T6 / §7.1 `cPred_L2_type`: checked UNCONDITIONALLY, whether or
+        # not the transport is armed, for the same reason `cfg_cpred_type` is —
+        # a knob that raises only when something else is enabled is a knob whose
+        # failure mode nobody has ever seen.  `TAGE` gets its own message
+        # because "not in the tuple" and "not implemented yet" are different
+        # facts a user must be able to tell apart.
+        if cfg_cpred_l2_type in CPRED_L2_TYPES_NOT_IMPLEMENTED:
+            raise ValueError(
+                f"BPredUnitV2CL §7.1/ADR-0049 11: cfg_cpred_l2_type="
+                f"{cfg_cpred_l2_type!r} is implemented in phase 2B; the L2 "
+                "direction stage is configurable as "
+                f"{SUPPORTED_CPRED_L2_TYPES} and does NOT silently fall back "
+                "to a larger gshare table"
+            )
+        if cfg_cpred_l2_type not in SUPPORTED_CPRED_L2_TYPES:
+            raise ValueError(
+                f"BPredUnitV2CL: unsupported cfg_cpred_l2_type="
+                f"{cfg_cpred_l2_type!r}; must be one of "
+                f"{SUPPORTED_CPRED_L2_TYPES} (TAGE is phase 2B)"
+            )
         s.cfg_cpred_type = cfg_cpred_type
+        s.cfg_cpred_l2_type = cfg_cpred_l2_type
+        s._cfg_cpred_l2_num_counters = cfg_cpred_l2_num_counters
+        s._cfg_cpred_l2_ghr_width = cfg_cpred_l2_ghr_width
+        s._cfg_cpred_l2_num_banks = cfg_cpred_l2_num_banks
         s._cfg_hist_depth = cfg_hist_depth
         s._cfg_ghr_width = cfg_ghr_width
         s._cfg_num_counters = cfg_num_counters
@@ -457,6 +493,14 @@ class BPredUnitV2CL(Component):
             # corrective (the retry argument already documented above).
             if not s.btb_update_req.rdy() or not s.l2_update_req.rdy():
                 s._next_l1_update_dropped = s._next_l1_update_dropped + 1
+                # 2A.4' T6 (ruling consequence (a)): the L2 counterpart is a
+                # REAL number, not a mirror.  The dual install is atomic, so the
+                # only site where L2 loses a record is THIS one — and the
+                # fill-claim branch above deliberately does NOT increment it,
+                # because there L2's port was never asked.  A counter that just
+                # repeated `l1_update_dropped` would be the silent version of the
+                # skew the ruling forbids.
+                s._next_l2_update_dropped = s._next_l2_update_dropped + 1
                 return
             s.btb_update_req(req)
             s.l2_update_req(req)
@@ -558,6 +602,69 @@ class BPredUnitV2CL(Component):
                 cfg_num_threads=cfg_num_threads,
                 cfg_hist_depth=cfg_hist_depth,
             )
+        # --- 2A.4' T6: the second counter stage (cPred-L2) ----------------
+        # Constructed with the transport, exactly like `s.l2` is, so the dark
+        # tree stays bit-identical and no unused port is elaborated (R29).
+        #
+        # SAME ENGINE CLASS at a larger, BANKED geometry (plan T6 point 1: "the
+        # same family at a larger geometry ... needs no TAGE code and leaves the
+        # TAGE slot open"), selected by `cfg_cpred_l2_type`, whose `TAGE` value
+        # already raised above.
+        #
+        # ONE LIST OF IMAGES, TWO READERS.  The checkpoint list is the L1's
+        # StorageManager and nothing else: this instance is handed the owner's
+        # §1.6.2 QUERY ports (`chkpt_ghr_at`, `curr_ghr`) as plain callables, so
+        # it owns no StorageManager, allocates nothing, truncates nothing and
+        # cannot drift its own H0 list.  A second parallel chain would have to
+        # be allocated a second time by a second event, and there is exactly one
+        # allocation site in this block (`_alloc_pair`) — which is the whole
+        # reason sharing is the only shape that keeps I1 true for both tables.
+        #
+        # The references are closures over the owner's ports rather than a
+        # component attribute on purpose: `s.<attr> = <Component>` would
+        # RE-PARENT the L1 cPred under the L2 one and give the hierarchy two
+        # owners of the same subtree.
+        if cfg_l2_enable:
+
+            def _shared_chkpt_ghr(tid, idx):
+                return s.cpred.chkpt_ghr_at(tid, idx)
+
+            def _shared_curr_ghr(tid):
+                return s.cpred.curr_ghr(tid)
+
+            if cfg_cpred_l2_type == "gshare":
+                s.cpred_l2 = GshareV2CL(
+                    cfg_ghr_width=cfg_cpred_l2_ghr_width,
+                    cfg_num_counters=cfg_cpred_l2_num_counters,
+                    cfg_inst_shift=cfg_inst_shift,
+                    cfg_num_threads=cfg_num_threads,
+                    cfg_hist_depth=cfg_hist_depth,
+                    cfg_num_banks=cfg_cpred_l2_num_banks,
+                    cfg_chkpt_reader=_shared_chkpt_ghr,
+                    cfg_ghr_reader=_shared_curr_ghr,
+                )
+            else:
+                # §7.1 keeps {gshare, TAGE} for the L2 stage and §7 keeps
+                # bimodal as an engine; the bimodal branch exists so the knob
+                # is total over `SUPPORTED_CPRED_L2_TYPES` rather than
+                # accidentally single-valued.  A bimodal table is unbanked by
+                # §1.6.2's own reading (no path history to fold), so the bank
+                # field is not passed to it.
+                s.cpred_l2 = BimodalV2CL(
+                    cfg_num_entries=cfg_cpred_l2_num_counters,
+                    cfg_inst_shift=cfg_inst_shift,
+                    cfg_num_threads=cfg_num_threads,
+                    cfg_hist_depth=cfg_hist_depth,
+                )
+            # The L2's two legs this package actually drives: the per-member
+            # direction read at FINALIZE (§1.8's stage law — the accept leg
+            # answers from L1) and the resolve's training write (T6 point 5).
+            # The rest of the frozen surface — alloc, squash_to, update_hist,
+            # set_ghr — is the OWNER's and is not wired twice by design.
+            s.cpred_l2_counter_at = CallerIfcCL(Type=None)
+            s.cpred_l2_counter_at //= s.cpred_l2.counter_at
+            s.cpred_l2_train_req = CallerIfcCL(Type=None)
+            s.cpred_l2_train_req //= s.cpred_l2.train_req
         s.ras = RASCL(
             cfg_depth=cfg_ras_depth,
             cfg_checkpoint_with_addr=True,
@@ -858,6 +965,79 @@ class BPredUnitV2CL(Component):
         # `_next_` / `_state_`: cleared at the top of `up_process`, written by
         # `_do_finalize`, read by `_do_resolve` — all inside one pass.)
         s._l1_fill_claim = -1
+        # --- 2A.4' T6: the cPred-L2 direction stage's own censuses -----------
+        # One law per number, in the same style as the T5 block above:
+        #   `cpred_l2_reads`          — per-member counter reads the finalize
+        #                  stage issued against cPred-L2 (§1.8: the accept leg
+        #                  answers from L1, the FINALIZE stage is where the L2
+        #                  direction exists; ADR-0049 §10/S15: EVERY BTB-resident
+        #                  member, not only the nominated terminal).  This is the
+        #                  plan's `l2_direction_reads`.
+        #   `member_disagreements`    — a vetted member whose L2 DIRECTION differs
+        #                  from the provisional L1 direction for the same slot.
+        #                  THE non-vacuity number: at zero, per-member vetting is
+        #                  dead code (plan T6 acceptance).
+        #   `l2_new_members`          — a member L2 holds and L1 does not.  Kept
+        #                  APART from the disagreement count on purpose: that is a
+        #                  BTB-shape difference (T5's fill), not a direction-table
+        #                  disagreement, and merging them would let a fill
+        #                  discrepancy masquerade as the accuracy signal T6 exists
+        #                  to read.
+        #   `cpred_l1_train_writes` / `cpred_l2_train_writes` — the RULING
+        #                  (2026-09-30): the resolve trains BOTH counter tables.
+        #   `cpred_l1_update_dropped` / `cpred_l2_update_dropped` — the L2
+        #                  counterpart the ruling names: a training write the
+        #                  table's single §7 write port could not take this pass
+        #                  (or that §3.9's priority gave to an elder writer) is
+        #                  DROPPED AND COUNTED, never silent.
+        #   `cpred_train_pair_skew`   — a resolve that reached ONE table and not
+        #                  the other.  The ruling's rationale is that a silently
+        #                  stale L1 makes L1/L2 disagree for a reason the model
+        #                  introduced, so the skew is not a correctness failure
+        #                  (a counted drop is legal) but it must be VISIBLE, or the
+        #                  retry census T6/T7 exist to read becomes an artifact of
+        #                  the training rule.
+        # All of them are `_next_*` working copies written by `up_process` code
+        # (`_do_finalize`, `_do_resolve`) and committed by `up_commit`; none is
+        # read by a control decision anywhere — T6 ships the read, the census and
+        # the store, and the §3.9 compare that CONSUMES them is the next package.
+        s._state_cpred_l2_reads = 0
+        s._state_member_disagreements = 0
+        s._state_l2_new_members = 0
+        s._state_cpred_l1_train_writes = 0
+        s._state_cpred_l2_train_writes = 0
+        s._state_cpred_l1_update_dropped = 0
+        s._state_cpred_l2_update_dropped = 0
+        s._state_cpred_train_pair_skew = 0
+        # The L2 ARRAY's counterpart to `l1_update_dropped` (the ruling's
+        # "an L2 counterpart"), counted only where L2's own port is refused.
+        s._state_l2_update_dropped = 0
+        s._next_l2_update_dropped = 0
+        s._next_cpred_l2_reads = 0
+        s._next_member_disagreements = 0
+        s._next_l2_new_members = 0
+        s._next_cpred_l1_train_writes = 0
+        s._next_cpred_l2_train_writes = 0
+        s._next_cpred_l1_update_dropped = 0
+        s._next_cpred_l2_update_dropped = 0
+        s._next_cpred_train_pair_skew = 0
+        # §7.1's cPred accounting is `1R1W per table, read-first, collisions
+        # counted not asserted` — the same law §7 states for the counter table
+        # (`cpred_table_ports`).  READ-first needs no claim register: the read
+        # consumes `_state_counters` and the train consumes `_next_counters`, and
+        # `up_process` runs the finalize BEFORE the resolve, so a same-cycle read
+        # and write on one table is exactly what 1R1W buys and never collides.
+        # What DOES collide is two TRAINING writes to one table in one pass (the
+        # table has one write port, §7 "one batch read + one train write per
+        # cycle").  With `numThreads == 1` one resolve per cycle makes that
+        # unreachable, and the counters therefore read 0; the claim is what makes
+        # them real rather than decorative the day a second resolve arrives in
+        # the same pass.  This is the T5 `_l1_fill_claim` pattern extended to the
+        # training writes exactly as the ruling's consequence (b) requires.
+        # cl_check: allow=R_VAR (same-pass claim, cleared at the top of
+        # `up_process`, no `_state_*` mirror by design).
+        s._cpred_l1_train_claim = False
+        s._cpred_l2_train_claim = False
         # --- 2A.4' T1: the one-deep per-tid finalize skid ----------------
         # §3.9's EMIT line lands here and stays here until T2 gives BAC the
         # consume leg: `l2` OFF never writes it (the finalize block is gated on
@@ -1497,6 +1677,33 @@ class BPredUnitV2CL(Component):
             return req.window_base + FT_SIZE
 
         # cl_check: const_func
+        def _slot_dir_of(req, taken_mask, count):
+            """2A.4' T6: the provisional per-member DIRECTION vector, keyed by
+            ABSOLUTE WINDOW SLOT rather than by record index.
+
+            The accept stage's `taken_mask` (§3.1 step 2) is indexed by the
+            record LIST position; the L2 stage's member list comes from a
+            DIFFERENT array read and therefore has a different list position for
+            the same branch.  A disagreement census that compared list indices
+            would be comparing whichever record happened to be k-th in each
+            array, so the vector is re-keyed onto `rec.offset` — the one
+            identifier two arrays agree on (§1.2: "pc = wbase + 2*offset", the
+            same key the BTB's own records are stored under, and the same slot
+            field `bmap` uses).
+
+            This is the PROVISIONAL answer, stored verbatim at accept: it is not
+            re-derived at finalize by a second read of the L1 counter table,
+            because §7.1's direction path would then have a third claimant on
+            L1's read port and the comparison would measure a history difference
+            instead of a counter-table difference.
+            """
+            slot_dir = 0
+            for i in range(s._cfg_ft_max_branches):
+                if i < count and ((taken_mask >> i) & 1):
+                    slot_dir = slot_dir | (1 << req.records[i].offset)
+            return slot_dir
+
+        # cl_check: const_func
         def _slot_sizes_of(req, count):
             """§1.1 `slot_size`: 2 bits x 16, field i = 0 (2B) / 1 (4B).
 
@@ -1796,6 +2003,11 @@ class BPredUnitV2CL(Component):
                             'slot_size': 0,
                             'is_branch': False,
                             'branch_taken': False,
+                            # 2A.4' T6: a branch-less window has no provisional
+                            # direction for any slot — there is nothing to vet
+                            # against, so an L2 member here is a NEW member
+                            # (`l2_new_members`), never a disagreement.
+                            'l1_slot_dir': 0,
                             # 2A.4' T5 point 2: the L2 answer for this window,
                             # carried verbatim to finalize. NOTHING compares it
                             # to the provisional triple in this package — no
@@ -1985,6 +2197,11 @@ class BPredUnitV2CL(Component):
                         'slot_size': _slot_sizes_of(req, count),
                         'is_branch': True,
                         'branch_taken': terminal_idx >= 0,
+                        # 2A.4' T6: the provisional per-member direction vector
+                        # (absolute-slot keyed), carried verbatim so finalize can
+                        # vet each member against cPred-L2 without a second read
+                        # of L1's counter table.
+                        'l1_slot_dir': _slot_dir_of(req, taken_mask, count),
                         # 2A.4' T5 point 2: see the branch-less push above — the
                         # L2 window answer travels to finalize and is compared
                         # to NOTHING in this package.
@@ -2180,6 +2397,65 @@ class BPredUnitV2CL(Component):
                         n = n + 1
             return n
 
+        def _vet_l2_members(tid, w):
+            """2A.4' T6 point 3: cPred-L2 vets EVERY BTB-resident member.
+
+            ADR-0049 §10 (S15) is the whole reason this exists and not a
+            terminal-only read: "the L2 stage predicts **every** BTB-resident
+            member of the window, not only the nominated terminal — an interior
+            member must be able to disagree, since I-B promotes it to terminal".
+            Predicting only the nominated terminal is not a subset of this, it is
+            a different (weaker) mechanism: an interior member flipping to taken
+            CHANGES the terminal, which is exactly the difference the §3.9 triple
+            compare will one day consume.
+
+            Stage: FINALIZE, never accept (§1.8's "stage 1 answers the window it
+            was asked about, finalize answers the window it commits").  The
+            accept leg's L1 batch read is untouched.
+
+            Image: the in-flight record's carried `tag_image` — the H0 the window
+            looked up with (S3), so this read and the L1 read it is compared
+            against differ ONLY in which counter table they consult, not in the
+            path they hashed.  The H0-reader rule and I1 are unchanged and
+            configuration-independent.
+
+            Key: §1.6.2's rule, computed here from the record's own slot
+            (`pc = wbase + 2*offset`, then `_last2byte_key`) — the identical
+            expression the accept leg used for its keys, so a member's key is the
+            same value in both tables and the bank/slot partition of §10/S21b
+            stays structural.
+
+            NOTHING here changes control flow: no terminal is recomputed, no
+            retry, no `front` restore.  The answers are read, censused and
+            dropped on the floor — the compare-driven law is T7's package.
+            """
+            l2w = w['l2_resp']
+            if l2w is None or l2w.count == 0:
+                return
+            wbase = w['window_base']
+            tag_image = w['tag_image']
+            bmap = w['bmap']
+            slot_dir = w['l1_slot_dir']
+            for k in range(s._cfg_ft_max_branches):
+                if k >= l2w.count:
+                    continue
+                rec = l2w.records[k]
+                off = int(rec.offset)
+                key = _last2byte_key(
+                    wbase + MIN_INST_SIZE * off, int(rec.inst_size)
+                )
+                counter = s.cpred_l2_counter_at(key, tag_image)
+                s._next_cpred_l2_reads = s._next_cpred_l2_reads + 1
+                l2_taken = 1 if int(counter) >= 2 else 0
+                if (bmap >> off) & 1:
+                    l1_taken = (slot_dir >> off) & 1
+                    if l1_taken != l2_taken:
+                        s._next_member_disagreements = (
+                            s._next_member_disagreements + 1
+                        )
+                else:
+                    s._next_l2_new_members = s._next_l2_new_members + 1
+
         def _do_finalize(tid):
             """2A.4' T1 §3.9: the FINALIZE stage — allocate, emit, drop.
 
@@ -2269,6 +2545,13 @@ class BPredUnitV2CL(Component):
             if s._next_ftq_full[tid] or not _can_cover_entry():
                 return
             w = s._next_inflight[tid][head]
+            # --- 2A.4' T6 point 3: the per-member direction vetting ---------
+            # FIRST thing finalize does with the window, ahead of the entry
+            # verdict and the emit: §3.9 puts the L2 comparison at the top of
+            # finalize (it is what decides a RETRY before anything is spent), so
+            # the read that feeds it cannot sit below the allocation without
+            # pretending the ordering does not matter.  It reads and counts only.
+            _vet_l2_members(tid, w)
             # --- 2A.4' T3b RULING 1: §3.1's entry verdict lives HERE ----------
             # ANB and `cur_bb_idx` are read on the shadow this pass loaded from
             # `_state_*` at the top of `up_process` — the view the PREVIOUS
@@ -2616,6 +2899,69 @@ class BPredUnitV2CL(Component):
             method=_drain_complete, rdy=lambda: True, Type=None
         )
 
+        def _train_both_tables(key, taken, ckpt_idx):
+            """2A.4' T6 point 5 / RULING 2026-09-30: the resolve trains BOTH
+            counter tables, and a collision follows §3.9's port priority with a
+            COUNTED DROP.
+
+            The ruling settled the per-array question the plan left as this
+            package's only genuine gap ("does the resolve train L1 and L2, or
+            only L2?") as BOTH, on measurement grounds rather than area: an L1
+            that drifts stale against the committed path makes L1 and L2 disagree
+            for a reason the MODEL introduced, and the retry census T6/T7 exist
+            to read would then be an artifact of the training rule.
+
+            One event, one writer, unchanged (§10's first bullet): this is still
+            the resolve, still the only counter writer in the model, and the
+            image is still the retained row's checkpoint (I1 / the H0-reader
+            rule).  Both tables read the SAME image — cPred-L2 resolves
+            `ckpt_idx` through the owner's list, so "trains both" cannot mean
+            "trains twice at two different histories".
+
+            The pair is not atomic, and that is the ruling's second half: a leg
+            the table's write port cannot take is DROPPED AND COUNTED
+            (`cpred_l1_update_dropped` / `cpred_l2_update_dropped`), and a
+            resolve that reached one table only raises `cpred_train_pair_skew`,
+            so the skew the ruling forbids being SILENT is visible instead.
+            Read-first (§7.1) is what makes the finalize's vetting read and this
+            write compatible: the read takes `_state_counters`, this takes
+            `_next_counters`, and `up_process` runs finalize before the resolve.
+            """
+            req = _make_train_req(key, taken, ckpt_idx)
+            placed_l1 = 0
+            if (not s._cpred_l1_train_claim) and s.cpred_train_req.rdy():
+                s.cpred_train_req(req)
+                s._cpred_l1_train_claim = True
+                placed_l1 = 1
+                s._next_cpred_l1_train_writes = (
+                    s._next_cpred_l1_train_writes + 1
+                )
+            else:
+                s._next_cpred_l1_update_dropped = (
+                    s._next_cpred_l1_update_dropped + 1
+                )
+            if not s._cfg_l2_enable:
+                # The one-cycle configuration has ONE counter table, so there is
+                # no pair to skew and no second table to train; the census above
+                # is the whole statement.
+                return
+            placed_l2 = 0
+            if (not s._cpred_l2_train_claim) and s.cpred_l2_train_req.rdy():
+                s.cpred_l2_train_req(req)
+                s._cpred_l2_train_claim = True
+                placed_l2 = 1
+                s._next_cpred_l2_train_writes = (
+                    s._next_cpred_l2_train_writes + 1
+                )
+            else:
+                s._next_cpred_l2_update_dropped = (
+                    s._next_cpred_l2_update_dropped + 1
+                )
+            if placed_l1 != placed_l2:
+                s._next_cpred_train_pair_skew = (
+                    s._next_cpred_train_pair_skew + 1
+                )
+
         def _do_resolve(tid, ev):
             """ADR-0048 §3.8: the ONLY predictor-training site in v2.
 
@@ -2693,14 +3039,10 @@ class BPredUnitV2CL(Component):
                         f"trains={s._next_resolve_train + 1}",
                         flush=True,
                     )
-                s.cpred_train_req(
-                    _make_train_req(
-                        _last2byte_key(pc, size),
-                        taken,
-                        row["ckpt_idx"],
-                    )
-                )
                 s._next_resolve_train = s._next_resolve_train + 1
+                _train_both_tables(
+                    _last2byte_key(pc, size), taken, row["ckpt_idx"]
+                )
             if arms and s._cfg_update_btb_at_resolve:
                 # §3.5's payload is the REQUEST's decode-known classification,
                 # never the anchor row's predict-time BTB fields (F-26r): on a
@@ -3434,6 +3776,18 @@ class BPredUnitV2CL(Component):
             s._next_fill_count = s._state_fill_count
             s._next_l1_update_dropped = s._state_l1_update_dropped
             s._next_l1_subset_violation = s._state_l1_subset_violation
+            s._next_l2_update_dropped = s._state_l2_update_dropped
+            # 2A.4' T6: the cPred-L2 censuses are loaded exactly like the T5
+            # ones — same kind of thing (`_next_*` working copies this pass
+            # increments, committed by `up_commit`).
+            s._next_cpred_l2_reads = s._state_cpred_l2_reads
+            s._next_member_disagreements = s._state_member_disagreements
+            s._next_l2_new_members = s._state_l2_new_members
+            s._next_cpred_l1_train_writes = s._state_cpred_l1_train_writes
+            s._next_cpred_l2_train_writes = s._state_cpred_l2_train_writes
+            s._next_cpred_l1_update_dropped = s._state_cpred_l1_update_dropped
+            s._next_cpred_l2_update_dropped = s._state_cpred_l2_update_dropped
+            s._next_cpred_train_pair_skew = s._state_cpred_train_pair_skew
             # §7.1's "one 1R1W port per array" is a statement about THIS cycle, so
             # the fill's claim on L1's write port is opened fresh every pass and
             # lives no further than this block runs.  Clearing it here (not in
@@ -3442,6 +3796,14 @@ class BPredUnitV2CL(Component):
             # line in the same pass, in that order.
             # cl_check: allow=R_VAR
             s._l1_fill_claim = -1
+            # 2A.4' T6: the counter tables' write ports are opened fresh every
+            # pass for the same reason and with the same argument — §7.1's
+            # "one train write per cycle per table" is a statement about THIS
+            # cycle, so the claim lives no further than this block runs.
+            # cl_check: allow=R_VAR
+            s._cpred_l1_train_claim = False
+            # cl_check: allow=R_VAR
+            s._cpred_l2_train_claim = False
             # 2A.4' T3b RULING 2: `voided` is the kill set's census.  Like the
             # other two it is a `_next_*` working copy this pass loads from the
             # committed register, and like them it is only ever incremented — by
@@ -3695,6 +4057,12 @@ class BPredUnitV2CL(Component):
         # non-finalize stage is how the T1 pins show `_state_provisional_alloc`
         # has teeth.
         s.alloc_entry_pair = _alloc_pair
+        # 2A.4' T6: the dual counter write, exposed for the same reason — the
+        # RULING ("both tables, a collision is a counted drop") and the §7
+        # per-table write-port claim are DECISIONS, and a pin has to be able to
+        # name them rather than infer them from a census the schedule may or may
+        # not have exercised.
+        s.train_both_tables = _train_both_tables
         # §3.5's install gating and the `btb_update_req` payload builder,
         # exposed so the policy can be pinned directly (the class rule and the
         # condition-5b residency filter are decisions, not emergent DUT
@@ -3742,6 +4110,16 @@ class BPredUnitV2CL(Component):
             # trains; 35215 cycles vs 15508 with the edge).
             U(up_process) < U(s.cpred.up_process),
         )
+
+        # 2A.4' T6: the SAME parent edge for the second counter table.  The
+        # resolve's `cpred_l2.train_req` is buffered into cPred-L2's pending
+        # array from THIS block's `up_process`, and its drain must run AFTER it
+        # in the same pass, or the training writes a cell from a drained-early
+        # request — Traps #14, and the exact failure the L1 edge above was
+        # measured into existence for (rv64ui-v-beq: 239 stale trains without
+        # it).  Conditional because the table only exists with the transport.
+        if s._cfg_l2_enable:
+            s.add_constraints(U(up_process) < U(s.cpred_l2.up_process))
 
         # ==================================================================
         # Layer 5 — @update_ff (the ONLY `state_*` writer)
@@ -3872,6 +4250,30 @@ class BPredUnitV2CL(Component):
                 s._next_l1_subset_violation = 0
                 s._pending_l2_reads = 0
                 s._pending_l2_hits = 0
+                # 2A.4' T6: R17 mirror of the cPred-L2 censuses and of the two
+                # counter tables' same-pass write claims.
+                s._state_cpred_l2_reads = 0
+                s._state_member_disagreements = 0
+                s._state_l2_new_members = 0
+                s._state_cpred_l1_train_writes = 0
+                s._state_cpred_l2_train_writes = 0
+                s._state_cpred_l1_update_dropped = 0
+                s._state_cpred_l2_update_dropped = 0
+                s._state_cpred_train_pair_skew = 0
+                s._state_l2_update_dropped = 0
+                s._next_cpred_l2_reads = 0
+                s._next_member_disagreements = 0
+                s._next_l2_new_members = 0
+                s._next_cpred_l1_train_writes = 0
+                s._next_cpred_l2_train_writes = 0
+                s._next_cpred_l1_update_dropped = 0
+                s._next_cpred_l2_update_dropped = 0
+                s._next_cpred_train_pair_skew = 0
+                s._next_l2_update_dropped = 0
+                # cl_check: allow=R_VAR
+                s._cpred_l1_train_claim = False
+                # cl_check: allow=R_VAR
+                s._cpred_l2_train_claim = False
                 # cl_check: allow=R_VAR
                 s._l1_fill_claim = -1
             else:
@@ -3972,6 +4374,22 @@ class BPredUnitV2CL(Component):
                 s._state_fill_count = s._next_fill_count
                 s._state_l1_update_dropped = s._next_l1_update_dropped
                 s._state_l1_subset_violation = s._next_l1_subset_violation
+                s._state_l2_update_dropped = s._next_l2_update_dropped
+                # 2A.4' T6: committed view of the direction stage's censuses.
+                s._state_cpred_l2_reads = s._next_cpred_l2_reads
+                s._state_member_disagreements = s._next_member_disagreements
+                s._state_l2_new_members = s._next_l2_new_members
+                s._state_cpred_l1_train_writes = s._next_cpred_l1_train_writes
+                s._state_cpred_l2_train_writes = s._next_cpred_l2_train_writes
+                s._state_cpred_l1_update_dropped = (
+                    s._next_cpred_l1_update_dropped
+                )
+                s._state_cpred_l2_update_dropped = (
+                    s._next_cpred_l2_update_dropped
+                )
+                s._state_cpred_train_pair_skew = (
+                    s._next_cpred_train_pair_skew
+                )
                 s._state_rel_commit = s._next_rel_commit
                 s._state_rel_squash = s._next_rel_squash
                 s._state_predicted_ft = s._next_predicted_ft
@@ -4425,6 +4843,25 @@ class BPredUnitV2CL(Component):
             "fill_count": s._state_fill_count,
             "l1_update_dropped": s._state_l1_update_dropped,
             "l1_subset_violation": s._state_l1_subset_violation,
+            # 2A.4' T6: the cPred-L2 direction stage.  `cpred_l2_reads` is the
+            # plan's `l2_direction_reads` (per-member counter reads issued at
+            # finalize); `member_disagreements` is THE non-vacuity number for
+            # per-member vetting (§10/S15) and a run that reports 0 on a
+            # branch-heavy ELF has a dead stage; `l2_new_members` is the BTB-shape
+            # difference kept apart from it; the four `cpred_*_dropped` /
+            # `_train_writes` numbers and `cpred_train_pair_skew` are the RULING's
+            # "both tables, counted drop"; `l2_update_dropped` is the L2 array's
+            # counterpart to `l1_update_dropped`.  None of them is a
+            # should-never-fire: a counted drop is legal, a silent one is not.
+            "cpred_l2_reads": s._state_cpred_l2_reads,
+            "member_disagreements": s._state_member_disagreements,
+            "l2_new_members": s._state_l2_new_members,
+            "cpred_l1_train_writes": s._state_cpred_l1_train_writes,
+            "cpred_l2_train_writes": s._state_cpred_l2_train_writes,
+            "cpred_l1_update_dropped": s._state_cpred_l1_update_dropped,
+            "cpred_l2_update_dropped": s._state_cpred_l2_update_dropped,
+            "cpred_train_pair_skew": s._state_cpred_train_pair_skew,
+            "l2_update_dropped": s._state_l2_update_dropped,
             # 2A.4' T3a: the ring's own face of §8.  `in_flight_bound` is the
             # depth the ring was sized from, `in_flight_occupancy` is what is in
             # it right now, and `accept_multift_cycles` is the cycles that broke

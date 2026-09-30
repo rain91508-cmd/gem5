@@ -149,6 +149,19 @@ class O3Params:
     L2SetsMultiplier = 16  # L2Entries = 16 x L1Entries (ways are separate)
     L2Ways = 8
 
+    # 2A.4' T6: cPred-L2 — the second DIRECTION stage (ADR-0049 10/12,
+    # BPredUnit v2 1.8/7.1). Off with L2Enable: the stage is constructed with
+    # the transport, exactly like the L2 BTB array. Same engine family at a
+    # larger, BANKED geometry; its checkpoints are the L1 cPred's list, not a
+    # second chain. `TAGE` is phase 2B and raises rather than falling back.
+    CPredL2Type = "gshare"  # {gshare, bimodal}; "TAGE" -> phase 2B (raises)
+    CPredL2NumCounters = 8192  # 2 x the cPred-L1 table (larger geometry)
+    CPredL2GhrWidth = 20
+    # ADR-0049 10: the bank bit comes from the PC's 2-byte slot field and the
+    # fold/path history is applied strictly ABOVE it, so a co-located pair never
+    # contends a bank. 2 banks = the one slot bit S21b names as the bank field.
+    CPredL2NumBanks = 2
+
     # RAS configuration (Spec Section 8.2)
     RASDepth = 32
     RASCheckpointWithAddr = (
