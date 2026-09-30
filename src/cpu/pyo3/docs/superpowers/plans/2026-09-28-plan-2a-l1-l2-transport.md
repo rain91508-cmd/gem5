@@ -723,11 +723,85 @@ plus a `front` copy) and the §3.9 triple compare + retry + kill set; T7 = 2A.6'
 `ready`/`Busy`/`FinalizeStall`/`Retrying`, retiring the accept-side `hist_full`
 reject in the armed configuration, and the full write-law sweep; then 2B = TAGE.
 
+#### T6 — cPred-L2: the second counter stage that vets every member — **AUTHORIZED, dispatch serialized behind T5**
+
+**Confirmed missing, by search rather than memory:** zero hits for `cpred_l2` /
+`l2_cpred` / `CpredL2` across `o3/`, `o3/interfaces/` and `params.py`. The BPU holds
+**one** cPred instance, selected `gshare | bimodal`, which is cPred-L1. §1.8's row
+"cPred-L2 = selectable {gshare, TAGE}, vets **every** BTB-resident member of the
+window" has no implementation at all. So the direction path is still
+single-stage while the *target* path is getting its second stage in T5 — and a
+finalize compare with no second direction answer is exactly the never-firing
+mechanism T5 was sequenced to avoid.
+
+**Why gshare-L2 first, and why that is inside the decision record, not a new one.**
+§11 assigns TAGE to phase 2B and §18's/§1.8's "selectable {gshare, TAGE}" makes the
+L2 engine a configuration choice. Instantiating the **same family at a larger
+geometry** therefore (a) needs no TAGE code, (b) makes the compare real for the
+reason §10 states — an interior member can disagree and I-B promotes it to terminal
+— and (c) leaves the TAGE slot open rather than closing it. The knob added is
+`cfg_cpred_l2_type`, default `gshare`; `TAGE` must raise "implemented in 2B" rather
+than silently falling back to a gshare table the run then mistakes for TAGE.
+
+**Mechanism.**
+1. **A second cPred instance** (`gshare_v2_cl` or `bimodal_v2_cl` per the knob),
+   larger geometry, its own cfg block: `CPredL2NumCounters`, `CPredL2GhrWidth`,
+   plus the bank fields §10 requires. Its checkpoints come from the **same** cPred
+   checkpoint machinery the L1 uses today — one list of images, two readers, not two
+   parallel checkpoint chains.
+2. **Read at finalize, not at accept.** §1.8: the accept leg answers from L1; the
+   finalize stage is where the L2 result exists (§10: "L2 predicts **every**
+   BTB-resident member"). So the L2 lookup is issued for the window's member set at
+   finalize, using the record's carried `tag_image` — the H₀-reader rule and I1 are
+   unchanged and configuration-independent.
+3. **Per-member vetting is the actual semantic gain.** Today a single nominated
+   terminal gets a direction; the L2 must produce a direction for **each** member, so
+   the finalize can discover that an interior member flips to taken, which changes
+   the terminal and therefore the triple. That is what makes the §3.9 compare
+   meaningful and is the reason "compare the terminal only" is not an acceptable
+   subset.
+4. **Conflict-freeness is structural, per §10**: the **bank bit comes from the PC's
+   2-byte slot field**, and folded path history XORs **only into index bits above
+   it**. S21's rule is already landed for L1 (`index = ((key >> shift) ^ fold ^ ghr)
+   % N`, `fold = SLOT_FOLD_MASK % N` when `key[1]`) and must be **reused, not
+   re-derived** — the same contract-owned `slot_fold_for()`. Any hash that touches
+   the bank field silently voids conflict-freeness, so a pin must fail if the fold
+   is applied at or below the bank bit.
+5. **Training stays one event.** §10's first bullet: resolve-time training, one
+   writer, unchanged and configuration-independent. Per-array question — does the
+   resolve train L1 and L2, or only L2? — is **the one genuine gap in this package's
+   authority**. ADR-0049 §10 gives the install arm for arrays but does not spell out
+   counter-table training duplication. **Do not decide it in code.** If the
+   implementation reaches a point where it must pick (only-L2, both, or
+   both-with-L1-suppressed-on-agreement), stop and report it as a plan gap; the
+   three answers have different accuracy/area consequences and the user rules.
+6. **`ready`/bound/stall machinery is unchanged.** The L2 read at finalize is a new
+   port user, so §7.1's read-first accounting now has three claimants on the
+   direction path; if that creates an arbitration the spec doesn't state, it is the
+   same class of gap as (5) — report, don't arbitrate in code.
+
+**Merge order: T5 → T6, serialized.** Both edit `bpred_unit_v2_cl.py`; a parallel
+dispatch would have to rebase an entire run. `sa-t6-cpredl2-pymtl3` is created by
+force-re-copying **after** T5 merges.
+
+**Acceptance.** L2-off byte-identical (gate 3 passed; `add` 2454 / `bge` 2727 with
+0-line retire diffs). Armed: `exit=1` on add/bge/bne/sw; a new census
+`l2_direction_reads > 0` and **`member_disagreements > 0`** on a branch-heavy ELF —
+without the latter the per-member vetting is dead code and the compare still only
+sees terminal-level differences; `provisional_alloc == 0`; conservation
+`accept == finalize + voided + live` exact; conflict-freeness pinned by a table where
+a co-located pair would collide if the fold touched the bank bits. **No cycle
+expectation** — with cPred-L2 present, direction disagreements are legitimate and are
+the point, and until T7 they must not change control flow, so a cycle move at this
+stage means something is consuming the disagreement early. Report which numbers
+actually differ across permutation seeds before calling any sweep evidence.
+
+
+
+
+
+
 ### 2A.6 — Write law, ports, `ready`/Busy, the bound and the skid
-
-
-
-
 - **Files:** BPU (`ready`, Busy/FinalizeStall/Retrying states per §6.1; FTQ-full
   check moves from BAC's post-insert leg to a **finalize stall**; `hist_full`
   predict-reject retired for this configuration), `o3/btb_v2_cl.py` (1R1W
