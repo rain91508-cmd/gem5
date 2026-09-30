@@ -775,6 +775,19 @@ than silently falling back to a gshare table the run then mistakes for TAGE.
    implementation reaches a point where it must pick (only-L2, both, or
    both-with-L1-suppressed-on-agreement), stop and report it as a plan gap; the
    three answers have different accuracy/area consequences and the user rules.
+   **RULING RECEIVED (2026-09-30): both tables are trained at every resolve, and a
+   collision follows §3.9's port priority with a counted drop.** The deciding
+   argument was measurement hygiene, not area: if L1's counters drift stale against
+   the committed path, L1 and L2 disagree for a reason the model introduced, and the
+   retry census that T6/T7 exist to read becomes an artifact of the training rule.
+   Sequencing ruling in the same exchange: **T6 before T7, nothing in parallel.**
+   Consequences that follow from the ruling and are therefore in scope now:
+   (a) `l1_update_dropped` and its L2 counterpart become real counters, and a
+   resolve that can only reach one table must count the drop, not silently skew the
+   pair; (b) the T5 port claim (`_l1_fill_claim`) must extend to the training writes,
+   since direction (5) makes the resolve a third writer on the same arrays; (c) the
+   ADR-0049 §10 silence on counter duplication should be closed with a one-line
+   amendment once T6 lands, citing this ruling.
 6. **`ready`/bound/stall machinery is unchanged.** The L2 read at finalize is a new
    port user, so §7.1's read-first accounting now has three claimants on the
    direction path; if that creates an arbitration the spec doesn't state, it is the
