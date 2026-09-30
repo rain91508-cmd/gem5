@@ -104,6 +104,13 @@ def main():
         default=0x80001000,
         help="exit address for magic-store detection",
     )
+    parser.add_argument(
+        "--l2",
+        type=int,
+        default=None,
+        help="build the core with cfg_l2_enable and this predict_latency "
+        "(>= 1); omit for the one-cycle configuration",
+    )
     args = parser.parse_args()
 
     if args.elf:
@@ -115,6 +122,16 @@ def main():
         print(f"ERROR: ELF not found: {elf_path}", file=sys.stderr)
         sys.exit(1)
 
+    if args.l2 is not None and args.l2 < 1:
+        print(f"ERROR: --l2 takes the predict latency (>= 1), got {args.l2}",
+              file=sys.stderr)
+        sys.exit(1)
+    core_over = (
+        {"cfg_l2_enable": True, "cfg_predict_latency": args.l2}
+        if args.l2 is not None
+        else {}
+    )
+
     elf_entry = read_elf_entry(elf_path)
     dut = O3CoreBareMetalTbCL(
         exit_addr=args.exit_addr,
@@ -123,6 +140,7 @@ def main():
         cfg_initial_pc=elf_entry,
         mem_latency=0,
         tlb_latency=0,
+        **core_over,
     )
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
