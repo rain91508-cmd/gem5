@@ -527,7 +527,58 @@ same pass-through from `o3_control`/frontend, which is part of this package.
   which needs the `front` registers T1 named as debt. 2A.6 still owes the wider
   skid, the write law and `ready`.
 
+#### T3a — widen the accept skid to the bound (so `predict_latency >= 2` exists) — **IN PROGRESS**
+
+**Why this comes before the retry, and why it is not 2A.6 work.** T2b left the
+default at 1 because the accept skid is one record deep per tid; a latency of 2
+would ask for a bound the storage cannot keep, so I raised instead of degrading.
+That guard is now the thing being removed, and it has to be removed *before* T3:
+an L2 that takes 2 cycles to vet a window cannot be modeled at all while bound 1
+is the only legal configuration, and a retry leg tested only at the configuration
+where the L2 answer arrives one cycle later is not testing the L2. The rest of
+2A.6 (write law, port priority, `Busy`/`FinalizeStall`/`Retrying`) stays there.
+
+**Mechanism.**
+1. **The ring.** `_pending_inflight[tid]` becomes a fixed-size ring of
+   `cfg_inflight_bound` record slots per tid: `_next_inflight[tid][k]`,
+   `_next_inflight_head[tid]`, `_next_inflight_occupancy[tid]`. Fixed-size arrays,
+   no dynamic allocation — hardware has none (R24), and the depth is a cfg value
+   so the ring is `predict_latency × maxFTPerCycle` entries, never more.
+2. **Occupancy is the SM's own pattern.** The callee refuses when
+   `occupancy + accepted-this-cycle >= bound`, reading the same *pending-inclusive*
+   view `_can_cover_entry()` already uses for `hist_is_full`/`chkpt_alloc.rdy` —
+   that precedent is why a refusal at accept can be sound even though the marks are
+   paid later in the cycle by `up_process`.
+3. **`maxFTPerCycle = 1` is what makes per-cycle occupancy arithmetic exact**, and
+   it becomes an *asserted* assumption, not a background fact: at most one accept
+   mark per tid per cycle, else the bound arithmetic in (2) silently over-accepts.
+   A census counts cycles where it violated.
+4. **Strictly in order.** Finalize takes the head; a squash/resteer `void_inflight`
+   empties the **whole ring** and resets head/occupancy — with depth > 1 the T2a
+   version of the void (one slot) becomes a bug that leaves younger windows alive,
+   so this is the part of §3.9's kill set that the widening must carry, not an
+   add-on.
+5. **Visibility, stated plainly.** The BPU emits a record at finalize; BAC reads the
+   *committed* view, one cycle later. So the window's total front-end cost is
+   `predict_latency + 1`, and a latency-2 run must show roughly +3 fill/drain, not
+   +2. Any measurement that reads +2 at latency 2 means something is being consumed
+   before it is produced.
+6. **Configuration.** Drop the `latency > 1` raise; default goes back to
+   `PredictLatency = 2` in `params.py` and the five signatures; add the upper guard
+   that the ring is sized from the bound at construct time (no magic 2 anywhere).
+
+**Acceptance.** (a) L2-off stays byte-identical — gate pass + `add`/`bge` retire logs
+0-line diff; (b) at latency 2 an armed run reaches `exit=1` on
+`rv64ui-p-add/bge/bne/sw` with the census `peak_in_flight <= 2`, `accept == finalize`,
+`provisional_alloc == 0`, and `accept - finalize ≈ bound` on a branch-dense ELF (the
+ring is actually holding more than one window — otherwise depth 2 was never
+exercised); (c) `transport_census.py` gains `--l2 N` reporting peak vs bound; (d)
+BACV2/BPredUnitV2 green at their new baselines, with the bound pins amended from 1 to
+the configured value and a new pin that a void clears a **multi-entry** ring.
+
 ### 2A.6 — Write law, ports, `ready`/Busy, the bound and the skid
+
+
 - **Files:** BPU (`ready`, Busy/FinalizeStall/Retrying states per §6.1; FTQ-full
   check moves from BAC's post-insert leg to a **finalize stall**; `hist_full`
   predict-reject retired for this configuration), `o3/btb_v2_cl.py` (1R1W
