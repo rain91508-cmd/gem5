@@ -181,7 +181,7 @@ class BPredUnitV2CL(Component):
         cfg_btb_tag_bits=16,
         cfg_ft_size=FT_SIZE,
         cfg_l2_enable=False,
-        cfg_predict_latency=2,
+        cfg_predict_latency=1,
         cfg_l2_sets_multiplier=16,
         cfg_l2_ways=8,
     ):
@@ -211,6 +211,19 @@ class BPredUnitV2CL(Component):
             raise ValueError(
                 "BPredUnitV2CL §7.1: cfg_predict_latency must be >= 1 when "
                 f"cfg_l2_enable is set (got {cfg_predict_latency})"
+            )
+        # 2A.4' T2b: the accept skid is ONE record deep per tid (T1/T2a), so a
+        # latency above 1 asks for an in-flight bound of `latency x 1` that the
+        # storage cannot hold. Refusing it is honest; silently accepting would
+        # turn every second window into a bound refusal and look like a
+        # throughput bug in a run whose configuration was never supported. The
+        # widen-to-the-bound leg is §6.1/2A.6 ("the bound and the skid").
+        if cfg_l2_enable and cfg_predict_latency > 1:
+            raise ValueError(
+                "BPredUnitV2CL §7.1: cfg_predict_latency > 1 needs the full "
+                f"in-flight skid (bound = latency x maxFTPerCycle = "
+                f"{cfg_predict_latency}); only 1 is implemented, and that is "
+                "package 2A.6, not a knob to set today"
             )
         s._cfg_l2_enable = cfg_l2_enable
         s._cfg_predict_latency = cfg_predict_latency

@@ -336,8 +336,13 @@ class TestT1BoundAndOrder:
         )
 
     def test_two_windows_travel_in_order_one_emit_per_cycle(self):
-        dut = build()  # predict_latency = 2 → bound = 2
-        assert dut._cfg_inflight_bound == 2
+        dut = build()
+        # 2A.4' T2b set the default latency to the implemented 1, so the bound
+        # is one record and these two windows travel SEQUENTIALLY — each
+        # finalizes before the next accepts. In-order advance across two windows
+        # is the property; two-at-once needs 2A.6's wider skid and is separately
+        # pinned by the bound-refusal test above.
+        assert dut._cfg_inflight_bound == 1
         accept(dut, WBASE, one_member())
         settle(dut)
         first = dut.finalized_record(0)

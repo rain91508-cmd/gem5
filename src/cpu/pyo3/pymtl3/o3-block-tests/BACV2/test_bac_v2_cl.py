@@ -2342,9 +2342,9 @@ class TestL2ConfigPassThrough:
         """A knob with no producer is the Step-1 lesson (`dec_bpu_btb_miss`:
         a field with no producer, an arm with no test, both green), so the
         pass-through is pinned rather than assumed."""
-        dut = make_bac_v2(cfg_l2_enable=True, cfg_predict_latency=3)
+        dut = make_bac_v2(cfg_l2_enable=True, cfg_predict_latency=1)
         assert dut.bpu._cfg_l2_enable is True
-        assert dut.bpu._cfg_predict_latency == 3
+        assert dut.bpu._cfg_predict_latency == 1
         assert getattr(dut.bpu, "l2", None) is not None
 
 

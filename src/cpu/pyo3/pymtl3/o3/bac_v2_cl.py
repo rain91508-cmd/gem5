@@ -165,7 +165,7 @@ class BACV2(Component):
         cfg_ftq_entries=P.FTQEntries,
         cfg_cpred_type="gshare",
         cfg_l2_enable=False,
-        cfg_predict_latency=2,
+        cfg_predict_latency=1,
     ):
         s._cfg_num_threads = cfg_num_threads
         s._cfg_initial_pc = cfg_initial_pc

@@ -89,13 +89,27 @@ class TestL2ConfigurationSurface:
         ), "L2 is the SAME window organization, not a second array design"
         assert b.l2._cfg_slots == b.btb._cfg_slots
 
-    def test_predict_latency_is_stored_and_defaults_to_two(self):
+    def test_predict_latency_is_stored_and_defaults_to_one(self):
+        """2A.4' T2b moved the default from the architectural 2 to the
+        implemented 1: the accept skid holds one record per tid, so a latency
+        of 2 asks for a bound the storage cannot keep. `params.py` carries the
+        same value, and the widen-to-the-bound leg is 2A.6."""
         b = build(cfg_l2_enable=True)
-        assert b._cfg_predict_latency == 2
+        assert b._cfg_predict_latency == 1
+        assert b._cfg_inflight_bound == 1, (
+            "bound == latency x maxFTPerCycle (S18), and the skid is that deep"
+        )
         assert b._cfg_bpu_latency == 1, (
             "S9: the L1 stage answers in the cycle it is asked; latency is the "
-            "L2's, and it is generic — nothing may assume 2"
+            "L2's, and it is generic — nothing may assume a particular value"
         )
+
+    def test_a_latency_above_the_implemented_skid_is_rejected(self):
+        """Refusing beats degrading: with a one-deep skid, latency 2 would turn
+        every second window into a bound refusal and read like a throughput bug
+        in a configuration that was never built."""
+        with pytest.raises(ValueError, match="needs the full in-flight skid"):
+            build(cfg_l2_enable=True, cfg_predict_latency=2)
 
     def test_a_zero_latency_with_l2_enabled_is_rejected(self):
         with pytest.raises(ValueError, match="cfg_predict_latency must be >= 1"):

@@ -140,7 +140,12 @@ class O3Params:
     # the v2 blocks are exactly the one-cycle configuration, and no L2 array is
     # constructed at all.
     L2Enable = False
-    PredictLatency = 2  # L2 response latency = in-flight bound = skid depth
+    # L2 response latency = in-flight bound = skid depth (ADR-0049 12).
+    # 1 is what the transport can hold: the accept skid is one record deep
+    # per tid (2A.4' T1/T2a), and the BPU raises on >1 rather than let a
+    # second window silently degrade into a bound refusal. The widen-to-
+    # the-bound leg is 2A.6.
+    PredictLatency = 1
     L2SetsMultiplier = 16  # L2Entries = 16 x L1Entries (ways are separate)
     L2Ways = 8
 

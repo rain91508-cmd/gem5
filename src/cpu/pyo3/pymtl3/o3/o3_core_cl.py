@@ -73,6 +73,8 @@ class O3CoreCL(Component):
         cfg_num_phys_regs_per_class=None,
         cfg_num_arch_regs_per_class=None,
         cfg_initial_pc=0,
+        cfg_l2_enable=False,
+        cfg_predict_latency=1,
     ):
         # ------------------------------------------------------------------
         # Sub-components (ADR 0001)
@@ -91,6 +93,8 @@ class O3CoreCL(Component):
             cfg_preload_buf_size=cfg_preload_buf_size,
             cfg_decode_rename_buf_size=cfg_decode_rename_buf_size,
             cfg_initial_pc=cfg_initial_pc,
+            cfg_l2_enable=cfg_l2_enable,
+            cfg_predict_latency=cfg_predict_latency,
         )
 
         _control_kwargs = {
