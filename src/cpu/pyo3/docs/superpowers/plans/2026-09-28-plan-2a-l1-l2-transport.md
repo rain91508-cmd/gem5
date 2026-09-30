@@ -527,7 +527,41 @@ same pass-through from `o3_control`/frontend, which is part of this package.
   which needs the `front` registers T1 named as debt. 2A.6 still owes the wider
   skid, the write law and `ready`.
 
-#### T3a — widen the accept skid to the bound (so `predict_latency >= 2` exists) — **IN PROGRESS**
+#### T3a — widen the accept skid to the bound — **ring DONE `sa-t3a-skid-pymtl3`; the armed run is NOT clean, and my T2b decision is what broke it**
+
+- **The ring landed and is green at block level:** BACV2 110, BPredUnitV2 **323+1xf**
+  (17 new pins in `test_bpu_v3a_skid_ring.py`), FTQ 168, Fetch 208, Decode 115,
+  FrontEnd 16.
+- **But the armed latency-2 run dies on BAC's own §4.6 gap assert:**
+  `the finalized record starts at 0x800001c0 but the committed front bacPC is at
+  0x800001a0` — exactly one FT (0x20) ahead, i.e. **a window was lost**.
+- **Mechanism of the loss.** BAC's consume leg is gated on `bacStatus == Running`
+  and relies on the skid *holding* the undelivered record: "the skid is a LEVEL: it
+  holds its entry until the next finalize overwrites it" (`bac_v2_cl.py:655-660`).
+  At bound 1 that held — one outstanding record means one outstanding finalize, so
+  a stall could not be over-produced. At bound 2 the BPU emits a record **every**
+  cycle it finalizes, so one FTQFull cycle in BAC lets the next emit overwrite a
+  record BAC never took. Silent drop, then a gap.
+- **This refutes the T2b decision, recorded as such.** I deferred
+  `ready`/FTQ-full with the argument that a port reporting what the storage already
+  enforces is a third place for the law to drift. The run says otherwise: the
+  enforcement was only ever *accidentally* correct at depth 1, because the bound and
+  the delivery capacity were the same number. §3.9's
+  `if pools_short or ftq_full: STALL finalize` is not redundant with the ring — it
+  is what makes a deeper ring safe.
+- **T3b (authorized as the fix, not a workaround):** the BPU must not emit a record
+  BAC cannot take. Per §3.9/BAC §4.6 ("FTQ full | checked at **finalize**; a full
+  FTQ stalls finalize and transitively `ready`"), BAC tells the BPU its FTQ is full
+  and `_do_finalize` **stalls instead of emitting** while it is. Reverting to the
+  alternative — queueing records in a depth-`bound` delivery FIFO — would hide the
+  drop but let the BPU keep finalizing into a stalled front end, so it is rejected
+  on the spec's own wording.
+- **Acceptance for T3b:** the census at `--l2 2` reaches `exit=1` with
+  `accept == finalize`, `provisional_alloc == 0`, `peak == bound == 2` (never merely
+  `<=`), the gap assert never fires, and the run shows the **`latency + 1`** cost
+  law from point 5 (~+3 fill/drain at latency 2, not +2). L2-off stays byte-identical.
+
+
 
 **Why this comes before the retry, and why it is not 2A.6 work.** T2b left the
 default at 1 because the accept skid is one record deep per tid; a latency of 2
