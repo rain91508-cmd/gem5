@@ -91,7 +91,7 @@ class FrontendV2(Component):
         cfg_initial_pc=0,
         cfg_cpred_type="gshare",
         cfg_l2_enable=False,
-        cfg_predict_latency=1,
+        cfg_predict_latency=2,
     ):
         s._cfg_max_threads = cfg_max_threads
         s._cfg_ftq_entries = cfg_ftq_entries

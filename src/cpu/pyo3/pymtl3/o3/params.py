@@ -141,11 +141,11 @@ class O3Params:
     # constructed at all.
     L2Enable = False
     # L2 response latency = in-flight bound = skid depth (ADR-0049 12).
-    # 1 is what the transport can hold: the accept skid is one record deep
-    # per tid (2A.4' T1/T2a), and the BPU raises on >1 rather than let a
-    # second window silently degrade into a bound refusal. The widen-to-
-    # the-bound leg is 2A.6.
-    PredictLatency = 1
+    # 2 is the architectural value of BPredUnit v2 7.1: the accept skid is a
+    # ring of `predict_latency x maxFTPerCycle` slots per tid (2A.4' T3a), so
+    # the storage now holds the whole bound and the default is the spec's, not
+    # a downgrade to what the model could keep.
+    PredictLatency = 2
     L2SetsMultiplier = 16  # L2Entries = 16 x L1Entries (ways are separate)
     L2Ways = 8
 

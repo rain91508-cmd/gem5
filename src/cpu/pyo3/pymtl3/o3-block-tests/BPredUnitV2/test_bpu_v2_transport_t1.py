@@ -76,7 +76,8 @@ def one_member(offset=0, target=0x9000):
     Counters reset to 0 = weakly-NOT-taken, so `terminal_idx = -1`; the window
     still ENDS the BB (§3.1 step 6 arms ANB on `count > 0`), which is what
     makes every following window a fresh entry and lets the pins below read
-    `accept_count == finalize_count == alloc_total`.
+    `accept_count == finalize_count + voided_count == alloc_total` (T3b ruling
+    2; no kill is raised here, so the `voided` term is zero).
     """
     return [mk_rec(offset, target=target)]
 
@@ -118,16 +119,45 @@ def pending_writes(dut):
     return dut.hist_buf._pending_we_count
 
 
-def settle(dut, ticks=2):
+def settle(dut, ticks=None):
     """Advance to the pass at which this cycle's marks are SETTLED.
 
     `up_process` pays `_pending_*` into `_next_*` and `up_commit` publishes
     `_next_*` into `_state_*` at the FOLLOWING edge, so a census or a skid
     write made in cycle N is a settled `_state_*` read from cycle N+2 on — the
     same two-tick settle the rest of this directory uses (`one_predict`).
+
+    2A.4' T3a: the window now also spends `predict_latency x maxFTPerCycle`
+    cycles IN the in-flight ring before `_do_finalize` emits it, so the settle
+    is `bound + 1` ticks.  At the bound these pins were written for (1) that is
+    exactly the two ticks above; the default is the configured bound's, never a
+    literal.
     """
+    if ticks is None:
+        ticks = dut._cfg_inflight_bound + 1
     for _ in range(ticks):
         dut.sim_tick()
+
+
+def accepted_window(dut, tid=0, slot=0):
+    """2A.4' T3a: the window this cycle's accept leg parked, in ring terms.
+
+    T1 wrote it into one latch (`_pending_inflight[tid]`); the accept leg now
+    fills the next free slot of a fixed-size pending buffer that `up_process`
+    promotes into the ring, so the record a caller just accepted is slot `slot`
+    of that buffer — the same object, read through the array.
+    """
+    return dut._pending_inflight[tid][slot]
+
+
+def ring_empty(dut, tid=0):
+    """Nothing accepted-and-unpromoted AND nothing in flight."""
+    return (
+        all(r is None for r in dut._pending_inflight[tid])
+        and dut._pending_inflight_count[tid] == 0
+        and all(r is None for r in dut._state_inflight[tid])
+        and dut._state_inflight_occupancy[tid] == 0
+    )
 
 
 class TestT1AcceptAllocatesNothing:
@@ -199,7 +229,7 @@ class TestT1AcceptAllocatesNothing:
     def test_the_record_carries_the_triple_the_accept_returned(self):
         dut = build()
         resp = accept(dut, WBASE, one_member())
-        w = dut._pending_inflight[0]
+        w = accepted_window(dut)
         assert w is not None
         assert (
             w["terminal_idx"],
@@ -237,14 +267,14 @@ class TestT1FinalizeAllocatesOnce:
         assert rec.bb_idx >= 0, "the row index appears for the first time here"
         row = dut.hist_get_by_index(rec.bb_idx)
         assert row["ckpt_idx"] != NO_CKPT, "§3.9's stamp of `ckpt_idx`"
-        assert dut._pending_inflight[0] is None, "DROP: the window left flight"
+        assert ring_empty(dut), "DROP: the window left flight"
         assert perf["provisional_alloc"] == 0
 
     def test_the_emitted_triple_is_the_records_own_one_bit_for_bit(self):
         dut = build()
         resp = accept(dut, WBASE, taken_member())
         assert resp.terminal_idx == 1, "the always-taken member is the terminal"
-        carried = dict(dut._pending_inflight[0])
+        carried = dict(accepted_window(dut))
         settle(dut)
         rec = dut.finalized_record(0)
         assert (
@@ -322,9 +352,11 @@ class TestT1BoundAndOrder:
         assert second.hist_full is False, (
             "the bound refusal is the future `ready`, not a `hist_full` reject"
         )
-        assert dut._pending_inflight[0]["window_base"] == WBASE, (
-            "the outstanding record was NOT overwritten — T1's accept latch "
-            "is one slot deep, so refusing is the only side-effect-free choice"
+        assert accepted_window(dut)["window_base"] == WBASE, (
+            "the outstanding record was NOT overwritten — at this bound the "
+            "ring has exactly one slot, so refusing is the only side-effect-"
+            "free choice (the multi-slot case is pinned by "
+            "test_bpu_v3a_skid_ring.py)"
         )
         assert pending_allocs(dut) == before_alloc
         assert rows(dut) == 0
@@ -336,12 +368,12 @@ class TestT1BoundAndOrder:
         )
 
     def test_two_windows_travel_in_order_one_emit_per_cycle(self):
-        dut = build()
-        # 2A.4' T2b set the default latency to the implemented 1, so the bound
-        # is one record and these two windows travel SEQUENTIALLY — each
-        # finalizes before the next accepts. In-order advance across two windows
-        # is the property; two-at-once needs 2A.6's wider skid and is separately
-        # pinned by the bound-refusal test above.
+        # 2A.4' T3a restored the default latency to §7.1's 2, so this pin drives
+        # the ONE-record bound explicitly: with `bound == 1` the two windows
+        # travel SEQUENTIALLY — each finalizes before the next accepts. In-order
+        # ADVANCE across two windows is the property this pin checks; two at
+        # once is T3a's ring and is pinned in `test_bpu_v3a_skid_ring.py`.
+        dut = build(cfg_predict_latency=1)
         assert dut._cfg_inflight_bound == 1
         accept(dut, WBASE, one_member())
         settle(dut)
@@ -396,21 +428,33 @@ class TestT1CensusIsSeverable:
         )
 
     def test_count_equality_ties_accept_to_finalize_to_allocation(self):
-        """If the pair still ran at accept, `alloc_total` would lead the
-        finalize census by a window and the equality below would break; if a
-        finalize could allocate with no record in flight, the same equality
-        would break the other way."""
+        """2A.4' T3b RULING 2 restates the criterion this pin asserts: the
+        transport's law is `accept == finalize + voided`, because §3.9's kill set
+        discards accepted-but-unfinalized windows on a squash or a resteer.  This
+        pin drives NO kill, so `voided_count` is the zero term and the triple
+        equality still says what T1 meant: if the pair still ran at accept,
+        `alloc_total` would lead the finalize census by a window; if a finalize
+        could allocate with no record in flight, the same equality would break the
+        other way.  A run that DOES void is pinned in
+        `test_bpu_v3a_skid_ring.py::TestT3bVoidedCensus`.
+        """
         dut = build()
         for i in range(4):
             accept(dut, WBASE + 0x20 * i, one_member())
             settle(dut)
             perf = dut.get_perf()
+            assert perf["voided_count"] == 0, (
+                f"window {i}: a window was voided with no kill set raised — the "
+                "void census has a site this run never reaches"
+            )
+            assert perf["accept_count"] == (
+                perf["finalize_count"] + perf["voided_count"]
+            ) == i + 1, f"window {i}: the transport census law broke"
             assert (
-                perf["accept_count"]
-                == perf["finalize_count"]
+                perf["finalize_count"]
                 == perf["alloc_total"]
                 == i + 1
-            ), f"window {i}: accept/finalize/alloc censuses diverged"
+            ), f"window {i}: finalize and allocation censuses diverged"
             assert perf["provisional_alloc"] == 0
         assert rows(dut) == 4 and ckpt_count(dut) == 4
 

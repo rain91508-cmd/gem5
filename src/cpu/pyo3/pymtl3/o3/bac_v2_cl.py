@@ -165,7 +165,7 @@ class BACV2(Component):
         cfg_ftq_entries=P.FTQEntries,
         cfg_cpred_type="gshare",
         cfg_l2_enable=False,
-        cfg_predict_latency=1,
+        cfg_predict_latency=2,
     ):
         s._cfg_num_threads = cfg_num_threads
         s._cfg_initial_pc = cfg_initial_pc
@@ -1279,6 +1279,35 @@ class BACV2(Component):
                     tid
                 ]
                 s._next_next_resteer_ack[tid] = False
+
+                # P0 of §4.6 (2A.4' T3b): inform the BPU of this cycle's FTQ
+                # fullness BEFORE anything else reads it, because §3.9 puts the
+                # `ftq_full` test at the head of `finalize(w)` and BAC §4.6's
+                # row says a full FTQ "stalls finalize and transitively
+                # `ready`".  The BPU has no view of the FTQ (it is this block's
+                # child, not the BPU's), and a caller may not write a child's
+                # state, so the only spec-conformant shape is this block driving
+                # a level into the BPU's `notify_ftq_full` callee.
+                #
+                # It is ONE call per tid per cycle carrying the same
+                # `ftq_is_full(tid)` that latches this block's own `FTQFull`
+                # status — so the stall and the status can never disagree — and
+                # it is RE-DRIVEN every cycle in both directions: driving it low
+                # IS the clearing, which is why no second clearing mechanism
+                # exists here.  Driving it at the top of the tick, ahead of the
+                # consume leg's post-insert latch, is what makes it one cycle
+                # conservative rather than one cycle late: the record already in
+                # the BPU's skid is HELD (the skid is a level), never
+                # overwritten.
+                #
+                # Gated on the transport: with L2 dark this call does not
+                # happen, the BPU's finalize stage does not exist, and the
+                # one-cycle gate stays byte-identical.
+                # cl_check: allow=R26  (child CalleeIfcCL; the `void_inflight`
+                # form two sites below — BAC owns the BPU and calls its port
+                # directly rather than re-exporting it.)
+                if s._cfg_l2_enable:
+                    s.bpu.notify_ftq_full(tid, s.ftq_is_full(tid))
 
                 # P8 of §3.2: Squashing -> Running (auto).  Evaluated BEFORE
                 # P0's buffer consume so a buffered resteer can override it,

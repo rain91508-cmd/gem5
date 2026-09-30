@@ -74,7 +74,7 @@ class O3CoreCL(Component):
         cfg_num_arch_regs_per_class=None,
         cfg_initial_pc=0,
         cfg_l2_enable=False,
-        cfg_predict_latency=1,
+        cfg_predict_latency=2,
     ):
         # ------------------------------------------------------------------
         # Sub-components (ADR 0001)

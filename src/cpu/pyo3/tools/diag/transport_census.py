@@ -40,6 +40,7 @@ from pymtl3 import DefaultPassGroup  # noqa: E402
 _BPU_FIELDS = (
     "accept_count",
     "finalize_count",
+    "voided_count",
     "provisional_alloc",
     "alloc_total",
     "predict_refused",
@@ -130,25 +131,47 @@ def main():
 
     acc = val(bpu, "_state_accept_count")
     fin_n = val(bpu, "_state_finalize_count")
+    void_n = val(bpu, "_state_voided_count")
+    live = val(bpu, "_state_inflight_occupancy")
     prov = val(bpu, "_state_provisional_alloc")
     alloc = val(bpu, "_state_alloc_total")
     if bpu._cfg_l2_enable:
-        ok = (
-            acc > 0
-            and acc == fin_n
-            and prov == 0
-            and peak <= bpu._cfg_inflight_bound
-        )
+        # RULING 2: §3.9's kill set voids in-flight windows on a squash, so
+        # `accept == finalize` was never the law. It held at bound 1 only
+        # because the ring is empty at every cycle boundary there.
+        # `live` closes the third term: a window accepted before the halt that
+        # neither finalized nor was voided is residue, not a leak — measured
+        # across add/bge/sw the shortfall was exactly 1 every time, which is
+        # one window in the ring when the machine stopped, not a lost window.
+        conserved = acc == fin_n + void_n + live
+        hard = prov == 0 and peak <= bpu._cfg_inflight_bound
         print(
-            f"VERDICT(l2-on): exercised={acc > 0} accept==finalize="
-            f"{acc == fin_n} provisional_alloc==0={prov == 0} peak<="
-            f"{bpu._cfg_inflight_bound}={peak <= bpu._cfg_inflight_bound} "
-            f"alloc_total={alloc} -> {'PASS' if ok else 'FAIL'}"
+            f"VERDICT(l2-on): exercised={acc > 0} accept==finalize+voided"
+            f"+live={conserved} ({acc}={fin_n}+{void_n}+{live}) "
+            f"provisional_alloc==0={prov == 0} peak({peak})<=bound("
+            f"{bpu._cfg_inflight_bound})="
+            f"{peak <= bpu._cfg_inflight_bound} alloc_total={alloc} -> "
+            f"{'PASS' if conserved and hard else 'FAIL'}"
+        )
+        # Reported apart from the safety law on purpose: a ring that never
+        # filled means the configured depth was never exercised, which is a
+        # failed experiment, not a working predictor.
+        print(
+            f"DEPTH CHECK: peak==bound -> "
+            f"{peak == bpu._cfg_inflight_bound}"
         )
     else:
+        # In the one-cycle configuration accept and finalize are the SAME call,
+        # so both move (add: 66 each) — task #33's census-meaning defect. What
+        # makes a run "dark" is that nothing is ever outstanding or killed: the
+        # ring never holds a window and the kill set never fires.
+        dark = void_n == 0 and live == 0 and peak == 0 and acc == fin_n
         print(
-            "VERDICT(l2-off): the transport must be dark — accept_count must "
-            f"be 0 (got {acc}), and this run is the control for the armed one."
+            "VERDICT(l2-off): the transport must be dark — voided==0, live==0, "
+            f"peak==0, accept==finalize (got {void_n}, {live}, {peak}, "
+            f"{acc}=={fin_n}) -> {'PASS' if dark else 'FAIL'}. NOTE task #33: "
+            "accept_count counts ROWS here and WINDOWS when armed, so this is "
+            "not yet a like-for-like control for the armed run."
         )
 
 

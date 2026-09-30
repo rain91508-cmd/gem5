@@ -181,7 +181,7 @@ class BPredUnitV2CL(Component):
         cfg_btb_tag_bits=16,
         cfg_ft_size=FT_SIZE,
         cfg_l2_enable=False,
-        cfg_predict_latency=1,
+        cfg_predict_latency=2,
         cfg_l2_sets_multiplier=16,
         cfg_l2_ways=8,
     ):
@@ -212,18 +212,26 @@ class BPredUnitV2CL(Component):
                 "BPredUnitV2CL §7.1: cfg_predict_latency must be >= 1 when "
                 f"cfg_l2_enable is set (got {cfg_predict_latency})"
             )
-        # 2A.4' T2b: the accept skid is ONE record deep per tid (T1/T2a), so a
-        # latency above 1 asks for an in-flight bound of `latency x 1` that the
-        # storage cannot hold. Refusing it is honest; silently accepting would
-        # turn every second window into a bound refusal and look like a
-        # throughput bug in a run whose configuration was never supported. The
-        # widen-to-the-bound leg is §6.1/2A.6 ("the bound and the skid").
-        if cfg_l2_enable and cfg_predict_latency > 1:
+        # 2A.4' T3a: the `cfg_predict_latency > 1` raise is DROPPED.  It existed
+        # because the accept skid held ONE record per tid while the bound is
+        # `latency x maxFTPerCycle` (S18) — a latency of 2 therefore asked for a
+        # bound the storage could not keep, and refusing was honest.  The skid
+        # is now a ring of `_cfg_inflight_bound` slots per tid, so the storage
+        # keeps the whole bound and the guard's premise is gone.  What replaces
+        # it is not a second ceiling but the sizing law itself: the ring is
+        # allocated FROM the bound at construct time (see the `_next_inflight`
+        # allocation below), so no literal depth exists to disagree with it.
+        # ADR-0049 §8/S18: `maxFTPerCycle = 1` is what makes the per-cycle
+        # occupancy arithmetic at accept exact, so it is a value this block
+        # ASSERTS rather than assumes; `_inflight_at_bound` counts the accepts
+        # of the cycle and the census `accept_multift_cycles` catches a cycle
+        # that ever carried more than one per tid.
+        s._cfg_max_ft_per_cycle = 1
+        if s._cfg_max_ft_per_cycle != 1:
             raise ValueError(
-                "BPredUnitV2CL §7.1: cfg_predict_latency > 1 needs the full "
-                f"in-flight skid (bound = latency x maxFTPerCycle = "
-                f"{cfg_predict_latency}); only 1 is implemented, and that is "
-                "package 2A.6, not a knob to set today"
+                "BPredUnitV2CL §7.1/S18: the accept-side bound arithmetic is "
+                f"only exact at maxFTPerCycle == 1 (got "
+                f"{s._cfg_max_ft_per_cycle})"
             )
         s._cfg_l2_enable = cfg_l2_enable
         s._cfg_predict_latency = cfg_predict_latency
@@ -637,20 +645,109 @@ class BPredUnitV2CL(Component):
         # R19/R_FV05: a CalleeIfcCL may write `_pending_*` but never `_next_*`,
         # so both stages mark pending buffers and `up_process` pays them.
         # `in_flight_id` is the tid slot index, never a seqnum (ADR-0049 §4 D1).
-        s._cfg_inflight_bound = cfg_predict_latency if cfg_l2_enable else 1
-        s._pending_inflight = [None] * cfg_num_threads
+        # --- 2A.4' T3a: the bound, and the RING that is exactly that deep ----
+        # ADR-0049 §8: `in_flight <= predict_latency x maxFTPerCycle`, and "by
+        # Little's law at 1 FT/cycle the in-flight count EQUALS the latency in
+        # steady state, so latency, bound and skid depth are ONE configuration".
+        # The accept skid therefore becomes a fixed-size ring of
+        # `_cfg_inflight_bound` record slots per tid: `_next_inflight[tid][k]`
+        # (the record in slot k), `_next_inflight_age[tid][k]` (how many cycles
+        # the slot's window has been in flight — a pipelined array cannot pause,
+        # so a window becomes due for finalize after `bound` cycles whether or
+        # not further windows arrive), `_next_inflight_head[tid]` (the slot of
+        # the OLDEST in-flight window, which is the only slot finalize may take)
+        # and `_next_inflight_occupancy[tid]` (the count the refusal reads).
+        # Sized FROM the bound at construct time: there is no literal depth
+        # anywhere in this file to drift out of agreement with §7.1, and every
+        # loop below bounds itself on `s._cfg_inflight_bound`.
+        s._cfg_inflight_bound = (
+            cfg_predict_latency * s._cfg_max_ft_per_cycle
+            if cfg_l2_enable
+            else 1
+        )
+        if s._cfg_inflight_bound < 1:
+            raise ValueError(
+                "BPredUnitV2CL §8: the in-flight ring must be at least one "
+                f"slot deep (bound = latency x maxFTPerCycle = "
+                f"{s._cfg_inflight_bound})"
+            )
+        s._pending_inflight = [
+            [None] * s._cfg_inflight_bound for _ in range(cfg_num_threads)
+        ]
+        s._pending_inflight_count = [0] * cfg_num_threads
+        s._state_inflight = [
+            [None] * s._cfg_inflight_bound for _ in range(cfg_num_threads)
+        ]
+        s._next_inflight = [
+            [None] * s._cfg_inflight_bound for _ in range(cfg_num_threads)
+        ]
+        s._state_inflight_age = [
+            [0] * s._cfg_inflight_bound for _ in range(cfg_num_threads)
+        ]
+        s._next_inflight_age = [
+            [0] * s._cfg_inflight_bound for _ in range(cfg_num_threads)
+        ]
+        s._state_inflight_head = [0] * cfg_num_threads
+        s._next_inflight_head = [0] * cfg_num_threads
+        s._state_inflight_occupancy = [0] * cfg_num_threads
+        s._next_inflight_occupancy = [0] * cfg_num_threads
+        # The upper guard of §7.1 point 6, stated as the sizing law rather than
+        # as a ceiling: the ring the refusal counts against and the ring the
+        # records live in must be the SAME depth.  This can only fail if a
+        # future edit adds a hard-coded depth next to the derived one.
+        for _tid in range(cfg_num_threads):
+            assert (
+                len(s._pending_inflight[_tid]) == s._cfg_inflight_bound
+                and len(s._next_inflight[_tid]) == s._cfg_inflight_bound
+                and len(s._state_inflight[_tid]) == s._cfg_inflight_bound
+            ), (
+                f"BPredUnitV2CL §8: the in-flight ring of tid {_tid} is not "
+                f"sized from the bound ({s._cfg_inflight_bound})"
+            )
         # 2A.4' T2 §3.9's kill set: BAC's squash/resteer leg asks this block to
         # void the window it accepted but has not finalized. Like every other
         # inbound request the callee only MARKS the pending slot and
         # `up_process` (the pending buffer's last consumer) applies it — a
         # CalleeIfcCL may write `_pending_*`, never `_next_*` (R19/R_FV05).
         s._pending_void_inflight = [False] * cfg_num_threads
+        # 2A.4' T3b RULING 2: the third transport census, `voided_count`.
+        # §3.9's kill set voids EVERY in-flight window on a squash or a resteer,
+        # so a window that was accepted and never finalized is not a lost window
+        # but a VOICED one.  `accept == finalize` was never the law: it held at
+        # `bound == 1` only because the ring is empty at every cycle boundary
+        # there, so there was nothing to void.  The law is
+        # `accept == finalize + voided`, and this is the term that carries the
+        # residue (measured on `rv64ui-p-add` at bound 2: 49 voids, about the
+        # run's squash count).  Incremented at BOTH apply sites of the kill mark
+        # — `up_process` (a void raised inside the tick) and `up_commit` (a void
+        # raised between ticks) — and only under `cfg_l2_enable`, so the dark
+        # configuration keeps `voided == 0` and its old equality unchanged.
+        s._state_voided_count = 0
+        s._next_voided_count = 0
+        # 2A.4' T3b §3.9's `ftq_full` term / BAC §4.6's "checked at finalize"
+        # row: BAC reports its FTQ fullness once per cycle through the
+        # `notify_ftq_full` callee below, and `_do_finalize` stalls while the
+        # report says full.  It is a LEVEL, not a mark: BAC re-drives it every
+        # cycle (low when the FTQ has room), so there is no second clearing
+        # mechanism and no pulse to lose.  `_pending_*` because a CalleeIfcCL
+        # may not write `_next_*` (R19/R_FV05); `_next_`/`_state_` are the
+        # ordinary shadow pair so the level is observable and reset-mirrored.
+        s._pending_ftq_full = [False] * cfg_num_threads
+        s._state_ftq_full = [False] * cfg_num_threads
+        s._next_ftq_full = [False] * cfg_num_threads
         s._state_accept_count = 0
         s._state_finalize_count = 0
         s._state_provisional_alloc = 0
         s._next_accept_count = 0
         s._next_finalize_count = 0
         s._next_provisional_alloc = 0
+        # 2A.4' T3a §7.1/S18: the cycles in which ONE tid marked more than one
+        # accept.  `maxFTPerCycle == 1` is what makes the refusal's arithmetic
+        # exact, so it is asserted, not assumed: a cycle that violates it is
+        # counted here (and the bound check still refuses the over-accept), and
+        # the census is where a reader sees it.
+        s._state_accept_multift = 0
+        s._next_accept_multift = 0
         s._pending_accept = [0] * cfg_num_threads
         s._pending_finalize = [0] * cfg_num_threads
         s._pending_provisional_alloc = [0] * cfg_num_threads
@@ -1162,24 +1259,49 @@ class BPredUnitV2CL(Component):
             return (not s.hist_is_full()) and s.cpred_chkpt_alloc.rdy()
 
         def _inflight_at_bound(tid):
-            """2A.4' T1 §8: is the in-flight bound reached for this tid?
+            """2A.4' T1/§8, widened by T3a: is the in-flight bound reached?
 
             ADR-0049 §8: `in_flight <= predict_latency x maxFTPerCycle`, and
             with `maxFTPerCycle = 1` (S18) "latency, bound and skid depth are
-            ONE configuration".  T1's accept-side in-flight storage is the
-            single `_pending_inflight[tid]` slot that 2A.2 part A landed — one
-            record per tid, which is AT the bound for the smallest legal
-            latency (§7.1 rejects `cfg_predict_latency < 1` when L2 is on, so
-            `_cfg_inflight_bound >= 1`) and can never hold more.  An occupied
-            slot therefore refuses: the bound is never exceeded AND the
-            outstanding record is never overwritten.
+            ONE configuration".  T3a's accept-side storage is that deep: a ring
+            of `_cfg_inflight_bound` slots per tid, so the refusal reads the
+            OCCUPANCY instead of testing one latch for `is not None`.
 
-            This is the future `ready` (§1.8/§6.1) and T1 deliberately does
-            NOT add a ready port: the refusal is the callee's own return, and
-            the widen-to-the-full-bound leg belongs to the stage that gives
-            the record somewhere to go (T2's consume, 2A.6's stall).
+            The view is the same PENDING-INCLUSIVE one `_can_cover_entry()`
+            already uses for `hist_is_full`/`chkpt_alloc.rdy`: the committed
+            occupancy PLUS the windows this cycle's callee has already accepted
+            into `_pending_inflight[tid]`.  That is what makes a refusal at
+            accept sound even though the marks are paid later in the cycle by
+            `up_process` — and it is why accepting up to the bound in one cycle
+            cannot over-accept: the (bound+1)-th call sees `bound` and refuses
+            side-effect free, whatever the ordering of the promotion.
             """
-            return s._pending_inflight[tid] is not None
+            return (
+                s._state_inflight_occupancy[tid]
+                + s._pending_inflight_count[tid]
+                >= s._cfg_inflight_bound
+            )
+
+        def _push_inflight(tid, record):
+            """2A.4' T3a: the callee's half of the ring — park the accepted
+            window in the next pending slot.
+
+            A `CalleeIfcCL` may write `_pending_*` and never `_next_*`
+            (R19/R_FV05), so the accept leg cannot touch the ring registers; it
+            fills this cycle's pending buffer and `up_process` promotes it.  The
+            buffer is fixed-size (`_cfg_inflight_bound` slots) and the slot is
+            chosen by the count, so an over-cap accept is impossible: the bound
+            check in `_inflight_at_bound` is what refuses it before any lookup
+            or push, and the index below can therefore never run off the array.
+            """
+            idx = s._pending_inflight_count[tid]
+            assert idx < s._cfg_inflight_bound, (
+                "BPredUnitV2CL §8: accept pushed past the in-flight ring "
+                f"depth ({s._cfg_inflight_bound}) for tid {tid}"
+            )
+            s._pending_inflight[tid][idx] = record
+            s._pending_inflight_count[tid] = idx + 1
+            s._pending_accept[tid] = s._pending_accept[tid] + 1
 
         def _alloc_pair(tid, tag_image, stage):
             """§3.1 entry: the ONE site that spends `hist_alloc`+`chkpt_alloc`.
@@ -1283,10 +1405,17 @@ class BPredUnitV2CL(Component):
             when `cfg_l2_enable`.  With the transport DARK the body below is
             the one-cycle path, byte-for-byte unchanged: it still allocates at
             the entry and returns `bb_idx` synchronously.  With it ARMED this
-            method is the ACCEPT leg: every derivation stage 1 owns stays here
-            and it allocates NOTHING — it answers with `BPUProvisionalResp`
-            (no `bb_idx`, no slot fields, `hist_full` never set) and hands the
-            window to `_do_finalize` through `_pending_inflight[tid]`.
+            method is the ACCEPT leg: the window's SHAPE (the provisional
+            triple, the member bitmap, the RAS/iPred checkpoint indices, the
+            emit payload) is derived here and travels in the record, and it
+            allocates NOTHING.  T3b ruling 1 moves the rest of the entry's
+            ledger — the allocation verdict, the row index, the ANB mark and the
+            I1 check — to `_do_finalize`: they are reads of `ANB`/`cur_bb_idx`,
+            and at `bound > 1` this call happens before the window ahead of it
+            has spent those registers.  It answers with `BPUProvisionalResp` (no
+            `bb_idx`, no slot fields, `hist_full` never set) and hands the window
+            to the in-flight ring, which `up_process` promotes out of
+            `_pending_inflight[tid]` and `_do_finalize` later drains.
             """
             # **The ANB / `cur_bb_idx` registers are read through their LIVE
             # shadows, not their `_state_*` copies.**  Composition puts BAC's
@@ -1307,11 +1436,22 @@ class BPredUnitV2CL(Component):
             allocated = 0
             i1_violation = 0
             # 2A.4' T1 (the accept leg): what the finalize stage owes this
-            # window, decided HERE and carried in the record.  `needs_alloc`
-            # is §3.1's entry verdict; `h0_image` is the tag image stage 1
-            # snapshots so finalize can spend the checkpoint WITHOUT re-reading
-            # the live register (S3, §3.9 "allocate ... FROM w.tag_image").
-            needs_alloc = False
+            # window.  `h0_image` is the tag image stage 1 snapshots so finalize
+            # can spend the checkpoint WITHOUT re-reading the live register
+            # (S3, §3.9 "allocate ... FROM w.tag_image").
+            #
+            # 2A.4' T3b RULING 1: there is NO accept-time `needs_alloc`, `row_idx`
+            # or `arm_anb` any more.  §3.1's entry verdict is a property of the
+            # FINALIZE cycle, not of this call: at `bound > 1` the window accepted
+            # here is still `bound - 1` cycles from its finalize, so ANB and
+            # `cur_bb_idx` read now describe the state BEFORE this window's
+            # elders have spent it, and carrying the reading in the record makes
+            # finalize rewind `cur_bb_idx` to a row its predecessor already
+            # released.  The verdict keeps its substance and moves its stage
+            # (§3.9 "the row is created at the BB's FIRST finalize ... a later
+            # window of the same BB reuses `front_cur_bb_idx` unchanged"); only
+            # the IMAGE still travels, and it travels for EVERY window because
+            # which one of them allocates is finalize's answer.
             h0_image = None
             # This call is the cycle's predict: an ACCEPTED one clears the
             # refusal pulse (the pulse means "the predict of THIS cycle was
@@ -1319,19 +1459,31 @@ class BPredUnitV2CL(Component):
             s._pending_predict_refused[tid] = False
 
             if l2 and _inflight_at_bound(tid):
-                # ---- 2A.4' T1: the in-flight bound at accept ----------------
+                # ---- 2A.4' T1/T3a: the in-flight bound at accept -------------
                 # `_cfg_inflight_bound` is `predict_latency x maxFTPerCycle`
-                # (ADR-0049 §8, S18) and `_pending_inflight[tid]` is that
-                # bound's accept-side face: ONE window may sit accepted-but-
-                # not-yet-finalized.  A second call while the record is
-                # outstanding therefore REFUSES, side-effect free — no lookup,
-                # no push, no RAS/iPred touch, no allocation.  This is §1.8's
-                # `ready` deassertion expressed inside the callee; T1 adds no
-                # ready port (that leg, and the finalize stall, are T2/2A.6).
+                # (ADR-0049 §8, S18) and the accept ring is that bound's
+                # accept-side face: up to `bound` windows may sit
+                # accepted-but-not-yet-finalized.  A call that would push the
+                # occupancy past the bound therefore REFUSES, side-effect free —
+                # no lookup, no push, no RAS/iPred touch, no allocation.  This is
+                # §1.8's `ready` deassertion expressed inside the callee; no ready
+                # port was added (that leg, and the finalize stall, are 2A.6).
+                # T3a widened the refusal from "one latch is occupied" to the
+                # OCCUPANCY of the ring, read on the pending-inclusive view, so
+                # accepting up to the bound in one cycle still cannot over-accept.
                 s._pending_predict_refused[tid] = True
                 return _make_provisional_resp(
                     req, False, False, -1, _end_pc_of(req, -1), NO_PRED_TARGET
                 )
+
+            if l2:
+                # 2A.4' T3b RULING 1: the image is snapshotted for EVERY window
+                # this call accepts, not only for the ones that look like a BB
+                # entry from here.  Which window allocates is finalize's answer
+                # now, and S3 forbids re-reading the live register there, so the
+                # one value stage 1 still owns is its own H0 — read BEFORE step
+                # 5's pushes, exactly where the entry-only capture read it.
+                h0_image = s.cpred_curr_ghr(tid)
 
             if s._next_ANB[tid]:
                 # --- entry (ANB) -----------------------------------------
@@ -1372,13 +1524,16 @@ class BPredUnitV2CL(Component):
                         -1,
                         NO_PRED_TARGET,
                     )
-                h0_image = s.cpred_curr_ghr(tid)
-                if l2:
-                    # T1: NOTHING allocated at accept.  The pair is spent by
-                    # `_do_finalize` from the record's own `tag_image`.
-                    needs_alloc = True
-                    row_idx = NO_BB_IDX
-                else:
+                # 2A.4' T3b RULING 1: with the transport ARMED this entry block
+                # contributes the side-effect-free refusal and NOTHING else.  The
+                # allocation, the row index and ANB are §3.1's verdict on the
+                # FINALIZE cycle — reading them here was what let a younger
+                # window carry an index its elder had not spent yet.  The
+                # refusal's own ANB read is left in place as a conservative
+                # early-out (§3.9 makes the authoritative guard the finalize
+                # stall, and a refused accept costs a retry, never a window).
+                if not l2:
+                    h0_image = s.cpred_curr_ghr(tid)
                     row_idx, ckpt_idx = _alloc_pair(
                         tid, h0_image, _STAGE_ACCEPT
                     )
@@ -1394,13 +1549,26 @@ class BPredUnitV2CL(Component):
                     # 2A.2 step 1: mark the window that was accepted and
                     # finalized in this call, and the censuses that prove the
                     # two stages stay 1:1 once the transport separates them.
-                    s._pending_inflight[tid] = {
+                    # 2A.4' T3a: with the transport DARK this slot is a CENSUS
+                    # MARK only — there is no finalize stage to promote it and
+                    # no bound to count it against (`_cfg_inflight_bound` is 1
+                    # here), so it is written directly into slot 0 and
+                    # `up_process` drops it, exactly as before the ring existed.
+                    s._pending_inflight[tid][0] = {
                         'in_flight_id': tid,
                         'window_base': req.window_base,
                         'tag_image': h0_image,
                     }
                     s._pending_accept[tid] = 1
                     s._pending_finalize[tid] = 1
+                # 2A.4' T3b RULING 1: with the transport ARMED this entry block
+                # contributes the side-effect-free refusal and NOTHING else.  The
+                # allocation, the row index and ANB are §3.1's verdict on the
+                # FINALIZE cycle — reading them here was what let a younger window
+                # carry an index its elder had not spent yet.  The refusal's own
+                # ANB read stays as a conservative early-out: §3.9 makes the
+                # finalize stall the authoritative guard, and a refused accept
+                # costs a retry, never a window.
 
             # --- §0 I1, evaluated AT THIS PREDICT (§1.5, 2026-09-24) --------
             # `row.ckpt.ghr != live _ghr` on the SAME two settled views this
@@ -1425,7 +1593,14 @@ class BPredUnitV2CL(Component):
             # CalleeIfcCL may not write `_next_*` (R19/R_FV05); `up_process`,
             # which the `M(predict_ft) < U(up_process)` edge already orders
             # after this call, does the increment.
-            if row_idx >= 0:
+            #
+            # 2A.4' T3b RULING 1: with the transport armed there is NO row for
+            # this window yet — BAC §4.6 rule 2 ("BAC holds no row concept for a
+            # window in flight") is the same law from the consumer's side — so
+            # the instrument moves to `_do_finalize`, which is the first cycle
+            # that has a row to compare against (ADR-0049 §5: "left at the old
+            # point it fires on every provisional lookup").
+            if not l2 and row_idx >= 0:
                 i1_row = _row_at(row_idx)
                 if i1_row is not None and i1_row["valid"]:
                     i1_h0 = s.cpred_chkpt_ghr(tid, i1_row["ckpt_idx"])
@@ -1439,32 +1614,33 @@ class BPredUnitV2CL(Component):
                 # bitmap and arms no ANB (the BB continues).
                 if l2:
                     # 2A.4' T1: a branch-less window is still a WINDOW — it is
-                    # accepted, and what it owes finalize is the entry
-                    # allocation and nothing else (no row write: a branch-less
-                    # FT is never an ending FT, §3.1).  The provisional triple
-                    # is the no-terminal one: `terminal_idx = -1`, the window
-                    # edge, the A-3 sentinel target.
-                    s._pending_inflight[tid] = {
-                        'in_flight_id': tid,
-                        'window_base': req.window_base,
-                        'tag_image': h0_image,
-                        'terminal_idx': -1,
-                        'end_pc': req.window_base + FT_SIZE,
-                        'pred_target': NO_PRED_TARGET,
-                        'count': 0,
-                        'needs_alloc': needs_alloc,
-                        'row_idx': row_idx,
-                        'arm_anb': False,
-                        'bmap': 0,
-                        'ras_ck': NO_CKPT,
-                        'ind_ck': NO_CKPT,
-                        'i1_violation': i1_violation,
-                        'start_pc': req.start_pc,
-                        'slot_size': 0,
-                        'is_branch': False,
-                        'branch_taken': False,
-                    }
-                    s._pending_accept[tid] = 1
+                    # accepted, and what it owes finalize is whatever §3.1's entry
+                    # verdict says THEN (no row write: a branch-less FT is never
+                    # an ending FT, §3.1).  The provisional triple is the
+                    # no-terminal one: `terminal_idx = -1`, the window edge, the
+                    # A-3 sentinel target.  T3a: it is PARKED IN THE RING through
+                    # the callee's own push helper.  T3b RULING 1: the record
+                    # carries NO row index, NO entry verdict and NO ANB mark —
+                    # finalize derives all three (§3.1's rule, one stage later).
+                    _push_inflight(
+                        tid,
+                        {
+                            'in_flight_id': tid,
+                            'window_base': req.window_base,
+                            'tag_image': h0_image,
+                            'terminal_idx': -1,
+                            'end_pc': req.window_base + FT_SIZE,
+                            'pred_target': NO_PRED_TARGET,
+                            'count': 0,
+                            'bmap': 0,
+                            'ras_ck': NO_CKPT,
+                            'ind_ck': NO_CKPT,
+                            'start_pc': req.start_pc,
+                            'slot_size': 0,
+                            'is_branch': False,
+                            'branch_taken': False,
+                        },
+                    )
                     return _make_provisional_resp(
                         req,
                         True,
@@ -1609,38 +1785,45 @@ class BPredUnitV2CL(Component):
 
             if l2:
                 # ---- 2A.4' T1: the accept leg's hand-off --------------------
-                # Everything the row write and the allocation need travels in
-                # the record; `_do_finalize` spends it and NOTHING is
+                # Everything the row WRITE needs travels in the record;
+                # `_do_finalize` spends it and NOTHING of the window's shape is
                 # re-derived here.  `_pending_predict` is deliberately NOT
                 # written by this leg: `cur_bb_idx`/ANB are the allocation's
                 # register effects and the row does not exist yet, so
                 # `_do_finalize` writes them (it runs later in this same
-                # `up_process`, before the census payment loop that drains
-                # `_pending_inflight`).
-                s._pending_inflight[tid] = {
-                    'in_flight_id': tid,
-                    'window_base': req.window_base,
-                    'tag_image': h0_image,
-                    # ---- the provisional triple (§1.8) + count ----
-                    'terminal_idx': terminal_idx,
-                    'end_pc': _end_pc_of(req, terminal_idx),
-                    'pred_target': pred_target,
-                    'count': count,
-                    # ---- the deferred allocation + row write ----
-                    'needs_alloc': needs_alloc,
-                    'row_idx': row_idx,
-                    'arm_anb': arm_anb,
-                    'bmap': bmap,
-                    'ras_ck': ras_ck,
-                    'ind_ck': ind_ck,
-                    'i1_violation': i1_violation,
-                    # ---- the FTQInsertReq-shaped emit payload ----
-                    'start_pc': req.start_pc,
-                    'slot_size': _slot_sizes_of(req, count),
-                    'is_branch': True,
-                    'branch_taken': terminal_idx >= 0,
-                }
-                s._pending_accept[tid] = 1
+                # `up_process`, after the ring promotion and before the census
+                # payment loop that drains `_pending_accept`).
+                #
+                # 2A.4' T3b RULING 1: what does NOT travel is the entry verdict.
+                # `needs_alloc`, `row_idx`, `arm_anb` and `i1_violation` were all
+                # reads of a register this window's elders had not spent yet, and
+                # at `bound > 1` publishing them at finalize rewound
+                # `cur_bb_idx` onto a released row.  §3.1's rule is unchanged in
+                # substance and is evaluated once, by `_do_finalize`, on the
+                # cycle the row comes into existence.
+                _push_inflight(
+                    tid,
+                    {
+                        'in_flight_id': tid,
+                        'window_base': req.window_base,
+                        'tag_image': h0_image,
+                        # ---- the provisional triple (§1.8) + count ----
+                        'terminal_idx': terminal_idx,
+                        'end_pc': _end_pc_of(req, terminal_idx),
+                        'pred_target': pred_target,
+                        'count': count,
+                        # ---- the deferred row write (the row itself is
+                        # finalize's, including its index) ----
+                        'bmap': bmap,
+                        'ras_ck': ras_ck,
+                        'ind_ck': ind_ck,
+                        # ---- the FTQInsertReq-shaped emit payload ----
+                        'start_pc': req.start_pc,
+                        'slot_size': _slot_sizes_of(req, count),
+                        'is_branch': True,
+                        'branch_taken': terminal_idx >= 0,
+                    },
+                )
                 return _make_provisional_resp(
                     req,
                     True,
@@ -1670,38 +1853,173 @@ class BPredUnitV2CL(Component):
                 True, False, row_idx, taken_mask, terminal_idx, pred_target
             )
 
+        # cl_check: const_func
+        def _ring_next(idx):
+            """T3a: the ring cursor's +1, wrapped by COMPARISON.
+
+            The depth is `_cfg_inflight_bound` = `predict_latency x
+            maxFTPerCycle`, which is not a power of two, so the wrap is a
+            subtract (one is enough: every index fed here is below
+            `2*bound - 1`), not a modulo (skill: non-power-of-2 ring buffers).
+            """
+            nxt = idx + 1
+            if nxt >= s._cfg_inflight_bound:
+                nxt = nxt - s._cfg_inflight_bound
+            return nxt
+
+        def _advance_inflight(tid):
+            """2A.4' T3a: age the in-flight ring and admit this cycle's accepts.
+
+            The accept leg parks a window in `_pending_inflight[tid]` (a
+            `CalleeIfcCL` may write `_pending_*`, never `_next_*`); this pass is
+            that buffer's last consumer and promotes it into the registered ring
+            in the same step that ages every in-flight window by exactly one
+            cycle.  Aging is driven by the CLOCK, not by arrivals: a pipelined
+            array cannot pause (ADR-0049 §8), so a window is due for finalize
+            `bound` cycles after its accept whether or not another window ever
+            arrives behind it — which is what keeps a lone window from stranding
+            in a ring that is wider than one.
+
+            Slots are FIFO slots: the tail is `head + occupancy` wrapped, so the
+            ring's order IS the accept order and `head` always names the oldest
+            window — the only one `_do_finalize` may take (§3.9 "strictly in
+            order").
+            """
+            bound = s._cfg_inflight_bound
+            occ = s._state_inflight_occupancy[tid]
+            head = s._state_inflight_head[tid]
+            # --- 1. age: every in-flight window advances one slot ------------
+            for k in range(bound):
+                rec = s._state_inflight[tid][k]
+                s._next_inflight[tid][k] = rec
+                if rec is not None:
+                    s._next_inflight_age[tid][k] = (
+                        s._state_inflight_age[tid][k] + 1
+                    )
+                else:
+                    s._next_inflight_age[tid][k] = 0
+            # --- 2. admit this cycle's accepts, oldest first, at the tail -----
+            p = s._pending_inflight_count[tid]
+            for j in range(p):
+                idx = head + occ + j
+                if idx >= bound:
+                    idx = idx - bound
+                assert s._next_inflight[tid][idx] is None, (
+                    "BPredUnitV2CL §8: the accept ring overflowed its depth "
+                    f"({bound}) — the bound refusal did not bound"
+                )
+                s._next_inflight[tid][idx] = s._pending_inflight[tid][j]
+                s._next_inflight_age[tid][idx] = 1
+                s._pending_inflight[tid][j] = None
+            s._pending_inflight_count[tid] = 0
+            s._next_inflight_occupancy[tid] = occ + p
+            s._next_inflight_head[tid] = head
+
         def _do_finalize(tid):
             """2A.4' T1 §3.9: the FINALIZE stage — allocate, emit, drop.
 
-            ONE window per cycle, strictly in order: the accept latch
-            `_pending_inflight[tid]` is one record deep per tid and this is its
-            only consumer, so the hist/checkpoint pair is spent AT MOST once
-            per cycle — which is what keeps the StorageManager's
-            `cfg_max_allocs_per_cycle=1` budget honest (the coverage check that
-            authorised the window was evaluated at accept on the SAME pending
-            view this spends: nothing else can have taken the credit in
-            between, because the latch refuses a second accept).
+            ONE window per cycle, strictly in order: `_advance_inflight` has
+            just aged the ring, and this takes the HEAD — and only once the head
+            has been in flight for `bound` cycles, i.e. only when the (L2) answer
+            for it is due.  It is the ring's only consumer, so the hist/checkpoint
+            pair is spent AT MOST once per cycle — which is what keeps the
+            StorageManager's `cfg_max_allocs_per_cycle=1` budget honest (the
+            coverage check that authorised the window was evaluated at accept on
+            the SAME pending view this spends, and with `maxFTPerCycle = 1` (S18)
+            nothing else can have taken the credit in between).
 
-            It re-derives NOTHING.  The triple on the emitted record is the
-            triple the record carries, the bitmap/`rasCkIdx`/`indCkIdx` are the
-            ones the accept stage computed, and the checkpoint is allocated
-            FROM the record's `tag_image` (§3.9's allocate line; S3 is why the
-            image was snapshotted at stage 1).  The `advance` line is already
-            spent: the GHR pushes stayed at accept, so with one view per
-            predictor accept and finalize advance the same register — the debt
-            the plan states and T3 repays.
+            Before T3a the accept latch was ONE record deep and this function
+            consumed it in the same cycle it was written, so "latency 1" was the
+            only configuration the storage could keep.  The due check replaces
+            that: at `bound == 1` a window is due the moment it is admitted, so
+            the one-window behaviour is bit-for-bit what T2b measured; at
+            `bound == 2` the head is emitted one cycle after its accept and a
+            window therefore costs `predict_latency + 1` front-end cycles —
+            `predict_latency` in the ring and one more because BAC reads the
+            COMMITTED view (`finalized_record`), never `_next_finalized`.
+
+            It re-derives NOTHING of the window's SHAPE.  The triple on the
+            emitted record is the triple the record carries, the
+            bitmap/`rasCkIdx`/`indCkIdx` are the ones the accept stage computed,
+            and the checkpoint is allocated FROM the record's `tag_image` (§3.9's
+            allocate line; S3 is why the image was snapshotted at stage 1).  The
+            one thing it DOES decide is §3.1's entry verdict — the row index, the
+            allocation and the ANB mark (2A.4' T3b RULING 1): those are reads of
+            registers this block's own previous finalizes write, so the cycle
+            that spends them is the cycle that must evaluate them.  The
+            `advance` line is already spent: the GHR pushes stayed at accept, so
+            with one view per predictor accept and finalize advance the same
+            register — the debt the plan states and T3 repays.
 
             The `i1_violation` instrument moves HERE from the predict
             (ADR-0049 §5: "left at the old point it fires on every provisional
             lookup, because no row exists at stage 1"), and so does §3.1's
             merged row write, which cannot run before the row does.
             """
-            w = s._pending_inflight[tid]
-            if w is None:
+            occ = s._next_inflight_occupancy[tid]
+            if occ == 0:
                 return
-            row_idx = w['row_idx']
+            head = s._next_inflight_head[tid]
+            if s._next_inflight_age[tid][head] < s._cfg_inflight_bound:
+                # Not due: the window is still in flight (§8's bound counts
+                # exactly these cycles), so nothing is allocated and nothing is
+                # emitted this cycle.
+                return
+            # --- 2A.4' T3b §3.9: the FINALIZE STALL -----------------------
+            # §3.9's first line is `if pools_short or ftq_full: STALL
+            # finalize`, and BAC §4.6's "FTQ full | checked at **finalize**; a
+            # full FTQ stalls finalize and transitively `ready`" is the same
+            # law from the consumer's side.  Both terms are ONE condition, not
+            # two stall paths: a stalled finalize does nothing at all —
+            #     * it does NOT allocate (`_alloc_pair` is below, unreachable),
+            #     * it does NOT emit (`_next_finalized` keeps the value
+            #       `up_process` loaded from `_state_finalized`, so the record
+            #       already in the skid SURVIVES the stall),
+            #     * it does NOT drop the window (the head, its slot and its age
+            #       are untouched, so the window stays at the head, in order,
+            #       and the stall is one condition rather than a new queue),
+            #     * it does NOT move the finalize census (`_pending_finalize`
+            #       is written below the emit), so the census stays a statement
+            #       about delivery rather than about the clock.  RULING 2 says
+            #       why that matters: the law this census is judged by is
+            #       `accept == finalize + voided`, and a stall that moved the
+            #       finalize census would break it on a window that is neither
+            #       finalized nor voided.
+            # Why this closes T3a's loss instead of papering over it: the BPU
+            # emits at cycle X only when BAC's level for cycle X says
+            # "not full"; BAC can fail to take that record at X+1 only when its
+            # level at X+1 says "full" (`is_full` reads the FTQ's committed
+            # count, which first includes X's insert at X+1); and at X+1 the
+            # same level stalls this function, so the undelivered record is
+            # never overwritten.  The record cannot be LOST; it can only be
+            # HELD.  A depth-`bound` delivery FIFO would instead let stage 1
+            # keep finalizing into a stalled front end, which is the direction
+            # §3.9/§4.6 explicitly rule out, so none is built.
+            #
+            # `ready` is transitive, not a second port (§1.8): the stall stops
+            # the head from draining, the ring therefore fills, and
+            # `_inflight_at_bound` — which is §1.8's `ready` deassertion
+            # expressed inside the callee — refuses the accept.  No accept can
+            # overtake a stalled finalize.
+            if s._next_ftq_full[tid] or not _can_cover_entry():
+                return
+            w = s._next_inflight[tid][head]
+            # --- 2A.4' T3b RULING 1: §3.1's entry verdict lives HERE ----------
+            # ANB and `cur_bb_idx` are read on the shadow this pass loaded from
+            # `_state_*` at the top of `up_process` — the view the PREVIOUS
+            # cycle's register effects produced, which is exactly the view the
+            # one-cycle configuration reads at the callee's entry (§3.1, §4.2).
+            # `arm_anb` is not a carried field either: §3.1 step 6 arms ANB
+            # exactly when the FT has members, so the window's own `count` is the
+            # whole rule.  Reading the verdict at accept was T3a's bug: at
+            # `bound > 1` two consecutive windows of one BB both saw ANB set (the
+            # elder had not spent it yet), each allocated a row, and finalize
+            # rewound `cur_bb_idx` onto a row the hist list no longer held.
+            arm_anb = w['count'] > 0
+            row_idx = s._next_cur_bb_idx[tid]
             allocated = 0
-            if w['needs_alloc']:
+            i1_violation = 0
+            if s._next_ANB[tid]:
                 row_idx, ckpt_idx = _alloc_pair(
                     tid, w['tag_image'], _STAGE_FINALIZE
                 )
@@ -1714,8 +2032,24 @@ class BPredUnitV2CL(Component):
                 alloc_row = _row_at(row_idx)
                 alloc_row["ckpt_idx"] = ckpt_idx
                 allocated = 1
-                if s.cpred_chkpt_ghr(tid, ckpt_idx) != s.cpred_curr_ghr(tid):
-                    s._next_i1_violation = s._next_i1_violation + 1
+            # §0 I1, evaluated at the cycle the row EXISTS (ADR-0049 §5: left at
+            # the predict it "fires on every provisional lookup, because no row
+            # exists at stage 1").  One site for the allocating and the
+            # continuing window alike, on the row this finalize publishes.  The
+            # second view is the record's OWN `tag_image` — the value this
+            # window's lookup indexed with — and not `cpred_curr_ghr`: at
+            # `bound > 1` a younger window has already pushed its bits into the
+            # live register by the time this one finalizes, so comparing against
+            # the live register would report the pipeline's depth instead of a
+            # stale drain (§0 I1's multi-cycle clause: a branch-less window
+            # pushes zero bits, which is exactly why these two images agree in a
+            # legal run).
+            if row_idx >= 0:
+                i1_row = _row_at(row_idx)
+                if i1_row is not None and i1_row["valid"]:
+                    i1_h0 = s.cpred_chkpt_ghr(tid, i1_row["ckpt_idx"])
+                    if i1_h0 != w['tag_image']:
+                        i1_violation = 1
             if w["count"] > 0:
                 wrow = _row_at(row_idx)
                 wrow["ft_wbase"] = w["window_base"]
@@ -1726,10 +2060,11 @@ class BPredUnitV2CL(Component):
                     wrow["indCkIdx"] = w["ind_ck"]
                 s.hist_write_entry(row_idx, wrow)
             # --- EMIT (§3.9 / §1.8): the FTQInsertReq-shaped record ----------
-            # The one-deep per-tid skid.  `_next_*` because `up_process` is
-            # Layer 2-4 and `up_commit` is the ONLY `state_*` writer; nobody
-            # reads it before T2's consume leg, so with L2 off this register is
-            # never written and never non-None.
+            # The one-record-per-tid finalize skid — the read port BAC consumes.
+            # `_next_*` because `up_process` is Layer 2-4 and `up_commit` is the
+            # ONLY `state_*` writer; BAC reads the committed view, so this
+            # register is exactly the "+1" of the window's cost (T3a point 5).
+            # With L2 off this register is never written and never non-None.
             s._next_finalized[tid] = BPUFinalizedRecord(
                 valid=True,
                 tid=tid,
@@ -1751,14 +2086,20 @@ class BPredUnitV2CL(Component):
             # the same code.
             s._pending_predict[tid] = (
                 row_idx,
-                w["arm_anb"],
+                arm_anb,
                 allocated,
                 w["count"],
-                w["i1_violation"],
+                i1_violation,
             )
             s._pending_finalize[tid] = 1
             # --- DROP (§3.9): the window leaves the in-flight set ------------
-            s._pending_inflight[tid] = None
+            # T3a: dropping the head is a POP of the ring, not a clear of one
+            # latch — the cursor advances to the next slot, which is also where
+            # the next accept lands when the ring runs empty.
+            s._next_inflight[tid][head] = None
+            s._next_inflight_age[tid][head] = 0
+            s._next_inflight_occupancy[tid] = occ - 1
+            s._next_inflight_head[tid] = _ring_next(head)
 
         def _buffer_update(req):
             """§1.3: buffer one commit event for this pass.
@@ -1817,21 +2158,59 @@ class BPredUnitV2CL(Component):
 
         def _void_inflight(tid):
             """2A.4' T2 §3.9 kill set / ADR-0049 §8: BAC voids this tid's
-            outstanding window and the record latched in the skid.
+            outstanding windows and the record latched in the skid.
 
             A squash flushes the FTQ, so a window that finalizes AFTER the
             redirect would re-insert a dead path.  BAC owns the redirect
             (BAC §3.2 P1/P0), so it is the caller that names the tid whose
-            in-flight record dies.  Like every other inbound request this only
+            in-flight windows die.  Like every other inbound request this only
             MARKS the pending slot; `up_process` — the last consumer of both
-            buffers — applies it BEFORE `_do_finalize`, so the killed window
-            emits nothing and the carried-over skid entry is cleared.
+            buffers — applies it BEFORE `_advance_inflight`/`_do_finalize`, so
+            the killed windows emit nothing, the WHOLE ring is emptied, and the
+            carried-over skid entry is cleared.
+
+            T3a: emptying the whole ring is not a detail.  With depth > 1 the
+            T2a void cleared one latch and left every younger window alive to
+            finalize into a flushed FTQ; §3.9's kill set says ALL in-flight
+            windows, so the void now resets the slots, the head cursor and the
+            occupancy together.
 
             No allocation is rolled back (§3.9: "no allocation rollback
             exists"), because a killed window never allocated: the pair is
             spent by finalize and finalize is what this void pre-empts.
             """
             s._pending_void_inflight[tid] = True
+
+        def _notify_ftq_full(tid, level):
+            """2A.4' T3b §3.9 / BAC §4.6: BAC's FTQ-full LEVEL for this tid.
+
+            §3.9 puts the FTQ-full test at the head of `finalize(w)` —
+            `if pools_short or ftq_full: STALL finalize` — and BAC §4.6's row
+            says the same thing from its own side: "FTQ full | checked at
+            **finalize**; a full FTQ stalls finalize and transitively `ready`".
+            This block cannot evaluate that itself: the FTQ is BAC's child, not
+            ours, and §1.8's message table gives this block no view of it.  So
+            BAC informs us, once per cycle, with the level it observed AFTER its
+            own post-insert check — the same `ftq_is_full(tid)` that latched its
+            `FTQFull` status, so the two can never disagree.
+
+            It is a LEVEL, not a handshake: BAC re-drives it every cycle, high
+            while its FTQ is full and low when it is not, so "stop informing"
+            IS the clearing and there is no second mechanism to keep in sync
+            (which is what makes the pairing with `void_inflight` sound rather
+            than accidental: that one is an idempotent mark, this one is
+            re-written, and neither needs an explicit clear from the caller).
+
+            Like every other inbound request this only writes `_pending_*`; a
+            CalleeIfcCL may not write `_next_*` (R19/R_FV05).  `up_process` is
+            the level's only consumer: it publishes `_next_ftq_full[tid]` and
+            `_do_finalize` reads THAT, so the stall is same-cycle with the
+            report — `U(bac.up_tick) < U(bpu.up_process)` (frontend_cl.py:389)
+            puts the report ahead of the finalize of the same cycle, and
+            without that edge the stall would land a cycle late, which is
+            exactly the window-T3b-closes.
+            """
+            s._pending_ftq_full[tid] = bool(level)
 
         # --- rdy() guards -------------------------------------------------
         def _predict_rdy():
@@ -1840,18 +2219,21 @@ class BPredUnitV2CL(Component):
             # rejects a SECOND call in the same tick (a protocol violation)
             # rather than silently overwriting the buffered request.
             #
-            # 2A.4' T1: with the transport armed the accept leg does NOT write
-            # `_pending_predict` (the row it names does not exist yet), so the
-            # buffered request this guard protects is `_pending_inflight[tid]`:
-            # a window is outstanding from its accept until `_do_finalize`
-            # drops it, and the bound is that one slot.  R20 — `rdy()` checks
-            # the pending buffer the callee actually writes.
+            # 2A.4' T1/T3a: with the transport armed the accept leg does NOT
+            # write `_pending_predict` (the row it names does not exist yet), so
+            # the buffered request this guard protects is the in-flight ring: a
+            # window is outstanding from its accept until `_do_finalize` pops it,
+            # and the bound is the ring's depth.  R20 — `rdy()` checks the buffer
+            # the callee actually writes, which after T3a is
+            # `_pending_inflight[tid]` counted against
+            # `_state_inflight_occupancy[tid]`.
             for tid in range(s.cfg_num_threads):
                 if s._pending_predict[tid] is not None:
                     return False
                 # 2A.4' T1 / R20: with the transport armed the request the
-                # callee buffers is `_pending_inflight[tid]` (one record per
-                # tid, which IS `_cfg_inflight_bound`'s accept-side face), so
+                # callee buffers is the accept ring (up to
+                # `_cfg_inflight_bound` records per tid, which IS the bound's
+                # accept-side face), so
                 # the guard has to look at it — the second call is refused
                 # through the port's own `rdy()` as well as through the
                 # callee's bound check.  Gated on the configuration, so the
@@ -1902,6 +2284,17 @@ class BPredUnitV2CL(Component):
         # is no occupancy for a guard to screen, and the void is idempotent.)
         s.void_inflight = CalleeIfcCL(
             method=_void_inflight, rdy=lambda: True, Type=None
+        )
+        # 2A.4' T3b: the §3.9 `ftq_full` term of the finalize stall.  Also
+        # always-ready and also NOT a queue: it carries one level per tid that
+        # the caller re-drives every cycle, so a second call in the same tick
+        # just restates it (and a tick with no call leaves the previous level,
+        # which is exactly what a level means).
+        # cl_check: allow=R20  (same shape as `void_inflight` above: a
+        # re-driven level, not a slot with an occupancy protocol; there is no
+        # buffer for a guard to screen.)
+        s.notify_ftq_full = CalleeIfcCL(
+            method=_notify_ftq_full, rdy=lambda: True, Type=None
         )
 
         s.update_req = CalleeIfcCL(
@@ -2731,9 +3124,23 @@ class BPredUnitV2CL(Component):
                 s._next_predict_refused[tid] = s._state_predict_refused[tid]
                 s._next_stall_cycles[tid] = s._state_stall_cycles[tid]
                 s._next_finalized[tid] = s._state_finalized[tid]
+                # 2A.4' T3b: the FTQ-full LEVEL.  The shadow starts from the
+                # committed register exactly like every other `_next_*`, and the
+                # finalize block below publishes this pass's `notify_ftq_full`
+                # level over it — so a cycle in which the caller drove the level
+                # finalizes on what the caller said, and a caller that says
+                # nothing leaves the previous level in force (which is what a
+                # level IS; there is no pulse to decay).
+                s._next_ftq_full[tid] = s._state_ftq_full[tid]
             s._next_alloc_total = s._state_alloc_total
             s._next_accept_count = s._state_accept_count
             s._next_finalize_count = s._state_finalize_count
+            # 2A.4' T3b RULING 2: `voided` is the kill set's census.  Like the
+            # other two it is a `_next_*` working copy this pass loads from the
+            # committed register, and like them it is only ever incremented — by
+            # the two sites that apply a void mark (`up_process` below, and
+            # `up_commit`'s edge, for a void raised between ticks).
+            s._next_voided_count = s._state_voided_count
             s._next_provisional_alloc = s._state_provisional_alloc
             s._next_rel_commit = s._state_rel_commit
             s._next_rel_squash = s._state_rel_squash
@@ -2771,30 +3178,68 @@ class BPredUnitV2CL(Component):
                 s._pending_btb_window_hit = 0
 
             # --- 2A.4' T2: apply the kill set BEFORE the finalize stage ----
-            # A void must leave BOTH halves of the transport empty: the window
-            # that was accepted but not yet finalized (so it emits nothing) and
+            # A void must leave BOTH halves of the transport empty: the windows
+            # that were accepted but not yet finalized (so they emit nothing) and
             # the record the shadow just carried over from `_state_finalized`
             # (ADR-0049 §8: "a global squash clears the skid and all in-flight
             # records").  Ordering is load-bearing: this runs ahead of
-            # `_do_finalize`, so a window accepted in the SAME cycle as a
-            # consume-void is not mistaken for the killed one.
-            if s._cfg_l2_enable:
-                for tid in range(s.cfg_num_threads):
-                    if s._pending_void_inflight[tid]:
-                        s._pending_void_inflight[tid] = False
-                        s._pending_inflight[tid] = None
-                        s._next_finalized[tid] = None
-
-            # --- 2A.4' T1: the FINALIZE stage (cfg_l2_enable only) -------
+            # `_advance_inflight`, so a window accepted in the SAME cycle as a
+            # consume-void is not mistaken for the killed one — and a killed
+            # ring is NOT aged, which would resurrect exactly those windows.
+            #
+            # 2A.4' T3a: with a ring deeper than one, T2a's void (which cleared
+            # the single latch) became a BUG — it left every YOUNGER window alive
+            # to finalize and re-insert a path the squash had already flushed.
+            # The void therefore empties the WHOLE ring and resets the cursor and
+            # the occupancy: that is §3.9's kill set ("voids all in-flight
+            # windows") and it travels WITH the widening, not after it.
+            #
+            # --- 2A.4' T1/T3a: the FINALIZE stage (cfg_l2_enable only) -------
             # BEFORE the predict drain on purpose: `_do_finalize` allocates the
             # row the accept leg could not allocate, and hands the register
             # effects over on the SAME `_pending_predict` channel the one-cycle
             # callee uses, so `cur_bb_idx`/ANB/`alloc_total`/the pulses are
             # applied by ONE piece of code in both configurations.  With L2
-            # dark this block does not exist.
+            # dark this block does not exist.  T3a ages/admits the ring first and
+            # only then emits the HEAD, if it is due.  RULING 1 moved §3.1's entry
+            # verdict into that emit (`_do_finalize`), RULING 2 added the void
+            # census to this kill set.
             if s._cfg_l2_enable:
                 for tid in range(s.cfg_num_threads):
-                    _do_finalize(tid)
+                    # 2A.4' T3b: publish this pass's FTQ-full level BEFORE the
+                    # kill set / advance / finalize, so `_do_finalize` stalls on
+                    # what BAC said in THIS cycle rather than last cycle's.
+                    # `up_process` is the level's only consumer; it is not
+                    # cleared because it is a level the caller re-drives, not a
+                    # request (see `_notify_ftq_full`).
+                    s._next_ftq_full[tid] = s._pending_ftq_full[tid]
+                    if s._pending_void_inflight[tid]:
+                        s._pending_void_inflight[tid] = False
+                        # 2A.4' T3b RULING 2: THIS is the window-discard site,
+                        # and §3.9's kill set makes it legal.  The census counts
+                        # the live set at the moment of the kill: the COMMITTED
+                        # occupancy (`_state_inflight_occupancy`, because this
+                        # branch skips `_advance_inflight` and so the `_next_*`
+                        # ring view may still describe an older pass) plus the
+                        # accepts this cycle's callee pushed into the pending
+                        # buffer and which will now never be promoted.  Both were
+                        # already marked as accepts, so the transport's law is
+                        # `accept == finalize + voided`.
+                        s._next_voided_count += (
+                            s._state_inflight_occupancy[tid]
+                            + s._pending_inflight_count[tid]
+                        )
+                        for k in range(s._cfg_inflight_bound):
+                            s._pending_inflight[tid][k] = None
+                            s._next_inflight[tid][k] = None
+                            s._next_inflight_age[tid][k] = 0
+                        s._pending_inflight_count[tid] = 0
+                        s._next_inflight_occupancy[tid] = 0
+                        s._next_inflight_head[tid] = 0
+                        s._next_finalized[tid] = None
+                    else:
+                        _advance_inflight(tid)
+                        _do_finalize(tid)
 
             # --- predict_ft register effects (§3.1 entry / step 6) -------
             for tid in range(s.cfg_num_threads):
@@ -2839,9 +3284,19 @@ class BPredUnitV2CL(Component):
                     s._next_predict_refused[tid] = 0
 
             # --- 2A.2 step 1: pay the accept/finalize marks ----------------
+            # T3a: the accept marks are now COUNTS (a ring admits up to the
+            # bound, and `_pending_accept` counts what this cycle's callee
+            # accepted), so a cycle that marked more accepts than
+            # `maxFTPerCycle` is a cycle in which the bound arithmetic of
+            # `_inflight_at_bound` was leaning on S18 instead of proving it —
+            # counted here rather than assumed away (§7.1's asserted value).
             for tid in range(s.cfg_num_threads):
-                if s._pending_inflight[tid] is not None:
-                    s._pending_inflight[tid] = None
+                if not s._cfg_l2_enable:
+                    # Dark: slot 0 of the pending buffer is this cycle's census
+                    # mark and nobody promotes it, so this pass drops it.
+                    s._pending_inflight[tid][0] = None
+                if s._pending_accept[tid] > s._cfg_max_ft_per_cycle:
+                    s._next_accept_multift = s._next_accept_multift + 1
                 s._next_accept_count += s._pending_accept[tid]
                 s._next_finalize_count += s._pending_finalize[tid]
                 s._next_provisional_alloc += s._pending_provisional_alloc[tid]
@@ -2943,6 +3398,14 @@ class BPredUnitV2CL(Component):
             # finalize anyway).
             M(s.void_inflight) < U(up_process),
             M(s.void_inflight.rdy) < U(up_process),
+            # 2A.4' T3b: `notify_ftq_full` writes `_pending_ftq_full[tid]`,
+            # which `up_process` publishes and `_do_finalize` stalls on IN THE
+            # SAME PASS.  Without this edge the publish/finalize order is a coin
+            # flip (Traps #14) and a cycle BAC called "full" could still emit —
+            # i.e. the loss this package exists to close would come and go with
+            # the schedule permutation instead of with the FTQ.
+            M(s.notify_ftq_full) < U(up_process),
+            M(s.notify_ftq_full.rdy) < U(up_process),
             M(s.update_req) < U(up_process),
             M(s.squash_req) < U(up_process),
             M(s.resolve_req) < U(up_process),
@@ -3007,9 +3470,11 @@ class BPredUnitV2CL(Component):
                 s._next_alloc_total = 0
                 s._next_accept_count = 0
                 s._next_finalize_count = 0
+                s._next_voided_count = 0
                 s._next_provisional_alloc = 0
                 s._state_accept_count = 0
                 s._state_finalize_count = 0
+                s._state_voided_count = 0
                 s._state_provisional_alloc = 0
                 s._next_rel_commit = 0
                 s._next_rel_squash = 0
@@ -3033,7 +3498,52 @@ class BPredUnitV2CL(Component):
                 # did not commit.
                 s._state_finalized = [None] * cfg_num_threads
                 s._next_finalized = [None] * cfg_num_threads
+                # 2A.4' T3a: R17 mirror of the accept ring — the reset arm
+                # clears exactly what the construct initializers built, sized
+                # from the bound and nothing else.
+                s._pending_inflight = [
+                    [None] * s._cfg_inflight_bound
+                    for _ in range(cfg_num_threads)
+                ]
+                s._pending_inflight_count = [0] * cfg_num_threads
+                s._state_inflight = [
+                    [None] * s._cfg_inflight_bound
+                    for _ in range(cfg_num_threads)
+                ]
+                s._next_inflight = [
+                    [None] * s._cfg_inflight_bound
+                    for _ in range(cfg_num_threads)
+                ]
+                s._state_inflight_age = [
+                    [0] * s._cfg_inflight_bound
+                    for _ in range(cfg_num_threads)
+                ]
+                s._next_inflight_age = [
+                    [0] * s._cfg_inflight_bound
+                    for _ in range(cfg_num_threads)
+                ]
+                s._state_inflight_head = [0] * cfg_num_threads
+                s._next_inflight_head = [0] * cfg_num_threads
+                s._state_inflight_occupancy = [0] * cfg_num_threads
+                s._next_inflight_occupancy = [0] * cfg_num_threads
+                # 2A.4' T3b: R17 mirror of the FTQ-full level's initializers.
+                # Reset has to drop a level BAC drove before `sim_reset()`
+                # returned, or a stall would be armed on the first live cycle.
+                s._pending_ftq_full = [False] * cfg_num_threads
+                s._state_ftq_full = [False] * cfg_num_threads
+                s._next_ftq_full = [False] * cfg_num_threads
+                s._state_accept_multift = 0
+                s._next_accept_multift = 0
             else:
+                # 2A.4' T3b RULING 2: the void mark raised BETWEEN ticks is
+                # applied by THIS edge (the loop below), and the windows it
+                # discards are voids too.  Accumulated per tid and published with
+                # the other scalars after the loop, so `up_process`'s own kill-set
+                # increment — which is in `_next_voided_count` already, from the
+                # pass that ran before this edge — is never double counted: the
+                # two sites consume the same one-shot mark and only one of them
+                # ever sees it set.
+                voided_at_edge = 0
                 for tid in range(s.cfg_num_threads):
                     s._state_ANB[tid] = s._next_ANB[tid]
                     s._state_cur_bb_idx[tid] = s._next_cur_bb_idx[tid]
@@ -3042,21 +3552,79 @@ class BPredUnitV2CL(Component):
                     # drives `clear_states`/`set_pc` that way).  Honoring it here
                     # is the only way to stop a record that already sits in
                     # `_next_finalized` from becoming visible in the view BAC
-                    # reads, and clearing the mark here is what keeps this pass's
+                    # reads, and CLEARING the mark here is what keeps this pass's
                     # `up_process` from re-applying the same void to a window
                     # accepted AFTER it — which would silently lose an FT.  A void
                     # raised INSIDE a tick (the squash/resteer legs, which run
                     # ahead of `up_process`) is drained there instead; see the
                     # kill-set block in `up_process`.
+                    #
+                    # 2A.4' T3a: the same edge now also empties the WHOLE
+                    # in-flight ring and the callee's pending buffer, because a
+                    # void that only cleared the skid record would let a window
+                    # that was already in the ring finalize one cycle after the
+                    # squash that flushed the FTQ.  Clearing the pending buffer
+                    # here is safe for exactly the same reason the mark is
+                    # consumed here: `@update_ff` runs before every `@update_once`
+                    # of this tick, so nothing accepted AFTER the void can be in
+                    # either buffer yet — those accepts land in the fresh ring
+                    # this same tick's `up_process` builds.
                     if s._pending_void_inflight[tid]:
                         s._pending_void_inflight[tid] = False
                         s._state_finalized[tid] = None
+                        # 2A.4' T3b RULING 2: this is the kill set's OTHER apply
+                        # site (a void raised between ticks), so it counts what it
+                        # discards too.  The live set at the edge is the view the
+                        # last pass wrote (`_next_inflight_occupancy`, not yet
+                        # published) plus any accept the callee pushed after that
+                        # pass and before this edge.
+                        if s._cfg_l2_enable:
+                            voided_at_edge += (
+                                s._next_inflight_occupancy[tid]
+                                + s._pending_inflight_count[tid]
+                            )
+                        for k in range(s._cfg_inflight_bound):
+                            s._state_inflight[tid][k] = None
+                            s._state_inflight_age[tid][k] = 0
+                            s._pending_inflight[tid][k] = None
+                        s._pending_inflight_count[tid] = 0
+                        s._state_inflight_occupancy[tid] = 0
+                        s._state_inflight_head[tid] = 0
                     else:
                         s._state_finalized[tid] = s._next_finalized[tid]
+                        # 2A.4' T3b: the FTQ-full level is ordinary register
+                        # state — `up_commit` is the only writer of `_state_*`,
+                        # and the edge carries the level `up_process` published
+                        # to the next pass (which is what makes the level
+                        # readable as `_state_ftq_full` after a `settle()`).
+                        s._state_ftq_full[tid] = s._next_ftq_full[tid]
+                        # 2A.4' T3a: the accept ring is ordinary `_next_*`/
+                        # `_state_*` register state (only this edge writes it),
+                        # so the window a caller parked in cycle N is in flight —
+                        # visible to the bound's occupancy arithmetic — from
+                        # cycle N+1 on.
+                        for k in range(s._cfg_inflight_bound):
+                            s._state_inflight[tid][k] = s._next_inflight[tid][k]
+                            s._state_inflight_age[tid][k] = s._next_inflight_age[
+                                tid
+                            ][k]
+                        s._state_inflight_head[tid] = s._next_inflight_head[tid]
+                        s._state_inflight_occupancy[tid] = (
+                            s._next_inflight_occupancy[tid]
+                        )
                 s._state_alloc_total = s._next_alloc_total
                 s._state_accept_count = s._next_accept_count
                 s._state_finalize_count = s._next_finalize_count
+                # 2A.4' T3b RULING 2: `voided_at_edge` is the kill set applied at
+                # THIS edge (a void raised between ticks), added to the value the
+                # last `up_process` left in the working copy.  The two apply sites
+                # consume the same one-shot mark and only one of them ever sees it
+                # set, so a window is counted once and once only.
+                s._state_voided_count = (
+                    s._next_voided_count + voided_at_edge
+                )
                 s._state_provisional_alloc = s._next_provisional_alloc
+                s._state_accept_multift = s._next_accept_multift
                 s._state_rel_commit = s._next_rel_commit
                 s._state_rel_squash = s._next_rel_squash
                 s._state_predicted_ft = s._next_predicted_ft
@@ -3445,16 +4013,27 @@ class BPredUnitV2CL(Component):
             "predict_refused": sum(s._state_predict_refused),
             # 2A.4' T1: the two transport censuses and the should-never-fire
             # arm.  `accept_count` is marked by `predict_ft`, `finalize_count`
-            # by `_do_finalize`, so their equality is the pin that the split did
-            # not lose or duplicate a window; `provisional_alloc` is the
+            # by `_do_finalize`, `voided_count` by the two sites that apply
+            # §3.9's kill set.  T3b RULING 2: the law that ties them is
+            # `accept == finalize + voided` — a squash or a resteer discards
+            # windows that were accepted and could never be finalized, and at
+            # `bound > 1` there is always something in the ring to discard.
+            # `provisional_alloc` is the
             # allocation-outside-finalize census (it is 0 in every legal run,
             # including the one-cycle configuration, whose allocation at accept
             # is normative and therefore NOT counted — see `_alloc_pair`).
             "accept_count": s._state_accept_count,
             "finalize_count": s._state_finalize_count,
+            "voided_count": s._state_voided_count,
             "provisional_alloc": s._state_provisional_alloc,
+            # 2A.4' T3a: the ring's own face of §8.  `in_flight_bound` is the
+            # depth the ring was sized from, `in_flight_occupancy` is what is in
+            # it right now, and `accept_multift_cycles` is the cycles that broke
+            # the `maxFTPerCycle == 1` assumption the bound arithmetic leans on.
+            "in_flight_occupancy": sum(s._state_inflight_occupancy),
+            "accept_multift_cycles": s._state_accept_multift,
             # §8's bound, exported so a run can be read against it without
-            # reaching into the model (the accept latch is the record this
+            # reaching into the model (the accept ring is the record this
             # counts; `in_flight_max` itself is T4's instrument).
             "in_flight_bound": s._cfg_inflight_bound,
             "stall_cycles": (

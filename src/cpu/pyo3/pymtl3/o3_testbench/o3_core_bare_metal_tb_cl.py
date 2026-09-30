@@ -51,7 +51,7 @@ class O3CoreBareMetalTbCL(Component):
         max_cycles=1_000_000,
         cfg_initial_pc=0,
         cfg_l2_enable=False,
-        cfg_predict_latency=1,
+        cfg_predict_latency=2,
     ):
         s._cfg_exit_addr = exit_addr
         s._cfg_max_threads = max_threads

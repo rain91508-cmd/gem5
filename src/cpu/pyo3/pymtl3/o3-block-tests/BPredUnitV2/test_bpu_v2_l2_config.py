@@ -50,10 +50,17 @@ def build(**over):
 
 
 def one_predict(dut):
-    """One real `predict_ft` (allocates a row) and the ticks that commit it."""
+    """One real `predict_ft` (allocates a row) and the ticks that commit it.
+
+    2A.4' T3a: the window now spends `predict_latency x maxFTPerCycle` cycles in
+    the in-flight ring before `_do_finalize` emits it, and one more edge before
+    the record is in the `_state_*` view a reader sees — so the settle is
+    `bound + 1` ticks, which is exactly the two ticks these pins used at bound 1
+    and says out loud where the extra cycle at a wider bound comes from.
+    """
     resp = predict(dut, WBASE, [mk_rec(0, target=0x9000)])
-    dut.sim_tick()
-    dut.sim_tick()
+    for _ in range(dut._cfg_inflight_bound + 1):
+        dut.sim_tick()
     return resp
 
 
@@ -89,27 +96,44 @@ class TestL2ConfigurationSurface:
         ), "L2 is the SAME window organization, not a second array design"
         assert b.l2._cfg_slots == b.btb._cfg_slots
 
-    def test_predict_latency_is_stored_and_defaults_to_one(self):
-        """2A.4' T2b moved the default from the architectural 2 to the
-        implemented 1: the accept skid holds one record per tid, so a latency
-        of 2 asks for a bound the storage cannot keep. `params.py` carries the
-        same value, and the widen-to-the-bound leg is 2A.6."""
+    def test_predict_latency_is_stored_and_defaults_to_two(self):
+        """2A.4' T3a restores §7.1's architectural default of 2.  T2b had
+        lowered it to the depth the storage could keep (one record per tid) and
+        RAISED on anything above that; the accept skid is now a ring of exactly
+        `predict_latency x maxFTPerCycle` slots, so the default is the spec's
+        again and `params.py` carries the same value."""
         b = build(cfg_l2_enable=True)
-        assert b._cfg_predict_latency == 1
-        assert b._cfg_inflight_bound == 1, (
-            "bound == latency x maxFTPerCycle (S18), and the skid is that deep"
+        assert b._cfg_predict_latency == 2
+        assert b._cfg_inflight_bound == 2, (
+            "bound == latency x maxFTPerCycle (S18), and the ring is that deep"
+        )
+        assert len(b._state_inflight[0]) == b._cfg_inflight_bound, (
+            "the ring is SIZED FROM the bound at construct time — there is no "
+            "literal depth anywhere for the two to disagree"
         )
         assert b._cfg_bpu_latency == 1, (
             "S9: the L1 stage answers in the cycle it is asked; latency is the "
             "L2's, and it is generic — nothing may assume a particular value"
         )
 
-    def test_a_latency_above_the_implemented_skid_is_rejected(self):
-        """Refusing beats degrading: with a one-deep skid, latency 2 would turn
-        every second window into a bound refusal and read like a throughput bug
-        in a configuration that was never built."""
-        with pytest.raises(ValueError, match="needs the full in-flight skid"):
-            build(cfg_l2_enable=True, cfg_predict_latency=2)
+    def test_a_latency_of_two_is_constructible_and_sizes_the_ring(self):
+        """2A.4' T3a DROPS T2b's `latency > 1` raise.  That guard was honest
+        while the skid held one record — refusing beat degrading — but its
+        premise was the storage, not the specification, and the storage now
+        keeps the whole bound.  What must still be refused is a bound the ring
+        cannot be sized from."""
+        b = build(cfg_l2_enable=True, cfg_predict_latency=2)
+        assert b._cfg_inflight_bound == 2
+        assert len(b._pending_inflight[0]) == 2
+        assert len(b._next_inflight[0]) == 2
+        assert len(b._next_inflight_age[0]) == 2
+
+    def test_a_latency_of_three_sizes_the_ring_to_three(self):
+        """No hard-coded 2: the depth is the configuration, not a constant this
+        file happens to have tested."""
+        b = build(cfg_l2_enable=True, cfg_predict_latency=3)
+        assert b._cfg_inflight_bound == 3
+        assert len(b._next_inflight[0]) == 3
 
     def test_a_zero_latency_with_l2_enabled_is_rejected(self):
         with pytest.raises(ValueError, match="cfg_predict_latency must be >= 1"):

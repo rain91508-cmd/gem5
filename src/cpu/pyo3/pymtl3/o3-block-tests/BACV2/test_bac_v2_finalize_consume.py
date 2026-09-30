@@ -53,6 +53,24 @@ L2 = dict(cfg_l2_enable=True, cfg_predict_latency=1)
 ONE_CYCLE_BB_IDX = 7  # the scripted one-cycle response's row, a distractor here
 
 
+def inflight_empty(bpu, tid=0):
+    """2A.4' T3a: "nothing is accepted-but-unfinalized", in ring terms.
+
+    Before T3a this was one read — `_pending_inflight[tid] is None`, the single
+    accept latch.  The accept skid is now a ring of `_cfg_inflight_bound` slots
+    plus a same-cycle pending buffer, so the statement needs both halves empty:
+    no window waiting to be promoted AND no window promoted-but-not-yet-emitted.
+    At the `cfg_predict_latency=1` these pins drive, promotion and emit share a
+    cycle, so the ring is empty exactly when the old latch was.
+    """
+    return (
+        all(r is None for r in bpu._pending_inflight[tid])
+        and bpu._pending_inflight_count[tid] == 0
+        and all(r is None for r in bpu._state_inflight[tid])
+        and bpu._state_inflight_occupancy[tid] == 0
+    )
+
+
 def _insert_fields(req):
     """The ten `FTQInsertReq` payload fields, in §1.1's order."""
     return (
@@ -469,14 +487,16 @@ class TestBACV2SquashDiscardsTransport:
         BAC reads."""
         dut, bpu, ftq = build(records=())
         cycle(dut, make_tick_req())  # accept W0
-        assert dut.bpu._pending_inflight[0] is None  # finalize already drained it
+        # `bpu` is the harness's scripted wrapper; the transport lives in the
+        # REAL child, which is what these reads must go through (`dut.bpu`).
+        assert inflight_empty(dut.bpu)  # finalize already drained it
         assert dut.bpu.finalized_record(0) is None  # committed at the next edge
 
         cycle(dut, make_tick_req())  # consume W0 + accept W1
-        assert dut.bpu._pending_inflight[0] is None
+        assert inflight_empty(dut.bpu)
         cycle(dut, squash_req(0x9000))  # the squash voids what W1 left behind
-        assert (
-            dut.bpu._pending_inflight[0] is None
+        assert inflight_empty(
+            dut.bpu
         ), "the accepted window survived the squash"
         cycle(dut, make_tick_req())
         assert (
@@ -506,7 +526,7 @@ class TestBACV2SquashDiscardsTransport:
             i.ftq_start_pc == 0x1000 for i in ftq.inserts
         ), "the resteer left the dead window in flight"
         assert dut.get_pc(0) >= 0x9000
-        assert dut.bpu._pending_inflight[0] is None
+        assert inflight_empty(dut.bpu)
 
     def test_clear_states_voids_the_transport_too(self):
         """§3.5's reset is a committed-front reset: the outstanding window and
