@@ -659,7 +659,73 @@ exercised); (c) `transport_census.py` gains `--l2 N` reporting peak vs bound; (d
 BACV2/BPredUnitV2 green at their new baselines, with the bound pins amended from 1 to
 the configured value and a new pin that a void clears a **multi-entry** ring.
 
+#### T5 — the L2 access path: probe at accept, allocate-always-in-L2, L1 ← L2 fill — **IN PROGRESS**
+
+**Why this is the next package and not the retry.** §3.9's `RETRY` compares
+`(terminal_idx, end_pc, pred_target)_L2` against the provisional triple. There is
+no L2 answer to read: `s.l2` is constructed when `cfg_l2_enable` and is touched by
+nothing — `test_nothing_ever_reaches_the_l2_array` is a passing pin of that fact.
+Wiring the compare first would build a mechanism that can never fire, against a
+table that is permanently empty, which is the dead-surface class step 1 deleted.
+So the L2 array has to be given its reads, its installs and its fill law first.
+
+**Mechanism (all of it already normative; this package implements, it does not
+decide).**
+1. **Probe at accept.** `predict_ft` issues `s.l2.window_req(...)` with the **same
+   window key** in the **same cycle** as the L1 read (§1.8: "btb_window_req (L1) /
+   L2 probe | same window key, same cycle"). **An L1 hit does NOT cancel the L2
+   probe** — the spec's own reason is that discarding the L2 response breaks
+   `L1 ⊆ L2` bookkeeping, so no `if l1_hit: skip_l2` shortcut is allowed.
+2. **Keep the L2 result with the window.** The L2's answer for the window is stored
+   in the in-flight record and consumed at finalize. **This package does NOT
+   compare it and does NOT retry** — it lands the read, the write and the fill, and
+   the L2's answer is used only for the `L1 ← L2` fill decision below. Stated
+   plainly so nobody reads a silent compare into it.
+3. **Allocate always in L2.** Every install path that today writes L1 also installs
+   into L2 (`§1.8`/ADR-0021's "always allocates in L2", whose antecedent ADR-0048
+   moved to the **resolve** event). One install, two arrays, same
+   update-if-disagreeing law in each — L1's admission no-op from 2A.0 is not
+   duplicated logic to re-derive; it is one rule applied to each array.
+4. **The fill at finalize.** §3.9's last line: `if L2_hit and L1_miss: L1 ← L2
+   fill`, capacity-driven and **independent of the retry decision**, and a fill is
+   never droppable (a record L1 lacks is invisible to L1 forever), whereas an
+   *update* may be dropped and counted.
+5. **Ports and the write law follow.** Two arrays means one 1R1W port each, so the
+   §7.1 "1R1W per array, read-first" accounting becomes real instead of nominal.
+   Where one cycle wants both an install and a fill on the same array, §3.9's
+   priority (older squash → younger resteer → **fill → update**) decides, and
+   `l1_update_dropped` counts rather than asserts. **If a clean implementation of
+   1–4 forces a port decision that is not already written down, that is a plan gap
+   to report — do not settle it in code.**
+6. **`L1 ⊆ L2` is the acceptance invariant**, and it must be checked by a census or
+   an assertion, not argued: every valid L1 entry exists in L2.
+
+**Amends, does not delete:** `test_nothing_ever_reaches_the_l2_array` (2A.1) now
+asserts the OPPOSITE — with L2 on, an install must reach L2. Keep its strong form
+inverted as a pin, and keep the L2-off half of that class (the dark path touches
+nothing).
+
+**Acceptance.**
+- **L2-off is byte-identical** (the L2 code path does not exist when disabled):
+  gate `bge/bne/bgeu` pass and `add` 2454 / `bge` 2727 stay **0-line** retire-log
+  diffs vs the pre-T1 tree.
+- **Armed, bound 2:** add/bge/bne/sw still `exit=1`; censuses `l2_reads > 0`,
+  `l2_hits > 0`, `fills > 0` on a branch-heavy ELF, `provisional_alloc == 0`,
+  conservation `accept == finalize + voided + live` exact.
+- **A non-vacuity mutation for every new number**: deleting the L2 probe must make
+  `fills` and the `L1 ⊆ L2` check fail, not merely change a count.
+- **`L1 ⊆ L2` holds at the end of every armed run.**
+- Suites green at their new baselines; **no cycle-exactness claim** — with L2 on,
+  cycles are expected to move and that is legitimate.
+
+**Sequencing after T5:** T6 = the front registers (`_state_*` per speculative view
+plus a `front` copy) and the §3.9 triple compare + retry + kill set; T7 = 2A.6's
+`ready`/`Busy`/`FinalizeStall`/`Retrying`, retiring the accept-side `hist_full`
+reject in the armed configuration, and the full write-law sweep; then 2B = TAGE.
+
 ### 2A.6 — Write law, ports, `ready`/Busy, the bound and the skid
+
+
 
 
 - **Files:** BPU (`ready`, Busy/FinalizeStall/Retrying states per §6.1; FTQ-full
