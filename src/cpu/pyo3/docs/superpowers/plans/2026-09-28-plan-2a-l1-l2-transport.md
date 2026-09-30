@@ -484,6 +484,49 @@ same pass-through from `o3_control`/frontend, which is part of this package.
 
 
 
+#### T2b — the armed core, and what the first L2-on run said — **DONE `cace216374` / `e412966279`**
+
+- **Threading.** `cfg_l2_enable` + `cfg_predict_latency` now flow
+  `O3CoreCL → FrontendV2 → BACV2 → BPredUnitV2CL`, and the bare-metal TB takes
+  them, so `run_elf(...)` and `commit_log.py --l2 1` build an armed core.
+- **First composed L2-on run (`predict_latency = 1`, pinned permutation seed):**
+  `exit=1` on add 2456 (+2), bge 2729 (+2), bne 2485 (+2), sw 2395, lrsc 19293
+  (+3), mi-csr 3529. **The +2 is the expected shape, not a missed cost:**
+  generation runs one cycle ahead of the consume, so the FT stream shifts by a
+  cycle and steady-state throughput is preserved — one cycle to fill, one to
+  drain. Census on add: `accept == finalize == 1057`, `provisional_alloc == 0`,
+  peak in-flight `1 <= bound 1`.
+- **`ready` did not become a port in this stage, and that is a decision, not an
+  omission.** The bound is already enforced twice — a side-effect-free refusal in
+  the callee and a one-deep skid that cannot hold a second record — and the armed
+  run never exceeds it. A port reporting a condition the storage already enforces
+  would be a third place for the same law to drift, so it waits for 2A.6, where
+  `Busy`/`FinalizeStall`/`Retrying` give it something to arbitrate.
+- **The default moved from the architectural 2 to the implemented 1.** I added a
+  raise for `latency > 1` expecting it to protect a default; it instead made 14
+  L2-enabled tests unconstructible, because the accept skid holds ONE record per
+  tid and bound = latency × maxFTPerCycle. An unconstructible default is worse
+  than a narrower one: `params.py` says 1 with the reason, the raise stays
+  (refusing beats silently degrading every second window into a bound refusal),
+  and the widen-to-the-bound leg is explicitly 2A.6's. Amended pins: the default
+  is 1; `test_two_windows_travel_in_order_one_emit_per_cycle` asserts bound 1 and
+  says why its two windows are sequential — in-order *advance* is the property it
+  checks, two-at-once is separately pinned by the bound-refusal test.
+- **Instrument added:** `tools/diag/transport_census.py` (peak in-flight is
+  sampled by the driver, not stored in the model).
+- **Two findings it surfaced, filed rather than papered over:** task **#33** —
+  `accept_count` counts rows with L2 off and windows with L2 on, so the dark run
+  is not yet a valid control for the armed one; and a pre-existing
+  `commit_log.py` `IndexError` on `rv64mi-p-csr` that fires in **both**
+  configurations, so that crash was tool damage, not transport damage — the armed
+  run passes csr on the pytest path.
+- **Verified:** BPredUnitV2 306+1xf, BACV2 110, FTQ 168, Fetch 208, Decode 115,
+  FrontEnd 16; L2-off gate 3 passed and `add`/`bge` retire logs 0-line diffs vs
+  the pre-T1 tree.
+- **Next is T3** — the L2 probe, the finalize triple compare and the retry leg,
+  which needs the `front` registers T1 named as debt. 2A.6 still owes the wider
+  skid, the write law and `ready`.
+
 ### 2A.6 — Write law, ports, `ready`/Busy, the bound and the skid
 - **Files:** BPU (`ready`, Busy/FinalizeStall/Retrying states per §6.1; FTQ-full
   check moves from BAC's post-insert leg to a **finalize stall**; `hist_full`
