@@ -182,14 +182,25 @@ class TestL2IsInertUntilLatencyOpens:
         )
 
     def test_nothing_ever_reaches_the_l2_array(self):
-        """A predict plus a taken resolve/corrective must leave L2 EMPTY.
+        """2A.1's inertness pin, AMENDED IN PLACE by 2A.4' T5 — the claim is now
+        the OPPOSITE for the armed half, and the dark half is kept whole.
 
-        RULING A amends the *drive*, not the claim: with the transport armed the
-        resolve must name the row the FINALIZE produced, because the accept
-        response names none. The strong form stays — no request was ever served
-        by the L2 — because T1 implements the transport only; the L2 probe is a
-        later stage, so any L2 traffic here is a bug.
+        Plan 2026-09-28 §T5 "Amends, does not delete": *with L2 on, an install
+        must reach L2*.  The 2A.1/T1 form of this test asserted `count == 0`
+        because the L2 probe and the allocate-always-in-L2 leg did not exist yet
+        and any L2 traffic was a bug.  T5 point 3 makes reaching L2 the LAW
+        (§1.8/ADR-0021's "always allocates in L2", whose antecedent ADR-0048
+        moved to the resolve event), so the pin is reversed rather than removed:
+        it is now the check that the dual install really is dual, which is also
+        the thing that makes `L1 ⊆ L2` true by construction.
+
+        The half that stays: with `cfg_l2_enable=False` there is no L2 array to
+        reach at all and the access path's censuses cannot move.  That is the
+        dark path this package must not touch, and it is the L2-off control the
+        gate measures.
         """
+        # ---- armed: an install MUST reach L2 (and must reach L1 in the same
+        # ---- stroke, from the one install request) --------------------------
         b = build(cfg_l2_enable=True)
         one_predict(b)
         fin = b.finalized_record(0)
@@ -197,19 +208,76 @@ class TestL2IsInertUntilLatencyOpens:
         # The resolve + corrective pair a mispredict really produces: the one
         # path that writes an array today (ADR-0048 R2/R6).
         correct(b, fin.bb_idx, WBASE, 0x9000, True)
-        assert b.l2.window_req(BTBWindowReq(start_pc=WBASE, tid=0)).count == 0, (
-            "the L2 array must still be empty after a predict + a taken "
-            "resolve/corrective pair; something probed or installed into it"
+        l2_hit = b.l2.committed_window(WBASE)
+        assert l2_hit.count == 1, (
+            "T5 point 3: the taken resolve installed into L1 only. Every install "
+            "path that writes L1 must install into L2 as well — §1.8/ADR-0021's "
+            "allocate-always-in-L2 is what makes L1 eviction harmless."
         )
-        # The L1 array, by contrast, did take the install.
-        assert b.btb.window_req(BTBWindowReq(start_pc=WBASE, tid=0)).count == 1
+        assert b.btb.committed_window(WBASE).count == 1, (
+            "the same install still reaches L1 — point 3 adds an array, it does "
+            "not move the install out of the one that prediction reads"
+        )
+        # The install that reached L2 carried the SAME payload to BOTH arrays: the
+        # one rule applied twice, not a second copy of it.
+        assert (
+            b.l2.committed_window(WBASE).records[0].target
+            == b.btb.committed_window(WBASE).records[0].target
+            == 0x9000
+        )
+        # The accept probed L2 with this window's key (point 1) — one read, and
+        # it happened whether or not L1 held the window.
+        assert b._state_l2_reads == 1
+        assert b._state_l1_subset_violation == 0
+        b.assert_should_never_fire()
+
+        # ---- dark: the one-cycle configuration touches NOTHING of the L2 ------
+        d = build()
+        assert getattr(d, "l2", None) is None, (
+            "L2Enable=false constructs no array, so the dark path cannot reach "
+            "one — the geometry pin above is the same fact from the cfg side"
+        )
+        # The one-cycle path allocates at accept, so the row index is on the
+        # predict response itself (§3.1's synchronous answer) — and the resolve
+        # names that row.
+        resp = predict(d, WBASE, [mk_rec(0, target=0x9000)])
+        assert resp.bb_idx >= 0
+        # The row is allocated through the SM's pending buffer, so the resolve may
+        # only name it once the edge has committed it (§4.2's H0 visibility; the
+        # same two ticks `one_member_bb` waits in the install suite).
+        d.sim_tick()
+        d.sim_tick()
+        correct(d, resp.bb_idx, WBASE + 0x10, 0x9000, True)
+        assert d.btb.committed_window(WBASE).count == 1, (
+            "L1's install is unchanged by T5 — the dual leg is additive and the "
+            "one-cycle path keeps exactly the array it always wrote"
+        )
+        # The access path's censuses are dark-configured zeros: the code that
+        # moves them does not exist when `cfg_l2_enable` is false.
+        assert d._state_l2_reads == 0
+        assert d._state_l2_hits == 0
+        assert d._state_fill_count == 0
+        assert d._state_l1_update_dropped == 0
+        assert d._state_l1_subset_violation == 0
+        d.assert_should_never_fire()
 
     def test_the_l2_ports_are_never_called_by_the_one_cycle_path(self):
-        """Replacement state is the observable: any L2 read or install would
-        have promoted a way, and 2A.1 must not touch it at all."""
+        """Replacement state is the observable, and T5 sharpens what it means.
+
+        With the transport DARK (`cfg_l2_enable=False`) there is no L2 to call —
+        the array is not even constructed, pinned above.  With it ARMED the probe
+        does fire, and §1.2's read law still holds it harmless when L2 has no
+        answer: a window L2 does not hit promotes NO way, so the first probe of a
+        cold array leaves `_state_lru` exactly as reset.  That is the surviving
+        half of this 2A.1 pin, and it is the read-first/dark-read property §7.1
+        depends on; the hit-promotes half is pinned in `test_bpu_v5_l2_access.py`.
+        """
         b = build(cfg_l2_enable=True)
         before = list(b.l2._state_lru)
         one_predict(b)
+        assert b._state_l2_reads == 1, (
+            "the probe fired — this is no longer a pin of an absent L2 read"
+        )
         assert (
             list(b.l2._state_lru) == before
-        ), "L2 replacement state moved — the array was probed or written"
+        ), "a MISS probe promoted a way: the L2 read is not the pure read §1.2 says"

@@ -410,13 +410,56 @@ class BPredUnitV2CL(Component):
                 tid, pc, inst_size, br_type, is_call, is_uncond, ckpt_idx
             ):
                 return
-            if not s.btb_update_req.rdy():
-                return
-            s.btb_update_req(
-                _make_btb_update_req(
-                    tid, pc, target, br_type, inst_size, is_call, is_uncond
+            if not s._cfg_l2_enable:
+                # The one-cycle configuration: one array, one port, unchanged.
+                if not s.btb_update_req.rdy():
+                    return
+                s.btb_update_req(
+                    _make_btb_update_req(
+                        tid, pc, target, br_type, inst_size, is_call, is_uncond
+                    )
                 )
+                return
+            # --- 2A.4' T5 point 3: ONE install, TWO arrays --------------------
+            # §1.8/ADR-0021's "always allocates in L2" — whose antecedent
+            # ADR-0048 moved to the RESOLVE event, and this is the only install
+            # path there is.  The SAME `BTBUpdateReqV2` object goes to both
+            # arrays: the update-if-disagreeing admission no-op is 2A.0's rule
+            # and it lives inside `BTBv2CL` (`_record_agrees`/`_group_agrees`),
+            # so applying it "per array" means applying it twice to two instances
+            # of the one class.  There is deliberately no second copy of that
+            # comparison here — a BPU-side re-derivation is exactly how the two
+            # arrays would start disagreeing about what "already says this" means.
+            req = _make_btb_update_req(
+                tid, pc, target, br_type, inst_size, is_call, is_uncond
             )
+            # §3.9's write priority: fill → update.  A fill claimed L1's write
+            # port in THIS pass (§7.1: 1R1W per array), so this update loses the
+            # cycle and is DROPPED AND COUNTED.  Losing it is safe for the reason
+            # §3.9 gives — the refill path recovers it on the next mismatch — and
+            # it is exactly why the counter is an instrument and not an assert.
+            # The same window is exempt: §3.6 admission rule 1 merges a window's
+            # installs into one write, so it is one port cycle, not a collision.
+            if s._l1_fill_claim >= 0:
+                fill_rival = pc - (pc % s._cfg_ft_size)
+                if fill_rival != s._l1_fill_claim:
+                    s._next_l1_update_dropped = (
+                        s._next_l1_update_dropped + 1
+                    )
+                    return
+            # The dual install is ATOMIC, and that is what makes `L1 ⊆ L2` hold
+            # by construction rather than by hope: if either array cannot take
+            # the write, NEITHER gets it.  Dropping only L2's leg would put a
+            # record in L1 that L2 has never seen — the one shape from which a
+            # later L2 eviction can never recover, because L2 is the authority.
+            # Dropping both merely defers: an unadmitted taken conditional
+            # mispredicts on every execution and each mispredict re-enters this
+            # corrective (the retry argument already documented above).
+            if not s.btb_update_req.rdy() or not s.l2_update_req.rdy():
+                s._next_l1_update_dropped = s._next_l1_update_dropped + 1
+                return
+            s.btb_update_req(req)
+            s.l2_update_req(req)
 
         # cl_check: const_func
         def _slot_type(rec):
@@ -476,8 +519,11 @@ class BPredUnitV2CL(Component):
         # 16 x L1 sets, 8 ways.  Constructed ONLY when enabled, so the default
         # tree is bit-identical to the one-cycle configuration; a probe-less
         # 131k-record array would slow every block test for nothing.
-        # 2A.1 stops here: nothing reads or writes `l2` until 2A.5 opens the
-        # latency, and 2A.5's exit is the first place a cycle value may move.
+        # 2A.1 stopped here ("read by nobody, written by nobody"), and
+        # `test_bpu_v2_l2_config` pinned that.  2A.4' T5 lifts the pin and gives
+        # the array its three legs: the accept-time probe (point 1), the
+        # install that always lands in L2 too (point 3) and the finalize-domain
+        # fill back into L1 (point 4).
         if cfg_l2_enable:
             s.l2 = BTBv2CL(  # cl_check: allow=R30
                 cfg_num_sets=cfg_btb_num_sets * cfg_l2_sets_multiplier,
@@ -486,6 +532,17 @@ class BPredUnitV2CL(Component):
                 cfg_ft_size=cfg_ft_size,
                 cfg_num_threads=cfg_num_threads,
             )
+            # 2A.4' T5 point 1/3: the L2 array's two caller legs, mirroring L1's
+            # `btb_window_req_caller` / `btb_update_req` exactly.  They exist only
+            # with the array, so the dark tree is bit-identical and no unused port
+            # is elaborated (R29).  §1.8's row is
+            # "`btb_window_req` (L1) / L2 probe | same window key, same cycle",
+            # and both arrays are the SAME `BTBv2CL` class: same window
+            # organization (§3.6), same install law, one 1R1W port each (§7.1).
+            s.l2_window_req_caller = CallerIfcCL(Type=None)
+            s.l2_window_req_caller //= s.l2.window_req
+            s.l2_update_req = CallerIfcCL(Type=None)
+            s.l2_update_req //= s.l2.update_req
         if cfg_cpred_type == "gshare":
             s.cpred = GshareV2CL(
                 cfg_ghr_width=cfg_ghr_width,
@@ -751,6 +808,56 @@ class BPredUnitV2CL(Component):
         s._pending_accept = [0] * cfg_num_threads
         s._pending_finalize = [0] * cfg_num_threads
         s._pending_provisional_alloc = [0] * cfg_num_threads
+        # --- 2A.4' T5: the L2 access path's own censuses ---------------------
+        # §7.1's instruments for the access path, one law per number:
+        #   `l2_reads`   — every ACCEPT probes L2 with the window's own key
+        #                  (§1.8 "same window key, same cycle").  An L1 hit does
+        #                  NOT suppress it, so `l2_reads` tracks `accept_count`
+        #                  and NOT `accept_count - l1_hits`; §1.8's stated reason
+        #                  is that discarding the L2 answer breaks `L1 ⊆ L2`
+        #                  bookkeeping.
+        #   `l2_hits`    — probes whose response carried members.
+        #   `fill_count` — finalize-domain `L1 ← L2` fills (§3.9's last line).
+        #   `l1_update_dropped` — L1 *updates* the port could not take because a
+        #                  FILL claimed it, or because the dual install could not
+        #                  be issued atomically.  COUNTED, never asserted (§3.9:
+        #                  dropping an update is safe because the refill path
+        #                  recovers it on the next mismatch).
+        #   `l1_subset_violation` — should-never-fire: an L1 record that L2 does
+        #                  not carry.  This is point 6 as a NUMBER, not a
+        #                  paragraph; `assert_should_never_fire` fails on it.
+        # R19/R_FV05: the probe runs inside the `predict_ft` callee, so its two
+        # verdicts are buffered as `_pending_*` counts and paid by `up_process`,
+        # exactly like `_pending_btb_window_hit`.  The three finalize-domain
+        # counters are written straight into `_next_*` by `_do_finalize` /
+        # `_do_btb_install`, which are `up_process` code.
+        s._pending_l2_reads = 0
+        s._pending_l2_hits = 0
+        s._state_l2_reads = 0
+        s._state_l2_hits = 0
+        s._state_fill_count = 0
+        s._state_l1_update_dropped = 0
+        s._state_l1_subset_violation = 0
+        s._next_l2_reads = 0
+        s._next_l2_hits = 0
+        s._next_fill_count = 0
+        s._next_l1_update_dropped = 0
+        s._next_l1_subset_violation = 0
+        # §7.1's "1R1W per array, read-first" becomes a REAL accounting the moment
+        # two arrays exist, and §3.9's write priority (older squash → younger
+        # resteer → **fill → update**) is what decides it.  The claim is a
+        # SAME-PASS combinational fact, not a register: the fill is issued by
+        # `_do_finalize` and the update by `_do_resolve`, both inside
+        # `up_process`, in that order, so the claim needs no `_state_*` mirror and
+        # must not have one (a register here would say "last cycle's fill", which
+        # is not the cycle the priority law is about).  It holds the WINDOW BASE
+        # the fill claimed, not a bare boolean: §3.6's admission rule 1 merges a
+        # window's installs into ONE write, so an update of the very same window
+        # shares the fill's port cycle instead of competing with it.
+        # cl_check: allow=R_VAR  (same-pass claim, deliberately not `_pending_` /
+        # `_next_` / `_state_`: cleared at the top of `up_process`, written by
+        # `_do_finalize`, read by `_do_resolve` — all inside one pass.)
+        s._l1_fill_claim = -1
         # --- 2A.4' T1: the one-deep per-tid finalize skid ----------------
         # §3.9's EMIT line lands here and stays here until T2 gives BAC the
         # consume leg: `l2` OFF never writes it (the finalize block is gated on
@@ -1242,6 +1349,46 @@ class BPredUnitV2CL(Component):
                 s._pending_btb_window_hit = s._pending_btb_window_hit + 1
             return resp
 
+        def _l2_probe(req):
+            """2A.4' T5 point 1: the L2 probe, issued AT ACCEPT with L1's own key.
+
+            §1.8's message row is normative and its two halves are both load
+            - bearing: "`btb_window_req` (L1) / L2 probe | **same window key,
+            same cycle**".  Same cycle: BAC issues the L1 window read and
+            `predict_ft` in one tick, and this call sits inside `predict_ft`, so
+            the two reads are the same cycle by construction — which is also why
+            the probe is taken from `req.window_base` (the key the L1 read was
+            issued with) rather than from anything this stage recomputes.  Same
+            key: the response carries `window_base` back, and the T5 pins compare
+            the two.
+
+            **There is deliberately no `if l1_hit: skip_l2` shortcut here, and
+            adding one is a spec violation, not an optimisation.**  §1.8 states
+            the rule and its reason together — "an L1 hit does **not** cancel the
+            L2 probe: discarding the L2 response would break `L1 ⊆ L2`" — because
+            the L2's answer is what §3.9's fill decision consumes and what keeps
+            the two arrays' bookkeeping reconcilable.  A hit-skipping probe would
+            silently make `l2_reads` a function of L1's hit rate.
+
+            The response is STORED, not compared: point 2 of T5 keeps it in the
+            in-flight record for finalize, and this package neither compares it
+            against the provisional triple nor retries on disagreement (that is
+            T6's `front` registers and §3.9's `RETRY` line).  Nothing in this
+            method reads it except the two census verdicts below.
+
+            A `CalleeIfcCL` may write `_pending_*` and never `_next_*`
+            (R19/R_FV05), so both verdicts are buffered counts, paid into the
+            accumulators by `up_process` — the same split `_btb_window` uses for
+            §1.5's `btb_window_hit`.
+            """
+            resp = s.l2_window_req_caller(
+                BTBWindowReq(start_pc=req.window_base, tid=req.tid)
+            )
+            s._pending_l2_reads = s._pending_l2_reads + 1
+            if resp is not None and resp.count > 0:
+                s._pending_l2_hits = s._pending_l2_hits + 1
+            return resp
+
         def _can_cover_entry():
             """§3.1 entry: the coverage check is 1 hist row + 1 cPred ckpt.
 
@@ -1609,6 +1756,16 @@ class BPredUnitV2CL(Component):
 
             count = req.count
 
+            # --- 2A.4' T5 point 1/2: the L2 probe and the answer it carries ---
+            # Issued HERE, after every refusal early-out above and before any
+            # window work, so exactly the windows that are really accepted are
+            # probed and no refused call spends an L2 read.  The response is not
+            # consulted by this stage at all: point 2 stores it in the record for
+            # FINALIZE to consume, and this package compares nothing.
+            l2_resp = None
+            if l2:
+                l2_resp = _l2_probe(req)
+
             if count == 0:
                 # §3.1 note: a branch-less FT returns `cur_bb_idx`, writes no
                 # bitmap and arms no ANB (the BB continues).
@@ -1639,6 +1796,12 @@ class BPredUnitV2CL(Component):
                             'slot_size': 0,
                             'is_branch': False,
                             'branch_taken': False,
+                            # 2A.4' T5 point 2: the L2 answer for this window,
+                            # carried verbatim to finalize. NOTHING compares it
+                            # to the provisional triple in this package — no
+                            # retry, no second lookup; finalize uses it only for
+                            # §3.9's `L2_hit and L1_miss → L1 ← L2 fill` line.
+                            'l2_resp': l2_resp,
                         },
                     )
                     return _make_provisional_resp(
@@ -1822,6 +1985,10 @@ class BPredUnitV2CL(Component):
                         'slot_size': _slot_sizes_of(req, count),
                         'is_branch': True,
                         'branch_taken': terminal_idx >= 0,
+                        # 2A.4' T5 point 2: see the branch-less push above — the
+                        # L2 window answer travels to finalize and is compared
+                        # to NOTHING in this package.
+                        'l2_resp': l2_resp,
                     },
                 )
                 return _make_provisional_resp(
@@ -1914,6 +2081,104 @@ class BPredUnitV2CL(Component):
             s._pending_inflight_count[tid] = 0
             s._next_inflight_occupancy[tid] = occ + p
             s._next_inflight_head[tid] = head
+
+        def _make_fill_req(tid, wbase, rec):
+            """One L2 window record, restated as an install request for L1.
+
+            2A.4' T5 point 4: the fill is NOT a special write path.  L1's
+            admission, its pool-slot accounting and its update-if-disagreeing
+            no-op all live in `BTBv2CL`, so handing L1 a `BTBUpdateReqV2` built
+            from the L2 record puts the fill through exactly the same law an
+            install goes through — which is the point of §3.6's "one merged
+            window write per group".
+            """
+            bt = int(rec.br_type)
+            return BTBUpdateReqV2(
+                valid=True,
+                pc=wbase + MIN_INST_SIZE * rec.offset,
+                target=rec.target,
+                tid=tid,
+                br_type=bt,
+                is_call=bool(rec.is_call),
+                is_return=bool(rec.is_return),
+                is_indirect=bool(rec.is_indirect),
+                is_uncond=bool(rec.is_uncond),
+                inst_size=rec.inst_size,
+            )
+
+        def _fill_l1_from_l2(tid, w):
+            """2A.4' T5 point 4: §3.9's `if L2_hit and L1_miss: L1 ← L2 fill`.
+
+            Fires at FINALIZE, on the window's OWN carried L2 answer (point 2),
+            and it is CAPACITY-DRIVEN: the condition is `L1 missed this window
+            while L2 hit it`, nothing else.  It is explicitly INDEPENDENT of any
+            retry decision — there is no retry in this package, and when T6 adds
+            one §3.9 keeps the fill on its own line for exactly this reason.
+
+            WHY A FILL IS NEVER DROPPABLE while an update is: §3.9 — "a record L1
+            lacks is invisible to L1 forever", whereas a dropped *update* is
+            recovered by the next mismatch.  So the fill claims L1's write port
+            ahead of any update issued in the same pass (point 5, §3.9's
+            `fill → update` priority; the squash/resteer terms above `fill` are
+            hist-SM writes and never contend for this array), and a fill that
+            cannot be placed is a FAILURE, not a drop — hence the assert below
+            rather than a counter.
+
+            All the window's records go out as one group, so §3.6 merges them
+            into a single window write: one port cycle for the whole fill.
+            """
+            resp = w['l2_resp']
+            wbase = resp.window_base
+            # The claim must be published BEFORE the first write is issued: the
+            # update leg reads it later in this same `up_process`.
+            s._l1_fill_claim = wbase
+            s._next_fill_count = s._next_fill_count + 1
+            placed = 0
+            for k in range(s._cfg_ft_max_branches):
+                if k < resp.count:
+                    if not s.btb_update_req.rdy():
+                        break
+                    s.btb_update_req(
+                        _make_fill_req(tid, wbase, resp.records[k])
+                    )
+                    placed = placed + 1
+            assert placed == resp.count, (
+                "BPredUnitV2CL §3.9/T5: an L1 ← L2 fill could place only "
+                f"{placed} of {resp.count} records of window "
+                f"0x{wbase:x} — a fill is NEVER droppable (a record L1 lacks is "
+                "invisible to L1 forever), so a port too busy to take it is a "
+                "bug, not a backpressure case. §1.6.1 sizes the install buffer "
+                "at 8 pending; a window of more slot-consuming records than "
+                "that in ONE merged write is an unwritten port decision."
+            )
+
+        def _l1_subset_violations(wbase):
+            """2A.4' T5 point 6: `L1 ⊆ L2` for ONE window, as a number.
+
+            Every live record L1 holds at `wbase` must be a record L2 also holds,
+            agreeing on class AND target.  The agreement test is L2's own
+            `agrees_committed()` — the SAME §3.5 condition-5b predicate that makes
+            an install a no-op, asked of committed state — so the invariant and
+            the admission rule cannot drift apart.  Both arrays are read through
+            `committed_window()`, which is the pure read: the `window_req` port
+            buffers an MRU promotion and a check that perturbs replacement state
+            would inspect a different run than the one it measured.
+
+            L2 is the authority (§3.9), so an L1 record L2 does not carry is the
+            one direction that can never be repaired: this returns a count that
+            `assert_should_never_fire` fails the run on, and
+            `assert_l1_subset_of_l2()` re-checks over a whole PC span at settle.
+            """
+            l1w = s.btb.committed_window(wbase)
+            n = 0
+            for k in range(s._cfg_ft_max_branches):
+                if k < l1w.count:
+                    inst = _make_fill_req(
+                        0, wbase, l1w.records[k]
+                    )
+                    if not s.l2.agrees_committed(inst):
+                        n = n + 1
+            return n
 
         def _do_finalize(tid):
             """2A.4' T1 §3.9: the FINALIZE stage — allocate, emit, drop.
@@ -2100,6 +2365,29 @@ class BPredUnitV2CL(Component):
             s._next_inflight_age[tid][head] = 0
             s._next_inflight_occupancy[tid] = occ - 1
             s._next_inflight_head[tid] = _ring_next(head)
+            # --- 2A.4' T5 point 6: the `L1 ⊆ L2` census for THIS window --------
+            # Sampled at finalize, the cycle the window is being retired, over
+            # both arrays' committed state.  It is a NUMBER, and
+            # `assert_should_never_fire` fails the run when it is non-zero, so
+            # the invariant is enforced rather than asserted in prose.
+            s._next_l1_subset_violation = (
+                s._next_l1_subset_violation
+                + _l1_subset_violations(w["window_base"])
+            )
+            # --- 2A.4' T5 point 4: §3.9's `L2_hit and L1_miss → L1 ← L2 fill` ---
+            # `w['count'] == 0` IS the L1 miss: BAC read this window out of L1 on
+            # the accept cycle and got no members, and the provisional triple in
+            # the same record was formed from that empty read.  `l2_resp.count >
+            # 0` is the L2 hit, from the probe of that SAME cycle.  Nothing here
+            # consults a retry: the fill is capacity-driven and stands on its own
+            # (§3.9 keeps it as the LAST line of finalize for that reason).
+            l2w = w['l2_resp']
+            if l2w is not None and l2w.count > 0 and w['count'] == 0:
+                # No `rdy()` guard on this call, on purpose: a fill is the one
+                # write in this model that may NOT be silently declined, so the
+                # port's capacity is checked INSIDE the fill and a refusal there
+                # is a failure that names itself.
+                _fill_l1_from_l2(tid, w)
 
         def _buffer_update(req):
             """§1.3: buffer one commit event for this pass.
@@ -3135,6 +3423,25 @@ class BPredUnitV2CL(Component):
             s._next_alloc_total = s._state_alloc_total
             s._next_accept_count = s._state_accept_count
             s._next_finalize_count = s._state_finalize_count
+            # 2A.4' T5: the L2 access path's accumulators are loaded exactly like
+            # the transport's three, because they are the same kind of thing —
+            # `_next_*` working copies one pass increments and `up_commit`
+            # commits.  `fill_count`/`l1_update_dropped`/`l1_subset_violation` are
+            # written by the finalize block below; `l2_reads`/`l2_hits` are paid
+            # from the callee's pending counts.
+            s._next_l2_reads = s._state_l2_reads
+            s._next_l2_hits = s._state_l2_hits
+            s._next_fill_count = s._state_fill_count
+            s._next_l1_update_dropped = s._state_l1_update_dropped
+            s._next_l1_subset_violation = s._state_l1_subset_violation
+            # §7.1's "one 1R1W port per array" is a statement about THIS cycle, so
+            # the fill's claim on L1's write port is opened fresh every pass and
+            # lives no further than this block runs.  Clearing it here (not in
+            # `up_commit`) is what keeps it combinational: the writer
+            # (`_do_finalize`) and the reader (`_do_resolve`) are both below this
+            # line in the same pass, in that order.
+            # cl_check: allow=R_VAR
+            s._l1_fill_claim = -1
             # 2A.4' T3b RULING 2: `voided` is the kill set's census.  Like the
             # other two it is a `_next_*` working copy this pass loads from the
             # committed register, and like them it is only ever incremented — by
@@ -3176,6 +3483,18 @@ class BPredUnitV2CL(Component):
                     s._next_btb_window_hit + s._pending_btb_window_hit
                 )
                 s._pending_btb_window_hit = 0
+
+            # --- 2A.4' T5: pay this pass's L2 probe verdicts ----------------
+            # Same shape as the pulse above: `_l2_probe` runs inside the
+            # `predict_ft` callee (R19/R_FV05 forbids it touching `_next_*`), and
+            # `up_process` — which `M(s.predict_ft) < U(up_process)` already orders
+            # after that callee — is the buffers' last consumer and clearer.
+            if s._pending_l2_reads:
+                s._next_l2_reads = s._next_l2_reads + s._pending_l2_reads
+                s._pending_l2_reads = 0
+            if s._pending_l2_hits:
+                s._next_l2_hits = s._next_l2_hits + s._pending_l2_hits
+                s._pending_l2_hits = 0
 
             # --- 2A.4' T2: apply the kill set BEFORE the finalize stage ----
             # A void must leave BOTH halves of the transport empty: the windows
@@ -3383,6 +3702,11 @@ class BPredUnitV2CL(Component):
         s.btb_install_allowed = _btb_install_allowed
         s.btb_resident = _btb_resident
         s.make_btb_update_req = _make_btb_update_req
+        # 2A.4' T5: the `L1 ⊆ L2` per-window check, exposed for the same reason
+        # the two above are — it is a DECISION (which comparison, on which view),
+        # and a pin has to be able to name it.  `assert_l1_subset_of_l2()` below
+        # is the end-of-run form over a caller-supplied PC span.
+        s.l1_subset_violations = _l1_subset_violations
         # §3.4-2's pure derivations, exposed so the spec's formulas can be
         # pinned directly (arithmetic, not the DUT's own helper).
         s.kcnt_of = _kcnt_of
@@ -3534,6 +3858,22 @@ class BPredUnitV2CL(Component):
                 s._next_ftq_full = [False] * cfg_num_threads
                 s._state_accept_multift = 0
                 s._next_accept_multift = 0
+                # 2A.4' T5: R17 mirror of the L2 access path's censuses and the
+                # same-pass L1 port claim.
+                s._state_l2_reads = 0
+                s._state_l2_hits = 0
+                s._state_fill_count = 0
+                s._state_l1_update_dropped = 0
+                s._state_l1_subset_violation = 0
+                s._next_l2_reads = 0
+                s._next_l2_hits = 0
+                s._next_fill_count = 0
+                s._next_l1_update_dropped = 0
+                s._next_l1_subset_violation = 0
+                s._pending_l2_reads = 0
+                s._pending_l2_hits = 0
+                # cl_check: allow=R_VAR
+                s._l1_fill_claim = -1
             else:
                 # 2A.4' T3b RULING 2: the void mark raised BETWEEN ticks is
                 # applied by THIS edge (the loop below), and the windows it
@@ -3625,6 +3965,13 @@ class BPredUnitV2CL(Component):
                 )
                 s._state_provisional_alloc = s._next_provisional_alloc
                 s._state_accept_multift = s._next_accept_multift
+                # 2A.4' T5: the L2 access path's censuses commit with the
+                # transport's own — same edge, same one-writer discipline.
+                s._state_l2_reads = s._next_l2_reads
+                s._state_l2_hits = s._next_l2_hits
+                s._state_fill_count = s._next_fill_count
+                s._state_l1_update_dropped = s._next_l1_update_dropped
+                s._state_l1_subset_violation = s._next_l1_subset_violation
                 s._state_rel_commit = s._next_rel_commit
                 s._state_rel_squash = s._next_rel_squash
                 s._state_predicted_ft = s._next_predicted_ft
@@ -3897,6 +4244,36 @@ class BPredUnitV2CL(Component):
         )
         return residual
 
+    def assert_l1_subset_of_l2(self, window_bases):
+        """2A.4' T5 point 6: the `L1 ⊆ L2` invariant, as a RAISING check.
+
+        The per-finalize census inside the model samples the windows the program
+        is actually running through; this is the whole-span form a run settles
+        with, and it is what makes the invariant an instrument instead of a
+        paragraph.  The caller supplies the window bases because enumerating them
+        is the caller's knowledge (an ELF's text span, a test's PC set): the two
+        arrays key a window differently (`index = win % num_sets`, and L2 has
+        16x the sets), so a way's `(set, tag)` in L1 does not name a unique
+        `(set, tag)` in L2 without the base PC.
+
+        Reads committed state only, and only through each array's own pure
+        queries, so calling it changes nothing it then inspects.
+        """
+        total = 0
+        for wbase in window_bases:
+            n = self.l1_subset_violations(wbase)
+            assert n == 0, (
+                "BPredUnitV2CL §3.9/T5 `L1 ⊆ L2` (should-never-fire): "
+                f"{n} record(s) of window 0x{wbase:x} are live in L1 but not "
+                "carried by L2. L2 is the authority and every install goes to "
+                "both arrays atomically, so the only ways to reach this are an "
+                "L2 eviction under a full L1 (the §3.9 recovery argument does NOT "
+                "run in that direction — L1 can never learn what L2 lost) or an "
+                "install path that wrote L1 without L2."
+            )
+            total = total + n
+        return total
+
     def assert_should_never_fire(s, tid=0):
         """§1.5 / §6 — the block's COMPLETE set of should-never-fire invariants.
 
@@ -3948,6 +4325,17 @@ class BPredUnitV2CL(Component):
             "BPredUnitV2CL provisional-alloc census (should-never-fire, "
             f"§3.9/2A.4' T1): {s._state_provisional_alloc} allocation(s) "
             "happened outside the finalize stage while cfg_l2_enable was set."
+        )
+        # 2A.4' T5 point 6: `L1 ⊆ L2`, counted per finalize over the windows the
+        # run actually visits and failed here like every other should-never-fire.
+        # With the transport dark the counter cannot move (the finalize stage does
+        # not run), so the one-cycle configuration is unaffected.
+        assert s._state_l1_subset_violation == 0, (
+            "BPredUnitV2CL `L1 ⊆ L2` census (should-never-fire, §3.9/2A.4' T5): "
+            f"{s._state_l1_subset_violation} L1 record(s) were live without a "
+            "matching L2 record. §3.9 makes L2 the authority and the "
+            "allocate-always-in-L2 law is what makes L1 eviction harmless; the "
+            "reverse — L1 holding what L2 never carried — is unrecoverable."
         )
         # F-72.1 squash-orphan detector — the leak check triggered on EVERY
         # squash event, not only on commits (user ruling: "the assertion is
@@ -4026,6 +4414,17 @@ class BPredUnitV2CL(Component):
             "finalize_count": s._state_finalize_count,
             "voided_count": s._state_voided_count,
             "provisional_alloc": s._state_provisional_alloc,
+            # 2A.4' T5: the L2 access path.  `l2_reads`/`l2_hits` are the accept
+            # -time probe and its verdicts (§1.8: every accept probes, an L1 hit
+            # does not cancel it); `fill_count` is §3.9's `L2_hit and L1_miss`
+            # refill at finalize; `l1_update_dropped` is the counted (never
+            # asserted) loser of §3.9's `fill → update` port priority;
+            # `l1_subset_violation` is point 6's should-never-fire census.
+            "l2_reads": s._state_l2_reads,
+            "l2_hits": s._state_l2_hits,
+            "fill_count": s._state_fill_count,
+            "l1_update_dropped": s._state_l1_update_dropped,
+            "l1_subset_violation": s._state_l1_subset_violation,
             # 2A.4' T3a: the ring's own face of §8.  `in_flight_bound` is the
             # depth the ring was sized from, `in_flight_occupancy` is what is in
             # it right now, and `accept_multift_cycles` is the cycles that broke

@@ -801,7 +801,7 @@ class BTBv2CL(Component):
                 need = need + 1
             return need
 
-        def _record_agrees(old, inst, set_idx):
+        def _record_agrees(old, inst, set_idx, tgts_src=None):
             """§3.5 condition 5b: does the live cell already say what this install says?
 
             The test lives in the ARRAY because it is the only holder of the
@@ -815,7 +815,17 @@ class BTBv2CL(Component):
             predicate drives `_group_agrees`, and that is the one that removes the
             admission and LRU side effects.  A mismatch is the REPAIR ruling S6
             exists to allow: residency alone must never block it.
+
+            `tgts_src` (2A.4' T5): the target-pool VIEW the held address is read
+            from.  It defaults to `_next_targets`, which is what an admission pass
+            must consult; `None` therefore changes nothing for any existing caller.
+            `_agrees_committed` passes `_state_targets` so the SAME predicate can be
+            asked of settled state (the `L1 ⊆ L2` invariant is a statement about
+            what the two arrays hold, not about a pending pass). One rule, two
+            views — deliberately NOT a second copy of the comparison.
             """
+            if tgts_src is None:
+                tgts_src = s._next_targets
             if not old.valid:
                 return False
             if (
@@ -831,11 +841,69 @@ class BTBv2CL(Component):
                 # Slot consumers keep the address in the per-set pool.
                 if not old.is_valid or old.slot == 0:
                     return False
-                held = s._next_targets[set_idx * s._cfg_pool + old.slot]
+                held = tgts_src[set_idx * s._cfg_pool + old.slot]
                 return int(held.target) == int(inst.target)
             # Metadata-only incoming record (return / indirect): the class fields
             # above are its whole payload.
             return True
+
+        def _committed_window(start_pc):
+            """2A.4' T5 diagnostic: the window as COMMITTED, with NO MRU side effect.
+
+            `_window_req` is the port and it BUFFERS one MRU promotion per call
+            (§1.2), which is correct for a predictor read and wrong for an
+            invariant check: a check that perturbs replacement state would make
+            the run it inspects a different run.  This is the same pure read of
+            `_state_*` with the buffered update removed, built from the read
+            helpers that already take an explicit source array.  It is READ-ONLY:
+            nothing here is a writer of `_next_*` or `_pending_*`.
+            """
+            wbase = _align_down(start_pc)
+            set_idx = s._win_index(wbase)
+            tag = s._win_tag(wbase)
+            way = s._find_way_state(s._state_ways, set_idx, tag)
+            if way < 0:
+                return _make_window_resp(wbase, [], 0)
+            count = s._read_way_count(s._state_records, set_idx, way)
+            offs = s._read_offsets_of_num(
+                s._state_records, set_idx, way, count
+            )
+            recs = s._read_slot_records(
+                s._state_records, set_idx, way, offs, count
+            )
+            for k in range(s._cfg_slots):
+                if k < count:
+                    recs[k].target = s._read_target_at(
+                        s._state_targets, set_idx, recs[k].slot
+                    )
+            return _make_window_resp(wbase, s._read_trim(recs, count), count)
+
+        def _agrees_committed(inst):
+            """Does the COMMITTED cell at `inst.pc` already say exactly `inst`?
+
+            2A.4' T5 point 3: this is the update-if-disagreeing admission rule the
+            array applies to every install, asked of settled state instead of the
+            in-flight pass.  The `L1 ⊆ L2` check asks L2 this question for each of
+            L1's live records, so the invariant and the admission rule cannot
+            drift apart — they are the same predicate (`_record_agrees`) with the
+            same target view (`_state_targets`).
+            """
+            wbase = _align_down(inst.pc)
+            set_idx = s._win_index(wbase)
+            tag = s._win_tag(wbase)
+            way = s._find_way_state(s._state_ways, set_idx, tag)
+            if way < 0:
+                return False
+            if wbase == inst.pc:
+                off = 0
+            else:
+                off = (inst.pc - wbase) // BTB_V2_MIN_INST_SIZE
+            if off >= s._cfg_slots:
+                return False
+            old = s._state_records[
+                (set_idx * s._cfg_ways + way) * s._cfg_slots + off
+            ]
+            return _record_agrees(old, inst, set_idx, s._state_targets)
 
         def _write_cell(i, set_idx, way, off):
             """Write one install into a way cell, claiming a pool slot if needed.
@@ -1154,3 +1222,9 @@ class BTBv2CL(Component):
         s._index = _index
         s._tag = _tag
         s._find_way = _find_way
+        # 2A.4' T5: the two committed-state queries the `L1 ⊆ L2` invariant needs
+        # (a pure window read with no MRU side effect, and the array's OWN
+        # update-if-disagreeing predicate asked of settled state).  Bound on `s`
+        # like every other construct-local helper so the AST passes resolve them.
+        s.committed_window = _committed_window
+        s.agrees_committed = _agrees_committed

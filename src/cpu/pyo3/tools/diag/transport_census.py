@@ -44,6 +44,13 @@ _BPU_FIELDS = (
     "provisional_alloc",
     "alloc_total",
     "predict_refused",
+    # T5: the L2 access path. Reported here so the armed acceptance numbers come
+    # from the shared instrument rather than a one-off script.
+    "l2_reads",
+    "l2_hits",
+    "fill_count",
+    "l1_update_dropped",
+    "l1_subset_violation",
 )
 _BAC_FIELDS = (
     "windows_in_flight",
