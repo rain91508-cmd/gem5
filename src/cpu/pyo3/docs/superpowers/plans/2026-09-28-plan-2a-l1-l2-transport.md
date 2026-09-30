@@ -561,6 +561,55 @@ same pass-through from `o3_control`/frontend, which is part of this package.
   `<=`), the gap assert never fires, and the run shows the **`latency + 1`** cost
   law from point 5 (~+3 fill/drain at latency 2, not +2). L2-off stays byte-identical.
 
+#### T3b — the finalize stall — **stall LANDED in the copy; three rulings issued 2026-09-30**
+
+**Landed and correct as authored.** BAC drives a per-tid FTQ-full level;
+`_do_finalize` stalls while it is set — no allocate, no emit, no drop, census
+frozen, head stays at ring position 0 — and `pools_short` joins the same condition.
+The §4.6 gap assert is silent at `--l2 2` on all four ELFs, and the stall was
+mutation-checked in five directions (off → 6 fail; **drops instead of holds** → 6
+fail; pools term removed → 5 fail; self-clearing level → 1 fail). Suites: BACV2
+110 unamended, BPredUnitV2 331+1xf, FTQ 168, Fetch 208, Decode 115, FrontEnd 16;
+L2-off gate 3 passed at perm=1 in both trees with 0-line retire diffs.
+
+**Ruling 1 — the row index is resolved at FINALIZE, and this is T3a's bug, not a
+T3b side effect.** `_do_finalize` published `cur_bb_idx`/`arm_anb` from the record's
+**accept-time** `row_idx`. At bound 1 that is invisible because only one window is
+ever alive; at bound 2 accept k+1 reads `cur_bb_idx` before finalize k spends it, so
+finalize k+1 **rewinds** the register — the ring's `row_idx` ping-pongs 1↔2 while the
+hist list holds only row 2, `cur_bb_idx=1` names a released row, Commit names it, and
+BAC's `_anchor_or_fail` correctly raises. §3.9 already decides this ("a later window
+of the same BB reuses `front_cur_bb_idx` unchanged") and BAC §4.6 rule 2 says a
+window in flight **holds no row concept**. So: resolve the index at finalize; the
+accept-time `row_idx` field goes. **Authorized.** Measured by the implementer and
+deliberately not shipped: add 2457 / bge 2730 / bne 2486 / sw 2396, all `exit=1`,
+`peak == bound == 2`, `provisional_alloc == 0`.
+
+**Ruling 2 — `accept == finalize` was the wrong criterion from the start; it needs
+the voided term.** §3.9's kill set voids *all* in-flight windows on a squash, so at
+bound ≥ 2 a squash legitimately discards accepted-but-unfinalized windows. It held at
+bound 1 only because the ring is empty at every cycle boundary there. The census gains
+`voided`, and the law becomes **`accept == finalize + voided`** — measured residue on
+add is 49 ≈ the squash count. Amending the criterion, not the transport.
+
+**Ruling 3 — +4 stands; the expectation was not softened.** The plan asked for
+`latency + 1` ≈ +3 and the run measures +4 (and +2 at bound 1). The extra cycle is
+the inform-at-top-of-tick conservatism (deviation 1), i.e. the stall is **one cycle
+conservative** — the safe direction, the opposite of the "consumed before produced"
++2 the plan warns about. Accepted as-is and recorded as a known, characterized cost.
+
+**Pin gap filed, not waved.** Deleting `M(s.notify_ftq_full) < U(up_process)` was
+caught by **nothing** — 8 tests passed at 9 perm seeds. The unit pins call the port
+between ticks, so the edge is unobservable there; in composition the ordering is
+carried by `U(bac.up_tick) < U(bpu.up_process)` (`frontend_cl.py:389`). A law with no
+test is a law that will be deleted by the next refactor, so a composed-level pin is
+owed.
+
+**Carried-forward conflict to resolve in 2A.6, not here:** `alloc_total` rises
+72 → 112 at bound 2. More rows for the same program is exactly what a rewind would
+produce, so it must be re-measured after Ruling 1 and explained before it is called
+correct.
+
 
 
 **Why this comes before the retry, and why it is not 2A.6 work.** T2b left the
