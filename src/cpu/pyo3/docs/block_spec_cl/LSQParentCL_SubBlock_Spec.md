@@ -1,8 +1,8 @@
 # LSQParentCL — Top-Level LSQ Wiring Sub-Block Spec
 
 > **Parent spec:** [LSQ_Block_Spec.md](LSQ_Block_Spec.md) (§1, §3, §6)
-> **ADRs:** [ADR 0015 — VIPT speculative L1 load](../changes/o3_execute/adr/0015-vipt-speculative-l1-load.md), [ADR 0013 — TLBI controller](../changes/o3_execute/adr/0013-full-tlbi-controller.md), [ADR 0021 — LSQ gap resolution: TLBI, snoop ReExec, split](../changes/o3_execute/adr/0021-lsq-gap-resolution-tlbi-snoop-split.md), [ADR 0024 — LSQ gap report resolution decisions](../changes/o3_execute/adr/0024-lsq-gap-report-resolution-decisions.md)
-> **CONTEXT.md:** [Physical-address dependency checking](../changes/o3_execute/CONTEXT.md), [VIPT speculative L1 load](../changes/o3_execute/CONTEXT.md), [LSQ 3-component decomposition](../changes/o3_execute/CONTEXT.md), [LSQ Round 10 — gap report resolution](../changes/o3_execute/CONTEXT.md) <!-- ADR 0024 -->
+> **ADRs:** [ADR 0015 — VIPT speculative L1 load](../superpowers/o3_execute/adr/0015-vipt-speculative-l1-load.md), [ADR 0013 — TLBI controller](../superpowers/o3_execute/adr/0013-full-tlbi-controller.md), [ADR 0021 — LSQ gap resolution: TLBI, snoop ReExec, split](../superpowers/o3_execute/adr/0021-lsq-gap-resolution-tlbi-snoop-split.md), [ADR 0024 — LSQ gap report resolution decisions](../superpowers/o3_execute/adr/0024-lsq-gap-report-resolution-decisions.md)
+> **CONTEXT.md:** [Physical-address dependency checking](../superpowers/o3_execute/CONTEXT.md), [VIPT speculative L1 load](../superpowers/o3_execute/CONTEXT.md), [LSQ 3-component decomposition](../superpowers/o3_execute/CONTEXT.md), [LSQ Round 10 — gap report resolution](../superpowers/o3_execute/CONTEXT.md) <!-- ADR 0024 -->
 
 The LSQParentCL is the top-level LSQ component that instantiates and wires the three LSQ sub-blocks (DTLBProbeCL, SQStoreCL, LQCoreCL) and exposes external interfaces to ReadOperand, WriteBack, IEWControl, D-Cache, and DTLB. It owns LQ/SQ allocation, squash/drain handling, TLBI integration, and status signal computation.
 
@@ -61,7 +61,7 @@ The LSQParentCL is the top-level LSQ component that instantiates and wires the t
 
 | Signal | Args | Description |
 |--------|------|-------------|
-| `lsq_execute_resp` | `(seqnum, data, fault)` | Load/store completion to WriteBack. |
+| `lsq_execute_resp` | bundle `(seqnum, rob_idx, alloc_no, tid, cluster_id, iq_local_id, data, fault, is_load, squashed, predicated)` (Q2-7, 2026-09-30) | Load/store completion to WriteBack — bundle-ized; the legacy bare `(seqnum, data, fault)` triple is superseded. WriteBack tracks issued/executed/completed from these bundles alone (no separate `ro_inst_executed` — Q2-3, §1.21). |
 
 ### 1.9 LSQParent → IEWControl: Violation Signal (CallerIfcCL)
 
@@ -140,6 +140,8 @@ The LSQParentCL is the top-level LSQ component that instantiates and wires the t
 >
 > The CL 5-Layer violation (CalleeIfcCL reading `state_lq_alloc[tid]`) is acceptable because the method only READS the tail pointer (doesn't write it) — the write still happens in `@update_ff`. Same-cycle double-insert is not a concern (dispatch is single-issue per thread). IEW stores the returned `lq_idx`/`sq_idx` in the DynInst and passes it to `execute_load`/`execute_store` at execute time (§1.1/§1.2). See "Dispatch-time LSQ allocation (refined)" in CONTEXT.md (LSQ Round 10) and LSQ_Block_Spec.md §1.1.
 
+> **Revision (2026-09-30, LSQ refactor — multi-slot insert):** dispatch inserts are per-thread, per-port arrays — `pending_ins_load[tid][LoadInsertPorts]` and `pending_ins_store[tid][StoreInsertPorts]` with **`LoadInsertPorts = StoreInsertPorts = 4`** (LSQ_Block_Spec.md §1.1). Each free slot accepts one insert per cycle; capacity overflow is a **hard-raise** (no retry path — dispatch guarantees fit). The execute-time arrays `pending_exec_load[LoadPorts]` / `pending_exec_store_addr[storeAddrPorts]` / `pending_exec_store_data[storeDataPorts]` (§2 below) are separate and narrower; STA and STD use INDEPENDENT slot pools (ADR 0027 + batch 4).
+
 ### 1.17 Commit → LSQParent: Non-Speculative / Fence / Commit-Loads (CalleeIfcCL)
 
 > **ADR 0020 update (2026-07-06):** these Commit→LSQ direct CalleeIfcCL methods replace the prior IQ→MDU paths for non-speculative instruction readiness, barrier completion, and load commit. Per ADR 0020 decision 4, the LSQ owns non-speculative handling entirely — no IQ→MDU path. See LSQ_Block_Spec.md §1.3 and §1.13.
@@ -181,11 +183,11 @@ The LSQParentCL is the top-level LSQ component that instantiates and wires the t
 ### 1.21 LSQParent → WriteBack: RO Instruction Executed (CallerIfcCL)
 
 <!-- ADR 0024 -->
-> **ADR 0024 update (2026-07-07) — `ro_inst_executed` added (gap H5):** `ro_inst_executed(seqnum, tid)` is a CallerIfcCL → WriteBack that signals WriteBack's in-flight tracking state machine (issued/executed/completed per ADR 0007). It fires alongside every `lsq_execute_resp` call so WriteBack receives execution-complete events from the LSQ. Without this, WriteBack's in-flight tracking would not receive LSQ execution events, causing drain detection failure or `wbOutstanding` miscounting. See LSQ_Block_Spec.md §1.4.
+> **DELETED (Q2-3, 2026-09-30 — ADR 0025):** the `ro_inst_executed` CallerIfcCL is REMOVED — completion arrival IS the executed signal: WriteBack tracks issued/executed/completed from the `lsq_execute_resp` bundles alone (which carry `rob_idx`/`alloc_no`/`cluster_id`/`iq_local_id`, Q2-7 — see §1.8). The row below is retained for history only.
 
 | Signal | Args | Description |
 |--------|------|-------------|
-| `ro_inst_executed` | `(seqnum, tid)` | Load/store execute completes — signals WriteBack's in-flight tracking state machine. Fired in the SAME `@update_once` cycle as `lsq_execute_resp` (§1.8) and `fu_or_lsq_done_idx` (§1.10). |
+| `ro_inst_executed` | `(seqnum, tid)` | ~~Load/store execute completes — signals WriteBack's in-flight tracking state machine.~~ REMOVED per Q2-3/ADR 0025 (see note above). Retained for history only. |
 
 ---
 
@@ -214,8 +216,8 @@ The LSQParentCL is the top-level LSQ component that instantiates and wires the t
 | `pending_tlbi_inv[tid]` | `tlbi_inv` CalleeIfcCL (§1.6) | `up_once_tlbi_forward` (§3.6) | TLBI invalidation — forwarded to both `lq_core.tlbi_inv(tid)` and `sq_store.tlbi_inv(tid)` (ADR 0021 C3). |
 | `pending_snoop` | `snoop_inv` CalleeIfcCL (§1.19) | `up_once_snoop_forward` (§3.8) | D-Cache snoop — forwarded to `lq_core.snoop_inv(addr, is_resp)` (ADR 0021 C4). |
 | `pending_dcache_resp` | `dcache_resp` CalleeIfcCL (§1.18) | `up_once_dcache_resp_route` (§3.9) | D-Cache response — routed by tag to `lq_core.dcache_resp` / `sq_store.dcache_resp`; frag1 split responses identified by `tag >= (lq_size + sq_size)` (ADR 0021 C10). |
-| `pending_exec_load[LoadPorts]` | `execute_load` CalleeIfcCL (§1.1) | `@update_once` then `@update_ff` | <!-- ADR 0024 --> Per-port array indexed `[0..LoadPorts-1]` (gap H2). The IQ may issue up to `LoadPorts` memory ops per cycle. `rdy()` checks all slots; the first free slot accepts. `up_once_load` iterates all non-None slots and processes them in parallel, subject to `DTLBPorts`. Replaces the legacy single-entry scalar. |
-| `pending_exec_store[StorePorts]` | `execute_store` CalleeIfcCL (§1.2) | `@update_once` then `@update_ff` | <!-- ADR 0024 --> Per-port array indexed `[0..StorePorts-1]` (gap H2). Same multi-issue pattern as `pending_exec_load`. Default `LoadPorts=4`/`StorePorts=2` per CONTEXT.md Round 10 ("Per-port execute pending arrays"). |
+| `pending_exec_load[LoadPorts]` | `execute_load` CalleeIfcCL (§1.1) | `@update_once` then `@update_ff` | <!-- ADR 0024 --> Per-port array indexed `[0..LoadPorts-1]` (gap H2). **`LoadPorts` = 3** (2026-09-30, Q1-1 — = `DcacheReadPorts`; the legacy default 4 is superseded, LSQ_Block_Spec.md §7). The IQ may issue up to `LoadPorts` memory ops per cycle. `rdy()` checks all slots; the first free slot accepts. `up_once_load` iterates all non-None slots and processes them in parallel, subject to `DTLBPorts`. Replaces the legacy single-entry scalar. |
+| `pending_exec_store_addr[storeAddrPorts]` + `pending_exec_store_data[storeDataPorts]` | `execute_store_addr` (STA) / `execute_store_data` (STD) CalleeIfcCL (§1.2) | `@update_once` then `@update_ff` | <!-- ADR 0024 + ADR 0027 + batch 4 --> Two INDEPENDENT per-port slot pools (ADR 0027, split landed 2026-09-30): `pending_exec_store_addr` indexed `[0..storeAddrPorts-1]` (STA, issues translation `storeAddrPorts`-wide) and `pending_exec_store_data` indexed `[0..storeDataPorts-1]` (STD, delivers store data `storeDataPorts`-wide). An ADDR half and a DATA half never contend for the same slot; arrival order is irrelevant. **`storeAddrPorts` = 2, `storeDataPorts` = 2** (Q1-1). The legacy `LoadPorts=4`/`StorePorts=2` defaults and the shared `pending_exec_store_slots` pool are superseded (LSQ_Block_Spec.md §1.2/§7). Same multi-issue pattern as `pending_exec_load`. |
 
 ### Sub-Block Instances
 
@@ -252,6 +254,8 @@ The LSQParentCL is the top-level LSQ component that instantiates and wires the t
 
 > **ADR 0021 update (2026-07-06):** the 5 wiring rows above (`lq_core.translate_req`, `sq_store.translate_req`, `parent → lq_core/sq_store.tlbi_inv`, `parent → lq_core.snoop_inv`, `parent → lq_core/sq_store.dcache_resp`) are **NEW** wiring added by ADR 0021. Per ADR 0021 decision 4 ("Sub-block drives re-translation"), each sub-block gets its own `translate_req` CallerIfcCL for re-translation (TLBI stale), wired directly to `dtlb_probe.translate_req`. The parent keeps `parent_translate_req` for **initial** translation only (called from `execute_load`/`execute_store`, §3.1/§3.2) — this avoids re-translation going through the parent's `up_process` and keeps the sub-block's stale-entry lifecycle self-contained. The parent's role for TLBI/snoop/dcache_resp is purely forwarding/routing (no LQ/SQ array access).
 
+> **Revision (2026-09-30, LSQ refactor — shared DTLB + D-Cache port wiring):** the DTLB is a **three-way shared** resource — (1) LQ demand translation (initial via `parent_translate_req`, re-translation via `lq_core.translate_req`), (2) SQ demand/re-translation (`sq_store.translate_req`), (3) TLBI-eager re-translation scans in both sub-blocks. Service width = `min(DTLBPorts, count)/cycle`: `DTLBPorts` is a TRUE service width (not a buffer-depth knob) with upper bound `LoadPorts + storeAddrPorts` = 5, and requires ≥ `DTLBPorts` multi-slot `translate_result` slots (LSQ_Block_Spec.md §1.6/§7). D-Cache ports: `dcache_load_pa_req` issues at **`DcacheReadPorts`** (= 3) per cycle; `dcache_store_pa_req` at **`DcacheWritePorts`** (= 1, independent parameter, TSO budget); responses buffer in the `ResponseBufferDepth`-deep FIFO (§1.18). The legacy `LoadPorts=4`/`StorePorts=2` defaults and all `SquashWidth`/`IssueWidth_Mem` references are superseded — see LSQ_Block_Spec.md §1.5/§7.
+
 ---
 
 ## 3. Functionalities
@@ -281,7 +285,7 @@ The LSQParentCL is the top-level LSQ component that instantiates and wires the t
 ### 3.4 `ic_squash(squashed_num, tid)` — Squash
 
 1. Walk LQ tail→head: mark entries with `seqnum > squashed_num` as invalid
-2. Walk SQ tail→head: mark entries with `seqnum > squashed_num` as invalid (only if `canWB==0`)
+2. Walk SQ tail→head (**walk-all — not width-limited; `SquashWidth` removed**, LSQ_Block_Spec.md §3.8): mark entries with `seqnum > squashed_num` invalid; clear `canWB` AND `sc_released` on every squashed entry (a squashed store must never write memory); post-walk chkassert **squash ∩ (canWB ∪ sc_released) = ∅**.
 3. Clear LR/SC reservation
 4. Assert `squash_complete` for one cycle
 
@@ -403,7 +407,7 @@ def up_once_dcache_resp_route():
 | `execute_load` | 1 cycle (dispatch + DTLB req) |
 | `execute_store` | 1 cycle (dispatch + DTLB req) |
 | `translate_result` | 1 cycle (DTLB response → set_phys_addr) |
-| `ic_squash` | 1 cycle per SquashWidth entries |
+| `ic_squash` | 1 cycle (walk-all — `SquashWidth` removed, LSQ_Block_Spec.md §3.8) |
 | `ic_drain` | Variable (until all entries drained) |
 | `tlbi_inv` → `up_once_tlbi_forward` | 1 cycle (buffer) + 1 cycle (forward to both sub-blocks) — ADR 0021 C3 |
 | `up_once_tlbi_sync_aggregate` | 1 cycle (poll `has_stale` on both sub-blocks, assert `tlbi_sync_comp`) — ADR 0021 C3 |

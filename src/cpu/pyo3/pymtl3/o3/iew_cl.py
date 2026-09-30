@@ -64,8 +64,8 @@ class ViolationSink(Component):
     IEW Spec §2.5 (ADR 0003 sticky+ack; ADR 0020 LSQ-owns-reexec): the
     ``violation_signal`` push is the functional LSQ→IEW memory-violation
     delivery path. LQCoreCL fires ``(tid, load_seq, load_pc)`` — the squash
-    target — at each detection site; this sink captures it into a single-slot
-    buffer that IEW's ``up_violation`` @update_once consumes (buffering to
+    target — at each detection site; this sink appends each to a FIFO queue
+    that IEW's ``up_violation`` @update_once drains one per cycle (buffering to
     ``pending_mem_violation`` for ``up_mispredict`` → commit squash).
 
     ``pending_violation_commit*`` state on LQCoreCL remains LSQ-internal
@@ -82,21 +82,29 @@ class ViolationSink(Component):
     cl_check: the class name must start with an uppercase letter (no leading
     ``_``) so the AST checker recognizes ``s.violation_sink = ViolationSink()``
     as a sub-component instantiation rather than a variable (R_VAR/R_FV12).
-    The buffer is ``pending_violation`` (pending_ prefix) per R_VAR/R19, with
-    an @update_ff reset per R17. ``rdy=lambda: True`` reflects the
-    single-slot overwrite semantics (LQCoreCL fires unconditionally).
+    The buffer is ``pending_violation_queue`` (pending_ prefix) per
+    R_VAR/R19, with an @update_ff reset per R17. ``rdy=lambda: True``
+    reflects the unbounded-queue semantics (LQCoreCL fires
+    unconditionally; G10-1 2026-09-30 retired the single-slot last-wins
+    pulse -- see up_violation for the drain contract).
     """
 
     def construct(s):
         # (tid, load_seq, load_pc, load_rob_idx, load_sre_id)
-        s.pending_violation = None
+        # G10-1 (2026-09-30): single-slot last-wins -> unbounded FIFO.
+        # Same-cycle multi-violation is reachable since Batch 6 widened
+        # the dcache-resp drain (violation fire sits inside the drain
+        # loop); last-wins dropped the OLDER violator, whose squash
+        # would have covered the younger ones -- silently unsound.
+        s.pending_violation_queue = []
 
         def _capture(tid, load_seq, load_pc, load_rob_idx, load_sre_id=-1):
-            # Single-slot pulse: mirrors LQCoreCL's pending_violation_commit
-            # semantics (a second fire in the same cycle overwrites;
-            # up_violation consumes and clears it each cycle). rdy is always
-            # True because LQCoreCL fires unconditionally (no rdy guard at the
-            # call site).
+            # G10-1 (2026-09-30): append to an unbounded FIFO (was: single-slot
+            # last-wins pulse mirroring LQCoreCL's pending_violation_commit).
+            # Same-cycle multi-violation became reachable when Batch 6
+            # widened the dcache-resp drain; IEWCL.up_violation drains one
+            # (the oldest) per cycle. rdy is always True because LQCoreCL
+            # fires unconditionally (no rdy guard at the call site).
             # 2026-09-25 anchor law: `load_rob_idx` is the violating load's ROB
             # slot (identity key). Commit resolves it to the load's BB row via
             # rob_find and latches bc_bb_idx, so BAC's squash/resteer anchors at
@@ -106,20 +114,24 @@ class ViolationSink(Component):
             # SRE-cancel (B): `load_sre_id` is the violating load's SRE id, so
             # Commit's cancel test indexes the load's own epoch on the
             # memory-violation path too (no seqnum fall-back).
-            s.pending_violation = (
-                tid,
-                load_seq,
-                load_pc,
-                load_rob_idx,
-                load_sre_id,
+            s.pending_violation_queue.append(
+                (
+                    tid,
+                    load_seq,
+                    load_pc,
+                    load_rob_idx,
+                    load_sre_id,
+                )
             )
 
-        # rdy=True is intentional: this is a single-slot last-wins pulse, not a
-        # bounded queue. The buffer is consumed every cycle by IEWCL.up_violation
-        # (which clears it), so cross-cycle overwrite cannot happen; same-cycle
-        # multi-violation last-wins matches the old pending_violation_commit
-        # single-boolean behavior. R20 (rdy-must-check-availability) is waived
-        # accordingly. @export marks violation_signal as //= connected by the
+        # rdy=True is intentional: the queue is unbounded (the violation rate
+        # is architecturally bounded by the LQ size; IEWCL.up_violation
+        # drains one per cycle, oldest first). G10-1 (2026-09-30): replaced
+        # the single-slot last-wins pulse -- same-cycle multi-violation is
+        # reachable since the Batch 6 resp batch-drain, and last-wins drops
+        # the OLDEST violator, whose squash would have covered the younger
+        # ones. R20 (rdy-must-check-availability) is waived accordingly.
+        # @export marks violation_signal as //= connected by the
         # parent IEWCL (not referenced inside ViolationSink itself).
         # cl_check: allow=R20
         s.violation_signal = CalleeIfcCL(  # @export
@@ -131,7 +143,7 @@ class ViolationSink(Component):
             # R17: pending_* variables must have an explicit @update_ff reset
             # matching the construct initial value.
             if s.reset:
-                s.pending_violation = None
+                s.pending_violation_queue = []
 
         s.up_reset = up_reset
 
@@ -223,7 +235,8 @@ class IEWCL(Component):
         # IEW Spec §2.5: the violation_signal push (LSQ→IEW) is the FUNCTIONAL
         # memory-violation delivery path. LQCoreCL fires (tid, load_seq,
         # load_pc) — the squash target — at each detection site; ViolationSink
-        # captures it into a single-slot buffer that up_violation consumes.
+        # appends each to a FIFO queue that up_violation drains (one per
+        # cycle, oldest first) -- G10-1 2026-09-30.
         # `pending_violation_commit*` on LQCoreCL stays LSQ-internal (StoreSet
         # training per ADR 0017/0024 D2 + the sticky-guard @update_ff commit) —
         # IEW no longer reaches into it. See ViolationSink for why this must
@@ -1053,7 +1066,8 @@ class IEWCL(Component):
         # (IEW Spec §2.5; ADR 0003 sticky+ack; ADR 0020 LSQ-owns-reexec).
         #
         # Consumes the ViolationSink push capture
-        # (s.violation_sink.pending_violation), which LQCoreCL populates by
+        # (s.violation_sink.pending_violation_queue), which LQCoreCL
+        # populates by
         # firing violation_signal(tid, load_seq, load_pc) at each detection
         # site. Buffers (tid, load_seq, load_pc) for up_mispredict to consume
         # with priority over branch mispredicts. IEW no longer reaches into
@@ -1062,14 +1076,25 @@ class IEWCL(Component):
         # ================================================================
         @update_once
         def up_violation():
-            if s.violation_sink.pending_violation is not None:
+            # G10-1 (2026-09-30): drain ONE violation per cycle -- the
+            # OLDEST (min load_seq; seqnum is globally monotone). The rest
+            # stay queued; the squash of the oldest violator covers every
+            # younger one, and stale queued entries for already-squashed
+            # loads are absorbed by the pre-squash completion filter
+            # downstream (monotone positions).
+            if s.violation_sink.pending_violation_queue:
+                _best = min(
+                    s.violation_sink.pending_violation_queue,
+                    key=lambda _v: _v[1],
+                )
+                s.violation_sink.pending_violation_queue.remove(_best)
                 (
                     tid,
                     load_seq,
                     load_pc,
                     load_rob_idx,
                     load_sre_id,
-                ) = s.violation_sink.pending_violation
+                ) = _best
                 s.pending_mem_violation = (
                     tid,
                     load_seq,
@@ -1077,7 +1102,6 @@ class IEWCL(Component):
                     load_rob_idx,
                     load_sre_id,
                 )
-                s.violation_sink.pending_violation = None  # consume the pulse
                 if os.environ.get("BGE_DEBUG"):
                     print(
                         f"[IEW_VIOLATION] buffered tid={tid} load_seq={load_seq} "

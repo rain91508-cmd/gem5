@@ -571,7 +571,7 @@ process_lsq_execute_resp():
 
 | Memory op type | `lsq_execute_resp` timing | Phase C timing |
 |----------------|---------------------------|----------------|
-| Load (forwarded) | Combinational, `FORWARDING_LATENCY` after execute | Next cycle |
+| Load (forwarded) | Combinational, same cycle as execute | Next cycle |
 | Load (D-Cache hit) | Async, `DTLB_HIT_CYCLES + DCACHE_HIT_CYCLES` after execute | Next cycle after resp |
 | Load (D-Cache miss) | Async, variable | Next cycle after resp |
 | Store (non-SC) | Combinational, same cycle as execute | Next cycle (or early-completion path per IEW §3.4) |

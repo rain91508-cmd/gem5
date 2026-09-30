@@ -65,7 +65,7 @@ class LQCoreCL(Component):
         cfg_sq_size=P.SQSize,
         cfg_LSQDepCheckShift=0,  # GAP-R3-6: address shift for violation CAM
         cfg_ResponseBufferDepth=1,  # GAP-R3-4: dcache resp FIFO depth
-        cfg_FORWARDING_LATENCY=0,  # GAP-R3-7: 0=combinational, 1=registered
+        cfg_DcacheReadPorts=3,  # Batch 6: Stage C D-Cache read-port budget
         cfg_ISS_LAT=P.ISS_LAT,  # ADR 0033 §12 Q15
         cfg_L1_HIT_LAT=P.L1_HIT_LAT,  # ADR 0033 §12 Q15
         cfg_L2_HIT_LAT=P.L2_HIT_LAT,
@@ -76,6 +76,7 @@ class LQCoreCL(Component):
         s.cfg_sq_size = cfg_sq_size
         s.cfg_LSQDepCheckShift = cfg_LSQDepCheckShift  # GAP-R3-6
         s.cfg_ResponseBufferDepth = cfg_ResponseBufferDepth  # GAP-R3-4
+        s.cfg_DcacheReadPorts = cfg_DcacheReadPorts  # Batch 6
         # ADR 0033 §12 Q15: Speculative wakeup timing parameters.
         # Invariant: L2_HIT_LAT >= L1_HIT_LAT (enforced at construct time).
         s.cfg_ISS_LAT = cfg_ISS_LAT
@@ -552,6 +553,11 @@ class LQCoreCL(Component):
         # advice (plan-set fv-lsq P6): renamed _diag_cycle -> _state_diag_cycle
         # — its only write context is up_clear (@update_ff).
         s._state_diag_cycle = 0
+        # Batch3-fix: multi-slot insert queue + per-tid tail/count delta
+        # (the single-slot pending_insert_* scalars let same-cycle call
+        # N+1 overwrite call N; superseded — scalar removal in batch 11).
+        s.pending_insert_queue = []
+        s.pending_insert_delta = {}
         s.pending_insert = False
         s.pending_insert_lq_idx = (
             0  # ADR 0024 D1: passed in from parent (dispatch-time alloc)
@@ -619,16 +625,11 @@ class LQCoreCL(Component):
         s.pending_push_l2_spec_iq_local_id = 0
         s.pending_push_l2_spec_seqnum = 0
 
-        s.pending_set_phys_addr = False
-        s.pending_set_phys_addr_idx = 0
-        s.pending_set_phys_addr_paddr = 0
-        # P1 class K: extended set_phys_addr covers the split-frag / fault /
-        # fsm / eff_addr_valid paths the parent used to write directly to
-        # state_lq in its translate_result processing.  DECISION 1: fault is
-        # a FaultInfo descriptor (mcause/mtval/...).
-        s.pending_set_phys_addr_fault = FaultInfo()
-        s.pending_set_phys_addr_is_frag1 = False
-        s.pending_set_phys_addr_l1_hit = False
+        # Batch 5: dict queue replaces the single-slot scalars — up to
+        # cfg_DTLBPorts translate results may arrive per cycle.  P1 class K
+        # semantics unchanged (split-frag / fault / fsm / eff_addr_valid
+        # applied by up_process; DECISION 1 fault descriptor).
+        s.pending_set_phys_addrs = []
 
         s.pending_violation = False
         s.pending_violation_store_pa = 0
@@ -657,6 +658,11 @@ class LQCoreCL(Component):
 
         # GAP-R3-4: dcache_resp FIFO — pre-allocated ring buffer (R24/R_FV03 fix)
         # CalleeIfcCL → pending_push; @update_ff commits to state_fifo_*
+        # Batch3-fix: multi-push queue (the single-slot pending scalars
+        # let same-cycle call N+1 overwrite call N; scalar removal in
+        # batch 11).
+        s.pending_dc_fired = 0  # Batch 6: per-cycle DcacheReadPorts budget usage
+        s.pending_dcache_resp_push_queue = []
         s.pending_dcache_resp_push = False
         s.pending_dcache_resp_push_idx = 0
         s.pending_dcache_resp_push_is_frag1 = False
@@ -722,7 +728,6 @@ class LQCoreCL(Component):
 
         # Processed flags
         s.pending_insert_processed = False
-        s.pending_set_phys_addr_processed = False
         s.pending_violation_processed = False
         s.pending_dcache_resp_processed = False
 
@@ -769,10 +774,11 @@ class LQCoreCL(Component):
         s.forward_query = (
             CallerIfcCL()
         )  # @export  (tag, phys_addr, size, sq_head)
-        s.lsq_execute_resp = CallerIfcCL()  # @export  (seqnum, data, fault)
+        s.lsq_execute_resp = CallerIfcCL()  # @export  (LSQExecuteRespBundle via
+        # create_load/create_store; Batch 11/G11: bare fault field DELETED, fault_info carried)
         s.violation_signal = (
             CallerIfcCL()
-        )  # @export  (store_seqnum, load_seqnum)
+        )  # @export  (tid, seqnum, pc, rob_idx, sre_id)
         s.dcache_load_pa_req = (
             CallerIfcCL()
         )  # @export  LoadToDCacheReq(phys_addr, size, idx, is_frag1)
@@ -867,35 +873,39 @@ class LQCoreCL(Component):
                 # SRE-cancel (B): the load's SRE id (mirrors rob_idx/alloc_no).
                 sre_id=-1,
             ):
-                s.pending_insert = True
-                s.pending_insert_lq_idx = lq_idx  # ADR 0024 D1
-                s.pending_insert_seqnum = seqnum
-                s.pending_insert_rob_idx = rob_idx  # P1
-                s.pending_insert_alloc_no = alloc_no  # P7
-                s.pending_insert_sre_id = sre_id  # SRE-cancel (B)
-                s.pending_insert_size = size
-                s.pending_insert_is_signed = is_signed
-                s.pending_insert_sq_head = sq_head
-                s.pending_insert_pc = pc
-                s.pending_insert_strictly_ordered = strictly_ordered
-                s.pending_insert_tid = tid
-                s.pending_insert_vaddr = vaddr  # C3: persist vaddr
-                s.pending_insert_is_lr = is_lr  # G4: LL/SC
-                s.pending_insert_is_atomic = is_atomic  # H4: ADR 0024 D3
-                s.pending_insert_is_acquire = is_acquire  # rv64ua
-                s.pending_insert_sq_idx = sq_idx  # rv64ua
-                s.pending_insert_is_data_prefetch = is_data_prefetch  # P1 D
-                # ADR 0041: pending_insert_is_fence_load removed.
-                s.pending_insert_dest_phys_reg = dest_phys_reg  # P1 D
-                s.pending_insert_predicted_producer_sq_idx = (  # P1 D
-                    predicted_producer_sq_idx
+                # Batch3-fix: buffer to a multi-slot queue (one entry per
+                # same-cycle insert call; the drain loop in
+                # up_process_insert consumes them all).
+                s.pending_insert_queue.append(
+                    {
+                        "lq_idx": lq_idx,  # ADR 0024 D1
+                        "seqnum": seqnum,
+                        "rob_idx": rob_idx,  # P1
+                        "alloc_no": alloc_no,  # P7
+                        "sre_id": sre_id,  # SRE-cancel (B)
+                        "size": size,
+                        "is_signed": is_signed,
+                        "sq_head": sq_head,
+                        "pc": pc,
+                        "strictly_ordered": strictly_ordered,
+                        "tid": tid,
+                        "vaddr": vaddr,  # C3: persist vaddr
+                        "is_lr": is_lr,  # G4: LL/SC
+                        "is_atomic": is_atomic,  # H4: ADR 0024 D3
+                        "is_acquire": is_acquire,  # rv64ua
+                        "sq_idx": sq_idx,  # rv64ua
+                        "is_data_prefetch": is_data_prefetch,  # P1 D
+                        "dest_phys_reg": dest_phys_reg,  # P1 D
+                        "predicted_producer_sq_idx": (  # P1 D
+                            predicted_producer_sq_idx
+                        ),
+                        "predicted_producer_seq": (  # P1 D
+                            predicted_producer_seq
+                        ),
+                        "force_virt": force_virt,  # Hypervisor
+                        "sq_snap": sq_snap,
+                    }
                 )
-                s.pending_insert_predicted_producer_seq = (  # P1 D
-                    predicted_producer_seq
-                )
-                s.pending_insert_force_virt = force_virt  # Hypervisor
-                s.pending_insert_sq_snap = sq_snap
-                s.pending_insert_processed = False
 
             return method
 
@@ -983,13 +993,44 @@ class LQCoreCL(Component):
                                 fault_val = fault
                             else:
                                 outcome = "ok"
-                s.pending_set_phys_addr = True
-                s.pending_set_phys_addr_idx = idx
-                s.pending_set_phys_addr_paddr = phys_addr
-                s.pending_set_phys_addr_fault = fault
-                s.pending_set_phys_addr_is_frag1 = is_frag1
-                s.pending_set_phys_addr_l1_hit = l1_hit
-                s.pending_set_phys_addr_processed = False
+                # Batch 5: same-cycle peer-fragment correction.  With the
+                # multi-port DTLB both fragments of one split entry can
+                # return in the SAME cycle; the outcome is computed from
+                # committed state, which does not yet reflect the peer
+                # fragment buffered earlier this cycle.  A "pending"
+                # outcome is upgraded by scanning the pending queue for
+                # that peer (the state writes themselves are order-safe:
+                # next_lq_A entries are shared dicts, so the second
+                # fragment's up_process application sees the first).
+                if outcome == "pending":
+                    for _prev in s.pending_set_phys_addrs:
+                        if (
+                            _prev["idx"] == idx
+                            and _prev["is_frag1"] != is_frag1
+                        ):
+                            _pf = _prev["fault"]
+                            _pcode = (
+                                _pf.fault_code
+                                if hasattr(_pf, "fault_code")
+                                else _pf
+                            )
+                            if fault.fault_code != 0 or _pcode != 0:
+                                outcome = "fault_complete"
+                                fault_val = (
+                                    fault if fault.fault_code != 0 else _pf
+                                )
+                            else:
+                                outcome = "ok"
+                            break
+                s.pending_set_phys_addrs.append(
+                    {
+                        "idx": idx,
+                        "paddr": phys_addr,
+                        "fault": fault,
+                        "is_frag1": is_frag1,
+                        "l1_hit": l1_hit,
+                    }
+                )
                 return (outcome, fault_val)
 
             return method
@@ -1106,25 +1147,22 @@ class LQCoreCL(Component):
 
         # Layer 1: dcache_resp CalleeIfcCL — buffer to pending_push (R15/R19/R24 fix)
         def _dcache_resp(resp):
-            s.pending_dcache_resp_push = True
-            s.pending_dcache_resp_push_idx = resp.idx
-            s.pending_dcache_resp_push_is_frag1 = resp.is_frag1
-            s.pending_dcache_resp_push_data = resp.data
-            s.pending_dcache_resp_push_fault = resp.fault
+            # Batch3-fix: buffer to a multi-push queue (one entry per
+            # same-cycle call; the @update_ff commit drains them all).
+            s.pending_dcache_resp_push_queue.append(
+                {
+                    "idx": resp.idx,
+                    "is_frag1": resp.is_frag1,
+                    "data": resp.data,
+                    "fault": resp.fault,
+                }
+            )
 
         def _dcache_resp_rdy():
-            # R20: guard checks push slot + pending slot + ring buffer availability
-            # Must reference all pending_* fields the method writes to
-            if s.pending_dcache_resp_push:
-                return False
-            # Reference push data fields (always cleared together with push flag)
-            _ = (
-                s.pending_dcache_resp_push_idx,
-                s.pending_dcache_resp_push_is_frag1,
-                s.pending_dcache_resp_push_data,
-                s.pending_dcache_resp_push_fault,
-            )
-            occupied = 1  # for the push itself
+            # R20: guard checks queued pushes + pending slot + ring
+            # buffer availability (Batch3-fix: the push slot became a
+            # queue; the method's only write target is the queue).
+            occupied = len(s.pending_dcache_resp_push_queue)
             if s.pending_dcache_resp:
                 occupied += 1
             return (
@@ -1435,290 +1473,40 @@ class LQCoreCL(Component):
         # the chain (see per-block seed lines below).  Same-cycle read-after-
         # write visibility is preserved WITHIN each writer (it reads/writes its
         # own buffer) and ACROSS writers by tick ordering + chained seeding.
-        @update_once
-        def up_process():
-            # Seed A's buffer from B (shallow alias: same dict objects, preserving
-            # any external pokes captured by B's state_lq alias).
-            s.next_lq_A = list(s.next_lq_B)
-            # Design B load-side selector (2026-09-26, ADR 0042 correction):
-            # materialise each valid LQ entry's `older_stores_scanned` bit
-            # from the SQ's per-thread watermark.  The watermark
-            # `state_sq_oldest_unscanned[tid]` is the allocation index of the
-            # OLDEST live store with `eff_addr_valid == 0` (ADR 0041
-            # placeholder semantics: an ACTIVE placeholder counts as
-            # unscanned, a DISABLED one is transparent), or -1 when no
-            # un-scanned store exists.  The bit is SET iff no store older than
-            # this load is un-scanned:
-            #     watermark == -1  or  entry.sq_snap <= watermark
-            # exactly the complement of the retired pop-gate comparison
-            # (`watermark >= 0 and watermark < sq_snap`), and the materialised
-            # form the pop gate and the violation scan now read.
-            #
-            # Written on next_lq_A so every later staged writer observes it.
-            # It reads COMMITTED `state_sq_oldest_unscanned` (up_clear, the
-            # @update_ff, runs before this block), so the value is one cycle
-            # behind the SQ state it describes.  The lag is conservative: a
-            # stale bit can only be UNSET-extra, which holds a pop one cycle
-            # longer and routes a scan candidate into the (bounded) snapshot
-            # comparison rather than skipping it — never an early release and
-            # never a missed violator.  That lag is also load-bearing for the
-            # scan: the store currently scanning had its own scan pending when
-            # the previous cycle's bit was computed, so its presence keeps the
-            # candidate's bit UNSET and the comparison runs.
-            for _bst in range(s.cfg_max_threads):
-                _bwm = s.state_sq_oldest_unscanned[_bst]
-                _bbase = _bst * s.cfg_lq_per_thread
-                for _bl in range(s.cfg_lq_size):
-                    if _bl >= s.cfg_lq_per_thread:
-                        break
-                    _be = s.next_lq_A[_bbase + _bl]
-                    if not _be["valid"]:
-                        continue
-                    _be["older_stores_scanned"] = (
-                        _bwm < 0 or _be.get("sq_snap", 0) <= _bwm
-                    )
-            # Process insert — dispatch insert (phys_addr set later by set_phys_addr)
-            # ADR 0024 D1: lq_idx is passed in from the parent (dispatch-time
-            # allocation).  state_lq_tail is kept as a mirror (advanced in
-            # up_clear) for violation scan / forward_query partition walks.
-            if s.pending_insert and not s.pending_insert_processed:
-                tid = s.pending_insert_tid
-                idx = s.pending_insert_lq_idx  # ADR 0024 D1: use passed-in idx
-                entry = s.next_lq_A[idx]
-                entry["valid"] = True
-                entry["seqnum"] = s.pending_insert_seqnum
-                entry["rob_idx"] = s.pending_insert_rob_idx  # P1
-                entry["alloc_no"] = s.pending_insert_alloc_no  # P7
-                entry["sre_id"] = s.pending_insert_sre_id  # SRE-cancel (B)
-                entry["phys_addr"] = 0
-                # ADR 0024 D1: size/vaddr/is_lr are EXECUTE-time fields owned
-                # by execute_load (written directly to the entry by parent's
-                # up_process).  Insert sets them ONLY when explicitly passed
-                # (not None) — sub-block tests pass them directly for backward
-                # compatibility; parent's insert_load omits them so execute_load
-                # owns them (prevents tick-N+1 overwrite in combined-call pattern).
-                if s.pending_insert_size is not None:
-                    entry["size"] = s.pending_insert_size
-                # P1 class D: is_signed is now passed through the insert ifc
-                # (the parent no longer writes state_lq directly).  Applied
-                # here so sign-extended loads (lb/lh/lw) get the correct flag.
-                entry["is_signed"] = s.pending_insert_is_signed
-                if s.pending_insert_vaddr is not None:
-                    entry["vaddr"] = s.pending_insert_vaddr
-                if s.pending_insert_is_lr is not None:
-                    entry["is_lr"] = s.pending_insert_is_lr
-                # H4 (ADR 0024 D3): AMO LQ+SQ pair flag — set at insert_load
-                # (dispatch) so forward_query can skip this LQ's own SQ entry.
-                entry["is_atomic"] = s.pending_insert_is_atomic
-                entry["is_acquire"] = s.pending_insert_is_acquire  # rv64ua
-                entry["sq_idx"] = s.pending_insert_sq_idx  # rv64ua
-                entry["eff_addr_valid"] = False
-                entry["completed"] = False
-                # P3 (plan-set 2026-09-05 round 4): reset the LDA-issued
-                # flag on EVERY insert (entry reuse safety — a re-allocated
-                # entry must not inherit the previous occupant's issued
-                # state). Set True by set_execute_fields (execute_load
-                # processing).
-                entry["lda_issued"] = False
-                # Fix 4 (rv64ua lrsc): reset the execute-time mem-IQ identity on
-                # insert (entry reuse safety). cluster_id/iq_local_id are written
-                # ONLY by execute processing (lsq_parent_cl.py ~1626), so a
-                # re-allocated entry otherwise carries the PREVIOUS occupant's
-                # identity; the squash-walk fu_real_complete fire (Fix 2) would
-                # then hit a ghost identity and dealloc an unrelated live mem-IQ
-                # slot (rv64ui-p-sd regression).
-                entry["cluster_id"] = 0
-                entry["iq_local_id"] = 0
-                entry["sq_head"] = s.pending_insert_sq_head
-                entry["data"] = 0
-                entry["pc"] = s.pending_insert_pc
-                entry["strictly_ordered"] = s.pending_insert_strictly_ordered
-                entry["fsm"] = "idle"
-                entry["tid"] = tid
-                # C1: reset stall state on insert (entry may be reused after
-                # commit_loads frees it; clear any stale stall from prior load)
-                entry["stalled"] = False
-                entry["stalling_store_seq"] = 0
-                entry["waiting_sq_idx"] = -1  # C10: clear dynamic dep
-                # ADR 0024 D3 (C3): reset pending_producers on insert (entry
-                # reuse safety — a freed slot may carry a stale counter from a
-                # prior load). The parent sets pending_producers AFTER insert
-                # commits (next cycle) when a StoreSet-predicted producer exists.
-                entry["pending_producers"] = 0
-                # ADR 0028: done_notified removed (C5 fu_or_lsq_done scan eliminated).
-                # C3: reset stale-translation state on insert.  vaddr is an
-                # execute-time field (set by execute_load) and is persisted
-                # across TLBI re-translation — NOT set here.
-                entry["has_stale_translation"] = False
-                # P1 class D: decode fields now set by the child's insert
-                # handler (parent no longer writes them directly to state_lq).
-                entry["is_data_prefetch"] = s.pending_insert_is_data_prefetch
-                # ADR 0041: entry["is_fence_load"] write removed (field is
-                # deleted from the entry struct).
-                entry["dest_phys_reg"] = s.pending_insert_dest_phys_reg
-                entry["predicted_producer_sq_idx"] = (
-                    s.pending_insert_predicted_producer_sq_idx
-                )
-                entry["predicted_producer_seq"] = (
-                    s.pending_insert_predicted_producer_seq
-                )
-                entry["force_virt"] = s.pending_insert_force_virt  # Hypervisor
-                # Design B: SQ allocation snapshot set at dispatch.
-                # Entry-reuse safety: overwritten on every insert.
-                entry["sq_snap"] = s.pending_insert_sq_snap
-                # Design B load-side selector: a recycled entry must start
-                # with the bit UNSET.  The per-cycle watermark block at the
-                # top of up_process runs BEFORE this insert processing, so a
-                # fresh insert is evaluated on the NEXT cycle — the accepted
-                # 1-cycle lag (see that block's comment).
-                entry["older_stores_scanned"] = False
-                s.pending_insert_tail = (
-                    s.state_lq_tail[tid] + 1
-                ) % s.cfg_lq_per_thread
-                s.pending_insert_count = s.state_lq_count[tid] + 1
-                s.pending_insert_processed = True
+        # ------------------------------------------------------------------
+        # Batch 6: batch response drain/processing helpers (spec §7:
+        # "≤ ResponseBufferDepth staged, drained in @update_once").
+        # The legacy path drained ONE response per cycle, which starved
+        # DcacheReadPorts-wide issue; the batch loop drains and processes
+        # every staged response in the SAME @update_once pass.
+        # R15 discipline unchanged: state fifo head/count stay frozen
+        # during @update_once; the batch reads slots (head+_seq) and
+        # buffers the FINAL head/count into pending_next_* for the
+        # @update_ff commit. The pending slot self-clears after each
+        # processed response so the loop can proceed to the next one.
+        # ------------------------------------------------------------------
+        def _lq_drain_one_resp(_seq):
+            # _seq: index within this tick's batch (0-based).
+            head = (
+                s.state_dcache_resp_fifo_head + _seq
+            ) % s.cfg_ResponseBufferDepth
+            entry = s.state_dcache_resp_fifo_data[head]
+            s.pending_next_fifo_head = (
+                s.state_dcache_resp_fifo_head + _seq + 1
+            ) % s.cfg_ResponseBufferDepth
+            s.pending_next_fifo_count = (
+                s.state_dcache_resp_fifo_count - _seq - 1
+            )
+            s.pending_fifo_drain = True
+            s.pending_dcache_resp = True
+            _idx, _is_frag1, _data, _fault = _extract_resp_fields(entry)
+            s.pending_dcache_resp_idx = _idx
+            s.pending_dcache_resp_is_frag1 = _is_frag1
+            s.pending_dcache_resp_data = _data
+            s.pending_dcache_resp_fault = _fault
+            s.pending_dcache_resp_processed = False
 
-            # A1+B1 fix: Process force_complete — set completed=True on the
-            # entry AFTER insert (which sets completed=False). The parent
-            # calls force_complete(lq_idx) in the squashed/predicated LDA
-            # fast paths. Must run AFTER insert processing so the entry
-            # exists and isn't overwritten.
-            if (
-                s.pending_force_complete
-                and not s.pending_force_complete_processed
-            ):
-                idx = s.pending_force_complete_idx
-                if idx < s.cfg_lq_size and s.next_lq_A[idx]["valid"]:
-                    s.next_lq_A[idx]["completed"] = True
-                s.pending_force_complete_processed = True
-
-            # P1 class F/G: Process set_execute_fields — write execute-time
-            # fields (vaddr + mem-IQ identity + split) on the LQ entry.
-            for _c in range(s.cfg_lq_size):
-                if _c >= s.pending_execute_fields_count:
-                    break
-                idx = s.pending_execute_fields_idx[_c]
-                if idx < s.cfg_lq_size and s.next_lq_A[idx]["valid"]:
-                    entry = s.next_lq_A[idx]
-                    entry["vaddr"] = s.pending_execute_fields_vaddr[_c]
-                    entry["cluster_id"] = s.pending_execute_fields_cluster_id[
-                        _c
-                    ]
-                    entry["iq_local_id"] = (
-                        s.pending_execute_fields_iq_local_id[_c]
-                    )
-                    # P3 (plan-set 2026-09-05 round 4): mark the load as
-                    # LDA-issued (execute_load processed: vaddr written,
-                    # DTLB triggered, L1/L2 spec slots pushed). Gates the
-                    # Q13 narrowed squash walk and the retained Q16
-                    # shift-register-clear half.
-                    entry["lda_issued"] = True
-                    if s.pending_execute_fields_split[_c] is not None:
-                        entry["split"] = s.pending_execute_fields_split[_c]
-                    else:
-                        entry["split"] = None
-            s.pending_execute_fields_count = 0
-
-            # Design B (§14): the clear_youngest_pointer CAM consumption block
-            # is DELETED.  There is no per-entry hold pointer left to clear —
-            # the hold is derived in up_clear from the single per-thread
-            # state_sq_oldest_unscanned value (pushed by SQStoreCL).
-
-            # Process set_phys_addr — DTLB translation completed.  P1 class K:
-            # extended to cover the split-frag / fault / fsm / eff_addr_valid
-            # paths the parent used to write directly to state_lq.  The side
-            # effects (fault bundles / fu_nack / L2 push) are fired by the
-            # parent based on the method's returned outcome.
-            if (
-                s.pending_set_phys_addr
-                and not s.pending_set_phys_addr_processed
-            ):
-                idx = s.pending_set_phys_addr_idx
-                if idx < s.cfg_lq_size and s.next_lq_A[idx]["valid"]:
-                    entry = s.next_lq_A[idx]
-                    paddr = s.pending_set_phys_addr_paddr
-                    fault = s.pending_set_phys_addr_fault
-                    is_frag1 = s.pending_set_phys_addr_is_frag1
-                    if entry["split"] is not None:
-                        # Split load translation — both fragments must be
-                        # translated before the entry advances.  Reads use
-                        # .get() so minimal test split dicts don't KeyError.
-                        if is_frag1:
-                            entry["split"]["frag1_valid"] = True
-                            entry["split"]["frag1_paddr"] = paddr
-                            entry["split"]["frag1_fault"] = fault
-                            if entry["split"].get("frag0_valid", False):
-                                f0 = entry["split"].get("frag0_fault", 0)
-                                f1 = entry["split"]["frag1_fault"]
-                                if (
-                                    _fault_code_of(f0) != 0
-                                    or _fault_code_of(f1) != 0
-                                ):
-                                    entry["completed"] = True
-                                    entry["fsm"] = "complete"
-                                else:
-                                    entry["eff_addr_valid"] = True
-                                    entry["phys_addr"] = entry["split"][
-                                        "frag0_paddr"
-                                    ]
-                                    if entry["fsm"] == "idle":
-                                        entry["fsm"] = "translated"
-                        else:
-                            entry["split"]["frag0_valid"] = True
-                            entry["split"]["frag0_paddr"] = paddr
-                            entry["split"]["frag0_fault"] = fault
-                            if entry["split"].get("frag1_valid", False):
-                                f0 = entry["split"]["frag0_fault"]
-                                f1 = entry["split"].get("frag1_fault", 0)
-                                if (
-                                    _fault_code_of(f0) != 0
-                                    or _fault_code_of(f1) != 0
-                                ):
-                                    entry["completed"] = True
-                                    entry["fsm"] = "complete"
-                                else:
-                                    entry["eff_addr_valid"] = True
-                                    entry["phys_addr"] = paddr
-                                    if entry["fsm"] == "idle":
-                                        entry["fsm"] = "translated"
-                    else:
-                        # Non-split load translation.
-                        if is_frag1:
-                            # A frag1 result on a non-split entry is a no-op
-                            # (only split entries issue frag1 tags).
-                            pass
-                        elif fault.fault_code != 0:
-                            entry["completed"] = True
-                            entry["fsm"] = "complete"
-                        else:
-                            entry["phys_addr"] = paddr
-                            entry["eff_addr_valid"] = True
-                            if entry["fsm"] == "idle":
-                                entry["fsm"] = "translated"
-                s.pending_set_phys_addr_processed = True
-
-            # Drain next entry from FIFO into pending slot
-            # R15: buffer head/count changes to pending_next, commit in @update_ff
-            if (
-                not s.pending_dcache_resp
-                and s.state_dcache_resp_fifo_count > 0
-            ):
-                head = s.state_dcache_resp_fifo_head
-                entry = s.state_dcache_resp_fifo_data[head]
-                s.pending_next_fifo_head = (
-                    head + 1
-                ) % s.cfg_ResponseBufferDepth
-                s.pending_next_fifo_count = s.state_dcache_resp_fifo_count - 1
-                s.pending_fifo_drain = True
-                s.pending_dcache_resp = True
-                _idx, _is_frag1, _data, _fault = _extract_resp_fields(entry)
-                s.pending_dcache_resp_idx = _idx
-                s.pending_dcache_resp_is_frag1 = _is_frag1
-                s.pending_dcache_resp_data = _data
-                s.pending_dcache_resp_fault = _fault
-                s.pending_dcache_resp_processed = False
-
-            # Process dcache_resp — load data returned
+        def _lq_process_one_resp():
             if s.pending_dcache_resp and not s.pending_dcache_resp_processed:
                 lq_idx = s.pending_dcache_resp_idx
                 is_frag1 = s.pending_dcache_resp_is_frag1
@@ -1773,8 +1561,8 @@ class LQCoreCL(Component):
                                         entry["is_signed"],
                                         entry["dest_phys_reg"],
                                     ),
-                                    merged_fault,
                                     entry["dest_phys_reg"],
+                                    fault_info=as_fault_info(merged_fault),
                                     rob_idx=entry["rob_idx"],
                                     alloc_no=entry.get("alloc_no", 0),
                                 )
@@ -1857,8 +1645,8 @@ class LQCoreCL(Component):
                                         entry["is_signed"],
                                         entry["dest_phys_reg"],
                                     ),
-                                    merged_fault,
                                     entry["dest_phys_reg"],
+                                    fault_info=as_fault_info(merged_fault),
                                     rob_idx=entry["rob_idx"],
                                     alloc_no=entry.get("alloc_no", 0),
                                 )
@@ -1936,8 +1724,10 @@ class LQCoreCL(Component):
                                         entry["is_signed"],
                                         entry["dest_phys_reg"],
                                     ),
-                                    s.pending_dcache_resp_fault,
                                     entry["dest_phys_reg"],
+                                    fault_info=as_fault_info(
+                                        s.pending_dcache_resp_fault
+                                    ),
                                     rob_idx=entry["rob_idx"],
                                     alloc_no=entry.get("alloc_no", 0),
                                 )
@@ -2052,6 +1842,287 @@ class LQCoreCL(Component):
                         ] += 1  # R15: buffer via pending
                     s.pending_dcache_resp_processed = True
 
+
+        @update_once
+        def up_process():
+            # Seed A's buffer from B (shallow alias: same dict objects, preserving
+            # any external pokes captured by B's state_lq alias).
+            s.next_lq_A = list(s.next_lq_B)
+            # Design B load-side selector (2026-09-26, ADR 0042 correction):
+            # materialise each valid LQ entry's `older_stores_scanned` bit
+            # from the SQ's per-thread watermark.  The watermark
+            # `state_sq_oldest_unscanned[tid]` is the allocation index of the
+            # OLDEST live store with `eff_addr_valid == 0` (ADR 0041
+            # placeholder semantics: an ACTIVE placeholder counts as
+            # unscanned, a DISABLED one is transparent), or -1 when no
+            # un-scanned store exists.  The bit is SET iff no store older than
+            # this load is un-scanned:
+            #     watermark == -1  or  entry.sq_snap <= watermark
+            # exactly the complement of the retired pop-gate comparison
+            # (`watermark >= 0 and watermark < sq_snap`), and the materialised
+            # form the pop gate and the violation scan now read.
+            #
+            # Written on next_lq_A so every later staged writer observes it.
+            # It reads COMMITTED `state_sq_oldest_unscanned` (up_clear, the
+            # @update_ff, runs before this block), so the value is one cycle
+            # behind the SQ state it describes.  The lag is conservative: a
+            # stale bit can only be UNSET-extra, which holds a pop one cycle
+            # longer and routes a scan candidate into the (bounded) snapshot
+            # comparison rather than skipping it — never an early release and
+            # never a missed violator.  That lag is also load-bearing for the
+            # scan: the store currently scanning had its own scan pending when
+            # the previous cycle's bit was computed, so its presence keeps the
+            # candidate's bit UNSET and the comparison runs.
+            for _bst in range(s.cfg_max_threads):
+                _bwm = s.state_sq_oldest_unscanned[_bst]
+                _bbase = _bst * s.cfg_lq_per_thread
+                for _bl in range(s.cfg_lq_size):
+                    if _bl >= s.cfg_lq_per_thread:
+                        break
+                    _be = s.next_lq_A[_bbase + _bl]
+                    if not _be["valid"]:
+                        continue
+                    _be["older_stores_scanned"] = (
+                        _bwm < 0 or _be.get("sq_snap", 0) <= _bwm
+                    )
+            # Process insert — dispatch insert (phys_addr set later by set_phys_addr)
+            # ADR 0024 D1: lq_idx is passed in from the parent (dispatch-time
+            # allocation).  state_lq_tail is kept as a mirror (advanced in
+            # up_clear) for violation scan / forward_query partition walks.
+            # Batch3-fix: drain the whole multi-slot insert queue
+            # (same-cycle order = queue order = parent call order).
+            for _ins in s.pending_insert_queue:
+                tid = _ins["tid"]
+                idx = _ins["lq_idx"]  # ADR 0024 D1: use passed-in idx
+                entry = s.next_lq_A[idx]
+                entry["valid"] = True
+                entry["seqnum"] = _ins["seqnum"]
+                entry["rob_idx"] = _ins["rob_idx"]  # P1
+                entry["alloc_no"] = _ins["alloc_no"]  # P7
+                entry["sre_id"] = _ins["sre_id"]  # SRE-cancel (B)
+                entry["phys_addr"] = 0
+                # ADR 0024 D1: size/vaddr/is_lr are EXECUTE-time fields owned
+                # by execute_load (written directly to the entry by parent's
+                # up_process).  Insert sets them ONLY when explicitly passed
+                # (not None) — sub-block tests pass them directly for backward
+                # compatibility; parent's insert_load omits them so execute_load
+                # owns them (prevents tick-N+1 overwrite in combined-call pattern).
+                if _ins["size"] is not None:
+                    entry["size"] = _ins["size"]
+                # P1 class D: is_signed is now passed through the insert ifc
+                # (the parent no longer writes state_lq directly).  Applied
+                # here so sign-extended loads (lb/lh/lw) get the correct flag.
+                entry["is_signed"] = _ins["is_signed"]
+                if _ins["vaddr"] is not None:
+                    entry["vaddr"] = _ins["vaddr"]
+                if _ins["is_lr"] is not None:
+                    entry["is_lr"] = _ins["is_lr"]
+                # H4 (ADR 0024 D3): AMO LQ+SQ pair flag — set at insert_load
+                # (dispatch) so forward_query can skip this LQ's own SQ entry.
+                entry["is_atomic"] = _ins["is_atomic"]
+                entry["is_acquire"] = _ins["is_acquire"]  # rv64ua
+                entry["sq_idx"] = _ins["sq_idx"]  # rv64ua
+                entry["eff_addr_valid"] = False
+                entry["completed"] = False
+                # P3 (plan-set 2026-09-05 round 4): reset the LDA-issued
+                # flag on EVERY insert (entry reuse safety — a re-allocated
+                # entry must not inherit the previous occupant's issued
+                # state). Set True by set_execute_fields (execute_load
+                # processing).
+                entry["lda_issued"] = False
+                # Fix 4 (rv64ua lrsc): reset the execute-time mem-IQ identity on
+                # insert (entry reuse safety). cluster_id/iq_local_id are written
+                # ONLY by execute processing (lsq_parent_cl.py ~1626), so a
+                # re-allocated entry otherwise carries the PREVIOUS occupant's
+                # identity; the squash-walk fu_real_complete fire (Fix 2) would
+                # then hit a ghost identity and dealloc an unrelated live mem-IQ
+                # slot (rv64ui-p-sd regression).
+                entry["cluster_id"] = 0
+                entry["iq_local_id"] = 0
+                entry["sq_head"] = _ins["sq_head"]
+                entry["data"] = 0
+                entry["pc"] = _ins["pc"]
+                entry["strictly_ordered"] = _ins["strictly_ordered"]
+                entry["fsm"] = "idle"
+                entry["tid"] = tid
+                # C1: reset stall state on insert (entry may be reused after
+                # commit_loads frees it; clear any stale stall from prior load)
+                entry["stalled"] = False
+                entry["stalling_store_seq"] = 0
+                entry["waiting_sq_idx"] = -1  # C10: clear dynamic dep
+                # ADR 0024 D3 (C3): reset pending_producers on insert (entry
+                # reuse safety — a freed slot may carry a stale counter from a
+                # prior load). The parent sets pending_producers AFTER insert
+                # commits (next cycle) when a StoreSet-predicted producer exists.
+                entry["pending_producers"] = 0
+                # ADR 0028: done_notified removed (C5 fu_or_lsq_done scan eliminated).
+                # C3: reset stale-translation state on insert.  vaddr is an
+                # execute-time field (set by execute_load) and is persisted
+                # across TLBI re-translation — NOT set here.
+                entry["has_stale_translation"] = False
+                # P1 class D: decode fields now set by the child's insert
+                # handler (parent no longer writes them directly to state_lq).
+                entry["is_data_prefetch"] = _ins["is_data_prefetch"]
+                # ADR 0041: entry["is_fence_load"] write removed (field is
+                # deleted from the entry struct).
+                entry["dest_phys_reg"] = _ins["dest_phys_reg"]
+                entry["predicted_producer_sq_idx"] = (
+                    _ins["predicted_producer_sq_idx"]
+                )
+                entry["predicted_producer_seq"] = (
+                    _ins["predicted_producer_seq"]
+                )
+                entry["force_virt"] = _ins["force_virt"]  # Hypervisor
+                # Design B: SQ allocation snapshot set at dispatch.
+                # Entry-reuse safety: overwritten on every insert.
+                entry["sq_snap"] = _ins["sq_snap"]
+                # Design B load-side selector: a recycled entry must start
+                # with the bit UNSET.  The per-cycle watermark block at the
+                # top of up_process runs BEFORE this insert processing, so a
+                # fresh insert is evaluated on the NEXT cycle — the accepted
+                # 1-cycle lag (see that block's comment).
+                entry["older_stores_scanned"] = False
+                s.pending_insert_delta[tid] = (
+                    s.pending_insert_delta.get(tid, 0) + 1
+                )
+            s.pending_insert_queue = []
+
+            # A1+B1 fix: Process force_complete — set completed=True on the
+            # entry AFTER insert (which sets completed=False). The parent
+            # calls force_complete(lq_idx) in the squashed/predicated LDA
+            # fast paths. Must run AFTER insert processing so the entry
+            # exists and isn't overwritten.
+            if (
+                s.pending_force_complete
+                and not s.pending_force_complete_processed
+            ):
+                idx = s.pending_force_complete_idx
+                if idx < s.cfg_lq_size and s.next_lq_A[idx]["valid"]:
+                    s.next_lq_A[idx]["completed"] = True
+                s.pending_force_complete_processed = True
+
+            # P1 class F/G: Process set_execute_fields — write execute-time
+            # fields (vaddr + mem-IQ identity + split) on the LQ entry.
+            for _c in range(s.cfg_lq_size):
+                if _c >= s.pending_execute_fields_count:
+                    break
+                idx = s.pending_execute_fields_idx[_c]
+                if idx < s.cfg_lq_size and s.next_lq_A[idx]["valid"]:
+                    entry = s.next_lq_A[idx]
+                    entry["vaddr"] = s.pending_execute_fields_vaddr[_c]
+                    entry["cluster_id"] = s.pending_execute_fields_cluster_id[
+                        _c
+                    ]
+                    entry["iq_local_id"] = (
+                        s.pending_execute_fields_iq_local_id[_c]
+                    )
+                    # P3 (plan-set 2026-09-05 round 4): mark the load as
+                    # LDA-issued (execute_load processed: vaddr written,
+                    # DTLB triggered, L1/L2 spec slots pushed). Gates the
+                    # Q13 narrowed squash walk and the retained Q16
+                    # shift-register-clear half.
+                    entry["lda_issued"] = True
+                    if s.pending_execute_fields_split[_c] is not None:
+                        entry["split"] = s.pending_execute_fields_split[_c]
+                    else:
+                        entry["split"] = None
+            s.pending_execute_fields_count = 0
+
+            # Design B (§14): the clear_youngest_pointer CAM consumption block
+            # is DELETED.  There is no per-entry hold pointer left to clear —
+            # the hold is derived in up_clear from the single per-thread
+            # state_sq_oldest_unscanned value (pushed by SQStoreCL).
+
+            # Process set_phys_addr — DTLB translation completed.  P1 class K:
+            # extended to cover the split-frag / fault / fsm / eff_addr_valid
+            # paths the parent used to write directly to state_lq.  The side
+            # effects (fault bundles / fu_nack / L2 push) are fired by the
+            # parent based on the method's returned outcome.
+            # Batch 5: drain the whole queue — up to cfg_DTLBPorts results
+            # arrive per cycle from the multi-port DTLBProbe result FIFO.
+            for _spa in s.pending_set_phys_addrs:
+                idx = _spa["idx"]
+                if idx < s.cfg_lq_size and s.next_lq_A[idx]["valid"]:
+                    entry = s.next_lq_A[idx]
+                    paddr = _spa["paddr"]
+                    fault = _spa["fault"]
+                    is_frag1 = _spa["is_frag1"]
+                    if entry["split"] is not None:
+                        # Split load translation — both fragments must be
+                        # translated before the entry advances.  Reads use
+                        # .get() so minimal test split dicts don't KeyError.
+                        if is_frag1:
+                            entry["split"]["frag1_valid"] = True
+                            entry["split"]["frag1_paddr"] = paddr
+                            entry["split"]["frag1_fault"] = fault
+                            if entry["split"].get("frag0_valid", False):
+                                f0 = entry["split"].get("frag0_fault", 0)
+                                f1 = entry["split"]["frag1_fault"]
+                                if (
+                                    _fault_code_of(f0) != 0
+                                    or _fault_code_of(f1) != 0
+                                ):
+                                    entry["completed"] = True
+                                    entry["fsm"] = "complete"
+                                else:
+                                    entry["eff_addr_valid"] = True
+                                    entry["phys_addr"] = entry["split"][
+                                        "frag0_paddr"
+                                    ]
+                                    if entry["fsm"] == "idle":
+                                        entry["fsm"] = "translated"
+                        else:
+                            entry["split"]["frag0_valid"] = True
+                            entry["split"]["frag0_paddr"] = paddr
+                            entry["split"]["frag0_fault"] = fault
+                            if entry["split"].get("frag1_valid", False):
+                                f0 = entry["split"]["frag0_fault"]
+                                f1 = entry["split"].get("frag1_fault", 0)
+                                if (
+                                    _fault_code_of(f0) != 0
+                                    or _fault_code_of(f1) != 0
+                                ):
+                                    entry["completed"] = True
+                                    entry["fsm"] = "complete"
+                                else:
+                                    entry["eff_addr_valid"] = True
+                                    entry["phys_addr"] = paddr
+                                    if entry["fsm"] == "idle":
+                                        entry["fsm"] = "translated"
+                    else:
+                        # Non-split load translation.
+                        if is_frag1:
+                            # A frag1 result on a non-split entry is a no-op
+                            # (only split entries issue frag1 tags).
+                            pass
+                        elif fault.fault_code != 0:
+                            entry["completed"] = True
+                            entry["fsm"] = "complete"
+                        else:
+                            entry["phys_addr"] = paddr
+                            entry["eff_addr_valid"] = True
+                            if entry["fsm"] == "idle":
+                                entry["fsm"] = "translated"
+            # Batch 5: the queue is cleared HERE (consumer side), not in
+            # up_clear -- @update_ff runs before @update_once in a tick,
+            # so an up_clear-side clear would drop requests appended
+            # since the previous tick.
+            s.pending_set_phys_addrs = []
+
+            # Batch 6: batch drain -- process EVERY staged response this
+            # cycle (spec §7: drained in @update_once, one @update_once
+            # pass per batch). Loop bound is the state count snapshot;
+            # each iteration self-clears the pending slot so the next
+            # staged response proceeds within the same pass.
+            _n_staged = s.state_dcache_resp_fifo_count
+            for _seq in range(_n_staged):
+                if s.pending_dcache_resp:
+                    break  # unprocessed leftover occupies the slot
+                _lq_drain_one_resp(_seq)
+                _lq_process_one_resp()
+                s.pending_dcache_resp = False
+                s.pending_dcache_resp_processed = False
+
             # Process snoop_inv — ADR 0021 (C4) Snoop ReExec (Spec §3.7).
             # Scan in-flight LQ entries for PA overlap with the snooped cache
             # block.  On match: clear completed, re-issue dcache_load_pa_req
@@ -2125,6 +2196,7 @@ class LQCoreCL(Component):
                         sn_entry["frag0_received"] = False
                         sn_entry["frag1_received"] = False
                         sn_entry["fsm"] = "waiting_split_resp"
+                        s.pending_dc_fired += 2  # Batch 6: budget accounting
                     else:
                         s.dcache_load_pa_req(  # cl_check: allow=R32  LoadToDCacheReq is an external @dataclass msg constructor (Spec §1.5)
                             LoadToDCacheReq(
@@ -2135,6 +2207,7 @@ class LQCoreCL(Component):
                             )
                         )
                         sn_entry["fsm"] = "waiting_resp"
+                        s.pending_dc_fired += 1  # Batch 6: budget accounting
                     # TSO force-squash latch: set once first hit found in this
                     # thread so subsequent younger same-tid loads are ReExec'd.
                     force_squash_per_tid[sn_entry["tid"]] = True
@@ -2687,6 +2760,12 @@ class LQCoreCL(Component):
         def up_once_load_translated():
             # LAST writer in the staged chain: reconstruct from tlbi's buffer.
             s.next_lq_G = list(s.next_lq_tlbi)
+            # Batch 6: DcacheReadPorts-wide issue budget (Spec §1.5/§3.3
+            # Stage C). snoop ReExec (up_process, earlier this tick) already
+            # spent its share via pending_dc_fired; Stage C spends the
+            # remainder. A load that cannot issue stays 'translated' and
+            # retries next cycle (spec §3.3 Stage C pseudo-code).
+            _dc_left = s.cfg_DcacheReadPorts - s.pending_dc_fired
             for idx in range(s.cfg_lq_size):
                 if s.next_lq_G[idx]["fsm"] != "translated":
                     continue
@@ -2733,6 +2812,8 @@ class LQCoreCL(Component):
                 # frag0 with tag=idx, frag1 with tag=(1<<N)|idx (ADR 0022).
                 # Transition to 'waiting_split_resp'; merge on both responses.
                 if entry["split"] is not None:
+                    if _dc_left < 2:
+                        continue  # port budget < 2: retry next cycle
                     split_info = entry["split"]
                     frag0_pa = split_info["frag0_paddr"]
                     frag0_sz = split_info["frag0_size"]
@@ -2754,6 +2835,8 @@ class LQCoreCL(Component):
                             is_frag1=True,
                         )
                     )
+                    _dc_left -= 2
+                    s.pending_dc_fired += 2
                     entry["fsm"] = "waiting_split_resp"
                     continue
 
@@ -2854,7 +2937,6 @@ class LQCoreCL(Component):
                                 entry["is_signed"],
                                 entry["dest_phys_reg"],
                             ),
-                            0,
                             entry["dest_phys_reg"],
                             is_async=False,
                             rob_idx=entry["rob_idx"],
@@ -2891,6 +2973,10 @@ class LQCoreCL(Component):
                         )
                 else:
                     # Stage C: no forward -> D-Cache load request
+                    if _dc_left < 1:
+                        continue  # port budget exhausted: retry next cycle
+                    _dc_left -= 1
+                    s.pending_dc_fired += 1
                     s.dcache_load_pa_req(  # cl_check: allow=R32  LoadToDCacheReq is an external @dataclass msg constructor (Spec §1.5)
                         LoadToDCacheReq(
                             phys_addr=phys_addr,
@@ -3210,6 +3296,8 @@ class LQCoreCL(Component):
                 s.state_l1_spec_shift_reg = _make_l1_shift_reg()
                 # ADR 0033 §12 Q15: reset L2 speculation shift register.
                 s.state_l2_spec_shift_reg = _make_l2_shift_reg()
+                s.pending_insert_queue = []
+                s.pending_insert_delta = {}
                 s.pending_insert = False
                 s.pending_insert_lq_idx = 0  # ADR 0024 D1
                 s.pending_insert_seqnum = 0
@@ -3220,13 +3308,7 @@ class LQCoreCL(Component):
                 s.pending_insert_is_signed = False
                 s.pending_insert_sq_head = 0
                 s.pending_insert_tid = 0
-                s.pending_set_phys_addr = False
-                s.pending_set_phys_addr_idx = 0
-                s.pending_set_phys_addr_paddr = 0
-                # P1 class K: reset the extended set_phys_addr fields.
-                s.pending_set_phys_addr_fault = _make_fault_info()
-                s.pending_set_phys_addr_is_frag1 = False
-                s.pending_set_phys_addr_l1_hit = False
+                s.pending_set_phys_addrs = []
                 # P1 class F/G: reset the execute-field buffer.
                 s.pending_execute_fields_count = 0
                 s.pending_execute_fields_idx = [0] * s.cfg_lq_size
@@ -3311,6 +3393,7 @@ class LQCoreCL(Component):
                 s.pending_dcache_resp_is_frag1 = False
                 s.pending_dcache_resp_data = 0
                 s.pending_dcache_resp_fault = 0
+                s.pending_dcache_resp_push_queue = []
                 s.pending_dcache_resp_push = False
                 s.pending_dcache_resp_push_idx = 0
                 s.pending_dcache_resp_push_is_frag1 = False
@@ -3334,15 +3417,13 @@ class LQCoreCL(Component):
                 # C3: reset tlbi_inv pending state
                 s.pending_tlbi_inv = [False] * s.cfg_max_threads
                 s.pending_insert_processed = False
-                s.pending_set_phys_addr_processed = False
                 s.pending_violation_processed = False
                 s.pending_dcache_resp_processed = False
                 # A1+B1 fix: reset force_complete pending state
                 s.pending_force_complete = False
                 s.pending_force_complete_idx = 0
                 s.pending_force_complete_processed = False
-                s.pending_insert_tail = 0
-                s.pending_insert_count = 0
+                s.pending_insert_delta = {}
                 s.state_dcache_resp_fifo_data = [
                     None
                 ] * s.cfg_ResponseBufferDepth
@@ -3352,6 +3433,7 @@ class LQCoreCL(Component):
                 s.pending_fifo_drain = False
                 s.pending_next_fifo_head = 0
                 s.pending_next_fifo_count = 0
+                s.pending_dc_fired = 0
                 s.pending_squash_entries = []  # R17: reset squash entries
                 s.pending_violation_detected = False
                 s.pending_violation_seqnum = 0
@@ -3380,15 +3462,19 @@ class LQCoreCL(Component):
                 # C3: stale markings now applied directly in
                 # up_once_tlbi_stale_mark (@update_once) — no @update_ff
                 # commit needed. pending_stale_mark_indices is no longer used.
-                if s.pending_insert_processed:
-                    tid = s.pending_insert_tid
-                    s.state_lq_tail[tid] = s.pending_insert_tail
-                    s.state_lq_count[tid] = s.pending_insert_count
-                    s.pending_insert = False
-                    s.pending_insert_processed = False
-                if s.pending_set_phys_addr_processed:
-                    s.pending_set_phys_addr = False
-                    s.pending_set_phys_addr_processed = False
+                # Batch3-fix: multi-slot insert commit — apply the
+                # per-tid tail/count deltas accumulated by the drain
+                # loop (one delta unit per accepted insert).
+                for _t, _d in s.pending_insert_delta.items():
+                    s.state_lq_tail[_t] = (
+                        s.state_lq_tail[_t] + _d
+                    ) % s.cfg_lq_per_thread
+                    s.state_lq_count[_t] = s.state_lq_count[_t] + _d
+                s.pending_insert_delta = {}
+                # Batch 5: the set_phys_addr queue is NOT cleared here --
+                # up_clear (@update_ff) runs BEFORE up_process
+                # (@update_once) in a tick; the consumer clears it right
+                # after its drain loop.
                 # A1+B1 fix: commit force_complete pending state
                 if s.pending_force_complete_processed:
                     s.pending_force_complete = False
@@ -3461,24 +3547,28 @@ class LQCoreCL(Component):
                 # pending_next_fifo_count, computed in the prior @update_once)
                 # would overwrite push's count increment. Committing drain
                 # first ensures push's += 1 applies to the post-drain count.
+                s.pending_dc_fired = 0  # Batch 6: new per-cycle budget
                 if s.pending_fifo_drain:
                     s.state_dcache_resp_fifo_head = s.pending_next_fifo_head
                     s.state_dcache_resp_fifo_count = s.pending_next_fifo_count
                     s.pending_fifo_drain = False
-                # R15/R19 fix: commit pending_push → state ring buffer
-                if s.pending_dcache_resp_push:
+                # R15/R19 fix: commit queued pushes → state ring buffer
+                # (Batch3-fix: drain the whole push queue, one ring slot
+                # per entry; rdy() guarantees fifo_count + len(queue) <=
+                # depth so the ring cannot overflow here).
+                for _rq in s.pending_dcache_resp_push_queue:
                     tail = s.state_dcache_resp_fifo_tail
                     s.state_dcache_resp_fifo_data[tail] = {
-                        "idx": s.pending_dcache_resp_push_idx,
-                        "is_frag1": s.pending_dcache_resp_push_is_frag1,
-                        "data": s.pending_dcache_resp_push_data,
-                        "fault": s.pending_dcache_resp_push_fault,
+                        "idx": _rq["idx"],
+                        "is_frag1": _rq["is_frag1"],
+                        "data": _rq["data"],
+                        "fault": _rq["fault"],
                     }
                     s.state_dcache_resp_fifo_tail = (
                         tail + 1
                     ) % s.cfg_ResponseBufferDepth
                     s.state_dcache_resp_fifo_count += 1
-                    s.pending_dcache_resp_push = False
+                s.pending_dcache_resp_push_queue = []
                 if s.pending_dcache_resp_processed:
                     s.pending_dcache_resp = False
                     s.pending_dcache_resp_processed = False

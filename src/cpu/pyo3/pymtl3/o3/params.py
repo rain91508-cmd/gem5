@@ -83,21 +83,37 @@ class O3Params:
     IssueWidth = 8
     SquashCheckpointInterval = 16
     FreeInProgressBufDepth = 384
-    LoadPorts = 4
-    StorePorts = 2
-    DTLBPorts = (
-        1  # ADR 0019: va_probe port count (matches DTLB; spec §7 default)
-    )
-    # GAP-R3-4 (deferred): ResponseBufferDepth — D-Cache response FIFO depth.
-    # Default 1 matches single-entry direct-forward pattern. For LoadPorts>1,
-    # convert to multi-entry FIFO with dcache_resp_stall CallerIfcCL.
-    ResponseBufferDepth = 1
+    # --- LSQ port tree (2026-09-30 grill; LSQ_Block_Spec §7) ---
+    # LoadPorts: load execute per-cycle accept slots (AGU -> translation).
+    LoadPorts = 3
+    # ADR 0027 STA/STD split: store execute = address (STA) + data (STD)
+    # slot pools; STD is issued by ReadOperand, NOT via IQ/FUPool.
+    storeAddrPorts = 2
+    storeDataPorts = 2
+    # Dispatch insert widths (per-thread pending slot arrays, §1.1).
+    LoadInsertPorts = 4
+    StoreInsertPorts = 4
+    # Dependents broadcast per-cycle throttle (round-robin SQ cursor) --
+    # decoupled from LoadPorts (§1.12).
+    DependentBroadcastWidth = 4
+    # D-Cache port widths -- independent parameters, NOT derived.
+    DcacheReadPorts = 3  # load PA-read width (default = LoadPorts)
+    DcacheWritePorts = 1  # store PA-write width; W-wide TSO issue cap
+    # Shared DTLB per-cycle service width (upper bound LoadPorts +
+    # storeAddrPorts = 5). Batch 5 (2026-09): the engine serves
+    # min(DTLBPorts, pending count) per cycle (was 1/cycle before the
+    # multi-port batch; the parameter also widens the admission ring).
+    DTLBPorts = 5
+    # ResponseBufferDepth -- D-Cache response FIFO depth. INDEPENDENT
+    # parameter (suggested = DcacheReadPorts). Batch 6: set to
+    # DcacheReadPorts so the batch resp-drain (@update_once, spec §7) can
+    # keep pace with DcacheReadPorts-wide Stage C issue. Backpressure is
+    # expressed by dcache_resp rdy() occupancy (no dcache_resp_stall line,
+    # spec Q2-5).
+    ResponseBufferDepth = 3
     # GAP-R3-6: LSQDepCheckShift — right-shift addresses before violation CAM
     # comparison. Default 0 = byte-granular. Non-zero for cache-line granularity.
     LSQDepCheckShift = 0
-    # GAP-R3-7 (deferred): FORWARDING_LATENCY — 0=combinational forward (CL),
-    # 1=registered forward (RTL microarchitectural). Default 0 for CL functional.
-    FORWARDING_LATENCY = 0
     MaxBPUHistoryDepth = 64
     MaxCheckpoints = 64
     MDU_WakeupWidth = 4
@@ -232,7 +248,10 @@ class O3Params:
     IssueWidth_Float = 2
     IssueWidth_Branch = 1
     IssueWidth_Vector = 1
-    IssueWidth_Mem = 2
+    # IssueWidth_Mem is DELETED (LSQ refactor 2026-09-30): the mem-cluster
+    # issue width is NumFUs_Mem = LoadPorts + storeAddrPorts (AGU count;
+    # asserted against the FU_Mem table below).
+    NumFUs_Mem = LoadPorts + storeAddrPorts  # = 5
 
     # Writeback stage width (per-cycle completion bandwidth cap)
     WritebackWidth = 2
@@ -241,13 +260,13 @@ class O3Params:
     # WritePorts[class] = min(WritebackWidth, sum(IssueWidth_c for clusters writing to class))
     # Spec §7, PhysRegFile_Block_Spec §2.2, §3.5, ADR 0010 cluster→class mapping.
     WritePorts_Int = min(
-        WritebackWidth, IssueWidth_Int + IssueWidth_Branch + IssueWidth_Mem
+        WritebackWidth, IssueWidth_Int + IssueWidth_Branch + NumFUs_Mem
     )  # written by Int/Branch/Mem clusters
     WritePorts_Float = min(
-        WritebackWidth, IssueWidth_Float + IssueWidth_Mem
+        WritebackWidth, IssueWidth_Float + NumFUs_Mem
     )  # written by Float/Mem clusters
     WritePorts_Vec = min(
-        WritebackWidth, IssueWidth_Vector + IssueWidth_Mem
+        WritebackWidth, IssueWidth_Vector + NumFUs_Mem
     )  # written by Vector/Mem clusters
     WritePorts_VecElem = min(
         WritebackWidth, IssueWidth_Vector
@@ -650,10 +669,15 @@ class O3Params:
             ],
             1,
             True,
-            2,
+            5,
         ),
     ]
-    NumFUs_Mem = sum(fu[4] for fu in FU_Mem)  # 2
+    # LSQ refactor: 5 AGUs = LoadPorts(3) load-AGU + storeAddrPorts(2)
+    # STA-AGU. NumFUs_Mem is declared from the port tree; assert parity.
+    assert NumFUs_Mem == sum(fu[4] for fu in FU_Mem), (
+        NumFUs_Mem,
+        sum(fu[4] for fu in FU_Mem),
+    )
 
     # Per-cluster FU count list (indexed by cluster ID)
     NumFUs_PerCluster = [
@@ -690,7 +714,7 @@ class O3Params:
         min(IssueWidth_Branch, NumFUs_Branch) if NumFUs_Branch > 0 else 0
     )
     CompletionWidth_Vector = min(IssueWidth_Vector, NumFUs_Vector)
-    CompletionWidth_Mem = min(IssueWidth_Mem, NumFUs_Mem)
+    CompletionWidth_Mem = NumFUs_Mem  # issue width == AGU count (LSQ refactor)
 
     # --- issueToExecuteDelay (Spec §4.1, §7) ---
     issueToExecuteDelay = 1  # IQ writes at N, ReadOperand consumes at N+1

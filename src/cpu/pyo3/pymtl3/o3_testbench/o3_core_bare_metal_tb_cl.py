@@ -65,6 +65,8 @@ class O3CoreBareMetalTbCL(Component):
             cfg_max_threads=max_threads,
             cfg_initial_pc=cfg_initial_pc,
         )  # cl_check: allow=R30
+        # Batch 5: DTLB response port width (multi-port DTLBProbeCL)
+        s._cfg_dtlb_ports = s.core.iew.lsq.dtlb_probe.cfg_DTLBPorts
 
         # ------------------------------------------------------------------
         # Memory model: paged sparse dict (4 KiB pages)
@@ -106,9 +108,12 @@ class O3CoreBareMetalTbCL(Component):
         # rather than walk.  SAME-CYCLE-safe: the core's registered
         # translate_result guarantees response ≥ request+1.
         s._tlb_pending = []  # list of LSQToDTLBReq
-        s._tlb_resp_fifo = []  # list of [(tag, paddr, fault_info, miss), c]
+        s._tlb_resp_fifo = []  # list of [DTLBToLSQResp, countdown]
 
-        from o3.interfaces.lsq_dtlb_ifc import LSQToDTLBReq
+        from o3.interfaces.lsq_dtlb_ifc import (
+            LSQToDTLBReq,
+            DTLBToLSQResp,
+        )
         from o3.interfaces.types import FaultInfo
 
         def _dtlb_req_method(
@@ -157,52 +162,69 @@ class O3CoreBareMetalTbCL(Component):
 
         @update_once
         def up_tlb_resp():
-            # VALIDATION-FIX (mirrors the fp-ldst D-Cache load responder
-            # comment): the core's dtlb_resp is a SINGLE-slot CalleeIfcCL
-            # (DTLBProbeCL.pending_dtlb_resp, rdy always True) and its
-            # consumer up_process handles exactly ONE response per cycle.
-            # Firing multiple responses in the same cycle runs the method
-            # body once per call; each call OVERWRITES the previous pending
-            # push fields, silently dropping all but the LAST response — the
-            # dropped LQ/SQ entry stays waiting for a translation that never
-            # arrives -> ROB-head hang.  This is schedule-dependent: when
-            # several DTLB requests land in _tlb_pending between two
-            # up_tlb_resp runs (the LSQ issues back-to-back), the old code
-            # fired them all at once.  Fire AT MOST ONE response per cycle;
-            # hold the rest for the next cycle.
+            # Batch 5 (multi-port DTLB): the core's dtlb_resp is a dict
+            # queue now (DTLBProbeCL.pending_dtlb_resps) and up_process
+            # serves up to cfg_DTLBPorts responses per cycle.  Fire up to
+            # the port width each cycle.  (Historical note: the old core
+            # side was a SINGLE-slot CalleeIfcCL whose consumer handled
+            # exactly ONE response per cycle -- firing multiple responses
+            # in one cycle silently dropped all but the last, so this
+            # block held the rest back.  That throttle is gone.)
+            fired = 0
             held = []
-            fired = False
             for req in s._tlb_pending:
-                if not fired:
+                if fired < s._cfg_dtlb_ports:
                     paddr, fault_info = s._sv39_walk(req)
-                    resp_args = (
-                        req.dtlb_req_tag,
-                        paddr,
-                        fault_info,
-                        False,
+                    # G10-5 wave-2: build the response through the
+                    # DTLBToLSQResp dataclass (payload-shape carrier,
+                    # mirroring LSQToDTLBReq on the request side);
+                    # the physical call stays positional.
+                    resp = DTLBToLSQResp(
+                        dtlb_resp_valid=True,
+                        dtlb_resp_tag=req.dtlb_req_tag,
+                        dtlb_resp_paddr=paddr,
+                        dtlb_resp_fault=fault_info,
+                        dtlb_resp_miss=False,
                     )
                     if s._cfg_tlb_latency == 0:
-                        s.core.dtlb_resp(*resp_args)
+                        s.core.dtlb_resp(
+                            resp.dtlb_resp_tag,
+                            resp.dtlb_resp_paddr,
+                            resp.dtlb_resp_fault,
+                            resp.dtlb_resp_miss,
+                        )
                     else:
                         s._tlb_resp_fifo.append(
-                            [resp_args, s._cfg_tlb_latency]
+                            [resp, s._cfg_tlb_latency]
                         )
-                    fired = True
+                    fired += 1
                 else:
                     held.append(req)
             s._tlb_pending = held
-            # Fire responses whose countdown reached 0 (fifo path: one entry
-            # per cycle by construction — the countdown decrements one per
-            # cycle in up_tb, so multiple entries never hit 0 together).
-            # This path is only reached when _cfg_tlb_latency > 0 (0 in all
-            # suite runs), so no fifo-vs-pending type mixing is possible here.
+            # Fire responses whose countdown reached 0 (fifo path).  Batch
+            # 5: multiple requests can be injected in the same cycle now,
+            # so several entries may reach zero together -- fire up to the
+            # remaining port budget and hold the rest (countdown stays 0,
+            # up_tb does not decrement below 0).
+            budget = s._cfg_dtlb_ports - fired
             remaining = []
+            held_fifo = []
             for entry in s._tlb_resp_fifo:
                 if entry[1] == 0:
-                    s.core.dtlb_resp(*entry[0])
+                    if budget > 0:
+                        r = entry[0]
+                        s.core.dtlb_resp(
+                            r.dtlb_resp_tag,
+                            r.dtlb_resp_paddr,
+                            r.dtlb_resp_fault,
+                            r.dtlb_resp_miss,
+                        )
+                        budget -= 1
+                    else:
+                        held_fifo.append(entry)
                 else:
                     remaining.append(entry)
-            s._tlb_resp_fifo = remaining
+            s._tlb_resp_fifo = held_fifo + remaining
 
         s.up_tlb_resp = up_tlb_resp
 
@@ -387,13 +409,13 @@ class O3CoreBareMetalTbCL(Component):
                     data=data,
                     fault=0,
                 )
-                # VALIDATION-FIX (fp-ldst): the LQ's dcache_resp is a SINGLE-slot
-                # CalleeIfcCL (cfg_ResponseBufferDepth=1). Firing two responses in
-                # the same cycle without checking .rdy() runs the method body
-                # twice; the second call OVERWRITES the first's pending push
-                # fields, silently dropping the first load's completion (the LQ
-                # entry stays in fsm='waiting_resp' forever) -> ROB-head hang.
-                # Defer un-accepted responses to the next cycle.
+                # VALIDATION-FIX (fp-ldst) / Batch 6: the LQ's dcache_resp
+                # is a FIFO channel gated by rdy() (occupancy vs
+                # cfg_ResponseBufferDepth). Firing without checking .rdy()
+                # would overflow the FIFO ring and silently drop a load's
+                # completion (the LQ entry stays in fsm='waiting_resp'
+                # forever) -> ROB-head hang. Defer un-accepted responses to
+                # the next cycle.
                 if s._cfg_mem_latency == 0:
                     if s.core.lsq_dcache_load_resp.rdy():
                         s.core.lsq_dcache_load_resp(resp)

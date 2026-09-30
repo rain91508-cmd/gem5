@@ -238,6 +238,11 @@ class WriteBackCL(Component):
         # IEWCL — only the G5 callable is consumed) and required test stubs
         # to prevent NoneType crashes. See _invoke_mispredict_handler below.
         s.wb_fault = CallerIfcCL()
+        # G10-6 (2026-09-30): FUPool-fallback fault hit counter (see the
+        # fault_detect block in up_process). Always maintained; block
+        # tests may assert == 0 for pure-LSQ scenarios. PYO3_LSQ_WBCHK=1
+        # prints each hit; PYO3_LSQ_WBCHK=strict raises.
+        s._fu_fallback_hits = 0
         s.wb_rob_update = CallerIfcCL()
 
         # -------------------------------------------------------------------
@@ -981,6 +986,31 @@ class WriteBackCL(Component):
                         # (mret/sret/mnret). For ecall/ebreak, actual_target
                         # is 0 (redirect uses mtvec instead).
                         _bundle_fi = getattr(bundle, "fault_info", None)
+                        # G10-6 (2026-09-30): guard the FUPool fallback
+                        # below. Contract: fault_detect with empty/invalid
+                        # fault_info means an FU-sourced fault (ALU/CSR).
+                        # An LSQ fire site that forgets fault_info would
+                        # land in the fallback SILENTLY (fault_addr
+                        # semantics wrong, no error) -- batch-11's
+                        # lq_core:2939 lesson. Count always; print/raise
+                        # under PYO3_LSQ_WBCHK.
+                        if os.environ.get("PYO3_LSQ_WBCHK", "") and (
+                            _bundle_fi is None or not _bundle_fi.fault_valid
+                        ):
+                            s._fu_fallback_hits += 1
+                            _wbchk = os.environ["PYO3_LSQ_WBCHK"]
+                            if _wbchk == "strict":
+                                raise AssertionError(
+                                    "WBCHK: FUPool-fallback fault "
+                                    f"seqnum={bundle.seqnum} "
+                                    f"fault_type={bundle.fault_type}"
+                                )
+                            print(
+                                "[WBCHK] FUPool-fallback fault: "
+                                f"seqnum={bundle.seqnum} "
+                                f"fault_type={bundle.fault_type}",
+                                flush=True,
+                            )
                         # R32: write the pre-allocated per-slot FaultInfo
                         # (WBToROBUpdate's default_factory builds one fresh
                         # FaultInfo per slot for THIS cycle's batch) instead

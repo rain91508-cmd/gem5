@@ -353,7 +353,6 @@ class LSQExecuteRespBundle:
         seqnum:     SeqNum of completing memory instruction
         tid:        Thread ID (ADR 0025 — for per-thread counter decrement)
         result:     Load data / AMO old value / SC result bit (1=success)
-        fault:      Fault encountered (0 = NoFault)
         is_sc:      1 = store-conditional result (routes to SC datapath)
         is_async:   1 = async (load D-Cache resp / SC failure)
         squashed:   squashed-bypass flag
@@ -373,11 +372,11 @@ class LSQExecuteRespBundle:
     # P7: the instruction's alloc position (mirrors rob_idx threading).
     alloc_no: int = 0
     result: int = 0
-    fault: int = 0
     # DECISION 1 (2026-08-13): full fault descriptor (mcause/mtval/...)
     # for translation faults.  Carries fault_addr so mtval is no longer 0
     # (F3) and fault_code for the trap mcause.  WriteBack uses this when
-    # fault_valid; falls back to fault_type/actual_target otherwise.
+    # fault_valid.  Batch 11 (2026-09-30, G11): the legacy bare-int `fault`
+    # field is DELETED (no fallback) -- fault_info is the sole payload.
     fault_info: "FaultInfo" = field(default_factory=FaultInfo)
     is_sc: bool = False
     is_async: bool = False
@@ -399,7 +398,6 @@ class LSQExecuteRespBundle:
             "rob_idx": int(self.rob_idx),
             "alloc_no": int(self.alloc_no),
             "result": int(self.result),
-            "fault": int(self.fault),
             "fault_info": self.fault_info.to_dict(),
             "is_sc": bool(self.is_sc),
             "is_async": bool(self.is_async),
@@ -419,7 +417,6 @@ class LSQExecuteRespBundle:
             rob_idx=d.get("rob_idx", 0),
             alloc_no=d.get("alloc_no", 0),
             result=d.get("result", 0),
-            fault=d.get("fault", 0),
             fault_info=FaultInfo.from_dict(d.get("fault_info", {})),
             is_sc=d.get("is_sc", False),
             is_async=d.get("is_async", False),
@@ -439,8 +436,8 @@ class LSQExecuteRespBundle:
             rob_idx=self.rob_idx,
             squashed=self.squashed,
             dest_count=self.dest_count,
-            fault_detect=(self.fault != 0),
-            fault_type=self.fault,
+            fault_detect=self.fault_info.fault_valid,
+            fault_type=self.fault_info.fault_code,
             fault_info=self.fault_info,
             wbinfo=self.wbinfo,
             decr_wb_outstanding=False,  # LSQ always sets 0 per spec
@@ -473,7 +470,6 @@ class LSQExecuteRespBundle:
         seqnum,
         tid,
         result,
-        fault,
         dest_phys_reg,
         squashed=False,
         is_async=True,
@@ -502,7 +498,6 @@ class LSQExecuteRespBundle:
             seqnum:         SeqNum of completing load
             tid:            Thread ID
             result:         Load data (0 for squashed/predicated bypass)
-            fault:          Fault code (0 = NoFault)
             fault_info:     DECISION 1 — full FaultInfo descriptor for a
                             translation fault (fault_addr = faulting VA so
                             mtval is no longer 0, F3)
@@ -521,7 +516,6 @@ class LSQExecuteRespBundle:
             rob_idx=rob_idx,
             alloc_no=alloc_no,
             result=result,
-            fault=fault,
             fault_info=fault_info if fault_info is not None else FaultInfo(),
             is_sc=is_sc,
             is_async=is_async,
@@ -573,7 +567,6 @@ class LSQExecuteRespBundle:
             tid=tid,
             rob_idx=rob_idx,
             alloc_no=alloc_no,
-            fault=fault_info.fault_code,
             fault_info=fault_info,
             is_sc=False,
             is_async=False,

@@ -382,13 +382,13 @@ class TestPerClassWritePortsParams:
         from o3.params import O3Params as P
 
         assert P.WritePorts_Int == min(
-            P.WritebackWidth, P.IssueWidth_Int + P.IssueWidth_Branch + P.IssueWidth_Mem
+            P.WritebackWidth, P.IssueWidth_Int + P.IssueWidth_Branch + P.NumFUs_Mem
         )
         assert P.WritePorts_Float == min(
-            P.WritebackWidth, P.IssueWidth_Float + P.IssueWidth_Mem
+            P.WritebackWidth, P.IssueWidth_Float + P.NumFUs_Mem
         )
         assert P.WritePorts_Vec == min(
-            P.WritebackWidth, P.IssueWidth_Vector + P.IssueWidth_Mem
+            P.WritebackWidth, P.IssueWidth_Vector + P.NumFUs_Mem
         )
         assert P.WritePorts_VecElem == min(P.WritebackWidth, P.IssueWidth_Vector)
         assert P.WritePorts_VecPred == min(P.WritebackWidth, P.IssueWidth_Vector)

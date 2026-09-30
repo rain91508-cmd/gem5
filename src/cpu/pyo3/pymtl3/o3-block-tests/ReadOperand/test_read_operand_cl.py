@@ -442,7 +442,6 @@ class TestLSQExecuteRespBundleADR0033:
             seqnum=20,
             tid=0,
             result=0xCAFE,
-            fault=0,
             dest_phys_reg=15,
             cluster_id=4,
             iq_local_id=3,

@@ -383,3 +383,140 @@ grep -rn "free_lq_entries|free_sq_entries" pymtl3/o3/     # → LSQ state + back
 | `sq_alloc` 写入（Design B age key） | `sq_store_cl.py:1502` |
 | 自认死代码 | `sq_store_cl.py:1157-1160` |
 | DTLB 端口=1 + 轮转 + 溢出队列 | `dtlb_probe_cl.py:54, 129, 197, 205, 385` |
+
+---
+
+## 6. Landing Status（2026-09-30）— 12 批次重构回填
+
+审计后的 12 批次重构（spec 先行 → 参数树 → insert 多槽化 → STA/STD 拆分 → DTLB 多端口 →
+dcache 多端口 → TSO 计数器 → 广播解耦 → issued 改名 → sc_released → 删除类 → 测试/回填）
+于 2026-09-30 单日完成（Grill G1–G11 裁决 + 12 批实施）。本节把每条审计发现映射到落地批次。
+
+| 发现 | 严重度 | 落地批次 | 状态 |
+|------|--------|----------|------|
+| Q1-1 LoadPorts 三处矛盾 | High | 批次 2 | ✅ LoadPorts=3 + storeAddrPorts=2 + storeDataPorts=2 + DcacheReadPorts/DcacheWritePorts 独立参数；§7 为 params.py 目标树的 declarative mirror（审计建议的 4 被 Grill 第八轮裁决 3 覆盖，NumFUs_Mem=3+2=5） |
+| Q1-2 / Q2-6 SquashWidth + squash 语义漂移 | High/Med | 批次 1 | ✅ SquashWidth 从本 spec 移除（Commit-side、零 LSQ 消费者）；walk-all 单周期全量走查写入 §1.3/§5；alloc_no 键 + boundary_pos hard-error + fu_real_complete 收窄全数入文（L77/L891/L1231） |
+| Q1-3 / Q2-3 ro_inst_executed 注记堆叠 | High | 批次 1 | ✅ L82/L100 revision 注记 "DELETED per ADR 0025 — completion arrival IS the executed signal" |
+| Q1-4 / Q2-1 STA/STD spec 缺席 | High | 批次 1（spec）+ 批次 4（实现） | ✅ §1.2 ADR 0027 段 + 实现 `pending_exec_store_addr[storeAddrPorts]` / `pending_exec_store_data[storeDataPorts]` 双池拆分（ADDR/DATA 到达顺序无关） |
+| Q1-5 ADR/CONTEXT 链接失效 | High | 批次 1 | ✅（范围内）LSQ 家族 spec 链接全部改指 `../superpowers/...`；**范围外残留**：其它 block spec（FUPool 27 / IQ 23 / IEW 16 / ReadOperand 15 / WriteBack 11 / O3_Execution 11 等）不在本审计范围，未动 |
+| Q1-6 FORWARDING_LATENCY | Medium | 批次 11 | ✅ params.py 定义 + lq_core/sq_store 构造默认 + spec 文档全删（§7 L1231 removal note） |
+| Q1-7 violation 时机三口径 | Medium | 批次 1 | ✅ 统一为 "store 拿到 PA（TLB 响应）时压入 `pending_violation_push` → 同轮 load 侧 age-key 选最老违例 → sticky+ack fire" |
+| Q1-8 层级 sync policy | Low | 批次 1 | ✅ §1.11 增 "Spec layering & sync policy"（L225）：顶层 = 对外契约、子块 = 内部状态机、ADR 落地同批回填 |
+| Q2-2 execute_load 签名漂移 | High | 批次 1 | ✅ §1.2 refined 行按实现改写 + "size/is_lr 属 insert-time" 字段归属声明 |
+| Q2-4 实现有 spec 无 | High | 批次 1 + 批次 8 | ✅ L1/L2 推测移位寄存器、VIPT `l1_hit`/`l1_data`、`is_squashed` sticky、`wb_done`/`executed_seen`、完成 bundle 字段全数入文；`dependents_broadcast` 单周期容量 = `DependentBroadcastWidth=4` 独立参数（批次 8 落地，与 LoadPorts 解耦） |
+| Q2-5 / Q2-7 D-Cache / 完成接口 bundle 化 | Medium | 批次 1 + 批次 6 | ✅ §1.5/§1.4 重写为 idx 化 bundle 字段表；`failure_type`/`cache_blocked`/`*_ports_free` 删除；`ResponseBufferDepth=3` 独立参数（不从 DcacheReadPorts 推导，用户裁定） |
+| Q2-8 剩余签名漂移 | Medium | 批次 1 + 批次 12 收尾 | ✅ `tlbi_inv(tid,addr)` / `translate_result(l1_hit,l1_data)` / `insert_load(mem_size+顺序)` 批次 1 同步；`nonSpecInstReady` `(seqnum)`→`(rob_idx)`（P2 键）三处批次 12 补同步（L75/L274/L361） |
+| Q2-9 死接口 + 死路径 | Medium | 批次 11 | ✅ `iew_lsq_ifc.py` + `dcache_port_arb_ifc.py` 删除；`lsq_dtlb_ifc.py` **保留**（ADR 0039 VM-context 字段参考，§1.8 明示 retained —— 覆盖审计建议）；sq_store `is_all_zeros` 死路径删除（零生产者 + 接线即 wedge write engine）；Q3-4 墓碑注释 7 行删除 |
+| Q2-10 insert_load 顺序漂移 | Low | 批次 1 + 未采纳项 | ◐ spec 已按实现顺序同步（`mem_size` 第 6 位）；keyword-only 迁移**未采纳**（避免双侧大面积签名 churn，可后续单独批次） |
+| Q3-1 @export 注释矛盾 | Medium | 批次 12 | ✅ lq_core_cl.py L777/L780：`lsq_execute_resp` → "(LSQExecuteRespBundle via create_load/create_store; Batch 11/G11: bare fault field DELETED)"；`violation_signal` → "(tid, seqnum, pc, rob_idx, sre_id)" |
+| Q3-2 探针残留 | Medium | 未做 | ⬜ 维持 env 门控约定（PYO3_* 前缀、默认关）；集中式 instrumentation 留待后续（5.B） |
+| Q3-3 删除类注释 ↔ spec 反向 | Medium | 批次 1 + 批次 11 | ✅ spec §1.8 删除清单与代码删除同批落地 |
+| Q3-4 自认死代码注释 | Low | 批次 11 | ✅ sq_store_cl.py 墓碑注释 7 行删除 |
+| Q3-5 注释质量（positive） | — | 批次 1 | ℹ️ Design B 注释已按审计建议作 spec 补全素材 |
+
+### 6.A 超出审计范围的升级（Grill G1–G11 裁决，批次 2–10）
+
+- 批次 3：insert 多槽化（parent 转发 idx 偏移 + 子块 `pending_insert_queue` 接收，修复"同周期第 2 次插入覆盖第 1 次"的 TIMEOUT 级缺陷）
+- 批次 5：DTLB 多端口（`min(DTLBPorts, count)` 服务宽度 + LQ/SQ 独立 probe 组 + `translate_result` 扩槽；up_clear 不清队列的新 TRAP 记录在案）
+- 批次 6：dcache load 多端口（DcacheReadPorts 端口预算门 + resp 批量 drain 提取为构造级函数）
+- 批次 7：TSO per-tid `storesInFlight` 计数器（≤ DcacheWritePorts，W=1 退化等价）
+- 批次 8：`DependentBroadcastWidth=4` 广播限速解耦（废除对 `cfg_load_ports` 的误借）
+- 批次 9：`committed`→`issued` 改名（字段 + FSM 状态，spec "写引擎已接管"语义）
+- 批次 10：`sc_released` 位 + `canWB` 单 setter（commit_stores）+ "squash ∩ (canWB ∪ sc_released) = ∅" 不变式 + 两条 env 门控 chkassert（PYO3_LSQ_SQCHK）
+
+### 6.B 最终验收（批次 12，det=1 seed=42）
+
+- 块测：SQStore **116**（基线 117−1 删测）/ LQCore **121** / LSQParent **266** / DTLBProbe **29** / IEW **112** / ReadOperand **48** 全绿
+- ELF：rv64ui-v-and **15574 PASS**（all_squashes=171）/ rv64ua-p-lrsc **18353 PASS**（squash=113，sc_committed=1028）/ rv64ua-v-lrsc **40925 PASS**（squash=328，store_violation_squash=77）——与批次 6 基线逐一持平（删除类 + 注释类改动周期中性）
+- git 累计（批次 1–12，未提交）：26 文件 +2425/−2778（含 2 个接口文件删除）
+
+### 6.C 开放残留（交后续，不阻塞收官）
+
+1. Q3-2 探针集中化（审计 5.B 原项；现约定 = PYO3_* env 门控、默认关）
+2. keyword-only 签名迁移（审计建议，本轮未采纳）
+3. 范围外 `../changes/` 链接修复（其它 block spec 共 17 文件）
+4. 四份子块 spec 逐节全文对照（审计 5.B 原项；本轮仅针对性更新）
+5. 调用方一侧接线交叉验证（审计 5.B 原项）
+6. 全量测试交远程农场（本地只测目标测试 —— architect 决定）
+
+### 6.D G10 裁决落地（2026-09-30，architect 裁决 G10-1..G10-7）
+
+| 项 | 裁决 | 处置 |
+|---|---|---|
+| G10-1 ViolationSink 单槽 last-wins 丢更老 violation | A（立即修） | ✅ `iew_cl.py`：`pending_violation` 标量 → `pending_violation_queue` 无界 FIFO；`up_violation` 每周期 drain 一条**最老**（min load_seq，seqnum 全局单调）。IEW 目录 **112 passed**；ELF 三项 det=1 seed=42 周期逐位持平批次 11 基线（v-and 15574 / p-lrsc 18353 / v-lrsc 40925，squash 171/113/328）——队列化周期中性 |
+| G10-2 IQ 能否总接收 fu_real_complete | 重查 | ✅ 无缺陷：MemIQ `_fu_real_complete_method` 无状态按条目（`state_entries[idx]`+幂等守卫）+ `pending_fu_real_completes` 数组/count 缓冲（R20 rdy 完备）；同周期多次调用构造上安全。零改动 |
+| G10-3 "只静默丢性能"表述质疑 | 质询成立 → **fix**（第二波裁决） | ✅ `sq_store_cl.py::up_once_writeback_stores` 重构：外层 `for tid` → `while`（发射后留在同 tid）；两条发射路径 `break # TSO` → `continue`（按程序序续占余下写端口）；12 条 skip/retry 路径 `tid += 1`（保留每 tid 每周期一个 skip-step 语义）；运行计数器 `state_` 基 → `next_` 基（同周期多发射记账）。W=1 且 MT=1 发射路径逐位等价（全局上限即刻 break）；MT>1 时 per-tid 跳过 = 批次 7 有意的跨线程并发放宽（§6.F n1）。验证：SQStore **119 passed**（116 存量 + 3 新增 wwide 测）+ ELF v-and/p-lrsc det=1 逐位持平（详见 §6.E） |
+| G10-4 双 frag miss-recovery 全景 | 全景 → **add test**（第二波裁决） | ✅ 新增 `LQCore/test_lq_core_cl_g10_frag.py` **6 passed**：dcache 侧同周期双 frag merge 3 测（frag0/frag1 两序 staging → 单 pass 批 drain 合并；data/恰好 1 次 lsq_execute_resp+fu_real_complete+sb_setReg；fault 版 fault_code=7 且 frag0 优先）+ DTLB 侧 peer-frag 3 测（首调用必 pending → peer 升级 ok/fault_complete(5)、FSM waiting_split_resp、双 dcache_load_pa_req）。**附带模型级发现**：standalone `cfg_ResponseBufferDepth` 默认 =1 而真实核心 =3（params.py:112）；depth=1 时同周期第二 push 违反 R20 rdy 契约且更老 frag 被静默覆盖 → 测试以 depth=3 构建并注明（详见 §6.E） |
+| G10-5 lsq_dtlb_ifc.py 删除范围 | 澄清 → **接口考证答复**（第二波裁决） | ✅ **DTLB→LSQ 真实响应接口 = `s.dtlb_resp` CallerIfcCL**（`lsq_parent_cl.py:1106` 定义并 `//= s.dtlb_probe.dtlb_resp`；`dtlb_probe_cl.py:182` CalleeIfcCL rdy=True）。TB 以位置参数 `(tag, paddr, fault_info, miss)` 直发。`DTLBToLSQResp` dataclass 原未接线 = 文档形状（字段与真实签名不一致）→ 同日第三步**接线复用**（见 §6.E 同日追加）；`LSQToDTLBReq` 有 TB 消费者须保留（详见 §6.E） |
+| G10-6 WB FUPool-fallback 静默 | A（门控） | ✅ `write_back_cl.py`：`PYO3_LSQ_WBCHK`（strict=raise，否则计数+打印）守卫 fallback else 分支；WriteBack 89 passed |
+| G10-7 本地全扫 | A | ✅ 31 套终态基线：29 绿 + Testbench 115 passed + PhysRegFile 27 passed（批次 2 改断言后首验）+ BAC/BPredUnit 空收集（内容在 V2 目录，绿）；顺带修复 FUPool 陈旧断言（`cfg_num_fus_mem==2`→5、lat `[1,1]`→`[1]*5`）→ 51 passed |
+
+git 终态（第一波）：**29 文件 +2524/−2818**。第二波（G10-3 修复 + G10-4 测试回填）累计 **29 文件 +2587/−2831**；G10-5 第三步（响应接口对称化 + 死 import 清除，2026-10-01）后累计 **30 文件（src/cpu/pyo3 范围）+3293/−3121** + 2 个新测试文件（untracked，见 §6.E；review m5 口径更正：此前 31 文件把 .workbuddy 工作日志误计入）。第一波开放项 G10-3/G10-4/G10-5 已全部落地。
+
+
+### 6.E 第二波裁决落地（2026-09-30 晚，architect：G10-2 agree / G10-3 fix / G10-4 add test / G10-5 考证答复）
+
+- **G10-2**：维持无缺陷结论，零改动。
+- **G10-3（DcacheWritePorts>1 时每 tid 可占满全部写端口）**：`sq_store_cl.py` `up_once_writeback_stores`
+  重构 —
+  - 外层 `for tid in range(s.cfg_max_threads)` → `while tid < s.cfg_max_threads`；
+  - 两条发射路径（split bypass / normal）`break # TSO: one store per cycle globally` → `continue`：留在
+    同 tid，已推进的 `storeWBIt` 把下一条更年轻的 store 提交给剩余端口（程序序保持；全局 W 上限与 per-tid
+    in-flight cap 在循环顶重查）；
+  - 12 条 skip/retry 路径显式 `tid += 1`（保留"每 tid 每周期一个 skip-step"公平性语义）；
+  - 运行计数器（`storesInFlight`/`storeWBIt`/`storesToWB`/Batch-7 全局记账 `_global_issued`）全部改
+    `next_` 基链式更新 — 同周期多发射下 `state_`-1 会被第二条发射覆盖；
+  - W=1 且 MT=1 等价性：发射后全局上限即刻 break，路径与原实现逐位一致（SQStore 116 存量回归全绿 + ELF
+    v-and 15574 / p-lrsc 18353 逐位持平）；MT>1 的跨线程 in-flight 并发为批次 7 有意放宽（§6.F n1）。
+- **G10-4（LSQ 模块级测试）**：`o3-block-tests/LQCore/test_lq_core_cl_g10_frag.py`（6 tests）+
+  `o3-block-tests/SQStore/test_sq_store_cl_g10_wwide.py`（3 tests），全部通过。
+  - 模型级发现：standalone `cfg_ResponseBufferDepth` 默认 =1 而真实核心 =3（`params.py:112`）。depth=1 时
+    同周期第二次 `dcache_resp` push 违反 R20 rdy 契约（`state_count + occupied <= depth`），两 push 合拢进
+    slot 0、更老 frag 被静默覆盖 — 新测试一律以 depth=3 构建（真实核心值）并在 docstring 记录该契约发现。
+  - dcache 侧 3 测：同周期两条 resp 回测 staging，后续单 tick 批 drain 完成两 frag merge（frag0 先 / frag1
+    先两序），断言 merged data、恰好 1 次 `lsq_execute_resp`+`fu_real_complete`+`sb_setReg`、fault 版
+    `fault_code==7` 且 frag0 优先。
+  - DTLB 侧 3 测（peer-frag）：同周期第二次 `set_phys_addr` 扫 `pending_set_phys_addrs` 把首调用的
+    "pending" 升级为 "ok"/"fault_complete"（fault=5），FSM → `waiting_split_resp`，两 frag 各发一次
+    `dcache_load_pa_req`。
+  - SQStore 侧 3 测：W=2 单线程 commit tick 双发 [0,1]；双线程（max_threads=2, sq_size=64）释放端口后单
+    tick 双 tid 同发 [0, per_thread]（旧 `break` 全局上限会饿死 tid1）；in-flight cap（==W）对第三条拒发。
+    测试 spy 必须装在 `commit_stores` 之前（tick = [update_once, update_ff]，commit 应用与 WB 发射在同一
+    once 相）；D-Cache rdy stub 模式 = 直接替换属性 `dut.dcache_store_pa_req.rdy = lambda: ...`
+    （`.rdy.method = ...` 在该接口封装下不生效）。
+- **G10-5（DTLB→LSQ 响应接口考证答复）**：真实接口 = **`s.dtlb_resp` CallerIfcCL**（`lsq_parent_cl.py:1106`
+  定义并 `//= s.dtlb_probe.dtlb_resp`，DTLBProbeCL 侧 CalleeIfcCL rdy=True 常真）。TB
+  （`o3_core_bare_metal_tb_cl.py:113-158`）以位置参数 `(tag, paddr, fault_info, miss)` 直发，请求侧消费
+  `LSQToDTLBReq`（17 字段翻译上下文，ADR 0039 payload 载体）。`DTLBToLSQResp` dataclass 从未接线（全树零
+  消费者），字段形状与真实调用签名不一致，属可删文档残影；`LSQToDTLBReq` 有真实消费者须保留。遗留决定：删
+  `DTLBToLSQResp` + 清 5 个死 import 待单批执行。（→ 已由下方 2026-10-01 同日追加执行，方向改为接线复用）
+- **G10-5 同日追加（architect 指令：响应接口对称化 + 死 import 清除，2026-10-01）**：`DTLBToLSQResp` 由"可删"改为**接线复用** —
+  - TB 响应路径（`o3_core_bare_metal_tb_cl.py::up_tlb_resp`）与请求方向对称地构造 `DTLBToLSQResp` 作为 payload-shape 载体（"dataclass documents/structures the payload, actual call is positional"，与 `LSQToDTLBReq` docstring 同款约定），调用点解包为 4 位置参数 `(tag, paddr, fault_info, miss)`，**物理签名零改动**；`_tlb_resp_fifo` 条目由 4 元组改为整个 dataclass；
+  - `DTLBToLSQResp` 补 `dtlb_resp_tag` 字段（镜像 `dtlb_req_tag`；原形状缺 tag，无法完整表达一个响应）+ `to_dict`/`from_dict` 同步 + docstring 更新；
+  - **同批清除 6 个死 import**（`List`、`O3Params as P`、`PhysRegId`、`RegId`、`VMContext`、`_u48`）—— 更正此前"5 个"计数（漏了 `O3Params as P`）；保留 `dataclass`/`field`/`Any`/`Dict`/`FaultInfo`/`_u64`；
+  - 验证：smoke（构造/序列化/roundtrip/默认值）+ Testbench **115 passed**（1 xfailed 既有）/LSQParent **266 passed** / DTLBProbe **29 passed**（三目录分跑；合并跑触发已知 conftest 抢注collection error，非本次引入）+ ELF v-and det=1 seed=42 **15574 PASS 逐位持平**（all_squashes=171 不变）—— 重构零行为变化确认。
+
+- **验证终态**：SQStore **119 passed**（116+3）/ LQCore G10 frag **6 passed** / IEW **112 passed**；ELF
+  det=1 seed=42：v-and 15574 / p-lrsc 18353 / v-lrsc 40925 全 PASS 逐位持平（G10-3 修复 W=1 等价）。git：
+  29 文件 +2587/−2831 + 2 新测试文件（untracked）。
+
+### 6.F 第 13 批：review 响应落地（2026-10-01，review_2026-10-01-lsq-audit-full.md，结论 APPROVE）
+
+独立 reviewer 全量审计（基线 b874293a19，30 文件 diff 双向核对 + 探索性 PYO3_LSQ_SQCHK=1 运行）findings
+逐条裁决与处置：
+
+| Finding | 裁决 | 处置 |
+|---|---|---|
+| M1 SQCHK 断言①（"commit walk 不见 SC"）过强，SQCHK=1 误报 3 测 | ✅ 有效（作者复现：SQCHK=1 下 SQStore TestFenceOrdering + IEW E2E×2 同一断言 sq_store_cl.py 触发） | 断言①删除，保留 walk 内 `if not is_sc` 行为守卫（真正的块级不变量 = walk 从不授予 SC canWB，由守卫直接实现）；注释改写为文档化事实；SQStoreCL spec §1.6 括注同步。**reviewer 的两个替代修法均不成立**：弱化为 `not (is_sc and canWB)` 在断言位置恒真（canWB 已被 walk 前置条件过滤）；`sc_released` 豁免仍会被"commit 先于 release"的合法单元场景（TestFenceOrdering）误报 |
+| m1 SQStoreCL spec 字段表残留 is_all_zeros | ✅ 有效 | L124 字段表删除 |
+| m2 params DTLBPorts 注释陈旧（"still serves 1/cycle"） | ✅ 有效 | 注释更新为 Batch 5 min(ports, count) 服务宽度 |
+| m3 CompletionWidth_Mem = NumFUs_Mem 未声明且与 FUPool spec min() 公式发散 | ✅ 有效（非功能，零消费者，advisory） | 本表即为补声明；代码保留（"issue width == AGU count (LSQ refactor)" 为有意口径）；与 FUPool spec 的公式对齐属范围外（§6.C），交后续 |
+| m4 G10-1 队列化无多条目测试 | ✅ 有效 | 新增 `test_violation_queue_multi_entry_oldest_first`（IEW）：双条目乱序入队 → 首 tick drain 最老(17)、次 tick 剩余(42)、逐周期一条不丢 |
+| n1 "W=1 退化等价"措辞 | ✅ 有效 | §6.D/§6.E 措辞改为 "W=1 且 MT=1 逐位等价"；MT>1 跨线程 in-flight 并发 = 批次 7 有意语义 |
+| n2 split 记账 1 逻辑槽/2 物理请求 | ✅ 有效（基线既有） | 记录在案；TB dcache 无界吸收下安全，接入按端口建模的真实 cache 时需重核（遗留） |
+| n3 wwide spy 未断言 paddr | ✅ 有效 | 3 测补 paddr 路由断言（双线程为 idx→paddr 映射断言） |
+| m5（§2.2）git 计数 31 vs 30 | ✅ 有效（口径混入 .workbuddy 日志） | 更正为 30 文件（src/cpu/pyo3 范围）+3293/−3121 |
+
+验证（第 13 批后）：默认关 SQStore 119 / IEW 113（112 + m4 新测）/ wwide 3（含 paddr 断言）；
+**SQCHK=1 下 SQStore / IEW / LSQParent 全绿**（M1 修复后断言零误报）；ELF v-and det=1 seed=42
+15574 逐位持平（修复均在 env 门控内或注释/测试侧，默认关零影响）。

@@ -182,7 +182,7 @@ class TestTwoStageWriteback:
     """GAP-4D: store_writeback/commit removed. Two-stage pipeline:
     commit_stores → canWB → up_once_writeback_stores."""
 
-    def test_two_stage_writeback_marks_committed(self):
+    def test_two_stage_writeback_marks_issued(self):
         dut = make_sq_store()
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
@@ -193,8 +193,8 @@ class TestTwoStageWriteback:
         dut.commit_stores(tid=0, youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()  # commit → canWB=True
         dut.sim_tick()  # up_once_writeback_stores → dcache_store_pa_req
-        assert dut.state_sq[0]["committed"] is True
-        assert dut.state_sq[0]["fsm"] == "committed"
+        assert dut.state_sq[0]["issued"] is True
+        assert dut.state_sq[0]["fsm"] == "issued"
 
 
 class TestSCLR:
@@ -237,18 +237,18 @@ class TestSCLR:
             write_calls.append(req.phys_addr)
 
         dut.dcache_store_pa_req.method = capture_write
-        # Revision 6 (2026-08-29, rv64ua lrsc): an SC's canWB is RELEASE-ONLY
+        # Revision 6 (2026-08-29, rv64ua lrsc): an SC's write-engine eligibility is sc_released (RELEASE-ONLY)
         # — commit_stores does NOT set it (the SC's D-Cache write must wait
         # for the canonical non-spec release at the ROB head).  Drive the
         # non_spec_release (the round-6 authorized path): it clears
-        # non_spec, sets canWB, AND transitions the SC to fsm='executed'
+        # non_spec, sets sc_released, AND transitions the SC to fsm='executed'
         # (6a-1) so the WB walk can run the reservation check.  P2: the
         # release targets the entry's rob_idx.
         dut.non_spec_release(rob_idx=1)
-        dut.sim_tick()  # release → canWB=True + fsm='executed'
+        dut.sim_tick()  # release → sc_released=True + fsm='executed'
         dut.sim_tick()  # WB walk: SC reservation check → fast-complete
         assert dut.state_sq[0]["completed"] is True
-        assert dut.state_sq[0]["committed"] is True
+        assert dut.state_sq[0]["issued"] is True
         assert len(write_calls) == 0  # SC failure: no D-Cache write
         dut.sim_tick()  # Fix A batch-pop retires the completed SC
         assert dut.state_sq[0]["valid"] is False
@@ -290,19 +290,6 @@ class TestForwardingCAMMatrix:
         result = dut.forward_query(tag=0, phys_addr=0x1000, size=4, sq_head=0)
         assert result[0] is False  # no hit (atomic excludes forward)
 
-    def test_zero_fill_forward(self):
-        """is_all_zeros store -> zero-fill forward (Spec §3.3)."""
-        dut = make_sq_store()
-        dut.insert(0, seqnum=1, size=4, sq_head=0, is_all_zeros=True)
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.set_phys_addr(idx=0, phys_addr=0x1000)
-        dut.state_sq[0]["data_valid"] = True
-        dut.sim_tick()
-        dut.sim_tick()
-        result = dut.forward_query(tag=0, phys_addr=0x1000, size=4, sq_head=1)
-        assert result[0] is True  # hit (zero-fill)
-
 
 class TestTwoStageWriteback:
     def test_canwb_set_by_commit_stores(self):
@@ -319,9 +306,9 @@ class TestTwoStageWriteback:
         dut.sim_tick()
         assert dut.state_sq[0]["canWB"] is True
 
-    def test_storeInFlight_register_exists(self):
+    def test_storesInFlight_register_exists(self):
         dut = make_sq_store()
-        assert hasattr(dut, "state_storeInFlight")
+        assert hasattr(dut, "state_storesInFlight")
 
     def test_storesToWB_counter_exists(self):
         dut = make_sq_store()
@@ -335,11 +322,11 @@ class TestTwoStageWriteback:
 class TestWritebackEngine:
     """Spec §3.5: writeback_stores @update_once block autonomously sends
     canWB stores to D-Cache in SQ program order, serialized by
-    storeInFlight (TSO single-store-in-flight)."""
+    storesInFlight (TSO single-store-in-flight)."""
 
     def test_canWB_store_sent_to_dcache_autonomously(self):
         """After commit_stores sets canWB, writeback_stores autonomously
-        issues dcache_store_write and sets storeInFlight."""
+        issues dcache_store_write and sets storesInFlight."""
         dut = make_sq_store()
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
@@ -366,7 +353,7 @@ class TestWritebackEngine:
         dut.sim_tick()  # @update_ff: sets canWB
         dut.sim_tick()  # @update_once: writeback_stores fires
         assert len(write_calls) == 1
-        assert dut.state_storeInFlight[0] is True
+        assert dut.state_storesInFlight[0] >= 1
 
     def test_non_canWB_store_not_sent(self):
         """A store without canWB is NOT sent to D-Cache."""
@@ -396,10 +383,10 @@ class TestWritebackEngine:
         dut.sim_tick()
         dut.sim_tick()
         assert len(write_calls) == 0
-        assert dut.state_storeInFlight[0] is False
+        assert dut.state_storesInFlight[0] == 0
 
-    def test_storeInFlight_blocks_second_store(self):
-        """TSO: while storeInFlight is True, no new store is sent."""
+    def test_storesInFlight_blocks_second_store(self):
+        """TSO: while storesInFlight is True, no new store is sent."""
         dut = make_sq_store()
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
@@ -416,7 +403,7 @@ class TestWritebackEngine:
         dut.commit_stores(youngest_seqnum=2, retire_pos=2)
         dut.sim_tick()  # @update_ff: sets canWB for both
         dut.sim_tick()  # writeback_stores sends first store
-        assert dut.state_storeInFlight[0] is True
+        assert dut.state_storesInFlight[0] >= 1
         write_calls = []
 
         def capture_write(req):
@@ -432,11 +419,11 @@ class TestWritebackEngine:
             )
 
         dut.dcache_store_pa_req.method = capture_write
-        dut.sim_tick()  # writeback_stores should skip (storeInFlight)
+        dut.sim_tick()  # writeback_stores should skip (storesInFlight)
         assert len(write_calls) == 0
 
-    def test_store_complete_clears_storeInFlight(self):
-        """store_complete CalleeIfcCL clears storeInFlight, allowing next store."""
+    def test_store_complete_clears_storesInFlight(self):
+        """store_complete CalleeIfcCL clears storesInFlight, allowing next store."""
         dut = make_sq_store()
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
@@ -447,15 +434,15 @@ class TestWritebackEngine:
         dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.state_storeInFlight[0] is True
+        assert dut.state_storesInFlight[0] >= 1
         # Signal store completion
         dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.state_storeInFlight[0] is False
+        assert dut.state_storesInFlight[0] == 0
 
     def test_store_complete_allows_next_store(self):
-        """After store_complete clears storeInFlight, the next canWB store is sent."""
+        """After store_complete clears storesInFlight, the next canWB store is sent."""
         dut = make_sq_store()
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
@@ -472,10 +459,10 @@ class TestWritebackEngine:
         dut.commit_stores(youngest_seqnum=2, retire_pos=2)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.state_storeInFlight[0] is True
+        assert dut.state_storesInFlight[0] >= 1
         # Set up capture BEFORE store_complete so the second store's D-Cache
         # write is caught.  writeback_stores fires autonomously the moment
-        # store_complete clears storeInFlight.
+        # store_complete clears storesInFlight.
         write_calls = []
 
         def capture_write(req):
@@ -491,14 +478,14 @@ class TestWritebackEngine:
             )
 
         dut.dcache_store_pa_req.method = capture_write
-        # Complete first store — clears storeInFlight, allowing the second
+        # Complete first store — clears storesInFlight, allowing the second
         # store to fire on the same cycle's @update_once.
         dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
         dut.sim_tick()
         dut.sim_tick()
         # Second store should have been sent to D-Cache.
         assert len(write_calls) == 1
-        assert dut.state_storeInFlight[0] is True
+        assert dut.state_storesInFlight[0] >= 1
 
 
 class TestStoreTranslatedContinuation:
@@ -733,7 +720,7 @@ class TestCBOType:
         assert len(viol_calls) == 0  # CBOs don't trigger violation scan
 
     def test_cbo_participates_in_tso(self):
-        """CBO in writeback pipeline → storeInFlight set (ADR 0018).
+        """CBO in writeback pipeline → storesInFlight set (ADR 0018).
 
         CBOs participate in TSO store ordering: one CBO in flight at a time.
         """
@@ -750,8 +737,8 @@ class TestCBOType:
         dut.sim_tick()
         dut.sim_tick()
         assert (
-            dut.state_storeInFlight[0] is True
-        )  # CBO sets storeInFlight (TSO)
+            dut.state_storesInFlight[0] >= 1
+        )  # CBO sets storesInFlight (TSO)
 
     def test_cbo_two_stage_writeback_path(self):
         """CBO via two-stage pipeline → dcache_store_write called.
@@ -816,7 +803,7 @@ class TestFenceOrdering:
     def test_has_stores_to_wb_true_when_stores_pending(self):
         """After commit_stores, storesToWB > 0 (drain gate holds).
 
-        Two stores committed: first fires (storeInFlight=True), second
+        Two stores committed: first fires (storesInFlight=True), second
         blocked by TSO.  storesToWB = 2 - 1 = 1 > 0.
         """
         dut = make_sq_store()
@@ -834,7 +821,7 @@ class TestFenceOrdering:
         dut.sim_tick()
         dut.commit_stores(youngest_seqnum=2, retire_pos=2)
         dut.sim_tick()
-        dut.sim_tick()  # first fires (storeInFlight), second blocked by TSO
+        dut.sim_tick()  # first fires (storesInFlight), second blocked by TSO
         assert dut.state_storesToWB[0] > 0  # second pending
 
     def test_has_stores_to_wb_false_after_drain(self):
@@ -852,7 +839,7 @@ class TestFenceOrdering:
         dut.sim_tick()
         dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
-        dut.sim_tick()  # store fires, storeInFlight=True
+        dut.sim_tick()  # store fires, storesInFlight=True
         assert dut.state_storesToWB[0] > 0  # in flight still counts
         dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
         dut.sim_tick()
@@ -863,8 +850,8 @@ class TestFenceOrdering:
         """Release store B is blocked while A is in flight (TSO §3.5).
 
         Two stores: A (normal) at index 0, B (release) at index 1.
-        After A fires (storeInFlight=True), B must NOT fire until
-        store_complete clears storeInFlight AND up_ff_store_complete
+        After A fires (storesInFlight=True), B must NOT fire until
+        store_complete clears storesInFlight AND up_ff_store_complete
         batch-pops A (advancing store_head 0→1).
         """
         dut = make_sq_store()
@@ -882,8 +869,8 @@ class TestFenceOrdering:
         dut.sim_tick()
         dut.commit_stores(youngest_seqnum=2, retire_pos=2)
         dut.sim_tick()
-        dut.sim_tick()  # A fires (storeInFlight=True)
-        # B must be blocked: TSO (storeInFlight) AND SQ-head (head=0, B at 1).
+        dut.sim_tick()  # A fires (storesInFlight=True)
+        # B must be blocked: TSO (storesInFlight) AND SQ-head (head=0, B at 1).
         write_calls = []
 
         def capture_write(req):
@@ -902,13 +889,13 @@ class TestFenceOrdering:
         dut.sim_tick()
         dut.sim_tick()  # no store_complete yet → B blocked
         assert len(write_calls) == 0
-        assert dut.state_storeInFlight[0] is True
+        assert dut.state_storesInFlight[0] >= 1
 
     def test_release_store_fires_after_batch_pop(self):
         """Release store B fires after batch-pop advances head (ADR 0021 C7).
 
         Same setup as blocked test, but store_complete(tid=0) triggers
-        up_ff_store_complete which clears storeInFlight AND batch-pops
+        up_ff_store_complete which clears storesInFlight AND batch-pops
         A (completed=1) → store_head 0→1.  Now B at WBIt=1 == head=1
         → release store can fire.
         """
@@ -984,11 +971,11 @@ class TestFenceOrdering:
         # Fix B gate (eff_addr_valid && data_valid) otherwise keeps B from
         # ever reaching the SC reservation check.
         dut.state_sq[1]["data_valid"] = True
-        # Revision 6 (2026-08-29, rv64ua lrsc): an SC's canWB is RELEASE-ONLY
+        # Revision 6 (2026-08-29, rv64ua lrsc): an SC's write-engine eligibility is sc_released (RELEASE-ONLY)
         # — commit_stores does NOT set it (it still sets A's, a normal store).
         dut.commit_stores(youngest_seqnum=2, retire_pos=2)
         # Release B explicitly (the round-6 authorized path): clears non_spec,
-        # sets B's canWB, and transitions B to fsm='executed' (6a-1).
+        # sets B's sc_released, and transitions B to fsm='executed' (6a-1).
         # P2: the release targets the entry's rob_idx.
         dut.non_spec_release(rob_idx=2)
         dut.sim_tick()
@@ -1340,7 +1327,7 @@ class TestStoreCompleteNotify:
         dut.sim_tick()
         dut.commit_stores(youngest_seqnum=99, retire_pos=99)
         dut.sim_tick()
-        dut.sim_tick()  # store fires, storeInFlight=True
+        dut.sim_tick()  # store fires, storesInFlight=True
         # Mark completed so batch-pop can proceed
         dut.state_sq[0]["completed"] = True
         dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
@@ -1615,7 +1602,7 @@ class TestBitFieldTagScheme:
         dut.set_phys_addr(idx=1, phys_addr=0x2000)
         dut.sim_tick()
         dut.sim_tick()
-        # The autonomous writeback engine is serialized by storeInFlight;
+        # The autonomous writeback engine is serialized by storesInFlight;
         # the first store fires immediately when canWB is set.  Capture
         # only the second store by installing the mock after one tick.
         dut.commit_stores(youngest_seqnum=2, retire_pos=2)
@@ -1678,8 +1665,8 @@ class TestStoreCompleteSignature:
         dut.sim_tick()
         dut.commit_stores(youngest_seqnum=1, retire_pos=1)
         dut.sim_tick()
-        dut.sim_tick()  # writeback fires (storeInFlight=True)
-        assert dut.state_storeInFlight[0] is True  # writeback fired
+        dut.sim_tick()  # writeback fires (storesInFlight=True)
+        assert dut.state_storesInFlight[0] >= 1  # writeback fired
         # completed must NOT be set at send time (ADR 0023)
         assert dut.state_sq[0]["completed"] is False, (
             "completed must not be set at send time (ADR 0023); "
@@ -1706,7 +1693,7 @@ class TestStoreCompleteSignature:
         assert dut.state_sq[0]["completed"] is True
 
     def test_store_complete_sets_pending_flags_only_on_completion(self):
-        """The pending_store_complete / pending_store_inflight_clear /
+        """The pending_store_complete / pending_store_inflight_clear_queue /
         pending_store_complete_notify flags are set only when completed
         transitions to True (i.e., the store is fully complete)."""
         dut = make_sq_store()
@@ -1721,13 +1708,13 @@ class TestStoreCompleteSignature:
         dut.sim_tick()  # writeback fires
         # Clear any stale pending flags from prior cycles
         dut.pending_store_complete = False
-        dut.pending_store_inflight_clear = False
+        dut.pending_store_inflight_clear_queue = []
         dut.pending_store_complete_notify = False
         dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
         # Non-split store: completed transitions to True immediately,
         # so all three pending flags must be set.
         assert dut.pending_store_complete is True
-        assert dut.pending_store_inflight_clear is True
+        assert dut.pending_store_inflight_clear_queue == [0]
         assert dut.pending_store_complete_notify is True
 
     def test_split_store_complete_requires_both_acks(self):
@@ -1786,7 +1773,7 @@ class TestStoreCompleteSignature:
         }
         # Frag0 ack — pending_store_complete must NOT be set
         dut.pending_store_complete = False
-        dut.pending_store_inflight_clear = False
+        dut.pending_store_inflight_clear_queue = []
         dut.pending_store_complete_notify = False
         dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
         assert (
@@ -1795,7 +1782,7 @@ class TestStoreCompleteSignature:
         # Frag1 ack — pending_store_complete must now be set
         dut.store_complete(tid=0, sq_idx=0, is_frag1=True)
         assert dut.pending_store_complete is True
-        assert dut.pending_store_inflight_clear is True
+        assert dut.pending_store_inflight_clear_queue == [0]
         assert dut.pending_store_complete_notify is True
 
 
@@ -1887,8 +1874,8 @@ class TestSplitStoreWriteback:
             dut.state_sq[0]["completed"] is True
         ), "split store must complete after BOTH frag acks (ADR 0023)"
 
-    def test_split_store_sets_storeInFlight_on_writeback(self):
-        """Split-store writeback sets storeInFlight=True (TSO single store
+    def test_split_store_sets_storesInFlight_on_writeback(self):
+        """Split-store writeback sets storesInFlight=True (TSO single store
         in flight — both fragments count as one logical store)."""
         dut = make_sq_store()
         self._setup_split_store(dut)
@@ -1896,11 +1883,11 @@ class TestSplitStoreWriteback:
         dut.sim_tick()
         dut.sim_tick()  # writeback fires
         assert (
-            dut.state_storeInFlight[0] is True
-        ), "split store writeback must set storeInFlight (TSO)"
+            dut.state_storesInFlight[0] >= 1
+        ), "split store writeback must set storesInFlight (TSO)"
 
-    def test_split_store_marks_committed_on_writeback(self):
-        """Split-store writeback marks entry committed=True (so the
+    def test_split_store_marks_issued_on_writeback(self):
+        """Split-store writeback marks entry issued=True (so the
         writeback engine doesn't re-fire it)."""
         dut = make_sq_store()
         self._setup_split_store(dut)
@@ -1908,8 +1895,8 @@ class TestSplitStoreWriteback:
         dut.sim_tick()
         dut.sim_tick()  # writeback fires
         assert (
-            dut.state_sq[0]["committed"] is True
-        ), "split store writeback must mark committed=True"
+            dut.state_sq[0]["issued"] is True
+        ), "split store writeback must mark issued=True"
 
 
 class TestDependentsBroadcast:
@@ -2245,8 +2232,8 @@ class TestM4PrefetchZeroSizeSkip:
         ), f"zero-size store WBIt must advance, got {dut.state_storeWBIt[0]}"
 
     def test_normal_store_still_sends_to_dcache(self):
-        """Regression: a normal store (size=4, is_data_prefetch=False,
-        is_all_zeros=False) still sends to D-Cache after M4 changes."""
+        """Regression: a normal store (size=4, is_data_prefetch=False)
+        still sends to D-Cache after M4 changes."""
         dut = make_sq_store()
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
@@ -2255,7 +2242,6 @@ class TestM4PrefetchZeroSizeSkip:
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_sq[0]["is_data_prefetch"] is False
-        assert dut.state_sq[0]["is_all_zeros"] is False
         assert dut.state_sq[0]["size"] == 4
         write_calls = []
 
@@ -2279,8 +2265,8 @@ class TestM4PrefetchZeroSizeSkip:
             len(write_calls) == 1
         ), f"normal store must call dcache_store_pa_req, got {len(write_calls)}"
 
-    def test_prefetch_does_not_set_storeInFlight(self):
-        """Prefetch store skip must NOT set state_storeInFlight (no D-Cache
+    def test_prefetch_does_not_set_storesInFlight(self):
+        """Prefetch store skip must NOT set state_storesInFlight (no D-Cache
         access to wait for)."""
         dut = make_sq_store()
         dut.insert(0, seqnum=1, size=4, sq_head=0)
@@ -2296,8 +2282,8 @@ class TestM4PrefetchZeroSizeSkip:
         dut.sim_tick()
         dut.sim_tick()
         assert (
-            dut.state_storeInFlight[0] is False
-        ), "prefetch store must NOT set state_storeInFlight"
+            dut.state_storesInFlight[0] == 0
+        ), "prefetch store must NOT set state_storesInFlight"
 
 
 class TestM5StoreBackpressure:
