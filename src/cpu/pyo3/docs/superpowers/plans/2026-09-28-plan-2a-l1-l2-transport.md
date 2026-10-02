@@ -1424,13 +1424,20 @@ bank the writes and leave that shared and the design buys nothing.
   backend ordering defect that this package's frontend edit exposed, not caused** — which is
   exactly why a change touching no law could move the number, and why the three single-element
   bisect arms each landing on 19272 was measurement noise rather than a puzzle about the code.
-  **The residual, which is now the whole of #42:** the model's default schedule is
-  process-nondeterministic — three identical `plain` runs on the merged tree give **18353 / 17410 /
-  17410** while three `det=1` runs give 17416 each, because `DynamicSchedulePass` builds its stable
-  `(host_repr, func_name, src_loc)` key only when `PYMTL3_DETERMINISTIC_SCHED` or
-  `PYMTL3_SCHED_PERM_SEED` is set and otherwise iterates a Python set of function objects ordered
-  by `id()`. Rule adopted: every cycle number names its mode, and a bare number counts as
-  unverified until re-taken under `det=1`. #52's per-bank port restructure is unblocked.
+  **The residual, which is now the whole of #42 — and it is neither of the two things I first said.**
+  Not run-to-run nondeterminism (eight `plain` runs give 17410, five `det=1` runs give 17416, so
+  repeating one tree cannot expose the effect), and not nothing either: the branch merged here
+  documents it in `status.md` line 336 — *det=1's tie-break leaks `id()` through `co_filename` /
+  `co_firstlineno` keys, so **any code perturbation** flips order-sensitive cycle counts, lrsc
+  **17416 ↔ 18353**, and cycle-parity gates need layout-matched controls or the tie-break fixed as
+  its own work item*. The 18353 is therefore a known mode of this ELF reached by *editing code*,
+  which is why my lone observation of it was real and why my "unreproduced" retraction was wrong in
+  the other direction. Rules for this package set: a cycle number names its mode **and its tree
+  layout**; "cycle-neutral" means equal to the predecessor tree at the same mode (that is the
+  comparison that returned HEAD's 17416 post-merge); and `#42`'s concrete fix is to drop source
+  location from the deterministic sort key. Consequence for #52: a per-bank component split is
+  precisely such a perturbation, so it must be gated on commit-stream identity and block-order
+  proofs rather than cycle parity.
 
 **2A.8c — D4's saturation bit in SHADOW, then D2 + D3 + D5.** Files: `gshare_v2_cl.py`,
 `bimodal_v2_cl.py`, `interfaces/bpu_cpred_ifc_v2.py`, BPU §2.1's row, both BTB arrays.

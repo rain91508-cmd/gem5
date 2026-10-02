@@ -3010,3 +3010,33 @@ Delta integrity clean (only phase_executor.py + fu_pool_cl.py, byte-identical to
   factory-built `CalleeIfcCL` array is invisible to `cl_checker` — probed with a deliberate R19
   violation in both construction styles, the closure one produced zero findings — so #52 becomes a
   child component per bank, now unblocked.
+
+- 2026-10-03 (correction, both directions): I corrected a claim and then had to correct the
+  correction, which is the more instructive of the two stories.
+
+  **First statement (wrong):** the merged tree's default schedule is process-nondeterministic,
+  evidenced by plain runs 18353 / 17410 / 17410 against 17416 under `det=1`.
+  **My correction (also wrong):** eight `plain` runs all gave 17410 and five `det=1` runs all gave
+  17416, so I withdrew the claim and called the 18353 an unreproduced single reading.
+  **What the merged branch itself documents:** `status.md` line 336, from `origin/pycpu`, records
+  under "METHODOLOGY" that *the `det=1` tie-break leaks `id()` through `co_filename` /
+  `co_firstlineno` keys, so ANY code perturbation flips order-sensitive cycle counts — lrsc
+  **17416 <-> 18353** — and that cycle-parity gates therefore need layout-matched controls or the
+  tie-break fixed as its own work item*. 18353 is not a phantom: it is a known mode of this ELF,
+  observed by the other side, and reproducible-by-perturbation rather than by repetition.
+
+  So the true statement is: sampling the *same* tree repeatedly cannot show this instability,
+  because it is triggered by **changing the code**, not by restarting the process — which is
+  precisely why my 13 same-tree runs were all stable and why I talked myself *out* of a real
+  finding. The mechanism lives in pymtl3's deterministic sort key (source file + first line of
+  each block), and it makes any structural edit — including the per-bank port restructure —
+  capable of moving `lrsc` by ~900 cycles with no law changed.
+
+  Consequences adopted, in order of usefulness: (1) a same-tree sample size, however large, is not
+  evidence about ordering sensitivity; the control that matters is a **layout-matched** one, i.e.
+  re-running the *predecessor* commit's tree at the same schedule mode; (2) "cycle-neutral" in this
+  project means "equal to the predecessor at equal mode", and where I wrote that 2A.8b/2A.8c are
+  cycle-neutral I keep it with that definition attached, since the merged tree returning
+  HEAD's 17416 is the layout-matched comparison; (3) the `det=1` key should not contain source
+  location at all — that is their "separate work item", and it is now also the concrete content of
+  #42, which I had described as run-to-run nondeterminism and have restated.
