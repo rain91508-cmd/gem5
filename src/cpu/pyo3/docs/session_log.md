@@ -3064,3 +3064,20 @@ Delta integrity clean (only phase_executor.py + fu_pool_cl.py, byte-identical to
   and ended up refuting it, which is the right order of work; and my first pass at the doc edits
   hand-counted the expected line delta, which tripped my own guard mid-write — the guard now checks
   the invariant (`text.replace(addition, "", 1) == before`) instead of a number I guessed.
+
+- 2026-10-03 (follow-up measurement, and the limit of what it shows): extending `key_probe.py` to
+  print the `@update_ff` order answered part of #42 and left a sharper question. Three consecutive
+  probe runs — with `PYMTL3_DETERMINISTIC_SCHED=1` set by the probe itself — gave the 47 ff blocks in
+  two different orders (`d37b8c08d4d3`, then `dbc061112e9d` twice). **`@update_ff` order is
+  process-varying even in the mode treated as reproducible**: `schedule_ff` has no sort key, so the
+  env var pins only the intra-cycle combinational order. Worth stating on its own, because this
+  project's cycle-parity gates lean on that assumption.
+
+  What it does NOT establish: that the variation moves cycle counts. `det=1` gave five identical
+  `lrsc` results while the ff order demonstrably varies, so it is usually immaterial — the opposite
+  of the inference I would otherwise have written, namely "ff order varies, therefore it explains the
+  6-cycle plain-vs-det gap and the 18353 mode". Settling it needs a link test that prints the ff
+  digest and the cycle count from the SAME run and checks whether they ever diverge together. #42
+  therefore holds two measured facts (the sort key is inert on this model; ff order varies in both
+  modes) and one open question, and the probe that produced both was the thing that refuted the fix
+  I sat down to write.
