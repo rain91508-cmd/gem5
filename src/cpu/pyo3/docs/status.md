@@ -24,7 +24,29 @@ Last updated: 2026-09-26 (**P7 — squash ranges → allocation positions — ME
 
 ## Current Focus
 
-**2026-10-02 — 2A.8c PART 1 (D4 shadow) LANDED, uncommitted:** the per-member saturation
+**2026-10-03 — merged `origin/pycpu` (their `0b0f53d03a` ff-order fix); the `lrsc` delta is
+RESOLVED and 2A.8b/8c were never the cause.** Merge commit `b32a83fcdb`, conflicts only in this
+live board (union-resolved — both sides' entries kept). Verified on the merged tree: dark gate
+(add 2453, bge 2726, bne 2482, lw 1731, sw 2392, rvc 1666, **lrsc 17416** = the pre-2A.8b
+number), armed (add 2457, lrsc 17420), D4 shadow unchanged (1007 L1 / 1008 L2 correct, 0 wrong),
+defer censuses 0, `l1_subset_violation` 0; BPredUnitV2 442 passed + 1 xfail, BACV2 110, FrontEnd
+19; `cl_checker --fv-strict` clean on every file of this package. So the ~1856 cycles I had
+called unattributed were their defect — an ff-order-dependent `PHYS_REG_INVARIANT` path — which
+my port edit *exposed* rather than introduced, and which is exactly what made the number move on
+a change that touched no law.
+
+**What is still open, and it is now the whole of #42:** the model's DEFAULT schedule is
+process-nondeterministic. On the merged tree, three identical `plain` runs gave
+**18353 / 17410 / 17410**, while three `PYMTL3_DETERMINISTIC_SCHED=1` runs gave 17416/17416/17416.
+`DynamicSchedulePass` uses the stable `(host_repr, func_name, src_loc)` key only when that
+variable or `PYMTL3_SCHED_PERM_SEED` is set; otherwise it iterates a Python **set of function
+objects**, whose order depends on `id()`. Standing consequence for every measurement in this
+project: a cycle number taken without one of those set is a draw, not a fact — which is how
+"two stable modes across two drivers" survived as long as it did. The fix that would make it
+structural is a schedule-order assertion in the harnesses (default to the deterministic branch,
+print which mode produced the number), not another bisect.
+
+Previously **2026-10-02 — 2A.8c PART 1 (D4 shadow) LANDED, uncommitted:** the per-member saturation
 snapshot is sampled from the batch read that already happens, stored per member per table in the
 BB row, and censused — and on `rv64ua-p-lrsc` it says **1007 of 1029 training writes are
 provably no-ops (97.9%)**, with `sat_skip_wrong == 0` everywhere, which is why the aliasing arm

@@ -2978,3 +2978,35 @@ Delta integrity clean (only phase_executor.py + fu_pool_cl.py, byte-identical to
   violation inside a closure produced zero findings), which is a structural edit. Shipping it on
   an unexplained 1874-cycle difference would make every later measurement ambiguous, so #42 is
   now a prerequisite with a *localized* cause rather than a mystery.
+
+- 2026-10-03 (merge): **merged `origin/pycpu`; their ff-order fix retired the `lrsc` delta I was
+  chasing, and the residual is process-level nondeterminism.**
+
+  Merge commit `b32a83fcdb`; the only conflict was the live board in `docs/status.md`, resolved as
+  a **union** — both sides' `Last updated` / Current-Focus entries kept, nothing deleted. Incoming
+  work: `0b0f53d03a` (ff-order-dependent lrsc cycles — `PHYS_REG_INVARIANT` moved to comb),
+  `b874293a19` (stale wrong-path resolve at the squash-publication boundary), `c2fdd3eab6` (N-wide
+  commit, commitWidth=8), and the LSQ spec-code audit batches 1-12.
+
+  Verified on the merged tree, all under `PYMTL3_DETERMINISTIC_SCHED=1`: dark gate
+  2453 / 2726 / 2482 / 1731 / 2392 / 1666 / **17416**, armed 2457 and 17420, D4 shadow 1007 L1
+  against 1008 L2 with 0 wrong, defer censuses 0, `l1_subset_violation` 0; BPredUnitV2 442 passed
+  + 1 xfail, BACV2 110, FrontEnd 19; `cl_checker --fv-strict` clean on `btb_v2_cl.py`,
+  `gshare_v2_cl.py` (0 errors), `bimodal_v2_cl.py`, `bpu_cpred_ifc_v2.py`.
+
+  **The lesson, stated where it can be found:** the ~1856 cycles I had localised to
+  `btb_v2_cl.py` and called unattributed were a backend defect that my frontend edit *exposed*.
+  Three of my single-element bisect arms each landed on 19272 and none reached 17416 — that was
+  not a puzzle about my code, it was noise from an unreliable measurement. The default schedule is
+  still nondeterministic: three identical `plain` runs on the merged tree give **18353 / 17410 /
+  17410**, while `det=1` gives 17416 three times. `DynamicSchedulePass` builds its stable
+  `(host_repr, func_name, src_loc)` key only when `PYMTL3_DETERMINISTIC_SCHED` or
+  `PYMTL3_SCHED_PERM_SEED` is set; otherwise it iterates a Python set of function objects ordered
+  by `id()`. Practical rule adopted: every cycle number here names its mode, and a bare number in
+  a doc is treated as unverified until re-taken under `det=1`.
+
+  Also settled today, from the user's question: per-bank interfaces are the right shape (D1 says
+  each bank owns "its install buffer, **its port**, and its per-set state"), and a
+  factory-built `CalleeIfcCL` array is invisible to `cl_checker` — probed with a deliberate R19
+  violation in both construction styles, the closure one produced zero findings — so #52 becomes a
+  child component per bank, now unblocked.
