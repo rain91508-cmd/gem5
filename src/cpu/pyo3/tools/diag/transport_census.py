@@ -206,9 +206,21 @@ def main():
         # decided by the model's own state.
         import hashlib
 
+        # HOST-QUALIFIED, not bare `__name__`. SCHED_BISECT.md method A warns that
+        # bare names are ambiguous in this model -- `up_fu_complete` exists on all
+        # five IQ instances -- so two dumps matched by an ambiguous key can diff the
+        # wrong block. The mode #42 hunts is a block-ORDER effect, where that
+        # ambiguity would report two genuinely different schedules as identical.
+        _hostmap = {}
+        for _c in dut._dsl.all_components:
+            for _b in getattr(_c._dsl, "upblks", set()):
+                _hostmap[_b] = _c
+            for _b in getattr(_c._dsl, "update_ff", set()):
+                _hostmap[_b] = _c
         _names = [
-            getattr(b, "__name__", None) or repr(b)
-            for b in (getattr(dut._sched, "update_schedule", []) or [])
+            f"{_hostmap.get(_b, dut)._dsl.full_name}::"
+            f"{getattr(_b, '__name__', None) or repr(_b)}"
+            for _b in (getattr(dut._sched, "update_schedule", []) or [])
         ]
         print(
             "SCHEDHASH",
