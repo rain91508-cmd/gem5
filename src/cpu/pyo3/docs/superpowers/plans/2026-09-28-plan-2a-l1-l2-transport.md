@@ -1337,25 +1337,75 @@ bank the writes and leave that shared and the design buys nothing.
   turned up.** Acceptance is commit-stream identity plus the deferral census as the
   non-vacuity witness — `port_defer_cycles == 0` on a composed run means the bound never
   bound there, which is a finding about the traffic, not a passing grade for the port model.
-- **Attempted and reverted 2026-10-02; no model change from this step is committed.** Two
-  constraints surfaced by doing it rather than reading about it. **(1)** The bank count cannot
+- **Attempted 2026-10-02, reverted, and REBUILT the same day — now LANDED.** The first
+  attempt surfaced two constraints by doing rather than reading. **(1)** The bank count cannot
   be a per-bank *buffer* without an argument to `rdy()`: a CL guard takes no arguments, so it
   would answer "room" from a bank that has room while the callee's own bank is full, and
-  `_buffer_update` finds no slot and **drops the record silently** — the exact failure
-  §1(a) identifies, reintroduced by the fix. **(2)** Getting the fill's never-droppable
-  guarantee out of one shared pending array by partitioning it into regions needs a second
-  writer method on `_pending_installs`, which **R14a** forbids; `cl_checker --fv-strict`
-  reported 20 violations against a file that had **zero** at HEAD, including R17 (a reset
-  value must equal the construct initial, and the per-bank MRU lists changed one side of
-  that). The shape that satisfies both is a separate `_pending_fills` array with its own port
-  and exactly one writer, plus the §3.6 group helpers taking the array as a parameter so a
-  group forms within a class and never across two — which is also what §3.9's `fill → update`
-  priority needs rather than an index coincidence. That is its own change, not an addition to
-  a long session, and this step is reopened on that description.
-- **Left undone deliberately:** plumbing `cfg_num_banks` to the two arrays. Without it a
-  composed run can only ever be 1 bank, and `port_defer_cycles == 0` would then be
-  ambiguous between "the bound never bound" and "banking was never applied" — so the knob and
-  the measurement have to land together or the census cannot be read.
+  `_buffer_update` finds no slot and **drops the record silently** — the exact failure §1(a)
+  identifies, reintroduced by the fix. **(2)** Getting the fill's never-droppable guarantee out
+  of one shared pending array by partitioning it into regions needs a second writer method on
+  `_pending_installs`, which **R14a** forbids; `cl_checker --fv-strict` reported 20 violations
+  against a file that had **zero** at HEAD. The rebuild took the two-array shape — a separate
+  `_pending_fills` with its own port and exactly one writer — and landed with **zero** checker
+  violations, checked BEFORE any pin was written, which is the process correction the first
+  attempt was paid for.
+- **A third constraint, found by the rebuild and binding on 2A.8c: the group helpers cannot be
+  parameterized by the array.** `range(depth)` over a passed-in bound is **R_FV02**, which
+  cannot be waived, and `len(arr)` is the same error in a different spelling. So the §3.6 walk
+  exists twice — once bounded by `s._cfg_update_pending`, once by `s._cfg_fill_pending` — and
+  what is shared between them is the LAW, at record granularity: `_cell_off`, `_cell_need`,
+  `_cell_agrees`, `_record_agrees`, `_write_cell(inst, …)`. A reviewer should read that as the
+  intentional shape it is: two walks over two structures that genuinely differ (installs
+  coalesce by coincidence of window, fills arrive already merged), with one definition of what
+  a record costs and one definition of when a cell already says it.
+- **What actually landed.** `cfg_num_banks` on `BTBv2CL` (power of two, `<= num_sets`, both
+  asserted at construction) plumbed through `cfg_btb_l1_num_banks` / `cfg_btb_l2_num_banks` on
+  the BPU as R2's independent knobs; the MRU triple as per-bank lists, so a read buffers its
+  own bank's promotion instead of queueing behind the array's single slot; `window_req.rdy()`
+  as the **any-bank** reduction, named as such in the code because a guard that takes no
+  argument cannot state more; one `fill_req` port carrying one whole `BTBWindowResp`;
+  `_apply_write_pass()` running the fill walk before the install walk against ONE per-bank port
+  vector (§7.1's 1R1W per bank), with two deferral censuses (`_state_port_defer_cycles`,
+  `_state_port_defer_cycles`, `_state_fill_port_defer_cycles`) read straight off the arrays by
+  `tools/diag/transport_census.py` — deliberately not mirrored onto the BPU, because the bound
+  is the array's law and a mirror is a second place for it to be wrong — and printed for both
+  `btb` and `btb.l2` alongside each array's `cfg_num_banks`. The tool now takes
+  `--btb-banks` / `--btb-l2-banks`, which rebind the two BPU ctor defaults.
+- **Measured, on the composed runs, as the non-vacuity witness this step was written to
+  produce — and it says the bound never binds.** `install_port_defer_cycles == 0` and
+  `fill_port_defer_cycles == 0` on all six armed ELFs (`--l2 2`: fills 12/29/22/10/4/6 with
+  `l1_subset_violation == 0`) and on `rv64ua-p-lrsc` dark **at `--btb-banks` 1, 2, 4 and 8**.
+  The bound is real and observable — 13 pins in `test_btb_v2_ports.py` force two same-bank
+  groups into one cycle and read the census at 1, then watch the deferred group land one cycle
+  later — but **no workload here produces two install groups in one bank in one cycle**, which
+  is ADR-0050 D1's own argument ("at `numThreads = 1` there is at most one resolve per cycle")
+  confirmed against the model rather than asserted. The consequence belongs to #49: banking the
+  BTB buys **no** measurable throughput on the local corpus, so the bank sweep's BTB axis should
+  be reported as a cost (entropy, area) against a zero benefit, not run as if a winner were
+  waiting to be found.
+- **Left undone, and it is the remaining half of D1: the install BUFFER is still
+  array-shared.** The port and the MRU slot are per-bank; `_pending_installs` is one 8-deep
+  array any bank may fill. That is not a shortcut around finding (1) — it is the honest
+  resting place of it, because the reservation finding (1) describes needs the guard to name a
+  bank, which a CL guard cannot do. Per-bank install buffers therefore need either a spec
+  statement that `rdy()` is deliberately coarser than the truth (the shape `predict_ft.rdy()`
+  already has, §7.1) plus an assert that the callee's own bank had room, or a different port
+  shape. **Open question for the review, not a task to start silently.**
+- **The dark-`lrsc` cycle move this step produced, stated plainly because it is not explained
+  by this step's law.** Dark gate: six of seven ELFs bit-identical to HEAD (add 2453, bge 2726,
+  bne 2482, lw 1731, sw 2392, rvc 1666); `rv64ua-p-lrsc` **17416 → 19290**, with accept
+  2438 → 2478 and BAC's refused cycles 1350 → 3646. Four controls say the bound is not the
+  cause: the census is 0 at every bank count; disabling the bound leaves 19290; deleting the
+  new ctor parameter leaves 19290; and seeds 1-4 give 19290 on the new tree, 17416 on HEAD. The
+  armed gate is bit-identical between the two trees (2457/2730/2486/2396/1670/17420). What IS
+  sensitive is the *schedule*: the new tree's SCHEDHASH reorders 95 of 97 update blocks with an
+  unchanged block set, and a scratch tree carrying **only** HEAD's logic with the MRU triple
+  reshaped from a scalar into a one-element list — semantically identical at one bank — lands
+  on a third number, 17389. That is #42/#32's phenomenon measured from a new direction: on this
+  ELF the cycle count is a function of block ordering, not of the model's laws, and 2A.8b
+  perturbs the ordering without perturbing a law. It is recorded here as evidence for #42 and
+  NOT as a 2A.8b acceptance criterion.
+
 
 **2A.8c — D4's saturation bit in SHADOW, then D2 + D3 + D5.** Files: `gshare_v2_cl.py`,
 `bimodal_v2_cl.py`, `interfaces/bpu_cpred_ifc_v2.py`, BPU §2.1's row, both BTB arrays.

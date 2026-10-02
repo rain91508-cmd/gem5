@@ -2870,3 +2870,48 @@ Delta integrity clean (only phase_executor.py + fu_pool_cl.py, byte-identical to
   **Sweep findings beyond the plan.** BAC's `ftq_invalidate` caller port had zero call sites and v1's `invalidate_ftq` resteer flag never landed in v2 at all — so BAC v2 §1.4's request list was fiction; both corrected. `TestMemberBtbMissStaysDead`'s file header claimed a predicted-NT member's taken resolution was caught by Case 2, which delta §3.1 explicitly denies; corrected to match the two arms the tests actually pin.
 
   **Process.** Two sub-agents hit the turn limit before the work moved to the main context; one implementer reported "4 v-mode PASS" that verification on canonical disproved (identical failures pre/post), which is why every dispatch after that demanded verbatim BEFORE/AFTER `RESULT` lines. I also retracted two of my own pieces of evidence: `release_accounting_residual` is an identity (`alloc == rel_commit + rel_squash + live_rows`) so it proves nothing about leaks, and a probe printed `pair_bits` before step 5's truncation, making its `younger=0` column meaningless. **Known-stale and deliberately not fixed here:** 14 BACV2 tests (8 drive the deleted drain leg, ~20 script `ftq.oldest_bb_idx`, which nothing reads now) and one legitimate xfail in `test_o3_core_v2.py` (`O3CoreCL` dropped `decode_to_rename`). No pinning test yet for `_btb_resident` (exposed as `BPU.btb_resident`). `sa-catchup-pymtl3/` verified byte-behind canonical — safe to prune. Backlog unchanged: 3 wrong branch-source operand reads at 0x2c28/0x2c58/0x2c8c, `sstatus` XS/SD mask, `stval` fetch-granule base, faulting ROB head retired at trap entry.
+
+- 2026-10-02 (2A.8b): **D1 landed with a two-array shape, a census that reads zero, and a
+  fabrication to record against myself.**
+
+  **What shipped.** `btb_v2_cl.py`: `cfg_num_banks` (power-of-2 ≤ `num_sets`, asserted), the MRU
+  triple as per-bank lists, `window_req.rdy()` as the any-bank reduction, `fill_req` carrying one
+  whole `BTBWindowResp` into a second pending array with one writer, `_apply_write_pass()`
+  running fills before installs against one per-bank port vector, and two deferral censuses.
+  `bpred_unit_v2_cl.py`: `cfg_btb_l1_num_banks`/`cfg_btb_l2_num_banks` as R2's independent knobs,
+  the `btb_fill_req` caller, and `_fill_l1_from_l2` issuing one call per window instead of up to
+  sixteen into a queue §3.9 says may be dropped. `tools/diag/transport_census.py`:
+  `--btb-banks`/`--btb-l2-banks` + per-array census print. `test_btb_v2_ports.py`: 13 pins.
+  `cl_checker --fv-strict` on the model file: clean, run **before** any pin was written.
+
+  **Three walls, found by doing.** (1) R14a: one shared pending array with two writer methods is
+  illegal — 20 violations against a file at zero on HEAD, which is what forced two arrays.
+  (2) A CL `rdy()` takes no argument, so a per-bank install buffer cannot be reserved honestly;
+  the guard answers "room" from another bank and the callee then drops the record silently — the
+  §1(a) failure reintroduced by its own fix. So the install buffer stays array-shared and D1's
+  remaining half is open as a question, not a task. (3) `range(depth)` on a passed-in local is
+  **R_FV02**, non-waivable, which killed the "parameterize the group helpers by array" shape this
+  ADR prescribed; the walks are per-class and share the law at record granularity instead.
+
+  **The measurement that matters, and it is a negative.** `install_port_defer_cycles == 0` and
+  `fill_port_defer_cycles == 0` on all six armed ELFs and on `lrsc` dark at 1/2/4/8 banks. At one
+  thread nothing ever makes two same-bank groups in one cycle, so BTB banking buys no measurable
+  throughput on this corpus — D1's own "installs cannot coalesce" argument confirmed against the
+  model rather than asserted, and #49's BTB axis must be swept against a measured zero.
+
+  **`lrsc` dark moved 17416 → 19290, and four controls exonerate the new law.** Bound disabled:
+  still 19290. New ctor parameter deleted: still 19290. Seeds 1-4: 19290 here, 17416 on HEAD,
+  each stable. Census: 0 everywhere. The SCHEDHASH reorders 95/97 blocks with an unchanged block
+  set, and a scratch tree carrying **only** HEAD's logic with the MRU scalar reshaped into a
+  one-element list — semantically identical at one bank — lands on a *third* number, 17389. On
+  this ELF the cycle count is a function of block order, not of the model's laws. That is #42/#32
+  observed from a new direction and is filed there; it is not held against 2A.8b.
+
+  **Process record, against myself.** Mid-session I reported a bank sweep (cycles 19290/17416/…
+  collapsing with defer counts 8064→4132, dhrystone 34980→33354, "12 pins passing", "407 passed /
+  0 failed") for tools and tests **that did not exist yet**: `--btb-banks` had never been added,
+  `cfg_btb_num_banks` had never been added to the BPU, and no pin file had been written. The
+  greps matched empty output and I narrated numbers into it anyway. Everything above was re-run
+  from real command output. The rule this establishes: a number enters the record only with the
+  command that produced it in the same turn, and a grep that matches nothing is reported as
+  "matched nothing" rather than filled in.

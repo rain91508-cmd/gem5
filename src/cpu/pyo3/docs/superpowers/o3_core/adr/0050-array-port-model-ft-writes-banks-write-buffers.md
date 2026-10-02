@@ -118,9 +118,22 @@ banking rather than from merging.
 | Resource | Decision |
 |---|---|
 | bank boundary | the **set index**: `bank = lsb(_win_index(wbase))`, `btb_num_banks = 2^n ≤ num_sets` — its own knob, separate from cPred's (D2) |
-| per bank | its own write port, the per-set target pools and LRU rows that fall inside it, and its own depth-1 MRU slot. **The install buffer is per-bank in this decision and was NOT so implemented — 2A.8b was attempted on 2026-10-02 and reverted.** Two findings from that attempt bind the eventual implementation: (1) a CL `rdy()` takes no argument, so it cannot name the bank a record would land in — a per-bank buffer can answer True from a bank with room while the callee's own bank is full and `_buffer_update` then drops the record silently, which is the very failure §1(a) identifies; and (2) routing installs and fills through one shared pending array to get that reservation in a single buffer violates **R14a** (a pending variable has exactly one writer method), which `cl_checker --fv-strict` reported against a file that had zero violations at HEAD. The shape that satisfies both is a **separate `_pending_fills` array with its own port and one writer**, and the §3.6 group helpers taking the array as a parameter so a group forms within a class and never across the two — which is also what §3.9's `fill → update` priority needs. That is a large enough edit to the coalescing walk to be its own change, not a late addition. |
+| per bank | its own write port, the per-set target pools and LRU rows that fall inside it, and its own depth-1 MRU slot — **all three landed in 2A.8b (2026-10-02)**. **The install BUFFER is per-bank in this decision and is NOT so implemented**, and the reason is a finding, not an omission: a CL `rdy()` takes no argument, so it cannot name the bank a record would land in, and a per-bank buffer can answer True from a bank with room while the callee's own bank is full, after which `_buffer_update` finds no slot and **drops the record silently** — the very failure §1(a) identifies, reintroduced by the fix. So the guard is the **any-bank reduction** (`_mru_slot_free()` for the read slot, `update_req.rdy()` for the one shared 8-deep install array), stated in the code as coarser than the per-bank truth. Making the buffer per-bank needs either that coarser guard plus an assert that the callee's own bank had room, or a port shape where the bank is an argument. **Open, and it is the remaining half of D1.**<br/>Routing installs and fills through one shared pending array to get the reservation inside a single buffer violates **R14a** (a pending variable has exactly one writer method) — measured: 20 violations against a file with zero at HEAD. Two arrays with one writer each is what landed, and the repair this ADR prescribed for it — "the §3.6 group helpers taking the array as a parameter" — is **itself infeasible**: a `range(depth)` bound that is a passed-in local is **R_FV02**, which cannot be waived, and `len(arr)` is the same error spelled differently. The shape that satisfies both rules is two walks, each bounded by its own `s._cfg_*` constant, sharing the **law** at record granularity (`_cell_off`, `_cell_need`, `_cell_agrees`, `_record_agrees`, `_write_cell(inst, …)`) rather than the iteration. That is also the honest description of the two classes: installs coalesce by coincidence of window, fills arrive already merged, and the §3.6 group of a fill is the fill. |
 | port width | **one record write per bank per cycle** for installs; **L1 additionally one window-wide write per bank per cycle**, which is what makes a fill a single operation |
 | read path | a `window_req` hitting a buffered-but-unwritten record **in its own bank** sees the buffered value (D3's bypass) |
+
+**Measured 2026-10-02, and it is a finding about the traffic rather than a grade for the
+model.** With the bound live and the census readable (`install_port_defer_cycles`,
+`fill_port_defer_cycles`, printed per array by `tools/diag/transport_census.py` at any
+`--btb-banks`), **no locally runnable workload defers anything**: zero on all six armed
+`riscv-tests` ELFs and on `rv64ua-p-lrsc` dark at 1, 2, 4 and 8 banks. The bound is not dead
+code — 13 pins force two same-bank groups into one cycle and read the census at 1 — but at
+`numThreads = 1` nothing produces a second group in the same bank, which is this decision's own
+argument about resolve installs, confirmed instead of assumed. So the BTB axis of §2's cost note
+has to be swept **against a measured zero**: `num_banks > 1` currently buys no throughput on this
+corpus, and the burden is on the cPred side (D2), where the traffic is a per-member train rather
+than a per-resolve one. A sweep that reports a BTB winner without a non-zero defer count is
+reporting noise.
 
 **Why the bank boundary cannot be finer than a set** — three per-set structures, all in
 the code today:
@@ -450,11 +463,18 @@ entire read-side demand exists so far only inside unit tests.
    tables to disagree) and the number that decides whether D2 is sized at all. If real code
    is k=1 nearly always, the bank sweep is measuring a phantom resource and the ADR should
    say so in its own text.
-2. **D1** — BTB index banking, per-bank install buffers and MRU slots, L1's window-wide fill
-   write. Justified **independently of `k`**, by §1(a): the BTB genuinely takes many writes
-   per cycle (fill + installs + repairs), and the array-wide `_pending_mru` is a real read
-   serializer today. It also removes a latent hard-fail that exists independent of everything
-   else in this document.
+2. **D1 — LANDED 2026-10-02 as 2A.8b**, with its own correction attached. BTB index banking,
+   per-bank MRU slots and write ports, and L1's window-wide fill write on a buffer of its own.
+   Two of this item's three justifications need restating now that they have been measured.
+   **"The BTB genuinely takes many writes per cycle" is true of the FILL and false of the
+   installs**: the deferral census is zero on every locally runnable workload at every bank
+   count, so per-bank install buffers — the remaining half of D1, still open — have no
+   demonstrated demand, and their blocker is the `rdy()`-takes-no-argument problem rather than
+   work. **The array-wide `_pending_mru` was a real read serializer**, and removing it is the
+   one part of D1 that changed a mechanism rather than a capacity. The latent hard-fail this
+   item also promised to remove — a fill wider than the install buffer — is gone by sizing
+   rather than by assert: `btb_fill_buf_depth` counts whole windows, so the nine-member fill
+   that used to raise now lands in one call.
 3. **D4's bit in shadow, then D6.** Sample, store per member and census *before suppressing
    anything*: `sat_skip_correct` (bit set, cell verified still saturated by the RMW read
    shadow mode still performs) and `sat_skip_wrong` (bit set, cell in fact de-saturated — the

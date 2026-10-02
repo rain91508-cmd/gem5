@@ -19,7 +19,16 @@ Last updated: 2026-09-26 (**P7 — squash ranges → allocation positions — ME
 
 ## Current Focus
 
-**2026-10-01/02 — ADR 0050 (front-end array port model) written and reviewed; nothing
+**2026-10-02 — 2A.8b (ADR-0050 D1) LANDED, uncommitted:** per-bank BTB write ports and
+per-bank MRU slots, a `fill_req` port carrying one whole window into its own pending array
+(R14a's reason for two arrays), and two deferral censuses. **The bound never binds on any
+locally runnable workload** — defer 0 at 1/2/4/8 banks — so BTB banking buys no measured
+throughput at one thread, and D1's remaining half (a per-bank install *buffer*) is open because
+a CL `rdy()` takes no argument. Armed gate bit-identical to HEAD; dark `lrsc` 17416 → 19290 with
+four controls showing the new law is not the cause and the schedule reordering 95/97 blocks is
+(#42). `cl_checker --fv-strict` clean on `btb_v2_cl.py`; 426 passed + 1 xfail.
+
+Previously **2026-10-01/02 — ADR 0050 (front-end array port model) written and reviewed; nothing
 implemented.**  Authority: `docs/superpowers/o3_core/adr/0050-array-port-model-ft-writes-banks-write-buffers.md`.
 Two rulings opened it: cPred training becomes **per member** (code follows §6.5/§3.8, not
 today's one-write-per-resolve at `bpred_unit_v2_cl.py:3304`), and the port model replaces
@@ -86,24 +95,56 @@ are separate knobs by ruling.
   `_stable_host_repr` that looked like the answer (post-`apply` it carries no address).  The
   flip-order theory was falsified by its own experiment.  Cause unknown; four broken
   instruments found en route, each after it had produced a reported claim.
-- **2A.8b attempted and reverted; no model change from it is committed.**  The plan's
-  acceptance line was wrong when written — it demanded cycle-neutrality from a package whose
-  point is to impose a write port the model does not have.  Ruled 2026-10-02: the bound
-  applies at every bank count including 1, and cycles may move.  Implementing it then hit two
-  walls the reading had not predicted: a per-bank buffer is unreachable from a `rdy()` that
-  takes no argument (it would say "room" from another bank and drop the record), and a shared
-  array partitioned for the fill needs two writer methods on one pending variable, which
-  R14a forbids — `cl_checker --fv-strict` reported 20 violations against a file sitting at
-  zero on HEAD.  The shape that satisfies both is a separate `_pending_fills` array plus
-  group helpers parameterised by array, which is its own change.
-- Suite green at **413 + 1 xfail**; `cl_checker` clean; the dark gate numbers are unmoved by
-  anything committed (`add` 2453, `bne` 2482).
+- **2A.8b (D1) LANDED — rebuilt with the two-array shape, and it says the BTB bound never
+  binds.**  The acceptance line was wrong when first written (it demanded cycle-neutrality from
+  a package whose point is to impose a write port the model did not have); ruled 2026-10-02: the
+  bound applies at every bank count including 1, cycles may move.  What landed: `cfg_num_banks`
+  on `BTBv2CL` (power-of-2, ≤ `num_sets`, asserted) plumbed through two independent BPU knobs by
+  R2; the MRU triple as **per-bank** lists, so a read buffers its own bank's promotion instead
+  of queueing behind one array-wide slot; `window_req.rdy()` as the honest **any-bank**
+  reduction; `fill_req` as a second port carrying one whole `BTBWindowResp` into a second
+  pending array with one writer; `_apply_write_pass()` running the fill walk before the install
+  walk against ONE per-bank port vector, with two deferral censuses.  `cl_checker --fv-strict`
+  on `btb_v2_cl.py`: **no violations** (run before any pin was written, which is the process
+  correction the first attempt paid for).  A THIRD wall the reading did not predict: the group
+  helpers cannot be parameterized by the array, because `range(depth)` on a passed-in local is
+  **R_FV02** and cannot be waived — so there are two walks, each bounded by its own
+  `s._cfg_*`, sharing the law at record granularity (`_cell_off`/`_cell_need`/`_cell_agrees`/
+  `_write_cell(inst, …)`).  **Measured**: `install_port_defer_cycles == 0` and
+  `fill_port_defer_cycles == 0` on all six armed ELFs and on `lrsc` dark at `--btb-banks`
+  1/2/4/8, so at one thread nothing makes two same-bank groups in one cycle — D1's own argument
+  about resolve installs, confirmed against the model.  The bound is not dead code: 13 pins in
+  `test_btb_v2_ports.py` force the collision and read the census at 1, then watch the deferred
+  group land one cycle later.  **Still open, and it is D1's remaining half:** the install
+  BUFFER is still the one shared 8-deep array, because a guard that takes no argument cannot
+  reserve a bank — `rdy()` would answer "room" from another bank and `_buffer_update` would drop
+  the record silently, which is the §1(a) failure the fix would reintroduce.
+- **Gate, both modes, HEAD vs this tree.**  Armed (`--l2 2`) is **bit-identical**: add 2457 /
+  bge 2730 / bne 2486 / sw 2396 / rvc 1670 / lrsc 17420, fills 12/29/22/10/4/6,
+  `l1_subset_violation == 0` on all six.  Dark: six of seven unchanged (add 2453, bge 2726,
+  bne 2482, lw 1731, sw 2392, rvc 1666) and **`rv64ua-p-lrsc` 17416 → 19290** (accept
+  2438 → 2478, BAC refused 1350 → 3646).  Four controls say that move is NOT the new law: the
+  census is 0 at every bank count; disabling the bound leaves 19290; deleting the new ctor
+  parameter leaves 19290; seeds 1-4 give 19290 here and 17416 on HEAD.  What is sensitive is the
+  **schedule**: the SCHEDHASH reorders 95 of 97 blocks with an unchanged block set, and a
+  scratch tree carrying only HEAD's logic with the MRU scalar reshaped into a one-element list —
+  semantically identical at one bank — lands on a third number, 17389.  That is #42/#32's
+  phenomenon from a new angle (cycle count as a function of block order, not of the model's
+  laws) and is filed under #42, not held against 2A.8b.
+- **Suite: 426 passed + 1 xfail** in BPredUnitV2 (413 + the 13 new port pins), BACV2 110,
+  FrontEnd 19.
 - **Uncommitted, all of it.** T7a + T7c + the `ready` consolidation/fold (model:
   `bpred_unit_v2_cl.py`, `bac_v2_cl.py`; 3 amended + 2 new BPU test files;
   `tools/diag/transport_census.py`; the BPredUnit block spec; this ADR; the plan doc), plus
   2A.8a's instrument (`ft_k*` in `bpred_unit_v2_cl.py`, `--elf` + histogram in
-  `transport_census.py`, new `test_bpu_v8a_k_hist.py`) and the §6.5/§7.1 spec amendments.
-  Awaiting the user's word to commit.
+  `transport_census.py`, new `test_bpu_v8a_k_hist.py`) and the §6.5/§7.1 spec amendments, plus
+  **2A.8b** (`btb_v2_cl.py`, `bpred_unit_v2_cl.py`, new `test_btb_v2_ports.py`,
+  `test_bpu_v5_l2_access.py`'s two amended pins, `transport_census.py`'s bank flags + per-array
+  census lines, ADR-0050 D1/§3, plan §2A.8b).  Awaiting the user's word to commit.
+- **R2's residual is still open, and it was NOT ruled.**  Whether cPred-L1 is banked at all (and
+  whether its count derives from L2's) remains the one unanswered item from the review round;
+  `cpred_l1_num_banks` is on 2A.8c's sweep list with L1's default as the question, because L1 is
+  where the entropy is expensive (4096 counters, 12 bits).
 
 **2026-09-30 — T7c LANDED: `ready` as a port, §6.1's named states, the armed
 `hist_full` reject retired.**  Authority: plan
