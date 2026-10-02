@@ -54,32 +54,135 @@ _BPU_FIELDS = (
     # T6: cPred-L2. `member_disagreements > 0` is the non-vacuity condition for
     # per-member vetting — at zero the second counter stage is dead weight.
     "member_disagreements",
+    # The BTB-SHAPE difference, kept apart from the direction one by T6 on
+    # purpose.  T7a's measurement makes it load-bearing: `retry_shape` is 2 on
+    # `add` while `member_disagreements` is 0, so the shape retries this package
+    # counts are new members arriving from L2, not counters disagreeing — and
+    # that attribution is only readable if this number is printed.
+    "l2_new_members",
     "cpred_l2_reads",
-    "cpred_train_l1",
-    "cpred_train_l2",
+    # The RULING's two train-write numbers.  These read `_state_*` ATTRIBUTES,
+    # not `get_perf()` keys, and the loop below prints nothing at all for a name
+    # that has no attribute — so the two rows this file used to carry
+    # (`cpred_train_l1`, `cpred_train_l2`) silently printed nothing from T6
+    # onwards.  A census the instrument cannot find is worse than one that reads
+    # zero, which is why the missing-name case is now reported below.
+    "cpred_l1_train_writes",
+    "cpred_l2_train_writes",
     "cpred_train_pair_skew",
+    "cpred_l1_update_dropped",
+    "cpred_l2_update_dropped",
+    # T7a: §3.9's triple compare by reason.  The law is
+    # `retry_total == retry_shape + retry_target <= triple_compared <=
+    # finalize_count`, checked below rather than eyeballed.
+    "triple_compared",
+    "retry_shape",
+    "retry_target",
+    "retry_total",
+    # T7c: §6.1's FinalizeStall, and the level it is read from.  With the armed
+    # `hist_full` reject retired, `predict_refused` says only "at the bound"; the
+    # pools-short case now shows up HERE, so a run with `finalize_stall_cycles
+    # == 0` has not exercised the retire at all and the retired leg would be a
+    # dead arm with a green suite.
+    "finalize_stalled",
+    "finalize_stall_cycles",
 )
 _BAC_FIELDS = (
     "windows_in_flight",
-    "max_windows_in_flight",
+    # T7c: the in-cycle face of `ready`, which IS `predict_ft.rdy()`.  Driver-side
+    # sample below reads the level BETWEEN ticks and therefore misses every cycle
+    # BAC actually held on it -- which is exactly how a dead arm can look alive,
+    # so the model counts it.
+    "ready_hold_cycles",
 )
+
+
+def _set_ctor_default(fn, name, value):
+    """Rebind one keyword default of a component's `construct`, in place."""
+    code = fn.__code__
+    names = code.co_varnames[: code.co_argcount]
+    if name not in names:
+        raise KeyError(f"{fn.__qualname__} has no parameter {name!r}")
+    defaults = list(fn.__defaults__ or ())
+    # `__defaults__` aligns with the LAST N parameters, not with the first.
+    pos = names.index(name) - (code.co_argcount - len(defaults))
+    if pos < 0 or pos >= len(defaults):
+        raise KeyError(f"{name!r} is not a defaulted parameter")
+    defaults[pos] = value
+    fn.__defaults__ = tuple(defaults)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("test", help="riscv-tests name, e.g. rv64ui-p-add")
+    ap.add_argument(
+        "test", nargs="?", default=None, help="riscv-tests name, e.g. rv64ui-p-add"
+    )
+    ap.add_argument(
+        "--elf",
+        default=None,
+        help="explicit ELF path, for a workload outside riscv-tests/isa "
+        "(riscv-tests/benchmarks/*.riscv). The -p- ISA tests are "
+        "straight-line: 2A.8a's members-per-window histogram needs a real "
+        "program before it can say anything about k>=2.",
+    )
     ap.add_argument("--l2", type=int, default=None, help="predict latency")
     ap.add_argument("--max-cycles", type=int, default=20000)
     ap.add_argument("--seed", default=None, help="PYMTL3_SCHED_PERM_SEED")
+    ap.add_argument(
+        "--l1-sets",
+        type=int,
+        default=None,
+        help="starve L1's BTB to N sets (experiment only; L2 stays "
+        "multiplier x N, so a capacity miss becomes reachable)",
+    )
+    ap.add_argument(
+        "--l1-ways",
+        type=int,
+        default=None,
+        help="starve L1's BTB to N ways (L2 keeps its own `cfg_l2_ways`, so "
+        "this is a one-sided capacity pressure, not a ratio change)",
+    )
     args = ap.parse_args()
 
     if args.seed:
         os.environ["PYMTL3_SCHED_PERM_SEED"] = str(args.seed)
     random.seed(42)
 
-    elf = os.path.join(RISCV_TESTS_DIR, args.test)
+    if args.l1_sets is not None or args.l1_ways is not None:
+        from o3.bpred_unit_v2_cl import BPredUnitV2CL
+
+        if args.l1_sets is not None:
+            _set_ctor_default(
+                BPredUnitV2CL.construct, "cfg_btb_num_sets", args.l1_sets
+            )
+        if args.l1_ways is not None:
+            _set_ctor_default(
+                BPredUnitV2CL.construct, "cfg_btb_ways", args.l1_ways
+            )
+        # L2's SETS are `multiplier x L1`, so `--l1-sets` shrinks both and keeps
+        # their RATIO; its WAYS are a separate knob, so `--l1-ways` starves L1
+        # alone.  What either one buys is the pair the compare can actually see:
+        # a window L1 has evicted and L2 still holds.
+        print(
+            f"[census] L1 starved to sets={args.l1_sets or 'default'} "
+            f"ways={args.l1_ways or 'default'}"
+        )
+
+    elf = (
+        os.path.abspath(args.elf)
+        if args.elf
+        else os.path.join(RISCV_TESTS_DIR, args.test)
+    )
     if not os.path.isfile(elf):
         print(f"ERROR: ELF not found: {elf}", file=sys.stderr)
+        print(
+            "[census] `--elf` takes an absolute or cwd-relative path, which is "
+            "how riscv-tests/benchmarks/*.riscv reach this instrument: the ten "
+            "`rv64ui-p-*` tests are straight-line and cannot form a k>=2 "
+            "window, so the members-per-window histogram (2A.8a) needs a real "
+            "workload to mean anything.",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     over = (
@@ -97,6 +200,23 @@ def main():
         **over,
     )
     dut.apply(DefaultPassGroup())
+    if os.environ.get("DUMP_SCHED"):
+        # The same fingerprint `pyo3_run_one.py` prints, so a run whose mode
+        # is decided by block ORDER can be told apart from one whose mode is
+        # decided by the model's own state.
+        import hashlib
+
+        _names = [
+            getattr(b, "__name__", None) or repr(b)
+            for b in (getattr(dut._sched, "update_schedule", []) or [])
+        ]
+        print(
+            "SCHEDHASH",
+            hashlib.md5("|".join(_names).encode()).hexdigest()[:12],
+            "nblk=", len(_names),
+        )
+        with open(os.environ["DUMP_SCHED"], "w") as f:
+            f.write("\n".join(_names))
     dut.sim_reset()
     dut.wire_handlers()
     dut.load_elf(elf)
@@ -116,6 +236,8 @@ def main():
     # counter to read, and the number that matters is whether a real program
     # ever asked for a second window.
     peak = 0
+    ready_low = 0
+    refused_cycles = 0
     cyc = 0
     while not dut.halted and cyc < args.max_cycles:
         dut.sim_tick()
@@ -123,22 +245,82 @@ def main():
         live = val(bac, "_state_windows_in_flight")
         if isinstance(live, int) and live > peak:
             peak = live
+        # T7c's own non-vacuity count: §1.8's `ready` IS `predict_ft.rdy()`, read
+        # here BETWEEN ticks (the value after a tick is the one BAC would have seen
+        # issuing next).  A guard that never goes low is the `dec_bpu_btb_miss`
+        # mistake in reverse — a real signal with no test behind it — so the
+        # instrument counts the cycles it was low rather than trusting the suite.
+        # It works against a control tree that has no census, which is how the
+        # pre/post comparisons below were read without editing the model.
+        if bpu._cfg_l2_enable and not bpu.predict_ft.rdy():
+            ready_low += 1
+        # Sampling the per-cycle PULSE after every tick turns it into the
+        # cumulative count the model's own `predict_refused_cycles` reports --
+        # and it works against a tree that has no such census, which is how the
+        # pre-T7c control is measured without editing it.
+        if isinstance(val(bpu, "_state_predict_refused"), int):
+            refused_cycles += val(bpu, "_state_predict_refused")
+        elif isinstance(val(bpu, "_state_predict_refused"), list):
+            refused_cycles += sum(val(bpu, "_state_predict_refused"))
 
-    print(f"=== transport census: {args.test} ===")
+    print(f"=== transport census: {args.test or os.path.basename(elf)} ===")
     print(f"cfg_l2_enable      = {bpu._cfg_l2_enable}")
     print(f"cfg_predict_latency= {bpu._cfg_predict_latency}")
     print(f"inflight_bound     = {bpu._cfg_inflight_bound}")
+    # The geometry a run ACTUALLY used.  `--l1-sets/--l1-ways` rewrite a
+    # construct default, and a starvation experiment whose knob silently did not
+    # land reads exactly like "capacity misses do not cause retries" — so the
+    # numbers are printed, not assumed.
+    print(
+        f"btb L1             = {bpu.btb._cfg_num_sets} x "
+        f"{bpu.btb._cfg_ways} ways"
+    )
+    if hasattr(bpu, "l2"):
+        print(
+            f"btb L2             = {bpu.l2._cfg_num_sets} x "
+            f"{bpu.l2._cfg_ways} ways"
+        )
     print(f"halted             = {dut.halted} cyc={cyc} exit={dut.exit_code}")
+    missing = []
     for name in _BPU_FIELDS:
         for prefix in ("_state_", "_next_"):
             if hasattr(bpu, prefix + name):
                 print(f"  bpu.{prefix}{name} = {val(bpu, prefix + name)}")
                 break
+        else:
+            missing.append(name)
     for name in _BAC_FIELDS:
         for prefix in ("_state_", "_next_"):
             if hasattr(bac, prefix + name):
                 print(f"  bac.{prefix}{name} = {val(bac, prefix + name)}")
                 break
+        else:
+            missing.append(f"bac.{name}")
+    if missing:
+        # A name this file cannot find is not a zero, it is an unreported number:
+        # two T6 rows read exactly this way silently for a whole package.  The
+        # instrument's own contract is "loud", so it fails the verdict below.
+        print(f"  MISSING ATTRIBUTES (not zeros): {missing}")
+    # 2A.8a: the conditional-members-per-window distribution.  ADR-0050 D2's
+    # bank count is the one design number sized on `k`, and until this run
+    # `k >= 2` had never been produced by any locally-runnable ELF (task #38).
+    # Reported with its two identities checked, because a histogram nobody can
+    # tie back to a census is a new way to be silently wrong.
+    if hasattr(bpu, "_state_ft_k_hist"):
+        hist = list(bpu._state_ft_k_hist)
+        nz = {i: h for i, h in enumerate(hist) if h}
+        kmax = max(nz) if nz else 0
+        k2plus = sum(hist[2:])
+        pred_ft = val(bpu, "_state_predicted_ft")
+        mm = val(bpu, "_state_multimember_ft")
+        print(f"  k histogram (members/window) = {nz}  kmax={kmax}")
+        print(
+            f"  CHECK hist_sum({sum(hist)})==predicted_ft({pred_ft})="
+            f"{sum(hist) == pred_ft}  "
+            f"CHECK hist[2:]({k2plus})==multimember_ft({mm})={k2plus == mm}"
+        )
+    else:
+        print("  MISSING ATTRIBUTES (not zeros): ['ft_k_hist']")
     print(f"  peak windows_in_flight = {peak}")
     fin = bpu.finalized_record(0) if hasattr(bpu, "finalized_record") else None
     print(f"  finalized_record(0) live now = {fin is not None}")
@@ -158,14 +340,54 @@ def main():
         # across add/bge/sw the shortfall was exactly 1 every time, which is
         # one window in the ring when the machine stopped, not a lost window.
         conserved = acc == fin_n + void_n + live
-        hard = prov == 0 and peak <= bpu._cfg_inflight_bound
+        cmp_n = val(bpu, "_state_triple_compared")
+        if cmp_n is None:
+            print("  (no triple-compare census in this tree: pre-T7a control)")
+        stall_n = val(bpu, "_state_finalize_stalled")
+        stall_cy = val(bpu, "_state_finalize_stall_cycles")
+        # None-safe: a tree older than T7a simply has no such census, and the
+        # `MISSING ATTRIBUTES` line above is the honest report of that -- it must
+        # not crash the run, because the pre-T7a tree is exactly the control this
+        # instrument is used to compare against.
+        shape = val(bpu, "_state_retry_shape") or 0
+        tgt = val(bpu, "_state_retry_target") or 0
+        tot = val(bpu, "_state_retry_total") or 0
+        # T7a's own law, checked here rather than eyeballed off the printout:
+        # every finalize compares exactly one triple, and the two reasons are
+        # exhaustive.
+        compared_ok = cmp_n == fin_n and tot == shape + tgt and tot <= cmp_n
+        hard = prov == 0 and peak <= bpu._cfg_inflight_bound and not missing
         print(
             f"VERDICT(l2-on): exercised={acc > 0} accept==finalize+voided"
             f"+live={conserved} ({acc}={fin_n}+{void_n}+{live}) "
             f"provisional_alloc==0={prov == 0} peak({peak})<=bound("
             f"{bpu._cfg_inflight_bound})="
-            f"{peak <= bpu._cfg_inflight_bound} alloc_total={alloc} -> "
-            f"{'PASS' if conserved and hard else 'FAIL'}"
+            f"{peak <= bpu._cfg_inflight_bound} alloc_total={alloc} "
+            f"triple_compared==finalize={cmp_n == fin_n} "
+            f"retry({tot})==shape({shape})+target({tgt})="
+            f"{tot == shape + tgt} -> "
+            f"{'PASS' if conserved and compared_ok and hard else 'FAIL'}"
+        )
+        # T7c's own non-vacuity line, kept apart from the safety verdict for the
+        # same reason the DEPTH CHECK is: a port or a stall that never happens is
+        # not a correctness failure, it is a FAILED EXPERIMENT, and the plan's
+        # whole `dec_bpu_btb_miss` lesson is that a green suite cannot tell.
+        ready_hold = val(bac, "_state_ready_hold_cycles")
+        live_ok = bool(ready_low) or bool(stall_cy) or bool(ready_hold)
+        live_msg = (
+            "exercised"
+            if live_ok
+            else "DEAD ARMS: neither the ready port nor the stall was taken"
+        )
+        print(
+            f"LIVE CHECK: ready_hold_cycles(BAC)={ready_hold} "
+            f"ready_low_cycles(driver sample)={ready_low} "
+            f"finalize_stall_cycles={stall_cy} "
+            f"predict_refused_pulse={val(bpu, '_state_predict_refused')} "
+            f"refused_cycles(driver sum)={refused_cycles} "
+            f"bpu_status(last)="
+            f"{bpu.bpu_status(0) if hasattr(bpu, 'bpu_status') else '-'} "
+            f"-> {live_msg}"
         )
         # Reported apart from the safety law on purpose: a ring that never
         # filled means the configured depth was never exercised, which is a
@@ -179,11 +401,22 @@ def main():
         # so both move (add: 66 each) — task #33's census-meaning defect. What
         # makes a run "dark" is that nothing is ever outstanding or killed: the
         # ring never holds a window and the kill set never fires.
-        dark = void_n == 0 and live == 0 and peak == 0 and acc == fin_n
+        dark = (
+            void_n == 0
+            and live == 0
+            and peak == 0
+            and acc == fin_n
+            and val(bpu, "_state_retry_total") == 0
+            and val(bpu, "_state_triple_compared") == 0
+            and not missing
+        )
         print(
             "VERDICT(l2-off): the transport must be dark — voided==0, live==0, "
-            f"peak==0, accept==finalize (got {void_n}, {live}, {peak}, "
-            f"{acc}=={fin_n}) -> {'PASS' if dark else 'FAIL'}. NOTE task #33: "
+            f"peak==0, accept==finalize, refused_cycles={refused_cycles}, "
+            f"no triple compared (got {void_n}, "
+            f"{live}, {peak}, {acc}=={fin_n}, "
+            f"{val(bpu, '_state_triple_compared')}) -> "
+            f"{'PASS' if dark else 'FAIL'}. NOTE task #33: "
             "accept_count counts ROWS here and WINDOWS when armed, so this is "
             "not yet a like-for-like control for the armed run."
         )

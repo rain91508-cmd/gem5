@@ -45,6 +45,8 @@ pulse; `test_a_level_left_high_stalls_every_later_cycle` pins that reading.
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(__file__))
 
 from pymtl3 import DefaultPassGroup  # noqa: E402
@@ -285,24 +287,35 @@ class TestT3bFinalizeStall:
     def test_the_stall_deasserts_ready_through_the_bound_not_around_it(self):
         """§1.8: `ready` is deasserted at the bound and TRANSITIVELY stalled.
 
-        No ready port is added and no second refusal is built: the stall stops
-        the head draining, the ring fills to `bound`, and the accept-side bound
-        refusal — already §1.8's `ready` expressed inside the callee — refuses.
-        Non-vacuity is the control at the end: the same accept SUCCEEDS when the
-        stall is not armed, so the refusal is the stall's doing.
+        The transitiveness is the whole mechanism and it is still not a second
+        condition: the stall stops the head draining, the ring fills to `bound`,
+        and `predict_ft.rdy()` — which tests ONLY the bound — goes low.  2A.6 also
+        what a caller that ignores that sees: not a polite refusal but a raise,
+        because §3.9 retired the predict reject in this configuration and a
+        refusal here would have nothing to mean.  What replaces the old
+        "refusal is COUNTED" assertion is the stall's own named signal
+        (`finalize_stalled`), which is the armed statement `predict_refused` used
+        to be the one-cycle statement of.  Non-vacuity stays the control at the
+        end: the same third accept SUCCEEDS with no stall armed, so the deassert
+        is the stall's doing and not the geometry's.
         """
         dut = build(bound=2)
         fill_under_stall(dut, [WBASE, SECOND])
         tick(dut, level=True)  # let the bound commit the full occupancy
         assert dut._state_inflight_occupancy[0] == 2
-        third = accept(dut, THIRD, one_member())
-        assert not third.accepted, (
-            "the third window is refused while the stall holds the ring full"
+        assert dut.predict_ft.rdy() is False, (
+            "the stall holds the ring full, and the bound is what `ready` reads"
         )
+        with pytest.raises(RuntimeError, match="while `predict_ft.rdy\\(\\)` is False"):
+            accept(dut, THIRD, one_member())
         tick(dut, level=True)
-        assert dut._next_predict_refused[0] == 1, (
-            "and the refusal is COUNTED, not silently absorbed — the same "
-            "pulse T2b pinned"
+        assert dut._next_finalize_stalled[0] == 1, (
+            "and the hold is COUNTED as the stall — the signal §1.8's `ready` "
+            "deasserts transitively through"
+        )
+        assert dut._next_predict_refused[0] == 0, (
+            "armed, nothing pulses `predict_refused` any more: §3.9's retire "
+            "made that census a one-cycle-configuration signal"
         )
 
         fresh = build(bound=2)
@@ -313,7 +326,7 @@ class TestT3bFinalizeStall:
         assert fresh._next_finalize_count == 2, "both drained"
         assert accept(fresh, THIRD, one_member()).accepted is True, (
             "and the very same third accept lands with no stall armed: the "
-            "refusal above came from the stall, not from the geometry"
+            "deassert above came from the stall, not from the geometry"
         )
 
     def test_reset_drops_a_level_that_was_driven_before_the_edge(self):

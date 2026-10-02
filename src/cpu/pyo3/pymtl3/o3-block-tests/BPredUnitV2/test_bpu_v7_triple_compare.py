@@ -1,0 +1,630 @@
+"""BPredUnitV2CL — 2A.6 T7a: §3.9's triple compare, censused BY REASON.
+
+Spec: BPredUnit_CL_v2_Block_Spec.md §3.9 (the finalize order — the compare sits
+ABOVE the allocation; "the triple subsumes every trigger"), §1.8 (the arrays row:
+the L2 stage is BTB-L2 + cPred-L2, so RAS/iPred are single-stage; the
+provisional/finalized/retry message rows), §2.4 (every non-cond class is forced
+taken), §6.1 (the bound).
+ADR: 0049 §5/§7.
+Plan: 2026-09-28-plan-2a-l1-l2-transport.md §"T7 — decomposition", package T7a,
+and 2A.7's instrument list ("`retry_count` **by reason** (shape / target)").
+
+WHAT THIS PACKAGE DELIBERATELY DOES NOT PIN — and a test must not "find":
+  * NO retry happens.  T7a compares and COUNTS; the RETRY that consumes the
+    census is T7b, and it cannot exist yet because §3.9's
+    `lookahead views <- front` has no `front` register to restore FROM (the GHR
+    pushes still advance the single view that both stages share).  Every "the
+    emitted record still carries the provisional triple" pin below is that law.
+    A cycle moving at T7a means the compare is already wired to control flow.
+  * the ownership rule is not a loophole.  A return terminal's target is
+    information the L2 stage does not have (§1.8's array rows), so
+    `retry_target` stays 0 for it and any difference surfaces as `retry_shape`.
+    Pretending otherwise would be the second lookup §3.9 rules out.
+
+WHAT MEASUREMENT CHANGED (armed runs at the pinned seed, 2026-09-30).  The first
+version of the compare reported `retry_shape` 2 on `add`/`bge`/`sw` and 3 on
+`jalr` — and in EVERY one of those events L1 and L2 held the identical record.
+The census was measuring the compare's own reading rules, not a disagreement, and
+§3.9's retry built on that signal would have thrashed on every mid-window entry.
+Two laws came out of it, and section 2.5 below pins them as regressions: the L2
+triple is read over the FT's FORWARD range (BAC filters L1's read by `start_pc`),
+and step 4b's targetless demote applies to the L2 triple as much as to the
+provisional one.  After both, `retry_total` is 0 on all nine locally-runnable
+`-p-` ELFs measured — see the plan's T7a section for what that does and does not
+establish.
+
+Like its sibling `test_bpu_v6_cpred_l2.py`, the index rules are recomputed LOCALLY
+and the arrays are driven through their own ports, so a drift in the model's hash
+fails a pin instead of becoming a tautology.
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(__file__))
+
+from o3.interfaces.bpu_btb_ifc_v2 import BTBUpdateReqV2  # noqa: E402
+from o3.interfaces.bpu_cpred_ifc_v2 import (  # noqa: E402
+    SLOT_FOLD_MASK,
+    slot_fold_for,
+)
+from o3.interfaces.types import BranchType  # noqa: E402
+from pymtl3 import DefaultPassGroup  # noqa: E402
+from test_bpred_unit_v2_cl import mk_rec, predict  # noqa: E402
+
+WBASE = 0x1000
+#: The window T6 established and T7a consumes: an INTERIOR member at slot 4 that
+#: L1 calls not-taken, and a nominated terminal at slot 6.  The interior one is
+#: the whole point — an L2 flip there moves the TERMINAL, which is a shape
+#: difference and not a target difference.
+SLOT_INTERIOR = 4
+SLOT_TERMINAL = 6
+#: An L2-only member BETWEEN this FT's start PC and its nominated terminal, at
+#: slot 5.  It changes the L2 member LIST's indexing without changing the
+#: prediction, which is exactly the case that separates a slot-space compare
+#: (correct) from an index-space one (false positive) — so §3.9's `terminal_idx`
+#: cannot be compared raw.  (Slot 2 would be behind the FT's start PC and is
+#: therefore not a member of this FT at all; that law is section 2.5's.)
+SLOT_EXTRA = 5
+PC_INTERIOR = WBASE + 2 * SLOT_INTERIOR
+PC_TERMINAL = WBASE + 2 * SLOT_TERMINAL
+PC_EXTRA = WBASE + 2 * SLOT_EXTRA
+TGT_INTERIOR = 0x9000
+TGT_TERMINAL = 0xB000
+TGT_TERMINAL_L2 = 0xC000
+TGT_EXTRA = 0xD000
+
+STRONG_TAKEN = 3
+STRONG_NT = 0
+L1_COUNTERS = 256
+L2_COUNTERS = 512
+L2_BANKS = 2
+INST_SHIFT = 2
+
+REASONS = ("triple_compared", "retry_shape", "retry_target", "retry_total")
+
+
+def build(**over):
+    """A transport-armed BPU at the T6/T7 block-test geometry."""
+    from o3.bpred_unit_v2_cl import BPredUnitV2CL
+
+    cfg = dict(
+        cfg_cpred_type="gshare",
+        cfg_hist_depth=32,
+        cfg_ghr_width=8,
+        cfg_num_counters=L1_COUNTERS,
+        cfg_inst_shift=INST_SHIFT,
+        cfg_num_threads=1,
+        cfg_ras_depth=8,
+        cfg_l2_enable=True,
+        cfg_cpred_l2_type="gshare",
+        cfg_cpred_l2_num_counters=L2_COUNTERS,
+        cfg_cpred_l2_ghr_width=8,
+        cfg_cpred_l2_num_banks=L2_BANKS,
+    )
+    cfg.update(over)
+    dut = BPredUnitV2CL(**cfg)
+    dut.apply(DefaultPassGroup())
+    dut.sim_reset()
+    return dut
+
+
+def settle(dut, extra=1):
+    """Advance past this window's finalize and the edge that publishes it."""
+    for _ in range(dut._cfg_inflight_bound + extra):
+        dut.sim_tick()
+
+
+def last2byte_key(pc, inst_size):
+    """§1.6.2 / ADR-0018: `(pc + sz - 1) & ~1`, `inst_size` the 0/1 enum."""
+    sz = 4 if inst_size else 2
+    return (pc + sz - 1) & ~1
+
+
+def l1_index(key, ghr, num_counters=L1_COUNTERS):
+    """§1.6.2's UNBANKED rule, recomputed for the L1 table."""
+    group = key >> INST_SHIFT
+    if (key >> 1) & 1:
+        group ^= SLOT_FOLD_MASK % num_counters
+    return (group ^ ghr) % num_counters
+
+
+def l2_index(key, ghr, num_counters=L2_COUNTERS, num_banks=L2_BANKS):
+    """§10/S21b's BANKED rule, recomputed: the bank field is the PC's 2-byte slot
+    field ALONE, and the group/fold/history are applied strictly ABOVE it.
+    `slot_fold_for()` comes from the contract, not re-derived here."""
+    bank_bits = num_banks.bit_length() - 1
+    bank_mask = num_banks - 1
+    group = key >> INST_SHIFT
+    if (key >> 1) & 1:
+        group ^= slot_fold_for(num_counters)
+    h = group ^ ghr
+    bank = (key >> 1) & bank_mask
+    above = h % (num_counters >> bank_bits)
+    return (above << bank_bits) | bank
+
+
+def seed_l1(dut, key, value):
+    i = l1_index(key, 0)
+    dut.cpred._state_counters[i] = value
+    dut.cpred._next_counters[i] = value
+
+
+def seed_l2(dut, key, value):
+    i = l2_index(key, 0)
+    dut.cpred_l2._state_counters[i] = value
+    dut.cpred_l2._next_counters[i] = value
+
+
+def install(array, pc, target, inst_size=1, br_type=BranchType.DirectCond):
+    """One record into ONE array, through that array's own install port."""
+    req = BTBUpdateReqV2(
+        valid=True,
+        pc=pc,
+        target=target,
+        tid=0,
+        br_type=int(br_type),
+        is_call=br_type in (BranchType.CallDirect, BranchType.CallIndirect),
+        is_return=br_type == BranchType.Return,
+        is_indirect=br_type
+        in (BranchType.IndirectCond, BranchType.IndirectUncond),
+        is_uncond=br_type
+        not in (BranchType.DirectCond, BranchType.IndirectCond),
+        inst_size=inst_size,
+    )
+    assert array.update_req.rdy(), "the install buffer of the seeded array"
+    array.update_req(req)
+
+
+def arm_both(dut, pc, target, **over):
+    """The same record in BOTH arrays — the state a resolved, dual-installed
+    branch is actually in (T5 point 3)."""
+    install(dut.btb, pc, target, **over)
+    install(dut.l2, pc, target, **over)
+
+
+def arm_window(dut):
+    """Both members resident in BOTH arrays with the SAME targets, and BOTH
+    counter tables seeded to agree: interior not-taken, terminal taken.  That is
+    the baseline in which the two triples are EQUAL, so any reason that moves
+    from here moved because of what the test below changed.
+
+    Returns `(key_interior, key_terminal)`.
+    """
+    k_int = last2byte_key(PC_INTERIOR, 1)
+    k_term = last2byte_key(PC_TERMINAL, 1)
+    arm_both(dut, PC_INTERIOR, TGT_INTERIOR)
+    arm_both(dut, PC_TERMINAL, TGT_TERMINAL)
+    settle(dut, extra=1)
+    seed_l1(dut, k_int, STRONG_NT)
+    seed_l1(dut, k_term, STRONG_TAKEN)
+    seed_l2(dut, k_int, STRONG_NT)
+    seed_l2(dut, k_term, STRONG_TAKEN)
+    settle(dut, extra=0)
+    return k_int, k_term
+
+
+def drive(dut, records=None, start_pc=None):
+    """One FT exactly as BAC issues it: L1's own record list IS the request
+    payload and the FT begins at `start_pc` (§1.1).  Both default to the two-
+    member window from slot 4, which is the shape every pin in this file uses
+    unless it says otherwise."""
+    recs = records if records is not None else [
+        mk_rec(SLOT_INTERIOR, target=TGT_INTERIOR),
+        mk_rec(SLOT_TERMINAL, target=TGT_TERMINAL),
+    ]
+    return predict(
+        dut,
+        WBASE + 2 * SLOT_INTERIOR if start_pc is None else start_pc,
+        recs,
+    )
+
+
+def perf_of(dut):
+    return dut.get_perf()
+
+
+# ======================================================================
+# 1. THE LAW THE CENSUS STATES
+# ======================================================================
+
+
+class TestCensusLaw:
+    def test_an_agreeing_pair_retries_for_no_reason(self):
+        """The zero case has to be earned: both arrays hold both members with the
+        same targets and both tables agree, so §3.9's compare must find nothing.
+        A non-zero here means the compare is looking at something other than the
+        triple."""
+        b = build()
+        arm_window(b)
+        drive(b)
+        settle(b)
+        perf = perf_of(b)
+        assert perf["retry_shape"] == 0, perf
+        assert perf["retry_target"] == 0, perf
+        assert perf["retry_total"] == 0, (
+            "the two stages were seeded to agree and the compare still fired — "
+            "it is not comparing the triple"
+        )
+        assert perf["triple_compared"] == 1, (
+            "the compare did not run on the one window this drive finalized; a "
+            "census that quietly stops running looks exactly like accuracy"
+        )
+
+    def test_the_two_reasons_are_exhaustive(self):
+        """`retry_total == retry_shape + retry_target` — 2A.7 names the reasons,
+        so a third unlabelled difference shows up here as an arithmetic failure
+        rather than as an unexplained retry."""
+        b = build()
+        arm_window(b)
+        drive(b)
+        settle(b)
+        perf = perf_of(b)
+        assert perf["retry_total"] == (
+            perf["retry_shape"] + perf["retry_target"]
+        )
+        assert perf["retry_total"] <= perf["triple_compared"]
+
+    def test_every_finalized_window_is_compared_exactly_once(self):
+        """The denominator law over several windows: `triple_compared ==
+        finalize_count` while nothing is voided.  Too few means some window shape
+        skips the compare; too many means it runs off something other than a
+        finalize."""
+        b = build()
+        arm_window(b)
+        for _i in range(3):
+            drive(b)
+            settle(b)
+        perf = perf_of(b)
+        assert perf["finalize_count"] == 3, perf
+        assert perf["triple_compared"] == perf["finalize_count"], (
+            f"compared {perf['triple_compared']} of "
+            f"{perf['finalize_count']} finalizes"
+        )
+
+
+# ======================================================================
+# 2. THE SHAPE REASON
+# ======================================================================
+
+
+class TestShapeReason:
+    def test_an_interior_l2_flip_is_a_shape_retry(self):
+        """§3.9's "the triple subsumes every trigger", at its most concrete: the
+        interior member flips to taken in L2 only, so L2's terminal is slot 4 and
+        the provisional's is slot 6.  T6's `member_disagreements` moving at the
+        same time is what proves the two censuses answer different questions —
+        one asks "did a counter disagree", this one asks "would the FT
+        change"."""
+        b = build()
+        k_int, _k_term = arm_window(b)
+        seed_l2(b, k_int, STRONG_TAKEN)
+        settle(b, extra=0)
+        drive(b)
+        settle(b)
+        perf = perf_of(b)
+        assert perf["member_disagreements"] == 1, perf
+        assert perf["retry_shape"] == 1, perf
+        assert perf["retry_target"] == 0, (
+            "an interior flip moves the TERMINAL; classifying it as a target "
+            "difference would send T7b's re-form down the wrong leg"
+        )
+        assert perf["retry_total"] == 1, perf
+
+    def test_the_shape_reason_names_end_pc_too(self):
+        """`end_pc` is the triple's second element precisely so a terminal whose
+        SIZE the two arrays disagree on is caught: same slot, same target, a
+        different window end.  Built by re-installing L2's terminal as a 2-byte
+        record while L1 keeps the 4-byte one."""
+        b = build()
+        arm_window(b)
+        install(dut_l2(b), PC_TERMINAL, TGT_TERMINAL, inst_size=0)
+        settle(b, extra=1)
+        drive(b)
+        settle(b)
+        perf = perf_of(b)
+        assert perf["retry_target"] == 0, perf
+        assert perf["retry_shape"] == 1, (
+            "the two stages ended the FT at different PCs and `end_pc` did not "
+            "catch it — the compare is reading the terminal slot alone"
+        )
+
+    def test_an_l2_only_not_taken_member_between_is_not_a_retry(self):
+        """THE anti-tautology pin for the slot re-keying.  L2 alone holds slot 5
+        and its counter says NOT-taken: L2's member list is longer, so its
+        terminal's LIST INDEX differs from the provisional one, while the
+        prediction is identical.  An index compare would raise a false shape
+        retry here; §3.9's triple is about the FT, not about how many records
+        each array happened to return."""
+        b = build()
+        arm_window(b)
+        k_extra = last2byte_key(PC_EXTRA, 1)
+        install(dut_l2(b), PC_EXTRA, TGT_EXTRA)
+        seed_l2(b, k_extra, STRONG_NT)
+        settle(b, extra=1)
+        drive(b)
+        settle(b)
+        perf = perf_of(b)
+        assert perf["l2_new_members"] >= 1, perf
+        assert perf["retry_shape"] == 0, (
+            "a not-taken member L2 alone holds moved no terminal — the compare "
+            "keyed on the member-list index instead of the window slot"
+        )
+        assert perf["retry_total"] == 0, perf
+
+    def test_an_l2_only_taken_member_between_is_a_shape_retry(self):
+        """The same slot-5 member with a TAKEN counter: it now IS the terminal.
+        Together with the pin above this separates "extra member" from "extra
+        TERMINAL", which is the only distinction §3.9 cares about."""
+        b = build()
+        arm_window(b)
+        k_extra = last2byte_key(PC_EXTRA, 1)
+        install(dut_l2(b), PC_EXTRA, TGT_EXTRA)
+        seed_l2(b, k_extra, STRONG_TAKEN)
+        settle(b, extra=1)
+        drive(b)
+        settle(b)
+        perf = perf_of(b)
+        assert perf["retry_shape"] == 1, perf
+        assert perf["retry_target"] == 0, perf
+
+
+# ======================================================================
+# 2.5 THE TWO LAWS MEASUREMENT FORCED (2026-09-30, armed runs at seed 1)
+#
+# Both pins below came from an ELIF, not from an argument: the first version of
+# the compare reported `retry_shape` 2 on `add`/`bge`/`sw` and 3 on `jalr` — and
+# every one of those events had L1 and L2 holding the IDENTICAL record, i.e. the
+# census was measuring the compare's own reading rules rather than any
+# disagreement between the stages.  A retry built on that signal would have
+# thrashed.  See the plan's T7a section for the numbers.
+# ======================================================================
+
+
+class TestCompareReadsTheFtsRange:
+    def test_a_member_behind_the_ft_start_pc_is_not_a_member_of_this_ft(self):
+        """BAC's L1 read filters the window by `start_pc` (an FT begins at
+        `bacPC`, which sits mid-window after any resteer), so the provisional
+        triple describes the window's FORWARD part.  Measured on `add`: both
+        events were `wbase=0x80000000` with `start_pc=0x80000004` / `…08`, and
+        the "L2-only member" was the slot-0 `j _start` behind the FT.
+
+        Built here as exactly that shape: slot 0 resident in BOTH arrays as a
+        DirectUncond (so §2.4 forces it taken and it would BE the L2 terminal),
+        the FT issued from slot 4.  Without the filter the L2 terminal is slot 0
+        and the provisional is slot 6 — a false shape retry — and slot 0 also
+        counts as a brand-new member.
+        """
+        b = build()
+        arm_window(b)
+        arm_both(b, WBASE, TGT_EXTRA, br_type=BranchType.DirectUncond)
+        settle(b, extra=1)
+        drive(b)
+        settle(b)
+        perf = perf_of(b)
+        assert perf["retry_shape"] == 0, (
+            "a record BEHIND this FT's start PC moved the L2 terminal: the "
+            "compare is reading the whole window where the FT is only its "
+            f"forward part; {perf}"
+        )
+        assert perf["l2_new_members"] == 0, (
+            "the behind-start record was counted as a new member of this FT"
+        )
+        assert perf["retry_total"] == 0, perf
+
+    def test_the_l2_triple_applies_step_4bs_demote_too(self):
+        """step 4b demotes a taken terminal with no target — `{terminal >= 0,
+        pred_target = NO_PRED_TARGET}` is not a prediction.  It runs on the
+        provisional leg, and `_end_pc_of` is then evaluated on the demoted value,
+        so a targetless provisional triple is `(-1, window edge, 0)`.
+
+        The same record read by the L2 leg must demote the same way, or the
+        compare censuses the demote as a disagreement.  Measured on `jalr`: all
+        three events were an `IndirectUncond` (br_type 7) whose target reads back
+        0 — the null pool slot a metadata-only record holds — identical in L1 and
+        L2 and demoted on one side only.
+
+        Built here as a slot-0 IndirectUncond with target 0, in BOTH arrays, in
+        the provisional record list, with the FT issued from the window START so
+        it is unambiguously a member of this FT.  Both stages must land on the
+        same not-taken triple.
+        """
+        b = build()
+        arm_window(b)
+        arm_both(b, WBASE, 0, br_type=BranchType.IndirectUncond)
+        settle(b, extra=1)
+        drive(
+            b,
+            start_pc=WBASE,
+            records=[
+                mk_rec(
+                    0,
+                    target=0,
+                    br_type=BranchType.IndirectUncond,
+                    is_indirect=True,
+                    is_uncond=True,
+                ),
+                mk_rec(SLOT_INTERIOR, target=TGT_INTERIOR),
+                mk_rec(SLOT_TERMINAL, target=TGT_TERMINAL),
+            ],
+        )
+        settle(b)
+        perf = perf_of(b)
+        assert perf["retry_shape"] == 0, (
+            "the L2 triple kept a target-less terminal the provisional leg "
+            f"demoted: {perf}"
+        )
+        assert perf["retry_total"] == 0, perf
+
+
+# ======================================================================
+# 3. THE TARGET REASON
+# ======================================================================
+
+
+class TestTargetReason:
+    def test_a_different_btb_target_for_the_same_terminal_is_the_target_reason(
+        self,
+    ):
+        """§3.9: "the only non-shape difference is a target for the same
+        terminal".  Both arrays terminal at slot 6; L2's record carries a
+        different address."""
+        b = build()
+        arm_window(b)
+        install(dut_l2(b), PC_TERMINAL, TGT_TERMINAL_L2)
+        settle(b, extra=1)
+        drive(b)
+        settle(b)
+        perf = perf_of(b)
+        assert perf["retry_shape"] == 0, perf
+        assert perf["retry_target"] == 1, perf
+        assert perf["retry_total"] == 1, perf
+
+    def test_a_returns_target_is_not_the_l2_stages_to_answer(self):
+        """§1.8's array rows name BTB-L2 and cPred-L2; the RAS and iPred are
+        single-stage.  A return terminal's target is therefore not information L2
+        owns, and claiming a target difference from it would be the second lookup
+        §3.9 rules out.  L2's record for the SAME return slot carries a different
+        address, and `retry_target` must still read 0."""
+        b = build()
+        arm_window(b)
+        install(
+            dut_l2(b),
+            PC_TERMINAL,
+            TGT_TERMINAL_L2,
+            br_type=BranchType.Return,
+        )
+        settle(b, extra=1)
+        drive(b, records=[
+            mk_rec(SLOT_INTERIOR, target=TGT_INTERIOR),
+            mk_rec(
+                SLOT_TERMINAL,
+                target=TGT_TERMINAL,
+                br_type=BranchType.Return,
+                is_return=True,
+            ),
+        ])
+        settle(b)
+        perf = perf_of(b)
+        assert perf["retry_target"] == 0, (
+            "a target the L2 stage cannot answer was counted as a target "
+            f"difference: {perf}"
+        )
+
+
+# ======================================================================
+# 4. THE COMPARE CONSUMES NOTHING — and is dark when the transport is off
+# ======================================================================
+
+
+class TestCompareConsumesNothing:
+    def test_the_emitted_record_still_carries_the_provisional_triple(self):
+        """The stop line of the package: a window whose L2 triple disagrees is
+        emitted with the PROVISIONAL triple, because RETRY is T7b."""
+        b = build()
+        k_int, _k_term = arm_window(b)
+        seed_l2(b, k_int, STRONG_TAKEN)
+        settle(b, extra=0)
+        resp = drive(b)
+        settle(b, extra=2)
+        assert resp.terminal_idx == 1, resp
+        rec = b.finalized_record(0)
+        assert rec is not None and rec.valid
+        assert rec.terminal_idx == resp.terminal_idx
+        assert rec.end_pc == resp.end_pc
+        assert rec.pred_target == resp.pred_target, (
+            "the finalized record was corrected by the L2 answer — that is the "
+            "retry leg, which T7a does not have"
+        )
+        assert perf_of(b)["retry_shape"] == 1
+
+    def test_a_shape_retry_still_emits_and_drops_the_window(self):
+        """Nothing was killed: the census moved, the window finalized, and the
+        transport's own conservation is untouched."""
+        b = build()
+        k_int, _k_term = arm_window(b)
+        seed_l2(b, k_int, STRONG_TAKEN)
+        settle(b, extra=0)
+        drive(b)
+        settle(b)
+        perf = perf_of(b)
+        assert perf["finalize_count"] == 1, perf
+        assert perf["voided_count"] == 0, perf
+        assert perf["provisional_alloc"] == 0, perf
+
+    def test_the_transport_dark_increments_none_of_it(self):
+        """With `L2Enable=false` there is no finalize stage, so no compare.  The
+        keys still exist (the census surface is configuration-independent) and
+        every one of them reads 0."""
+        b = build(cfg_l2_enable=False)
+        # One array only: with the transport dark there IS no `s.l2`, which is
+        # itself part of the claim (the whole finalize stage is absent).
+        install(b.btb, PC_INTERIOR, TGT_INTERIOR)
+        install(b.btb, PC_TERMINAL, TGT_TERMINAL)
+        settle(b, extra=1)
+        seed_l1(b, last2byte_key(PC_INTERIOR, 1), STRONG_NT)
+        seed_l1(b, last2byte_key(PC_TERMINAL, 1), STRONG_TAKEN)
+        drive(b)
+        settle(b)
+        perf = perf_of(b)
+        assert all(perf[k] == 0 for k in REASONS), perf
+        assert perf["predicted_ft"] > 0, (
+            "the dark run predicted nothing, so the zeros above prove nothing"
+        )
+
+
+# ======================================================================
+# 5. TEETH
+# ======================================================================
+
+
+class TestCompareHasTeeth:
+    def test_mutation_blinding_the_l2_probe_blinds_the_compare(self):
+        """Delete the probe's ANSWER and the L2 triple collapses to the
+        member-less one — a shape difference against any provisional terminal,
+        while `cpred_l2_reads` goes to zero besides.  Stated as a mutation so
+        `retry_shape` is known to depend on the L2 stage rather than on the
+        geometry of the seeded window."""
+        b = build()
+        arm_window(b)
+        real = b.l2_window_req_caller
+
+        def neutered(req):
+            resp = real(req)
+            resp.count = 0
+            return resp
+
+        b.l2_window_req_caller = neutered
+        drive(b)
+        settle(b)
+        perf = perf_of(b)
+        assert perf["cpred_l2_reads"] == 0, perf
+        assert perf["retry_shape"] == 1, (
+            "the probe was blinded and the compare still found no difference — "
+            "it is not reading the L2 window answer"
+        )
+        assert perf["retry_target"] == 0, perf
+
+    def test_every_conditional_member_is_read_and_nothing_else_is(self):
+        """The other direction of the tautology trap: with BOTH tables seeded
+        identically the compare reads 0, so a model that silently consulted L1's
+        counters for the L2 triple would pass every disagreement pin above.
+        `cpred_l2_reads` is what separates them — one read per CONDITIONAL member
+        and no read for a forced-taken class (§2.4), so 3 here, not 1 (a
+        terminal-only stage) and not 4 (a class-blind stage)."""
+        b = build()
+        arm_window(b)
+        install(dut_l2(b), PC_EXTRA, TGT_EXTRA, br_type=BranchType.DirectCond)
+        seed_l2(b, last2byte_key(PC_EXTRA, 1), STRONG_NT)
+        settle(b, extra=1)
+        drive(b)
+        settle(b)
+        perf = perf_of(b)
+        assert perf["cpred_l2_reads"] == 3, perf
+        assert perf["retry_total"] == 0, perf
+
+
+def dut_l2(dut):
+    """The DUT's L2 array, spelled once, so each pin makes it obvious which
+    array it is mutating."""
+    return dut.l2

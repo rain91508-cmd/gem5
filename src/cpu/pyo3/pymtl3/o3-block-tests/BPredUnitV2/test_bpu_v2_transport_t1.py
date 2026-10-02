@@ -21,6 +21,8 @@ import dataclasses
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(__file__))
 
 from o3.bpred_unit_v2_cl import NO_CKPT  # noqa: E402
@@ -335,8 +337,18 @@ class TestT1FinalizeAllocatesOnce:
 class TestT1BoundAndOrder:
     """§8's bound and §3.9's in-order, one-window-per-cycle finalize."""
 
-    def test_at_the_bound_a_second_accept_is_refused_side_effect_free(self):
-        """`_cfg_inflight_bound` = predict_latency x maxFTPerCycle (S18)."""
+    def test_at_the_bound_a_second_accept_raises_side_effect_free(self):
+        """`_cfg_inflight_bound` = predict_latency x maxFTPerCycle (S18).
+
+        2A.6 consolidation: this pin used to assert a REFUSAL.  Over-accepting is
+        no longer something that can be politely declined — §1.8's `ready` IS
+        `predict_ft.rdy()`, which says no before the call, so arriving at the
+        callee at the bound is a protocol violation and R15 makes that a raise.
+        Everything this pin checked about SIDE EFFECTS survives, which is the half
+        that mattered: the raise is the first thing the callee does, so the
+        outstanding window is untouched, nothing is allocated, and the census
+        never moved.
+        """
         dut = build(cfg_predict_latency=1)
         assert dut._cfg_inflight_bound == 1
         assert dut.predict_ft.rdy() is True
@@ -346,16 +358,17 @@ class TestT1BoundAndOrder:
             "R20: with the transport armed the buffered request IS the "
             "in-flight record, so the port's own guard reflects the bound"
         )
-        before_alloc = pending_allocs(dut)
-        second = accept(dut, SECOND, one_member())
-        assert second.accepted is False and second.valid is False
-        assert second.hist_full is False, (
-            "the bound refusal is the future `ready`, not a `hist_full` reject"
+        assert dut.predict_ft.rdy() is False, (
+            "and §1.8's per-thread level is the SAME predicate — `rdy()` is its "
+            "any-tid reduction, so the two cannot disagree about a cycle"
         )
+        before_alloc = pending_allocs(dut)
+        with pytest.raises(RuntimeError, match="while `predict_ft.rdy\\(\\)` is False"):
+            accept(dut, SECOND, one_member())
         assert accepted_window(dut)["window_base"] == WBASE, (
             "the outstanding record was NOT overwritten — at this bound the "
-            "ring has exactly one slot, so refusing is the only side-effect-"
-            "free choice (the multi-slot case is pinned by "
+            "ring has exactly one slot, so the violating call left it exactly as "
+            "it found it (the multi-slot case is pinned by "
             "test_bpu_v3a_skid_ring.py)"
         )
         assert pending_allocs(dut) == before_alloc
@@ -364,7 +377,13 @@ class TestT1BoundAndOrder:
         settle(dut)
         perf = dut.get_perf()
         assert (perf["accept_count"], perf["finalize_count"]) == (1, 1), (
-            "the refused accept is neither an accept nor a finalize"
+            "the violating accept is neither an accept nor a finalize"
+        )
+        assert perf["predict_refused_cycles"] == 0, (
+            "armed, NOTHING pulses `predict_refused` any more: §3.9 retired the "
+            "predict reject and the bound became a raise, so that census is a "
+            "one-cycle-configuration signal (pinned in "
+            "test_bpu_v7c_ready_states.py)"
         )
 
     def test_two_windows_travel_in_order_one_emit_per_cycle(self):

@@ -53,9 +53,10 @@ still shows the pass before it.  Helpers below name which one they read;
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(__file__))
 
-from o3.interfaces.bpu_predict_ifc_v2 import BPUProvisionalResp  # noqa: E402
 from pymtl3 import DefaultPassGroup  # noqa: E402
 from test_bpu_v2_transport_t1 import (  # noqa: E402
     SECOND,
@@ -215,20 +216,27 @@ class TestT3aRingHoldsTheBound:
 
 
 class TestT3aBoundRefusal:
-    """Point 2: occupancy refusal on the PENDING-INCLUSIVE view."""
+    """Point 2: the occupancy bound, read on the PENDING-INCLUSIVE view.
 
-    def test_the_bound_plus_one_th_accept_refuses_side_effect_free(self):
+    2A.6 consolidation rewrote the three pins below from "refuses" to "raises".
+    A refusal was a tolerant path: it let a caller that never consulted §1.8's
+    `ready` keep running with the violation buried in a census.  Now the bound has
+    ONE predicate (`_ready_now`) and ONE surface: §1.8's `ready` IS
+    `predict_ft.rdy()` (2A.6 fold, R20 waived), and a call that arrives at
+    the callee past the bound is a protocol violation.  What the pins still
+    measure is unchanged and is the part that protects the model: the raise
+    happens before any lookup, push, RAS/iPred touch or allocation.
+    """
+
+    def test_the_bound_plus_one_th_accept_raises_side_effect_free(self):
         dut = build(bound=2)
         before_alloc = pending_allocs(dut)
         before_writes = pending_writes(dut)
         assert accept(dut, WBASE, one_member()).accepted is True
         assert accept(dut, SECOND, one_member()).accepted is True
-        third = accept(dut, THIRD, one_member())
-        assert isinstance(third, BPUProvisionalResp)
-        assert third.valid is False and third.accepted is False
-        assert third.hist_full is False, (
-            "the bound refusal is the future `ready`, not a §3.1 reject"
-        )
+        assert dut.predict_ft.rdy() is False
+        with pytest.raises(RuntimeError, match="while `predict_ft.rdy\\(\\)` is False"):
+            accept(dut, THIRD, one_member())
         assert pending_allocs(dut) == before_alloc, (
             "no lookup, no push, no allocation: the bound test is the FIRST "
             "thing the callee does"
@@ -237,24 +245,24 @@ class TestT3aBoundRefusal:
         assert all(
             r is None or r["window_base"] != THIRD
             for r in dut._pending_inflight[0]
-        ), "the refused window left no record in the pending buffer"
+        ), "the violating window left no record in the pending buffer"
         assert dut._pending_accept[0] == 2, "two marks, not three"
         assert dut._pending_predict[0] is None, (
-            "a refusal buffers no register effects either"
+            "a violation buffers no register effects either"
         )
         # bound accepts + one emit per cycle: draining both takes `bound`
         # cycles for the head plus one per further window.
         settle(dut, ticks=dut._cfg_inflight_bound + 2)
         perf = dut.get_perf()
         assert (perf["accept_count"], perf["finalize_count"]) == (2, 2), (
-            "the refused accept is neither an accept nor a finalize"
+            "the violating accept is neither an accept nor a finalize"
         )
 
-    def test_the_refusal_reads_the_pending_view_not_the_committed_one(self):
+    def test_the_bound_reads_the_pending_view_not_the_committed_one(self):
         """§3.9/T1 decision 2's precedent, made load-bearing.
 
-        At the moment of the refusal NOTHING is committed: both windows are
-        still in the same-cycle pending buffer, so a refusal that read
+        At the moment of the violation NOTHING is committed: both windows are
+        still in the same-cycle pending buffer, so a bound test that read
         `_state_inflight_occupancy` alone would have accepted a third window and
         over-filled the ring.
         """
@@ -268,28 +276,32 @@ class TestT3aBoundRefusal:
         assert dut._pending_inflight_count[0] == 2
         assert dut.predict_ft.rdy() is False, (
             "R20: the port's own guard sees the same pending-inclusive view "
-            "the callee's refusal does"
+            "`predict_ft.rdy()` is the guard for"
         )
-        assert accept(dut, THIRD, one_member()).accepted is False
+        assert dut.predict_ft.rdy() is False
+        with pytest.raises(RuntimeError, match="over-accept|predict_ft.rdy"):
+            accept(dut, THIRD, one_member())
         # And the ring really cannot be over-filled: promoting this cycle's
         # accepts lands exactly `bound` records, never `bound + 1`.
         dut.sim_tick()
         assert occ(dut) == 2
 
     def test_accept_up_to_the_bound_in_one_cycle_cannot_over_accept(self):
-        """The arithmetic, at every configured depth."""
+        """The arithmetic, at every configured depth: exactly `bound` accepts,
+        then the next call raises rather than being declined."""
         for bound in (1, 2, 3):
             dut = build(bound=bound)
-            accepted = 0
-            for i in range(bound + 2):
-                resp = accept(dut, WBASE + 0x20 * i, one_member())
-                if resp.accepted:
-                    accepted += 1
-            assert accepted == bound, (
-                f"bound {bound}: {accepted} accepts — the ring admitted more "
-                "than its depth, or the refusal refused a window that fit"
+            for i in range(bound):
+                assert accept(dut, WBASE + 0x20 * i, one_member()).accepted
+            assert dut.predict_ft.rdy() is False, (
+                f"bound {bound}: `ready` still asserts with the ring full"
             )
-            assert dut._pending_inflight_count[0] == bound
+            with pytest.raises(RuntimeError):
+                accept(dut, WBASE + 0x20 * bound, one_member())
+            assert dut._pending_inflight_count[0] == bound, (
+                f"bound {bound}: the ring holds {dut._pending_inflight_count[0]} "
+                "— it admitted more than its depth, or the raise let a window in"
+            )
 
 
 class TestT3aVoidEmptiesTheRing:

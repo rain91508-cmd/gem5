@@ -709,6 +709,15 @@ class BPredUnitV2CL(Component):
         s._state_rel_squash = 0
         s._state_predicted_ft = 0
         s._state_multimember_ft = 0
+        # 2A.8a: the conditional-members-per-window HISTOGRAM, bucketed by `k`
+        # (0 = a branch-less window).  ADR-0050 D2's bank count is the only
+        # design number sized on `k`, and until this existed `k >= 2` had never
+        # been observed outside a unit test (task #38: `multimember_ft` has no
+        # workload producer).  Bucket 0..cfg_ft_max_branches, so
+        # `sum(hist[1:])` is exactly `multimember_ft` — same pass, same `count`,
+        # one expression, so the histogram cannot disagree with the census it
+        # is supposed to explain.
+        s._state_ft_k_hist = [0] * (s._cfg_ft_max_branches + 1)
         s._state_k_cnt_nonzero = 0
         s._state_i1_violation = 0
         # §1.5 pulses (plan-set I1 §P3 "sec1.5-pulses").  Both are plain
@@ -752,6 +761,7 @@ class BPredUnitV2CL(Component):
         s._next_rel_squash = 0
         s._next_predicted_ft = 0
         s._next_multimember_ft = 0
+        s._next_ft_k_hist = [0] * (s._cfg_ft_max_branches + 1)
         s._next_k_cnt_nonzero = 0
         s._next_i1_violation = 0
         s._next_mispred_squash = 0
@@ -799,6 +809,8 @@ class BPredUnitV2CL(Component):
         # four-conjunct stall and is asserted against
         # `FORWARD_PROGRESS_STALL_LIMIT` in `_check_forward_progress`.
         s._state_predict_refused = [0] * cfg_num_threads
+        s._state_predict_refused_cycles = 0
+        s._next_predict_refused_cycles = 0
         s._next_predict_refused = [0] * cfg_num_threads
         s._pending_predict_refused = [False] * cfg_num_threads
 
@@ -1021,6 +1033,59 @@ class BPredUnitV2CL(Component):
         s._next_cpred_l1_update_dropped = 0
         s._next_cpred_l2_update_dropped = 0
         s._next_cpred_train_pair_skew = 0
+        # --- 2A.6 T7a: the §3.9 triple compare, censused BY REASON ------------
+        # Plan 2A.7 names `retry_count` **by reason (shape / target)**, and §3.9
+        # explains why the reasons cannot be merged: "the triple subsumes every
+        # trigger" — I-B turns a DIRECTION disagreement into a SHAPE change, so a
+        # single "disagreed" bit would hide which of the two stages' laws moved,
+        # which is exactly the difference T7b needs when it decides what a re-form
+        # has to redo.
+        #   `triple_compared` — finalized windows whose triple was evaluated.
+        #                  The denominator: `retry_total <= triple_compared <=
+        #                  finalize_count`, pinned because a compare that silently
+        #                  stopped running would otherwise look like accuracy.
+        #   `retry_shape`  — the terminal SLOT or `end_pc` differs.  A new L2
+        #                  member below the provisional terminal, an L1 member L2
+        #                  does not carry, and a terminal whose target L2 does not
+        #                  own (return/indirect) all land here.
+        #   `retry_target` — SAME terminal slot, L2-owned target differs: the one
+        #                  non-shape difference §3.9 admits.
+        #   `retry_total`  — `retry_shape + retry_target`, exactly (the two reasons
+        #                  are exhaustive, and the sum is pinned, not assumed).
+        # None of them feeds a control decision: T7a compares and counts; the
+        # RETRY that consumes this census is T7b, and a cycle moving at T7a means
+        # the compare is already wired to control flow.
+        s._state_triple_compared = 0
+        s._state_retry_shape = 0
+        s._state_retry_target = 0
+        s._state_retry_total = 0
+        s._next_triple_compared = 0
+        s._next_retry_shape = 0
+        s._next_retry_target = 0
+        s._next_retry_total = 0
+        # --- 2A.6 T7c: §6.1's named states, and the finalize stall ----------
+        #     (`ready` is not a port: it is `predict_ft.rdy()`.  R20 waived by the
+        #     user 2026-10-01 so the bound has one surface instead of two.)
+        # §6.1 gives the multi-cycle configuration three states the one-cycle
+        # table does not have.  They are DERIVED readings of conditions this block
+        # already computes, never a fourth scheduler:
+        #   Busy           — an accepted window is still in flight.
+        #   FinalizeStall  — pools short OR ftq full: the head window is due and
+        #                    `_do_finalize` returned without allocating, emitting,
+        #                    dropping or moving the census.
+        #   Ready          — neither of the above (the transport is idle).
+        # `Retrying` is absent by design: the retry leg is T7b, and naming a state
+        # no code can reach is how `dec_bpu_btb_miss` happened.
+        # `stall_cycles` (the F-72 forward-progress detector) is a DIFFERENT
+        # number and stays untouched; this one is named `finalize_stall_cycles`
+        # so the two cannot be confused.
+        s._state_finalize_stall_cycles = 0
+        s._next_finalize_stall_cycles = 0
+        # The per-tid, per-cycle face of the same condition, which is what
+        # §6.1's state table is actually read from: `Busy` vs `FinalizeStall` is
+        # a statement about THIS cycle, not a cumulative count.
+        s._state_finalize_stalled = [0] * cfg_num_threads
+        s._next_finalize_stalled = [0] * cfg_num_threads
         # §7.1's cPred accounting is `1R1W per table, read-first, collisions
         # counted not asserted` — the same law §7 states for the counter table
         # (`cpred_table_ports`).  READ-first needs no claim register: the read
@@ -1047,6 +1112,7 @@ class BPredUnitV2CL(Component):
         s._next_finalized = [None] * cfg_num_threads
         s._state_stall_cycles = [0] * cfg_num_threads
         s._next_stall_cycles = [0] * cfg_num_threads
+        s._state_finalize_stalled = [0] * cfg_num_threads
         # The detector needs two facts this block does not own: the ROB is
         # empty and no squash is outstanding.  Same construct-time READ-HANDLE
         # idiom as `attach_sq_pair_ftq` -- the F-72.1 evaluator reads the FTQ's
@@ -1704,6 +1770,44 @@ class BPredUnitV2CL(Component):
             return slot_dir
 
         # cl_check: const_func
+        def _demote_if_targetless(slot, end_pc, target, owned, edge_pc):
+            """step 4b's PREDICTION-RECORD LAW, restated for the L2 triple.
+
+            `{terminal >= 0, target = NO_PRED_TARGET}` is not a prediction on
+            EITHER stage: it says "this FT leaves its window" and names no
+            address.  The accept leg demotes such a terminal to not-taken, and
+            `_end_pc_of` is then evaluated on the demoted value — so a targetless
+            provisional triple is `(-1, window_edge, NO_PRED_TARGET)`.  An L2
+            triple that skips the same rule censuses the DEMOTE as a
+            disagreement, and measurement is what found it: all three
+            `retry_shape` events on `rv64ui-p-jalr` were records whose target
+            reads back 0 (the null pool slot a metadata-only record holds),
+            IDENTICAL in L1 and L2, demoted on one side only.
+
+            `edge_pc` is the caller's `wbase + FT_SIZE`, which the demoted
+            triple's `end_pc` becomes.
+            """
+            if owned and target == NO_PRED_TARGET:
+                return -1, edge_pc, NO_PRED_TARGET, True
+            return slot, end_pc, target, owned
+
+        # cl_check: const_func
+        def _terminal_slot_of(req, terminal_idx):
+            """2A.6 T7a: the provisional terminal's ABSOLUTE WINDOW SLOT.
+
+            §3.9's triple names `terminal_idx`, which is an index into the
+            member LIST — and the two stages read two different arrays, so their
+            lists differ in length and content.  The one identifier both agree on
+            is `rec.offset` (T6's `_slot_dir_of` re-keys onto it for exactly this
+            reason), so the compare is done in slot space and this is where the
+            re-key happens: at accept, where the index still names the list it
+            came from.
+            """
+            if terminal_idx < 0 or terminal_idx >= req.count:
+                return -1
+            return int(req.records[terminal_idx].offset)
+
+        # cl_check: const_func
         def _slot_sizes_of(req, count):
             """§1.1 `slot_size`: 2 bits x 16, field i = 0 (2B) / 1 (4B).
 
@@ -1813,21 +1917,40 @@ class BPredUnitV2CL(Component):
             s._pending_predict_refused[tid] = False
 
             if l2 and _inflight_at_bound(tid):
-                # ---- 2A.4' T1/T3a: the in-flight bound at accept -------------
-                # `_cfg_inflight_bound` is `predict_latency x maxFTPerCycle`
-                # (ADR-0049 §8, S18) and the accept ring is that bound's
-                # accept-side face: up to `bound` windows may sit
-                # accepted-but-not-yet-finalized.  A call that would push the
-                # occupancy past the bound therefore REFUSES, side-effect free —
-                # no lookup, no push, no RAS/iPred touch, no allocation.  This is
-                # §1.8's `ready` deassertion expressed inside the callee; no ready
-                # port was added (that leg, and the finalize stall, are 2A.6).
-                # T3a widened the refusal from "one latch is occupied" to the
-                # OCCUPANCY of the ring, read on the pending-inclusive view, so
-                # accepting up to the bound in one cycle still cannot over-accept.
-                s._pending_predict_refused[tid] = True
-                return _make_provisional_resp(
-                    req, False, False, -1, _end_pc_of(req, -1), NO_PRED_TARGET
+                # 2A.6 consolidation: this site used to be the bound's THIRD live
+                # description — `predict_ft.rdy()` tested it, this callee refused
+                # it, and a separate §1.8 `ready` port reported it.  Three
+                # descriptions of one law is how three drift, and a refusal is a
+                # *tolerant* path: it let a caller that never consulted the level
+                # keep running with the violation hidden in a census.  `ready` IS
+                # `predict_ft.rdy()` now (R20 waived: the guard may state more than
+                # the pending buffer's occupancy — §1.8's row and the port's own
+                # availability are the same question), so a call that arrives here
+                # at the bound is a protocol violation and R15 makes that a raise
+                # rather than a fallback.
+                #
+                # What is NOT changed is the side-effect-free posture: this is the
+                # first thing the callee does, so a violation still costs no lookup,
+                # no push, no RAS/iPred touch and no allocation — the ring is left
+                # exactly as the caller found it, which is what the pins below
+                # re-derived to assert.
+                #
+                # A known cost of the fold, stated rather than hidden: `rdy()` takes
+                # no arguments, so it is the ANY-tid reduction of `_ready_now(tid)`
+                # and closes for every thread when ONE fills its ring.  At
+                # `numThreads == 1` that is the same statement; a second thread
+                # makes it coarser than the per-thread level §1.8's row describes,
+                # and the fold is what R20's waiver buys.
+                raise RuntimeError(
+                    "BPredUnitV2CL §1.8/§8: `predict_ft` called for tid "
+                    f"{tid} while `predict_ft.rdy()` is False — the in-flight "
+                    f"ring is already at its bound "
+                    f"({s._cfg_inflight_bound} = predict_latency x "
+                    "maxFTPerCycle, ADR-0049 §8/S18).  §1.8's `ready` IS this "
+                    "port's guard: the caller holds on `predict_ft.rdy()` "
+                    "instead of issuing and expecting a refusal — §3.9 retired "
+                    "the predict reject in this configuration, so a refusal here "
+                    "has nothing to mean.  Nothing was allocated or pushed."
                 )
 
             if l2:
@@ -1841,7 +1964,7 @@ class BPredUnitV2CL(Component):
 
             if s._next_ANB[tid]:
                 # --- entry (ANB) -----------------------------------------
-                if not _can_cover_entry():
+                if not _can_cover_entry() and not l2:
                     # §1.1: TRUE backpressure, side-effect-free — nothing
                     # allocated, no lookup, no push, no BTB/RAS touch.  BAC
                     # emits no FT, holds bacPC and retries unchanged.
@@ -1855,21 +1978,21 @@ class BPredUnitV2CL(Component):
                     # frontend actually sees (measured on `rv64ua-p-lrsc`:
                     # 18082 of 18855 calls came back refused).
                     #
-                    # 2A.4' T1: unchanged in the one-cycle configuration.  Under
-                    # `cfg_l2_enable` §3.9 retires the `hist_full` reject (the
-                    # finalize stall replaces it, 2A.6) — until that lands the
-                    # transport leg keeps the SAME side-effect-free refusal, so
-                    # no window can be accepted that finalize cannot cover.
+                    # 2A.6 T7c: this leg is now the ONE-CYCLE configuration's
+                    # only reject.  Under `cfg_l2_enable` §3.9 retires it, and
+                    # what replaces it is not a different refusal site — it is
+                    # the ABSENCE of one: the window is accepted, and the
+                    # finalize stall (`if pools_short or ftq_full: STALL`,
+                    # T3b) holds it at the ring head, where it touches no
+                    # committed state at all.  That is §3.9's stated reason the
+                    # anchor-chain hazard this reject was written against
+                    # "cannot arise" in the transport: a hazard that needs an
+                    # emitted FT cannot be reached by a window that emits
+                    # nothing.  `predict_refused` therefore stops meaning
+                    # "pools short" when armed — the forward-progress detector
+                    # reads `finalize_stalled` for that, which is why T7c
+                    # ships the retire and the detector term together.
                     s._pending_predict_refused[tid] = True
-                    if l2:
-                        return _make_provisional_resp(
-                            req,
-                            False,
-                            False,
-                            -1,
-                            _end_pc_of(req, -1),
-                            NO_PRED_TARGET,
-                        )
                     return _make_predict_resp(
                         False,
                         True,
@@ -1993,6 +2116,10 @@ class BPredUnitV2CL(Component):
                             'window_base': req.window_base,
                             'tag_image': h0_image,
                             'terminal_idx': -1,
+                            # 2A.6 T7a: no terminal, so no slot (§3.9's compare
+                            # reads this, not `terminal_idx`, because the L2's
+                            # member list has different indices).
+                            'terminal_slot': -1,
                             'end_pc': req.window_base + FT_SIZE,
                             'pred_target': NO_PRED_TARGET,
                             'count': 0,
@@ -2184,6 +2311,9 @@ class BPredUnitV2CL(Component):
                         'tag_image': h0_image,
                         # ---- the provisional triple (§1.8) + count ----
                         'terminal_idx': terminal_idx,
+                        # 2A.6 T7a: the slot-keyed restatement §3.9's compare
+                        # needs — see `_terminal_slot_of`.
+                        'terminal_slot': _terminal_slot_of(req, terminal_idx),
                         'end_pc': _end_pc_of(req, terminal_idx),
                         'pred_target': pred_target,
                         'count': count,
@@ -2425,28 +2555,63 @@ class BPredUnitV2CL(Component):
             same value in both tables and the bank/slot partition of §10/S21b
             stays structural.
 
-            NOTHING here changes control flow: no terminal is recomputed, no
-            retry, no `front` restore.  The answers are read, censused and
-            dropped on the floor — the compare-driven law is T7's package.
+            2A.6 T7a: this ONE pass also FORMS the L2 triple, because the
+            direction it reads per member is exactly what §3.9's compare consumes
+            and a second loop would read every counter twice (inflating
+            `cpred_l2_reads` and, worse, pretending the L2 stage is two lookups).
+            Returns `(terminal_slot, end_pc, target, target_is_l2s_to_answer)`.
+
+            NOTHING here changes control flow: no terminal is recomputed for the
+            emit, no retry, no `front` restore.  T7a compares and counts; the
+            compare-driven law is T7b's package.
             """
             l2w = w['l2_resp']
-            if l2w is None or l2w.count == 0:
-                return
             wbase = w['window_base']
+            if l2w is None or l2w.count == 0:
+                # L2 missed the window outright.  Its triple is then the
+                # no-terminal one — the same shape §3.1 gives a member-less FT —
+                # and any provisional terminal is a SHAPE disagreement.
+                return -1, wbase + FT_SIZE, NO_PRED_TARGET, True
             tag_image = w['tag_image']
             bmap = w['bmap']
             slot_dir = w['l1_slot_dir']
+            term_slot = -1
+            term_rec = None
             for k in range(s._cfg_ft_max_branches):
                 if k >= l2w.count:
                     continue
                 rec = l2w.records[k]
                 off = int(rec.offset)
-                key = _last2byte_key(
-                    wbase + MIN_INST_SIZE * off, int(rec.inst_size)
-                )
-                counter = s.cpred_l2_counter_at(key, tag_image)
-                s._next_cpred_l2_reads = s._next_cpred_l2_reads + 1
-                l2_taken = 1 if int(counter) >= 2 else 0
+                # A member BEHIND this FT's start PC is not a member of this FT.
+                # BAC's L1 read already filters by `start_pc` (BAC §3.3: an FT
+                # begins at `bacPC`, which is mid-window after any resteer), and
+                # the provisional triple is therefore formed from the window's
+                # FORWARD part only.  Comparing that against a whole-window L2
+                # read is a false disagreement, and MEASUREMENT caught it: the
+                # only two `retry_shape` events on `add`/`bge`/`sw` at bound 2
+                # were both `wbase=0x80000000` with `start_pc=0x80000004` and
+                # `0x80000008`, i.e. the reset vector's slot-0 jump sitting
+                # behind the FT — L1 and L2 held the IDENTICAL record.  Left
+                # unfixed, T7b's RETRY would have thrashed on every mid-window
+                # entry, which is exactly the class of bug §3.9's "retries target
+                # the oldest in-flight window only" is written to make cheap.
+                if wbase + MIN_INST_SIZE * off < w['start_pc']:
+                    continue
+                bt = _slot_type(rec)
+                if _is_always_taken_class(bt):
+                    # §2.4, restated here rather than skipped: a non-cond member
+                    # is not a counter QUESTION, so consulting its counter would
+                    # census a disagreement the accept leg could never have had.
+                    # It also keeps `cpred_l2_reads` a count of the reads this
+                    # stage actually issues.
+                    l2_taken = 1
+                else:
+                    key = _last2byte_key(
+                        wbase + MIN_INST_SIZE * off, int(rec.inst_size)
+                    )
+                    counter = s.cpred_l2_counter_at(key, tag_image)
+                    s._next_cpred_l2_reads = s._next_cpred_l2_reads + 1
+                    l2_taken = 1 if int(counter) >= 2 else 0
                 if (bmap >> off) & 1:
                     l1_taken = (slot_dir >> off) & 1
                     if l1_taken != l2_taken:
@@ -2455,6 +2620,47 @@ class BPredUnitV2CL(Component):
                         )
                 else:
                     s._next_l2_new_members = s._next_l2_new_members + 1
+                if l2_taken and term_slot < 0:
+                    # The records arrive in ascending-slot order from the same
+                    # `BTBv2CL._window_req` code L1's read uses, so the FIRST
+                    # taken member is §3.1 step 3's lowest-taken terminal.
+                    term_slot = off
+                    term_rec = rec
+            if term_rec is None:
+                return -1, wbase + FT_SIZE, NO_PRED_TARGET, True
+            end_pc = wbase + MIN_INST_SIZE * term_slot + _size_bytes(
+                term_rec.inst_size
+            )
+            bt = _slot_type(term_rec)
+            if _is_call_class(bt):
+                # step 4's first arm: a call terminal takes the BTB target (its
+                # RAS push only names a checkpoint, it never moves the target),
+                # so the target IS L2's to answer.
+                return _demote_if_targetless(
+                    term_slot,
+                    end_pc,
+                    _row_target_of(term_rec, wbase),
+                    True,
+                    wbase + FT_SIZE,
+                )
+            if bt == int(BranchType.Return) or (
+                bool(term_rec.is_indirect) and s._cfg_ipred_enabled
+            ):
+                # RAS and iPred are SINGLE-stage (§1.8's array rows name only
+                # BTB-L2 and cPred-L2), so a return/indirect terminal's target is
+                # not information this stage owns.  Inventing it would be the
+                # second lookup §3.9 rules out; the compare therefore claims no
+                # target difference for such a terminal and a terminal that only
+                # L2 has is reported as a SHAPE retry — which is what §3.9's
+                # "the triple subsumes every trigger" bullet means.
+                return term_slot, end_pc, NO_PRED_TARGET, False
+            return _demote_if_targetless(
+                term_slot,
+                end_pc,
+                _row_target_of(term_rec, wbase),
+                True,
+                wbase + FT_SIZE,
+            )
 
         def _do_finalize(tid):
             """2A.4' T1 §3.9: the FINALIZE stage — allocate, emit, drop.
@@ -2497,6 +2703,7 @@ class BPredUnitV2CL(Component):
             lookup, because no row exists at stage 1"), and so does §3.1's
             merged row write, which cannot run before the row does.
             """
+            s._next_finalize_stalled[tid] = 0
             occ = s._next_inflight_occupancy[tid]
             if occ == 0:
                 return
@@ -2539,19 +2746,49 @@ class BPredUnitV2CL(Component):
             #
             # `ready` is transitive, not a second port (§1.8): the stall stops
             # the head from draining, the ring therefore fills, and
-            # `_inflight_at_bound` — which is §1.8's `ready` deassertion
-            # expressed inside the callee — refuses the accept.  No accept can
-            # overtake a stalled finalize.
+            # `_inflight_at_bound` — which IS §1.8's `ready`, carried by
+            # `predict_ft.rdy()` — closes the port.  No accept can overtake a
+            # stalled finalize; one that tried would hit the callee's raise.
             if s._next_ftq_full[tid] or not _can_cover_entry():
+                # 2A.6 T7c §6.1: name the stall.  The head window is DUE (the age
+                # test above passed) and this returned without allocating,
+                # emitting, dropping or moving the finalize census — that IS
+                # `FinalizeStall`, and it is now a number a run can be read
+                # against instead of a paragraph.  `_next_finalize_stalled` is
+                # the same-cycle level the forward-progress detector reads;
+                # `_next_finalize_stall_cycles` is the running census.
+                s._next_finalize_stalled[tid] = 1
+                s._next_finalize_stall_cycles = (
+                    s._next_finalize_stall_cycles + 1
+                )
                 return
             w = s._next_inflight[tid][head]
-            # --- 2A.4' T6 point 3: the per-member direction vetting ---------
+            # --- 2A.4' T6 point 3 + 2A.6 T7a: vetting, and the triple it forms --
             # FIRST thing finalize does with the window, ahead of the entry
             # verdict and the emit: §3.9 puts the L2 comparison at the top of
-            # finalize (it is what decides a RETRY before anything is spent), so
-            # the read that feeds it cannot sit below the allocation without
+            # `finalize(w)` (it is what decides a RETRY before anything is spent),
+            # so the read that feeds it cannot sit below the allocation without
             # pretending the ordering does not matter.  It reads and counts only.
-            _vet_l2_members(tid, w)
+            l2_slot, l2_end, l2_tgt, l2_owned = _vet_l2_members(tid, w)
+            # --- 2A.6 T7a: §3.9's triple compare, compared and counted ONLY ----
+            # Compared in SLOT space (`w['terminal_slot']`), never by list index:
+            # the two stages read two different arrays and their member lists are
+            # therefore differently indexed, so an index compare would census the
+            # array shapes rather than the prediction.  `end_pc` is compared
+            # because §3.9's triple names it, and it is the field that catches a
+            # same-slot record whose `inst_size` the two arrays disagree on.
+            # A RETRY would be: `lookahead ← front`, kill this window and every
+            # younger one, re-form from these L2 results.  T7a stops at the
+            # census — the restore has no `front` register to restore FROM until
+            # T7b, and silently killing a window here would be a control change
+            # wearing a probe's clothes.
+            s._next_triple_compared = s._next_triple_compared + 1
+            if l2_slot != w['terminal_slot'] or l2_end != w['end_pc']:
+                s._next_retry_shape = s._next_retry_shape + 1
+                s._next_retry_total = s._next_retry_total + 1
+            elif l2_owned and l2_tgt != w['pred_target']:
+                s._next_retry_target = s._next_retry_target + 1
+                s._next_retry_total = s._next_retry_total + 1
             # --- 2A.4' T3b RULING 1: §3.1's entry verdict lives HERE ----------
             # ANB and `cur_bb_idx` are read on the shadow this pass loaded from
             # `_state_*` at the top of `up_process` — the view the PREVIOUS
@@ -2804,12 +3041,13 @@ class BPredUnitV2CL(Component):
                 # 2A.4' T1 / R20: with the transport armed the request the
                 # callee buffers is the accept ring (up to
                 # `_cfg_inflight_bound` records per tid, which IS the bound's
-                # accept-side face), so
-                # the guard has to look at it — the second call is refused
-                # through the port's own `rdy()` as well as through the
-                # callee's bound check.  Gated on the configuration, so the
-                # one-cycle answer cannot change.
-                if s._cfg_l2_enable and _inflight_at_bound(tid):
+                # accept-side face), so the guard has to look at it.  2A.6
+                # consolidation, and the R20 waiver: this guard IS §1.8's `ready`
+                # — there is no separate signal — so it asks `_ready_now(tid)`
+                # rather than re-testing the occupancy.  The bound has ONE
+                # predicate; `rdy()` is its ANY-tid reduction of it.  Gated on the
+                # configuration, so the one-cycle answer cannot change.
+                if not _ready_now(tid):
                     return False
             return True
 
@@ -2830,6 +3068,39 @@ class BPredUnitV2CL(Component):
                 if s._pending_squash[tid] is not None:
                     return False
             return True
+
+        # --- 2A.6 T7c: the ONE predicate behind §1.8's `ready`, which IS
+        #     `predict_ft.rdy()` (the port that row describes is this interface's
+        #     own guard — no separate signal), and behind the callee's over-accept
+        #     raise.  Declared here so `_predict_rdy`, which sits above the port
+        #     surface, reduces it instead of restating it. ----------------
+        def _ready_now(tid):
+            """2A.6 T7c / §1.8: the predicate `predict_ft.rdy()` answers with.
+
+            §1.8's row is `ready | BPU -> BAC | 1 | Deasserted at the in-flight
+            bound, and TRANSITIVELY when finalize stalls (§3.9)`.  That signal is
+            `predict_ft`'s own `rdy()`, not a second port: a caller that must not
+            send a request when a flag is low is exactly what a CL guard means,
+            and two surfaces saying the same thing is two surfaces that can drift.
+            §1.8's row is therefore about ARITY, not about a new interface — the
+            spec's port table lists it as a signal because the spec's tables list
+            every edge; in CL the edge is the guard on the request it gates.
+
+            The bound term is the direct one and the stall reaches it transitively
+            through the ring filling, NOT through a second condition: a `ready` that
+            also tested the pools would deassert for windows that need no row and
+            stall a productive fetch.  It is a pure read of the same
+            pending-inclusive view the accept leg uses, so BAC's hold decision and
+            the callee's raise cannot disagree about the cycle they are made in.
+
+            Under `cfg_l2_enable=False` this answers True: the one-cycle
+            configuration has no in-flight bound (§6.1's table is the truth there
+            and `hist_full` is its backpressure), and the transport's dark run
+            must stay bit-for-bit what it was.
+            """
+            if not s._cfg_l2_enable:
+                return True
+            return not _inflight_at_bound(tid)
 
         # --- The frozen §1.1-§1.5 port surface ----------------------------
         # The rdy() guard is the BTB's depth-1 MRU slot, which is what bounds
@@ -3695,9 +3966,23 @@ class BPredUnitV2CL(Component):
                 s._next_stall_cycles[tid] = 0
                 return
             rob, bac = views
+            # 2A.6 T7c: which signal says "the front end is blocked on THIS
+            # block" depends on the configuration, because T7c retired the armed
+            # `hist_full` reject.  One-cycle: pools-short surfaces as a REFUSED
+            # predict.  Armed: pools-short surfaces as a finalize that is DUE and
+            # does not drain (`_next_finalize_stalled`), and an armed
+            # `predict_refused` means only the in-flight bound — which is not a
+            # hang, because the ring drains as soon as finalize emits.  Reading
+            # the wrong term here would make the detector blind in exactly the
+            # configuration that has the new deadlock shape.
+            blocked = (
+                s._next_finalize_stalled[tid] == 1
+                if s._cfg_l2_enable
+                else s._next_predict_refused[tid] == 1
+            )
             stalled = (
                 _live_row_count(tid) >= s._cfg_hist_depth
-                and s._next_predict_refused[tid] == 1
+                and blocked
                 and rob._state_count[tid] == 0
                 and bac._state_pending_squash[tid] is None
                 and s._pending_squash[tid] is None
@@ -3788,6 +4073,17 @@ class BPredUnitV2CL(Component):
             s._next_cpred_l1_update_dropped = s._state_cpred_l1_update_dropped
             s._next_cpred_l2_update_dropped = s._state_cpred_l2_update_dropped
             s._next_cpred_train_pair_skew = s._state_cpred_train_pair_skew
+            # 2A.6 T7a: the same pattern for the triple compare's accumulators.
+            s._next_triple_compared = s._state_triple_compared
+            s._next_retry_shape = s._state_retry_shape
+            s._next_retry_target = s._state_retry_target
+            s._next_retry_total = s._state_retry_total
+            # 2A.6 T7c: §6.1's stall level, re-derived every pass from THIS
+            # pass's `_do_finalize` (the load below only matters for a tid whose
+            # finalize never runs, where it must not carry a stale 1 forward).
+            s._next_finalize_stall_cycles = s._state_finalize_stall_cycles
+            for tid in range(s.cfg_num_threads):
+                s._next_finalize_stalled[tid] = 0
             # §7.1's "one 1R1W port per array" is a statement about THIS cycle, so
             # the fill's claim on L1's write port is opened fresh every pass and
             # lives no further than this block runs.  Clearing it here (not in
@@ -3815,6 +4111,8 @@ class BPredUnitV2CL(Component):
             s._next_rel_squash = s._state_rel_squash
             s._next_predicted_ft = s._state_predicted_ft
             s._next_multimember_ft = s._state_multimember_ft
+            for i in range(len(s._next_ft_k_hist)):
+                s._next_ft_k_hist[i] = s._state_ft_k_hist[i]
             s._next_k_cnt_nonzero = s._state_k_cnt_nonzero
             s._next_i1_violation = s._state_i1_violation
             s._next_mispred_squash = s._state_mispred_squash
@@ -3942,6 +4240,21 @@ class BPredUnitV2CL(Component):
                     s._next_predicted_ft = s._next_predicted_ft + 1
                     if count > 1:
                         s._next_multimember_ft = s._next_multimember_ft + 1
+                    # 2A.8a: the same `count`, histogrammed.  Placed here
+                    # rather than in the callee for the same reason as the
+                    # census above (R19/R_FV05: a CalleeIfcCL may not write
+                    # `_next_*`), and it reads the same variable so
+                    # `sum(hist[1:]) == multimember_ft` holds by expression,
+                    # not by argument.
+                    assert count <= s._cfg_ft_max_branches, (
+                        "BPredUnitV2CL §1.2: a window reported more records "
+                        f"than FT_MAX_BRANCHES (count={count}, "
+                        f"max={s._cfg_ft_max_branches}) — the histogram "
+                        "bucket would overflow, and so would the window."
+                    )
+                    s._next_ft_k_hist[count] = (
+                        s._next_ft_k_hist[count] + 1
+                    )
                     # §0 I1: the PREDICATE is evaluated at the predict itself
                     # (in `predict_ft`, on the settled views that lookup used);
                     # only the accumulator write lives here, because a
@@ -3959,6 +4272,14 @@ class BPredUnitV2CL(Component):
             # refused at all is not a refused predict, so the pulse drops.
             for tid in range(s.cfg_num_threads):
                 if s._pending_predict_refused[tid]:
+                    # 2A.6 T7c: a CUMULATIVE refusal census.  The existing
+                    # `predict_refused` is a per-cycle pulse, so reading it at the
+                    # end of a run says only what the LAST cycle did -- which is
+                    # how "the armed reject never fired" could be claimed either
+                    # way.  Retiring that leg needs a number, not an argument.
+                    s._next_predict_refused_cycles = (
+                        s._next_predict_refused_cycles + 1
+                    )
                     s._next_predict_refused[tid] = 1
                     s._pending_predict_refused[tid] = False
                 else:
@@ -4138,6 +4459,8 @@ class BPredUnitV2CL(Component):
                 s._state_rel_squash = 0
                 s._state_predicted_ft = 0
                 s._state_multimember_ft = 0
+                for i in range(len(s._state_ft_k_hist)):
+                    s._state_ft_k_hist[i] = 0
                 s._state_k_cnt_nonzero = 0
                 s._state_i1_violation = 0
                 s._state_mispred_squash = 0
@@ -4165,10 +4488,16 @@ class BPredUnitV2CL(Component):
                 s._state_last_commit_bb_idx = [None] * cfg_num_threads
                 s._next_last_commit_bb_idx = [None] * cfg_num_threads
                 s._state_predict_refused = [0] * cfg_num_threads
+                s._state_predict_refused_cycles = 0
+                s._next_predict_refused_cycles = 0
                 s._next_predict_refused = [0] * cfg_num_threads
                 s._pending_predict_refused = [False] * cfg_num_threads
                 s._state_stall_cycles = [0] * cfg_num_threads
                 s._next_stall_cycles = [0] * cfg_num_threads
+                s._state_finalize_stalled = [0] * cfg_num_threads
+                s._next_finalize_stalled = [0] * cfg_num_threads
+                s._state_finalize_stall_cycles = 0
+                s._next_finalize_stall_cycles = 0
                 s._next_alloc_total = 0
                 s._next_accept_count = 0
                 s._next_finalize_count = 0
@@ -4182,6 +4511,8 @@ class BPredUnitV2CL(Component):
                 s._next_rel_squash = 0
                 s._next_predicted_ft = 0
                 s._next_multimember_ft = 0
+                for i in range(len(s._next_ft_k_hist)):
+                    s._next_ft_k_hist[i] = 0
                 s._next_k_cnt_nonzero = 0
                 s._next_i1_violation = 0
                 s._next_mispred_squash = 0
@@ -4270,6 +4601,15 @@ class BPredUnitV2CL(Component):
                 s._next_cpred_l2_update_dropped = 0
                 s._next_cpred_train_pair_skew = 0
                 s._next_l2_update_dropped = 0
+                # 2A.6 T7a: R17 mirror of the triple-compare accumulators.
+                s._state_triple_compared = 0
+                s._state_retry_shape = 0
+                s._state_retry_target = 0
+                s._state_retry_total = 0
+                s._next_triple_compared = 0
+                s._next_retry_shape = 0
+                s._next_retry_target = 0
+                s._next_retry_total = 0
                 # cl_check: allow=R_VAR
                 s._cpred_l1_train_claim = False
                 # cl_check: allow=R_VAR
@@ -4390,10 +4730,21 @@ class BPredUnitV2CL(Component):
                 s._state_cpred_train_pair_skew = (
                     s._next_cpred_train_pair_skew
                 )
+                # 2A.6 T7a: the triple compare's censuses.
+                s._state_triple_compared = s._next_triple_compared
+                s._state_retry_shape = s._next_retry_shape
+                s._state_retry_target = s._next_retry_target
+                s._state_retry_total = s._next_retry_total
+                # 2A.6 T7c: the stall census commits with the rest.
+                s._state_finalize_stall_cycles = (
+                    s._next_finalize_stall_cycles
+                )
                 s._state_rel_commit = s._next_rel_commit
                 s._state_rel_squash = s._next_rel_squash
                 s._state_predicted_ft = s._next_predicted_ft
                 s._state_multimember_ft = s._next_multimember_ft
+                for i in range(len(s._state_ft_k_hist)):
+                    s._state_ft_k_hist[i] = s._next_ft_k_hist[i]
                 s._state_k_cnt_nonzero = s._next_k_cnt_nonzero
                 s._state_i1_violation = s._next_i1_violation
                 s._state_mispred_squash = s._next_mispred_squash
@@ -4423,7 +4774,14 @@ class BPredUnitV2CL(Component):
                     s._state_predict_refused[tid] = s._next_predict_refused[
                         tid
                     ]
+                    s._state_predict_refused_cycles = (
+                        s._next_predict_refused_cycles
+                    )
                     s._state_stall_cycles[tid] = s._next_stall_cycles[tid]
+                    # 2A.6 T7c: §6.1's per-cycle stall level.
+                    s._state_finalize_stalled[tid] = s._next_finalize_stalled[
+                        tid
+                    ]
 
         s.up_commit = up_commit
 
@@ -4442,6 +4800,23 @@ class BPredUnitV2CL(Component):
         this reflects the newest allocation.
         """
         return s._next_cur_bb_idx[0]
+
+    def bpu_status(s, tid=0):
+        """§6.1's multi-cycle state name, DERIVED — there is no state register.
+
+        Three readings of conditions this block already computes:
+          `FinalizeStall` — the head window is due and the stall held it;
+          `Busy`          — an accepted window is still in flight;
+          `Ready`         — neither.
+        `Retrying` is deliberately absent: the retry leg is T7b, and naming a
+        state no code can reach is the `dec_bpu_btb_miss` mistake (a field with no
+        producer, an arm with no test, both green).
+        """
+        if s._state_finalize_stalled[tid]:
+            return "FinalizeStall"
+        if s._state_inflight_occupancy[tid]:
+            return "Busy"
+        return "Ready"
 
     def finalized_record(s, tid=0):
         """2A.4' T1: the one-deep finalize skid, as a settled `_state_*` read.
@@ -4794,6 +5169,15 @@ class BPredUnitV2CL(Component):
             "rel_squash": s._state_rel_squash,
             "predicted_ft": s._state_predicted_ft,
             "multimember_ft": s._state_multimember_ft,
+            # 2A.8a: the k histogram, flattened so every row is an int like
+            # every other perf entry.  `sum(ft_k*) == predicted_ft` and
+            # `sum(ft_k2..) == multimember_ft` are the two self-checks; the
+            # ADR-0050 D2 bank count is sized on this distribution and on
+            # nothing else.
+            **{
+                f"ft_k{i}": s._state_ft_k_hist[i]
+                for i in range(len(s._state_ft_k_hist))
+            },
             "k_cnt_nonzero": s._state_k_cnt_nonzero,
             "i1_violation": s._state_i1_violation,
             # §1.5 pulses (plan-set I1 §P3): plain liveness counts, exported
@@ -4817,6 +5201,10 @@ class BPredUnitV2CL(Component):
             # the budget is compared against, and reporting it is how the
             # margin over the passing workloads is measured.
             "predict_refused": sum(s._state_predict_refused),
+            # 2A.6 T7c: the cumulative form of the same fact.  The line above is
+            # a PULSE summed over tids, so it reports what the last cycle did;
+            # this is the number a retire decision is judged on.
+            "predict_refused_cycles": s._state_predict_refused_cycles,
             # 2A.4' T1: the two transport censuses and the should-never-fire
             # arm.  `accept_count` is marked by `predict_ft`, `finalize_count`
             # by `_do_finalize`, `voided_count` by the two sites that apply
@@ -4862,6 +5250,25 @@ class BPredUnitV2CL(Component):
             "cpred_l2_update_dropped": s._state_cpred_l2_update_dropped,
             "cpred_train_pair_skew": s._state_cpred_train_pair_skew,
             "l2_update_dropped": s._state_l2_update_dropped,
+            # 2A.6 T7a: §3.9's triple compare, censused by reason.  The law is
+            # `retry_total == retry_shape + retry_target <= triple_compared <=
+            # finalize_count`; `retry_shape`'s own law (a terminal L2 cannot
+            # answer the target of, and a member-set difference, both land there)
+            # is in `_vet_l2_members`.  T7a counts them and NOTHING consumes them
+            # — the RETRY is T7b.
+            "triple_compared": s._state_triple_compared,
+            "retry_shape": s._state_retry_shape,
+            "retry_target": s._state_retry_target,
+            "retry_total": s._state_retry_total,
+            # 2A.6 T7c: §6.1's named states.  `finalize_stalled` is THIS cycle's
+            # level (a run reads it as "the head window is due and cannot
+            # drain"), `finalize_stall_cycles` the cumulative census, and
+            # `bpu_status` the state name the spec's table uses.
+            "finalize_stalled": max(s._state_finalize_stalled)
+            if s._state_finalize_stalled
+            else 0,
+            "finalize_stall_cycles": s._state_finalize_stall_cycles,
+            "bpu_status": s.bpu_status(0),
             # 2A.4' T3a: the ring's own face of §8.  `in_flight_bound` is the
             # depth the ring was sized from, `in_flight_occupancy` is what is in
             # it right now, and `accept_multift_cycles` is the cycles that broke

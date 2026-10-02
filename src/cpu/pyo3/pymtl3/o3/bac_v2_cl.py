@@ -276,6 +276,12 @@ class BACV2(Component):
         s._next_bacPC = [s._cfg_initial_pc] * s._cfg_num_threads
         s._next_lookaheadPC = [s._cfg_initial_pc] * s._cfg_num_threads
         s._next_windows_in_flight = [0] * s._cfg_num_threads
+        # 2A.6 T7c: the cycles BAC HELD because §1.8's `ready` — which is
+        # `predict_ft.rdy()`, not a separate signal — was low.  Without
+        # a number this is a signal no run can be read against -- the
+        # `dec_bpu_btb_miss` mistake in reverse (a real arm with no evidence).
+        s._state_ready_hold_cycles = 0
+        s._next_ready_hold_cycles = 0
         s._next_consumed_record = [None] * s._cfg_num_threads
         s._next_bacStatus = [BACStatusV2.Idle] * s._cfg_num_threads
         s._next_next_resteer_ack = [False] * s._cfg_num_threads
@@ -1067,6 +1073,33 @@ class BACV2(Component):
                         "consumed without advancing the committed front"
                     )
 
+            # 2A.6 T7c / §1.8: `predict_req` is "valid only while `ready` is
+            # asserted" — and §1.8's `ready` IS `predict_ft.rdy()`, not a separate
+            # signal (R20 waived on the BPU's side for exactly this).  Asking the
+            # port's own guard is the CL idiom for "may I send": one surface, so the
+            # level and the callee's acceptance test cannot drift into disagreeing.
+            # The hold sits BEFORE the window read as well as before the predict,
+            # because `BTBv2CL._window_req` buffers an MRU promotion on a hit and a
+            # "held" cycle that still touches replacement state is not held.
+            # Nothing advances: `lookaheadPC`, `bacPC` and the in-flight count all
+            # keep their values — the same "emit nothing, hold, retry unchanged"
+            # posture §4.5 gives the one-cycle reject.
+            #
+            # The fold costs thread granularity: `rdy()` takes no tid, so it is the
+            # BPU's any-tid reduction and closes for every thread when one fills its
+            # ring.  At `numThreads == 1` that is the same statement as the
+            # per-thread level §1.8's row describes; a second thread makes the
+            # coarser reading real, and that is what R20's waiver buys.
+            if not s.predict_ft.rdy():
+                s._next_ready_hold_cycles += 1
+                # §1.8's `ready` is a level BAC reads before it issues, so a
+                # held cycle issues NOTHING — not even the window read, whose
+                # BTB call carries an MRU promotion.  The lookahead PC and the
+                # committed front both stay put: nothing was accepted, so nothing
+                # advanced.  With the transport dark `ready` answers True, so this
+                # rung is inert by construction.
+                return False
+
             start_pc = s._next_lookaheadPC[tid]
             # align_down(start_pc, FT_SIZE).  FT_SIZE is a power of two, so the
             # mask is exact (and stays synthesizable, unlike / and %).
@@ -1130,9 +1163,12 @@ class BACV2(Component):
                 # same terminal/no-terminal rule the one-cycle path applies
                 # below — no re-derivation from `recs`, because the stage that
                 # answers for the FTQ is finalize, not this one.
-                # `accepted=0` is the bound/ready refusal: the lookahead holds
-                # and generation ends for the tick, exactly as §4.5's reject
-                # holds the committed PC.
+                # 2A.6: `accepted=0` is unreachable on the bound path now — the
+                # port's guard closes one loop earlier, and a call that did reach
+                # the callee at the bound raises instead of being declined.  The
+                # leg stays because §1.8's response still carries the flag, and
+                # a refused lookahead must hold generation exactly as §4.5's
+                # reject holds the committed PC.
                 if not presp.accepted:
                     return False
                 s._next_lookaheadPC[tid] = (
@@ -1458,6 +1494,8 @@ class BACV2(Component):
                 # marked delivered before it exists.
                 s._state_windows_in_flight = [0] * s._cfg_num_threads
                 s._next_windows_in_flight = [0] * s._cfg_num_threads
+                s._state_ready_hold_cycles = 0
+                s._next_ready_hold_cycles = 0
                 s._state_consumed_record = [None] * s._cfg_num_threads
                 s._next_consumed_record = [None] * s._cfg_num_threads
                 s._state_bacStatus = [BACStatusV2.Idle] * s._cfg_num_threads
@@ -1484,6 +1522,7 @@ class BACV2(Component):
                     s._state_windows_in_flight[tid] = (
                         s._next_windows_in_flight[tid]
                     )
+                    s._state_ready_hold_cycles = s._next_ready_hold_cycles
                     s._state_consumed_record[tid] = s._next_consumed_record[
                         tid
                     ]
