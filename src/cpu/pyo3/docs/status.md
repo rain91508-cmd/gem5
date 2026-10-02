@@ -19,7 +19,16 @@ Last updated: 2026-09-26 (**P7 — squash ranges → allocation positions — ME
 
 ## Current Focus
 
-**2026-10-02 — 2A.8b (ADR-0050 D1) LANDED, uncommitted:** per-bank BTB write ports and
+**2026-10-02 — 2A.8c PART 1 (D4 shadow) LANDED, uncommitted:** the per-member saturation
+snapshot is sampled from the batch read that already happens, stored per member per table in the
+BB row, and censused — and on `rv64ua-p-lrsc` it says **1007 of 1029 training writes are
+provably no-ops (97.9%)**, with `sat_skip_wrong == 0` everywhere, which is why the aliasing arm
+is manufactured in a pin rather than awaited. Cycle-neutral in both configurations, bit-identical
+to 2A.8b's numbers. The filter also lost a field: `filter_skip = NOT mispredict AND sat_bit`, no
+predicted-direction storage anywhere, because on a correct prediction the predicted direction IS
+the resolved one.
+
+Previously **2026-10-02 — 2A.8b (ADR-0050 D1) LANDED (`68363b653b`, docs `0b92a42116`):** per-bank BTB write ports and
 per-bank MRU slots, a `fill_req` port carrying one whole window into its own pending array
 (R14a's reason for two arrays), and two deferral censuses. **The bound never binds on any
 locally runnable workload** — defer 0 at 1/2/4/8 banks — so BTB banking buys no measured
@@ -95,6 +104,26 @@ are separate knobs by ruling.
   `_stable_host_repr` that looked like the answer (post-`apply` it carries no address).  The
   flip-order theory was falsified by its own experiment.  Cause unknown; four broken
   instruments found en route, each after it had produced a reported claim.
+- **2A.8c PART 1 LANDED — D4's saturation bit sampled, stored and censused, suppressing
+  nothing, and the prize is bigger than the argument claimed.** `CPredBatchLookupResp` gained
+  `sat_mask`, `CPredTrainReqV2` gained `filter_skip`, the BB row gained `sat_l1_bitmap` /
+  `sat_l2_bitmap` (same writer, same slot key, same lifetime as `ft_bitmap` — what invariant I-A
+  pays for), and both engines sample through ONE predicate (`sat_in_dir`, in the contract module,
+  because two implementations of one spec row must not define "saturated" separately). Measured:
+  `add` 13 skippable of 32 trains, `bge` 7 of 47, `lrsc` **1007 of 1029 — 97.9%**, and armed
+  `lrsc` reports **1007 for L1 against 1008 for L2**, which is R2's independence claim showing up
+  as traffic instead of as a rule. `sat_skip_wrong == 0` on everything runnable here, so the
+  aliasing arm is manufactured in `test_bpu_v8c_sat_shadow.py` (16 pins) rather than awaited —
+  enabling D6 on a census whose negative arm has only ever read zero would be enabling it on an
+  instrument that cannot see the hazard. **Cycle-neutral in both modes, measured bit-identical to
+  the 2A.8b tree** (dark 2453/2726/2482/1731/2392/1666/19290, armed 2457/2730/2486/2396/1670/
+  17420), which is the acceptance a shadow earns by doing nothing.
+  **A simplification the implementation forced:** the filter needs no predicted-direction field
+  anywhere. `filter_skip = NOT mispredict AND sat_bit` — on a correct prediction the predicted
+  direction IS the resolved one — and a target-only mispredict trains anyway, the conservative
+  side for a bit that can only ever omit a write. The row carries the two masks R2 ruled, not
+  four. This amended the FROZEN §1.6.2 contract (both field-set pins updated, with the ADR cited)
+  and §2.1's row table, which is exactly what those pins exist to make loud.
 - **2A.8b (D1) LANDED — rebuilt with the two-array shape, and it says the BTB bound never
   binds.**  The acceptance line was wrong when first written (it demanded cycle-neutrality from
   a package whose point is to impose a write port the model did not have); ruled 2026-10-02: the

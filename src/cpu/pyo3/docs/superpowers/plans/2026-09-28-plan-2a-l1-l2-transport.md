@@ -1415,6 +1415,27 @@ bank the writes and leave that shared and the design buys nothing.
   `_slot_dir_of` does, store `sat_l1_bitmap` / `sat_l2_bitmap` beside `ft_bitmap`, and census
   `sat_skip_correct` vs `sat_skip_wrong`. Suppressing before those numbers exist repeats
   2A.0's S6 mistake, where the decision sat on the wrong side of the port.
+- **PART 1 LANDED 2026-10-02 — and the numbers are worth reading before Part 2 is scoped.**
+  `CPredBatchLookupResp.sat_mask`, `CPredTrainReqV2.filter_skip`, the row's
+  `sat_l1_bitmap` / `sat_l2_bitmap`, both engines sampling through one shared predicate
+  (`sat_in_dir`, in the contract module — two engines must not be able to disagree about what
+  "saturated" means), and two censuses that live on the counter TABLES because only a table
+  can see the cell the bit was sampled against. Measured: `add` 13 skippable of 32 trains,
+  `bge` 7 of 47, `lrsc` **1007 of 1029 (97.9%)**, and armed `lrsc` gives **1007 for L1 against
+  1008 for L2** — R2's independence claim appearing as traffic rather than as a rule.
+  `sat_skip_wrong == 0` everywhere, which is a fact about this corpus and NOT safety evidence,
+  so the aliasing arm is manufactured in `test_bpu_v8c_sat_shadow.py` (16 pins) instead of
+  awaited. Cycle-neutral in both configurations, measured (dark 2453/2726/2482/1731/2392/1666/
+  19290, armed 2457/2730/2486/2396/1670/17420 — bit-identical to the 2A.8b tree), which is the
+  acceptance a shadow has to meet: nothing is suppressed, so nothing may move.
+  **One design simplification fell out of implementing it:** the filter needs no
+  predicted-direction field anywhere. `filter_skip = NOT mispredict AND sat_bit` — on a correct
+  prediction the predicted direction IS the resolved one, so D4's `pred_dir_i == actual_dir_i`
+  conjunct is supplied by the resolve's own mispredict flag, and a target-only mispredict
+  trains anyway, which is the conservative side for a bit that can only ever OMIT a write. The
+  row therefore carries the two masks R2 ruled, not four.
+  **Amends the frozen §1.6.2 contract** (both field-set pins updated with the ADR citation) and
+  §2.1's row table, which is what those pins exist to make loud.
 - **Then banking.** Bank field is the PC's 2-byte slot field with the fold and history
   strictly above it, so an FT's members land in distinct banks by construction — which serves
   the **batch read**, since training is one write per cycle by §3.8. `b ≤ 4` is structural and

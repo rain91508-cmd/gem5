@@ -2915,3 +2915,37 @@ Delta integrity clean (only phase_executor.py + fu_pool_cl.py, byte-identical to
   from real command output. The rule this establishes: a number enters the record only with the
   command that produced it in the same turn, and a grep that matches nothing is reported as
   "matched nothing" rather than filled in.
+
+- 2026-10-02 (2A.8c part 1): **D4's saturation bit landed as a shadow, and the measurement
+  changed what the filter is worth.**
+
+  **What shipped.** `CPredBatchLookupResp.sat_mask` (strict saturation in the member's own
+  predicted direction — `3`/`0`, never `2`/`1`), `CPredTrainReqV2.filter_skip`, the BB row's
+  `sat_l1_bitmap`/`sat_l2_bitmap`, `sat_in_dir()` in the contract module so both engines sample
+  one rule, and two censuses on the counter tables. 16 pins in `test_bpu_v8c_sat_shadow.py`.
+  `cl_checker --fv-strict` identical to HEAD on every file touched; BPredUnitV2 442 passed + 1
+  xfail, BACV2 110, FrontEnd 19.
+
+  **The numbers.** `add` 13 skippable of 32 trains, `bge` 7 of 47, `lrsc` 1007 of 1029 — 97.9%.
+  Armed `lrsc` gives 1007 for L1 and 1008 for L2: R2's "the two tables saturate independently"
+  showing up as one train's worth of traffic rather than as a rule. `sat_skip_wrong == 0`
+  everywhere, so the aliasing arm is manufactured in a pin — a suppression enabled on a census
+  whose negative arm has only ever read zero is enabled on an instrument that cannot see the
+  hazard, and that sentence is the reason the pin exists.
+
+  **What the implementation took back out.** D4's table says `skip iff pred_dir_i == actual_dir_i
+  AND sat_i`. It reduces: on a correct prediction the predicted direction IS the resolved one, so
+  the resolve's own `mispredict` flag supplies that conjunct and no `pred_dir` field is needed in
+  the row or on the port. A target-only mispredict therefore trains — conservative, and the right
+  side for a bit whose only power is to OMIT a write. The row carries the two masks R2 ruled, not
+  four; had I written the direction fields first, the row would have grown two 16-bit fields that
+  restate a flag already on the wire.
+
+  **Cycle-neutral, and that is the acceptance criterion a shadow has.** Both configurations are
+  bit-identical to the 2A.8b tree (dark add 2453 / bge 2726 / bne 2482 / lw 1731 / sw 2392 / rvc 1666 / lrsc 19290; armed
+  2457/2730/2486/2396/1670/17420). A shadow that moved cycles would be suppressing something.
+
+  **Amended the frozen §1.6.2 contract** and §2.1's row table, then updated the two field-set
+  pins with the ADR cited — which is the ordering that makes those pins useful: the spec row
+  changes first, the contract test follows it, and the diff shows the decision rather than a
+  silent widening.

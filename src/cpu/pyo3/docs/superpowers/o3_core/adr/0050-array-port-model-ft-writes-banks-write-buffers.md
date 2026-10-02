@@ -323,6 +323,34 @@ the write, not a source of it:
 | filter | at resolve, skip the train **iff** `pred_dir_i == actual_dir_i` **and** `sat_i` is set |
 | exemption | **a mispredict always trains**, unconditionally, whatever the bit says |
 
+**Measured in shadow (2026-10-02), and the size of the prize is not what the argument
+assumed.** The bit is sampled, stored per member per table, and censused without
+suppressing anything (`sat_skip_correct` / `sat_skip_wrong`, on the counter tables where
+only a table can see the cell the bit was sampled against). Locally runnable traffic:
+
+| workload | trains | would skip correctly | wrongly |
+|---|---|---|---|
+| `rv64ui-p-add` | 32 | 13 (41%) | 0 |
+| `rv64ui-p-bge` | 47 | 7 (15%) | 0 |
+| `rv64ua-p-lrsc` (dark) | 1029 | **1007 (97.9%)** | 0 |
+| `rv64ua-p-lrsc` (armed) | 1029 L1 / 1029 L2 | 1007 L1 / 1008 L2 | 0 |
+
+Three things worth keeping. The stable loop really is ~98% no-op writes, which is the
+strict-saturation reading working as R4 predicted and not a marginal saving. The two
+tables' counts **differ by one** on the armed run, which is R2's independence claim
+appearing as traffic rather than as a rule. And `sat_skip_wrong == 0` everywhere is a
+fact about this corpus, not evidence of safety — the aliasing arm is manufactured in
+`test_bpu_v8c_sat_shadow.py` instead, because enabling D6 on a census whose negative arm
+has only ever read zero would be enabling it on an instrument that cannot see the hazard.
+
+**One consequence for D4's own wording, found by implementing it.** The filter's
+predicate reduces: `filter_skip = NOT mispredict AND sat_bit`. On a correct prediction
+the predicted direction IS the resolved one, so `pred_dir` carries no information the
+mispredict flag does not already supply — and a target-only mispredict (direction right,
+target wrong) trains anyway, which is the conservative side and the right one for a bit
+that can only ever OMIT a write. This is why no direction field exists in the row or on
+`train_req`; the row carries exactly the two saturation masks R2 ruled, not four.
+
 **The first row is R4, and it was contested** (§5): the review's first answer was
 `MSB-will-not-change`, which is provably the same predicate as "the prediction was
 correct" and therefore collapses the filter into train-on-mispredict-only. Ruled: **strict
