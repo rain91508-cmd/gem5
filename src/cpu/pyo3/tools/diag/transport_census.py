@@ -142,11 +142,51 @@ def main():
         help="starve L1's BTB to N ways (L2 keeps its own `cfg_l2_ways`, so "
         "this is a one-sided capacity pressure, not a ratio change)",
     )
+    ap.add_argument(
+        "--btb-banks",
+        type=int,
+        default=None,
+        help="BTB-L1 bank count (ADR-0050 D1). A bank owns whole SETS, so this "
+        "is the number that says how many merged window writes L1 can place per "
+        "cycle; `btb._state_port_defer_cycles` is what it buys back. Default is "
+        "1 -- the whole array in one bank -- so a run that does not pass this "
+        "flag is measuring the bound, not the absence of one.",
+    )
+    ap.add_argument(
+        "--btb-l2-banks",
+        type=int,
+        default=None,
+        help="BTB-L2 bank count. Independent of L1's by R2: the two arrays cut "
+        "different things, and a sweep that moves them together cannot tell "
+        "which array's port a cycle difference came from.",
+    )
     args = ap.parse_args()
 
     if args.seed:
         os.environ["PYMTL3_SCHED_PERM_SEED"] = str(args.seed)
     random.seed(42)
+
+    if args.btb_banks is not None or args.btb_l2_banks is not None:
+        from o3.bpred_unit_v2_cl import BPredUnitV2CL
+
+        if args.btb_banks is not None:
+            _set_ctor_default(
+                BPredUnitV2CL.construct, "cfg_btb_l1_num_banks", args.btb_banks
+            )
+        if args.btb_l2_banks is not None:
+            _set_ctor_default(
+                BPredUnitV2CL.construct,
+                "cfg_btb_l2_num_banks",
+                args.btb_l2_banks,
+            )
+        # ADR-0050 D1: a bank owns WHOLE SETS, so N banks is only meaningful when
+        # the array has N sets to give them. The array asserts that itself; naming
+        # it here is what makes a sweep row that died on the assert readable as a
+        # geometry problem rather than a crash.
+        print(
+            f"[census] BTB banks: L1={args.btb_banks or 'default'} "
+            f"L2={args.btb_l2_banks or 'default'}"
+        )
 
     if args.l1_sets is not None or args.l1_ways is not None:
         from o3.bpred_unit_v2_cl import BPredUnitV2CL
@@ -293,6 +333,19 @@ def main():
             f"{bpu.l2._cfg_ways} ways"
         )
     print(f"halted             = {dut.halted} cyc={cyc} exit={dut.exit_code}")
+    # ADR-0050 D1: the per-bank write-port censuses live on the ARRAYS, because
+    # the bound is the array's law and a mirror on the BPU would be a second
+    # place for it to be wrong.  A deferred group is neither a drop nor a queue
+    # refusal -- it is the port being busy -- and it is the only number that says
+    # whether `num_banks` is buying throughput or costing cycles.
+    for label, arr in (("btb", bpu.btb), ("btb.l2", getattr(bpu, "l2", None))):
+        if arr is None:
+            continue
+        print(
+            f"  {label}.cfg_num_banks = {arr._cfg_num_banks}  "
+            f"install_port_defer_cycles = {arr._state_port_defer_cycles}  "
+            f"fill_port_defer_cycles = {arr._state_fill_port_defer_cycles}"
+        )
     missing = []
     for name in _BPU_FIELDS:
         for prefix in ("_state_", "_next_"):

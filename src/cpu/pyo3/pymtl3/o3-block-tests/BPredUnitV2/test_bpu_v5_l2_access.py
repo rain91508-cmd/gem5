@@ -220,11 +220,17 @@ class TestL2ProbeAtAccept:
         # `_state_lru` diff would not prove it, because the install that seeded
         # the window already promoted that way to MRU and re-promoting MRU is a
         # no-op.
-        assert b.l2._pending_mru is True, (
+        # 2A.8b / ADR-0050 D1's fourth finding: the slot belongs to the BANK, not
+        # to the array.  Read as an array-wide scalar it serialized every read
+        # behind one buffered promotion no matter how many banks existed, which
+        # is the no-op this index removes.  At the default one bank the pin names
+        # bank 0 by the same mask the model uses, not by a literal 0.
+        bank = b.l2._win_index(WBASE) & b.l2._cfg_bank_mask
+        assert b.l2._pending_mru[bank] is True, (
             "the L2 read of a hit window buffered no MRU promotion: the probe is "
             "not reaching the array's read port"
         )
-        assert b.l2._pending_mru_way == way
+        assert b.l2._pending_mru_way[bank] == way
 
 
 class TestAllocateAlwaysInL2:
@@ -324,25 +330,28 @@ class TestFillAtFinalize:
         assert b._state_l1_subset_violation == 0
         b.assert_should_never_fire()
 
-    def test_a_fill_bigger_than_the_port_buffer_fails_loudly_never_silently(self):
-        """"A fill is never droppable" is a LAW, so the case where the port cannot
-        hold it is a FAILURE that names itself — not a partial write.
+    def test_a_window_sized_fill_needs_no_more_than_its_own_buffer_entry(self):
+        """"A fill is never droppable" is a LAW, and 2A.8b made it a SIZING rule.
 
-        §1.6.1 sizes the install buffer at 8 pending per cycle, and a window can
-        carry 16 records, so a fill of 9+ members does not fit one pass.  What
-        this pins is the shape of the failure (a raise, before anything lands
-        half-written); WHAT SHOULD HAPPEN instead — a fill that resumes across
-        cycles, a deeper buffer, or a cap on fill width — is not in §3.9 and not
-        in §7.1, and is reported as a plan gap rather than invented here.
+        The hazard this file used to pin was real: the fill leg went out as up to
+        16 `btb_update_req`s into a buffer §1.6.1 sizes at 8 pending, so a 9-member
+        window could not be placed in one pass and the only honest response was a
+        raise that named itself.  ADR-0050 R3 closes it at the port rather than at
+        the assert: `btb_fill_buf_depth` counts entries in WHOLE WINDOWS, so the
+        largest fill there is — `cfg_slots` records — is exactly one entry, and no
+        window can outgrow it.
 
-        Four ELFs at `--l2 2` never reach it (measured: no raise, fills 9-16),
-        so this is a latent hazard made visible, not a live one.
+        What this pins is therefore the opposite of the old shape: the same
+        9-member fill lands in ONE pass with no raise and one `fill_count`, because
+        the buffer it goes into was sized for it.  The install buffer's 8-entry
+        depth is untouched (it is a different class of traffic, and §3.9 lets an
+        install wait where a fill may not).
         """
         b = build()
         fbase = WBASE + 3 * L1_SET_STRIDE
         # The install buffer is 8 deep (§1.6.1), so a 9-member seed needs one
-        # drain cycle between the batches — the same limit that makes the fill
-        # below unmeetable in one pass is what limits the seeding here.
+        # drain cycle between the batches — the same seeding limit as before, and
+        # the reason the fill below is the interesting part, not the setup.
         for i in range(9):
             if i == 8:
                 b.sim_tick()
@@ -356,8 +365,26 @@ class TestFillAtFinalize:
         assert b.btb.committed_window(fbase).count == 0
         predict(b, fbase, [])
         b.sim_tick()
-        with pytest.raises(AssertionError, match="NEVER droppable"):
-            b.sim_tick()
+        b.sim_tick()
+        # `settle`, not a fixed tick count: the fill is BUFFERED by the finalize
+        # pass and drained by the array's own pass, and 2A.8b gave the fill its
+        # own pending array, so the depth that makes it visible is the array's,
+        # not the install queue's.
+        settle(b)
+        assert b._state_fill_count == 1, (
+            "the 9-member window was not treated as one fill"
+        )
+        assert b.btb.committed_window(fbase).count == 9, (
+            "a fill wider than the OLD install buffer did not land in one pass: "
+            "R3 sizes the fill buffer by whole windows precisely so that this "
+            "cannot happen"
+        )
+        assert b.btb._state_fill_port_defer_cycles == 0, (
+            "one fill in a depth-1 window buffer cannot meet port pressure; a "
+            "non-zero count here means the fill deferred something else"
+        )
+        b.assert_l1_subset_of_l2([fbase])
+        b.assert_should_never_fire()
 
     def test_the_fill_is_not_gated_on_an_l1_hit_of_a_different_window(self):
         """`L2_hit and L1_miss` is a statement about THIS window.  Filling must

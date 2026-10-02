@@ -187,6 +187,12 @@ class BPredUnitV2CL(Component):
         cfg_btb_num_sets=16,
         cfg_btb_ways=4,
         cfg_btb_tag_bits=16,
+        # ADR-0050 D1/D2 (R2): the BTB bank counts are their own knobs and are NOT
+        # derived from cPred's or from each other.  A BTB bank owns whole SETS
+        # (target pool, LRU row, MRU slot), so the default of 1 is the whole array
+        # in one bank — the pre-banking behavior — and the sweep raises it.
+        cfg_btb_l1_num_banks=1,
+        cfg_btb_l2_num_banks=1,
         cfg_ft_size=FT_SIZE,
         cfg_l2_enable=False,
         cfg_predict_latency=2,
@@ -236,6 +242,10 @@ class BPredUnitV2CL(Component):
         s._cfg_ft_size = cfg_ft_size
         s._cfg_slot_count = cfg_ft_size // MIN_INST_SIZE
         s._cfg_ft_max_branches = FT_MAX_BRANCHES
+        # The histogram's bucket count, as a constant a `range()` may use: R_FV02
+        # will not accept `len(arr)` as a bound, and a shadow array whose length and
+        # loop bound are spelled twice is a length that can drift.
+        s._cfg_ft_k_buckets = s._cfg_ft_max_branches + 1
         s._cfg_ghr_mask = (1 << cfg_ghr_width) - 1
         s._cfg_k_cnt_mask = (1 << K_CNT_WIDTH) - 1
         s._cfg_requires_btb_hit = True  # §7: unchanged
@@ -558,6 +568,7 @@ class BPredUnitV2CL(Component):
             cfg_tag_bits=cfg_btb_tag_bits,
             cfg_ft_size=cfg_ft_size,
             cfg_num_threads=cfg_num_threads,
+            cfg_num_banks=cfg_btb_l1_num_banks,
         )
         # L2 (ADR-0049 §2): the SAME window structure with more capacity —
         # 16 x L1 sets, 8 ways.  Constructed ONLY when enabled, so the default
@@ -575,6 +586,7 @@ class BPredUnitV2CL(Component):
                 cfg_tag_bits=cfg_btb_tag_bits,
                 cfg_ft_size=cfg_ft_size,
                 cfg_num_threads=cfg_num_threads,
+                cfg_num_banks=cfg_btb_l2_num_banks,
             )
             # 2A.4' T5 point 1/3: the L2 array's two caller legs, mirroring L1's
             # `btb_window_req_caller` / `btb_update_req` exactly.  They exist only
@@ -717,7 +729,7 @@ class BPredUnitV2CL(Component):
         # `sum(hist[1:])` is exactly `multimember_ft` — same pass, same `count`,
         # one expression, so the histogram cannot disagree with the census it
         # is supposed to explain.
-        s._state_ft_k_hist = [0] * (s._cfg_ft_max_branches + 1)
+        s._state_ft_k_hist = [0] * s._cfg_ft_k_buckets
         s._state_k_cnt_nonzero = 0
         s._state_i1_violation = 0
         # §1.5 pulses (plan-set I1 §P3 "sec1.5-pulses").  Both are plain
@@ -761,7 +773,7 @@ class BPredUnitV2CL(Component):
         s._next_rel_squash = 0
         s._next_predicted_ft = 0
         s._next_multimember_ft = 0
-        s._next_ft_k_hist = [0] * (s._cfg_ft_max_branches + 1)
+        s._next_ft_k_hist = [0] * s._cfg_ft_k_buckets
         s._next_k_cnt_nonzero = 0
         s._next_i1_violation = 0
         s._next_mispred_squash = 0
@@ -1211,6 +1223,13 @@ class BPredUnitV2CL(Component):
         s.btb_window_req_caller //= s.btb.window_req
         s.btb_update_req = CallerIfcCL(Type=None)
         s.btb_update_req //= s.btb.update_req
+        # ADR-0050 D1/R3: the fill leg.  L1's array owns a window-shaped pending
+        # buffer with its own writer, so a fill is ONE call carrying ONE window
+        # rather than up to 16 record calls racing an install queue for room.
+        # L2 has no fill caller: §3.9 makes L2 the authority, and a port with no
+        # caller is a surface that can silently mislead (R29).
+        s.btb_fill_req = CallerIfcCL(Type=None)
+        s.btb_fill_req //= s.btb.fill_req
         s.btb_flush_req = CallerIfcCL(Type=None)
         s.btb_flush_req //= s.btb.flush_req
 
@@ -2453,7 +2472,7 @@ class BPredUnitV2CL(Component):
                 inst_size=rec.inst_size,
             )
 
-        def _fill_l1_from_l2(tid, w):
+        def _fill_l1_from_l2(w):
             """2A.4' T5 point 4: §3.9's `if L2_hit and L1_miss: L1 ← L2 fill`.
 
             Fires at FINALIZE, on the window's OWN carried L2 answer (point 2),
@@ -2480,24 +2499,22 @@ class BPredUnitV2CL(Component):
             # update leg reads it later in this same `up_process`.
             s._l1_fill_claim = wbase
             s._next_fill_count = s._next_fill_count + 1
-            placed = 0
-            for k in range(s._cfg_ft_max_branches):
-                if k < resp.count:
-                    if not s.btb_update_req.rdy():
-                        break
-                    s.btb_update_req(
-                        _make_fill_req(tid, wbase, resp.records[k])
-                    )
-                    placed = placed + 1
-            assert placed == resp.count, (
-                "BPredUnitV2CL §3.9/T5: an L1 ← L2 fill could place only "
-                f"{placed} of {resp.count} records of window "
+            # ADR-0050 D1: ONE call, ONE window, into a buffer that exists only to
+            # hold it.  The leg used to issue up to `count` `btb_update_req`s and
+            # assert they all fit, which conflated the fill with the install queue
+            # it must never share: §1.6.1 sizes that queue at 8 pending records for
+            # a class §3.9 says may be dropped, so a window larger than the free
+            # space made a never-droppable write depend on droppable traffic.  The
+            # refusal is now the fill buffer's own `rdy()` to answer, and it is
+            # still a failure rather than backpressure.
+            assert s.btb_fill_req.rdy(), (
+                "BPredUnitV2CL §3.9/T5: L1's fill buffer refused window "
                 f"0x{wbase:x} — a fill is NEVER droppable (a record L1 lacks is "
                 "invisible to L1 forever), so a port too busy to take it is a "
-                "bug, not a backpressure case. §1.6.1 sizes the install buffer "
-                "at 8 pending; a window of more slot-consuming records than "
-                "that in ONE merged write is an unwritten port decision."
+                "bug, not a backpressure case. ADR-0050 R3 sizes the buffer at "
+                "`btb_fill_buf_depth` whole windows."
             )
+            s.btb_fill_req(resp)
 
         def _l1_subset_violations(wbase):
             """2A.4' T5 point 6: `L1 ⊆ L2` for ONE window, as a number.
@@ -2903,11 +2920,14 @@ class BPredUnitV2CL(Component):
             # (§3.9 keeps it as the LAST line of finalize for that reason).
             l2w = w['l2_resp']
             if l2w is not None and l2w.count > 0 and w['count'] == 0:
-                # No `rdy()` guard on this call, on purpose: a fill is the one
-                # write in this model that may NOT be silently declined, so the
-                # port's capacity is checked INSIDE the fill and a refusal there
-                # is a failure that names itself.
-                _fill_l1_from_l2(tid, w)
+                # ADR-0050 D1: the fill no longer threads `tid` — L1's fill buffer
+                # is a copy of L2's window content and the array never reads a
+                # pending record's thread, so the only thing the argument could
+                # carry was a provenance nothing consumed.  The capacity check is
+                # still INSIDE the fill rather than a `rdy()` guard here: a fill is
+                # the one write in this model that may NOT be silently declined,
+                # and a refusal must name itself as a failure.
+                _fill_l1_from_l2(w)
 
         def _buffer_update(req):
             """§1.3: buffer one commit event for this pass.
@@ -4111,7 +4131,7 @@ class BPredUnitV2CL(Component):
             s._next_rel_squash = s._state_rel_squash
             s._next_predicted_ft = s._state_predicted_ft
             s._next_multimember_ft = s._state_multimember_ft
-            for i in range(len(s._next_ft_k_hist)):
+            for i in range(s._cfg_ft_k_buckets):
                 s._next_ft_k_hist[i] = s._state_ft_k_hist[i]
             s._next_k_cnt_nonzero = s._state_k_cnt_nonzero
             s._next_i1_violation = s._state_i1_violation
@@ -4459,7 +4479,7 @@ class BPredUnitV2CL(Component):
                 s._state_rel_squash = 0
                 s._state_predicted_ft = 0
                 s._state_multimember_ft = 0
-                for i in range(len(s._state_ft_k_hist)):
+                for i in range(s._cfg_ft_k_buckets):
                     s._state_ft_k_hist[i] = 0
                 s._state_k_cnt_nonzero = 0
                 s._state_i1_violation = 0
@@ -4511,7 +4531,7 @@ class BPredUnitV2CL(Component):
                 s._next_rel_squash = 0
                 s._next_predicted_ft = 0
                 s._next_multimember_ft = 0
-                for i in range(len(s._next_ft_k_hist)):
+                for i in range(s._cfg_ft_k_buckets):
                     s._next_ft_k_hist[i] = 0
                 s._next_k_cnt_nonzero = 0
                 s._next_i1_violation = 0
@@ -4743,7 +4763,7 @@ class BPredUnitV2CL(Component):
                 s._state_rel_squash = s._next_rel_squash
                 s._state_predicted_ft = s._next_predicted_ft
                 s._state_multimember_ft = s._next_multimember_ft
-                for i in range(len(s._state_ft_k_hist)):
+                for i in range(s._cfg_ft_k_buckets):
                     s._state_ft_k_hist[i] = s._next_ft_k_hist[i]
                 s._state_k_cnt_nonzero = s._next_k_cnt_nonzero
                 s._state_i1_violation = s._next_i1_violation
@@ -5176,7 +5196,7 @@ class BPredUnitV2CL(Component):
             # nothing else.
             **{
                 f"ft_k{i}": s._state_ft_k_hist[i]
-                for i in range(len(s._state_ft_k_hist))
+                for i in range(s._cfg_ft_k_buckets)
             },
             "k_cnt_nonzero": s._state_k_cnt_nonzero,
             "i1_violation": s._state_i1_violation,

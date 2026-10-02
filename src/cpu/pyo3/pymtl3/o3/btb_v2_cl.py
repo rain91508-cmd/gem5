@@ -164,12 +164,25 @@ class BTBv2CL(Component):
         cfg_tag_bits=16,
         cfg_ft_size=32,
         cfg_num_threads=1,
+        cfg_num_banks=1,
     ):
         s._cfg_num_sets = cfg_num_sets
         s._cfg_ways = cfg_ways
         s._cfg_tag_bits = cfg_tag_bits
         s._cfg_ft_size = cfg_ft_size
         s._cfg_num_threads = cfg_num_threads
+        # ADR-0050 D1: the bank boundary is the SET INDEX, so a bank owns whole
+        # sets.  It cannot be finer: the target pool, the per-set LRU row and the
+        # slot claims are all set-local, and a sub-set bank would put two banks
+        # inside one pool and re-couple exactly what banking exists to separate.
+        assert (
+            cfg_num_banks > 0 and (cfg_num_banks & (cfg_num_banks - 1)) == 0
+        ), f"BTBv2CL: cfg_num_banks={cfg_num_banks} must be a power of 2"
+        assert cfg_num_banks <= cfg_num_sets, (
+            f"BTBv2CL: cfg_num_banks={cfg_num_banks} exceeds cfg_num_sets="
+            f"{cfg_num_sets}; every bank must own at least one whole set"
+        )
+        s._cfg_num_banks = cfg_num_banks
 
         # Install buffer depth (spec §1.6.1: `btb_update_req` is <= 8/cycle
         # pending), also the pending-order loop bound for admission.
@@ -189,6 +202,23 @@ class BTBv2CL(Component):
             f"BTBv2CL: slots per window = cfg_ft_size/minInstSize = "
             f"{s._cfg_slots} must be a power of 2"
         )
+
+        # ADR-0050 D5 / §3.9: a FILL is never droppable (a record L1 lacks is
+        # invisible to L1 forever) while a dropped *update* is recovered by the
+        # next mismatch.  Those cannot share one pool sized for the weaker class,
+        # and they cannot share one pending VARIABLE either -- R14a allows a
+        # pending array exactly one writer method, which is why this is a second
+        # array with its own port rather than a slice of the first.
+        #
+        # R3 counts this buffer's entries as WHOLE WINDOWS (a fill is one merged
+        # write, so a partial reservation has no meaning), while the array itself
+        # is record-flat: one window claims `_cfg_slots` consecutive entries, the
+        # largest fill there is.  Depth 1 therefore means "exactly one fill may be
+        # in flight", and `_fills_free()` has to test the whole reservation rather
+        # than a single slot, or a second fill could interleave into the first
+        # window's group and inherit a placement the port cannot honor.
+        s._cfg_fill_buf_depth = 1
+        s._cfg_fill_pending = s._cfg_fill_buf_depth * s._cfg_slots
 
         # num_sets MUST be a power of 2 (spec §3.6 indexing uses % / log2).
         assert (
@@ -214,6 +244,7 @@ class BTBv2CL(Component):
         # Pool depth in slots, including the null slot at index 0.
         s._cfg_pool = s._cfg_slots + 1
         s._cfg_tag_mask = (1 << cfg_tag_bits) - 1
+        s._cfg_bank_mask = cfg_num_banks - 1
 
         # ------------------------------------------------------------------
         # Constant factories and pure helpers (construct-local, so they are
@@ -313,13 +344,31 @@ class BTBv2CL(Component):
         # Layer 1 — pending_* (written only by the CalleeIfcCL methods below).
         # ------------------------------------------------------------------
         s._pending_read = None  # BTBWindowReq — this cycle's window read
-        s._pending_mru = False  # bool — exactly one buffered MRU update
-        s._pending_mru_set = 0
-        s._pending_mru_way = 0
+        # ADR-0050 D1, and the finding that makes this step more than a rename:
+        # this was ONE array-wide triple gating `window_req.rdy()`, so reads were
+        # serialized across the whole array no matter how many banks existed --
+        # bank the writes and leave this shared and the design buys no read
+        # throughput at all.  The slot belongs to the bank.
+        s._pending_mru = [False] * cfg_num_banks
+        s._pending_mru_set = [0] * cfg_num_banks
+        s._pending_mru_way = [0] * cfg_num_banks
         s._pending_flush = False
         s._pending_installs = [_make_install()] * s._cfg_update_pending
         for i in range(s._cfg_update_pending):
             s._pending_installs[i] = _make_install()
+        # Its own array, its own writer (R14a), sized to a whole window so the
+        # never-droppable fill can never be refused by install traffic.
+        s._pending_fills = [_make_install()] * s._cfg_fill_pending
+        for i in range(s._cfg_fill_pending):
+            s._pending_fills[i] = _make_install()
+        # Port censuses.  A deferral is neither a drop nor a queue refusal: it is
+        # the port being busy, which is the third thing §3.9/D5 insists on naming
+        # separately.  Split by class because a fill waiting is a different fact
+        # from an install queueing behind a sibling.
+        s._state_port_defer_cycles = 0
+        s._next_port_defer_cycles = 0
+        s._state_fill_port_defer_cycles = 0
+        s._next_fill_port_defer_cycles = 0
 
         # ------------------------------------------------------------------
         # Layer 1 — the callee ports.
@@ -377,9 +426,10 @@ class BTBv2CL(Component):
             way = s._find_way_state(s._state_ways, set_idx, tag)
             if way < 0:
                 return _make_window_resp(wbase, [], 0)
-            s._pending_mru = True
-            s._pending_mru_set = set_idx
-            s._pending_mru_way = way
+            bank = set_idx & s._cfg_bank_mask
+            s._pending_mru[bank] = True
+            s._pending_mru_set[bank] = set_idx
+            s._pending_mru_way[bank] = way
             count = s._read_way_count(s._state_records, set_idx, way)
             offs = s._read_offsets_of_num(
                 s._state_records, set_idx, way, count
@@ -415,22 +465,93 @@ class BTBv2CL(Component):
                     s._pending_installs[i].inst_size = req.inst_size
                     break
 
+        def _buffer_fill(resp):
+            """Buffer ONE whole window read out of L2, as its own pending group.
+
+            ADR-0050 D1/R3: `btb_fill_buf_depth` counts entries in units of a
+            whole window, because the fill is the one producer whose records are
+            a single merged write (§3.6).  This is the ONLY writer of
+            `_pending_fills` (R14a) and the only reason the fill needs its own
+            array: `_buffer_update` must not be able to refuse it, and the two
+            methods must not write one variable.
+
+            The records keep their window identity by construction — every entry
+            gets a `pc` inside `resp.window_base`, so the §3.6 `(set, tag)` group
+            the admission pass forms here is exactly this window, and it can never
+            merge with an install's group because installs live in the other array.
+            A partial buffer is a caller bug, not backpressure: `rdy()` reserved
+            the whole window before this was called.
+            """
+            wbase = resp.window_base
+            placed = 0
+            for i in range(s._cfg_fill_pending):
+                if placed >= resp.count:
+                    break
+                if not s._pending_fills[i].valid:
+                    rec = resp.records[placed]
+                    s._pending_fills[i].valid = True
+                    s._pending_fills[i].pc = (
+                        wbase + BTB_V2_MIN_INST_SIZE * rec.offset
+                    )
+                    s._pending_fills[i].target = rec.target
+                    s._pending_fills[i].br_type = rec.br_type
+                    s._pending_fills[i].is_call = rec.is_call
+                    s._pending_fills[i].is_return = rec.is_return
+                    s._pending_fills[i].is_indirect = rec.is_indirect
+                    s._pending_fills[i].is_uncond = rec.is_uncond
+                    s._pending_fills[i].inst_size = rec.inst_size
+                    placed = placed + 1
+            assert placed == resp.count, (
+                "BTBv2CL §3.9/D1: a fill placed only "
+                f"{placed} of {resp.count} records of window 0x{wbase:x} — the "
+                "fill buffer refused a window it had reserved.  A fill is never "
+                "droppable, so this is a failure, not backpressure."
+            )
+
         def _buffer_flush(req):
             """Buffer an invalidate-all (§1.6.1: reset / SMC path)."""
             s._pending_flush = True
 
-        # The rdy() guard is the depth-1 MRU slot (`_pending_mru`); `_pending_mru_set`
-        # and `_pending_mru_way` are that slot's payload and carry no separate
-        # availability, so the guard covers them.
+        # `rdy()` takes no argument, so it cannot name the bank a read would
+        # promote into.  The honest guard is therefore "SOME bank has a free
+        # slot" -- the same any-reduction §7.1 records for `predict_ft.rdy()`.
+        # At one window read per cycle it coincides with the per-bank truth and
+        # is coarser beyond; stating that is what keeps a guard from implying a
+        # precision it does not have.
+        def _mru_slot_free():
+            for b in range(s._cfg_num_banks):
+                if not s._pending_mru[b]:
+                    return True
+            return False
+
+        # The guard covers the whole slot triple: the set/way payload carries no
+        # separate availability.
         # cl_check: allow=R20
         s.window_req = CalleeIfcCL(
             method=_window_req,
-            rdy=lambda: not s._pending_mru,
+            rdy=_mru_slot_free,
             Type=BTBWindowResp,
         )
         s.update_req = CalleeIfcCL(
             method=_buffer_update,
             rdy=lambda: s._installs_free(),
+            Type=None,
+        )
+        # ADR-0050 D1/R3: the `L1 <- L2` fill port — one whole window per call,
+        # its own buffer and its own writer.  Two arrays because R14a and §3.9
+        # together require it, NOT because a fill has its own physical port: §7.1
+        # declares this array 1R1W **per bank**, so one write port per bank is
+        # shared by both classes.  "L1 ADDITIONALLY one window-wide write per bank
+        # per cycle" describes what that port can CARRY -- a whole window in one
+        # cycle, which is what makes a fill a single operation rather than 16 --
+        # not a second port.  The fill leg is admitted FIRST, so §3.9's
+        # `fill -> update` priority is an order of application on the shared port
+        # and an install that lands in an already-claimed bank waits its turn
+        # instead of being dropped.  Only L1 is ever asked to fill (§3.9), so this
+        # port is dark on L2.
+        s.fill_req = CalleeIfcCL(
+            method=_buffer_fill,
+            rdy=lambda: s._fills_free(),
             Type=None,
         )
         s.flush_req = CalleeIfcCL(
@@ -453,6 +574,8 @@ class BTBv2CL(Component):
             s._next_records = list(s._state_records)
             s._next_targets = list(s._state_targets)
             s._next_lru = s._state_lru
+            s._next_port_defer_cycles = s._state_port_defer_cycles
+            s._next_fill_port_defer_cycles = s._state_fill_port_defer_cycles
             # `flush` = clear all ways (§3.6).  The body is written out here
             # rather than factored into a helper: a helper call that assigns
             # whole state arrays proved not to take effect from inside a block
@@ -467,21 +590,29 @@ class BTBv2CL(Component):
                 )
                 s._next_lru = [_make_lru_row()] * s._cfg_num_sets
                 s._pending_read = None
-                s._pending_mru = False
+                s._pending_mru = [False] * cfg_num_banks
+                s._pending_mru_set = [0] * cfg_num_banks
+                s._pending_mru_way = [0] * cfg_num_banks
                 s._pending_installs = [_make_install()] * s._cfg_update_pending
                 for i in range(s._cfg_update_pending):
                     s._pending_installs[i] = _make_install()
+                s._pending_fills = [_make_install()] * s._cfg_fill_pending
+                for i in range(s._cfg_fill_pending):
+                    s._pending_fills[i] = _make_install()
                 s._pending_flush = False
                 return
 
             # Installs BEFORE the read's MRU update: the victim choice must not
             # see this cycle's MRU promotion (v1 ordering, btb_cl.py).
             if s._installs_pending():
-                s._apply_installs()
+                s._apply_write_pass()
 
-            if s._pending_mru:
-                s._pending_mru = False
-                s._mru_update_next(s._pending_mru_set, s._pending_mru_way)
+            for b in range(s._cfg_num_banks):
+                if s._pending_mru[b]:
+                    s._pending_mru[b] = False
+                    s._mru_update_next(
+                        s._pending_mru_set[b], s._pending_mru_way[b]
+                    )
 
             # The read itself is pure; clearing the pending slot releases
             # `window_req.rdy()` for the next cycle.
@@ -534,13 +665,20 @@ class BTBv2CL(Component):
                     s._state_lru[set_idx] = _make_lru_row()
                     s._next_lru[set_idx] = _make_lru_row()
                 s._pending_read = None
-                s._pending_mru = False
-                s._pending_mru_set = 0
-                s._pending_mru_way = 0
+                s._pending_mru = [False] * cfg_num_banks
+                s._pending_mru_set = [0] * cfg_num_banks
+                s._pending_mru_way = [0] * cfg_num_banks
                 s._pending_flush = False
                 s._pending_installs = [_make_install()] * s._cfg_update_pending
                 for i in range(s._cfg_update_pending):
                     s._pending_installs[i] = _make_install()
+                s._pending_fills = [_make_install()] * s._cfg_fill_pending
+                for i in range(s._cfg_fill_pending):
+                    s._pending_fills[i] = _make_install()
+                s._state_port_defer_cycles = 0
+                s._next_port_defer_cycles = 0
+                s._state_fill_port_defer_cycles = 0
+                s._next_fill_port_defer_cycles = 0
                 return
 
             # One whole-array copy per state array: a single assignment per
@@ -549,6 +687,10 @@ class BTBv2CL(Component):
             s._state_records = list(s._next_records)
             s._state_targets = list(s._next_targets)
             s._state_lru = s._next_lru
+            s._state_port_defer_cycles = s._next_port_defer_cycles
+            s._state_fill_port_defer_cycles = (
+                s._next_fill_port_defer_cycles
+            )
 
         s.up_commit = up_commit
 
@@ -627,13 +769,39 @@ class BTBv2CL(Component):
                     n = n + 1
             return n > 0
 
+        def _fills_free():
+            """`fill_req.rdy()` — can the whole window a fill carries be reserved?
+
+            Reads only the fill array, and `update_req.rdy()` reads only the
+            install array, which is the whole point of two arrays: a saturated
+            install queue cannot make a never-droppable fill wait, so §3.9's law
+            is a property of the buffers rather than of an assert downstream.
+
+            The test is a COUNT against the window reservation, not "some slot is
+            free": a fill is one merged write, so admitting it into a partly
+            occupied array would split one window across two groups and put the
+            second half in a port cycle the caller was told nothing about.
+            """
+            n_free = 0
+            for i in range(s._cfg_fill_pending):
+                if not s._pending_fills[i].valid:
+                    n_free = n_free + 1
+            return n_free >= s._cfg_slots
+
         def _installs_pending():
-            """True when at least one buffered install is waiting."""
-            n = 0
+            """True when ANY pending record waits, in either array.
+
+            Scanning only the install array would leave a buffered fill
+            unserviceable until some unrelated install happened to wake the pass —
+            a reservation is only real if the walk covers it.
+            """
             for i in range(s._cfg_update_pending):
                 if s._pending_installs[i].valid:
-                    n = n + 1
-            return n > 0
+                    return True
+            for i in range(s._cfg_fill_pending):
+                if s._pending_fills[i].valid:
+                    return True
+            return False
 
         # ------------------------------------------------------------------
         # Admission (§3.6 admission 1-4).
@@ -726,7 +894,15 @@ class BTBv2CL(Component):
 
         # cl_check: const_func
         def _group_leader(i, set_idx, tag):
-            """Is pending install `i` the first of its (set, tag) group?"""
+            """Is pending install `i` the first of its (set, tag) group?
+
+            Install-only, and deliberately not shared with the fill leg: §3.6's
+            grouping merges records that HAPPEN to belong to one window, which is
+            the install case; a fill arrives AS a window (R3 sizes its buffer in
+            whole windows), so it has nothing to discover.  Naming one walk after
+            the other would make the second look like a special case of a law it
+            does not obey.
+            """
             inst = s._pending_installs[i]
             if not inst.valid:
                 return False
@@ -752,13 +928,16 @@ class BTBv2CL(Component):
             return s._win_index(wb) == set_idx and s._win_tag(wb) == tag
 
         # cl_check: const_func
-        def _cell_offset(i):
-            """Window slot (0 .. cfg_slots-1) of pending install `i`."""
-            inst = s._pending_installs[i]
-            wb = _align_down(inst.pc)
-            if wb == inst.pc:
+        def _cell_off(pc):
+            """Window slot (0 .. cfg_slots-1) of a record at absolute `pc`.
+
+            Value-level, because BOTH write classes need it and neither should
+            reach into the other's pending array to get it.
+            """
+            wb = _align_down(pc)
+            if wb == pc:
                 return 0
-            return (inst.pc - wb) // BTB_V2_MIN_INST_SIZE
+            return (pc - wb) // BTB_V2_MIN_INST_SIZE
 
         # cl_check: const_func
         def _holds_slot(set_idx, way, off):
@@ -779,6 +958,24 @@ class BTBv2CL(Component):
             return _wants_slot(rec)
 
         # cl_check: const_func
+        def _cell_need(set_idx, way, inst):
+            """§3.6 admission 4 for ONE record: 1 if it needs a slot it lacks.
+
+            The per-record half of `needed`, shared by the install group walk and
+            the fill walk so the two classes cannot disagree about what a record
+            costs.  A record outside the window (offset >= cfg_slots) costs nothing
+            because it is never written at all.
+            """
+            off = _cell_off(inst.pc)
+            if off >= s._cfg_slots:
+                return 0
+            if not _wants_slot(inst):
+                return 0
+            if _holds_slot(set_idx, way, off):
+                return 0
+            return 1
+
+        # cl_check: const_func
         def _group_need(set_idx, tag, way):
             """§3.6 admission 4: `needed` for one (set, tag) group.
 
@@ -791,14 +988,7 @@ class BTBv2CL(Component):
             for j in range(s._cfg_update_pending):
                 if not s._same_window(j, set_idx, tag):
                     continue
-                off = s._cell_offset(j)
-                if off >= s._cfg_slots:
-                    continue
-                if not _wants_slot(s._pending_installs[j]):
-                    continue
-                if _holds_slot(set_idx, way, off):
-                    continue
-                need = need + 1
+                need = need + _cell_need(set_idx, way, s._pending_installs[j])
             return need
 
         def _record_agrees(old, inst, set_idx, tgts_src=None):
@@ -905,8 +1095,11 @@ class BTBv2CL(Component):
             ]
             return _record_agrees(old, inst, set_idx, s._state_targets)
 
-        def _write_cell(i, set_idx, way, off):
-            """Write one install into a way cell, claiming a pool slot if needed.
+        def _write_cell(inst, set_idx, way, off):
+            """Write one pending record into a way cell, claiming a slot if needed.
+
+            Takes the RECORD, not a pending-array index: installs and fills are
+            two arrays (R14a), and this is the law both of them share.
 
             ADR-0047 §6/§8 corrective-update rule (plan-set 2026-09-24, grill
             consensus item 4): when the target cell ALREADY holds a live
@@ -923,7 +1116,6 @@ class BTBv2CL(Component):
             assert on a plain re-install (`rv64uziccid-p-ziccid`), and the
             abandoned slot leaked out of the pool's recomputed occupancy.
             """
-            inst = s._pending_installs[i]
             old = s._next_records[
                 (set_idx * s._cfg_ways + way) * s._cfg_slots + off
             ]
@@ -1063,6 +1255,20 @@ class BTBv2CL(Component):
                     row[j] = lru[j]
             s._next_lru[set_idx] = row
 
+        def _cell_agrees(set_idx, way, inst):
+            """Does the target way's cell for this record ALREADY say it?
+
+            The per-record half of the S6 pre-admission no-op.  A record outside
+            the window agrees trivially, because it is never written.
+            """
+            off = _cell_off(inst.pc)
+            if off >= s._cfg_slots:
+                return True
+            old = s._next_records[
+                (set_idx * s._cfg_ways + way) * s._cfg_slots + off
+            ]
+            return _record_agrees(old, inst, set_idx)
+
         def _drop_group(set_idx, tag):
             """Invalidate every pending install of the given window group."""
             for j in range(s._cfg_update_pending):
@@ -1079,18 +1285,100 @@ class BTBv2CL(Component):
             for j in range(s._cfg_update_pending):
                 if not _same_window(j, set_idx, tag):
                     continue
-                off = _cell_offset(j)
-                if off >= s._cfg_slots:
-                    continue
-                old = s._next_records[
-                    (set_idx * s._cfg_ways + way) * s._cfg_slots + off
-                ]
-                if not _record_agrees(old, s._pending_installs[j], set_idx):
+                if not _cell_agrees(set_idx, way, s._pending_installs[j]):
                     return False
             return True
 
-        def _apply_installs():
-            """§3.6 admission 1-4 for this pass's pending installs."""
+        def _clear_fills():
+            """Invalidate the whole fill reservation (one window, prefix-anchored)."""
+            for j in range(s._cfg_fill_pending):
+                s._pending_fills[j].valid = False
+
+        def _fills_pending():
+            for j in range(s._cfg_fill_pending):
+                if s._pending_fills[j].valid:
+                    return True
+            return False
+
+        def _apply_fills(taken):
+            """The pending window-wide fill write, if its bank's port is free.
+
+            ADR-0050 D1: this is the write that makes L1's per-bank port
+            "window-wide" — one whole window in one cycle, which is why the fill
+            needs no `(set, tag)` discovery pass.  `_fills_free()` reserved the
+            whole array for it and `_buffer_fill` places a window as a prefix, so
+            at most one window is ever buffered (R3's depth-1 entry) and the walk
+            is over ITS records, not over a group someone else happens to join.
+
+            The port claim happens BEFORE any `_next_*` mutation, and a refusal
+            leaves the reservation intact for the next cycle: a fill waits, which
+            is not the same thing as a fill being dropped (§3.9 forbids the
+            second) and is not the same thing as the buffer refusing one (which
+            is why the refusal is counted here rather than asserted).
+
+            Returns True when the fill was deferred by port pressure.
+            """
+            if not _fills_pending():
+                return False
+            wbase = _align_down(s._pending_fills[0].pc)
+            set_idx = s._win_index(wbase)
+            tag = s._win_tag(wbase)
+            way = s._find_way_next(set_idx, tag)
+            needed = 0
+            for j in range(s._cfg_fill_pending):
+                if s._pending_fills[j].valid:
+                    needed = needed + _cell_need(set_idx, way, s._pending_fills[j])
+            # The same no-op rule as an install: a fill whose records all already
+            # live in a matching way writes nothing, so it neither claims the port
+            # nor promotes the way.  `L1 <- L2` fires on an L1 MISS, so today this
+            # is the empty case; it is here because the law is one law and the
+            # admit path below would otherwise be the only place it held.
+            no_op = True
+            if way >= 0:
+                for j in range(s._cfg_fill_pending):
+                    if not s._pending_fills[j].valid:
+                        continue
+                    if not _cell_agrees(set_idx, way, s._pending_fills[j]):
+                        no_op = False
+                if no_op:
+                    _clear_fills()
+                    return False
+            bank = set_idx & s._cfg_bank_mask
+            if taken[bank]:
+                return True
+            taken[bank] = True
+            if way < 0 or _free_slot_count(set_idx) < needed:
+                if way >= 0:
+                    s._evict_way_next(set_idx, way)
+                    way = -1
+                    needed = 0
+                    for j in range(s._cfg_fill_pending):
+                        if not s._pending_fills[j].valid:
+                            continue
+                        needed = needed + _cell_need(
+                            set_idx, -1, s._pending_fills[j]
+                        )
+                way = _choose_victim_next(set_idx, needed)
+            _mark_way_live(set_idx, way, tag)
+            for j in range(s._cfg_fill_pending):
+                if not s._pending_fills[j].valid:
+                    continue
+                off = _cell_off(s._pending_fills[j].pc)
+                if off < s._cfg_slots:
+                    _write_cell(s._pending_fills[j], set_idx, way, off)
+            _clear_fills()
+            _mru_update_next(set_idx, way)
+            return False
+
+        def _apply_installs(taken):
+            """§3.6 admission 1-4 for this pass's pending installs.
+
+            `taken` is the cycle's per-bank write-port vector, shared with
+            `_apply_fills` and filled first: §7.1 gives this array one write port
+            per bank, so a second group in an already-claimed bank waits for the
+            next cycle rather than being dropped.
+            """
+            deferred = False
             for i in range(s._cfg_update_pending):
                 if not s._pending_installs[i].valid:
                     continue
@@ -1107,23 +1395,34 @@ class BTBv2CL(Component):
                 way = s._find_way_next(set_idx, tag)
                 needed = _group_need(set_idx, tag, way)
 
-                # (3) else victim = first invalid way; else LRU -> MRU
+                # S6 pre-admission no-op: a group whose every member already
+                # lives in a matching way with matching content is not a write at
+                # all, so it claims no port and perturbs no replacement state.
+                # Dropping it BEFORE the admission work matters: an install
+                # request is not free -- it re-marks the way live and promotes it
+                # in the LRU -- so a hot loop branch that re-installs its own
+                # identical record every iteration would churn the whole set.
+                # Suppressing only the cell write (inside `_write_cell`) left that
+                # churn in place and cost cycles; the delta is run-dependent (the
+                # two `lrsc` modes in the 2A plan differ), which is why it is
+                # stated as a mechanism and not as a number.
+                if way >= 0 and _group_agrees(set_idx, way, tag):
+                    _drop_group(set_idx, tag)
+                    continue
+
+                # (3) one merged window write per bank per cycle: the second
+                # group in a claimed bank waits, still pending.
+                bank = set_idx & s._cfg_bank_mask
+                if taken[bank]:
+                    deferred = True
+                    continue
+                taken[bank] = True
+
+                # (4) else victim = first invalid way; else LRU -> MRU
                 # accumulate evictions until free_slots >= needed.  A group that
                 # hits a way whose siblings fill the pool is itself the dense
                 # sibling set to rebuild, so that way is destroyed and re-created
                 # from the group.
-                # S6 pre-admission no-op: a group whose every member already
-                # lives in a matching way with matching content is not a write at
-                # all.  Dropping it BEFORE the admission work matters: an install
-                # request is not free -- it re-marks the way live and promotes it
-                # in the LRU -- so a hot loop branch that re-installs its own
-                # identical record every iteration would perturb replacement state
-                # for the whole set.  Measured on rv64ua-p-lrsc: suppressing only
-                # the cell write (inside `_write_cell`) cost +1874 cycles exactly
-                # because that churn stayed.
-                if way >= 0 and _group_agrees(set_idx, way, tag):
-                    _drop_group(set_idx, tag)
-                    continue
                 if way < 0 or _free_slot_count(set_idx) < needed:
                     if way >= 0:
                         s._evict_way_next(set_idx, way)
@@ -1137,12 +1436,30 @@ class BTBv2CL(Component):
                 for j in range(s._cfg_update_pending):
                     if not _same_window(j, set_idx, tag):
                         continue
-                    off = _cell_offset(j)
+                    off = _cell_off(s._pending_installs[j].pc)
                     if off < s._cfg_slots:
-                        _write_cell(j, set_idx, way, off)
+                        _write_cell(s._pending_installs[j], set_idx, way, off)
                     s._pending_installs[j].valid = False
                 _mru_update_next(set_idx, way)
+            return deferred
 
+        def _apply_write_pass():
+            """Both write classes against one per-bank port, fills first (§3.9).
+
+            Order is the mechanism: the fill leg claims its bank first, so an
+            install of the SAME window coalesces onto the cells the fill just
+            wrote and an install of a DIFFERENT window in that bank finds the
+            port claimed and waits.  ADR-0049 §9's `fill -> update` priority is
+            therefore an order of application on a shared port, not a second
+            port — §7.1 says 1R1W per bank and this keeps that true.
+            """
+            taken = [False] * s._cfg_num_banks
+            if _apply_fills(taken):
+                s._next_fill_port_defer_cycles = (
+                    s._next_fill_port_defer_cycles + 1
+                )
+            if _apply_installs(taken):
+                s._next_port_defer_cycles = s._next_port_defer_cycles + 1
         def _find_way_state(ways_src, set_idx, tag):
             """Way of a set whose tag matches in `ways_src`, or -1.
 
@@ -1199,7 +1516,6 @@ class BTBv2CL(Component):
         s._free_slot_count = _free_slot_count
         s._group_leader = _group_leader
         s._same_window = _same_window
-        s._cell_offset = _cell_offset
         s._holds_slot = _holds_slot
         s._group_need = _group_need
         s._write_cell = _write_cell
@@ -1207,7 +1523,7 @@ class BTBv2CL(Component):
         s._choose_victim_next = _choose_victim_next
         s._mark_way_live = _mark_way_live
         s._mru_update_next = _mru_update_next
-        s._apply_installs = _apply_installs
+        s._apply_write_pass = _apply_write_pass
         s._find_way_state = _find_way_state
         s._find_way_next = _find_way_next
         s._win_index = _win_index
@@ -1218,6 +1534,7 @@ class BTBv2CL(Component):
         s._read_offsets_of_num = _read_offsets_of_num
         s._read_way_count = _read_way_count
         s._installs_free = _installs_free
+        s._fills_free = _fills_free
         s._installs_pending = _installs_pending
         s._index = _index
         s._tag = _tag
