@@ -73,8 +73,31 @@ are separate knobs by ruling.
   geometry, so T7b's target arm must be pinned by construction, not waited for.
 - **Next.**  **#42 armed-`lrsc` bimodality is now T7b's only remaining gate** — a retry leg
   multiplies exactly that sensitivity, and #40 is no longer one of the blockers.  Then 2A.8b
-  (D1 banking) → 2A.8c (D4 shadow + D2/D3/D5) → T7d → T7b → 2A.8d.  Suite green at **406 + 1
-  xfail**; the dark gate numbers are unmoved by the instrument (`add` 2453, `bne` 2482).
+  (D1 banking) → 2A.8c (D4 shadow + D2/D3/D5) → T7d → T7b → 2A.8d.
+- **Two results to keep straight.**  **#40 is closed on a completing program**: armed
+  `median.riscv` at *shipped* geometry gives `retry_total = 42` in three processes, every
+  conservation law PASS.  The earlier 1932/3208 on starved L1 did NOT survive the
+  default-geometry control (dhrystone: 0) and is recorded as cancelled, not as a smaller
+  version of the same finding.  **#42 is not what it was filed as.**  It is not process
+  nondeterminism: two drivers reach two stable modes, and every candidate for the split has
+  been eliminated by measurement — config (35 keys, both machines in one process, identical),
+  intra-cycle order (identical fingerprint), between-tick reads (added to one side AND removed
+  from the other), global RNG seed, concurrency, and the address-bearing
+  `_stable_host_repr` that looked like the answer (post-`apply` it carries no address).  The
+  flip-order theory was falsified by its own experiment.  Cause unknown; four broken
+  instruments found en route, each after it had produced a reported claim.
+- **2A.8b attempted and reverted; no model change from it is committed.**  The plan's
+  acceptance line was wrong when written — it demanded cycle-neutrality from a package whose
+  point is to impose a write port the model does not have.  Ruled 2026-10-02: the bound
+  applies at every bank count including 1, and cycles may move.  Implementing it then hit two
+  walls the reading had not predicted: a per-bank buffer is unreachable from a `rdy()` that
+  takes no argument (it would say "room" from another bank and drop the record), and a shared
+  array partitioned for the fill needs two writer methods on one pending variable, which
+  R14a forbids — `cl_checker --fv-strict` reported 20 violations against a file sitting at
+  zero on HEAD.  The shape that satisfies both is a separate `_pending_fills` array plus
+  group helpers parameterised by array, which is its own change.
+- Suite green at **413 + 1 xfail**; `cl_checker` clean; the dark gate numbers are unmoved by
+  anything committed (`add` 2453, `bne` 2482).
 - **Uncommitted, all of it.** T7a + T7c + the `ready` consolidation/fold (model:
   `bpred_unit_v2_cl.py`, `bac_v2_cl.py`; 3 amended + 2 new BPU test files;
   `tools/diag/transport_census.py`; the BPredUnit block spec; this ADR; the plan doc), plus

@@ -1316,17 +1316,46 @@ composed disagreement because two tables cannot disagree about a window holding 
   change that does not exist, and its own rationale is now "make §7.1's port budget honest"
   (the RMW read was never counted), not "free a contended write port".
 
-**2A.8b — D1: BTB banked by set index, per-bank install buffers and MRU slots, and L1's
-window-wide fill write.** Files: `o3/btb_v2_cl.py` alone. Bank boundary cannot be finer than a
-set — the target pool (`_cfg_pool = cfg_slots + 1` = 17), `_state_lru[set]` and the slot
-claims are all set-local, and a smaller bank would put two banks inside one pool, re-coupling
-what banking exists to separate. The finding that makes this step mandatory rather than
-optional: `window_req.rdy()` is the availability of ONE array-wide `_pending_mru` triple, so
-reads are already serialized across the whole array — bank the writes and leave that shared
-and the design buys nothing. Acceptance: the partially-placed-fill hard-fail stops being
-reachable (a fill is one operation or none), and `_cfg_l2_enable=False` unchanged at the
-cycle level (banking is a structural change to a path both configurations share, so this one
-**must** be cycle-neutral or it is not structural).
+**2A.8b — D1: BTB banked by set index, per-bank write ports and MRU slots, and a fill that is
+never partially placed.** Files: `o3/btb_v2_cl.py` plus the two bank-count parameters on the
+BPU. Bank boundary cannot be finer than a set — the target pool (`_cfg_pool = cfg_slots + 1`
+= 17), `_state_lru[set]` and the slot claims are all set-local, and a smaller bank would put
+two banks inside one pool, re-coupling what banking exists to separate. The finding that makes
+this step mandatory rather than optional: `window_req.rdy()` is the availability of ONE
+array-wide `_pending_mru` triple, so reads are already serialized across the whole array —
+bank the writes and leave that shared and the design buys nothing.
+
+- **Acceptance, corrected the same day it was first written.** The first version of this
+  bullet said the step "must be cycle-neutral in both configurations or it is not
+  structural." That is false, and it was false because it assumed the BTB already had a write
+  port. It does not: `_apply_installs` walks all eight pending slots and places **one merged
+  window write per `(set,tag)` leader with no limit**, so eight installs across three windows
+  place three writes in one cycle — writes one SRAM cannot do, and the reason §3.9's priority
+  chain has had nothing to arbitrate against. Imposing a port is therefore a tightening at
+  **every** bank count, including 1, and cycles may move in the dark configuration too.
+  **Ruled 2026-10-02: the bound applies always; it does not switch on only when the knob is
+  turned up.** Acceptance is commit-stream identity plus the deferral census as the
+  non-vacuity witness — `port_defer_cycles == 0` on a composed run means the bound never
+  bound there, which is a finding about the traffic, not a passing grade for the port model.
+- **Attempted and reverted 2026-10-02; no model change from this step is committed.** Two
+  constraints surfaced by doing it rather than reading about it. **(1)** The bank count cannot
+  be a per-bank *buffer* without an argument to `rdy()`: a CL guard takes no arguments, so it
+  would answer "room" from a bank that has room while the callee's own bank is full, and
+  `_buffer_update` finds no slot and **drops the record silently** — the exact failure
+  §1(a) identifies, reintroduced by the fix. **(2)** Getting the fill's never-droppable
+  guarantee out of one shared pending array by partitioning it into regions needs a second
+  writer method on `_pending_installs`, which **R14a** forbids; `cl_checker --fv-strict`
+  reported 20 violations against a file that had **zero** at HEAD, including R17 (a reset
+  value must equal the construct initial, and the per-bank MRU lists changed one side of
+  that). The shape that satisfies both is a separate `_pending_fills` array with its own port
+  and exactly one writer, plus the §3.6 group helpers taking the array as a parameter so a
+  group forms within a class and never across two — which is also what §3.9's `fill → update`
+  priority needs rather than an index coincidence. That is its own change, not an addition to
+  a long session, and this step is reopened on that description.
+- **Left undone deliberately:** plumbing `cfg_num_banks` to the two arrays. Without it a
+  composed run can only ever be 1 bank, and `port_defer_cycles == 0` would then be
+  ambiguous between "the bound never bound" and "banking was never applied" — so the knob and
+  the measurement have to land together or the census cannot be read.
 
 **2A.8c — D4's saturation bit in SHADOW, then D2 + D3 + D5.** Files: `gshare_v2_cl.py`,
 `bimodal_v2_cl.py`, `interfaces/bpu_cpred_ifc_v2.py`, BPU §2.1's row, both BTB arrays.
@@ -1417,3 +1446,70 @@ Implementation status stays in this file; the specs state only the functional ru
    windows are full, when the measured histogram says otherwise, pays index entropy for
    parallelism no workload requests. ADR-0050 §3 step 1 is the instrument; the finding is
    allowed to say D2 is smaller than designed.
+
+## 6. Task #42 — the armed-`lrsc` two-mode defect (analysis in progress, 2026-10-02)
+
+**What it is.** Armed `rv64ua-p-lrsc` has two executions of one configuration:
+**17420** (`holds 1609 / stall 11607 / accept 5729 / finalize 5570`) and **19294**
+(`holds 3868 / stall 13439`). Both are stable within themselves — 11 processes on one
+driver, 8 on another — so this is not flakiness but two deterministic outcomes, and the
+pair was already recorded in the T7c note as "the two modes' values". The dark
+configuration is unaffected (`add` 2453 / `bne` 2482, 0-line retire diffs).
+
+**Ruled out, each by a measurement rather than an argument.**
+
+| candidate | how it was killed |
+|---|---|
+| the address-bearing `_stable_host_repr` in pymtl3's "stable" sort key | post-`apply` a component's repr carries no address; the intra-cycle fingerprint is identical across processes and between the address-key and path-key variants. The helper's docstring overpromises, but it is not this bug. |
+| the between-tick reads `transport_census.py` performs | `_predict_rdy` is provably pure (reads `_pending_predict[tid]` and ring occupancy, writes nothing), and adding those exact reads to the bare harness moved nothing: 3/3 still 17420, with `ready_low=1866` proving the reads actually executed. |
+| load / concurrency | 6 concurrent runs stayed 6/6 on mode A. |
+| global `random.seed(42)` alone | seeding it and otherwise changing nothing still gave mode A (2/2), while the census with the same seed gives mode B. |
+
+**The ff/flip theory — proposed, tested, and FALSIFIED.** Your ruling that the random
+`ff`/`posedge_flip` order correctly models concurrent flip-flop commits is the right
+frame, and it makes the question sharp: if the outcome followed that order, the model
+would be reading a value another component's `@update_ff` publishes in the same edge,
+and the fix would be a missing guarantee in the model. I built the draw for it
+(`PYO3_SEED_GLOBAL` varies `schedule_ff` while `update_schedule` stays fixed) and ran
+five: four distinct ff orders — `31e535958b68`, `f06d4f318c41`, `e9a48977e6e0`,
+`30291b8ba094` — and **all five land on 17420**. `schedule_posedge_flip` is a single
+compiled element and cannot vary at all. So **ff order is not the lever**, the
+same-cycle-read-across-the-edge line is closed, and the search is back to an
+unexplained difference between two drivers.
+
+**Method asymmetry found while correcting this.** I added the census's between-tick
+reads to the bare harness (3/3, mode A unchanged) but never REMOVED them from the
+census — and those are not equivalent tests if some other difference co-varies. A
+`PYO3_NO_TICKREADS` guard was added for that direction; until it reports, "reads are
+inert" is supported by one arm only.
+
+**What is eliminated so far, each by measurement:** config (35 `_cfg_*` keys, both
+machines built in one process, zero differences); intra-cycle order (identical
+fingerprint); ff order (above); between-tick reads (one arm); global RNG seeding;
+concurrency (6 parallel, one mode); `DUMP_SCHED` (19294 with and without); the
+address-bearing `_stable_host_repr` (post-`apply` repr has no address, and the hash is
+identical under both key variants).
+
+**Two null results I produced with broken instruments, recorded because they were
+mistaken for evidence.** The first ff/flip hash was taken at `apply` time, before those
+lists are populated, and printed `d41d8cd98f00` — the MD5 of the **empty string** — for both
+schedules; "5 seeds, 5 identical ff orders" was really "5 times I hashed nothing". The
+attribute names were also wrong (`schedule_ff` / `schedule_posedge_flip`, not
+`update_ff_schedule`). And the first cross-harness comparison hashed bare `__name__` in one
+tool and host-qualified paths in the other, so their digests were never comparable — which is
+how "identical schedule, different outcome" was asserted from numbers that could not have
+shown anything else. Any digest equal to that prefix is now flagged in the tool as
+`EMPTY/WRONG-ATTR?`, because a silent empty read is exactly the failure mode that has cost
+this session three retractions.
+
+**Confirmed while this was open: #40 is not a census artifact.** `median` through the bare
+harness to completion gives `cyc 47894, accept 30802, finalize 28203, holds 2025,
+stall 14433, retry 42` — the census's numbers, with 19 cycles of slack. `lrsc` is the only
+ELF where the harnesses diverge functionally. So T7b's evidence stands independent of how #42
+resolves, and the 2A.8 banking acceptance ("cycle-neutral") must be judged with `lrsc`
+flagged, not with the suite silenced.
+
+**Next instrument, built and waiting on this result:** `tools/diag/ff_divergence.py` runs
+two machines in one process under two global seeds and reports the **first tick** their
+front-end decisions diverge, with the differing field named. End-to-end counts say two modes
+exist; that says where they separate.
