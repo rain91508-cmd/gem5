@@ -12,8 +12,7 @@ the specification files** and does not re-litigate any decision.
 contract are folded into it** (§2/§3, incl. the E4a vector uop hand-off); **memoryType is a
 functionality** of the block spec (§5) plus slices in the consuming sub-block specs — **no
 standalone classifier spec**; **there is no `LSQv2_LoadQueueUncache_SubBlock_Spec.md`** — the
-Uncache queue is out of v2 entirely. Authoring not started (Q9 = HOLD); order in §4;
-remaining open items in §7.
+Uncache queue is out of v2 entirely. **Authoring complete (2026-10-03): Q9 released and all 15 specs landed per the §4 DAG**; remaining open items in §7.
 
 ---
 
@@ -442,7 +441,7 @@ Hard sequencing rules:
 | **Q6** | Config / interface contract — standalone files? | **RESOLVED (user, S3): folded into `LSQv2_Block_Spec.md`** as §2 (params) and §3 (contract, incl. the E4a uop hand-off); the memoryType classifier is likewise a **functionality** (Block §5 + slices), not a spec. Everything stays in `docs/block_spec_cl/`. |
 | **Q7** | Test plans: per-block files or one consolidated file? | **OPEN (default: per-block `LSQv2_<Block>_Test_Plan.md`**, matching `BAC_Test_Plan.md`; plan-set §4 keeps the suite-level view). |
 | **Q8** | LoadQueueUncache in v2? | **RESOLVED (user, S3): NO** — no Uncache queue and no spec; see I11. |
-| **Q9** | Which spec first? | **HOLD (user, 2026-10-02): do not start authoring yet.** When it opens: `LSQv2_Block_Spec.md` §2/§3/§5 (W0, everything consumes them), or #2 TestbenchInjection if the harness must unblock first. |
+| **Q9** | Which spec first? | **RESOLVED (2026-10-03): released by user go-ahead.** Authoring ran W0 → W4 per the §4 DAG — opened with `LSQv2_Block_Spec.md` §2/§3/§5 (W0), TestbenchInjection second — and **all 15 specs are now landed**. |
 
 ---
 
@@ -452,4 +451,5 @@ Hard sequencing rules:
 |---|---|---|
 | 2026-10-02 (night) | S1 | first spec-set plan: 19 `LSQv2_` specs + 1 deferred; naming/placement rules (§0), standard skeleton with mandatory §0/§6/§7/§8 (§2), per-spec cards (§3), authoring DAG (§4), cross-cutting invariants (§5), retirement list (§6), grill Q1–Q9 (§7) |
 | 2026-10-02 (night) | S2 | grill Q1/Q2/Q3/Q5 resolved: top-level spec takes the prefix; MergeBuffer standalone; VStdExeUnit folded into StoreUnit; LoadUnit/StoreUnit standalone. **This revision was lost to an external reformat/revert** (same class as the 17:14 plan-set revert); superseded by S3. |
+| 2026-10-03 | S4 | **Q9 released; all 15 specs authored** per the §4 DAG (W0 Block+TB → W1 parent/support → W2 six queues → W3 LoadUnit/StoreUnit/StoreSetCL → W4 VectorLSQ/MergeBuffer). Cross-spec consistency patches landed during authoring: RAW optimistic-`datavalid` + revoke; PSQ SC two-write + release≠commit; V2-F4 strict (`ss_dep.strict`, LRQ `mdp_wakeup`); V16/V15 contracts (`fof`/`sext` fields, `old_vd` delivery, `rob_idx` flow-arrival filter, `vl_new` sideband); editorial staging fixes (Block §6.1/§6.2 walks, §5.3 slice s1, parent §1.3 probe ownership). |
 | 2026-10-02 (late) | S3 | **user consolidation rulings:** (a) top-level spec = **`LSQv2_Block_Spec.md`**; (b) **config + interface contract folded into the block spec** (§2/§3; the E4a vector uop hand-off is Block §3.5(a) — the standalone VectorUopHandoff file is withdrawn); (c) **memoryType is a functionality**: Block §5 holds the encoding/PMA+PBMT classification/probe-skip, consuming sub-block specs own only their slices — the standalone classifier spec is withdrawn; (d) **no LoadQueueUncache in v2** (I11) — deferred item removed. Final set = **15 specs, no deferred**. **Third external overwrite at 23:03:16 restored this file to S1**; S3 re-deployed at ~23:10 with the CANONICAL-S3 marker and a pristine copy at `.workbuddy/lsq-v2-spec-set-S3.canonical.md` — reload the file in the editor before viewing; do not save a stale buffer over it. |

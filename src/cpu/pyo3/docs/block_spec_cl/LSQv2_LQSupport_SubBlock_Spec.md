@@ -1,0 +1,141 @@
+# LSQv2_LQSupport — shared parts: FreeList + partial-PA hash CAM + mask CAM — SubBlock_Spec
+
+> **Parent spec:** [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md) §2 (sizes), §4
+> **Reference (logic relocated from):** XS `LoadQueueData.scala` / `FreeList.scala` (XS spec §7.6); consumed by [LSQv2_LoadQueueRAR](LSQv2_LoadQueueRAR_SubBlock_Spec.md), [LSQv2_LoadQueueRAW](LSQv2_LoadQueueRAW_SubBlock_Spec.md), [LSQv2_LoadQueueReplay](LSQv2_LoadQueueReplay_SubBlock_Spec.md)
+> **gem5 reference:** none (gem5 LSQ has linear scans — this structure set is XiangShan-specific)
+> **Implementation:** `pymtl3/o3/lsq_v2/lq_support_cl.py`
+> **ADRs carried:** none behavior-changing; I5 (call bounds) applies
+
+LQSupport is the parts library RAR, RAW and LRQ share: the **FreeList** (decouples physical entry numbers from program order), the **`LqPAddrModule`** hashed partial-PA CAM (the match key store for release/violation matching), and the **`LqMaskModule`** (byte-overlap matching). Without one shared spec the hash and the three match kinds would be re-derived three times. It specifies three reusable components; it is not itself a queue and holds no LSQ semantics beyond the match definitions. **Bit-identical match semantics to XS is the hard requirement** (§5 relaxes only the micro-architecture).
+
+## 0. Inherited Frozen Decisions (no re-litigation)
+
+- **D2-R2/R2:** registration-based RAW and FreeList-based RAR — both consume this library; one implementer in Batch R.
+- **I2:** sizes reference Block §2 (`RARSize`, `RAWSize`, `LRQSize`); no local constants.
+- **I5:** ≤ 1 call per interface per cycle; multi-entry via one-hot masks / offset arrays.
+- **I6:** det=1; the CAM is a deterministic scan (no dict-order dependence — iteration is by entry index).
+- **XS §7.6 fidelity:** hash formulas, match kinds, write-delay values and the freed-slot-next-cycle rule are reproduced exactly; only the banked write ports are dropped (§5).
+
+## 1. Interfaces
+
+### 1.1 FreeList (instantiated by RAR [non-prealloc], RAW [prealloc], LRQ [prealloc])
+
+| Method | Kind | Signature | Per-cycle bound |
+|---|---|---|---|
+| `can_allocate` | combinational read | `(offset) → bool` — `headPtr + prior_confirmed_this_cycle + offset < tailPtr` (exact, non-prealloc) **or** the registered window form (prealloc, below) | any (pure query) |
+| `allocate_slot` | combinational read | `(offset) → entry_id` = `free_list[headPtr + offset]` | any |
+| `do_allocate` | CalleeIfcCL | `(count)` — confirm; `headPtr += count` at `@update_ff` | 1/cycle, `count ≤ alloc_width` |
+| `free` | CalleeIfcCL | `(one_hot_mask: size bits)` — free entries; freed slots become allocatable **next cycle** (1-cycle free pipeline) | 1/cycle, popcount ≤ free_width |
+| `empty` / `valid_count` | combinational read | `free_slot_cnt == 0` / `size − free_slot_cnt` | any |
+
+- **Alloc width** per consumer: RAR = `LoadPorts`, RAW = `LoadPorts`, LRQ = `LoadPorts` (allocation happens at load s2/s3, one per pipeline pass); **free width** = 4 (XS).
+- **Pre-alloc mode** (`enable_pre_alloc=True` for RAW/LRQ): `can_allocate` is the **registered** form — it reflects last cycle's occupancy, so a prealloc consumer must leave headroom rather than judge fullness exactly (RAR uses the exact combinational form).
+- **Invariant FL-1 (never double-alloc):** an entry id between `headPtr` and `tailPtr` is handed out at most once per generation; `free` of an already-free id is a hard raise. *Check:* block test asserts ids are unique across alloc/free/wrap sequences.
+- **Invariant FL-2 (freed-slot delay):** a slot freed at cycle N is allocatable at N+1, never N. *Check:* same-cycle free-then-alloc test must fail to see the slot.
+
+### 1.2 `LqPAddrModule` (instantiated by RAR and RAW with different key widths)
+
+| Method | Kind | Signature | Bound |
+|---|---|---|---|
+| `write` | CalleeIfcCL | `(entry_id, key)` — key becomes CAM-visible after `num_w_delay` cycles (RAR 1, RAW 2 — the delayed-write model) | 1/cycle, ≤ `num_write` keys |
+| `read` | combinational read | `(entry_id) → key` (1-cycle RegEnable semantics: reads the *committed* key) | any |
+| `violation_match` | combinational read | `(query_key, whole_line=False) → one-hot mask` — match kind 1 (§4) | 1/cycle |
+| `release_violation_match` | combinational read | `(query_key) → one-hot mask` — match kind 2 (§4) | 1/cycle |
+| `release_match` | combinational read | `(line_key) → one-hot mask` — match kind 3 (§4) | 1/cycle |
+
+`num_read`/`num_write` = 3 (XS `LoadQueueNWriteBanks` port counts); the CL model scans the whole array per query — the port numbers are recorded because the write-delay and the RAR initial-value fold depend on the timing, not because of arbitration.
+
+### 1.3 `LqMaskModule` (instantiated by RAW)
+
+| Method | Kind | Signature | Bound |
+|---|---|---|---|
+| `write` / `read` | as 1.2 | key = `ByteMaskW`-bit byte mask | 1/cycle |
+| `overlap_match` | combinational read | `(query_mask) → one-hot mask` where entry matches iff `(query_mask & entry_mask) != 0` | 1/cycle |
+
+### 1.4 CallerIfcCL Outputs
+
+**None** — LQSupport is purely reactive (queried by consumers via CalleeIfcCL/combinational reads).
+
+## 2. Internal State
+
+| Variable | Type | Description |
+|---|---|---|
+| `state_free_list[size]` | FF list[int] | idle entry ids; reset `0..size−1` |
+| `state_fl_head` / `state_fl_tail` | FF int | alloc / recycle circular pointers (wrap by `size`; `size` need not be a power of two) |
+| `state_fl_count` | FF int | free slot count |
+| `state_cam_key[consumer][size]` | FF int | committed keys (hashed PA / mask) |
+| `state_cam_pending[(entry_id, key, visible_at)]` | FF list | in-flight delayed writes (the `num_w_delay` model) |
+| `state_alloc_window[2·alloc_width]` | FF (prealloc only) | the registered allocate window snapshot |
+
+**State mutation discipline:** all `state_*` mutated only in `@update_ff`; `write`/`free`/`do_allocate` buffer into pending lists (Layer 1); queries read committed state combinationally.
+
+## 3. Functionalities
+
+### 3.1 The RAR hash — `gen_partial_paddr_rar(paddr) → 16 bits`
+
+The low 6 bits (64 B line offset) are dropped; bit *i* of each field is an XOR fold (XS §7.2):
+
+```text
+low[i]  = paddr[6+i] ^ paddr[49−i]           for i = 0..4      # paddr[6..10] ⊕ paddr[49..45]
+high[i] = paddr[6+i] ^ paddr[17+i] ^ paddr[28+i] ^ paddr[39+i]  for i = 0..10     # covers paddr[6..49] once each
+result  = (high << 5) | low
+```
+
+### 3.2 The RAW key — `gen_partial_paddr_raw(paddr) → 24 bits`
+
+Key = `paddr[27:4]` (drops the 4 sub-16 B-word bits below `DCacheVWordOffset`); the cache-line check (§4 kind 1) further compares the high 22 bits `paddr[27:6]` exactly.
+
+### 3.3 The three match kinds (bit-identical to XS `LqPAddrModule`)
+
+| Kind | Semantics |
+|---|---|
+| **1. `violation_match`** (RAW store-side query) | entry matches iff `entry_key[23:2] == query[23:2]` (line number) **and** (`whole_line` **or** `entry_key[1:0] == query[1:0]`) — the optional cache-line granularity check; `whole_line` is set for a CBO-zero-style whole-line write |
+| **2. `release_violation_match`** (RAR query) | exact equality `entry_key == query_key` (16-bit hashed) |
+| **3. `release_match`** (RAR release marking) | exact equality against the hashed release line address |
+
+All three return a one-hot mask over entries; the consumer applies its own `allocated`/age/flag filters on top.
+
+### 3.4 Delayed-write visibility
+
+A `write` at cycle N makes the key visible to the three match queries at cycle `N + num_w_delay` (`visible_at` list). Reads via `read` present committed keys (RegEnable semantics). Same-cycle same-entry double-write is a hard raise. **This delay is behaviorally load-bearing:** RAR folds the release window into the entry's initial `released` value precisely because a just-written key is not yet matchable (LoadQueueRAR §3.1).
+
+### 3.5 FreeList two-phase allocation + 1-cycle free pipeline
+
+Per §1.1: speculative `can_allocate(offset)`/`allocate_slot(offset)` previews, `do_allocate(count)` confirms (head advance at the edge), `free(mask)` recycles through the 1-cycle pipeline (FL-2). Wrap uses modular arithmetic on non-power-of-two sizes.
+
+## 4. Timing
+
+| Operation | Latency |
+|---|---|
+| `can_allocate` / `allocate_slot` / match queries / `read` | combinational (same cycle) |
+| `do_allocate` / `free` commit | 1 edge |
+| freed slot re-allocatable | next cycle (FL-2) |
+| written key matchable | `num_w_delay` cycles (RAR 1, RAW 2) |
+
+Phase ordering: queries in `@update_once` see committed keys only — a key written this cycle is invisible regardless of the delay model (delay ≥ 1 by construction).
+
+## 5. Simplifications and Explicitly Out of Scope
+
+- **No banked write ports:** the CL CAM is a list scan; `numWBank=8` banking is a hardware floorplanning concern — only the **delay** and **match semantics** are modeled (they are behavioral).
+- `LqVAddrModule` (virtual-address CAM) is **not built** — XS marks it "no users".
+- No age selection here: oldest/youngest-wins lives in the consumers (RAW §3, RAR §3).
+- No multi-port arbitration: one query of each kind per cycle suffices for the CL consumers (I5).
+- `LqRawDataModule` as a separate generic base is collapsed into the two concrete modules.
+
+## 6. Test Obligations (TDD) — `pymtl3/o3-block-tests/LSQv2_LQSupport/`
+
+| File | Red test |
+|---|---|
+| `test_rar_hash_golden.py` | golden vectors: hand-computed 16-bit hashes for a sweep of paddrs (both XOR folds, boundary bits 6/10/17/28/39/45/49) |
+| `test_raw_key_golden.py` | `paddr[27:4]` extraction; line-check decomposition `[23:2]`/`[1:0]` |
+| `test_match_kinds.py` | truth table per kind: kind-1 with/without `whole_line`; kind-2/3 exact-equal + near-miss (1-bit-off key must NOT match) |
+| `test_delayed_write.py` | key written at N not matchable at N (and N < N+delay); matchable at N+delay; same-entry double-write raises |
+| `test_freelist.py` | alloc/free/wrap over 2×size operations; FL-1 uniqueness; FL-2 next-cycle rule; prealloc registered-window lag vs exact mode; `free` of a free id raises |
+
+## 7. v1 Delta
+
+Entirely new — v1 has no FreeList/CAM library (v1 `violation_check` is a full linear scan over `state_lq`/`state_sq`; v1 SQ forwarding is a combinational read of `state_sq` with no hashed keys). This spec is the shared substrate that makes the registration-based RAW (D2-R2) and FreeList-based RAR possible; it retires nothing by itself (the v1 scans are retired by the RAW/RAR/PSQ specs).
+
+## 8. Open Items
+
+None.
