@@ -1413,10 +1413,25 @@ bank the writes and leave that shared and the design buys nothing.
   what kind of change it is: `+42` FTs predicted, `+40` rows allocated AND `+40` rows released
   by squash, with `ALL squashes`, `mispredict squashes`, LR/SC/store counts and every other
   architectural number identical — the same control flow, walked further between events.
-  Finding that is a trace-diff at the first divergent cycle, and it is a prerequisite for the
-  per-bank port restructure: banking the ports is a structural edit, and shipping it on a number
-  this unexplained would make every later measurement ambiguous. Filed as #42, which is now
-  *cause-localised, not cause-unknown*.
+  Finding that is a trace-diff at the first divergent cycle.
+
+  **RESOLVED 2026-10-03 by merging `origin/pycpu`, whose `0b0f53d03a cpu: fix ff-order-dependent
+  lrsc cycles — PHYS_REG_INVARIANT moved to comb` retires the delta.** On the merged tree, under
+  `PYMTL3_DETERMINISTIC_SCHED=1`: dark gate 2453 / 2726 / 2482 / 1731 / 2392 / 1666 / **17416** —
+  HEAD's number, i.e. 2A.8b and 2A.8c are cycle-neutral, as their acceptance required — and armed
+  2457 / 17420 with the 2A.8c shadow unchanged (1007 L1 against 1008 L2 correct, 0 wrong), defer
+  censuses 0 and `l1_subset_violation` 0; suites and `cl_checker` green. **The ~1856 cycles were a
+  backend ordering defect that this package's frontend edit exposed, not caused** — which is
+  exactly why a change touching no law could move the number, and why the three single-element
+  bisect arms each landing on 19272 was measurement noise rather than a puzzle about the code.
+  **The residual, which is now the whole of #42:** the model's default schedule is
+  process-nondeterministic — three identical `plain` runs on the merged tree give **18353 / 17410 /
+  17410** while three `det=1` runs give 17416 each, because `DynamicSchedulePass` builds its stable
+  `(host_repr, func_name, src_loc)` key only when `PYMTL3_DETERMINISTIC_SCHED` or
+  `PYMTL3_SCHED_PERM_SEED` is set and otherwise iterates a Python set of function objects ordered
+  by `id()`. Rule adopted: every cycle number names its mode, and a bare number counts as
+  unverified until re-taken under `det=1`. #52's per-bank port restructure is unblocked.
+
 **2A.8c — D4's saturation bit in SHADOW, then D2 + D3 + D5.** Files: `gshare_v2_cl.py`,
 `bimodal_v2_cl.py`, `interfaces/bpu_cpred_ifc_v2.py`, BPU §2.1's row, both BTB arrays.
 - **Shadow first, and it suppresses nothing.** Sample `sat_i` from the batch read that already
