@@ -6,7 +6,9 @@
 
 ***
 
-Last updated: 2026-09-29 (**T2a LANDED (`577e4e7145`): BAC consumes the BPU's committed finalized record at P1.5 -- insert verbatim, advance bacPC, post-insert FTQFull -- generation is provisional-only under the flag, and squash/resteer void both outstanding halves. L2-off control byte-identical (bge 2727 / add 2454, 0-line retire diffs). T2b (ready port, o3_control pass-through, first composed L2-on run) is next. Also filed: task #32, a PRE-EXISTING unpinned-schedule resolve-vs-ROB defect that I first mis-attributed to T2a.**) Previously 2026-09-29 (**T1 LANDED (`fdb952715e`): the accept/finalize transport inside the BPU -- provisional accept allocates nothing, finalize allocates and emits the FTQInsertReq-shaped record; L2-off stays byte-identical, two 2A.1 pins amended to the new contract. Next is T2 (BAC consumes the finalized record).**) Previously 2026-09-29 (**RULING A adopted: 2A.2B + 2A.4 + 2A.5 merge into one package 2A.4′ -- the accept/finalize split cannot be inert at latency 0, because BAC's up_tick precedes the BPU's up_process and BAC's FTQ insert needs the finalize-produced `bb_idx`. It lands behind `cfg_l2_enable` in stages T1-T4, T1 dispatched to an implementer copy. Earlier same day: 2A.3 landed (BAC's two-PC split, cycle-exact, parity assert mutation-verified) and 2A.2 part A landed (in-flight record + accept/finalize censuses). See the 2026-09-29 Current-Focus entries.**) Previously 2026-09-29 (**2A.3 LANDED: BAC's two-PC split (`lookaheadPC` read by generation, advanced on the provisional response; `bacPC`/FTQ only on the finalize leg), cycle-exact with byte-identical retire logs, 7 new BACV2 pins, parity assert mutation-verified. Same day, earlier: 2A.2 split into two parts -- part A (in-flight record + accept/finalize censuses) landed and inert at latency 0; part B (relocating allocation into `_finalize_window`) root-caused by two probes: a deeper call frame changes nothing (3 passed), allocating from `up_process` later in the cycle breaks bge in 3 s -- so the blocker is timing, not framing, and the relocation belongs with the provisional-response latch (2A.5). See the 2026-09-29 Current-Focus entries.**) Previously 2026-09-28 (**ADR-0049 written — the complete L1/L2 multi-cycle BPU design, superseding and merging ADR-0021 — and the v2 BPU/BAC block specs updated with its configuration-scoped sections (§1.8/§3.9/§6.1/§7.1 and §4.6). Standing rule adopted: `seqnum` is diagnostic-only. Earlier same day: doc audit of the v2 specs + ADRs 0021/0047/0048 (7 wrong/stale statements fixed, status prose moved to plans). All docs-only; no code or test changed in either pass, and no commit.**) Previously 2026-09-26 (P7 squash ranges -> allocation positions MERGED to canonical (22 model files; ADR 0010 + ROB Block Spec §3.6.1-3.6.3). ADR-0048 resolve-time training (Step 1 of the L1/L2 BPU) COMMITTED as `96ee4e7923` and merged with it -- 8 code files auto-merged clean, gate ELFs still add 2453 / bne 2482 / illegal 4575 / lrsc 19290.)
+Last updated: 2026-10-02 (**ADR 0050 review round 1 complete — all four open questions ruled, and D4 replaced on the user's proposal. The headline: the checkpoint stores no counter VALUE (still rejected) but one SATURATION BIT PER MEMBER, used as a filter that skips a training write iff the prediction was correct AND the counter was already saturated in that direction at predict time; mispredicts always train. The argument that beats the rejected value copy is asymmetry — a value copy can write a wrong number, this bit can only OMIT a write, so staleness is one-directional and confined to same-cell aliasing behind an intervening mispredict (the only events that clear the bit, 3→2 and 0→1, are by definition mispredicts, and those are never suppressed). It rides `ft_bitmap` field for field: same writer (the ending FT, §3.1 step 6), same slot key, same 16 bits — invariant I-A "one member-bearing FT per BB" is what makes that the whole member set — same row lifetime, and §3.4-2's `ft_off` derivation already reaches any member with no new lookup. No new port: `_batch_lookup_method` already reads every member's cell for its `>= 2` direction test, so `== 3`/`== 0` is wider decode of the same 2-bit word. Two bits per member, one per table, because L1 and L2 saturate independently — which makes a one-sided train NORMAL traffic and forces `cpred_train_pair_skew` to be split into dropped_leg vs filtered_leg or it stops meaning what it says. R1: the bypass feeds the PREDICT read for both arrays, and that is what decouples visibility from buffer depth — ADR-0021 §7's install-visibility gate stops being a free consequence of the commit edge and becomes a functional requirement on the bypass, so §7.1 must state the lookup-path younger-reads-older-write law that no spec has ever said. R3: three depth knobs, not two, because a fill's buffer entry holds a whole window while an install's holds one record — an entry-width difference is a class difference. R4 needed a SECOND pass and is on the record as a refutation of my own question wording: the first answer (MSB-will-not-change) is provably equivalent to "the prediction was correct", because direction IS the MSB and no correct-prediction train can move it, so it collapses the filter into ADR-0048's deleted squash-mode, parks every warm branch at 2/1 where one transient anomaly flips its direction, and saves exactly one write per branch warm-up over strict saturation. Ruled: strict saturation. Consequence for D6, which was dead as written: deciding "already saturated" at the resolve means reading the cell, which IS the RMW read the suppression claimed to save — so D6 is now D4's consequence and must drop before the bank is claimed. Sequencing amended: shadow census (right-skip vs wrong-skip) before any write is dropped, and D2's bank sweep runs against FILTERED traffic, because paying 16 banks' entropy cost to parallelize writes the filter suppresses is the one way this design could end up worse than today. Residual open: cPred-L1's bank count (R2). Docs only — no model or test line changed, nothing committed.**)
+
+Previously 2026-09-30 (**T7c LANDED: `ready` is a real BPU->BAC port, BAC holds on it BEFORE the window read, §6.1's `Ready`/`Busy`/`FinalizeStall` are named and derived, and the armed `hist_full` reject is retired per §3.9 (the one-cycle reject stays). Retiring it was first measured as moving `rv64ua-p-lrsc` armed +1874 cycles; **that number is WITHDRAWN** — it was one run each side, and armed `lrsc` is bimodal (17420 / 19294) on BOTH trees, so the delta means nothing and there is a real determinism regression to explain (task #42). Dark byte-identical. The F-72 forward-progress detector had to become configuration-aware in the same package — its `blocked` conjunct was `predict_refused`, a one-cycle signal. On the record: an intermediate double-gate made `ready_hold_cycles` read 0 and I explained that as upstream blocking; it was an unreachable arm.**) Previously 2026-09-30 (**T7a LANDED: §3.9's triple compare exists, censused by reason (`triple_compared`/`retry_shape`/`retry_target`/`retry_total`), consumes nothing, 16 new pins. It paid for itself by refuting its own first result: the retries it reported were two laws the compare had skipped -- the L2 triple must be read over the FT's forward range (BAC filters L1's read by `start_pc`, the probe does not) and step 4b's targetless demote applies to the L2 side too. Amends T6: §2.4 means a non-conditional member is not a counter question, so `member_disagreements` 3 -> 0 and the "non-vacuity" line in T6's acceptance is withdrawn. All ten locally-runnable ELFs now report `retry_total == 0`, so T7b's retry leg may NOT be built on them -- it needs the branch-dense microbench §6.5 already names. L2-off byte-identical.**) Previously 2026-09-29 (**T2a LANDED (`577e4e7145`): BAC consumes the BPU's committed finalized record at P1.5 -- insert verbatim, advance bacPC, post-insert FTQFull -- generation is provisional-only under the flag, and squash/resteer void both outstanding halves. L2-off control byte-identical (bge 2727 / add 2454, 0-line retire diffs). T2b (ready port, o3_control pass-through, first composed L2-on run) is next. Also filed: task #32, a PRE-EXISTING unpinned-schedule resolve-vs-ROB defect that I first mis-attributed to T2a.**) Previously 2026-09-29 (**T1 LANDED (`fdb952715e`): the accept/finalize transport inside the BPU -- provisional accept allocates nothing, finalize allocates and emits the FTQInsertReq-shaped record; L2-off stays byte-identical, two 2A.1 pins amended to the new contract. Next is T2 (BAC consumes the finalized record).**) Previously 2026-09-29 (**RULING A adopted: 2A.2B + 2A.4 + 2A.5 merge into one package 2A.4′ -- the accept/finalize split cannot be inert at latency 0, because BAC's up_tick precedes the BPU's up_process and BAC's FTQ insert needs the finalize-produced `bb_idx`. It lands behind `cfg_l2_enable` in stages T1-T4, T1 dispatched to an implementer copy. Earlier same day: 2A.3 landed (BAC's two-PC split, cycle-exact, parity assert mutation-verified) and 2A.2 part A landed (in-flight record + accept/finalize censuses). See the 2026-09-29 Current-Focus entries.**) Previously 2026-09-29 (**2A.3 LANDED: BAC's two-PC split (`lookaheadPC` read by generation, advanced on the provisional response; `bacPC`/FTQ only on the finalize leg), cycle-exact with byte-identical retire logs, 7 new BACV2 pins, parity assert mutation-verified. Same day, earlier: 2A.2 split into two parts -- part A (in-flight record + accept/finalize censuses) landed and inert at latency 0; part B (relocating allocation into `_finalize_window`) root-caused by two probes: a deeper call frame changes nothing (3 passed), allocating from `up_process` later in the cycle breaks bge in 3 s -- so the blocker is timing, not framing, and the relocation belongs with the provisional-response latch (2A.5). See the 2026-09-29 Current-Focus entries.**) Previously 2026-09-28 (**ADR-0049 written — the complete L1/L2 multi-cycle BPU design, superseding and merging ADR-0021 — and the v2 BPU/BAC block specs updated with its configuration-scoped sections (§1.8/§3.9/§6.1/§7.1 and §4.6). Standing rule adopted: `seqnum` is diagnostic-only. Earlier same day: doc audit of the v2 specs + ADRs 0021/0047/0048 (7 wrong/stale statements fixed, status prose moved to plans). All docs-only; no code or test changed in either pass, and no commit.**) Previously 2026-09-26 (P7 squash ranges -> allocation positions MERGED to canonical (22 model files; ADR 0010 + ROB Block Spec §3.6.1-3.6.3). ADR-0048 resolve-time training (Step 1 of the L1/L2 BPU) COMMITTED as `96ee4e7923` and merged with it -- 8 code files auto-merged clean, gate ELFs still add 2453 / bne 2482 / illegal 4575 / lrsc 19290.)
 
 Last updated: 2026-09-26 (**seqnum AGE-KEY removal — A′+B+C+LQ-bit IMPLEMENTED, MERGED to canonical, gate PASS; COMMITTED --no-verify.** Closes the Phase-4 closeout's filed item (2)+(3). Design A′: commit's IEW-squash age guard replaced by an SRE cancel test — indexed `sre_id` lookup (no CAM), `sre_id` carried on both squash paths incl. the violation path's load-on-load snoop fire site; `youngest_seqnum` demoted to a raising checker. Design B: LSQ store→load violation scan re-keyed onto the SQ allocation snapshot (`sq_snap` per LQ entry / `sq_alloc` per SQ entry); `youngest_older_store_sq_idx`, `clear_youngest_pointer` and the LQ-wide equality CAM DELETED; new load-side selector bit `older_stores_scanned` (set from the SQ watermark when a scan drains the load's older-store backlog) with a pop hold while unset — every older store is guaranteed to check the load. Design C: same-cycle pending-insert guard re-keyed onto `dispatch_slot`. Seqnum verdicts retained as shadow checkers that RAISE on divergence — no switches, no fall-back. `from_dict` holes fixed (`IEWCommitMispredictInst.ic_misp_sre_id`, `IEWToCommitReq.ic_squash_rob_idx`, `IQIssueReq` uop_type/lq_idx/sq_idx both ways, `FUOperandReq.from_dict` added). Docs: new **ADR 0042**; ADR 0034 amendment; spec-audit amendments across 8 block specs + ADR 0010/0016/0041 + 2 CONTEXTs; block-test fixtures migrated. Gate `det=1 PYTHONHASHSEED=1 seed 42`: **cycle-EXACT vs the recorded baseline** — add 2453 / bne 2482 / sw 2382 / illegal 4575 / lrsc 19290, PASS exit=1, no raises (the interim "cycle drift" report was a det=0-vs-det=1 env mismatch, resolved — plan-set §17); block suites green at baseline (Commit 70, ROB 59, IEW 112, LQCore 121, LSQParent 265, SQStore 117, Dispatch 47, O3Control 45); checker non-vacuity recorded, 0 divergences. Plan-set `docs/superpowers/plans/2026-09-26-plan-set-seqnum-age-key-removal.md` (§1–17).)
 
@@ -14,6 +16,191 @@ Last updated: 2026-09-26 (**seqnum-removal Phase-4 closeout — grep audit + doc
 
 Last updated: 2026-09-26 (**P7 — squash ranges → allocation positions — MERGED to canonical; gate PASS.** 22 model files; ADR 0010 + ROB Block Spec §3.6.1–3.6.3 updated. Four gate ELFs PASS exit=1 and cycle-identical to pristine HEAD under `PYMTL3_DETERMINISTIC_SCHED=1` (add 2453 / bne 2482 / illegal 4575 / lrsc 19290). `rv64ua-p-lrsc` under `tools/diag/commit_log.py` default env `--max-cycles 20000`: 3/3 `# HALTED cyc=17417 exit=1`, zero asserts (pristine control 2× `cyc=19171`). `rv64mi-p-illegal` normalized architectural commit stream vs pristine: 0-line diff (B1 closed). `cl_checker --fv-strict` from inside the tree: No violations. The stopped-merge **B2 defect** — the walk Phase-2 START had been re-keyed to `_state_ckpt_alloc_no`, emitting ZERO replay beats → `PHYS_REG_INVARIANT DOUBLE-ALLOC` — is fixed: Phase-2 starts at the oldest live entry (canonical semantics), and `_state_ckpt_alloc_no` / `_state_ckpt_alloc_no_slots` are save/restore-maintained diagnostic mirrors only. The audit's new per-site cross-check against the plan-set P7 site-map scope caught exactly this defect class. Committed (`f1bc4e2e2f` model, `c217fa8099` block-test fixture migration).)**
 ## Current Focus
+
+## Current Focus
+
+**2026-10-01/02 — ADR 0050 (front-end array port model) written and reviewed; nothing
+implemented.**  Authority: `docs/superpowers/o3_core/adr/0050-array-port-model-ft-writes-banks-write-buffers.md`.
+Two rulings opened it: cPred training becomes **per member** (code follows §6.5/§3.8, not
+today's one-write-per-resolve at `bpred_unit_v2_cl.py:3304`), and the port model replaces
+the FT-granular-write idea after the user's observation that **installs cannot coalesce** —
+a resteer or mispredict squashes every younger instruction, so the next resolve is a
+different *window*, not a second record of the same one. §3.6's `(set, tag)` merge therefore
+fires only on the `L1 ← L2` fill, and never at all in L2; budgeting ports around a merge that
+does not happen was the wrong abstraction. What replaced it: BTB banked by **set index**
+(cannot be finer — the target pool, the LRU row and the slot claims are all set-local), each
+bank with its own install buffer, port, and **its own depth-1 MRU slot** (the finding that
+would have made the whole design a no-op: `_pending_mru` is array-wide, so banking the write
+path while leaving that shared buys no read throughput), plus one window-wide L1 write that
+makes a fill a single operation and stops the partially-placed-fill assert from being
+reachable. cPred banked at both levels with the S21b rule generalized, so an FT's members
+land in distinct banks by construction — and the cost is **index entropy, not area**
+(`log2(num_counters) − b` bits left to the history), with `b ≤ 4` a structural bound and
+`num_banks = 16` the only fully conflict-free point. `btb_num_banks` and `cpred_num_banks`
+are separate knobs by ruling.
+
+- **D4, the item that changed shape under review.** See the Last-updated line above for the
+  saturation-bit filter, its asymmetry argument, its `ft_bitmap` home, and the R4 refutation.
+- **What this ADR does NOT change.** ADR-0049 §9's priority order and `L1 ⊆ L2`; ADR-0048's
+  one-writer training event (per-member is more writes **per event**, not more writers); the
+  retry/fill realignment loop; TAGE's phase-2B placement — though D2's bank rule is exactly
+  what §11's `gindex` needs, so it should land *before* TAGE.
+- **2026-10-02, same package: §1(b) retracted, and the first real measurements landed.**  The
+  premise that cPred training had to become k-writes-per-resolve was **wrong** — §1.3 ("a
+  branch resolves once, so it trains once"), §3.8's Ports note ("`IssueWidth_Branch = 1` … a
+  single pending slot, **no vector**") and §7.1 ("one batch read + **one train write** per
+  cycle") all pin one write per cycle, and the transport enforces it with asserts end to end
+  (`write_back_cl.py:877` → `iew_cl.py:216` → `bpred_unit_v2_cl.py:3147`).  The misreading came
+  from §6.5's anchor row, which used the GHR-repair expression `H₀ << k_i | 0^k_i` as if it
+  were a counter index; §1.6.2 is normative and differentiates members by their own PC.
+  **Ruling: mechanism (a) is kept, throughput comes from multi-banking.**  Spec §6.5 and §7.1
+  amended; ADR-0050 D2's justification moved from writes to the **batch read**, D3's burst
+  clause scoped to the BTB, D4/D6 re-motivated as read-port accounting (§7.1 never charges the
+  RMW's read), D5's buffer sizing term corrected.
+- **Measured, with two retractions on the record.**  New `ft_k0`..`ft_k16` histogram census
+  (+7 pins in `test_bpu_v8a_k_hist.py`, incl. the k=2 non-vacuity case that resolves #38 — the
+  counter was never missing a *writer*), `transport_census.py` reports it with both identities
+  checked and gained `--elf` so `riscv-tests/benchmarks/` can reach it.  **k is bimodal by
+  program**: ISA ELFs / `memcpy` / `mt-memcpy` all `kmax = 1`; `dhrystone` 0.73% at k≥2;
+  `median` **30.2%** (k=3 alone 24.3%).  A first read from dhrystone alone concluded 16 banks
+  sizes to a phantom demand — **withdrawn when median disagreed by 41×**.  And
+  `retry_total == 1932` on starved dhrystone was announced as task #40 solved — **cancelled by
+  the default-geometry control, which gave 0**.  The answer is `median` armed at **shipped**
+  geometry: `retry_total == 42` in **three separate processes** (cycles moved 47875/47896, the
+  count did not), every conservation law PASS, `halted exit=1`, and it exercised
+  `ready_hold_cycles = 2025` / `finalize_stall_cycles = 14435` on a completing program for the
+  first time.  **#40 is closed at 0.15% of compares**; `retry_target == 0` in every program and
+  geometry, so T7b's target arm must be pinned by construction, not waited for.
+- **Next.**  **#42 armed-`lrsc` bimodality is now T7b's only remaining gate** — a retry leg
+  multiplies exactly that sensitivity, and #40 is no longer one of the blockers.  Then 2A.8b
+  (D1 banking) → 2A.8c (D4 shadow + D2/D3/D5) → T7d → T7b → 2A.8d.  Suite green at **406 + 1
+  xfail**; the dark gate numbers are unmoved by the instrument (`add` 2453, `bne` 2482).
+- **Uncommitted, all of it.** T7a + T7c + the `ready` consolidation/fold (model:
+  `bpred_unit_v2_cl.py`, `bac_v2_cl.py`; 3 amended + 2 new BPU test files;
+  `tools/diag/transport_census.py`; the BPredUnit block spec; this ADR; the plan doc), plus
+  2A.8a's instrument (`ft_k*` in `bpred_unit_v2_cl.py`, `--elf` + histogram in
+  `transport_census.py`, new `test_bpu_v8a_k_hist.py`) and the §6.5/§7.1 spec amendments.
+  Awaiting the user's word to commit.
+
+**2026-09-30 — T7c LANDED: `ready` as a port, §6.1's named states, the armed
+`hist_full` reject retired.**  Authority: plan
+`2026-09-28-plan-2a-l1-l2-transport.md` §"T7c".
+- **The port.** `bpu.ready(tid)` is a `CalleeIfcCL` reading the SAME
+  pending-inclusive occupancy the accept leg refuses on: one expression, two
+  readers, so BAC's hold and the BPU's refusal cannot disagree about the cycle they
+  are made in.  Deliberately ONLY the bound — §1.8's "transitively when finalize
+  stalls" means the ring filling, not a second test; a `ready` that also watched the
+  pools would stall fetch for windows that need no row.  BAC's hold sits BEFORE the
+  window read, because `BTBv2CL._window_req` buffers an MRU promotion and a held
+  cycle that still reads the array is not held.
+- **The retire.** Armed, pools-short no longer refuses at accept: the window enters
+  the ring and the finalize stall (T3b) holds it, touching no committed state.  Dark
+  keeps its reject (§5.5).  `Retrying` is NOT shipped — T7b's — and its absence is
+  pinned.
+- **The interaction the plan missed.** The F-72 forward-progress detector's "blocked"
+  conjunct was `predict_refused`, the ONE-CYCLE signal; under the transport that is
+  now always false, so the detector would have gone blind in exactly the
+  configuration with the new deadlock shape.  It reads `finalize_stalled` when armed
+  and `predict_refused` when dark, and the retire ships together with that term as
+  2A.6 requires.
+- **Measured (`rv64ua-p-lrsc`, pinned seed).** pre-T7c armed 17420 cycles / 1609
+  accept refusals / no port; T7c armed **19294** / **0** refusals / **3868** holds /
+  13439 finalize-stall cycles; dark **19290** / 3646 refusals, unchanged.  The armed
+  config used to run FASTER than the one-cycle machine, because a refused accept skips
+  forming an FT at all — the retired leg was not redundant with the stall, it was
+  flattering the configuration.  Every other armed ELF is unchanged to the cycle with
+  `ready_hold_cycles == 0`: the port is live only under real pool pressure.
+- **Correction.** An intermediate version carried two gates at one site (an armed-only
+  early return ahead of the census-bearing one), so the census read 0 and I reported
+  that as "BAC blocked upstream".  It was an unreachable arm; deduping produced the
+  +1874 above and turned the census on.
+- **New instruments.** `predict_refused_cycles` (the existing `predict_refused` is a
+  per-cycle PULSE, so an end-of-run read reports only the last cycle — either claim
+  about the retired leg was unfalsifiable before this), `finalize_stalled`,
+  `finalize_stall_cycles`, `bpu_status`, plus a driver-side `refused_cycles` sum that
+  reads the same fact off an unedited control tree.
+- **Verified.** L2-off byte-identical (add 2453 / bge 2726, 0-line retire-log diffs at
+  877/556 commits; gate bge/bne/bgeu pass).  BPredUnitV2 **405+1xf** (11 new pins),
+  BACV2 110, FTQ 168, Fetch 208, Decode 115, Commit 70, FrontEnd 19.
+- **Consolidation (same package, 2026-09-30).**  T7c had left the bound described
+  three times --- `predict_ft.rdy()` tested it, the callee refused it, `ready(tid)`
+  reported it.  Now one predicate (`_ready_now`) with two views: `ready(tid)` is the
+  per-thread level BAC consults, `predict_ft.rdy()` its any-tid reduction.  **Then
+  the user waived R20 and the fold went one step further: the separate `ready` port
+  is DELETED** (`s.ready`, and BAC's `s.bpu_ready` rung with it) --- §1.8's `ready`
+  IS `predict_ft.rdy()`, the CL idiom for "may I send", so the level and the
+  acceptance test are one object and cannot drift into disagreeing.  Cost stated in
+  the code rather than buried: `rdy()` takes no tid, so it is the any-tid reduction
+  and one thread filling its ring closes the port for all --- the same statement at
+  `numThreads == 1`, coarser beyond, and that is what the waiver buys.  **§1.8's
+  `ready` row now needs an amendment** ("`ready` is `predict_ft`'s guard --- BAC may
+  not issue while it is low") or the spec table describes a signal that no longer
+  exists.  **And a retraction with a nastier tail:** my earlier "+1874 cycles from
+  the retire" was one run each side.  Ten-run controls say the truth is worse --- T7
+  introduced a second mode on armed `lrsc`: PRE-T7c 17420 in 10/10 runs, CURRENT
+  17420 x7 / 19294 x3, while dark (19290) and armed `add` (2457) stay single-valued
+  6/6 on both trees.  The modes are distinct executions, not one run measured twice
+  (mode B carries 42 more accepts, 2 more rows, 1832 more finalize-stall cycles).  So
+  the cycle delta is void AND there is a real determinism regression to explain ---
+  task #42, with an attribution control (T7a present / T7c absent) running.  T7b must
+  not start before it is understood: a retry leg multiplies exactly this sensitivity.
+  The callee's over-bound **refusal became a raise** --- with §3.9's retire, a refusal
+  there has nothing to mean, and a tolerant path was the only thing letting a caller
+  that never read `ready` hide the violation in a census.  **Measured
+  behavior-neutral**: every composed number identical (dark 2453/2726/19290 with 3646
+  refusals, armed 2457/2730/2396/19294 with 3868 holds, 0-line dark retire diffs,
+  gate passes).  Consequence worth remembering: armed `predict_refused` can no longer
+  pulse at all, so it is purely the one-cycle configuration's signal.  Six pins
+  re-derived (refuses -> raises, all side-effect assertions kept), BPredUnitV2 **406
+  + 1 xfail**.  Known limit stated: `rdy()` takes no arguments, so at
+  `numThreads > 1` it is coarser than `ready(tid)`; they coincide at one thread.
+- **Next.** T7b stays gated on task #40 (no local composed run disagrees; armed
+  `lrsc` is where the stall and the port are live, and that is not a disagreement
+  case).  T7d needs the three rulings.  T7a+T7c are uncommitted.
+
+**2026-09-30 — T7a LANDED: §3.9's triple compare, censused by reason, consuming
+nothing.** Authority: plan `2026-09-28-plan-2a-l1-l2-transport.md` §"T7 —
+decomposition" + the T7a landing report.
+- **What it is.** Finalize now forms the L2 triple `(terminal_slot, end_pc,
+  pred_target)` from what the in-flight record already carries — in the SAME pass
+  as T6's per-member vetting, so no counter is read twice — compares it in **slot**
+  space (never list index: the two stages read two arrays and index differently),
+  and counts the difference by reason. `terminal_slot` is a new carried field,
+  written at accept where the index still names its own list. 16 pins in
+  `test_bpu_v7_triple_compare.py`; nothing consumes the census, and cycles prove
+  it (armed `add` 2457 / `bge` 2730, unmoved from pre-T7a).
+- **It earned its keep by refuting itself.** The first version reported
+  `retry_shape` 2 on add/bge/sw and 3 on jalr — and in EVERY event L1 and L2 held
+  the **identical** record, so the census was measuring the compare's own reading
+  rules. Two laws came out of it, both now pinned: (1) the L2 triple is read over
+  the **FT's forward range** — BAC filters its L1 window read by `start_pc`, the
+  probe does not, and a branch behind the FT's start is not a member of it (the
+  four `-p-` events were the reset vector's slot-0 jump sitting behind
+  `start_pc=0x80000004`); (2) **step 4b's targetless demote applies to the L2
+  triple too** (jalr's three were `IndirectUncond` records whose target reads back
+  0, the null pool slot). Left unfixed, T7b would have thrashed a retry on every
+  mid-window entry and it would have looked like the mechanism working.
+- **Amends T6.** §2.4 says a non-conditional member is not a counter *question*;
+  T6 read every member's cell, so an untrained counter under a forced-taken L1
+  answer counted as a direction disagreement. `member_disagreements` 3 → 0 and
+  `cpred_l2_reads` 36/37 → 31/32 on add/bge. **T6's "`member_disagreements > 0` on
+  a branch-heavy ELF" acceptance line is withdrawn** — per-member vetting is real
+  (the pins show it firing) but these tables do not disagree on these ELFs.
+- **Instrument, not just model.** `transport_census.py` was naming two T6
+  attributes that do not exist (`cpred_train_l1/_l2`) — a census the instrument
+  cannot find prints nothing at all and looks like an absent feature, so
+  unresolvable names are now reported as `MISSING ATTRIBUTES` and FAIL the verdict.
+- **The honest gap.** After both refutations, `retry_total == 0` on all ten
+  locally-runnable ELFs (rv64ui-p-{add,bge,bne,bgeu,jal,jalr,beq,sw}, rv64uc-p-rvc,
+  rv64ua-p-lrsc), with `triple_compared == finalize_count` on every one. **T7b's
+  retry leg must not be validated on these** — it needs the branch-dense
+  microbench §6.5 already lists as a required TDD anchor, or a starved L1 geometry.
+- **Verified.** L2-off byte-identical (add 2453 / bge 2726, 0-line retire-log
+  diffs at 877/556 commits, gate `bge/bne/bgeu` pass); BPredUnitV2 **394+1xf**,
+  BACV2 110, FTQ 168, Fetch 208, Decode 115, FrontEnd 19.
+- **Next: T7b** — the `front` registers and the RETRY leg — gated on producing a
+  composed case where the compare actually disagrees. The three T7d law questions
+  are unchanged and still open.
 
 **2026-09-26 — seqnum AGE-KEY removal DONE (A′ SRE-cancel + B sq_snap scan + C dispatch_slot + load-side `older_stores_scanned` bit), merged to canonical and COMMITTED; closes the closeout's filed (2)+(3).** Authority: plan-set `docs/superpowers/plans/2026-09-26-plan-set-seqnum-age-key-removal.md` (§1–17: designs, grill rulings, experiment log, verification), new **ADR 0042** (age keys = allocation positions; the SRE cancel test; the sq_snap snapshot; the load-side bit with both halves of the bound proof; the raising-checker policy).
 

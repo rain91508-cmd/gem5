@@ -68,6 +68,33 @@ snapshot taken before the 2A.0 admission fix, which is the change that really
 moves that number). Consequence: **2A.1b is withdrawn** — the schedule-float
 thesis it was built on had no evidence behind it.
 
+**Remaining order as of 2026-10-02, corrected the same day** (the first version of this list
+opened with a training fix that turned out to be already implemented — ADR-0050 §1(b)).
+T1–T6, T7a and T7c are landed (T5 `b9eed42186`, T6 `4b8a3d060e`; T7a/T7c and the `ready` fold
+are committed-pending in the working tree).
+
+```
+  2A.8a   measure k: branch-dense microbench + members-per-window histogram
+             ── LANDED (histogram + pins + measurement); the authored ELF is
+                demoted because median.riscv already gives 30% multi-member windows
+  #40     a composed L1/L2 disagreement       ── MET at shipped geometry:
+                median.riscv armed default, retry_total 42 three runs running,
+                every law PASS.  See the T7b precondition note.
+  #42     armed-lrsc bimodality               ← STILL BLOCKS T7b
+  T7b     front registers + the RETRY leg     ← unblocked on evidence, gated on #42
+  2A.8b   D1 BTB banking, per-bank buffers + MRU slots, L1 window-wide fill
+  2A.8c   D4 sat bit in SHADOW + D2/D3/D5 banks, buffers, drop vocabulary
+  T7d     write-law sweep over the new ports  ← ADR-0050 closed its 3 blocking questions
+  2A.8d   D6 suppression enabled + the §7.1/§3.9/§6.5 amendments
+```
+
+**Every step in 2A.8 is cycle-neutral in the dark configuration.** This package used to open
+with a training behavior change that would legitimately move dark cycle counts and force a
+one-time re-baseline of the gate numbers; that change turned out to be already implemented, so
+the exception is withdrawn and the **inert-through-2A.4 property above holds for the whole
+remainder of the plan**. §5's risk 6 (the two opposite acceptance criteria) is withdrawn with
+it — there is no longer a step that must move cycles to be correct.
+
 ### 2A.0 — S6: update-if-disagreeing — **DONE**, measured cycle-neutral
 - **Files:** `o3/btb_v2_cl.py` (`_write_cell` / update path: skip the write when
   `target`, `br_type` and the class flags already match), `o3/bpred_unit_v2_cl.py`
@@ -659,7 +686,7 @@ exercised); (c) `transport_census.py` gains `--l2 N` reporting peak vs bound; (d
 BACV2/BPredUnitV2 green at their new baselines, with the bound pins amended from 1 to
 the configured value and a new pin that a void clears a **multi-entry** ring.
 
-#### T5 — the L2 access path: probe at accept, allocate-always-in-L2, L1 ← L2 fill — **IN PROGRESS**
+#### T5 — the L2 access path: probe at accept, allocate-always-in-L2, L1 ← L2 fill — **LANDED `b9eed42186`**
 
 **Why this is the next package and not the retry.** §3.9's `RETRY` compares
 `(terminal_idx, end_pc, pred_target)_L2` against the provisional triple. There is
@@ -723,7 +750,7 @@ plus a `front` copy) and the §3.9 triple compare + retry + kill set; T7 = 2A.6'
 `ready`/`Busy`/`FinalizeStall`/`Retrying`, retiring the accept-side `hist_full`
 reject in the armed configuration, and the full write-law sweep; then 2B = TAGE.
 
-#### T6 — cPred-L2: the second counter stage that vets every member — **AUTHORIZED, dispatch serialized behind T5**
+#### T6 — cPred-L2: the second counter stage that vets every member — **LANDED `4b8a3d060e`; its non-vacuity acceptance line later withdrawn by T7a**
 
 **Confirmed missing, by search rather than memory:** zero hits for `cpred_l2` /
 `l2_cpred` / `CpredL2` across `o3/`, `o3/interfaces/` and `params.py`. The BPU holds
@@ -829,15 +856,511 @@ actually differ across permutation seeds before calling any sweep evidence.
   tests are the ones that will argue — expect to re-derive them, and keep them as
   one-cycle-configuration tests if `L2Enable=false` still supports the leg.
 
+#### T7 — decomposition, as sequenced after T6 landed (2026-09-30)
+
+T6 was re-scoped to cPred-L2 (the plan's original "T6 = front registers + retry"
+moved here), so 2A.6 now owns four separable laws. They are serialized because all
+four touch `_do_finalize`, and each one's evidence is the previous one's regression
+baseline:
+
+**T7a — the §3.9 triple compare, READ-ONLY.** Compute the L2 triple from what the
+record already carries (`l2_resp` + `tag_image`) and census the disagreement **by
+reason**; consume nothing, change no control flow.
+- **The terminal is compared by SLOT, never by list index.** T6 established the
+  reason and the re-keying helper (`_slot_dir_of`): the two member lists come from
+  two different array reads, so the k-th record of each is not the same branch.
+  The record therefore gains one carried field — the provisional terminal's
+  absolute slot — written at accept where the index is still meaningful.
+- **What the L2 stage owns, and what it therefore may not answer.** §1.8's array
+  rows make the L2 stage exactly BTB-L2 + cPred-L2; RAS and iPred are single-stage.
+  So an L2 terminal that is a `return`/`indirect` at a slot L1's terminal was not
+  has **no L2 target**, and inventing one would be a second lookup. That case is
+  reported as a *shape* retry — which is also what §3.9's "the triple subsumes
+  every trigger" bullet says to do, since I-B turns a direction difference into a
+  shape difference. A target difference is therefore only claimed when the terminal
+  slot is the SAME and its class is BTB-owned (`direct`/`call`), where
+  `rec.target` is a legal answer.
+- **Step 4b's demote law applies to the L2 triple too.** `{terminal >= 0,
+  target = NO_PRED_TARGET}` is not a prediction on either stage; comparing an
+  undemoted L2 triple against a demoted provisional one would census the demote as
+  a disagreement.
+- **Reasons censused:** `retry_shape` (terminal slot or `end_pc` differ),
+  `retry_target` (same slot, different BTB-owned target), `retry_total`.  Plan
+  2A.7 names exactly this "by reason" split.
+- **Non-vacuity.** `retry_total > 0` on at least one branch-heavy ELF, and a
+  mutation that deletes the compare must take `member_disagreements`' companion
+  numbers to zero without changing anything else. If the compare is zero
+  everywhere, T7b has no evidence to justify the restore and that is the finding.
+- **Zero cycles may move** — armed and dark. A cycle move at T7a means the compare
+  is already feeding control flow.
+
+**T7b — the `front` registers and the RETRY leg.** The §3.9 `advance` line is
+unimplemented: the GHR pushes stayed at accept, so accept and finalize advance the
+same register and there is no `front` to restore *from*.  This package introduces
+the committed view per speculative register (cPred GHR first — RAS `saved_tos`
+already travels in the record), advances it with the FINAL direction bits at
+finalize, and makes `lookahead ← front` + kill-younger exact.  BAC's half already
+exists (`_state_lookaheadPC` vs `_state_bacPC`); the §1.8 `retry` message is the
+missing edge.
+
+**T7c — `ready` as a port, §6.1's `Busy`/`FinalizeStall`, retiring the armed
+`hist_full` reject.**  Landed — see the T7c report below.
+
+**T7d — the write-law and port sweep.**  §3.9's priority (older squash → younger
+resteer → **fill → update**) extended to the T6 training writes, which made the
+resolve a third writer on the same arrays.  **The three law questions that blocked it are
+CLOSED (2026-10-02), and the answers came from ADR-0050's review rather than from a sweep** —
+which is what re-sequences this rung:
+
+1. *what counts as a collision between two counter-table writes in the same cycle* → a
+   **per-bank-port** collision, and the two tables are separate ports (task #45, whose own
+   acceptance line is the forced non-vacuity test).
+2. *a fill wider than the 8-entry install buffer* → **the question dissolves.** D1 makes the
+   `L1 ← L2` fill one window-wide write per bank, so it is never partially placed and never
+   "wider than" a buffer whose entries are whole windows (D5's never-droppable row).
+3. *queue or port* → **both, under two names** (D5): a queue refuses admission and costs
+   latency, a port arbitrates and loses writes. `l1_update_dropped` currently straddles the
+   two and must be split before any sweep reads it.
+
+**T7d therefore runs after 2A.8b and 2A.8c, not before them.** A priority sweep over
+array-wide single ports would validate the resource set the banking step then replaces, and
+its numbers would be evidence about a model that no longer exists. The priority *order* is
+unchanged by any of this — ADR-0050 refines §9's port story and leaves the order intact.
+
+#### T7a — the §3.9 triple compare, read-only — **DONE 2026-09-30**
+
+Landed as specified: `_do_finalize` forms the L2 triple from what the in-flight
+record already carries (one pass, so no member is read twice), compares it in
+**slot** space against the provisional triple, and counts the difference by
+reason.  Nothing consumes the census.  New instruments `triple_compared`,
+`retry_shape`, `retry_target`, `retry_total`; one carried field
+`terminal_slot`; 16 pins in `test_bpu_v7_triple_compare.py`.
+
+**The package earned its keep by refuting itself, not by adding a number.**  The
+first version reported `retry_shape` 2 on `add`, `bge` and `sw` and 3 on `jalr`,
+and every one of those events had L1 and L2 holding the **identical** record: the
+census was measuring the compare's own reading rules rather than any disagreement
+between the stages.  Two laws came out of it, both now pinned as regressions:
+
+1. **The L2 triple is read over the FT's forward range.**  BAC filters its L1
+   window read by `start_pc` (BAC §3.3), so the provisional triple describes the
+   part of the window at and after the FT's start; a whole-window L2 read does
+   not.  All four `-p-` events were the reset vector's slot-0/slot-2 record
+   sitting **behind** the FT (`wbase=0x80000000`, `start_pc=0x80000004` and
+   `0x80000008`).  Left in, T7b's retry would have fired on every mid-window
+   entry — which is precisely the thrash §3.9's "retries target the oldest
+   in-flight window only" is written to make cheap, and it would have looked
+   like the mechanism working.
+2. **Step 4b's targetless demote applies to the L2 triple too.**  `{terminal >= 0,
+   target = NO_PRED_TARGET}` is not a prediction on either stage, and
+   `_end_pc_of` is evaluated on the demoted value, so a targetless provisional
+   triple is `(-1, window_edge, 0)`.  `jalr`'s three events were `IndirectUncond`
+   records whose target reads back 0 — the null pool slot a metadata-only record
+   holds — demoted on one side only.
+3. Related, and it **amends T6's acceptance**: the L2 stage must not consult a
+   counter for a non-conditional member (§2.4 forces those taken).  T6 read every
+   member's cell, so an untrained counter under a forced-taken L1 answer counted
+   as a direction disagreement.  `add`/`bge` at seed 1:
+   `member_disagreements` **3 → 0** and `cpred_l2_reads` **36/37 → 31/32**.  T6's
+   "non-vacuity number" was therefore partly an artifact of the reading rule, and
+   §T6's acceptance line "`member_disagreements > 0` on a branch-heavy ELF" is
+   **withdrawn** — the mechanism is real (the pins prove per-member vetting
+   fires) but on these ELFs the two counter tables simply do not disagree.
+
+**Measured, at the pinned seed, bound 2.**  L2-off is byte-identical: `add` 2453 /
+`bge` 2726 with **0-line retire-log diffs** (877 / 556 commits) against the
+pre-T7a tree, and gate `bge/bne/bgeu` pass — plus, by construction, every new line
+in the model sits under `cfg_l2_enable`.  Armed, ten locally-runnable ELFs
+(`rv64ui-p-{add,bge,bne,bgeu,jal,jalr,beq,sw}`, `rv64uc-p-rvc`, `rv64ua-p-lrsc`):
+cycles unmoved relative to pre-T7a (`add` 2457 / `bge` 2730),
+`triple_compared == finalize_count` and the conservation law hold on all ten,
+`provisional_alloc == 0` everywhere, and `retry_target == 0` everywhere.
+
+**`retry_total > 0` is NOT established by any composed run — and that is the
+honest state of the acceptance line, not a passing grade.**  After the two
+refutations above, all ten locally-runnable ELFs report zero retries.  The
+reading is that these tests are too small and too straight-line for two BTBs of
+this geometry to disagree about the forward part of a window: L2 is 16x L1, every
+install goes to both, and a capacity miss that changes the FT's terminal needs a
+working set L1 cannot hold.  The consequence for **T7b** is concrete and is now
+its precondition: the retry leg must not be built on the composed runs available
+here, because they cannot show it firing.  The mechanism has to be validated
+first on the case §6.5 already names as a required TDD anchor — the **branch-dense
+microbench**, two 2B conds inside one aligned 32B window — or on a deliberately
+starved L1 geometry.  Building the restore before that exists would repeat the
+T5/T6 pattern of shipping a mechanism whose evidence is a block test alone.
+
+**The gap law 1 exposed, and the recommended §3.9 amendment.**  The spec pins
+`finalize(w)` at **block** granularity, where `w` is an FT, and the L2 probe at
+**window** granularity (§1.8's `btb_window_req` row — "same window key, same
+cycle").  BAC filters its L1 window read by `start_pc` (BAC §3.3: an FT begins at
+`bacPC`, which is mid-window after any resteer), so the provisional triple
+describes the window's forward part while the L2 read describes the whole window.
+§3.9 says nothing about reconciling the two, and the first version of the compare
+invented retries out of that seam.  **Recommended one bullet under the `RETRY`
+block of §3.9:** *"The L2 triple is formed over the FT's own range — the records
+of the probed window at and after the FT's start PC. A branch behind that PC is
+not a member of this FT on either stage, and counting it as one is a disagreement
+the model introduced."*  That is a functional rule, so it belongs in the spec, not
+only in this file.  Law 2 needs no amendment: §3.1's step-4b demote is already
+configuration-independent and §3.9's triple simply inherits it — the code, not the
+spec, was the side that had skipped it.
+
+#### T7c — `ready` as a port, BPredUnit §6.1's named states, the armed `hist_full` reject retired — **DONE 2026-09-30**
+
+Three legs, all spec-stated, all landed together because the middle one is what
+makes the other two checkable.
+
+1. **`ready` is now a port.**  BPredUnit §1.8's row (`ready | BPU -> BAC |
+   1 | Deasserted at the in-flight bound, and TRANSITIVELY when finalize stalls`)
+   is implemented as a `CalleeIfcCL` reading the SAME pending-inclusive view the
+   accept leg uses: one expression, two readers, so the caller's hold and the
+   callee's refusal cannot disagree about the cycle they are made in.  It is
+   deliberately ONLY the bound — the stall's effect on `ready` arrives
+   transitively through the ring filling, and a `ready` that also tested the pools
+   would deassert for windows that need no row and stall a productive fetch.
+   **BAC holds on it BEFORE the window read**, not just before the predict:
+   `BTBv2CL._window_req` buffers an MRU promotion on a hit, so a "held" cycle that
+   still reads the array is not held.
+2. **The armed `hist_full` reject is retired** (§3.9: pools-short stalls
+   finalize, and the side-effect-free reject is a ONE-CYCLE mechanism that does not
+   apply).  The one-cycle reject stays exactly where §5.5 keeps it.  A
+   consequence this file did not name: the F-72 forward-progress detector read
+   `predict_refused` as its "blocked" conjunct, which is the ONE-CYCLE signal;
+   under the transport that conjunct is now always false, so the detector would
+   have gone blind in exactly the configuration with the new deadlock shape.  Its
+   predicate is configuration-aware now: armed reads `finalize_stalled`, dark
+   reads `predict_refused`.  Retire and detector term ship in one package, which is
+   what 2A.6's "its replacement must land in the same package" requires.
+3. **The §6.1 states are named.**  `finalize_stalled` (per-cycle level),
+   `finalize_stall_cycles` (census) and `bpu_status` in
+   `Ready`/`Busy`/`FinalizeStall` — DERIVED from conditions the block already
+   computes, with no state register to drift.  `Retrying` is absent, and its
+   absence is pinned.
+
+**Measured (`rv64ua-p-lrsc`, the only locally-runnable ELF with real pool pressure,
+pinned seed).**
+
+| run | cycles | accept refusals | holds on `predict_ft.rdy()` | finalize-stall cycles |
+|—|—|—|—|—|
+| pre-T7c, armed | 17420 (10 runs, one value) | 1609 | (no guard existed) | (not counted) |
+| T7c, armed — mode A | 17420 (×7 of 16) | 0 | 1609 | 11607 |
+| T7c, armed — mode B | **19294** (×3 of 16) | 0 | 3868 | 13439 |
+| pre-T7c, dark | 19290 (6 runs, one value) | 3646 | n/a | n/a |
+| T7c, dark | 19290 (6 runs, one value) | 3646 | 0 | 0 |
+
+The dark rows are the control and they are unchanged to the cycle, which is the
+point: the one-cycle reject is untouched, and dark is stable at 19290 across six
+processes before and after.  **The armed paragraph I wrote here — that the retire
+cost +1874 cycles and therefore "the armed configuration was looking better than it
+is" — is withdrawn; see the retraction below.**  What is actually true is weaker
+and more interesting: the retire moved nothing reliable, but the armed configuration
+acquired a second mode that the pre-T7c tree does not have.
+
+**Correction, on the record.**  An intermediate version carried TWO gates at the same
+site (an armed-only early return ahead of the census-bearing one), so the census read
+0 while the port went low 1866 sampled cycles, and I reported that as "BAC was blocked
+upstream on every one of those cycles".  It was not — the second gate was
+unreachable.  Deduplicating them turned the census on; the "+1874" it appeared to
+explain was never the dedup either — it was the two modes of a run that is not
+single-valued.  A claim about an unexercised arm needs a number, and a claim about a
+cycle delta needs a DISTRIBUTION.
+
+**Other armed ELFs** are unchanged to the cycle (add 2457, bge 2730, bne 2486, bgeu
+2960, jal 1107, jalr 1502, beq 2431, sw 2396, rvc 1670) with `finalize_stall_cycles`
+220--1488 and `ready_hold_cycles == 0`: the `ready` port is live only where the pools
+are actually pressured, and locally that is `lrsc` alone.
+
+**Verified.**  L2-off byte-identical: add 2453 / bge 2726 with 0-line retire-log diffs
+against the pre-T7a/T7c tree (877 / 556 commits); gate `bge/bne/bgeu` pass.  BPredUnitV2
+**405 + 1 xfail** (11 new pins in `test_bpu_v7c_ready_states.py`), BACV2 110, FTQ 168,
+Fetch 208, Decode 115, Commit 70, FrontEnd 19.
+
+**RETRACTION --- `rv64ua-p-lrsc` armed is bimodal, so no single-run delta on it is
+evidence (2026-10-01).**  The table above quotes armed `lrsc` at 19294 cycles
+(pre-consolidation) against 17420 (pre-T7c) and reads that as the retire making the
+armed configuration look better than it is.  Re-measuring the SAME tree, five runs at
+`PYMTL3_SCHED_PERM_SEED=1`, `PYMTL3_DETERMINISTIC_SCHED=1` and `PYTHONHASHSEED=1`,
+returns BOTH values, and the pairing is not seed-determined:
+
+    det=1 hash=1 : 17420 17420 19294
+    det=1 hash=2 : 19294 19294 19294
+    det=1 hash=7 : 17420 17420 17420
+    det=1 hash=13: 17420 17420 19294
+
+Ten-run controls settle the attribution, and they reverse the obvious reading:
+
+    PRE-T7c tree, armed lrsc : 17420, 10 runs, ONE value
+    CURRENT  tree, armed lrsc : 17420 x7, 19294 x3
+    either tree, dark lrsc    : 19290, 6 runs, ONE value
+    either tree, armed add    : 2457, 6 runs, ONE value
+
+So the bimodality is **not** pre-existing per-process noise that both trees share: it
+is **introduced by T7a/T7c**, it is confined to the armed configuration, and locally
+it is confined to the one ELF where the transport is actually pressured.  And the two
+modes are not one execution measured twice — each is self-reproducing and internally
+consistent, with different work in it:
+
+    mode A : cyc 17420, accept_count 5729, alloc_total 2479, stall 11607, holds 1609
+    mode B : cyc 19294, accept_count 5771, alloc_total 2481, stall 13439, holds 3868
+
+42 more accepts, 2 more rows, 1832 more stall cycles, +1874 cycles.  Something at the
+start of the run forks the fetched stream, and the fork survives a pinned schedule
+seed AND a pinned `PYTHONHASHSEED` — which points at the residual order
+nondeterminism already recorded in status.md (`DynamicSchedulePass._stable_src_loc`
+("",0) for codeless blocks, ties broken by `id()`), now with a *behavioral* consequence
+because T7c removed the accept-time early-out that used to make the order not matter.
+The 1874 magnitude is also the exact signature of BTB install-ADMISSION churn recorded
+in the 2A.0 entry, so the amplifier is plausibly the same one: whether a hot branch's
+install reaches admission, and so re-orders the set's replacement state.
+
+This invalidates every single-run comparison above built on armed `lrsc`, including
+"+1874 cycles from the retire" and the inference drawn from it.  What survives: the dark-vs-armed
+DISTINCTION (dark refuses 3646 accepts; armed refuses 0, structurally now) and the
+census lines that count events rather than cycles.  Two consequences to carry forward:
+
+* `finalize_stall_cycles` and `ready_hold_cycles` on `lrsc` are likewise
+  run-dependent (13439/3868 and 11607/1609 are the two modes' values).  Quote them as
+  a pair of modes, never as one number.
+* Any T7b acceptance criterion must be measured as a DISTRIBUTION over repeated
+  processes, or it will be mistakable for an effect.  This is the same class of defect
+  as task #32 (unpinned-schedule resolve/ROB) and the recorded `det=1` residual
+  (`DynamicSchedulePass._stable_src_loc` ("",0) ties broken by `id()`), now seen to
+  change a cycle count by ~10% on a real ELF.
+
+**T7b's precondition — task #40 — is MET at shipped geometry, on one program, three times
+(2026-10-02).**  The blocking finding since T7a was that all ten locally-runnable `-p-` ELFs
+report `retry_total == 0`: no composed run disagreed, so the restore had nothing to restore
+*from*, and the branch-dense microbench became its stated precondition. Running the existing
+instrument over `riscv-tests/benchmarks/` found the case without authoring anything:
+
+| program | geometry | compares | `retry_total` | shape / target |
+|---|---|---|---|---|
+| `dhrystone` | armed, `--l1-sets 1` (16× ratio kept) | 36912 | 1932 | 1932 / 0 |
+| `median` | armed, `--l1-sets 1 --l1-ways 1` (one-sided) | 41663 | 3208 | 3208 / 0 |
+| `dhrystone` | armed, **DEFAULT** 16×4 L1 / 256×8 L2 | 35313 | **0** | 0 / 0 |
+| `median` | armed, **DEFAULT**, complete run to `tohost` | 28184 / 28203 / 28203 | **42 / 42 / 42** | 42 / 0 |
+
+The middle row is why the first two are not the answer: the same program, seed and cycle budget
+at the geometry the model actually configures disagrees **zero** times. `dhrystone`'s retries
+were a property of a 1-set L1.  The last row is the answer, and it holds three times over —
+cycles moved 47875 / 47896 / 47896 and `triple_compared` 28184 / 28203 / 28203, but
+`retry_total` was **42 in all three processes**, so it is a number and not a mode (unlike
+`lrsc`, task #42).  Every law passes in both repeat runs:
+
+```
+accept == finalize + voided + live   30781 = 28184 + 2596 + 1      provisional_alloc == 0
+triple_compared == finalize_count    28184                          peak(2) == bound(2)
+retry_total == shape + target        42 = 42 + 0                    halted, exit=1 (real halt)
+```
+
+And the same run exercised the rest of 2A for the first time on a real program:
+`ready_hold_cycles = 2025`, `finalize_stall_cycles = 14435`, `bpu_status = Busy`.  T7c's hold
+had only ever been counted under artificial pool pressure; here the bound closes the port two
+thousand times in a program that runs to completion and exits correctly.
+
+What the result licenses:
+
+1. **#40 closes and T7b is unblocked on evidence**, with a caveat that shapes it: the rate is
+   **0.15%** of compares (42 / 28203), and only `median` produces it.  Nothing in the ISA suite
+   does, and `dhrystone` does not at shipped geometry.  A 0.15% arm is worth building because
+   §3.9 requires it, not because traffic demands it.
+2. **Reachability is an L1-capacity phenomenon.** L1 is 16 sets × 4 ways ≈ 64 windows.
+   `dhrystone`'s taken-branch window footprint fits inside that, so L2 knows nothing L1 lost
+   and the two agree by construction.  `median`'s does not.  The retry arm is therefore not
+   "rare", it is **footprint-dependent**, and the sweep of what else crosses that line is
+   `mm` / `mt-matmul`, which exceeded the local wall-clock budget and are unmeasured.
+3. **`retry_target == 0` in every program and every geometry**, starved included.  §3.9 admits
+   a target claim only when the terminal slot matches and the class is BTB-owned, so the
+   target half of T7b's restore has no composed evidence anywhere.  Building it against a
+   hypothetical would repeat the pattern the T5/T6 retractions are on the record about; T7b
+   should be the shape arm, with the target arm pinned by a block test that constructs the
+   disagreement rather than waiting for one.
+4. **The starved runs remain a legitimate test bed, not a measurement.**  They prove the
+   compare and the census work end to end on real code, which T7a could not claim, and they are
+   where a high retry *rate* can be produced on demand for T7b's tests.  They cannot estimate
+   how often the retry fires in a machine anybody would ship — that number is 42/28203.
+
+**Follow-up consolidation (2026-09-30, same package).**  T7c shipped the bound as a
+THREE-way description of one law — `predict_ft.rdy()` tested it, the callee refused
+it, and the new `ready` port reported it — which is exactly how three descriptions
+drift.  They are now one predicate (`_ready_now`) with two views: `ready(tid)` is the
+per-thread level BAC consults, and `predict_ft.rdy()` is its ANY-tid reduction.  The
+callee's over-bound **refusal became a raise**, because §3.9 retiring the predict
+reject leaves a refusal with nothing to mean, and a tolerant path was the only thing
+that let a caller which never consulted `ready` keep running with the violation buried
+in a census.  Consequences, all measured:
+
+**Second consolidation, same day (the user waived R20).**  The fold above still left
+§1.8's `ready` as its own `CalleeIfcCL`, with `predict_ft.rdy()` reducing the same
+predicate — one law, two surfaces.  With R20 waived (a port's guard MAY state more
+than the occupancy of the buffer its method writes), **the separate signal is gone**:
+`s.ready` and BAC's `s.bpu_ready` rung are deleted, and §1.8's `ready` IS
+`predict_ft.rdy()`.  That is the CL idiom for "may I send" — the level and the
+acceptance test are the same object, so they cannot drift into disagreeing.  Two
+consequences, both stated in the code rather than buried:
+
+* **The guard is coarser than the level it replaced.**  `rdy()` takes no tid, so it
+  is the ANY-tid reduction: one thread filling its ring closes the port for all.  At
+  `numThreads == 1` — every configuration that exists today — the two are the same
+  statement.  A second thread makes the coarseness real, and that is what the waiver
+  buys; it is written at the BPU raise and at BAC's gate, not left as a footnote.
+* **§1.8's row must be amended or it describes a signal that does not exist.**  The
+  table lists `ready | BPU -> BAC | 1` as an interface.  Functionally the row is
+  still exactly right (deasserted at the bound, transitively when finalize stalls);
+  what changed is that it is carried by the request port's own guard.  Proposed
+  wording for the row's Law cell: *"`ready` is `predict_ft`'s guard — BAC may not
+  issue while it is low; there is no separate signal."*  Held pending confirmation,
+  because a spec table is the contract and this is the first row whose implementation
+  is a guard rather than a wire.
+
+* **Behavior-neutral --- on the ELFs where the measurement means anything.**  Dark
+  add 2453 / bge 2726 with 0-line retire-log diffs, armed add 2457 / bge 2730 / sw
+  2396 unchanged, gate passes.  The `lrsc` row of the table above is NOT evidence,
+  and the claim that the retire moved it +1874 cycles is retracted below.  What the
+  raise does is structural: a correct caller never reaches it, so removing the
+  tolerant path changes nothing except what a violation costs.
+* **`predict_refused` is now a one-cycle-configuration signal, full stop.**  Armed it
+  cannot pulse at all (the sole armed producer was the bound refusal).  The F-72
+  detector's armed conjunct was already moved to `finalize_stalled` in T7c, so it
+  stays sound; the census comment and `test_a_caller_that_ignores_ready_raises…` say
+  so in the suite.
+* **Six pins re-derived** rather than deleted: T1's bound pin and three in
+  `test_bpu_v3a_skid_ring.py` moved from "refuses side-effect free" to "raises
+  side-effect free" — every allocation/registry/census assertion kept — one T3b pin
+  now asserts `finalize_stalled == 1` and `predict_refused == 0` where it asserted the
+  opposite pulse, and one probe loop in the T7c file became ready-aware because a
+  sampling loop is now a caller too.  BPredUnitV2 **406 + 1 xfail**.
+* **A known limit, stated not hidden:** `rdy()` takes no arguments, so at
+  `numThreads > 1` it is strictly coarser than `ready(tid)` — one thread filling its
+  ring would close the port for all.  At one thread they coincide, and that is the
+  configuration every local run uses.
+
+**Instrument additions that carry weight**: `predict_refused_cycles` (the pulse
+`predict_refused` is a per-cycle flag, so reading it at the end of a run reports only
+what the LAST cycle did — which is how "the armed reject never fired" could have been
+claimed either way), and the driver-side `refused_cycles` sum, which is what let the
+same number be read off a tree that has no census and never had to be edited.
+
 ### 2A.7 — Acceptance and instruments
 - Instruments (all already declared in the design): `predict_accept_count`,
   `finalize_count`, `retry_count` **by reason** (L2-hit / shape / target),
   `fill_count`, `l1_update_dropped`, `in_flight_max`, `zero_provisional_alloc`,
   `i1_violation` at finalize, and the **no-functional-seqnum** assertion (D1).
+- 2A.8 adds: the **members-per-window histogram** (`k` distribution, both configurations —
+  D2's bank count is sized to this and to nothing else), `sat_skip_correct` /
+  `sat_skip_wrong` (shadow only until 2A.8d), per-bank buffer occupancy and
+  `cpred_train_buf_full`, and D5's split of `cpred_train_pair_skew` into a dropped leg and a
+  filtered leg.
 - Gates: install-visibility (ADR-0049 §9) re-run; composed riscv-tests `-p-`
   suite locally; the `-v-` farm owns the wide regression (standing rule: do not
   run it locally); branch-dense microbench reporting restart rate and effective
-  FT/cycle; 5-seed sweep.
+  FT/cycle; 5-seed sweep. **Every 2A.8 step additionally holds the dark gate numbers
+  exactly** — after the §1(b) retraction there is no behavior change in this package, so a
+  dark cycle move in any 2A.8 step is a bug, not a re-baseline.
+
+### 2A.8 — Array port model (ADR-0050) — **AUTHORIZED as a package, nothing landed**
+
+Authority: `docs/superpowers/o3_core/adr/0050-array-port-model-ft-writes-banks-write-buffers.md`
+(review round 1 complete 2026-10-02, R1–R4 all ruled). It refines ADR-0049 §9 without
+superseding it, and it is a separate package rather than a T7 rung because **it changes what
+a port *is***, while T7d sweeps the write *law* over whatever the ports are.
+
+**Nothing in this package moves a dark-configuration cycle count, and that is itself the
+correction.** This package opened with a step whose premise was that the model fails to train
+per member. It does not — see 2A.8a. So the one-time re-baseline of the gate numbers this
+section used to require is cancelled, the inert property holds through 2A.8, and §5's risk 6
+is withdrawn.
+
+**2A.8a — measure `k`. (task #44 closes as no-defect; replaces "per-member training")**
+
+The retraction, in one paragraph: §1.3 says *"a branch resolves once, so it trains once"*;
+§3.8's Ports note says *"`IssueWidth_Branch = 1`, so one resolve per cycle: a single pending
+slot, **no vector**"*; §7.1 says *"one batch read + **one train write** per cycle"*. And the
+transport enforces that rather than merely omitting it — `write_back_cl.py:877` reports every
+resolved branch "correct included", `iew_cl.py:216` buffers into one slot per thread and
+asserts it free, `bpred_unit_v2_cl.py:3147` asserts again at the BPU. A k-member FT is
+therefore trained by **k resolve events over ≥k cycles**, which produces exactly the counter
+state the alleged defect wanted. **Ruling 2026-10-02: mechanism (a) is kept; throughput comes
+from multi-banking, not from batching k writes into one resolve.**
+
+What is actually missing is the measurement every decision in this package was sized without:
+**how many conditional members a window really holds.** Task #38 records that `multimember_ft`
+has no producer — no locally-runnable ELF forms a k≥2 FT at all — so D2's read-side demand (a
+batch read of up to 16 counters) has never been observed outside a unit test, and #40 has no
+composed disagreement because two tables cannot disagree about a window holding one branch.
+- **Deliverable.** The branch-dense microbench §6.5 already names as a required anchor — two
+  2-byte conds inside one aligned 32B window — plus a members-per-window histogram over the
+  ten existing ELFs, reported in both configurations. Instrument only.
+- **Acceptance.** `multimember_ft > 0` on the microbench (which closes #38's dead-census
+  report as a side effect); **dark gate numbers unmoved**, since nothing here changes
+  behavior; `retry_total` read on the microbench — the first genuine shot at #40, and the
+  precondition for T7b.
+- **The result binds D2.** If the histogram comes back k=1 nearly always, then banking to
+  `num_banks = slots = 16` is sized to a phantom demand and the bank count must follow the
+  measured `k` instead. That is a finding the ADR has to carry, not a tuning disappointment.
+- **LANDED 2026-10-02 (histogram half; microbench-ELF half open).** `ft_k0`..`ft_k16` in
+  `get_perf`, incremented at the same site as `multimember_ft` so the two identities hold by
+  expression; pinned by `test_bpu_v8a_k_hist.py` (7 pins, all pass, including the k=2
+  non-vacuity case #38 needed); reported by `transport_census.py`, which gained `--elf` so a
+  benchmark can reach it — the `-p-` ISA tests are straight-line and cannot produce the number
+  that matters. **Measured:** the ten `rv64ui/uc/ua-p-*` ELFs are `kmax = 1` in both
+  configurations; `dhrystone` over 60000 cycles gives `k≥2` = **0.73%** (`kmax` 3); `median`,
+  run to completion, gives `k≥2` = **30.2%** with `k=3` alone at 24.3%. A 41× spread between
+  two programs of the same suite, which is the finding: **`k` is not a workload constant and
+  no bank count may be chosen from one program** — D2's sweep must report per program, never
+  pooled, or `median`'s tail hides in `dhrystone`'s bulk. The first cut of this note
+  concluded from dhrystone alone that 16 banks sized to a phantom demand; that is retracted in
+  ADR-0050 D2, where the table is.
+- **D4's saturation bit, in SHADOW ONLY, moves to 2A.8c** — it no longer rides a training
+  change that does not exist, and its own rationale is now "make §7.1's port budget honest"
+  (the RMW read was never counted), not "free a contended write port".
+
+**2A.8b — D1: BTB banked by set index, per-bank install buffers and MRU slots, and L1's
+window-wide fill write.** Files: `o3/btb_v2_cl.py` alone. Bank boundary cannot be finer than a
+set — the target pool (`_cfg_pool = cfg_slots + 1` = 17), `_state_lru[set]` and the slot
+claims are all set-local, and a smaller bank would put two banks inside one pool, re-coupling
+what banking exists to separate. The finding that makes this step mandatory rather than
+optional: `window_req.rdy()` is the availability of ONE array-wide `_pending_mru` triple, so
+reads are already serialized across the whole array — bank the writes and leave that shared
+and the design buys nothing. Acceptance: the partially-placed-fill hard-fail stops being
+reachable (a fill is one operation or none), and `_cfg_l2_enable=False` unchanged at the
+cycle level (banking is a structural change to a path both configurations share, so this one
+**must** be cycle-neutral or it is not structural).
+
+**2A.8c — D4's saturation bit in SHADOW, then D2 + D3 + D5.** Files: `gshare_v2_cl.py`,
+`bimodal_v2_cl.py`, `interfaces/bpu_cpred_ifc_v2.py`, BPU §2.1's row, both BTB arrays.
+- **Shadow first, and it suppresses nothing.** Sample `sat_i` from the batch read that already
+  happens (`== 3` / `== 0` of a cell the predict path is reading anyway for its MSB), widen
+  `CPredBatchLookupResp` to carry the second mask, re-key it onto `rec.offset` exactly as
+  `_slot_dir_of` does, store `sat_l1_bitmap` / `sat_l2_bitmap` beside `ft_bitmap`, and census
+  `sat_skip_correct` vs `sat_skip_wrong`. Suppressing before those numbers exist repeats
+  2A.0's S6 mistake, where the decision sat on the wrong side of the port.
+- **Then banking.** Bank field is the PC's 2-byte slot field with the fold and history
+  strictly above it, so an FT's members land in distinct banks by construction — which serves
+  the **batch read**, since training is one write per cycle by §3.8. `b ≤ 4` is structural and
+  `num_banks = 16` is the only fully conflict-free point, so the sweep is between *one FT
+  readable in parallel* and maximum index entropy, with the middle not conflict-free — and
+  sized against 2A.8a's measured `k`, not against `FT_SIZE / minInstSize`. Cost is index
+  entropy: `log2(num_counters) − b` bits reach the history.
+- **Buffers merge by composing** (N updates to one cell applied in order), never by
+  overwriting, and R1 is implemented as what it is: any record in a bank's buffer, at any age,
+  is visible to that bank's read. D5's rename lands here: queue refusal and port loss get
+  different names in §7.1, and `cpred_train_pair_skew` splits into dropped leg vs filtered leg
+  or it stops meaning what it was built to mean.
+
+**2A.8d — D6 suppression + the spec amendments.** Only after 2A.8c's shadow numbers exist: the
+no-op train is dropped **before the bank is claimed**, which is the whole reason it needs the
+predict-time bit rather than the RMW read — and what it frees is the **read** port, because
+§7.1 counts "one batch read + one train write" and never charges the RMW's read. Then §7.1's
+port rows, §3.9's priority wording, and the lookup-path law R1 created — a predict read may
+observe an in-flight write — which no block spec has ever stated and which must be written
+down rather than left to fall out of the bypass.
+
+**What 2A.8 does NOT absorb.** T7b's `front` registers and retry, and T7c's already-landed
+`ready` work, stay in 2A.6: 2A.8 touches the arrays and their ports, T7b touches `_do_finalize`
+control flow, and folding them would make a retry bug indistinguishable from a port bug. The
+serialization that does exist runs the other way — see T7d's amendment below.
 
 ## 4. What each package does to the specs
 
@@ -845,8 +1368,17 @@ actually differ across permutation seeds before calling any sweep evidence.
 BPU §3.9 with the record fields and the retry comparison actually implemented.
 2A.3 re-derives BAC §3.1's phase table and §4.2's enqueue-to-consumption table
 (the 2 becomes a floor). 2A.5 makes ADR-0049 §8's bound observable. 2A.6 retires
-BAC §4.5 for this configuration and lands §6.1/§7.1. Implementation status stays
-in this file; the specs state only the functional rule.
+BAC §4.5 for this configuration and lands §6.1/§7.1. 2A.8 touches four spec
+surfaces: BPU **§2.1** (the BB row gains `sat_l1_bitmap`/`sat_l2_bitmap` beside
+`ft_bitmap`, and invariant I-A is what bounds them to 16 bits), **§6.5's anchor row**
+(amended 2026-10-02: `H₀ << k_i | 0^k_i` there is a *history* expression, not an index —
+§1.6.2's normative rule differentiates members by their own PC, and one resolve is one
+write), **§7.1** (the port count is now per bank, the bank count is the throughput term,
+the queue/port name split, and — new territory — the lookup-path rule that a
+predict read may observe an in-flight write), and BTB **§3.6**, where the
+`(set, tag)` coalescing survives as the *fill's* grouping rule and stops being
+described as the general install merge. §1.8's arrays row gains the bank counts.
+Implementation status stays in this file; the specs state only the functional rule.
 
 ## 5. Risks
 
@@ -864,3 +1396,24 @@ in this file; the specs state only the functional rule.
 5. **Measurement honesty**: after 2A.4 the cycle-exact property is the only
    regression signal available; if it breaks early, stop and diagnose rather than
    "re-baseline" — re-baselining at 2A.5 is legitimate, at 2A.2 it is a bug.
+6. **Withdrawn 2026-10-02** (it was the two-criteria risk, and one of the two criteria was
+    the training fix that turned out not to exist). What replaces it is simpler and stricter:
+    **every 2A.8 step must be byte-identical in the dark configuration**, so there is no step
+    where a moved cycle count is legitimate, and no re-baseline to argue about.
+7. **D2's cost is accuracy, and the model cannot predict it a priori.** Cutting index bits
+   makes two branches share a counter, and a shared counter means one branch's resolves move
+   another's direction. The sweep is the only instrument, and a bank count that raises MPKI is
+   a finding to record, not a tuning failure to retry until it looks good.
+8. **R1's bypass fails silently.** Once a prediction may depend on an in-flight write, a bug
+   in the bypass shows up as a *different prediction*, not a corrupted structure — and a
+   different prediction is legal. A retire log will not catch it. The only surfaces that can
+   are the array-level censuses (buffer occupancy, visibility-gate violations) and the
+   install-visibility re-run named in 2A.7, so 2A.8c does not land without them.
+9. **Sizing banks to an unmeasured `k` is this package's failure mode, and 2A.8a exists to
+   catch it before 2A.8c spends the entropy.** The bank rule's whole point is that one FT's
+   members land in distinct banks, so the bank count should follow the number of members a
+   window really holds — which has never been observed outside a unit test (#38:
+   `multimember_ft` has no producer). Building to `num_banks = 16` on the assumption that
+   windows are full, when the measured histogram says otherwise, pays index entropy for
+   parallelism no workload requests. ADR-0050 §3 step 1 is the instrument; the finding is
+   allowed to say D2 is smaller than designed.

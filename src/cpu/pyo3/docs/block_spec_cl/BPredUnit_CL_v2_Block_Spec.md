@@ -377,7 +377,7 @@ finalize answers the window it commits. Message shapes:
 | **provisional response** | BPU → BAC | `{in_flight_id, window_base, terminal_idx, end_pc, pred_target}` | Advances the lookahead FT PC **only**. Carries **no `bb_idx`, no slot fields** — those require allocation |
 | **finalized record** | BPU → BAC | the `FTQInsertReq` shape: `{bb_idx, start_pc, end_pc, pred_target, is_branch, branch_taken, window_base, slots_valid, slot_size}` | The **only** message that touches `bacPC`, `bacStatus`, the FTQ or committed history |
 | **retry** | BPU → BAC | `{in_flight_id, window_base}` | BAC restores its lookahead FT PC and discards younger in-flight window records |
-| `ready` | BPU → BAC | 1 | Deasserted at the in-flight bound, and transitively when finalize stalls (§3.9) |
+| `ready` | BPU → BAC | 1 | **`predict_ft`'s guard** — there is no separate signal. Deasserted at the in-flight bound, and transitively when finalize stalls (§3.9); while it is low BAC issues neither the window read nor the predict (a held cycle that still reads the BTB has already taken its MRU promotion) |
 | `btb_window_req` (L1) / L2 probe | BPU internal | same window key, **same cycle** | An L1 hit does **not** cancel the L2 probe: discarding the L2 response would break `L1 ⊆ L2` |
 | `btb_update_req` | resolve / finalize | unchanged shape | **Two triggers, one priority** (§3.9); a lost write is dropped, and only an *update* may be dropped |
 
@@ -1064,6 +1064,13 @@ finalize(w):                       # w = oldest in-flight window
   be the terminal) turns a direction disagreement into a shape change, so no
   per-member direction vector travels from the L2 stage; the only non-shape
   difference is a target for the same terminal.
+- **The L2 triple is formed over the FT's own range.** The probe is window-granular
+  (§1.8's "same window key, same cycle") while `w` is an FT, and §3.3 filters the window
+  read by the FT's start PC. So the records that may enter either triple are those **at
+  and after** that PC: a branch behind it is not a member of this FT on either stage.
+  Counting one is a disagreement the model introduced, and it is not hypothetical — a
+  compare that omits the filter reports a difference on every mid-window FT entry while
+  both arrays hold identical records.
 - **`hist_full` is not a reject here.** Pools-short stalls **finalize** and
   transitively deasserts `ready`; §3.1 step 0's side-effect-free reject is a
   one-cycle mechanism and does not apply, because a window that cannot finalize
@@ -1328,7 +1335,7 @@ test).
 | bitmap write isolation | BB_{n+1}'s alloc does not disturb BB_n's `ft_bitmap` (I-E), and a pre-Z member trained after BB_{n+1} began predicting still reads BB_n's image |
 | reachability assert | a squash at an in-range-but-unreleased anchor **fails** rather than silently no-op'ing (R15) |
 | no-drop | a `squash_req` under `rdy()=False` is retried (R9), never discarded |
-| per-member train | each member of a multi-member FT is indexed at its own `H₀ << k_i | 0^k_i`; exactly one counter update per occurrence, written **only** by the resolve event (§3.8, ADR-0048 — the train modes this row once named are deleted) |
+| per-member train | every member of a multi-member FT is trained, **once per member, by its own resolve event** — `IssueWidth_Branch = 1`, so one resolve and therefore one counter update per cycle (§3.8's Ports note; the transport is a single pending slot, no vector). The member's index is §1.6.2's **normative** rule — one shared `ghr` for the whole batch, per-member differentiation coming from `group_i` and the `slot_i` fold, i.e. from the member's own PC. **`H₀ << k_i | 0^k_i` is NOT an index expression** and must not be read as one: it is §3.4-2's GHR-repair formula, which folds the older members' outcome bits into the *history register*, a different object from the *counter index*. Written **only** by the resolve event (§3.8, ADR-0048 — the train modes this row once named are deleted) |
 | **index-rule pair** | two arithmetic properties of `_counter_index`, per cPred: **all-4B reachability** — N distinct 4B branches map to N distinct indices (kills any rule that drops `>> cfg_inst_shift`), and **in-group distinctness** — the two 2B slots of one 4-byte group never share an index (kills any rule that drops the `key[1]` fold). Pinned as arithmetic tests because weakening either term is *silent*: the counters still read and write, only accuracy moves |
 | **composition-order sweep** (2026-09-24) | across a `PYMTL3_SCHED_PERM_SEED` sweep: `i1_violation == 0` AND seed-identical cycle/commit counts — pins the two §4.6 parent edges. Required because the block suites pass under the WRONG drain placement (unit tests are schedule-blind to edge 2; measured 2026-09-24) |
 
@@ -1356,7 +1363,7 @@ BPU's pre-call assert makes it unreachable from this block.
 | `requiresBTBHit` | true | unchanged |
 | `updateBTBAtResolve` | true | composed default (§3.5). **Renamed from `updateBTBAtSquash`** — ADR-0048 R6 moved the install to the resolve event, so the old name became false on the day it moved |
 | ~~`cfg_cpred_train_mode`~~ | — | **DELETED (ADR-0048).** One writer (§3.8); `commit` mode was never constructible, and the "`commit` required for TAGE" rationale is void (§3.3, ADR-0048 §4) |
-| `cpred_table_ports` | 1R1W | §3.8/§7: one batch read + one train write per cycle; **read-first**, collisions counted not asserted |
+| `cpred_table_ports` | 1R1W **per bank** | §3.8/§7: one batch read + one train write per cycle. The **bank count is the throughput term**, not the port width: a batch read of `k` members is served as one counter per bank in the same cycle, and a second training write in the same cycle is conflict-free only when the two members fall in distinct banks (§1.6.2's bank field, `bank = (key >> 1) & mask`, is the member's own PC slot, which is what makes one FT's members land in different banks *by construction*). **Read-first**, collisions counted not asserted. `IssueWidth_Branch = 1` bounds the write side at one per cycle regardless of bank count (§3.8) |
 | `bpuLatency` | 1 | **fixed for the one-cycle configuration.** The multi-cycle (L1/L2) configuration replaces it with `L2Enable` + `predict_latency` and an L1 stage of 1 cycle — §7.1, ADR-0049 §12 |
 | `instShiftAmt` | 2 | cPred key path only; BTB uses FT_SHIFT=5 window math instead. It sets the counter table's group granularity to 4 bytes; the slot fold above (§1.6.2) is what restores 2-byte resolution |
 | `SLOT_FOLD_MASK` | 0x01000193 (odd, fixed) | §1.6.2: XORed into the counter-index group when `key[1]` is set. Not a config knob — the oddness is the property the tests pin |
@@ -1372,6 +1379,13 @@ BPU's pre-call assert makes it unreachable from this block.
 | array ports | 1R1W each, **read-first** | Write priority and drop rules in §3.9; a lost L1 *update* is recoverable, a lost *fill* is not |
 | `maxFTPerCycle` | **1** | Asserted by BAC; the §6.1 bound is `predict_latency × 1` |
 | TAGE: `numTables`, per-table lengths, banks | typical values, all configurable | The bank bit comes from the PC's 2-byte slot field; folded path history touches index bits **above** it (§1.6.2, ADR-0049 §10/§11) |
+
+**Arity of the guard.** `predict_ft.rdy()` takes no thread id, so it is the
+*any-tid* reduction of the bound: with more than one thread, one thread filling its
+ring closes the port for all of them. At `numThreads = 1` — every configuration that
+exists today — the reduction is the same statement as a per-thread level, so the
+fold costs nothing. A second thread makes it coarser, and that is the trade the
+single-surface choice accepts; it is recorded here rather than left in a comment.
 
 Acceptance perf axis (§6): FT/BB counts and row-occupancy vs v1 on the
 **required** branch-dense microbench (§6 test table); correctness =
