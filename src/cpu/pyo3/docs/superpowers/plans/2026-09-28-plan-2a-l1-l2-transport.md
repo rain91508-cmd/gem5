@@ -1438,6 +1438,12 @@ bank the writes and leave that shared and the design buys nothing.
   location from the deterministic sort key. Consequence for #52: a per-bank component split is
   precisely such a perturbation, so it must be gated on commit-stream identity and block-order
   proofs rather than cycle parity.
+  **Where it bites, measured (2026-10-03):** the sensitivity is **dark-only on this ELF**. Four
+  armed runs (`--l2 2`) give **17420 in both modes** — 2 plain, 2 `det=1` — while dark gives 17410
+  plain against 17416 `det=1` (8 and 5 runs respectively, no spread within a mode). So the tied
+  blocks whose relative order matters belong to the single-stage path, which also localises the
+  tie-break fix: the armed configuration's cycle parity is already safe, and the dark one is what a
+  code perturbation moves.
 
 **2A.8c — D4's saturation bit in SHADOW, then D2 + D3 + D5.** Files: `gshare_v2_cl.py`,
 `bimodal_v2_cl.py`, `interfaces/bpu_cpred_ifc_v2.py`, BPU §2.1's row, both BTB arrays.
