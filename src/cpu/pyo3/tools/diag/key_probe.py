@@ -161,10 +161,30 @@ def main():
     ]
     print(
         f"applied order vs retired-key order: {len(same)} position(s) differ"
-        f"  (identical order, so this comparison is vacuous)"
-        if not same
-        else f"applied order vs retired-key order: {len(same)} position(s) differ"
+        if same
+        else "applied order vs retired-key order: 0 differ (identical order, so "
+             "this comparison is vacuous and proves nothing about the key)"
     )
+
+    # The residual claim, testable. `schedule_ff` and the flip order are NOT
+    # keyed at all -- SimpleSchedulePass.schedule_ff is
+    # `list(top.get_all_update_ff().copy())`, i.e. set iteration -- so they vary
+    # across processes whatever the environment says. Whether that matters is a
+    # different question from whether they vary, and only a model run can answer
+    # it: print both orders here so a pair of runs can tell "the ff order moved"
+    # apart from "the ff order moved AND the cycles moved with it".
+    ff = list(getattr(dut._sched, "schedule_ff", []) or [])
+    flip = list(getattr(dut._sched, "schedule_posedge_flip", []) or [])
+
+    def label(v):
+        return getattr(v, "__name__", None) or repr(v)
+
+    ff_key = hashlib.md5(
+        "|".join(f"{host_path(getattr(v, '_host', None))}::{label(v)}" for v in ff)
+        .encode()
+    ).hexdigest()[:12]
+    print(f"update_ff blocks         = {len(ff)}  order digest = {ff_key}")
+    print(f"posedge_flip entries     = {len(flip)}")
     return 0
 
 
