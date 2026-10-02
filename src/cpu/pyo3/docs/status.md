@@ -26,6 +26,19 @@ Last updated: 2026-09-26 (**P7 — squash ranges → allocation positions — ME
 
 ## Current Focus
 
+**2026-10-03 (second merge) — merged `origin/pycpu` again (`fe38a6dd43` LSQ spec re-sync +
+dead-interface sweep: drain FSM, `squash_complete`, `ldstq_count`, `tlbi addr`, `inst_list_idx`; plus
+the 15 LSQv2 specs) as `54804617e0`. Only `status.md` conflicted, resolved as a union with a
+content-preservation check (two lines first looked lost and were not — they are line-wrapped
+differently, and the check confirmed one occurrence of each in the resolved file). Verified on the
+merged tree: BPredUnitV2 **442 passed + 1 xfail**, FrontEnd 19, BACV2 **109** (was 110:
+`test_bc_drain_stall_has_no_effect_on_bac` went with the drain interface it tested — legitimate, not
+a regression); `cl_checker --fv-strict` unchanged on this package's files (BTB clean, BPU at its own
+45); merged tree imports across LSQ/Commit/WB/IQ/IEW. **Dark gate: add 2453, bge 2726, bne 2482, lw
+1731, sw 2392, rvc 1666 unchanged; `rv64ua-p-lrsc` moved 17416 → 18353 (+937) and it is
+reproducible — 4 `det=1` runs and 2 `plain` runs all 18353 — so this is their sweep changing
+timing, not a schedule draw, and not a finding for #42.**
+
 **2026-10-03 — merged `origin/pycpu` (their `0b0f53d03a` ff-order fix); the `lrsc` delta is
 RESOLVED and 2A.8b/8c were never the cause.** Merge commit `b32a83fcdb`, conflicts only in this
 live board (union-resolved — both sides' entries kept). Verified on the merged tree: dark gate
