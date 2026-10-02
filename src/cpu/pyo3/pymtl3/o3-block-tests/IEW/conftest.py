@@ -115,7 +115,7 @@ def make_iew(**kwargs):
     # ADR 0028/0025: fu_or_lsq_done_idx and ro_inst_executed removed from LSQ.
 
     # LSQ CallerIfcCL outputs (not exported by IEWCL but exist on LSQ)
-    dut.lsq.squash_complete.method = lambda *a, **kw: None
+    # squash_complete stub removed 2026-10-01 (port deleted, dead-interface sweep).
     dut.lsq.tlbi_sync_comp.method = lambda *a, **kw: None
     # IEW Spec §2.5: violation_signal is //= wired by IEWCL to a functional
     # _ViolationSink (push → sink.pending → up_violation → pending_mem_violation
@@ -172,22 +172,6 @@ def drive_bc_iew_squash(dut, tid, seqnum):
     bus.bc_rename_squash_boundary_prev = [False] * nt
     bus.bc_rename_squash_pos = [-1] * nt
     bus.bc_rename_squash_pos[tid] = seqnum
-    dut.backward_ctrl_in(bus)
-
-
-def drive_stalls_drain(dut, tid):
-    """Drive a drain via the new backward_ctrl_in bus input.
-
-    Replaces the prior dut.stalls_drain(tid) call. Builds a
-    BackwardCtrlBus with stalls_drain[tid]=True, then fires
-    backward_ctrl_in.
-    """
-    from o3.interfaces.backward_ctrl_ifc import BackwardCtrlBus
-
-    bus = BackwardCtrlBus()
-    nt = dut.cfg_max_threads
-    bus.stalls_drain = [False] * nt
-    bus.stalls_drain[tid] = True
     dut.backward_ctrl_in(bus)
 
 

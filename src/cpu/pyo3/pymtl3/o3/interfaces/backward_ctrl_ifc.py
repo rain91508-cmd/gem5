@@ -250,17 +250,15 @@ class BackwardCtrlBus:
 
     Spec Change 6: Backward bus restructured.
     - Per-thread structs: commit_info[tid] (CommitInfo).
-    - stalls_drain[tid] level signal for drain control.
     - Decode squash is driven by internal decode_squash_to_fetch interface,
       not via backward_ctrl.
+    (stalls_drain removed 2026-10-01 dead-interface sweep: no writer existed
+    anywhere in the model; see LSQ_Block_Spec.md §1.3.)
     """
 
     # --- Restructured per-thread structs (Spec Change 6) ---
     commit_info: List[CommitInfo] = field(
         default_factory=lambda: [CommitInfo() for _ in range(P.MaxThreads)]
-    )
-    stalls_drain: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
     )
 
     # --- Kept fields (used by other stages) ---
@@ -413,7 +411,6 @@ class BackwardCtrlBus:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "commit_info": [ci.to_dict() for ci in self.commit_info],
-            "stalls_drain": list(self.stalls_drain),
             "bc_bb_idx": [_u8(v) for v in self.bc_bb_idx],
             "bc_commit_bb_idx": [
                 _u8(v) if v is not None else None
@@ -480,7 +477,6 @@ class BackwardCtrlBus:
                     [CommitInfo().to_dict() for _ in range(P.MaxThreads)],
                 )
             ],
-            stalls_drain=d.get("stalls_drain", [False] * P.MaxThreads),
             bc_bb_idx=d.get("bc_bb_idx", [0] * P.MaxThreads),
             bc_commit_bb_idx=d.get("bc_commit_bb_idx", [None] * P.MaxThreads),
             bc_rename_block=d.get("bc_rename_block", [False] * P.MaxThreads),

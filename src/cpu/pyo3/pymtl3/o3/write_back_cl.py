@@ -353,57 +353,10 @@ class WriteBackCL(Component):
             rdy=lambda: True,
         )
 
-        # -------------------------------------------------------------------
-        # Layer 1: ic_drain CalleeIfcCL (Spec §1.6, §3.1)
-        # IEW Control broadcasts per-thread drain request. Drain is
-        # persistent (set until released) - modeled via state_ic_drain
-        # committed in @update_ff (1-cycle latency from call to effect).
-        # -------------------------------------------------------------------
-        s.pending_ic_drain_valid = [False] * s.cfg_max_threads
-        s.pending_ic_drain_flag = [False] * s.cfg_max_threads
-        s.state_ic_drain = [False] * s.cfg_max_threads
-
-        def _ic_drain_method():
-            def method(tid, drain_flag):
-                if 0 <= tid < s.cfg_max_threads:
-                    s.pending_ic_drain_valid[tid] = True
-                    s.pending_ic_drain_flag[tid] = bool(drain_flag)
-
-            return method
-
-        s.ic_drain = CalleeIfcCL(
-            method=_ic_drain_method(),
-            rdy=lambda: True,
-        )
-
-        # -------------------------------------------------------------------
-        # drain_complete output (combinational query, Spec §1.8)
-        # True for tid when: in-flight count == 0 AND completion buffer
-        # has no entries for tid AND no pending inserts for tid.
-        # -------------------------------------------------------------------
-        def _drain_complete_method(tid):
-            if not (0 <= tid < s.cfg_max_threads):
-                return False
-            if s.state_in_flight_count[tid] != 0:
-                return False
-            # Check completion buffer (pending WB queue)
-            for slot in range(s.cfg_max_width):
-                buf = s.next_completion_buf[slot]
-                if buf.valid and buf.tid == tid:
-                    return False
-            # Check pending inserts (not yet applied to buffer)
-            n_inserts = len(s._state_pending_completion_inserts)
-            for pi in range(s.cfg_max_width):
-                if pi >= n_inserts:
-                    break
-                if s._state_pending_completion_inserts[pi].tid == tid:
-                    return False
-            return True
-
-        s.drain_complete = CalleeIfcCL(
-            method=_drain_complete_method,
-            rdy=lambda: True,
-        )
+        # ic_drain CalleeIfcCL + drain_complete query REMOVED 2026-10-01
+        # (dead-interface sweep): the IEW drain broadcast FSM had no live
+        # trigger and no receiver ever read its flag. See
+        # LSQ_Block_Spec.md §1.3 removal note.
 
         # -------------------------------------------------------------------
         # Layer 1: lsq_execute_resp CalleeIfcCL
@@ -1165,9 +1118,6 @@ class WriteBackCL(Component):
                 s.pending_squash_max_seqnum = [0] * s.cfg_max_threads
                 s.pending_squash_pos = [None] * s.cfg_max_threads
                 s.pending_squash_max_pos = [None] * s.cfg_max_threads
-                s.pending_ic_drain_valid = [False] * s.cfg_max_threads
-                s.pending_ic_drain_flag = [False] * s.cfg_max_threads
-                s.state_ic_drain = [False] * s.cfg_max_threads
             else:
                 s.state_completion_buf = (
                     s.next_completion_buf
@@ -1318,12 +1268,6 @@ class WriteBackCL(Component):
                             s.state_squash_pos[tid] = None
                             s.state_squash_max_pos[tid] = None
 
-                # ---- 6. Commit ic_drain -> state_ic_drain ----
-                for tid in range(s.cfg_max_threads):
-                    if s.pending_ic_drain_valid[tid]:
-                        s.state_ic_drain[tid] = s.pending_ic_drain_flag[tid]
-                        s.pending_ic_drain_valid[tid] = False
-
         s.up_clear = up_clear
 
         s.add_constraints(
@@ -1379,16 +1323,6 @@ class WriteBackCL(Component):
                     M(getattr(s, f"direct_complete_{_c}").rdy) < U(up_process),
                 )
             ),
-            # drain_complete scans pending_completion_inserts (written by
-            # fu_complete/lsq_execute_resp/direct_complete same-cycle) to
-            # check if all in-flight completions have drained. M<M is
-            # required: the producer's completion method must append to
-            # pending_completion_inserts before drain_complete scans it,
-            # otherwise drain_complete could falsely report "drained"
-            # while there are pending inserts not yet added.
-            M(s.fu_complete) < M(s.drain_complete),
-            M(s.lsq_execute_resp) < M(s.drain_complete),
-            M(s.direct_complete) < M(s.drain_complete),
         )
 
     def _class_of_phys_reg(s, flat_index):

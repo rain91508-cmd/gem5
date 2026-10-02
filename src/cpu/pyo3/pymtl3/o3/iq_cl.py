@@ -812,38 +812,19 @@ class IQCL(Component):
         ]:
             setattr(s, name, cluster_iq.iq_issue)
 
-        # -------------------------------------------------------------------
-        # Layer 1: ic_drain CalleeIfcCL (Spec §1.6, §3.1)
-        # IEW Control broadcasts per-thread drain request. Stored at IQCL
-        # parent level. Actual issue gating in sub-clusters is NOT required
-        # for this phase - just store the drain state.
-        # -------------------------------------------------------------------
-        s.pending_ic_drain_valid = [False] * s.cfg_max_threads
-        s.pending_ic_drain_flag = [False] * s.cfg_max_threads
-        s.state_ic_drain = [False] * s.cfg_max_threads
-
-        def _ic_drain_method():
-            def method(tid, drain_flag):
-                if 0 <= tid < s.cfg_max_threads:
-                    s.pending_ic_drain_valid[tid] = True
-                    s.pending_ic_drain_flag[tid] = bool(drain_flag)
-
-            return method
-
-        s.ic_drain = CalleeIfcCL(
-            method=_ic_drain_method(),
-            rdy=lambda: True,
-        )
+        # ic_drain CalleeIfcCL REMOVED 2026-10-01 (dead-interface sweep):
+        # the IEW drain broadcast FSM had no live trigger and no receiver
+        # ever read its flag. See LSQ_Block_Spec.md §1.3 removal note.
 
         # -------------------------------------------------------------------
-        # @update_ff: commit pending_ic_drain -> state_ic_drain
+        # @update_ff: reset wakeup-aggregator pending buffers (R17).
+        # (The surrounding up_commit_drain block was removed with the drain
+        # FSM; only its reset branch — which covers wakeup-aggregator state,
+        # NOT drain state — survives.)
         # -------------------------------------------------------------------
         @update_ff
-        def up_commit_drain():
+        def up_ff_wakeup_agg_reset():
             if s.reset:
-                s.pending_ic_drain_valid = [False] * s.cfg_max_threads
-                s.pending_ic_drain_flag = [False] * s.cfg_max_threads
-                s.state_ic_drain = [False] * s.cfg_max_threads
                 # R17: reset wakeup-aggregator pending buffers to match
                 # construct init (pre-allocated arrays + count).
                 s.pending_broadcasts = [None] * s.cfg_max_broadcasts_per_cycle
@@ -852,13 +833,8 @@ class IQCL(Component):
                     None
                 ] * s.cfg_max_broadcasts_per_cycle
                 s.pending_nack_broadcasts_count = 0
-            else:
-                for tid in range(s.cfg_max_threads):
-                    if s.pending_ic_drain_valid[tid]:
-                        s.state_ic_drain[tid] = s.pending_ic_drain_flag[tid]
-                        s.pending_ic_drain_valid[tid] = False
 
-        s.up_commit_drain = up_commit_drain
+        s.up_ff_wakeup_agg_reset = up_ff_wakeup_agg_reset
 
         # -------------------------------------------------------------------
         # Phase 3 (W4): Backward bus contribution.

@@ -557,18 +557,8 @@ class TestTickBasic:
     # REMOVED: PT-105 tick_itlb_wait_no_fetch — FetchStatus.ItlbWait removed
     # (ITLB handling moved to I-cache)
 
-    def test_pt106_tick_drain_stall_blocks(self):
-        """PT-106: drain stall transitions to Idle (Section 2.11 P5)."""
-        pt = make_per_thread_fetch()
-        pt._state_status = FetchStatus.Running
-        pt._pending_status = FetchStatus.Running
-        pt._state_pc = 0x1000
-        req = make_per_thread_tick_req(
-            pt_stalls_drain=True,
-        )
-        resp = pt._tick_dispatch(req)
-        assert resp.pt_new_fetch_status == FetchStatus.Idle
-
+    # test_pt106_tick_drain_stall_blocks REMOVED 2026-10-01: the Priority-5
+    # drain-stall branch was deleted with the dead IEW drain FSM.
 
 # ======================================================================
 # PT-110: _check_signals_and_update() priority chain
@@ -841,7 +831,6 @@ class TestSquashHandling:
         # _pending_fetch_queue_count is 0 after reset
         req = make_per_thread_tick_req(
             pt_stalls_decode=False,
-            pt_stalls_drain=False,
         )
         resp = pt._tick_dispatch(req)
         assert resp.pt_new_fetch_status == FetchStatus.FtqWait
@@ -860,7 +849,6 @@ class TestSquashHandling:
         pt.build_inst(pc=0x1000, next_pc=0x1004)
         req = make_per_thread_tick_req(
             pt_stalls_decode=False,
-            pt_stalls_drain=False,
         )
         resp = pt._tick_dispatch(req)
         assert resp.pt_new_delayed_commit is False

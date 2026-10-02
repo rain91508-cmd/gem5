@@ -156,7 +156,6 @@ class FUCompleteBundle:
         branch_taken:     actual branch direction (Branch cluster only).
         branch_mispredict: FUPool computed mispredict (actual vs. predicted).
         actual_target:    resolved branch/jump target PC (= Result.new_npc).
-        inst_list_idx:    instList entry index (for fu_or_lsq_done_idx to IQ).
         decr_wb_outstanding: ADR 0025 — bit to decrement IQ wbOutstanding counter.
                           Set by FUPool at completion (op_latency > 1); LSQ and
                           direct_complete always set 0.
@@ -199,7 +198,6 @@ class FUCompleteBundle:
     # non-branch on those two fields, and it is precisely the case the predictor
     # must now train on.
     is_branch: bool = False
-    inst_list_idx: int = 0
     decr_wb_outstanding: bool = False
     # DECISION 1 (2026-08-13): full fault descriptor for memory faults
     # (mcause/mtval/mtval2/mtinst).  The LSQ path populates it from the
@@ -261,7 +259,6 @@ class FUCompleteBundle:
             "branch_taken": bool(self.branch_taken),
             "branch_mispredict": bool(self.branch_mispredict),
             "actual_target": int(self.actual_target),
-            "inst_list_idx": int(self.inst_list_idx),
             "decr_wb_outstanding": bool(self.decr_wb_outstanding),
             "uop_type": (
                 self.uop_type.name if self.uop_type is not None else None
@@ -312,7 +309,6 @@ class FUCompleteBundle:
             branch_mispredict=d.get("branch_mispredict", False),
             is_branch=d.get("is_branch", False),
             actual_target=d.get("actual_target", 0),
-            inst_list_idx=d.get("inst_list_idx", 0),
             decr_wb_outstanding=d.get("decr_wb_outstanding", False),
             uop_type=_uop,
             lq_idx=d.get("lq_idx", -1),

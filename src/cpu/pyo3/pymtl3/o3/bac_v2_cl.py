@@ -206,7 +206,6 @@ class BACV2(Component):
         s._state_bacStatus = [BACStatusV2.Idle] * s._cfg_num_threads
         s._state_next_resteer_ack = [False] * s._cfg_num_threads
         s._state_resteer_ack_output = [False] * s._cfg_num_threads
-        s._state_stalls_drain = [False] * s._cfg_num_threads
 
         # --- Buffered inbound requests (written by CalleeIfcCL only) -------
         s._pending_bac_resteer = [None] * s._cfg_num_threads
@@ -240,7 +239,6 @@ class BACV2(Component):
         s._next_bacStatus = [BACStatusV2.Idle] * s._cfg_num_threads
         s._next_next_resteer_ack = [False] * s._cfg_num_threads
         s._next_resteer_ack_output = [False] * s._cfg_num_threads
-        s._next_stalls_drain = [False] * s._cfg_num_threads
 
         # --- Per-thread tick response (BACTickResp, §1.7) -----------------
         s._next_status_change = [False] * s._cfg_num_threads
@@ -1154,8 +1152,6 @@ class BACV2(Component):
                 s._next_next_resteer_ack = [False] * s._cfg_num_threads
                 s._state_resteer_ack_output = [False] * s._cfg_num_threads
                 s._next_resteer_ack_output = [False] * s._cfg_num_threads
-                s._state_stalls_drain = [False] * s._cfg_num_threads
-                s._next_stalls_drain = [False] * s._cfg_num_threads
                 s._state_pending_squash = [None] * s._cfg_num_threads
                 s._next_pending_squash = [None] * s._cfg_num_threads
                 s._pending_bac_resteer = [None] * s._cfg_num_threads
@@ -1173,7 +1169,6 @@ class BACV2(Component):
                     s._state_resteer_ack_output[tid] = (
                         s._next_resteer_ack_output[tid]
                     )
-                    s._state_stalls_drain[tid] = s._next_stalls_drain[tid]
                     s._state_pending_squash[tid] = s._next_pending_squash[tid]
 
         # Public accessors (same-cycle `next_*` view, v1's convention).

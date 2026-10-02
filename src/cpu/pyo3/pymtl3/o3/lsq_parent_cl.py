@@ -342,8 +342,8 @@ class LSQParentCL(Component):
         # --- External CallerIfcCL outputs ---
         # C8: Sub-block-driven outputs are aliased to sub-block ports so
         # external callers connect directly to the source. Parent-driven
-        # outputs (mdu_violation, squash_complete, tlbi_sync_comp,
-        # violation_signal) remain as parent CallerIfcCLs.
+        # outputs (mdu_violation, tlbi_sync_comp, violation_signal)
+        # remain as parent CallerIfcCLs.
         s.lsq_execute_resp = (
             s.lq_core.lsq_execute_resp
         )  # C8: alias to sub-block
@@ -414,13 +414,12 @@ class LSQParentCL(Component):
         s.fu_nack = s.lq_core.fu_nack
         # ADR 0028: fu_or_lsq_done_idx removed (IQ entry freed at issue time).
         # ADR 0025: ro_inst_executed removed (completion arrival IS the executed signal).
-        s.squash_complete = CallerIfcCL(Type=int)  # @export (Spec §1.4, §3.8)
+        # squash_complete removed 2026-10-01 (zero consumers — dead-interface sweep).
         s.tlbi_sync_comp = CallerIfcCL(
             Type=int
         )  # @export (Spec §1.9, ADR 0013)
 
         # --- Status output signals (Spec §1.4) — per-thread arrays ---
-        s.state_drain_done = True  # aggregate: True if all threads drained
         s.state_free_lq_entries = [s.cfg_lq_per_thread] * s.cfg_max_threads
         s.state_free_sq_entries = [s.cfg_sq_per_thread] * s.cfg_max_threads
         s.state_has_stores_to_wb = (
@@ -437,19 +436,12 @@ class LSQParentCL(Component):
         s.state_sq_head_last = [0] * s.cfg_max_threads
         s.pending_next_sq_head_last = [None] * s.cfg_max_threads
 
-        # --- Squash/drain pending state ---
+        # --- Squash pending state ---
         s.pending_squash = False
         s.pending_squash_num = 0
         # P7: boundary alloc position (None = fixture/legacy seqnum path)
         s.pending_squash_pos = None
         s.pending_squash_tid = 0
-        # 1-cycle pulse: set in up_process (@update_once), cleared in up_clear
-        # (@update_ff).  Uses pending_* prefix — R_VAR pending-clear exception
-        # applies to the @update_ff clear-write.
-        s.pending_squash_complete = False
-        s.state_draining = False
-        s.pending_drain = False
-        s.pending_drain_tid = 0
         # ADR 0029: FENCE tracks via LSQ entries — SUPERSEDED by ADR 0041.
         # FENCE and plain-aq loads allocate ONE SQ barrier PLACEHOLDER
         # (is_fence_store=True, barrier=True) via insert_store; the dummy LQ
@@ -476,7 +468,7 @@ class LSQParentCL(Component):
         # --- Pending requests from external callers ---
         # H2 (Spec §1.2): per-port arrays - each slot is None (free) or a dict
         # with execute-time fields (lq_idx/sq_idx, vaddr, tid, data,
-        # inst_list_idx, squashed, processed).  N2 (ADR 0024 D6): size/is_lr/
+        # squashed, processed).  N2 (ADR 0024 D6): size/is_lr/
         # is_sc are now insert-time fields, NOT in the slot dict.  rdy() returns True if any slot
         # is None.  up_process iterates all non-None slots; up_clear clears
         # processed slots.  Replaces the former single-entry scalar pending
@@ -494,7 +486,6 @@ class LSQParentCL(Component):
         # by tlbi_inv CalleeIfcCL; up_process forwards to both sub-blocks.
         s.pending_tlbi_inv = False
         s.pending_tlbi_inv_tid = 0
-        s.pending_tlbi_inv_addr = 0
         # G7: Per-tid TLBI sync tracking (Spec §1.9).  Set when tlbi_inv(tid)
         # arrives; cleared when both sub-blocks report has_stale(tid)==False.
         s.pending_tlbi_sync = [False] * s.cfg_max_threads
@@ -551,8 +542,6 @@ class LSQParentCL(Component):
         # instead of seqnum.  No allocation — just fills execute-time fields
         # (vaddr) on the pre-allocated entry and triggers DTLB.  N2 (D6):
         # size/is_lr are insert-time fields (insert_load), NOT execute.
-        # C5: inst_list_idx carried from execute_load (Spec §1.10) - stored
-        # on the LQ entry so fu_or_lsq_done_idx can fire at completion.
         # C6: squashed flag stored in the slot dict's "squashed" key so
         # up_process can take the squashed-bypass path (Spec §3.11).
         # H2 (Spec §1.2): per-port array — find first free (None) slot and
@@ -564,7 +553,6 @@ class LSQParentCL(Component):
                 lq_idx,
                 vaddr,
                 tid,
-                inst_list_idx=0,
                 squashed=False,
                 predicated=False,  # GAP-R3-1: predicated-false fast path
                 cluster_id=0,
@@ -576,7 +564,6 @@ class LSQParentCL(Component):
                             "lq_idx": lq_idx,  # ADR 0024 D1
                             "vaddr": vaddr,
                             "tid": tid,
-                            "inst_list_idx": inst_list_idx,  # C5
                             "squashed": squashed,  # C6
                             "predicated": predicated,  # GAP-R3-1
                             "cluster_id": cluster_id,  # ADR 0033 §10
@@ -616,7 +603,6 @@ class LSQParentCL(Component):
                 sq_idx,
                 vaddr,
                 tid,
-                inst_list_idx=0,
                 squashed=False,
                 cluster_id=0,  # rv64ua: SC entry fu_real_complete routing
                 iq_local_id=0,  # rv64ua: SC entry fu_real_complete routing
@@ -628,7 +614,6 @@ class LSQParentCL(Component):
                             "vaddr": vaddr,
                             "data": 0,
                             "tid": tid,
-                            "inst_list_idx": inst_list_idx,
                             "squashed": squashed,
                             "cluster_id": cluster_id,
                             "iq_local_id": iq_local_id,
@@ -648,7 +633,7 @@ class LSQParentCL(Component):
 
         # ADR 0027: STD (Store Data) — data-only execute from ReadOperand
         def _exec_store_data_method():
-            def method(sq_idx, data, tid, inst_list_idx=0, squashed=False):
+            def method(sq_idx, data, tid, squashed=False):
                 for p in range(s.cfg_store_data_ports):
                     if s.pending_exec_store_data[p] is None:
                         s.pending_exec_store_data[p] = {
@@ -656,7 +641,6 @@ class LSQParentCL(Component):
                             "vaddr": 0,
                             "data": data,
                             "tid": tid,
-                            "inst_list_idx": inst_list_idx,
                             "squashed": squashed,
                             "store_uop": "DATA",  # ADR 0027
                             "processed": False,
@@ -1007,22 +991,20 @@ class LSQParentCL(Component):
             s.lq_core.force_ack_squashed_speculation
         )
 
-        # --- Layer 1: ic_drain CalleeIfcCL (Spec §1.3) ---
-        def _ic_drain_method():
-            def method(tid=0):
-                s.pending_drain = True
-                s.pending_drain_tid = tid
-
-            return method
-
-        s.ic_drain = CalleeIfcCL(method=_ic_drain_method(), rdy=lambda: True)
+        # ic_drain CalleeIfcCL REMOVED 2026-10-01 (dead-interface sweep):
+        # the IEW drain broadcast FSM had no live trigger (stalls_drain on
+        # the backward bus was never written) and no receiver ever read its
+        # flag. See LSQ_Block_Spec.md §1.3 removal note.
 
         # --- Layer 1: tlbi_inv CalleeIfcCL (Spec §1.9, ADR 0013) ---
+        # Full flush only (ADR 0020) — the addr argument is removed
+        # (2026-10-01 dead-interface sweep): the controller fires tid-only
+        # and ranged flush is deferred to a future ADR that would
+        # reintroduce it at the controller→LSQ boundary.
         def _tlbi_inv_method():
-            def method(tid=0, addr=0):
+            def method(tid=0):
                 s.pending_tlbi_inv = True
                 s.pending_tlbi_inv_tid = tid
-                s.pending_tlbi_inv_addr = addr
 
             return method
 
@@ -1059,17 +1041,10 @@ class LSQParentCL(Component):
         # order + the commit boundary (canWB set by commit_stores) already
         # serialize them behind the placeholder's commit.
 
-        # M2 (Spec §1.4): ldstq_count(tid) — combinational read of sub-block
-        # state_* (per spec §1.4 "combinational reads of state_*").  Returns
-        # total LSQ occupancy (LQ + SQ) for the Fetch SMT LSQCount policy.
-        # Plain method (not CalleeIfcCL), like check_inst / has_stale.
-        def _ldstq_count(tid):
-            return (
-                s.lq_core.state_lq_count[tid]
-                + s.sq_store.state_store_count[tid]
-            )
-
-        s.ldstq_count = _ldstq_count
+        # ldstq_count(tid) REMOVED 2026-10-01 (dead-interface sweep): zero
+        # consumers model-wide; the spec'd bc_ldstq_count backward-bus
+        # routing (Issue 13) was never implemented. Free-entry counts reach
+        # consumers via bc_contribution (§1.4).
 
         # --- Layer 1: translate_result CalleeIfcCL (from DTLBProbe) ---
         # DTLB completion: set phys_addr on the LQ/SQ entry identified by tag.
@@ -1880,10 +1855,6 @@ class LSQParentCL(Component):
             # since the previous tick.
             s.pending_translate_results = []
 
-            # Fire squash_complete pulse (Spec §3.8)
-            if s.pending_squash_complete:
-                if s.squash_complete.rdy.method is not None:
-                    s.squash_complete(s.pending_squash_tid)
 
             # ADR 0017 + ADR 0024 D2: Direct LSQ→StoreSet training path.
             # When LQCoreCL detects a violation, forward (store_pc, load_pc)
@@ -2070,7 +2041,6 @@ class LSQParentCL(Component):
                         stid,
                     )
                     s.pending_store_set_squash = False
-                s.pending_squash_complete = True  # 1-cycle pulse
                 s.pending_squash = False
 
         s.up_squash_walk = up_squash_walk
@@ -2092,7 +2062,6 @@ class LSQParentCL(Component):
             M(s.insert_store) < U(up_process),  # ADR 0024 D1
             M(s.translate_result) < U(up_process),
             M(s.ic_squash) < U(up_process),
-            M(s.ic_drain) < U(up_process),
             M(s.tlbi_inv) < U(up_process),
             # PendingVarCheckPass: missing constraint
             # CalleeIfcCL .rdy lambdas read the same pending_* state that
@@ -2216,7 +2185,6 @@ class LSQParentCL(Component):
                 # C3: reset TLBI pending state
                 s.pending_tlbi_inv = False
                 s.pending_tlbi_inv_tid = 0
-                s.pending_tlbi_inv_addr = 0
                 s.pending_tlbi_sync = [False] * s.cfg_max_threads  # G7
                 # ADR 0024 D1 + LSQ refactor (batch 3): reset the multi-slot
                 # insert buffers + dependents setup queue.
@@ -2235,11 +2203,6 @@ class LSQParentCL(Component):
                 s.pending_squash_tid = 0
                 # C2: reset StoreSet squash pending state
                 s.pending_store_set_squash = False
-                s.pending_squash_complete = False
-                s.state_draining = False
-                s.pending_drain = False
-                s.pending_drain_tid = 0
-                s.state_drain_done = True
                 s.state_free_lq_entries = [
                     s.cfg_lq_per_thread
                 ] * s.cfg_max_threads
@@ -2309,7 +2272,6 @@ class LSQParentCL(Component):
                 # setting pending_* directly in @update_once and clearing it
                 # here in the next cycle produces a clean 1-cycle pulse.
                 # R_VAR pending-clear exception applies.
-                s.pending_squash_complete = False
                 s.pending_update_next_cycle = False
                 # R15: commit pending_next_sq_head_last → state_sq_head_last
                 for tid_idx in range(s.cfg_max_threads):
@@ -2318,13 +2280,7 @@ class LSQParentCL(Component):
                             s.pending_next_sq_head_last[tid_idx]
                         )
                         s.pending_next_sq_head_last[tid_idx] = None
-                # Drain handling (Spec §1.3)
-                if s.pending_drain:
-                    s.state_draining = True
-                    s.pending_drain = False
                 # Status signal computation (Spec §1.4) — per-thread arrays
-                # Aggregate drain_done: True if all threads drained
-                all_drained = True
                 for tid_idx in range(s.cfg_max_threads):
                     lq_count = s.lq_core.state_lq_count[tid_idx]
                     sq_count = s.sq_store.state_store_count[tid_idx]
@@ -2334,9 +2290,6 @@ class LSQParentCL(Component):
                     s.state_free_sq_entries[tid_idx] = (
                         s.cfg_sq_per_thread - sq_count
                     )
-                    if lq_count > 0 or sq_count > 0:
-                        all_drained = False
-                s.state_drain_done = all_drained
                 # Aggregate has_stores_to_wb: True if any thread has stores
                 # pending D-cache writeback (committed stores with canWB=True).
                 # Spec: LSQ_Block_Spec.md §1.4 — has_stores_to_wb[tid] =

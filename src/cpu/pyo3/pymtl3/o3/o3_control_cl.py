@@ -309,7 +309,6 @@ class O3ControlCL(Component):
             bus = BackwardCtrlBus()
             if nt > P.MaxThreads:
                 bus.commit_info = [CommitInfo() for _ in range(nt)]
-                bus.stalls_drain = [False] * nt
                 # ADR 0004 (o3_core): bc_bb_idx carries BAC's per-thread
                 # buffer index (default 0).
                 bus.bc_bb_idx = [0] * nt

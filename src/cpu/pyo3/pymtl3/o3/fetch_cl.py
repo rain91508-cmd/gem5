@@ -82,10 +82,13 @@ class FetchGlobalStatus(IntEnum):
 
 @dataclass
 class StallFlags:
-    """Per-thread stall flags (Fetch Block Spec Section 2.9)."""
+    """Per-thread stall flags (Fetch Block Spec Section 2.9).
+
+    (The `drain` flag was removed 2026-10-01 with the dead IEW drain
+    broadcast FSM — no bus writer ever existed. See LSQ_Block_Spec.md §1.3.)
+    """
 
     decode: bool = False
-    drain: bool = False
 
 
 class FetchCL(Component):
@@ -272,7 +275,6 @@ class FetchCL(Component):
         s._next_priority_idx = 0
         s._next_global_status = 0
         s._next_stalls_decode = [False] * cfg_max_threads
-        s._next_stalls_drain = [False] * cfg_max_threads
         s._next_thread_skip = [
             False
         ] * cfg_max_threads  # Flag-based skip for get_fetching_thread
@@ -595,8 +597,8 @@ class FetchCL(Component):
         def _make_pop_head_req(tid_val):
             return PopHeadReq(tid=tid_val)
 
-        def _make_stall_flags(decode_val, drain_val):
-            return StallFlags(decode=decode_val, drain=drain_val)
+        def _make_stall_flags(decode_val):
+            return StallFlags(decode=decode_val)
 
         s._do_icache_req_send = _do_icache_req_send
         s._do_icache_flush_send = _do_icache_flush_send
@@ -641,7 +643,6 @@ class FetchCL(Component):
             s._next_global_status = s._state_global_status
             for tid in range(s._cfg_max_threads):
                 s._next_stalls_decode[tid] = s._state_stalls[tid].decode
-                s._next_stalls_drain[tid] = s._state_stalls[tid].drain
                 s._next_thread_skip[tid] = False
                 s._pending_ftq_clear_head_history[tid] = False
                 s._pending_ftq_pop_req[tid] = False
@@ -727,11 +728,6 @@ class FetchCL(Component):
                         )
                         s._next_caller_icache_flush_valid = True
 
-                # GAP-03: Drain stall from backward bus (Spec Change 6)
-                if bc.stalls_drain[tid]:
-                    s._next_stalls_drain[tid] = True
-                else:
-                    s._next_stalls_drain[tid] = False
 
             # GAP-02: Decode squash (Priority 4)
             # Spec reference: Fetch Block Spec Section 2.11 Priority 4:
@@ -1008,8 +1004,6 @@ class FetchCL(Component):
                 pt = s._cfg_per_thread[tid]
                 if not pt.is_drained():
                     return False
-                if s._state_stalls[tid].drain:
-                    return False
             return True
 
         s.is_drained = is_drained
@@ -1043,7 +1037,6 @@ class FetchCL(Component):
             pt = s._cfg_per_thread[tid]
             pt.clear_states()
             s._next_stalls_decode[tid] = False
-            s._next_stalls_drain[tid] = False
             s._state_ftq_head[tid] = None
             s._state_icache_resp_buf[tid] = None
             s._state_bac_resteer_ack_buf[tid] = None
@@ -1066,7 +1059,6 @@ class FetchCL(Component):
             for tid in range(cfg_max_threads):
                 s._cfg_per_thread[tid].reset_stage()
             s._next_stalls_decode = [False] * cfg_max_threads
-            s._next_stalls_drain = [False] * cfg_max_threads
             s._state_ftq_head = [None] * cfg_max_threads
             s._state_icache_resp_buf = [None] * cfg_max_threads
             s._state_bac_resteer_ack_buf = [None] * cfg_max_threads
@@ -1189,7 +1181,6 @@ class FetchCL(Component):
 
             return PerThreadFetchTickReq(
                 pt_stalls_decode=s._next_stalls_decode[tid],
-                pt_stalls_drain=s._next_stalls_drain[tid],
                 pt_interrupt_pending=(
                     ci.interruptPending if ci is not None else False
                 ),
@@ -1420,7 +1411,7 @@ class FetchCL(Component):
             tid = decode_req.fd_tid_sel
 
             # Check stall conditions for selected thread
-            if s._next_stalls_drain[tid] or s._next_stalls_decode[tid]:
+            if s._next_stalls_decode[tid]:
                 return
 
             # Check if selected thread has instructions
@@ -1643,7 +1634,6 @@ class FetchCL(Component):
                 s._next_priority_idx = 0
                 s._next_global_status = 0
                 s._next_stalls_decode = [False] * cfg_max_threads
-                s._next_stalls_drain = [False] * cfg_max_threads
                 s._next_thread_skip = [False] * cfg_max_threads
 
                 # Reset pending buffer wires
@@ -1783,7 +1773,6 @@ class FetchCL(Component):
                 for tid in range(s._cfg_max_threads):
                     s._state_stalls[tid] = s._make_stall_flags(
                         s._next_stalls_decode[tid],
-                        s._next_stalls_drain[tid],
                     )
 
                 # --- Process pending FQ operations ---

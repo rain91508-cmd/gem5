@@ -63,7 +63,6 @@ class TestFetchCLConstruction:
         fetch = make_fetch()
         for stall in fetch._state_stalls:
             assert stall.decode is False
-            assert stall.drain is False
 
     def test_f7_initial_num_inst_zero(self):
         """F-7: Initial num_inst is 0 (Section 2.20 step 1)."""
@@ -133,79 +132,12 @@ class TestStallFlags:
         """F-20: StallFlags initializes to False."""
         sf = StallFlags()
         assert sf.decode is False
-        assert sf.drain is False
 
     def test_f21_stall_flags_set_decode(self):
         """F-21: StallFlags decode can be set."""
         sf = StallFlags()
         sf.decode = True
-        assert sf.decode is True
-
-    def test_f22_stall_flags_set_drain(self):
-        """F-22: StallFlags drain can be set."""
-        sf = StallFlags()
-        sf.drain = True
-        assert sf.drain is True
-
-
-# ======================================================================
-# F-25: stalls_drain from backward bus (Spec Change 6)
-# ======================================================================
-
-
-class TestStallsDrain:
-    """F-25 through F-30: stalls_drain tests (Spec Change 6).
-
-    stalls_drain[tid] level signal from BackwardCtrlBus.
-    """
-
-    def test_f25_stalls_drain_from_bc(self):
-        """F-25: stalls_drain[tid] from BackwardCtrlBus sets _next_stalls_drain[tid] (Spec Change 6)."""
-        fetch = make_fetch()
-        bc = make_backward_ctrl_bus()
-        bc.stalls_drain[0] = True
-        fetch.backward_ctrl(bc)
-        fetch.sim_tick()
-        assert fetch._next_stalls_drain[0] is True
-
-    def test_f26_stalls_drain_cleared_when_deasserted(self):
-        """F-26: stalls_drain[tid] cleared when deasserted (Spec Change 6)."""
-        fetch = make_fetch()
-        # Set drain stall via backward bus
-        bc = make_backward_ctrl_bus()
-        bc.stalls_drain[0] = True
-        fetch.backward_ctrl(bc)
-        fetch.sim_tick()
-        assert fetch._next_stalls_drain[0] is True
-        # Deassert stalls_drain
-        bc2 = make_backward_ctrl_bus()
-        bc2.stalls_drain[0] = False
-        fetch.backward_ctrl(bc2)
-        fetch.sim_tick()
-        assert fetch._next_stalls_drain[0] is False
-
-    def test_f27_is_drained_initially(self):
-        """F-27: is_drained() returns True after reset."""
-        fetch = make_fetch()
-        # After construction, all threads are Idle with empty queues
-        # is_drained checks per-thread is_drained() + drain stall
-        # PerThreadFetchCL.is_drained() returns True when queue empty,
-        # no fault pending, not cache blocked, no outstanding req
-        result = fetch.is_drained()
-        # Depends on per-thread initial state
-        assert isinstance(result, bool)
-
-    def test_f28_drain_stall_method_removed(self):
-        """F-28: drain_stall() and drain_resume() methods are removed (Spec Change 6)."""
-        fetch = make_fetch()
-        assert not hasattr(fetch, "drain_stall")
-        assert not hasattr(fetch, "drain_resume")
-
-
-# ======================================================================
-# F-30: get_fetching_thread() — SMT RoundRobin
-# ======================================================================
-
+        assert sf.decode is True    # f22 removed 2026-10-01: StallFlags.drain deleted (dead-interface sweep).
 
 class TestGetFetchingThread:
     """F-30 through F-40: SMT thread selection tests (Section 2.10)."""
@@ -489,12 +421,10 @@ class TestBuildPerThreadTickReq:
         """F-91: Includes stall flags in request."""
         fetch = make_fetch()
         fetch._next_stalls_decode[0] = True
-        fetch._next_stalls_drain[0] = True
         fetch._pending_bc = None
         fetch._pending_bc_valid = False
         req = fetch._build_tick_req(0)
         assert req.pt_stalls_decode is True
-        assert req.pt_stalls_drain is True
 
     def test_f92_includes_interrupt_from_bc(self):
         """F-92: Includes interrupt from backward ctrl bus commit_info."""
@@ -798,25 +728,7 @@ class TestDrainFetchQueues:
         fetch._next_stalls_decode[0] = True
         decode_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
         fetch._drain_fetch_queues(decode_req)
-        assert fetch._next_caller_fetch_to_decode_valid is False
-
-    def test_f143_drain_respects_drain_stall(self):
-        """F-143: No drain when drain stall is set."""
-        fetch = make_fetch()
-        pt = fetch._cfg_per_thread[0]
-        pt._next_status = FetchStatus.Running
-        pt._next_pc = 0x1000
-        pt.build_inst(pc=0x1000, next_pc=0x1004)
-        # Move from per-thread ring buffer to shared pool
-        while pt.get_fetch_queue_size() > 0:
-            insts = pt.drain_fetch_queue(1)
-            for inst in insts:
-                fetch._fq_push_tail(0, inst)
-        fetch._next_stalls_drain[0] = True
-        decode_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
-        fetch._drain_fetch_queues(decode_req)
-        assert fetch._next_caller_fetch_to_decode_valid is False
-
+        assert fetch._next_caller_fetch_to_decode_valid is False    # f143 removed 2026-10-01: drain-stall gating deleted with the drain FSM.
 
 # ======================================================================
 # F-160: _drain_fetch_queues() — Pull model (Spec Change 7)
@@ -958,17 +870,7 @@ class TestDrainFetchQueuesPullModel:
         fetch._next_stalls_decode[0] = True
         decode_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
         fetch._drain_fetch_queues(decode_req)
-        assert fetch._next_caller_fetch_to_decode_valid is False
-
-    def test_f170_drain_respects_drain_stall_pull(self):
-        """F-170: No drain when drain stall is set (pull model)."""
-        fetch = make_fetch()
-        self._push_insts_to_fq(fetch, 0, 2)
-        fetch._next_stalls_drain[0] = True
-        decode_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
-        fetch._drain_fetch_queues(decode_req)
-        assert fetch._next_caller_fetch_to_decode_valid is False
-
+        assert fetch._next_caller_fetch_to_decode_valid is False    # f170 removed 2026-10-01: drain-stall gating deleted with the drain FSM.
 
 # ======================================================================
 # F-200: Spec change 4 — Signal renames
@@ -1079,12 +981,6 @@ class TestBackwardCtrlBusRestructure:
         bc = make_backward_ctrl_bus()
         assert not hasattr(bc, "dec_to_fetch")
 
-    def test_f322_bc_has_stalls_drain(self):
-        """F-322: BackwardCtrlBus has stalls_drain list."""
-        bc = make_backward_ctrl_bus()
-        assert hasattr(bc, "stalls_drain")
-        assert isinstance(bc.stalls_drain, list)
-
     def test_f323_bc_no_old_flat_arrays(self):
         """F-323: BackwardCtrlBus no longer has old flat arrays."""
         bc = make_backward_ctrl_bus()
@@ -1114,12 +1010,6 @@ class TestBackwardCtrlBusRestructure:
         bc = make_backward_ctrl_bus()
         assert not hasattr(bc, "dec_to_fetch")
 
-    def test_f326_bc_stalls_drain_defaults(self):
-        """F-326: BackwardCtrlBus stalls_drain defaults to all False."""
-        bc = make_backward_ctrl_bus()
-        for sd in bc.stalls_drain:
-            assert sd is False
-
     def test_f327_bc_commit_info_squash_triggers_squash(self):
         """F-327: Setting commit_info[tid].squash triggers do_squash in FetchCL."""
         fetch = make_fetch()
@@ -1145,27 +1035,7 @@ class TestBackwardCtrlBusRestructure:
         )
         fetch.decode_squash_to_fetch.method(ds_req)
         fetch.sim_tick()
-        assert pt.get_pc() == 0xBEEF
-
-    def test_f329_bc_stalls_drain_blocks_drain(self):
-        """F-329: stalls_drain[tid] blocks fetch queue drain."""
-        fetch = make_fetch()
-        pt = fetch._cfg_per_thread[0]
-        pt._next_status = FetchStatus.Running
-        pt._next_pc = 0x1000
-        pt.build_inst(pc=0x1000, next_pc=0x1004)
-        # Move from per-thread ring buffer to shared pool
-        while pt.get_fetch_queue_size() > 0:
-            insts = pt.drain_fetch_queue(1)
-            for inst in insts:
-                fetch._fq_push_tail(0, inst)
-        # Set stalls_drain via backward bus
-        bc = make_backward_ctrl_bus()
-        bc.stalls_drain[0] = True
-        fetch.backward_ctrl(bc)
-        fetch.sim_tick()
-        # After tick, _next_stalls_drain should be True
-        assert fetch._next_stalls_drain[0] is True
+        assert pt.get_pc() == 0xBEEF    # f329 removed 2026-10-01: drain-stall gating deleted with the drain FSM.
 
     def test_f330_bc_commit_info_interrupt(self):
         """F-330: commit_info[tid].interruptPending triggers set_interrupt_pending.
@@ -1205,13 +1075,11 @@ class TestBackwardCtrlBusRestructure:
         bc.commit_info[0] = CommitInfo(
             squash=True, pc=0x1000, interruptPending=True
         )
-        bc.stalls_drain[0] = True
         d = bc.to_dict()
         bc2 = type(bc).from_dict(d)
         assert bc2.commit_info[0].squash is True
         assert bc2.commit_info[0].pc == 0x1000
         assert bc2.commit_info[0].interruptPending is True
-        assert bc2.stalls_drain[0] is True
 
 
 # ======================================================================

@@ -177,10 +177,8 @@ class TestSquashHandling:
         dut = make_lsq_parent()
         assert hasattr(dut, "ic_squash")
 
-    def test_squash_complete_caller_ifc_exists(self):
-        """LSQParentCL has squash_complete CallerIfcCL (Spec §1.4, §3.8)."""
-        dut = make_lsq_parent()
-        assert hasattr(dut, "squash_complete")
+    # test_squash_complete_* removed 2026-10-01: squash_complete port
+    # deleted (zero consumers — dead-interface sweep).
 
     def test_squash_invalidates_lq_entries(self):
         """Squash invalidates LQ entries with seqnum > squashed_num."""
@@ -195,27 +193,14 @@ class TestSquashHandling:
         dut.sim_tick()
         assert dut.lq_core.state_lq[0]["valid"] is False
 
-    def test_squash_complete_pulses(self):
-        """squash_complete fires when squash walk finishes."""
-        dut = make_lsq_parent()
-        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.ic_squash(squashed_num=0, tid=0)
-        dut.sim_tick()  # squash walk runs, pulse set
-        assert dut.pending_squash_complete is True
-
 
 # ADR 0028: TestFuOrLsqDoneIdx removed — fu_or_lsq_done_idx eliminated
 # (IQ entry freed at issue time, no instList release callback needed).
 
 
 class TestDrainStatus:
-    def test_drain_done_exists(self):
-        """LSQParentCL has drain_done output (Spec §1.4)."""
-        dut = make_lsq_parent()
-        assert hasattr(dut, "state_drain_done")
+    # test_drain_done_* / test_ic_drain_* removed 2026-10-01: ic_drain
+    # port + state_drain_done aggregate deleted (dead-interface sweep).
 
     def test_free_lq_entries_exists(self):
         """LSQParentCL has free_lq_entries output (Spec §1.4)."""
@@ -231,16 +216,6 @@ class TestDrainStatus:
         """LSQParentCL has has_stores_to_wb output (Spec §1.4)."""
         dut = make_lsq_parent()
         assert hasattr(dut, "state_has_stores_to_wb")
-
-    def test_ic_drain_callee_ifc_exists(self):
-        """LSQParentCL has ic_drain CalleeIfcCL (Spec §1.3)."""
-        dut = make_lsq_parent()
-        assert hasattr(dut, "ic_drain")
-
-    def test_drain_done_when_empty(self):
-        """drain_done is True when LQ and SQ are empty."""
-        dut = make_lsq_parent()
-        assert dut.state_drain_done is True
 
     def test_free_lq_entries_when_empty(self):
         """free_lq_entries equals LQSize when empty."""
@@ -260,14 +235,20 @@ class TestInterfaces:
         ), "ADR 0027: unified execute_store CalleeIfcCL removed"
         assert hasattr(dut, "commit_stores")  # C6: replaces store_commit
         assert hasattr(dut, "ic_squash")
-        assert hasattr(dut, "ic_drain")
+        # ic_drain removed 2026-10-01 (dead-interface sweep).
+        assert not hasattr(
+            dut, "ic_drain"
+        ), "ic_drain CalleeIfcCL removed (dead-interface sweep)"
 
     def test_external_caller_ports_exist(self):
         dut = make_lsq_parent()
         assert hasattr(dut, "lsq_execute_resp")
         assert hasattr(dut, "violation_signal")
         # ADR 0028: fu_or_lsq_done_idx removed.
-        assert hasattr(dut, "squash_complete")
+        # squash_complete removed 2026-10-01 (dead-interface sweep).
+        assert not hasattr(
+            dut, "squash_complete"
+        ), "squash_complete CallerIfcCL removed (dead-interface sweep)"
 
     def test_stale_interfaces_removed(self):
         """H3 (ADR 0020 D5): load_retry / load_block / cache_unblocked
@@ -1528,8 +1509,8 @@ class TestExecuteLoadStoreRefined:
     dispatch-allocated lq_idx/sq_idx (NO allocation).  The entry must be
     pre-allocated via insert_load/insert_store before execute_load/execute_store
     is called.  Per Spec §1.2 refined signatures (N2/ADR 0024 D6):
-      execute_load(lq_idx, vaddr, tid, inst_list_idx=0, squashed=False)
-      execute_store(sq_idx, vaddr, data, tid, inst_list_idx=0, squashed=False)
+      execute_load(lq_idx, vaddr, tid, squashed=False)
+      execute_store(sq_idx, vaddr, data, tid, squashed=False)
     """
 
     def test_execute_load_does_not_allocate(self):
@@ -2317,7 +2298,7 @@ class TestSquashedBypass:
         assert dut.lq_core.state_lq[lq_idx]["seqnum"] == 10
         # Execute the load with squashed=True (lazy squash at IQ issue time)
         dut.execute_load(
-            lq_idx, vaddr=0x2000, tid=0, inst_list_idx=42, squashed=True
+            lq_idx, vaddr=0x2000, tid=0, squashed=True
         )
         dut.sim_tick()  # bypass fires in up_process
         # execute_resp must fire with a bundle (seqnum=10, result=0, fault=0,
@@ -2364,7 +2345,7 @@ class TestSquashedBypass:
         dut.sim_tick()
         assert dut.sq_store.state_sq[sq_idx]["seqnum"] == 20
         dut.execute_store_addr(
-            sq_idx, vaddr=0x3000, tid=0, inst_list_idx=99, squashed=True
+            sq_idx, vaddr=0x3000, tid=0, squashed=True
         )
         dut.sim_tick()  # bypass fires in up_process
         assert (
@@ -2401,7 +2382,7 @@ class TestSquashedBypass:
         dut.sim_tick()
         assert dut.lq_core.state_lq[lq_idx]["eff_addr_valid"] is False
         dut.execute_load(
-            lq_idx, vaddr=0x2000, tid=0, inst_list_idx=42, squashed=True
+            lq_idx, vaddr=0x2000, tid=0, squashed=True
         )
         dut.sim_tick()
         assert (
@@ -2418,7 +2399,7 @@ class TestSquashedBypass:
         dut.sim_tick()
         assert dut.sq_store.state_sq[sq_idx]["canWB"] is False
         dut.execute_store_addr(
-            sq_idx, vaddr=0x3000, tid=0, inst_list_idx=99, squashed=True
+            sq_idx, vaddr=0x3000, tid=0, squashed=True
         )
         dut.sim_tick()
         assert (
@@ -2436,7 +2417,7 @@ class TestSquashedBypass:
         dut.sim_tick()
         dut.sim_tick()
         dut.execute_load(
-            lq_idx, vaddr=0x2000, tid=0, inst_list_idx=42, squashed=True
+            lq_idx, vaddr=0x2000, tid=0, squashed=True
         )
         dut.sim_tick()  # bypass fires
         assert (
@@ -2880,7 +2861,7 @@ class TestPerPortExecuteArrays:
         dut.sim_tick()
         dut.sim_tick()  # commit insert
         dut.execute_load(
-            lq_idx=5, vaddr=0x4000, tid=0, inst_list_idx=99, squashed=False
+            lq_idx=5, vaddr=0x4000, tid=0, squashed=False
         )
         slot = dut.pending_exec_load_slots[0]
         assert slot is not None
@@ -2889,7 +2870,6 @@ class TestPerPortExecuteArrays:
         assert "size" not in slot  # N2: size is insert-time, not in slot
         assert slot["tid"] == 0
         assert "is_lr" not in slot  # N2: is_lr is insert-time, not in slot
-        assert slot["inst_list_idx"] == 99
         assert slot["squashed"] is False
         assert slot["processed"] is False
 
@@ -2915,10 +2895,10 @@ class TestPerPortExecuteArrays:
         dut.sim_tick()
         # Execute both with squashed=True in the SAME cycle.
         dut.execute_load(
-            lq_idx0, vaddr=0x2000, tid=0, inst_list_idx=42, squashed=True
+            lq_idx0, vaddr=0x2000, tid=0, squashed=True
         )
         dut.execute_load(
-            lq_idx1, vaddr=0x3000, tid=0, inst_list_idx=99, squashed=True
+            lq_idx1, vaddr=0x3000, tid=0, squashed=True
         )
         dut.sim_tick()  # both bypass paths fire in up_process
         assert (
@@ -2988,12 +2968,11 @@ class TestPerPortExecuteArrays:
 
 
 class TestStatusSignalsM2:
-    """M2 (ADR 0024, LSQ_Block_Spec.md §1.4): two missing status signals.
+    """M2 (ADR 0024, LSQ_Block_Spec.md §1.4): missing status signals.
 
-    - ``ldstq_count[tid]``: total LSQ occupancy (LQ + SQ) for the Fetch SMT
-      ``LSQCount`` policy.  Exposed as a combinational read method
-      ``dut.ldstq_count(tid)`` that sums ``lq_core.state_lq_count[tid]`` and
-      ``sq_store.state_store_count[tid]``.
+    - ``ldstq_count`` REMOVED 2026-10-01 (dead-interface sweep: zero
+      consumers model-wide; the spec'd bc_ldstq_count routing was never
+      implemented).
     - ``update_next_cycle``: 1-bit pulse — True on the cycle the SQ head is
       popped (by ``sq_store.up_ff_store_complete``), False otherwise.  Exposed
       as ``dut.pending_update_next_cycle`` (committed by the parent's
@@ -3013,83 +2992,8 @@ class TestStatusSignalsM2:
         sets ``done_notified=True``; tick 2 pops the head.
     """
 
-    # --- M2 Part 1: ldstq_count ---
-
-    def test_ldstq_count_zero_after_reset(self):
-        """After reset, ldstq_count(0) == 0 (empty LQ + empty SQ)."""
-        dut = make_lsq_parent()
-        assert (
-            dut.ldstq_count(0) == 0
-        ), f"ldstq_count(0) should be 0 after reset, got {dut.ldstq_count(0)}"
-
-    def test_ldstq_count_after_insert_load(self):
-        """Insert 1 load → ldstq_count(0) == 1 (LQ occupancy 1, SQ 0)."""
-        dut = make_lsq_parent()
-        dut.insert_load(seqnum=1, tid=0, pc=0)
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.sim_tick()  # commit count
-        assert (
-            dut.ldstq_count(0) == 1
-        ), f"ldstq_count(0) should be 1 after 1 load, got {dut.ldstq_count(0)}"
-
-    def test_ldstq_count_after_insert_store(self):
-        """Insert 1 store → ldstq_count(0) == 1 (SQ occupancy 1, LQ 0)."""
-        dut = make_lsq_parent()
-        dut.insert_store(seqnum=1, tid=0, pc=0)
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.sim_tick()  # commit count
-        assert (
-            dut.ldstq_count(0) == 1
-        ), f"ldstq_count(0) should be 1 after 1 store, got {dut.ldstq_count(0)}"
-
-    def test_ldstq_count_combined(self):
-        """Insert 2 loads + 1 store → ldstq_count(0) == 3 (LQ 2 + SQ 1)."""
-        dut = make_lsq_parent()
-        dut.insert_load(seqnum=1, tid=0, pc=0)
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.insert_load(seqnum=2, tid=0, pc=0)
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.insert_store(seqnum=3, tid=0, pc=0)
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.sim_tick()  # 3rd tick commits last count
-        assert dut.ldstq_count(0) == 3, (
-            f"ldstq_count(0) should be 3 after 2 loads + 1 store, "
-            f"got {dut.ldstq_count(0)} (lq={dut.lq_core.state_lq_count[0]}, "
-            f"sq={dut.sq_store.state_store_count[0]})"
-        )
-
-    def test_ldstq_count_decreases_on_commit(self):
-        """Commit a load → ldstq_count decreases by 1 (only the store remains).
-
-        Insert 1 load + 1 store (count=2), then commit_loads the load
-        (count=1, only the store remains)."""
-        dut = make_lsq_parent()
-        dut.insert_load(seqnum=1, tid=0, pc=0)
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.insert_store(seqnum=2, tid=0, pc=0)
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.sim_tick()  # commit both counts
-        assert dut.ldstq_count(0) == 2, (
-            f"ldstq_count(0) should be 2 after 1 load + 1 store, "
-            f"got {dut.ldstq_count(0)}"
-        )
-        dut.commit_loads(
-            tid=0, youngest_seqnum=1
-        )  # commit the load (seqnum<=1)
-        dut.sim_tick()  # lq_core @update_ff decrements state_lq_count
-        assert dut.ldstq_count(0) == 1, (
-            f"ldstq_count(0) should be 1 after committing the load "
-            f"(only store remains), got {dut.ldstq_count(0)} "
-            f"(lq={dut.lq_core.state_lq_count[0]}, "
-            f"sq={dut.sq_store.state_store_count[0]})"
-        )
+    # --- M2 Part 1: ldstq_count REMOVED 2026-10-01 (dead-interface sweep:
+    #     zero consumers model-wide; bc_ldstq_count was never wired) ---
 
     # --- M2 Part 2: update_next_cycle ---
 
@@ -3129,8 +3033,8 @@ class TestStatusSignalsM2:
         dut = make_lsq_parent()
         dut.dcache_store_pa_req.method = lambda *a, **k: None
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0, inst_list_idx=99)
-        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0, inst_list_idx=99)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()  # process execute_store
         sq_tag = 1 << (dut.cfg_tag_n + 1)
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)  # DTLB hit
@@ -3464,7 +3368,7 @@ class TestN2DecodeInfoAtInsert:
     """ADR 0024 Decision 6 (N2 fix): All instruction decode info (mem_size,
     is_lr, is_sc, is_atomic) is captured at insert_load/insert_store (dispatch
     time), NOT at execute_load/execute_store.  Only execute-time computed
-    values (vaddr, data) and IQ-issue-path values (inst_list_idx, squashed)
+    values (vaddr, data) and IQ-issue-path values (squashed,)
     remain on the execute signatures.
 
     These tests verify the refined signatures and that decode info is set on
@@ -3534,7 +3438,7 @@ class TestN2DecodeInfoAtInsert:
     def test_execute_load_no_longer_takes_size_or_is_lr(self):
         """N2 (D6): execute_load signature drops size and is_lr (they're now
         at insert_load).  The refined signature is:
-            execute_load(lq_idx, vaddr, tid, inst_list_idx=0, squashed=False)
+            execute_load(lq_idx, vaddr, tid, squashed=False)
         Calling with size/is_lr should raise TypeError (signature enforced).
         """
         dut = make_lsq_parent()
@@ -3544,10 +3448,10 @@ class TestN2DecodeInfoAtInsert:
         dut.sim_tick()
         dut.sim_tick()
         # execute_load should NOT accept size or is_lr anymore.
-        # The refined signature: (lq_idx, vaddr, tid, inst_list_idx=0, squashed=False)
+        # The refined signature: (lq_idx, vaddr, tid, squashed=False)
         try:
             dut.execute_load(
-                lq_idx, vaddr=0x1000, tid=0, inst_list_idx=0, squashed=False
+                lq_idx, vaddr=0x1000, tid=0, squashed=False
             )
             # If this succeeds, the signature is correct (no size/is_lr)
         except TypeError as e:
@@ -3558,7 +3462,7 @@ class TestN2DecodeInfoAtInsert:
     def test_execute_store_no_longer_takes_size(self):
         """N2 (D6): execute_store signature drops size (it's now at
         insert_store).  The refined signature is:
-            execute_store(sq_idx, vaddr, data, tid, inst_list_idx=0, squashed=False)
+            execute_store(sq_idx, vaddr, data, tid, squashed=False)
         """
         dut = make_lsq_parent()
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x2000, mem_size=4)
@@ -3567,9 +3471,9 @@ class TestN2DecodeInfoAtInsert:
         # execute_store should NOT accept size anymore.
         try:
             dut.execute_store_addr(
-                sq_idx, vaddr=0x2000, tid=0, inst_list_idx=0
+                sq_idx, vaddr=0x2000, tid=0
             )
-            dut.execute_store_data(sq_idx, data=0xCAFE, tid=0, inst_list_idx=0)
+            dut.execute_store_data(sq_idx, data=0xCAFE, tid=0)
             # If this succeeds, the signature is correct (no size)
         except TypeError as e:
             if "size" in str(e):
@@ -3655,12 +3559,11 @@ class TestEndToEndIntegration:
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         LOAD_SEQNUM = 7
         LOAD_TID = 0
-        LOAD_ILIDX = 42
         lq_idx = dut.insert_load(
             seqnum=LOAD_SEQNUM, tid=LOAD_TID, pc=0, mem_size=4
         )
         dut.execute_load(
-            lq_idx, vaddr=0x1000, tid=LOAD_TID, inst_list_idx=LOAD_ILIDX
+            lq_idx, vaddr=0x1000, tid=LOAD_TID
         )
         dut.sim_tick()  # process insert + execute + DTLB req
         dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB hit
@@ -3691,15 +3594,14 @@ class TestEndToEndIntegration:
         dut.dcache_store_pa_req.method = lambda req: store_fired.append(req)
         STORE_SEQNUM = 9
         STORE_TID = 0
-        STORE_ILIDX = 99
         sq_idx = dut.insert_store(
             seqnum=STORE_SEQNUM, tid=STORE_TID, pc=0, mem_size=4
         )
         dut.execute_store_addr(
-            sq_idx, vaddr=0x2000, tid=STORE_TID, inst_list_idx=STORE_ILIDX
+            sq_idx, vaddr=0x2000, tid=STORE_TID
         )
         dut.execute_store_data(
-            sq_idx, data=0xDEAD, tid=STORE_TID, inst_list_idx=STORE_ILIDX
+            sq_idx, data=0xDEAD, tid=STORE_TID
         )
         dut.sim_tick()  # process insert + execute + DTLB req
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
@@ -3745,7 +3647,6 @@ class TestEndToEndIntegration:
         dut.dcache_load_pa_req.method = (
             lambda *a, **k: dcache_load_fired.append(a)
         )
-        LOAD_ILIDX = 22
         PA = 0x1000
 
         # Combined-call: insert both + execute both in same cycle.
@@ -3756,7 +3657,7 @@ class TestEndToEndIntegration:
         dut.sim_tick()  # D1: dispatch tick — entries valid before execute
         dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
-        dut.execute_load(lq_idx, vaddr=PA, tid=0, inst_list_idx=LOAD_ILIDX)
+        dut.execute_load(lq_idx, vaddr=PA, tid=0)
         dut.sim_tick()  # process all 4 callee calls: insert+execute store+load
         # Store DTLB first (so store PA in SQ before load forward_query)
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
@@ -3866,7 +3767,7 @@ class TestEndToEndIntegration:
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         # Insert + execute the first load (will be squashed)
         lq_idx_1 = dut.insert_load(seqnum=10, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx_1, vaddr=0x1000, tid=0, inst_list_idx=1)
+        dut.execute_load(lq_idx_1, vaddr=0x1000, tid=0)
         dut.sim_tick()  # process insert + execute + DTLB req
         dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB hit
         dut.sim_tick()  # set_phys_addr
@@ -3880,7 +3781,7 @@ class TestEndToEndIntegration:
         ), "Squashed LQ entry should be invalid"
         # Insert + execute a new load (replay) - should complete
         lq_idx_2 = dut.insert_load(seqnum=20, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx_2, vaddr=0x2000, tid=0, inst_list_idx=2)
+        dut.execute_load(lq_idx_2, vaddr=0x2000, tid=0)
         dut.sim_tick()  # process insert + execute + DTLB req
         dut.translate_result(lq_idx_2, 0x2000, 0, False, 0)  # DTLB hit
         dut.sim_tick()  # set_phys_addr
@@ -3910,7 +3811,6 @@ class TestEndToEndIntegration:
             lambda *a, **k: dcache_load_fired.append(a)
         )
         AMO_SEQNUM = 10
-        AMO_ILIDX = 55
         # Insert AMO LQ FIRST (sq_head=0 so SQ is in forward scan range),
         # then paired AMO SQ (same seqnum)
         lq_idx = dut.insert_load(
@@ -3926,12 +3826,12 @@ class TestEndToEndIntegration:
         )
         # Execute store first (so eff_addr_valid set before load's forward CAM)
         dut.execute_store_addr(
-            sq_idx, vaddr=0x2000, tid=0, inst_list_idx=AMO_ILIDX
+            sq_idx, vaddr=0x2000, tid=0
         )
         dut.execute_store_data(
-            sq_idx, data=0xDEAD, tid=0, inst_list_idx=AMO_ILIDX
+            sq_idx, data=0xDEAD, tid=0
         )
-        dut.execute_load(lq_idx, vaddr=0x2000, tid=0, inst_list_idx=AMO_ILIDX)
+        dut.execute_load(lq_idx, vaddr=0x2000, tid=0)
         dut.sim_tick()  # process execute_store + execute_load
         # Translate STORE first -> eff_addr_valid (fsm stays 'translated', non_spec)
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
@@ -3992,7 +3892,6 @@ class TestEndToEndIntegration:
         store_fired = []
         dut.dcache_store_pa_req.method = lambda req: store_fired.append(req)
         SC_SEQNUM = 1
-        SC_ILIDX = 77
         sq_idx = dut.insert_store(
             seqnum=SC_SEQNUM,
             tid=0,
@@ -4005,10 +3904,10 @@ class TestEndToEndIntegration:
         dut.sim_tick()  # insert commits
         assert dut.sq_store.state_sq[sq_idx]["is_sc"] is True
         dut.execute_store_addr(
-            sq_idx, vaddr=0x2000, tid=0, inst_list_idx=SC_ILIDX
+            sq_idx, vaddr=0x2000, tid=0
         )
         dut.execute_store_data(
-            sq_idx, data=0xCAFE, tid=0, inst_list_idx=SC_ILIDX
+            sq_idx, data=0xCAFE, tid=0
         )
         dut.sim_tick()  # process execute_store
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
@@ -4174,7 +4073,7 @@ class TestEndToEndIntegration:
         dut.dcache_store_pa_req.method = lambda *a, **k: None
         # Thread 0: load at LQ[0] (partition 0, base=0)
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0, inst_list_idx=10)
+        dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()  # process insert + execute + DTLB req
         dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB hit (tag=lq_idx=0)
         dut.sim_tick()  # set_phys_addr
@@ -4191,8 +4090,8 @@ class TestEndToEndIntegration:
         ), "Thread 0 load should complete"
         # Thread 1: store at SQ[4] (partition 1, base=4)
         sq_idx = dut.insert_store(seqnum=20, tid=1, pc=0, mem_size=4)
-        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=1, inst_list_idx=20)
-        dut.execute_store_data(sq_idx, data=0xDEAD, tid=1, inst_list_idx=20)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=1)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=1)
         dut.sim_tick()  # process insert + execute + DTLB req
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
         dut.translate_result(sq_tag, 0x2000, 0, False, 1)  # DTLB hit (tid=1)
@@ -4294,13 +4193,11 @@ class TestEndToEndIntegration:
         dcache_fired = []
         dut.lsq_execute_resp.method = lambda *a, **k: resp_calls.append(a)
         dut.dcache_load_pa_req.method = lambda req: dcache_fired.append(req)
-
-        ILIDX = 42
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()
         dut.execute_load(
-            lq_idx, vaddr=0x1000, tid=0, inst_list_idx=ILIDX, squashed=True
+            lq_idx, vaddr=0x1000, tid=0, squashed=True
         )
         dut.sim_tick()  # up_process: squashed-bypass path
         assert (
@@ -4352,7 +4249,6 @@ class TestEndToEndIntegration:
 
         # SC store
         SC_SEQ = 2
-        SC_ILIDX = 77
         sq_idx = dut.insert_store(
             seqnum=SC_SEQ,
             tid=0,
@@ -4363,9 +4259,9 @@ class TestEndToEndIntegration:
         )
         dut.sim_tick()
         dut.sim_tick()
-        dut.execute_store_addr(sq_idx, vaddr=PA, tid=0, inst_list_idx=SC_ILIDX)
+        dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
         dut.execute_store_data(
-            sq_idx, data=0xCAFE, tid=0, inst_list_idx=SC_ILIDX
+            sq_idx, data=0xCAFE, tid=0
         )
         dut.sim_tick()
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
@@ -4439,14 +4335,12 @@ class TestEndToEndIntegration:
         dcache_fired = []
         dut.lsq_execute_resp.method = lambda *a, **k: resp_calls.append(a)
         dut.dcache_load_pa_req.method = lambda req: dcache_fired.append(req)
-
-        ILIDX = 99
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()
         # Execute with predicated=True → fast path (skip DTLB/CAM/D-Cache)
         dut.execute_load(
-            lq_idx, vaddr=0x1000, tid=0, inst_list_idx=ILIDX, predicated=True
+            lq_idx, vaddr=0x1000, tid=0, predicated=True
         )
         dut.sim_tick()  # up_process: predicated-false bypass path
         assert (
@@ -4777,7 +4671,7 @@ class TestEndToEndIntegration:
         lq_t0 = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()
-        dut.execute_load(lq_t0, vaddr=0x1000, tid=0, inst_list_idx=10)
+        dut.execute_load(lq_t0, vaddr=0x1000, tid=0)
         dut.sim_tick()
         dut.translate_result(lq_t0, 0x1000, 0, False, 0)
         dut.sim_tick()
@@ -4794,7 +4688,7 @@ class TestEndToEndIntegration:
         lq_t1 = dut.insert_load(seqnum=20, tid=1, pc=0x200, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()
-        dut.execute_load(lq_t1, vaddr=0x2000, tid=1, inst_list_idx=20)
+        dut.execute_load(lq_t1, vaddr=0x2000, tid=1)
         dut.sim_tick()
         dut.translate_result(lq_t1, 0x2000, 0, False, 0)
         dut.sim_tick()
@@ -4831,7 +4725,7 @@ class TestEndToEndIntegration:
 
         # Setup: dispatch + execute + translate load to in-flight state
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0, inst_list_idx=0)
+        dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()  # insert + execute + DTLB req
         dut.translate_result(lq_idx, PA_OLD, 0, False, 0)  # DTLB hit
         dut.sim_tick()  # set_phys_addr buffered
@@ -4929,7 +4823,7 @@ class TestEndToEndIntegration:
 
         # Setup: dispatch + execute + translate load to in-flight state
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0, inst_list_idx=0)
+        dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()  # insert + execute + DTLB req
         dut.translate_result(lq_idx, PA, 0, False, 0)  # DTLB hit
         dut.sim_tick()  # set_phys_addr buffered
@@ -4990,7 +4884,7 @@ class TestEndToEndIntegration:
         lq1 = dut.insert_load(
             seqnum=1, tid=0, pc=0x100, mem_size=4, is_lr=True
         )
-        dut.execute_load(lq1, vaddr=0x1000, tid=0, inst_list_idx=0)
+        dut.execute_load(lq1, vaddr=0x1000, tid=0)
         dut.sim_tick()  # insert + execute + DTLB req
         dut.translate_result(lq1, PA, 0, False, 0)
         dut.sim_tick()  # set_phys_addr buffered
@@ -5010,7 +4904,7 @@ class TestEndToEndIntegration:
         lq2 = dut.insert_load(
             seqnum=2, tid=0, pc=0x100, mem_size=4, is_lr=True
         )
-        dut.execute_load(lq2, vaddr=0x1000, tid=0, inst_list_idx=0)
+        dut.execute_load(lq2, vaddr=0x1000, tid=0)
         dut.sim_tick()  # insert + execute + DTLB req
         dut.translate_result(lq2, PA, 0, False, 0)
         dut.sim_tick()  # set_phys_addr buffered
@@ -5062,7 +4956,7 @@ class TestEndToEndIntegration:
 
         # Younger load (seqnum=2): in-flight (eff_addr_valid=True, completed=False)
         lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x100, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0, inst_list_idx=0)
+        dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()
         dut.translate_result(lq_idx, PA, 0, False, 0)
         dut.sim_tick()
@@ -5110,7 +5004,7 @@ class TestEndToEndIntegration:
 
         PA = 0x1000
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0, inst_list_idx=0)
+        dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()
         dut.translate_result(lq_idx, PA, 0, False, 0)
         dut.sim_tick()
@@ -5131,47 +5025,8 @@ class TestEndToEndIntegration:
             dut.lq_core.state_lq_count[0] == 0
         ), "LQ count should be 0 after commit_loads"
 
-    # ------------------------------------------------------------------
-    # E2E: ic_drain in E2E flow
-    # ------------------------------------------------------------------
-    def test_e2e_ic_drain_via_parent(self):
-        """ic_drain via parent sets state_draining=True. drain_done is
-        computed from LQ+SQ counts. Parent interfaces only: insert_load,
-        ic_drain. Gray-box: inspects parent state_draining/state_drain_done
-        for assertions only."""
-        dut = make_lsq_parent()
-        dut.lsq_execute_resp.method = lambda *a, **k: None
-        dut.dcache_load_pa_req.method = lambda *a, **k: None
-        dut.tlbi_sync_comp.method = lambda tid: None
-
-        # With no entries, drain_done should be True
-        assert (
-            dut.state_drain_done is True
-        ), "drain_done should be True with empty LSQ"
-
-        # Insert a load → drain_done becomes False.
-        # Multi-tick insert flow (parent CalleeIfcCL → LQCoreCL pending →
-        # LQCoreCL up_process → LQCoreCL up_clear commits state_lq_count):
-        #   tick 1: parent up_process forwards insert to LQCoreCL pending
-        #   tick 2: LQCoreCL up_process sets pending_insert_processed
-        #   tick 3: LQCoreCL up_clear commits state_lq_count=1 (parent reads OLD value=0)
-        #   tick 4: parent up_clear sees state_lq_count=1 → state_drain_done=False
-        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.sim_tick()
-        assert (
-            dut.state_drain_done is False
-        ), "drain_done should be False with pending LQ entry"
-
-        # ic_drain sets state_draining=True
-        dut.ic_drain(tid=0)
-        dut.sim_tick()
-        dut.sim_tick()
-        assert (
-            dut.state_draining is True
-        ), "state_draining should be True after ic_drain"
+    # test_e2e_ic_drain_via_parent REMOVED 2026-10-01: ic_drain port +
+    # state_draining/state_drain_done deleted (dead-interface sweep).
 
     # ------------------------------------------------------------------
     # E2E: Zero-size store (skips D-Cache entirely)
@@ -5376,7 +5231,7 @@ class TestEndToEndIntegration:
 
         # Load A: dispatch + execute + translate (in-flight, not completed)
         lq_a = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
-        dut.execute_load(lq_a, vaddr=PA_A, tid=0, inst_list_idx=0)
+        dut.execute_load(lq_a, vaddr=PA_A, tid=0)
         dut.sim_tick()
         dut.translate_result(lq_a, PA_A, 0, False, 0)
         dut.sim_tick()
@@ -5386,7 +5241,7 @@ class TestEndToEndIntegration:
 
         # Load B: dispatch + execute + translate (in-flight, not completed)
         lq_b = dut.insert_load(seqnum=2, tid=0, pc=0x200, mem_size=4)
-        dut.execute_load(lq_b, vaddr=PA_B, tid=0, inst_list_idx=1)
+        dut.execute_load(lq_b, vaddr=PA_B, tid=0)
         dut.sim_tick()
         dut.translate_result(lq_b, PA_B, 0, False, 0)
         dut.sim_tick()
@@ -5461,7 +5316,7 @@ class TestEndToEndIntegration:
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=SIZE)
         dut.sim_tick()
         dut.sim_tick()  # insert processed
-        dut.execute_load(lq_idx, vaddr=VADDR, tid=0, inst_list_idx=0)
+        dut.execute_load(lq_idx, vaddr=VADDR, tid=0)
         dut.sim_tick()  # execute_load processed → split detected, 2 translate_req
 
         # Verify split detected
@@ -5662,7 +5517,7 @@ class TestEndToEndIntegration:
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()  # insert processed
-        dut.execute_load(lq_idx, vaddr=VADDR, tid=0, inst_list_idx=0)
+        dut.execute_load(lq_idx, vaddr=VADDR, tid=0)
         dut.sim_tick()  # execute_load → translate_req → DTLBProbeCL
 
         # DTLBProbeCL up_process: send dtlb_req AND dcache_va_probe_req
@@ -5795,7 +5650,7 @@ class TestEndToEndIntegration:
         lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x200, mem_size=4)
         dut.sim_tick()
         dut.sim_tick()
-        dut.execute_load(lq_idx, vaddr=LOAD_PA, tid=0, inst_list_idx=0)
+        dut.execute_load(lq_idx, vaddr=LOAD_PA, tid=0)
         dut.sim_tick()
         dut.translate_result(lq_idx, LOAD_PA, 0, False, 0)
         dut.sim_tick()

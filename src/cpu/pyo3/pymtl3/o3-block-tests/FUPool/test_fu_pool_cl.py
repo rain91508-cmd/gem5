@@ -36,11 +36,6 @@ class TestReset:
                 assert dut.state_pipeline_int[fu][stage].valid is False
             assert dut.state_in_flight_int[fu] == 0
 
-    def test_after_reset_fu_drained_true(self):
-        """Spec §1.8: fu_drained=True after reset (all pipelines empty)."""
-        dut = make_fupool()
-        assert dut.fu_drained() is True
-
     def test_after_reset_rr_ptrs_zero(self):
         """Spec §8.1: round-robin pointers start at 0."""
         dut = make_fupool()
@@ -135,7 +130,6 @@ class TestFuOperand:
             dest_count=1,
             fu_idx=fu_idx,
             squashed=False,
-            inst_list_idx=5,
         )
         dut.fu_operand_int(req)
 
@@ -143,7 +137,6 @@ class TestFuOperand:
         assert dut.pending_compute_int[fu_idx].valid is True
         assert dut.pending_compute_int[fu_idx].seqnum == 1
         assert dut.pending_compute_int[fu_idx].squashed is False
-        assert dut.pending_compute_int[fu_idx].inst_list_idx == 5
 
     def test_fu_operand_squashed_bypass_skips_compute(self):
         """Spec §3.2: squashed=True skips compute, sets squashed=True."""
@@ -164,7 +157,6 @@ class TestFuOperand:
             dest_count=0,
             fu_idx=fu_idx,
             squashed=True,
-            inst_list_idx=10,
         )
         dut.fu_operand_int(req)
 
@@ -212,7 +204,6 @@ class TestCompletionTiming:
             dest_count=1,
             fu_idx=fu_idx,
             squashed=False,
-            inst_list_idx=5,
         )
         dut.fu_operand_int(req)
 
@@ -247,44 +238,6 @@ class TestCompletionTiming:
         assert dut.state_complete_int[fu_idx].valid is False
         assert dut.pending_complete_fired_int[fu_idx] is False
 
-    def test_fu_drained_false_when_pipeline_occupied(self):
-        """Spec §1.8: fu_drained=False when multi-cycle op in pipeline."""
-        from o3.interfaces.fu_operand_ifc import FUOperandReq
-        from o3.params import O3Params as P
-
-        dut = make_fupool()
-        # Use IntMult (lat=3) so the op stays in pipeline
-        resp = dut.getUnit_int(P.OpClass_IntMult)
-        fu_idx = resp.fu_idx
-        assert resp.actual_latency == 3  # IntMult is 3-cycle
-
-        inst = (
-            make_add_instruction()
-        )  # reuse ADD inst (compute works for testing)
-        req = FUOperandReq(
-            valid=True,
-            inst=inst,
-            operands_data=[100, 200, 0, 0],
-            op_class=P.OpClass_IntMult,
-            seqnum=1,
-            dest_count=1,
-            fu_idx=fu_idx,
-            squashed=False,
-            inst_list_idx=5,
-        )
-        dut.fu_operand_int(req)
-        dut.sim_tick()
-
-        # After 1 tick, 3-cycle op should be in pipeline (in_flight=1)
-        assert dut.state_in_flight_int[fu_idx] == 1
-        assert dut.fu_drained() is False
-
-
-# ---------------------------------------------------------------------------
-# Spec §1.2 — fu_complete bundle fields
-# ---------------------------------------------------------------------------
-
-
 class TestFuCompleteBundle:
     """Group 5: FUCompleteBundle dataclass (Spec §1.2)."""
 
@@ -306,7 +259,6 @@ class TestFuCompleteBundle:
         assert b.branch_taken is False
         assert b.branch_mispredict is False
         assert b.actual_target == 0
-        assert b.inst_list_idx == 0
 
     def test_fu_complete_bundle_no_trap_fields(self):
         """Spec §1.2: FUCompleteBundle has NO trap_detect/trap_type (pyisa ADR 0002)."""
@@ -422,7 +374,6 @@ class TestPyisaIntegration:
             dest_count=1,
             fu_idx=fu_idx,
             squashed=False,
-            inst_list_idx=5,
         )
         dut.fu_operand_int(req)
 
@@ -462,7 +413,6 @@ class TestPyisaIntegration:
             dest_count=1,
             fu_idx=fu_idx,
             squashed=False,
-            inst_list_idx=7,
         )
         dut.fu_operand_float(req)
 

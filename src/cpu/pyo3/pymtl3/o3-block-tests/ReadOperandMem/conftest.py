@@ -63,13 +63,12 @@ def make_read_operand_mem(**kwargs):
     # Default G5 callable: capture LSQ calls
     lsq_calls = []
 
-    def _default_lsq_execute_store_data(sq_idx, data, tid, inst_list_idx=0):
+    def _default_lsq_execute_store_data(sq_idx, data, tid):
         lsq_calls.append(
             {
                 "sq_idx": sq_idx,
                 "data": data,
                 "tid": tid,
-                "inst_list_idx": inst_list_idx,
             }
         )
 

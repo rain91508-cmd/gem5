@@ -94,7 +94,6 @@ class TestNormalCompletionFiresFuRealComplete:
             dest_count=1,
             fu_idx=fu_idx,
             squashed=False,
-            inst_list_idx=5,
             wbinfo=WBInfo(cluster_id=0, iq_local_id=7),
         )
         dut.fu_operand_int(req)
@@ -138,7 +137,6 @@ class TestNormalCompletionFiresFuRealComplete:
             dest_count=1,
             fu_idx=fu_idx,
             squashed=False,
-            inst_list_idx=6,
             wbinfo=WBInfo(cluster_id=1, iq_local_id=3),  # Float cluster
         )
         dut.fu_operand_float(req)
@@ -192,7 +190,6 @@ class TestSquashedFastPathQ12:
             dest_count=1,
             fu_idx=fu_idx,
             squashed=True,
-            inst_list_idx=8,
             wbinfo=WBInfo(cluster_id=0, iq_local_id=4),
         )
         dut.fu_operand_int(req)
@@ -237,7 +234,6 @@ class TestSquashedFastPathQ12:
             dest_count=1,
             fu_idx=fu_idx,
             squashed=True,
-            inst_list_idx=9,
             wbinfo=WBInfo(cluster_id=1, iq_local_id=2),
         )
         dut.fu_operand_float(req)
@@ -298,7 +294,6 @@ class TestLDACompletionNoFuRealComplete:
             dest_count=1,
             fu_idx=fu_idx,
             squashed=False,
-            inst_list_idx=10,
             uop_type=MemUopType.LDA,
             lq_idx=2,
             wbinfo=WBInfo(cluster_id=4, iq_local_id=5),  # Mem cluster
@@ -363,7 +358,6 @@ class TestSTA_STDDecallocAtIssue:
             dest_count=0,
             fu_idx=fu_idx,
             squashed=False,
-            inst_list_idx=11,
             uop_type=MemUopType.STA,
             sq_idx=3,
             wbinfo=WBInfo(cluster_id=4, iq_local_id=6),  # Mem cluster
@@ -409,7 +403,6 @@ class TestSTA_STDDecallocAtIssue:
             dest_count=0,
             fu_idx=fu_idx,
             squashed=False,
-            inst_list_idx=12,
             uop_type=MemUopType.STD,
             sq_idx=4,
             wbinfo=WBInfo(cluster_id=4, iq_local_id=8),
