@@ -3040,3 +3040,27 @@ Delta integrity clean (only phase_executor.py + fu_pool_cl.py, byte-identical to
   HEAD's 17416 is the layout-matched comparison; (3) the `det=1` key should not contain source
   location at all — that is their "separate work item", and it is now also the concrete content of
   #42, which I had described as run-to-run nondeterminism and have restated.
+
+- 2026-10-03 (#42, mechanism found by disproving my own fix): I went to implement the tie-break
+  fix — drop `co_firstlineno` from `DynamicSchedulePass`'s stable key — and measured first whether
+  that component can matter at all. **It cannot, here**: `(host_repr, func_name)` gives 97 distinct
+  keys over 97 blocks, **zero ties**, so the source line is never consulted. I confirmed the change
+  was a no-op on the numbers (lrsc 17416 dark / 17420 armed, add 2453, identical before and after),
+  then reverted it and left the fork untouched.
+
+  The mechanism is one line away: `SimpleSchedulePass.schedule_ff` is
+  `list(top.get_all_update_ff().copy())` — raw set iteration, no sort key at all. The deterministic
+  branch pins only the intra-cycle `@update_once` order, so `@update_ff` order stays
+  `id()`/hash-dependent whatever the environment says. That accounts for plain-vs-`det=1` on `lrsc`,
+  for the 18353 mode, for the effect being reached by *editing code* rather than restarting, and for
+  why `0b0f53d03a` fixed it in the model (an ff-order-dependent `PHYS_REG_INVARIANT`) rather than in
+  the scheduler — consistent with the standing position that ff order legitimately models the
+  flip-flops and is not to be pinned away.
+
+  `tools/diag/key_probe.py` stays checked in, and it proves its own null: it reports how many
+  positions differ from the order the retired key would have produced, so "no difference" is a
+  visible result rather than a silent one. #42 is restated as: **is any `@update_ff`-order
+  sensitivity left?** Two method notes worth keeping: the instrument was written to justify a change
+  and ended up refuting it, which is the right order of work; and my first pass at the doc edits
+  hand-counted the expected line delta, which tripped my own guard mid-write — the guard now checks
+  the invariant (`text.replace(addition, "", 1) == before`) instead of a number I guessed.

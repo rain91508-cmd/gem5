@@ -54,6 +54,21 @@ key should not contain source location at all, and that concrete fix is now #42'
 perturbation that can move `lrsc` by ~900 cycles with no law changed, so it must be gated on
 commit-stream identity and block-order proofs, never on cycle parity alone.
 
+**#42's mechanism is now measured, and it is NOT the sort key (2026-10-03).** `tools/diag/key_probe.py`
+reports the collision count of `(host_repr, func_name)` on the real core: **97 blocks, 97 distinct
+keys, 0 ties** — so `co_firstlineno`, the part blamed in both my write-up and `origin/pycpu`'s note,
+never breaks a tie here and cannot: it is dead weight in the comparator. Dropping it was applied and
+then reverted as a provable no-op (lrsc 17416 dark / 17420 armed, add 2453 — unchanged before and
+after), and no fork patch stands. The sensitivity is elsewhere and is now named: `DynamicSchedulePass`
+keys only the intra-cycle `@update_once` order, while `SimpleSchedulePass.schedule_ff` is
+`list(top.get_all_update_ff().copy())` — **raw set iteration, no key at all** — so `@update_ff` order
+stays `id()`/hash-dependent under every env var. That is why plain and `det=1` differ by 6 cycles on
+`lrsc`, why the 18353 mode appears, why it is reached by *editing code* rather than restarting, and
+why `0b0f53d03a` fixed it in the model rather than in the scheduler: `@update_ff` order is
+flip-flop behaviour, which the user's standing position says is legitimate and must not be pinned
+away. What #42 asks now is a different question — **is any `@update_ff`-order sensitivity left** —
+answered by repeats of the same tree across modes, not by the scheduler's key.
+
 Previously **2026-10-02 — 2A.8c PART 1 (D4 shadow) LANDED, uncommitted:** the per-member saturation
 snapshot is sampled from the batch read that already happens, stored per member per table in the
 BB row, and censused — and on `rv64ua-p-lrsc` it says **1007 of 1029 training writes are

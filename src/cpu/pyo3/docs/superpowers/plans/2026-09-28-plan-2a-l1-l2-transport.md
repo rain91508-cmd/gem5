@@ -1438,6 +1438,17 @@ bank the writes and leave that shared and the design buys nothing.
   location from the deterministic sort key. Consequence for #52: a per-bank component split is
   precisely such a perturbation, so it must be gated on commit-stream identity and block-order
   proofs rather than cycle parity.
+
+  **Correction, same day, after measuring it: the sort key is not the mechanism.**
+  `tools/diag/key_probe.py` finds `(host_repr, func_name)` collision-free on this core (97 blocks,
+  0 ties), so `co_firstlineno` is never consulted and removing it is a no-op — applied, measured
+  (lrsc 17416/17420, add 2453, all unchanged), reverted, no fork change left standing. The real
+  source is one line away: the deterministic key covers only the intra-cycle `@update_once` order,
+  while `SimpleSchedulePass.schedule_ff` is `list(top.get_all_update_ff().copy())`, unkeyed set
+  iteration, so `@update_ff` ordering stays `id()`-dependent under every env var. That is what
+  `origin/pycpu`'s `0b0f53d03a` fixed at the model level, and what the standing position on ff
+  order says must not be pinned away. #42's remaining question is whether ANY ff-order sensitivity
+  is left — not why the key carries line numbers.
   **Where it bites, measured (2026-10-03):** the sensitivity is **dark-only on this ELF**. Four
   armed runs (`--l2 2`) give **17420 in both modes** — 2 plain, 2 `det=1` — while dark gives 17410
   plain against 17416 `det=1` (8 and 5 runs respectively, no spread within a mode). So the tied
