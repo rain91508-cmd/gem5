@@ -74,8 +74,8 @@ class TestSTDRouting:
         assert len(fu_calls) == 0
         assert len(dut._test_lsq_calls) == 1
 
-    def test_std_passes_inst_list_idx_zero(self):
-        """IEW-1: STD passes inst_list_idx=0 (placeholder per ADR 0028)."""
+    def test_std_passes_three_args(self):
+        """IEW-1: STD handoff calls execute_store_data(sq_idx, data, tid)."""
         dut = make_read_operand_mem()
         dut.rf_read.method = lambda reg: 0
 
@@ -87,7 +87,7 @@ class TestSTDRouting:
         dut.fromIQ(req)
         dut.sim_tick()
 
-        assert dut._test_lsq_calls[0]["inst_list_idx"] == 0
+        assert len(dut._test_lsq_calls[0]) == 3  # (sq_idx, data, tid) only
 
 
 # ======================================================================

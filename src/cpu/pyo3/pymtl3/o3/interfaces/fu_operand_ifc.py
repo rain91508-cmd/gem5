@@ -56,8 +56,6 @@ class FUOperandReq:
         squashed:     squashed-bypass flag (pyisa ADR 0002). When True,
                       FUPool SKIPS inst.compute() but still sends fu_complete
                       with squashed=True.
-        inst_list_idx: instList entry index (carried to fu_or_lsq_done_idx
-                      for IQ instList release).
     """
     valid: bool = False
     inst: object = None  # pyisa Instruction object (Python reference)
@@ -69,7 +67,6 @@ class FUOperandReq:
     dest_count: int = 0
     fu_idx: int = 0
     squashed: bool = False
-    inst_list_idx: int = 0
     # ADR 0030: Mem micro-op routing info for FUPool->LSQ direct eff_addr.
     # Set by ReadOperandMem from IQIssueReq. FUPool copies to FUCompleteBundle
     # and uses uop_type to fire fu_complete_lsq_load/store at completion.
@@ -106,7 +103,6 @@ class FUOperandReq:
             "dest_count": int(self.dest_count),
             "fu_idx": int(self.fu_idx),
             "squashed": bool(self.squashed),
-            "inst_list_idx": int(self.inst_list_idx),
             "uop_type": str(self.uop_type) if self.uop_type is not None else None,
             "lq_idx": int(self.lq_idx),
             "sq_idx": int(self.sq_idx),
@@ -144,7 +140,6 @@ class FUOperandReq:
             dest_count=d.get("dest_count", 0),
             fu_idx=d.get("fu_idx", 0),
             squashed=d.get("squashed", False),
-            inst_list_idx=d.get("inst_list_idx", 0),
             uop_type=_uop,
             lq_idx=d.get("lq_idx", -1),
             sq_idx=d.get("sq_idx", -1),

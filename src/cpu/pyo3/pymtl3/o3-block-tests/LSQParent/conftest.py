@@ -81,7 +81,7 @@ def make_lsq_parent(**kwargs):
     # Do NOT mock — E2E tests need real violation detection flow.
     # Parent-driven external CallerIfcCLs (fired by parent's up_process)
     dut.violation_signal.method = lambda *a, **k: None
-    dut.squash_complete.method = lambda *a, **k: None
+    # squash_complete mock removed 2026-10-01 (port deleted, dead-interface sweep).
     # Store execute resp: fired by up_once_store_execute_resp when a store
     # reaches fsm='executed'. Default no-op mock; tests that verify store
     # completion override this.

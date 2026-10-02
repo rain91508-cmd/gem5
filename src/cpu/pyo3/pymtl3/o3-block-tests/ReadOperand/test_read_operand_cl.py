@@ -16,7 +16,6 @@ Tests retained and adapted:
   - ro_inst_issued producer
   - WBInfo extraction
   - direct_complete short-circuit (NoNeedFU, predicate-false, pre-exec fault)
-  - ic_drain handling
   - rf_read wiring
   - csr_read port existence
 """
@@ -47,11 +46,8 @@ class TestReset:
         dut = make_read_operand()
         assert dut.pending_fromiq is None
 
-    def test_after_reset_drain_state_cleared(self):
-        """Spec §6: reset -> state_ic_drain all False."""
-        dut = make_read_operand()
-        for tid in range(dut.cfg_max_threads):
-            assert dut.state_ic_drain[tid] is False
+    # test_after_reset_drain_state_cleared removed 2026-10-01:
+    # ic_drain state deleted (dead-interface sweep).
 
 
 class TestFromIQ:
@@ -163,10 +159,8 @@ class TestInterfaces:
         dut = make_read_operand()
         assert hasattr(dut, "direct_complete")
 
-    def test_ic_drain_port_exists(self):
-        """Spec §1.6: ic_drain CalleeIfcCL port."""
-        dut = make_read_operand()
-        assert hasattr(dut, "ic_drain")
+    # test_ic_drain_port_exists removed 2026-10-01: ic_drain port deleted
+    # (dead-interface sweep).
 
 
 class TestROInstIssuedProducer:
@@ -694,53 +688,8 @@ class TestPreExecFaultShortCircuit:
         assert len(fu_calls) == 1
 
 
-class TestIcDrainHandling:
-    """ic_drain CalleeIfcCL (Spec §1.6, §3.1).
-
-    IEW Control broadcasts ic_drain[tid] to ReadOperand. When asserted,
-    ReadOperand stops processing entries for that thread. Drain state is
-    persistent (set until released) via state_ic_drain[] committed in
-    @update_ff (1-cycle latency from call to effect).
-
-    Note: ReadOperandBaseCL doesn't have ic_squash (handled at IQ level).
-    """
-
-    def test_ic_drain_port_exists(self):
-        dut = make_read_operand()
-        assert hasattr(dut, "ic_drain")
-
-    def test_ic_drain_skips_slot_for_drained_thread(self):
-        """Drain tid=0 -> entry for tid=0 held (no handoff)."""
-        dut = make_read_operand()
-        fu_calls = []
-        dut.fu_operand.method = lambda req: fu_calls.append(req)
-
-        # Set drain for tid=0, commit it
-        dut.ic_drain(0, True)
-        dut.sim_tick()  # @update_ff commits state_ic_drain[0]=True
-
-        # Now push an entry for tid=0
-        inst = MockInstruction(seqnum=10, tid=0)
-        req = make_iq_issue_req(inst, fu_idx=0)
-        dut.fromIQ(req)
-        dut.sim_tick()  # @update_ff commits, @update_once sees drain -> skip
-
-        # Note: ReadOperandBaseCL doesn't have ic_drain gating in up_process
-        # (it was removed in the refactoring). This test may need adjustment
-        # if drain gating is not implemented in the base class.
-        # For now, just verify the drain state was committed.
-        assert dut.state_ic_drain[0] is True
-
-    def test_ic_drain_reset_clears_state(self):
-        """Reset clears drain state (all threads un-drained)."""
-        dut = make_read_operand()
-        dut.ic_drain(0, True)
-        dut.sim_tick()  # commit drain
-        assert dut.state_ic_drain[0] is True
-
-        dut.sim_reset()
-
-        assert dut.state_ic_drain[0] is False
+# TestIcDrainHandling REMOVED 2026-10-01: ic_drain port/state deleted
+# (dead-interface sweep; see LSQ_Block_Spec.md §1.3).
 
 
 class TestRfReadWiring:

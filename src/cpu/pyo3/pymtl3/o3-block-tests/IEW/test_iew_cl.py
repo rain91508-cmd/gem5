@@ -15,7 +15,6 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import (
     drive_bc_iew_squash,
-    drive_stalls_drain,
     make_iew,
     mock_sre_squash,
 )
@@ -3926,7 +3925,7 @@ class TestE2EPureTLBIInv:
         ], "Pre-condition: LQ entry should have eff_addr_valid=True after DTLB translation"
 
         # Call tlbi_inv (external interface)
-        dut.tlbi_inv(tid=0, addr=0)
+        dut.tlbi_inv(tid=0)
         dut.sim_tick()
         # Mark is now registered via @update_ff (1-cycle delay to break
         # the cross-component constraint cycle). One extra tick for the
@@ -7450,151 +7449,9 @@ class TestE2EPureStrictlyOrderedLoadReplay:
         ), f"D-Cache req idx should be 1 (load 2's LQ idx), got {last_req.idx}"
 
 
-# ---------------------------------------------------------------------------
-# W3: Drain Implementation Tests (Phase 2)
-# ---------------------------------------------------------------------------
-
-
-class TestStructuralDrainWiring:
-    """W3: Verify drain wiring - 6 ic_drain_* CallerIfcCL outputs wired to
-    sub-blocks, backward_ctrl_in CalleeIfcCL input exists (carries
-    stalls_drain[tid] signal per ADR 0005), drain_complete CalleeIfcCL
-    exists."""
-
-    def test_drain_ports_exist_and_wired(self):
-        dut = make_iew()
-
-        # ADR 0005: stalls_drain is now decoded from backward_ctrl_in bus
-        # (bus.stalls_drain[tid]); no dedicated stalls_drain CalleeIfcCL.
-        assert hasattr(
-            dut, "backward_ctrl_in"
-        ), "IEWCL must have backward_ctrl_in CalleeIfcCL input"
-        # drain_complete query
-        assert hasattr(
-            dut, "drain_complete"
-        ), "IEWCL must have drain_complete CalleeIfcCL"
-        # 6 exported ic_drain outputs
-        for name in [
-            "ic_drain_dispatch",
-            "ic_drain_iq",
-            "ic_drain_fu_pool",
-            "ic_drain_lsq",
-            "ic_drain_read_operand",
-            "ic_drain_write_back",
-        ]:
-            assert hasattr(
-                dut, name
-            ), f"IEWCL must have {name} CallerIfcCL output"
-        # drain_complete returns True when all sub-blocks idle (empty IEW)
-        assert (
-            dut.drain_complete(0) is True
-        ), "drain_complete(0) should be True when IEW is empty"
-
-
-class TestE2EPureDrainComplete:
-    """W3: Issue 2 INT_ALU instructions, fire stalls_drain(0), tick until
-    drain_complete(0) returns True. Verify the instructions completed
-    (2 wb_rf_write calls) and drain_complete returns True."""
-
-    def test_drain_complete_after_instructions(self):
-        dut = make_iew()
-        caps = _capture_wb_outputs(dut)
-
-        # Pre-load PhysRegFile
-        dut.phys_reg_file.state_int[10] = 100
-        dut.phys_reg_file.state_int[11] = 200
-        dut.phys_reg_file.state_int[12] = 400
-        dut.phys_reg_file.state_int[13] = 500
-
-        inst1 = _make_add_custom_inst(rd=10, rs1=10, rs2=11)
-        inst2 = _make_add_custom_inst(rd=12, rs1=12, rs2=13)
-        req = _make_rename_req(
-            [
-                _make_inst_dict(
-                    seqnum=1,
-                    tid=0,
-                    op_class="INT_ALU_RR",
-                    phys_src=[
-                        PhysRegId(REG_CLASS_INT, 10, 10),
-                        PhysRegId(REG_CLASS_INT, 11, 11),
-                    ],
-                    phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
-                    inst=inst1,
-                ),
-                _make_inst_dict(
-                    seqnum=2,
-                    tid=0,
-                    op_class="INT_ALU_RR",
-                    phys_src=[
-                        PhysRegId(REG_CLASS_INT, 12, 12),
-                        PhysRegId(REG_CLASS_INT, 13, 13),
-                    ],
-                    phys_dest=[PhysRegId(REG_CLASS_INT, 21, 21)],
-                    inst=inst2,
-                ),
-            ]
-        )
-        dut.rename_to_iew(req)
-
-        # Fire stalls_drain for thread 0
-        drive_stalls_drain(dut, 0)
-
-        # Tick until both instructions complete and drain_complete returns True.
-        # Note: drain_complete may return True before IQ is fully drained
-        # (IQ has no drain_complete output per design). So we wait for BOTH
-        # rob_updates >= 2 AND drain_complete(0) == True.
-        drained = False
-        for _ in range(30):
-            dut.sim_tick()
-            if len(caps["rob_updates"]) >= 2 and dut.drain_complete(0):
-                drained = True
-                break
-
-        assert (
-            drained
-        ), "drain_complete(0) never returned True with all rob_updates"
-        assert (
-            len(caps["rob_updates"]) >= 2
-        ), f"Expected 2 rob_updates, got {len(caps['rob_updates'])}"
-
-
-class TestE2EPureDrainHoldsAfterStallsDrainDeasserts:
-    """W3: Fire stalls_drain(0), tick 1 cycle, then DON'T fire stalls_drain
-    again (deassert). Verify state_ic_drain[0] stays True (held) until
-    drain_complete returns True."""
-
-    def test_drain_holds_after_deassert(self):
-        dut = make_iew()
-
-        # Tick once to clear reset state
-        dut.sim_tick()
-
-        # Fire stalls_drain(0) - single pulse
-        drive_stalls_drain(dut, 0)
-
-        # Tick 1 cycle: pending_stalls_drain -> state_ic_drain committed
-        dut.sim_tick()
-
-        # state_ic_drain[0] should be True (drain is active, held)
-        assert (
-            dut.state_ic_drain[0] is True
-        ), "state_ic_drain[0] should be True after stalls_drain + 1 tick"
-
-        # Do NOT fire stalls_drain again (deassert)
-        # Tick 1 more cycle: state_ic_drain should now be cleared because
-        # next_drained was True (empty IEW, drain_complete returns True).
-        # The drain was held for 1 cycle after stalls_drain deasserted,
-        # proving it's not cleared by deassert alone but by drain_complete.
-        dut.sim_tick()
-
-        # On empty IEW, drain_complete(0) returns True
-        assert (
-            dut.drain_complete(0) is True
-        ), "drain_complete(0) should be True on empty IEW"
-        assert (
-            dut.state_ic_drain[0] is False
-        ), "state_ic_drain[0] should be False after drain_complete returned True"
-
+# W3: Drain Implementation tests REMOVED 2026-10-01 — the IEW drain
+# broadcast FSM is deleted (dead-interface sweep: stalls_drain had no
+# writer, receivers never read their flag). See LSQ_Block_Spec.md §1.3.
 
 # ---------------------------------------------------------------------------
 # W4: Backward Bus tests (Phase 3)

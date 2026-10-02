@@ -27,7 +27,7 @@ class ReadOperandMemCL(ReadOperandBaseCL):
             """Override: route STD to LSQ, STA/LDA/NONE to FUPool."""
             if req.uop_type == MemUopType.STD:
                 # STD: send store data to LSQ directly via G5 callable.
-                # execute_store_data signature: (sq_idx, data, tid, inst_list_idx=0)
+                # execute_store_data signature: (sq_idx, data, tid, squashed=False)
                 # Store data is rs2 (last source register for stores).
                 # Both int stores (SW: [rs1=base, rs2=data]) and float
                 # stores (FSW: [rs1=base, rs2=float_data]) have rs2 as
@@ -38,7 +38,7 @@ class ReadOperandMemCL(ReadOperandBaseCL):
                     tid = req.inst.tid if req.inst else 0
                     data = operands[num_src - 1] if num_src > 0 else 0
                     s._cfg_lsq_execute_store_data(
-                        req.sq_idx, data, tid, 0,
+                        req.sq_idx, data, tid,
                     )
                 return False  # suppress fu_operand
             # STA / LDA / NONE: route to FUPool (AddressCalcFU for STA/LDA)

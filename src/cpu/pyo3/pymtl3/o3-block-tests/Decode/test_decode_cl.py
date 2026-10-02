@@ -181,7 +181,7 @@ def make_backward_ctrl(num_threads=1, **kwargs):
     bus = BackwardCtrlBus()
     # Pad all list fields to num_threads if they're too short
     for attr_name in dir(bus):
-        if attr_name.startswith("bc_") or attr_name.startswith("dr_") or attr_name in ("stalls_drain",):
+        if attr_name.startswith("bc_") or attr_name.startswith("dr_"):
             val = getattr(bus, attr_name)
             if isinstance(val, list) and len(val) < num_threads:
                 # Get default value for the element type

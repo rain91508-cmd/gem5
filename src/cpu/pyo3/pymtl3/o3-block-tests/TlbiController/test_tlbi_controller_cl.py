@@ -216,7 +216,7 @@ def _mock_lsq_externals(lsq):
     if hasattr(lsq.sq_store, "translate_req"):
         lsq.sq_store.translate_req.method = lambda *a, **k: None
     lsq.violation_signal.method = lambda *a, **k: None
-    lsq.squash_complete.method = lambda *a, **k: None
+    # squash_complete stub removed 2026-10-01 (port deleted, dead-interface sweep).
     # ADR 0028/0025: fu_or_lsq_done_idx and ro_inst_executed removed from LSQ.
     # W4: bc_contribution fires every cycle — mock to avoid NoneType call.
     lsq.bc_contribution.method = lambda *a, **k: None

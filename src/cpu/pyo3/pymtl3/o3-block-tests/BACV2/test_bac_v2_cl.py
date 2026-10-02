@@ -1384,21 +1384,7 @@ class TestType0AnchorSourcing:
             )
         )
         cycle(dut, make_tick_req())
-        assert bpu.squash_calls[-1].bpu_squash_bb_idx == 2
-
-    def test_bc_drain_stall_has_no_effect_on_bac(self):
-        """P5 (drain) is DELETED (2026-09-25): no producer sets `stalls_drain`
-        in any composed run and the leg carried no anchor of its own, so BAC
-        does not read the signal at all.  This pins the deletion — a silently
-        reintroduced drain leg would squash or change state here."""
-        bpu, ftq = make_stubs()
-        dut = make_bac_v2(bpu=bpu, ftq=ftq, cfg_initial_pc=0x1000)
-        dut.set_status(0, FTP_RUNNING)
-        cycle(dut, make_tick_req(bc_drain_stall=[True]))
-        assert dut.get_status(0) == FTP_RUNNING
-        assert bpu.squash_calls == []
-        assert ftq.squash_calls == []
-
+        assert bpu.squash_calls[-1].bpu_squash_bb_idx == 2    # bc_drain_stall field deleted (dead-interface sweep).
 
 class TestBACV2RetryNeverDrop:
     """§1.4 R9: `rdy() == False` means RETRY, never drop (plan §7 test 6.9)."""

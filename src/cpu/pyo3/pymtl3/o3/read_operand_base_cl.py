@@ -181,26 +181,9 @@ class ReadOperandBaseCL(Component):
 
         s.fromIQ = CalleeIfcCL(method=_fromiq_method, rdy=_fromiq_rdy)
 
-        # --- Layer 1: ic_drain CalleeIfcCL (Spec §1.6, §3.1) ---
-        # IEW Control broadcasts per-thread drain request. Drain is
-        # persistent (set until released) - modeled via state_ic_drain
-        # committed in @update_ff (1-cycle latency from call to effect).
-        s.pending_ic_drain_valid = [False] * s.cfg_max_threads
-        s.pending_ic_drain_flag = [False] * s.cfg_max_threads
-        s.state_ic_drain = [False] * s.cfg_max_threads
-
-        def _ic_drain_method():
-            def method(tid, drain_flag):
-                if 0 <= tid < s.cfg_max_threads:
-                    s.pending_ic_drain_valid[tid] = True
-                    s.pending_ic_drain_flag[tid] = bool(drain_flag)
-
-            return method
-
-        s.ic_drain = CalleeIfcCL(
-            method=_ic_drain_method(),
-            rdy=lambda: True,
-        )
+        # ic_drain CalleeIfcCL REMOVED 2026-10-01 (dead-interface sweep):
+        # the IEW drain broadcast FSM had no live trigger and no receiver
+        # ever read its flag. See LSQ_Block_Spec.md §1.3 removal note.
 
         # --- Layer 1: ic_squash CalleeIfcCL (rv64ui-p-bge fix) ---
         # When IEW broadcasts ic_squash, instructions in ReadOperand's
@@ -605,7 +588,6 @@ class ReadOperandBaseCL(Component):
                     dest_count=inst.numDestRegs if inst else 0,
                     fu_idx=req.fu_idx,
                     squashed=req.squashed,
-                    inst_list_idx=0,  # ADR 0028: eliminated, placeholder
                     uop_type=req.uop_type,  # ADR 0030
                     lq_idx=req.lq_idx,  # ADR 0030
                     sq_idx=req.sq_idx,  # ADR 0030
@@ -637,9 +619,6 @@ class ReadOperandBaseCL(Component):
                 s.state_fromiq = None
                 s.pending_fromiq = None
                 s._pending_fromiq_clear = False
-                s.pending_ic_drain_valid = [False] * s.cfg_max_threads
-                s.pending_ic_drain_flag = [False] * s.cfg_max_threads
-                s.state_ic_drain = [False] * s.cfg_max_threads
             else:
                 # CL 5-layer pattern: if @update_once signaled clear
                 # (processed the previous state_fromiq), clear state first.
@@ -651,11 +630,6 @@ class ReadOperandBaseCL(Component):
                 if s.pending_fromiq is not None:
                     s.state_fromiq = s.pending_fromiq
                     s.pending_fromiq = None
-                # Commit ic_drain -> state_ic_drain
-                for tid in range(s.cfg_max_threads):
-                    if s.pending_ic_drain_valid[tid]:
-                        s.state_ic_drain[tid] = s.pending_ic_drain_flag[tid]
-                        s.pending_ic_drain_valid[tid] = False
 
         s.up_commit = up_commit
 

@@ -726,7 +726,6 @@ class FUPoolCL(Component):
                     bundle.sre_id = getattr(req, "sre_id", -1)
                     bundle.tid = getattr(req.inst, "tid", 0) if req.inst else 0
                     bundle.squashed = True
-                    bundle.inst_list_idx = req.inst_list_idx
                     bundle.dest_count = 0
                     bundle.wbinfo = req.wbinfo
                     # ADR 0030: copy mem uop routing info for LSQ firing
@@ -1172,7 +1171,6 @@ class FUPoolCL(Component):
                     bundle.sre_id = getattr(req, "sre_id", -1)
                     bundle.tid = getattr(req.inst, "tid", 0)
                     bundle.squashed = False
-                    bundle.inst_list_idx = req.inst_list_idx
                     bundle.dest_count = req.dest_count
                     bundle.wbinfo = req.wbinfo
                     # ADR 0030: copy mem uop routing info for LSQ firing
@@ -2294,7 +2292,6 @@ class FUPoolCL(Component):
                                 bundle.lq_idx,
                                 bundle.eff_addr,
                                 bundle.tid,
-                                bundle.inst_list_idx,
                                 bundle.squashed,
                                 False,
                                 bundle.wbinfo.cluster_id,
@@ -2328,7 +2325,6 @@ class FUPoolCL(Component):
                                 bundle.sq_idx,
                                 bundle.eff_addr,
                                 bundle.tid,
-                                bundle.inst_list_idx,
                                 bundle.squashed,
                                 bundle.wbinfo.cluster_id,
                                 bundle.wbinfo.iq_local_id,
@@ -2344,7 +2340,6 @@ class FUPoolCL(Component):
                             bundle.lq_idx,
                             bundle.eff_addr,
                             bundle.tid,
-                            bundle.inst_list_idx,
                             bundle.squashed,
                             False,
                             bundle.wbinfo.cluster_id,
@@ -2354,7 +2349,6 @@ class FUPoolCL(Component):
                             bundle.sq_idx,
                             bundle.eff_addr,
                             bundle.tid,
-                            bundle.inst_list_idx,
                             bundle.squashed,
                             bundle.wbinfo.cluster_id,
                             bundle.wbinfo.iq_local_id,
@@ -2368,7 +2362,6 @@ class FUPoolCL(Component):
                             bundle.sq_idx,
                             bundle.eff_addr,
                             bundle.tid,
-                            bundle.inst_list_idx,
                             bundle.squashed,
                             bundle.wbinfo.cluster_id,
                             bundle.wbinfo.iq_local_id,
@@ -2488,9 +2481,6 @@ class FUPoolCL(Component):
                 s.state_drain_branch = 0
                 s.state_drain_vector = 0
                 s.state_drain_mem = 0
-                s.pending_ic_drain_valid = [False] * s.cfg_max_threads
-                s.pending_ic_drain_flag = [False] * s.cfg_max_threads
-                s.state_ic_drain = [False] * s.cfg_max_threads
                 # R17/R_FV07: pre-allocated arrays + count match construct init.
                 s.pending_fast_path_completes = [
                     None
@@ -2798,60 +2788,12 @@ class FUPoolCL(Component):
                         s.state_rr_ptr_mem + 1
                     ) % s.cfg_num_fus_mem
 
-                # Commit ic_drain -> state_ic_drain
-                for tid in range(s.cfg_max_threads):
-                    if s.pending_ic_drain_valid[tid]:
-                        s.state_ic_drain[tid] = s.pending_ic_drain_flag[tid]
-                        s.pending_ic_drain_valid[tid] = False
-
         s.up_shift = up_shift
 
-        # -------------------------------------------------------------------
-        # Layer 1: ic_drain CalleeIfcCL (Spec §1.6, §3.1)
-        # IEW Control broadcasts per-thread drain request. Stored at FUPool
-        # level. Actual FU gating is not required for this phase.
-        # -------------------------------------------------------------------
-        s.pending_ic_drain_valid = [False] * s.cfg_max_threads
-        s.pending_ic_drain_flag = [False] * s.cfg_max_threads
-        s.state_ic_drain = [False] * s.cfg_max_threads
-
-        def _ic_drain_method():
-            def method(tid, drain_flag):
-                if 0 <= tid < s.cfg_max_threads:
-                    s.pending_ic_drain_valid[tid] = True
-                    s.pending_ic_drain_flag[tid] = bool(drain_flag)
-
-            return method
-
-        s.ic_drain = CalleeIfcCL(
-            method=_ic_drain_method(),
-            rdy=lambda: True,
-        )
-
-        # -------------------------------------------------------------------
-        # fu_drained output (combinational, Spec §1.8)
-        # Asserted when all clusters are idle (all pipelines empty).
-        # -------------------------------------------------------------------
-        def _fu_drained_method():
-            """Check if all FUs across all clusters are idle."""
-            for fu in range(s.cfg_num_fus_int):
-                if s.state_in_flight_int[fu] > 0:
-                    return False
-            for fu in range(s.cfg_num_fus_float):
-                if s.state_in_flight_float[fu] > 0:
-                    return False
-            for fu in range(s.cfg_num_fus_branch):
-                if s.state_in_flight_branch[fu] > 0:
-                    return False
-            for fu in range(s.cfg_num_fus_vector):
-                if s.state_in_flight_vector[fu] > 0:
-                    return False
-            for fu in range(s.cfg_num_fus_mem):
-                if s.state_in_flight_mem[fu] > 0:
-                    return False
-            return True
-
-        s.fu_drained = CalleeIfcCL(method=_fu_drained_method, rdy=lambda: True)
+        # ic_drain CalleeIfcCL + fu_drained query REMOVED 2026-10-01
+        # (dead-interface sweep): the IEW drain broadcast FSM had no live
+        # trigger and no receiver ever read its flag. See
+        # LSQ_Block_Spec.md §1.3 removal note.
 
     # ------------------------------------------------------------------
     # line_trace (debug aid — not part of spec)

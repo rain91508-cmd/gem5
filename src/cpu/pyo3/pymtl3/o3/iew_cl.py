@@ -724,9 +724,9 @@ class IEWCL(Component):
         )
 
         # ADR 0005: Single backward_ctrl_in bus input decodes bc_iew_squash
-        # + bc_rename_squash_seqnum → pending_ic_squash_seqnum, and
-        # stalls_drain → pending_stalls_drain. Replaces the prior per-signal
-        # CalleeIfcCL inputs (bc_iew_squash, stalls_drain, scheduleNonSpec).
+        # + bc_rename_squash_seqnum → pending_ic_squash_seqnum. Replaces the
+        # prior per-signal CalleeIfcCL inputs (bc_iew_squash, scheduleNonSpec).
+        # (stalls_drain decode removed 2026-10-01 with the drain FSM.)
         # Note: bc_non_spec_seqnum is NOT the squash boundary — it carries the
         # non-spec instruction's ROB slot index (rob_idx-carrying per P2,
         # plan-set 2026-09-05; handled by the direct nonSpecInstReady
@@ -762,8 +762,6 @@ class IEWCL(Component):
                     if tid < len(bus.bc_iew_rob_squashing)
                     else False
                 )
-                if tid < len(bus.stalls_drain) and bus.stalls_drain[tid]:
-                    s.pending_stalls_drain[tid] = True
 
         def _backward_ctrl_in_rdy():
             # Ready when all pending buffers can accept: squash buffers all
@@ -1292,145 +1290,17 @@ class IEWCL(Component):
                 s.pending_dispatch_bc = None
 
         # ================================================================
-        # Phase 2 (W3): Drain Implementation
-        # Spec §3.4: Full aggregation - IEWCL holds ic_drain asserted
-        # until ALL sub-blocks report drained, even if stalls_drain
-        # deasserts early.
+        # Phase 2 (W3): Drain Implementation — REMOVED 2026-10-01
+        # (dead-interface sweep). The drain trigger `stalls_drain[tid]` on
+        # the master backward bus had NO writer anywhere in the model, the
+        # per-receiver ic_drain state was write-only, and the broadcast had
+        # no production consumer. The whole FSM (pending_stalls_drain /
+        # state_ic_drain / next_drained / up_check_drained / up_commit_drain
+        # / up_broadcast_drain / the 10 ic_drain_* ports / s.drain_complete)
+        # is deleted; receivers' buffered handlers are deleted too. See
+        # LSQ_Block_Spec.md §1.3 removal note. A future pipeline-drain
+        # feature reintroduces the handshake by ADR with a live producer.
         # ================================================================
-
-        # --- Drain state ---
-        # ADR 0005: pending_stalls_drain is populated by backward_ctrl_in
-        # (decoding bus.stalls_drain[tid]); no longer has a dedicated
-        # stalls_drain CalleeIfcCL input.
-        s.pending_stalls_drain = [False] * s.cfg_max_threads
-        s.state_ic_drain = [False] * s.cfg_max_threads
-        s.next_drained = [False] * s.cfg_max_threads
-
-        # --- 6 exported CallerIfcCL outputs for ic_drain broadcast ---
-        s.ic_drain_dispatch = CallerIfcCL(Type=None)
-        s.ic_drain_iq = CallerIfcCL(Type=None)
-        s.ic_drain_fu_pool = CallerIfcCL(Type=None)
-        s.ic_drain_lsq = CallerIfcCL(Type=None)
-        s.ic_drain_read_operand = CallerIfcCL(Type=None)
-        s.ic_drain_write_back = CallerIfcCL(Type=None)
-
-        # --- 4 internal CallerIfcCLs for remaining RO variants ---
-        s.ic_drain_ro_float = CallerIfcCL(Type=None)
-        s.ic_drain_ro_branch = CallerIfcCL(Type=None)
-        s.ic_drain_ro_vector = CallerIfcCL(Type=None)
-        s.ic_drain_ro_mem = CallerIfcCL(Type=None)
-
-        # --- Wire via //= to sub-block CalleeIfcCL ---
-        s.ic_drain_dispatch //= s.dispatch.ic_drain
-        s.ic_drain_iq //= s.iq.ic_drain
-        s.ic_drain_fu_pool //= s.fu_pool.ic_drain
-        s.ic_drain_lsq //= s.lsq.ic_drain
-        s.ic_drain_read_operand //= s.ro_int.ic_drain
-        s.ic_drain_ro_float //= s.ro_float.ic_drain
-        s.ic_drain_ro_branch //= s.ro_branch.ic_drain
-        s.ic_drain_ro_vector //= s.ro_vector.ic_drain
-        s.ic_drain_ro_mem //= s.ro_mem.ic_drain
-        s.ic_drain_write_back //= s.write_back.ic_drain
-
-        # --- @update_once: compute drained condition (combinational query) ---
-        # Reads sub-block drain_complete/fu_drained methods (CalleeIfcCL
-        # queries) and stores result in next_drained for up_commit_drain
-        # to read next cycle (1-cycle latency, acceptable for drain logic).
-        # R26 allow: CalleeIfcCL query calls are combinational reads, not
-        # cross-component output calls.
-        @update_once
-        def up_check_drained():
-            for tid in range(s.cfg_max_threads):
-                s.next_drained[tid] = (
-                    s.dispatch.drain_complete(tid)  # cl_check: allow=R26
-                    and s.fu_pool.fu_drained()  # cl_check: allow=R26
-                    and s.write_back.drain_complete(tid)  # cl_check: allow=R26
-                    and s.lsq.state_drain_done
-                )
-
-        s.up_check_drained = up_check_drained
-
-        # --- @update_ff: commit drain state ---
-        # Commits pending_stalls_drain -> state_ic_drain.
-        # Clears state_ic_drain[tid] when next_drained[tid] is True
-        # (full aggregation - hold until all sub-blocks drained).
-        @update_ff
-        def up_commit_drain():
-            if s.reset:
-                s.pending_stalls_drain = [False] * s.cfg_max_threads
-                s.state_ic_drain = [False] * s.cfg_max_threads
-                s.next_drained = [False] * s.cfg_max_threads
-            else:
-                for tid in range(s.cfg_max_threads):
-                    if s.pending_stalls_drain[tid]:
-                        s.state_ic_drain[tid] = True
-                        s.pending_stalls_drain[tid] = False
-                    elif s.state_ic_drain[tid] and s.next_drained[tid]:
-                        s.state_ic_drain[tid] = False
-
-        s.up_commit_drain = up_commit_drain
-
-        # --- @update_once: broadcast drain to all sub-blocks ---
-        # Fires all ic_drain_* CallerIfcCL outputs with (tid, True)
-        # for each thread where state_ic_drain[tid] is True.
-        # LSQ ic_drain takes only (tid) - different signature.
-        @update_once
-        def up_broadcast_drain():
-            for tid in range(s.cfg_max_threads):
-                if s.state_ic_drain[tid]:
-                    s.ic_drain_dispatch(tid, True)
-                    s.ic_drain_iq(tid, True)
-                    s.ic_drain_fu_pool(tid, True)
-                    s.ic_drain_lsq(tid)
-                    s.ic_drain_read_operand(tid, True)
-                    s.ic_drain_ro_float(tid, True)
-                    s.ic_drain_ro_branch(tid, True)
-                    s.ic_drain_ro_vector(tid, True)
-                    s.ic_drain_ro_mem(tid, True)
-                    s.ic_drain_write_back(tid, True)
-
-        s.up_broadcast_drain = up_broadcast_drain
-
-        # --- drain_complete CalleeIfcCL (combinational query) ---
-        # Returns True for tid when ALL sub-blocks report drained.
-        # R26 allow: CalleeIfcCL query calls are combinational reads.
-        def _drain_complete_method(tid):
-            if not (0 <= tid < s.cfg_max_threads):
-                return False
-            return (
-                s.dispatch.drain_complete(tid)  # cl_check: allow=R26
-                and s.fu_pool.fu_drained()  # cl_check: allow=R26
-                and s.write_back.drain_complete(tid)  # cl_check: allow=R26
-                and s.lsq.state_drain_done
-            )
-
-        s.drain_complete = CalleeIfcCL(
-            method=_drain_complete_method,
-            rdy=lambda: True,
-        )
-
-        s.add_constraints(
-            # ADR 0005: backward_ctrl_in populates pending_stalls_drain,
-            # which up_commit_drain consumes.
-            M(s.backward_ctrl_in) < U(up_commit_drain),
-            M(s.backward_ctrl_in.rdy) < U(up_commit_drain),
-            M(s.dispatch.ic_drain) < U(up_broadcast_drain),
-            M(s.dispatch.ic_drain.rdy) < U(up_broadcast_drain),
-            M(s.iq.ic_drain) < U(up_broadcast_drain),
-            M(s.iq.ic_drain.rdy) < U(up_broadcast_drain),
-            M(s.fu_pool.ic_drain) < U(up_broadcast_drain),
-            M(s.fu_pool.ic_drain.rdy) < U(up_broadcast_drain),
-            M(s.lsq.ic_drain) < U(up_broadcast_drain),
-            M(s.lsq.ic_drain.rdy) < U(up_broadcast_drain),
-            M(s.write_back.ic_drain) < U(up_broadcast_drain),
-            M(s.write_back.ic_drain.rdy) < U(up_broadcast_drain),
-            M(s.dispatch.drain_complete) < U(up_check_drained),
-            M(s.dispatch.drain_complete.rdy) < U(up_check_drained),
-            M(s.fu_pool.fu_drained) < U(up_check_drained),
-            M(s.fu_pool.fu_drained.rdy) < U(up_check_drained),
-            M(s.write_back.drain_complete) < U(up_check_drained),
-            M(s.write_back.drain_complete.rdy) < U(up_check_drained),
-        )
 
         # ================================================================
         # Phase 3 (W4): Backward Bus Aggregation

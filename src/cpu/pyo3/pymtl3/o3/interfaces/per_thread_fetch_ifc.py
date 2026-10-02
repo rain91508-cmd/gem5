@@ -30,7 +30,6 @@ class PerThreadFetchTickReq:
 
     # External signal fields
     pt_stalls_decode: bool = False
-    pt_stalls_drain: bool = False
     pt_interrupt_pending: bool = False
     pt_num_inst: int = 0
     pt_ftq_head_valid: bool = False
@@ -77,7 +76,6 @@ class PerThreadFetchTickReq:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "pt_stalls_decode": bool(self.pt_stalls_decode),
-            "pt_stalls_drain": bool(self.pt_stalls_drain),
             "pt_interrupt_pending": bool(self.pt_interrupt_pending),
             "pt_num_inst": _u8(self.pt_num_inst),
             "pt_ftq_head_valid": bool(self.pt_ftq_head_valid),
@@ -104,7 +102,6 @@ class PerThreadFetchTickReq:
     def from_dict(cls, d: Dict[str, Any]) -> "PerThreadFetchTickReq":
         return cls(
             pt_stalls_decode=d.get("pt_stalls_decode", False),
-            pt_stalls_drain=d.get("pt_stalls_drain", False),
             pt_interrupt_pending=d.get("pt_interrupt_pending", False),
             pt_num_inst=d.get("pt_num_inst", 0),
             pt_ftq_head_valid=d.get("pt_ftq_head_valid", False),
@@ -165,7 +162,6 @@ class PerThreadFetchTickResp:
     pt_new_delayed_commit: bool = False
     pt_new_interrupt_pending: bool = False
     pt_new_stalls_decode: bool = False
-    pt_new_stalls_drain: bool = False
     pt_new_fault_pending_valid: bool = False
     pt_new_fault_pending_data: int = 0
     pt_new_resteering: bool = False
@@ -208,7 +204,6 @@ class PerThreadFetchTickResp:
             "pt_new_delayed_commit": bool(self.pt_new_delayed_commit),
             "pt_new_interrupt_pending": bool(self.pt_new_interrupt_pending),
             "pt_new_stalls_decode": bool(self.pt_new_stalls_decode),
-            "pt_new_stalls_drain": bool(self.pt_new_stalls_drain),
             "pt_new_fault_pending_valid": bool(
                 self.pt_new_fault_pending_valid
             ),
@@ -253,7 +248,6 @@ class PerThreadFetchTickResp:
             pt_new_delayed_commit=d.get("pt_new_delayed_commit", False),
             pt_new_interrupt_pending=d.get("pt_new_interrupt_pending", False),
             pt_new_stalls_decode=d.get("pt_new_stalls_decode", False),
-            pt_new_stalls_drain=d.get("pt_new_stalls_drain", False),
             pt_new_fault_pending_valid=d.get(
                 "pt_new_fault_pending_valid", False
             ),

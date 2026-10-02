@@ -85,7 +85,6 @@ class TestSquashForceEarlyCompleteADR0033:
             dest_count=1,
             fu_idx=resp.fu_idx,
             squashed=False,
-            inst_list_idx=5,
             uop_type=MemUopType.NONE,
             wbinfo=WBInfo(
                 dest_phys_reg=[10],

@@ -61,7 +61,6 @@ def _make_fu_operand_req(dut, seqnum=42, squashed=False,
         dest_count=1,
         fu_idx=fu_idx,
         squashed=squashed,
-        inst_list_idx=5,
         uop_type=uop_type,
         wbinfo=wbinfo,
     )

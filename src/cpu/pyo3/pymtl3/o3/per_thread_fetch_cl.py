@@ -761,7 +761,6 @@ class PerThreadFetchCL(Component):
             pt_new_interrupt_pending=s._state_interrupt_pending
             or s._pending_interrupt_pending,
             pt_new_stalls_decode=tick_req.pt_stalls_decode,
-            pt_new_stalls_drain=tick_req.pt_stalls_drain,
             pt_new_fault_pending_valid=s._pending_fault_pending_valid,
             pt_new_fault_pending_data=s._pending_fault_pending_data,
             pt_new_resteering=s._pending_resteering,
@@ -953,28 +952,16 @@ class PerThreadFetchCL(Component):
         # Priority 6 fires next cycle and clears delayed_commit.
         if s._state_status == FetchStatus.TrapPending:
             if s._pending_status != FetchStatus.Squashing:
-                if not tick_req.pt_stalls_drain:
-                    if tick_req.pt_ftq_head_valid:
-                        s._pending_status = FetchStatus.Running
-                    else:
-                        s._pending_status = FetchStatus.FtqWait
-                    return True
+                # (pt_stalls_drain gate removed 2026-10-01 — flag was
+                # always False; see LSQ_Block_Spec.md §1.3 removal note.)
+                if tick_req.pt_ftq_head_valid:
+                    s._pending_status = FetchStatus.Running
+                else:
+                    s._pending_status = FetchStatus.FtqWait
+                return True
 
         # Priority 4: decode squash -> do_squash(), return
         # Decode squash is also handled at the FetchCL level.
-
-        # Priority 5: drain stall check -> Idle (if not in wait states)
-        # Spec reference: Section 2.11 Priority 5
-        if tick_req.pt_stalls_drain:
-            if s._pending_status not in (
-                FetchStatus.IcacheAccessComplete,
-                FetchStatus.TrapPending,
-                FetchStatus.FtqWait,
-                FetchStatus.QuiescePending,
-                FetchStatus.Squashing,
-            ):
-                s._pending_status = FetchStatus.Idle
-                return old_status != FetchStatus.Idle
 
         # Priority 6: Squashing -> Running (or FtqWait if FTQ empty)
         # Spec reference: Section 2.11 Priority 6
@@ -983,18 +970,19 @@ class PerThreadFetchCL(Component):
         # Using _pending_status would allow do_squash + tick in the same
         # cycle to skip Squashing entirely.
         if s._state_status == FetchStatus.Squashing:
-            if not tick_req.pt_stalls_drain:
-                if (
-                    s._pending_fetch_queue_count == 0
-                    and not tick_req.pt_stalls_decode
-                ):
-                    s._pending_status = FetchStatus.FtqWait
-                else:
-                    s._pending_status = FetchStatus.Running
-                # Clear delayedCommit when leaving Squashing (Section 2.11)
-                if s._state_status == FetchStatus.Squashing:
-                    s._pending_delayed_commit = False
-                return True
+            # (pt_stalls_drain gate removed 2026-10-01 — flag was always
+            # False; see LSQ_Block_Spec.md §1.3 removal note.)
+            if (
+                s._pending_fetch_queue_count == 0
+                and not tick_req.pt_stalls_decode
+            ):
+                s._pending_status = FetchStatus.FtqWait
+            else:
+                s._pending_status = FetchStatus.Running
+            # Clear delayedCommit when leaving Squashing (Section 2.11)
+            if s._state_status == FetchStatus.Squashing:
+                s._pending_delayed_commit = False
+            return True
 
         # Priority 7: FtqWait -> Running (if FTQ head covers current PC)
         # Spec reference: Section 2.11 Priority 7
@@ -1003,7 +991,7 @@ class PerThreadFetchCL(Component):
         # BAC resteer when the FTQ pop from the previous extraction hasn't
         # been committed yet (1-cycle latency through @update_ff).
         if s._pending_status == FetchStatus.FtqWait:
-            if not tick_req.pt_stalls_drain and tick_req.pt_ftq_head_valid:
+            if tick_req.pt_ftq_head_valid:
                 # If the current PC has exceeded the FTQ head's end_pc
                 # (e.g., after a decode squash that redirected to a new PC
                 # without popping the stale FTQ head), transition to Running
@@ -1018,7 +1006,7 @@ class PerThreadFetchCL(Component):
         # Priority 8: Idle -> Running (if FTQ head valid)
         # Spec reference: Section 2.11 — FTQ head availability starts fetch
         if s._pending_status == FetchStatus.Idle:
-            if tick_req.pt_ftq_head_valid and not tick_req.pt_stalls_drain:
+            if tick_req.pt_ftq_head_valid:
                 s._pending_status = FetchStatus.Running
                 return True
 

@@ -67,11 +67,6 @@ class BACBackwardCtrlBus:
     dec_bpu_is_call: bool = False  # Is call instruction
     dec_bpu_is_uncond: bool = False  # Is unconditional branch
 
-    # --- Stall signals (Section 2.9) ---
-    bc_drain_stall: List[bool] = field(
-        default_factory=lambda: [False] * P.MaxThreads
-    )  # CPU drain stall per thread
-
     # --- PC state for clearStates (Section 2.10) ---
     bc_committed_pc: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
@@ -97,7 +92,6 @@ class BACBackwardCtrlBus:
             "dec_bpu_branch_type": self.dec_bpu_branch_type & 0x7,
             "dec_bpu_is_call": bool(self.dec_bpu_is_call),
             "dec_bpu_is_uncond": bool(self.dec_bpu_is_uncond),
-            "bc_drain_stall": list(self.bc_drain_stall),
             "bc_committed_pc": [_u64(v) for v in self.bc_committed_pc],
         }
 
@@ -127,7 +121,6 @@ class BACBackwardCtrlBus:
             dec_bpu_branch_type=d.get("dec_bpu_branch_type", 0),
             dec_bpu_is_call=d.get("dec_bpu_is_call", False),
             dec_bpu_is_uncond=d.get("dec_bpu_is_uncond", False),
-            bc_drain_stall=d.get("bc_drain_stall", [False] * P.MaxThreads),
             bc_committed_pc=d.get("bc_committed_pc", [0] * P.MaxThreads),
         )
 

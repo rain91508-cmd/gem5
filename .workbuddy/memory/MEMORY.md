@@ -142,3 +142,25 @@
   收养点 3868/3868、FTQ eqeff 4103/4103。
 - 待办:第二 workload 回归(交远程农场);promotion ck 字段角色语义 ADR;RAS/iPred 同款双分配。
 - 转正脚本 `sa-vand-canonicalize.py`;断言探针 4 个 + 诊断探针在 pyo3 目录。
+- CL spec writing standard: docs/block_spec_cl/_TEMPLATE_CL_Block_Spec.md (2026-10-02). Canonical skeleton: preamble meta (parent/top/gem5 refs/ADRs) -> S0 concepts+invariants(normative, observable) -> S1 interfaces(transport+timing+latency rationale) -> S2 state+mutation discipline -> S3 functionalities+5-layer annotations -> S4 timing+phase ordering -> S5 data flows -> S6 FSM+priority+reset -> S7 params+validation constraints -> S8 CL conventions. Variant B = sub-block delta. Requirements: HW-friendly, gem5-traceable, self-contained, no legacy/change-history.
+
+## LSQv2 规格集(2026-10-03 全部落盘,15/15,未提交→本次提交)
+
+- 权威链:plan-set R9(`2026-10-02-plan-set-lsq-v2.md`) > spec-set S3/S4
+  (`2026-10-02-plan-set-lsq-v2-spec-set.md`) > `LSQv2_Block_Spec.md` > 子块 spec。
+  15 份均在 `src/cpu/pyo3/docs/block_spec_cl/LSQv2_*`;v1 spec 切替时删除(spec-set §6)。
+- 骨架:§0 冻结决策(不重复辩) / §1 接口 / §2 状态 / §3 功能 / §4 时序 / §5 简化与出域 /
+  §6 测试义务(TDD,先于码) / §7 v1 delta / §8 open items(须空)。
+- 关键裁决速查:
+  - RAW datavalid = 乐观 True + revoke(replay/fault 的 pass 在 s3 撤销);park 保留可 nuke。
+  - LoadUnit park-at-s3 = D-Cache 等待(注册不重复,结构阻塞限单实例);C_DM 是记录的回退。
+  - I11:C_SO/C_ST 只吃 uop strictly_ordered/aq_class,永不从 memoryType 派生。
+  - SC:PSQ 两写纪律 + release≠commit 排空门;sc_eval 裁决 = reservation_valid。
+  - StoreSetCL:LFST 更新点 = dispatch(alloc_store);clear_lfst 无条件(V2-F3,
+    计数器 >0 为验收);strict = V2-F4(等全部更老 store 地址,LRQ C_MA 用 sq_snap);
+    mdp_wakeup(W14)spurious-benign,前沿轮询是规范性兜底。
+  - 向量:flowNum 表(whole-chunk=1 flow 仅 load;segment=(nf+1)×VLEN/EEW);
+    uop_id:=rob_idx;向量 store 无 MDP;V16 first-fault 在 MergeBuffer(min fault elem,
+    e0→trap,否则 vl_new=k);flow 到达用 rob_idx 过滤过期;old_vd 随 execute_vec_load。
+- 编辑纪律新增:WSL 上 md 表格反引号分组与短横线(U+2013)常与记忆不符——替换前 repr() 验证;
+  正确文件名 `LSQv2_LoadQueueReplay_SubBlock_Spec.md`(QueueReplay 序)。

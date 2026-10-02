@@ -82,7 +82,7 @@ class TestNormalCompletionFiresSbSetReg:
         req = FUOperandReq(
             valid=True, inst=inst, operands_data=[100, 200, 0, 0],
             op_class=P.OpClass_IntAlu, seqnum=1, dest_count=1,
-            fu_idx=fu_idx, squashed=False, inst_list_idx=5,
+            fu_idx=fu_idx, squashed=False,
             wbinfo=WBInfo(
                 cluster_id=0, iq_local_id=7,
                 dest_phys_reg=[42, 0],  # dest_phys_reg[0]=42
@@ -119,7 +119,7 @@ class TestNormalCompletionFiresSbSetReg:
         req = FUOperandReq(
             valid=True, inst=inst, operands_data=[1, 2, 0, 0],
             op_class=P.OpClass_IntAlu, seqnum=1, dest_count=2,
-            fu_idx=fu_idx, squashed=False, inst_list_idx=5,
+            fu_idx=fu_idx, squashed=False,
             wbinfo=WBInfo(
                 cluster_id=0, iq_local_id=3,
                 dest_phys_reg=[10, 20],  # two dests
@@ -169,7 +169,7 @@ class TestSquashedCompletionSuppressesSbSetReg:
         req = FUOperandReq(
             valid=True, inst=inst, operands_data=[100, 200, 0, 0],
             op_class=P.OpClass_IntAlu, seqnum=1, dest_count=1,
-            fu_idx=fu_idx, squashed=True, inst_list_idx=5,  # SQUASHED
+            fu_idx=fu_idx, squashed=True,  # SQUASHED
             wbinfo=WBInfo(
                 cluster_id=0, iq_local_id=5,
                 dest_phys_reg=[42, 0],

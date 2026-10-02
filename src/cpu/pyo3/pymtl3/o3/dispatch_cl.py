@@ -277,48 +277,10 @@ class DispatchCL(Component):
             rdy=_squash_rdy,
         )
 
-        # -------------------------------------------------------------------
-        # Layer 1: ic_drain CalleeIfcCL (Spec §1.6, §3.1)
-        # IEW Control broadcasts per-thread drain request. When asserted,
-        # Dispatch stops accepting new renames for that thread. Drain is
-        # persistent (set until released) - modeled via state_ic_drain
-        # committed in @update_ff (1-cycle latency from call to effect).
-        # -------------------------------------------------------------------
-        s.pending_ic_drain_valid = [False] * s.cfg_max_threads
-        s.pending_ic_drain_flag = [False] * s.cfg_max_threads
-        s.state_ic_drain = [False] * s.cfg_max_threads
-
-        def _ic_drain_method():
-            def method(tid, drain_flag):
-                if 0 <= tid < s.cfg_max_threads:
-                    s.pending_ic_drain_valid[tid] = True
-                    s.pending_ic_drain_flag[tid] = bool(drain_flag)
-
-            return method
-
-        s.ic_drain = CalleeIfcCL(
-            method=_ic_drain_method(),
-            rdy=lambda: True,
-        )
-
-        # -------------------------------------------------------------------
-        # drain_complete output (combinational query, Spec §1.8)
-        # True for tid when: all FIFOs empty AND no pending rename req
-        # AND FSM in {RUNNING, BLOCKED} (not actively squashing/idle).
-        # -------------------------------------------------------------------
-        def _drain_complete_method(tid):
-            if not (0 <= tid < s.cfg_max_threads):
-                return False
-            return (
-                len(s.state_fifos[tid]) == 0
-                and s.pending_rename_req is None
-                and s.state_fsm[tid] in (FSM_RUNNING, FSM_BLOCKED)
-            )
-
-        s.drain_complete = CalleeIfcCL(
-            method=_drain_complete_method,
-            rdy=lambda: True,
-        )
+        # ic_drain CalleeIfcCL + drain_complete query REMOVED 2026-10-01
+        # (dead-interface sweep): the IEW drain broadcast FSM had no live
+        # trigger and no receiver ever read its flag. See
+        # LSQ_Block_Spec.md §1.3 removal note.
 
         # R32: local helper (defined in construct, not module-level)
         def _build_iq_req(inst_dict):
@@ -1389,9 +1351,6 @@ class DispatchCL(Component):
                     s.cfg_max_threads * s.cfg_rename_width
                 )
                 s.next_dispatch_view_counts = [0] * s.cfg_max_threads
-                s.pending_ic_drain_valid = [False] * s.cfg_max_threads
-                s.pending_ic_drain_flag = [False] * s.cfg_max_threads
-                s.state_ic_drain = [False] * s.cfg_max_threads
                 s.state_was_blocked = [False] * s.cfg_max_threads
                 s.next_intra_batch_shadow = None
             else:
@@ -1452,19 +1411,9 @@ class DispatchCL(Component):
                 # ---- 5. Commit next_rr_tid (R15 fix) ----
                 s.state_rr_tid = s.next_rr_tid
 
-                # ---- 6. Commit ic_drain -> state_ic_drain ----
-                for tid in range(s.cfg_max_threads):
-                    if s.pending_ic_drain_valid[tid]:
-                        s.state_ic_drain[tid] = s.pending_ic_drain_flag[tid]
-                        s.pending_ic_drain_valid[tid] = False
-
         s.up_commit = up_commit
 
         s.add_constraints(
-            # PendingVarCheckPass: missing constraint
-            # rename_to_iew writes pending_rename_req; drain_complete reads it.
-            M(s.rename_to_iew) < M(s.drain_complete),
-            M(s.rename_to_iew.rdy) < M(s.drain_complete),
             # PendingVarCheckPass: rename_to_iew writes pending_rename_req;
             # up_process reads it (already existed, kept for documentation).
             M(s.rename_to_iew) < U(up_process),
