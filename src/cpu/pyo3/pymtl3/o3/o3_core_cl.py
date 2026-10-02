@@ -199,8 +199,11 @@ class O3CoreCL(Component):
         # ADR 0041: the control.fence_complete //= iew.fence_complete wiring
         # is DELETED with the fence_complete chain.
         s.control.violation_ack //= s.iew.violation_ack
-        # D9: Commit → IEW CSRFile architectural fflags write at retirement.
-        s.control.cmt_csr_write //= s.iew.cmt_csr_write
+        # ADR 0050 (D9 revision): CSRFile's mapped fflags read — the FP-CSR
+        # view read pulls the committed phys fflags index from the ARCH map.
+        s.iew.csr_file.fflags_arch_read //= (
+            s.control.rename.rename_map.fflags_arch_read
+        )
         # ADR 0040 FINAL DESIGN (2026-08-21): Commit applies the ROB-head
         # trap/return update dict via CSRFile.trap_write — routed through
         # IEW (which owns the CSRFile instance).

@@ -1243,8 +1243,8 @@ class FUPoolCL(Component):
                         #   - fcsr-family CSR op: result_data = new_csr_val
                         #     (the 8-bit masked composite).
                         # The WriteBack wb_rob_update then forwards the
-                        # fflags dest value to the ROB for Commit's
-                        # cmt_csr_write.
+                        # fflags dest value to the ROB (ADR 0050: retire-time
+                        # record; no CSRFile commit write).
                         _cat = getattr(req.inst, "category", "")
                         _fflags_src_idx = max(0, (req.inst.numSrcRegs - 1))
                         _fflags_cur = (

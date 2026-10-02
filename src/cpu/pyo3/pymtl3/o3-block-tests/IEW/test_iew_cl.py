@@ -751,8 +751,9 @@ class TestE2EWbCsrWritePath:
 
         D9 (2026-08-10): fcsr-family CSRs (0x001/0x002/0x003) now SKIP
         wb_csr_write — their new value flows through the renamable fflags
-        physical chain to Commit's cmt_csr_write. Use a NON-fcsr CSR
-        (mepc 0x341) to exercise the unchanged wb_csr_write path.
+        physical chain (ADR 0050: the committed value is read via the
+        arch-map mapped read). Use a NON-fcsr CSR (mepc 0x341) to
+        exercise the unchanged wb_csr_write path.
         """
         dut = make_iew()
         csr_calls = []
@@ -4453,14 +4454,16 @@ def test_violation_push_sink_to_mempending():
 
     IEW Spec §2.5 (ADR 0003 sticky+ack; ADR 0020 LSQ-owns-reexec): the
     violation_signal push is the FUNCTIONAL LSQ→IEW delivery path. This test
-    isolates the IEW-side consume path by setting the sink's captured
-    `pending` directly (simulating an LQCoreCL push), bypassing LQCoreCL's
+    isolates the IEW-side consume path by appending to the sink's captured
+    `pending_violation_queue` directly (simulating an LQCoreCL push;
+    G10-1 queue-ized the sink), bypassing LQCoreCL's
     detection logic. It complements TestE2EPureMemViolationToCommit (which
     drives the full LQCoreCL detection → push → consume chain).
 
     Flow (single tick):
-      violation_sink.pending_violation = (tid=0, load_seq=42, load_pc=0x80000123)
-        → up_violation reads sink.pending_violation, buffers pending_mem_violation
+      violation_sink.pending_violation_queue.append(
+          (0, 42, 0x80000123, 7, 3))  # one FIFO entry
+        → up_violation drains the OLDEST queue entry, buffers pending_mem_violation
         → up_mispredict fires iew_to_commit with the squash target
     """
     dut = make_iew()
@@ -4475,7 +4478,7 @@ def test_violation_push_sink_to_mempending():
     # produces; the rob_idx lets Commit name the load's BB row as the squash
     # anchor (2026-09-25 anchor law) and the sre_id lets Commit's SRE cancel
     # test index the load's own epoch (Design B/A' — no seqnum fall-back).
-    dut.violation_sink.pending_violation = (0, 42, 0x80000123, 7, 3)
+    dut.violation_sink.pending_violation_queue.append((0, 42, 0x80000123, 7, 3))
 
     # One tick: up_violation buffers (constraint: up_violation < up_mispredict),
     # then up_mispredict consumes pending_mem_violation and fires iew_to_commit.
@@ -4536,10 +4539,70 @@ def test_violation_push_sink_to_mempending():
         req.ic_branch_taken[0] is False
     ), f"ic_branch_taken[0]: expected False, got {req.ic_branch_taken[0]}"
 
-    # The sink's single-slot pulse must be consumed (cleared by up_violation).
+    # The queue must be drained by up_violation (one OLDEST entry per
+    # cycle; single entry here → queue returns to empty).
     assert (
-        dut.violation_sink.pending_violation is None
-    ), "violation_sink.pending_violation not consumed — up_violation did not clear it"
+        dut.violation_sink.pending_violation_queue == []
+    ), "violation_sink.pending_violation_queue not drained — up_violation did not consume it"
+
+
+
+def test_violation_queue_multi_entry_oldest_first():
+    """G10-1 multi-entry behavior (review m4): two out-of-order pushes ->
+    up_violation drains the OLDEST (min load_seq) entry per cycle, one per
+    tick, no loss.
+
+    Cycle 1: queue = [(...,42,...), (...,17,...)] (younger pushed first)
+      -> tick -> iew_to_commit fires for load_seq=17 (the OLDER entry);
+         the younger entry stays queued.
+    Cycle 2: tick -> iew_to_commit fires for load_seq=42; queue empty.
+    """
+    dut = make_iew()
+    commit_calls = _capture_iew_to_commit(dut)
+
+    # Younger violation (load_seq=42) pushed FIRST, older (load_seq=17)
+    # pushed SECOND — the drain must pick 17 first (min load_seq), NOT
+    # FIFO append order.
+    dut.violation_sink.pending_violation_queue.append(
+        (0, 42, 0x80000200, 9, 4)
+    )
+    dut.violation_sink.pending_violation_queue.append(
+        (0, 17, 0x80000100, 5, 2)
+    )
+
+    dut.sim_tick()
+
+    assert len(commit_calls) == 1, (
+        f"expected exactly one iew_to_commit per cycle, "
+        f"got {len(commit_calls)}"
+    )
+    req = commit_calls[0]
+    assert req.ic_squash_seqnum[0] == 17, (
+        f"expected the OLDEST violation (load_seq=17) drained first, "
+        f"got {req.ic_squash_seqnum[0]}"
+    )
+    assert req.ic_next_pc[0] == 0x80000100
+    assert req.ic_squash_rob_idx[0] == 5
+    assert req.ic_squash_sre_id[0] == 2
+    # One-per-cycle drain: the younger entry must still be queued.
+    assert len(dut.violation_sink.pending_violation_queue) == 1, (
+        f"expected 1 entry left, got "
+        f"{dut.violation_sink.pending_violation_queue}"
+    )
+    assert dut.violation_sink.pending_violation_queue[0][1] == 42
+
+    dut.sim_tick()
+
+    assert len(commit_calls) == 2
+    req2 = commit_calls[1]
+    assert req2.ic_squash_seqnum[0] == 42, (
+        f"expected the remaining violation (load_seq=42) drained second, "
+        f"got {req2.ic_squash_seqnum[0]}"
+    )
+    assert req2.ic_next_pc[0] == 0x80000200
+    assert dut.violation_sink.pending_violation_queue == [], (
+        "queue not fully drained after two cycles"
+    )
 
 
 # ===========================================================================
@@ -5536,7 +5599,7 @@ class TestE2EPureSCPath:
                 break
 
         # rv64ua D2-SC: the SC is non_spec — fire nonSpecInstReady to un-gate
-        # it (the parent sets canWB + storesToWB at nonSpecInstReady).
+        # it (the parent sets sc_released + storesToWB at nonSpecInstReady).
         dut.nonSpecInstReady(2)
 
         # Tick until SC store reaches fsm='executed'
@@ -5546,21 +5609,21 @@ class TestE2EPureSCPath:
             if sq_entry.get("fsm") == "executed":
                 break
 
-        # rv64ua D2-SC: after nonSpecInstReady the parent sets canWB, so the
+        # rv64ua D2-SC: after nonSpecInstReady the parent sets sc_released, so the
         # SC's writeback fires immediately — fsm may be 'executed' or already
-        # 'committed' (the SC writes back at execute).
+        # 'issued' (the SC writes back at execute).
         assert dut.lsq.sq_store.state_sq[0]["fsm"] in (
             "executed",
-            "committed",
+            "issued",
         ), (
             f"SC store fsm should advance after nonSpecInstReady: "
             f"{dut.lsq.sq_store.state_sq[0]['fsm']}"
         )
 
-        # Commit the SC store: commit_stores sets canWB=True
+        # Commit the SC store: commit_stores excludes SC (already sc_released)
         dut.commit_stores(tid=0, youngest_seqnum=2, retire_pos=2)
 
-        # Tick for commit_stores → canWB=True → writeback → dcache_store_pa_req
+        # Tick for the release-eligibility writeback → dcache_store_pa_req
         for _ in range(10):
             if store_req_calls:
                 break
@@ -6668,11 +6731,11 @@ class TestE2EPureSCFailurePath:
           2. DO NOT respond to D-Cache → LR stays in-flight, reservation
              NEVER set (set_reservation fires on completion only)
           3. rename_to_iew(SC) → DTLB req → DTLB resp → SC fsm='executed'
-          4. commit_stores(tid=0, youngest_seqnum=2) → SC canWB=True
+          4. nonSpecInstReady(2) → SC sc_released=True (commit_stores excludes SC)
           5. SQStoreCL writeback_stores: SC at storeWBIt, is_sc=True,
              reservation_valid=False → SC FAILS (line 952-960)
           6. Assert: dcache_store_pa_req does NOT fire
-          7. Assert: SC entry fsm='committed' (fast-completed)
+          7. Assert: SC entry fsm='issued' (fast-completed)
         """
         dut = make_iew()
 
@@ -6785,7 +6848,7 @@ class TestE2EPureSCFailurePath:
 
         # Tick until SC reaches fsm='executed'
         # rv64ua D2-SC: the SC is non_spec — fire nonSpecInstReady to un-gate
-        # it (the parent sets canWB + storesToWB at nonSpecInstReady).
+        # it (the parent sets sc_released + storesToWB at nonSpecInstReady).
         dut.nonSpecInstReady(2)
         for _ in range(10):
             dut.sim_tick()
@@ -6793,25 +6856,25 @@ class TestE2EPureSCFailurePath:
             if sq_entry.get("fsm") == "executed":
                 break
 
-        # rv64ua D2-SC: after nonSpecInstReady the parent sets canWB, so the
+        # rv64ua D2-SC: after nonSpecInstReady the parent sets sc_released, so the
         # SC's writeback fires immediately — fsm may be 'executed' or already
-        # 'committed' (the SC writes back at execute).
+        # 'issued' (the SC writes back at execute).
         assert dut.lsq.sq_store.state_sq[0]["fsm"] in (
             "executed",
-            "committed",
+            "issued",
         ), (
             f"SC store fsm should advance after nonSpecInstReady: "
             f"{dut.lsq.sq_store.state_sq[0]['fsm']}"
         )
 
-        # Commit the SC store: commit_stores sets canWB=True
+        # Commit the SC store: commit_stores excludes SC (already sc_released)
         dut.commit_stores(tid=0, youngest_seqnum=2, retire_pos=2)
 
-        # Tick for commit_stores → canWB=True → writeback_stores → SC fail
+        # Tick for the release-eligibility writeback_stores → SC fail
         for _ in range(10):
             dut.sim_tick()
             sq_entry = dut.lsq.sq_store.state_sq[0]
-            if sq_entry.get("fsm") == "committed":
+            if sq_entry.get("fsm") == "issued":
                 break
 
         # Assert: dcache_store_pa_req did NOT fire (SC failed)
@@ -6820,9 +6883,9 @@ class TestE2EPureSCFailurePath:
             f"SC should have failed (reservation not set), no D-Cache write"
         )
 
-        # Assert: SC entry reached fsm='committed' (fast-completed)
-        assert dut.lsq.sq_store.state_sq[0]["fsm"] == "committed", (
-            f"SC entry fsm: expected 'committed' (fast-complete on failure), "
+        # Assert: SC entry reached fsm='issued' (fast-completed)
+        assert dut.lsq.sq_store.state_sq[0]["fsm"] == "issued", (
+            f"SC entry fsm: expected 'issued' (fast-complete on failure), "
             f"got {dut.lsq.sq_store.state_sq[0]['fsm']}"
         )
 

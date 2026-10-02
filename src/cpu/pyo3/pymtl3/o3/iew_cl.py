@@ -64,8 +64,8 @@ class ViolationSink(Component):
     IEW Spec §2.5 (ADR 0003 sticky+ack; ADR 0020 LSQ-owns-reexec): the
     ``violation_signal`` push is the functional LSQ→IEW memory-violation
     delivery path. LQCoreCL fires ``(tid, load_seq, load_pc)`` — the squash
-    target — at each detection site; this sink captures it into a single-slot
-    buffer that IEW's ``up_violation`` @update_once consumes (buffering to
+    target — at each detection site; this sink appends each to a FIFO queue
+    that IEW's ``up_violation`` @update_once drains one per cycle (buffering to
     ``pending_mem_violation`` for ``up_mispredict`` → commit squash).
 
     ``pending_violation_commit*`` state on LQCoreCL remains LSQ-internal
@@ -82,21 +82,29 @@ class ViolationSink(Component):
     cl_check: the class name must start with an uppercase letter (no leading
     ``_``) so the AST checker recognizes ``s.violation_sink = ViolationSink()``
     as a sub-component instantiation rather than a variable (R_VAR/R_FV12).
-    The buffer is ``pending_violation`` (pending_ prefix) per R_VAR/R19, with
-    an @update_ff reset per R17. ``rdy=lambda: True`` reflects the
-    single-slot overwrite semantics (LQCoreCL fires unconditionally).
+    The buffer is ``pending_violation_queue`` (pending_ prefix) per
+    R_VAR/R19, with an @update_ff reset per R17. ``rdy=lambda: True``
+    reflects the unbounded-queue semantics (LQCoreCL fires
+    unconditionally; G10-1 2026-09-30 retired the single-slot last-wins
+    pulse -- see up_violation for the drain contract).
     """
 
     def construct(s):
         # (tid, load_seq, load_pc, load_rob_idx, load_sre_id)
-        s.pending_violation = None
+        # G10-1 (2026-09-30): single-slot last-wins -> unbounded FIFO.
+        # Same-cycle multi-violation is reachable since Batch 6 widened
+        # the dcache-resp drain (violation fire sits inside the drain
+        # loop); last-wins dropped the OLDER violator, whose squash
+        # would have covered the younger ones -- silently unsound.
+        s.pending_violation_queue = []
 
         def _capture(tid, load_seq, load_pc, load_rob_idx, load_sre_id=-1):
-            # Single-slot pulse: mirrors LQCoreCL's pending_violation_commit
-            # semantics (a second fire in the same cycle overwrites;
-            # up_violation consumes and clears it each cycle). rdy is always
-            # True because LQCoreCL fires unconditionally (no rdy guard at the
-            # call site).
+            # G10-1 (2026-09-30): append to an unbounded FIFO (was: single-slot
+            # last-wins pulse mirroring LQCoreCL's pending_violation_commit).
+            # Same-cycle multi-violation became reachable when Batch 6
+            # widened the dcache-resp drain; IEWCL.up_violation drains one
+            # (the oldest) per cycle. rdy is always True because LQCoreCL
+            # fires unconditionally (no rdy guard at the call site).
             # 2026-09-25 anchor law: `load_rob_idx` is the violating load's ROB
             # slot (identity key). Commit resolves it to the load's BB row via
             # rob_find and latches bc_bb_idx, so BAC's squash/resteer anchors at
@@ -106,20 +114,24 @@ class ViolationSink(Component):
             # SRE-cancel (B): `load_sre_id` is the violating load's SRE id, so
             # Commit's cancel test indexes the load's own epoch on the
             # memory-violation path too (no seqnum fall-back).
-            s.pending_violation = (
-                tid,
-                load_seq,
-                load_pc,
-                load_rob_idx,
-                load_sre_id,
+            s.pending_violation_queue.append(
+                (
+                    tid,
+                    load_seq,
+                    load_pc,
+                    load_rob_idx,
+                    load_sre_id,
+                )
             )
 
-        # rdy=True is intentional: this is a single-slot last-wins pulse, not a
-        # bounded queue. The buffer is consumed every cycle by IEWCL.up_violation
-        # (which clears it), so cross-cycle overwrite cannot happen; same-cycle
-        # multi-violation last-wins matches the old pending_violation_commit
-        # single-boolean behavior. R20 (rdy-must-check-availability) is waived
-        # accordingly. @export marks violation_signal as //= connected by the
+        # rdy=True is intentional: the queue is unbounded (the violation rate
+        # is architecturally bounded by the LQ size; IEWCL.up_violation
+        # drains one per cycle, oldest first). G10-1 (2026-09-30): replaced
+        # the single-slot last-wins pulse -- same-cycle multi-violation is
+        # reachable since the Batch 6 resp batch-drain, and last-wins drops
+        # the OLDEST violator, whose squash would have covered the younger
+        # ones. R20 (rdy-must-check-availability) is waived accordingly.
+        # @export marks violation_signal as //= connected by the
         # parent IEWCL (not referenced inside ViolationSink itself).
         # cl_check: allow=R20
         s.violation_signal = CalleeIfcCL(  # @export
@@ -131,7 +143,7 @@ class ViolationSink(Component):
             # R17: pending_* variables must have an explicit @update_ff reset
             # matching the construct initial value.
             if s.reset:
-                s.pending_violation = None
+                s.pending_violation_queue = []
 
         s.up_reset = up_reset
 
@@ -223,7 +235,8 @@ class IEWCL(Component):
         # IEW Spec §2.5: the violation_signal push (LSQ→IEW) is the FUNCTIONAL
         # memory-violation delivery path. LQCoreCL fires (tid, load_seq,
         # load_pc) — the squash target — at each detection site; ViolationSink
-        # captures it into a single-slot buffer that up_violation consumes.
+        # appends each to a FIFO queue that up_violation drains (one per
+        # cycle, oldest first) -- G10-1 2026-09-30.
         # `pending_violation_commit*` on LQCoreCL stays LSQ-internal (StoreSet
         # training per ADR 0017/0024 D2 + the sticky-guard @update_ff commit) —
         # IEW no longer reaches into it. See ViolationSink for why this must
@@ -309,6 +322,10 @@ class IEWCL(Component):
         s.ic_squash_lsq //= s.lsq.ic_squash
         s.ic_squash_wb //= s.write_back.ic_squash
         s.ic_squash_fu_pool //= s.fu_pool.ic_squash
+        # P2 (b): walk-active level into WriteBack — holds its squash window
+        # until the thread leaves ROBSquashing (see up_control forward).
+        s.ic_rob_squash_hold_wb = CallerIfcCL(Type=None)
+        s.ic_rob_squash_hold_wb //= s.write_back.ic_rob_squash_hold
         s.ic_squash_ro_int //= s.ro_int.ic_squash
         s.ic_squash_ro_float //= s.ro_float.ic_squash
         s.ic_squash_ro_branch //= s.ro_branch.ic_squash
@@ -512,27 +529,10 @@ class IEWCL(Component):
                 s.csr_file, f"fflags_write_{_fw}"
             )
 
-        # --- D9: Commit → CSRFile architectural fflags write ---
-        # Commit fires cmt_csr_write(tid, 0x003, dest_fflags_val) when an
-        # instruction with an fflags dest retires. Forward to CSRFile.cmt_write
-        # (the arch store) — Commit's OWN pending slot (_pending_cmt_write),
-        # NOT WriteBack's _pending_write. ADR 0011 extension (2026-08-12,
-        # F2.1): two-writer slot discipline for ADR 0007/D9's commit-time
-        # fflags write. Under the old single-slot routing a cross-tid MT cycle
-        # (tid0 non-fcsr CSR completion via wb_csr_write × tid1 fflags-dest
-        # retire via cmt_csr_write) would race ONE slot and silently lose a
-        # write. Both slots are consumed by the same CSRFile @update_ff.
-        s.call_csr_write = CallerIfcCL(Type=None)
-        s.call_csr_write //= s.csr_file.cmt_write
-
-        def _cmt_csr_write_method(tid=0, csr_num=0, value=0):
-            if s.call_csr_write.rdy.method is None or s.call_csr_write.rdy():
-                s.call_csr_write(tid, csr_num, value)
-
-        s.cmt_csr_write = CalleeIfcCL(
-            method=_cmt_csr_write_method,
-            rdy=lambda: s.csr_file.cmt_write.rdy(),
-        )
+        # ADR 0050 (D9 revision): the D9 commit → CSRFile architectural
+        # fflags write chain (cmt_csr_write → csr_file.cmt_write →
+        # _pending_cmt_write) is RETIRED — fflags/fcsr/frm access is fully
+        # mapped (arch-map committed phys reg read via fflags_arch_read).
 
         # --- ReadOperandMem → LSQ (lsq_execute_req) ---
         # IEW-1 (FIXED): STD ops now route to LSQ via G5 pattern —
@@ -693,6 +693,17 @@ class IEWCL(Component):
         # the seqnum (same gate: bc_iew_squash[tid]).  The fan-out passes it
         # to every downstream method; seqnum stays as the fixture/legacy path.
         s.pending_ic_squash_pos = [0] * s.cfg_max_threads
+        # P2 (plan-set 2026-09-29, ruling D3): the ROB's tail position at
+        # squash time, latched from the bc bus with the boundary — the
+        # fan-out's COMPLETE pre-squash upper bound (the walk kills
+        # (boundary_pos, tail_pos] regardless of IQ residency).  Replaces
+        # the IQ-residency-derived max snapshot for the WB/FUPool legs.
+        s.pending_ic_squash_tail_pos = [-1] * s.cfg_max_threads
+        # P2 (b): the per-thread "walk active" level (bc_iew_rob_squashing),
+        # latched every bus delivery and forwarded to WriteBack so its
+        # squash window is HELD until the thread leaves ROBSquashing
+        # (no auto-clear on in-flight drain).
+        s.pending_rob_squash_hold = [False] * s.cfg_max_threads
 
         # --- Exported CalleeIfcCL ports (inputs from external blocks) ---
         # rename_to_iew: pass-through to dispatch.rename_to_iew.
@@ -738,6 +749,19 @@ class IEWCL(Component):
                         if tid < len(bus.bc_rename_squash_pos)
                         else -1
                     )
+                    # P2 (D3): the ROB tail position rides the same gate.
+                    s.pending_ic_squash_tail_pos[tid] = (
+                        bus.bc_rename_squash_tail_pos[tid]
+                        if tid < len(bus.bc_rename_squash_tail_pos)
+                        else -1
+                    )
+                # P2 (b): the walk-active level is latched on EVERY bus
+                # delivery (it is a multi-cycle level, not a pulse).
+                s.pending_rob_squash_hold[tid] = (
+                    bus.bc_iew_rob_squashing[tid]
+                    if tid < len(bus.bc_iew_rob_squashing)
+                    else False
+                )
                 if tid < len(bus.stalls_drain) and bus.stalls_drain[tid]:
                     s.pending_stalls_drain[tid] = True
 
@@ -856,6 +880,10 @@ class IEWCL(Component):
         @update_once
         def up_control():
             for tid in range(s.cfg_max_threads):
+                # P2 (b): forward the walk-active level to WriteBack EVERY
+                # cycle so its squash window is held until the thread leaves
+                # ROBSquashing (releases when the level drops).
+                s.ic_rob_squash_hold_wb(tid, s.pending_rob_squash_hold[tid])
                 seqnum = s.pending_ic_squash_seqnum[tid]
                 if seqnum > 0:
                     # P7: the boundary's alloc position (latched with the
@@ -879,56 +907,19 @@ class IEWCL(Component):
                     # P7: the SEQNUM max scan was REMOVED by directive (its
                     # consumers raise without positions); the arg stays 0
                     # as inert diagnostic plumbing.
+                    # P2 (plan-set 2026-09-29, ruling D3): the pre-squash
+                    # upper bound is the ROB's TAIL POSITION AT SQUASH TIME
+                    # (the walk's own upper bound — the walk kills everything
+                    # in (boundary_pos, tail_pos]), fanned out from Commit on
+                    # the bc bus.  This REPLACES the IQ-residency-derived
+                    # max-snapshot scan: an ISSUED instruction is no longer
+                    # IQ-resident, so the old snapshot excluded exactly the
+                    # issued-not-completed wrong-path population (the
+                    # stale-resolve bug at the squash-publication boundary).
+                    # Recovery-path bundles (allocated after the redirect)
+                    # have positions > tail_pos and survive, by construction.
                     max_sn = 0
-                    # P7: position-domain max scan — the youngest
-                    # PRE-squash position still resident in the IQs
-                    # (entry alloc positions are install-time payload).
-                    max_sn_pos = -1
-                    for _i in range(s.cfg_iq_size_int):
-                        _e = s.iq.int_iq.state_entries[_i]
-                        if (
-                            _e["valid"]
-                            and _e["tid"] == tid
-                            and _e.get("alloc_no", -1) > pos
-                            and _e.get("alloc_no", -1) > max_sn_pos
-                        ):
-                            max_sn_pos = _e["alloc_no"]
-                    for _i in range(s.cfg_iq_size_float):
-                        _e = s.iq.float_iq.state_entries[_i]
-                        if (
-                            _e["valid"]
-                            and _e["tid"] == tid
-                            and _e.get("alloc_no", -1) > pos
-                            and _e.get("alloc_no", -1) > max_sn_pos
-                        ):
-                            max_sn_pos = _e["alloc_no"]
-                    for _i in range(s.cfg_iq_size_branch):
-                        _e = s.iq.branch_iq.state_entries[_i]
-                        if (
-                            _e["valid"]
-                            and _e["tid"] == tid
-                            and _e.get("alloc_no", -1) > pos
-                            and _e.get("alloc_no", -1) > max_sn_pos
-                        ):
-                            max_sn_pos = _e["alloc_no"]
-                    for _i in range(s.cfg_iq_size_vector):
-                        _e = s.iq.vector_iq.state_entries[_i]
-                        if (
-                            _e["valid"]
-                            and _e["tid"] == tid
-                            and _e.get("alloc_no", -1) > pos
-                            and _e.get("alloc_no", -1) > max_sn_pos
-                        ):
-                            max_sn_pos = _e["alloc_no"]
-                    for _i in range(s.cfg_iq_size_mem):
-                        _e = s.iq.mem_iq.state_entries[_i]
-                        if (
-                            _e["valid"]
-                            and _e["tid"] == tid
-                            and _e.get("alloc_no", -1) > pos
-                            and _e.get("alloc_no", -1) > max_sn_pos
-                        ):
-                            max_sn_pos = _e["alloc_no"]
+                    max_sn_pos = s.pending_ic_squash_tail_pos[tid]
                     s.ic_squash_wb(tid, seqnum, max_sn, pos, max_sn_pos)
                     # ADR 0033 §12 Q16: FUPool force-early-complete on squash.
                     # FUPool iterates in-flight bundles matching (tid, seqnum)
@@ -947,6 +938,7 @@ class IEWCL(Component):
                     s.ic_squash_ro_mem(tid, seqnum, pos)
                     s.pending_ic_squash_seqnum[tid] = 0
                     s.pending_ic_squash_pos[tid] = 0
+                    s.pending_ic_squash_tail_pos[tid] = -1
 
         s.up_control = up_control
         s.add_constraints(
@@ -955,6 +947,7 @@ class IEWCL(Component):
             M(s.backward_ctrl_in) < U(up_control),
             M(s.backward_ctrl_in.rdy) < U(up_control),
             M(s.write_back.ic_squash) < U(up_control),
+            M(s.write_back.ic_rob_squash_hold) < U(up_control),
             M(s.write_back.ic_squash.rdy) < U(up_control),
             # ADR 0033 §12 Q16: fu_pool.ic_squash called by up_control.
             M(s.fu_pool.ic_squash) < U(up_control),
@@ -1073,7 +1066,8 @@ class IEWCL(Component):
         # (IEW Spec §2.5; ADR 0003 sticky+ack; ADR 0020 LSQ-owns-reexec).
         #
         # Consumes the ViolationSink push capture
-        # (s.violation_sink.pending_violation), which LQCoreCL populates by
+        # (s.violation_sink.pending_violation_queue), which LQCoreCL
+        # populates by
         # firing violation_signal(tid, load_seq, load_pc) at each detection
         # site. Buffers (tid, load_seq, load_pc) for up_mispredict to consume
         # with priority over branch mispredicts. IEW no longer reaches into
@@ -1082,14 +1076,25 @@ class IEWCL(Component):
         # ================================================================
         @update_once
         def up_violation():
-            if s.violation_sink.pending_violation is not None:
+            # G10-1 (2026-09-30): drain ONE violation per cycle -- the
+            # OLDEST (min load_seq; seqnum is globally monotone). The rest
+            # stay queued; the squash of the oldest violator covers every
+            # younger one, and stale queued entries for already-squashed
+            # loads are absorbed by the pre-squash completion filter
+            # downstream (monotone positions).
+            if s.violation_sink.pending_violation_queue:
+                _best = min(
+                    s.violation_sink.pending_violation_queue,
+                    key=lambda _v: _v[1],
+                )
+                s.violation_sink.pending_violation_queue.remove(_best)
                 (
                     tid,
                     load_seq,
                     load_pc,
                     load_rob_idx,
                     load_sre_id,
-                ) = s.violation_sink.pending_violation
+                ) = _best
                 s.pending_mem_violation = (
                     tid,
                     load_seq,
@@ -1097,7 +1102,6 @@ class IEWCL(Component):
                     load_rob_idx,
                     load_sre_id,
                 )
-                s.violation_sink.pending_violation = None  # consume the pulse
                 if os.environ.get("BGE_DEBUG"):
                     print(
                         f"[IEW_VIOLATION] buffered tid={tid} load_seq={load_seq} "
@@ -1272,6 +1276,9 @@ class IEWCL(Component):
         def up_iew():
             if s.reset:
                 s.pending_ic_squash_seqnum = [0] * s.cfg_max_threads
+                # R17: the P2 latches reset to their construct inits.
+                s.pending_ic_squash_tail_pos = [-1] * s.cfg_max_threads
+                s.pending_rob_squash_hold = [False] * s.cfg_max_threads
                 s.pending_mispredict = None
                 s.pending_mem_violation = None  # IEW Spec §2.5
                 s.pending_iq_bc = None  # W4 backward bus

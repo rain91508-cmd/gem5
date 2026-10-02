@@ -5,16 +5,10 @@ from dataclasses import (
 from typing import (
     Any,
     Dict,
-    List,
 )
 
-from ..params import O3Params as P
 from .types import (
     FaultInfo,
-    PhysRegId,
-    RegId,
-    VMContext,
-    _u48,
     _u64,
 )
 
@@ -100,9 +94,19 @@ class LSQToDTLBReq:
 
 @dataclass
 class DTLBToLSQResp:
-    """DTLB → LSQ response (Section 3.3.18)"""
+    """DTLB → LSQ response (Section 3.3.18).
+
+    G10-5 wave-2 (2026-10-01): this dataclass is the payload-shape
+    carrier for the TB walker's translation responses, mirroring
+    LSQToDTLBReq on the request side.  The actual LSQ-side call
+    stays positional (tag, paddr, fault_info, miss); the TB
+    constructs this dataclass and unpacks the fields at the call
+    site.  dtlb_resp_tag mirrors dtlb_req_tag so the carrier can
+    fully express one response.
+    """
 
     dtlb_resp_valid: bool = False
+    dtlb_resp_tag: int = 0
     dtlb_resp_paddr: int = 0
     dtlb_resp_fault: FaultInfo = field(default_factory=FaultInfo)
     dtlb_resp_miss: bool = False
@@ -110,6 +114,7 @@ class DTLBToLSQResp:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "dtlb_resp_valid": bool(self.dtlb_resp_valid),
+            "dtlb_resp_tag": int(self.dtlb_resp_tag),
             "dtlb_resp_paddr": _u64(self.dtlb_resp_paddr),
             "dtlb_resp_fault": self.dtlb_resp_fault.to_dict(),
             "dtlb_resp_miss": bool(self.dtlb_resp_miss),
@@ -119,6 +124,7 @@ class DTLBToLSQResp:
     def from_dict(cls, d: Dict[str, Any]) -> "DTLBToLSQResp":
         return cls(
             dtlb_resp_valid=d.get("dtlb_resp_valid", False),
+            dtlb_resp_tag=d.get("dtlb_resp_tag", 0),
             dtlb_resp_paddr=d.get("dtlb_resp_paddr", 0),
             dtlb_resp_fault=FaultInfo.from_dict(
                 d.get("dtlb_resp_fault", FaultInfo().to_dict())

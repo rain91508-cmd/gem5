@@ -165,6 +165,11 @@ was false.
 - **Commit is the only legitimate drop site.** WriteBack's pre-scan
   (`write_back_cl.py:560-595`) and squash-boundary filter (`:586-589`) already
   discard wrong-path completions, so nothing that reaches BAC should be stale.
+  **Amendment (2026-09-29): this premise is FALSE at the squash-publication
+  boundary — see the amendment at the end of this file.** The unqualified
+  "nothing that reaches BAC should be stale" is replaced by the drop
+  classification; Commit remains the only legitimate drop site, but it is now
+  also the only site that can *observe* the stale population.
 
 ### 6. Failure law
 
@@ -248,3 +253,76 @@ both predictors" holds for gshare's narrow slice only.
 beneficiary), ADR-0042 (conditional-only history), ADR-0009 (identity tag),
 ADR-0004 (single event stream into BAC), `plan-set
 2026-09-25-plan-set-seqnum-p6-p8-feasibility.md`.
+
+## Amendment (2026-09-29) — the squash-publication boundary, the stale resolve
+
+**Defect.** CI reported 4× `rv64mi-p` ERROR (suite p-, exit=None). Locally all
+four are ONE defect: a wrong-path branch that was already **issued** (out of the
+IQ) when an older mispredict's squash published completes 1–3 ticks later,
+slips WriteBack's wrong-path filter, and WB emits BOTH a stale mispredict report
+and a branch resolve for a slot the ROB squash walk has already marked
+`is_squashed`. IEW attaches the resolve to the branch's own stale mispredict
+message, so §5's own-squash arm (correctly) lets it through, `rob_peek` misses,
+and §6's failure law raises (`commit_cl.py`, the §5 resolve assembly).
+
+**Why §5's premise fails (the root cause).** The execution-side wrong-path
+bound (`max_sn_pos`) was computed from entries still **resident in the IQs**.
+An issued instruction is no longer IQ-resident, so it was excluded from the
+bound exactly when it mattered. The remaining cover — WB's 1-cycle pending
+insert-mark and its `state_squash_*` window — auto-clears on in-flight drain and
+is bounded by the same snapshot. A completion landing after publication slips
+all three. This is structural (latent since this ADR landed; the N-wide commit
+re-timed its exposure), not a race in the "unreachable" sense §5 assumed.
+
+**Decision.**
+1. **The wrong-path bound is the ROB tail at squash time — not IQ residency.**
+   Commit exports `bc_rename_squash_tail_pos[tid]` = `alloc_count - 1` at every
+   squash origin (trap / `squashAfter` / IEW corrective); IEW latches it with
+   the boundary position and passes it as the `max_sn_pos` upper bound on the
+   EXISTING `ic_squash` fan-out (no new bus/edge; FUPool's range guard consumes
+   it unchanged). The walk kills `(boundary_pos, tail_pos]`; recovery-path
+   bundles are allocated after the redirect and sit above `tail_pos`, so they
+   survive by construction.
+2. **WriteBack's window is HELD while the thread's walk is active.**
+   IEW forwards `bc_iew_rob_squashing` to a new WB input
+   (`ic_rob_squash_hold`); the auto-clear in `up_clear` step 5 is gated on the
+   level being low, and the step-1 insert-mark spans the held window. Safe
+   because positions are monotone: a post-squash completion (`alloc_no >
+   tail_pos`) never falls inside `(pos, max_pos]`.
+3. **Commit classifies instead of raising unconditionally.** On a `rob_peek`
+   miss, the resolve is **counted and dropped** (`_next_resolve_stale_drop`,
+   reported not gated) iff its branch position (the same unoffset
+   allocation-position domain as the SRE boundary) is **strictly younger** than
+   the thread's active/most-recent squash boundary — defined as the minimum
+   `boundary_pos` over the thread's SQUASHING SREs via `rob_sre_query`
+   (superseding squashes lower SRE boundaries monotonically, ADR 0034 §3.2; SREs
+   stay SQUASHING until drain, covering a walk that finished but has not
+   drained — the exact window this bug lives in). The raise is **kept** when no
+   SQUASHING SRE covers the position (Running, no walk): that is still a true
+   identity bug, so §6's failure law is preserved, narrowed to the cases it can
+   actually explain. Dropping is semantically exact, not lossy: the walk already
+   truncated the branch's BB row, so training it would violate the I1 image
+   invariant this ADR's carrier-sharing exists to protect.
+4. **Companion half verified — no extension needed.** The same WB report
+   carries the branch's own corrective. Traced through the A′ SRE cancel test
+   (ADR 0042), it is **rejected** (`sre_rej=1` — the branch's SRE is still
+   SQUASHING and `req_pos > boundary_pos`; the shadow seqnum checker agrees,
+   `sn_rej=1`, `dis=0` across all gates). Since an SRE cannot close before its
+   post-redirect allocations retire, the stale corrective cannot re-anchor a
+   walk in the 1–3-tick exposure window; no positional-liveness arm was added.
+
+**Consequence for §5's drop rule.** "Commit is the only drop site, keyed on
+whose squash it is" stands, with one added arm: a resolve whose slot is dead
+*and* explained by an active/recent walk is a legitimate wrong-path resolve,
+counted and dropped; a resolve whose slot is dead with no such walk remains the
+§6 raise. Mechanism P2 makes the stale message not exist for the observed
+population; the drop arm is the last line of defence for unforeseen ones.
+
+**Evidence.** Merged canonical: 4 mi ELFs PASS (`# HALTED exit=1`) in both pyc
+layouts and across ≥5 `PYMTL3_SCHED_PERM_SEED` values; architectural commit
+streams byte-identical to pristine (merged = pristine prefix + the tail pristine
+never reached before crashing on the same defect); `resolve_train_count` non-zero
+(rv64ui-p-bge) with `resolve_stale_drop == 0` post-P2 (the source fix starves
+the drop arm — it is exercised as a classification only); block suites green.
+Plan-set `2026-09-29-plan-set-mi-resolve-stale-drop.md` (§2 mechanism, §4
+validation, §6 rulings D1–D5, §7 verification).

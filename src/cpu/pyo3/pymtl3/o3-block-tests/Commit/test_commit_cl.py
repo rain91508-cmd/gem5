@@ -137,7 +137,7 @@ class TestNormalCommit:
         assert len(rmap.captured_reqs) > 0
         req = rmap.captured_reqs[-1]
         assert req.cmt_map_set_req_valid == True
-        assert req.cmt_map_is_commit == True
+        assert req.cmt_map_is_commit[0] == True
 
     def test_commit_frees_prev_phys_reg_to_freelist(self):
         h, c, _, rmap, fl, _ = make_commit()
@@ -1227,7 +1227,7 @@ class TestADR0005M6OptionB:
         assert len(rmap.captured_reqs) > 0
         req = rmap.captured_reqs[-1]
         assert req.cmt_map_set_req_valid == True
-        assert req.cmt_map_phys_reg.flat_index == new_phys.flat_index
+        assert req.cmt_map_phys_reg[0].flat_index == new_phys.flat_index
         # Verify FreeList got old_phys (NOT new_phys) for reclamation.
         assert len(fl.captured_reqs) > 0
         fl_req = fl.captured_reqs[-1]

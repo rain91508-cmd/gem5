@@ -1,7 +1,7 @@
 # LQCoreCL — Load Queue + Violation Detector + Forwarding Trigger Sub-Block Spec
 
 > **Parent spec:** [LSQ_Block_Spec.md](LSQ_Block_Spec.md) (§2.1, §2.5, §3.3, §3.7)
-> **CONTEXT.md:** [Physical-address dependency checking](../changes/o3_execute/CONTEXT.md)
+> **CONTEXT.md:** [Physical-address dependency checking](../superpowers/o3_execute/CONTEXT.md)
 
 The LQCoreCL is a sub-block of the LSQ responsible for load queue management, memory-ordering violation detection (called by SQStoreCL at store execute time), forwarding trigger (calls SQStoreCL for store-to-load forwarding), D-Cache response handling, and execute response to WriteBack. It owns LQ entries and the sticky violation state.
 
@@ -25,9 +25,9 @@ The LQCoreCL is a sub-block of the LSQ responsible for load queue management, me
 
 | Method | Args | Description |
 |--------|------|-------------|
-| `execute` | `lq_idx: int, vaddr: int, size: int, tid: int, is_lr=False, inst_list_idx: int=0, squashed: bool=False` | Trigger DTLB/D-Cache access for the load at dispatch-allocated `lq_idx`. Captures `vaddr`, `size`, `inst_list_idx`, `is_lr` into the entry. Does NOT allocate (allocation happened at dispatch `insert`). `squashed=True` short-circuits to completion (see §3.12). Renamed from the prior execute-time `insert(seqnum, size, ...)` per ADR 0024 Decision 1. |
+| `execute` | `lq_idx: int, vaddr: int, tid: int, predicated=False, cluster_id: int=0, iq_local_id: int=0, inst_list_idx: int=0, squashed: bool=False` | Trigger DTLB/D-Cache access for the load at dispatch-allocated `lq_idx`. Captures `vaddr`, `predicated`, `cluster_id`, `iq_local_id`, `inst_list_idx` into the entry. **Q2-2 (2026-09-30):** `size` and `is_lr` are DELETED from the signature — `size` is decode-scope metadata read from the pyisa Instruction object (`inst.size`), and `is_lr`/`is_sc` are derived from `inst.opClass` (`LrOp`/`ScOp`); neither is an execute-time wire. `predicated` carries the predicated-false short-circuit; `(cluster_id, iq_local_id)` route the completion/early-complete bundles (ADR 0033 §12). Does NOT allocate (allocation happened at dispatch `insert`). `squashed=True` short-circuits to completion (see §3.12). Renamed from the prior execute-time `insert(seqnum, size, ...)` per ADR 0024 Decision 1. |
 
-> **ADR 0024 (Decision 1):** the execute-time signature is `execute_load(lq_idx, vaddr, size, tid, is_lr=False, inst_list_idx=0, squashed=False)` at the parent level; the LQCoreCL sub-block method is `execute` (above). `inst_list_idx` is persisted on the LQ entry (§2) so `fu_or_lsq_done_idx` can be fired at every load completion (gap C5). `squashed` carries the lazy-squash flag from the IQ issue path (gap C6).
+> **ADR 0024 (Decision 1) + Q2-2 (2026-09-30):** the execute-time signature is `execute_load(lq_idx, vaddr, tid, predicated=False, cluster_id=0, iq_local_id=0, inst_list_idx=0, squashed=False)` at the parent level — `size`/`is_lr` removed (pyisa Instruction-object metadata, see §1.1a). The LQCoreCL sub-block method is `execute` (above). `inst_list_idx` is persisted on the LQ entry (§2) so `fu_or_lsq_done_idx` can be fired at every load completion (gap C5). `squashed` carries the lazy-squash flag from the IQ issue path (gap C6).
 
 ### 1.2 LSQ Parent → LQCore: Set Physical Address (CalleeIfcCL)
 
@@ -51,7 +51,7 @@ The LQCoreCL is a sub-block of the LSQ responsible for load queue management, me
 
 | Method | Args | Description |
 |--------|------|-------------|
-| `dcache_resp` | `tag: int, data: int, fault: int` | Load data returned from D-Cache. Marks entry completed, sends `lsq_execute_resp`. |
+| `dcache_resp` | `tag: int, data: int, fault: int` | Load data returned from D-Cache. Marks entry completed, sends `lsq_execute_resp`. Responses buffer into the **`ResponseBufferDepth`**-deep response FIFO (independent parameter, 2026-09-30) and drain `@update_once` (§3.5/§3.11). |
 
 ### 1.6 LQCore → SQStoreCL: Forwarding Query (CallerIfcCL)
 
@@ -91,7 +91,7 @@ The LQCoreCL is a sub-block of the LSQ responsible for load queue management, me
 
 | Signal | Args | Description |
 |--------|------|-------------|
-| `translate_req` | `(tag, vaddr, tid)` | Re-translation request for stale entries. The `@update_once` `up_once_tlbi_stale_scan` (§3.9) scans for `has_stale_translation=1` entries and calls `translate_req` with the entry's stored `vaddr`. Parent wires `lq_core.translate_req //= dtlb_probe.translate_req`. |
+| `translate_req` | `(tag, vaddr, tid)` | Re-translation request for stale entries. The `@update_once` `up_once_tlbi_stale_scan` (§3.9) scans for `has_stale_translation=1` entries and calls `translate_req` with the entry's stored `vaddr`. Parent wires `lq_core.translate_req //= dtlb_probe.translate_req`. **Probe group width (2026-09-30):** the LQ issues re-translation requests as a **`DcacheReadPorts`-wide VA-probe group** (per-consumer probe group, LSQ_Block_Spec.md §1.6); the shared DTLB serves `min(DTLBPorts, count)/cycle` — excess slots wait in place and the eager scan (§3.9) retries next cycle. |
 
 > **ADR 0021 update (2026-07-06, C3):** NEW CallerIfcCL. Distinct from the parent's `parent_translate_req` (used for **initial** translation when execute_load first issues the VA). Both wire to `dtlb_probe.translate_req`. Re-translation is sub-block-owned (avoids routing through the parent's `up_process`); the sub-block's stale-entry lifecycle is self-contained. **Prerequisite:** LQ entries must persist `vaddr` (see §2 — `vaddr` field added per ADR 0021).
 
@@ -119,9 +119,11 @@ The LQCoreCL is a sub-block of the LSQ responsible for load queue management, me
 
 | Variable | Type | Description |
 |----------|------|-------------|
-| `state_lq[idx]` | dict | LQ entry: `{valid, seqnum, vaddr, phys_addr, size, eff_addr_valid, completed, sq_head, data, pc, strictly_ordered, possible_load_violation, split, fsm, predicted_producer_seqnum, pending_producers, stalled, stalling_store_seq, pending_resp, resp_data, has_stale_translation, frag0_data, frag0_fault, frag0_received, frag1_data, frag1_fault, frag1_received, sqIt, sq_snap, older_stores_scanned, sre_id, is_atomic, inst_list_idx, squashed, force_virt}` |
+| `state_lq[idx]` | dict | LQ entry: `{valid, seqnum, vaddr, phys_addr, size, eff_addr_valid, completed, sq_head, data, pc, strictly_ordered, possible_load_violation, split, fsm, predicted_producer_seqnum, pending_producers, stalled, stalling_store_seq, pending_resp, resp_data, has_stale_translation, frag0_data, frag0_fault, frag0_received, frag1_data, frag1_fault, frag1_received, sqIt, sq_snap, older_stores_scanned, sre_id, is_atomic, inst_list_idx, squashed, predicated, cluster_id, iq_local_id, force_virt}` |
 >
 > **Design B (2026-09-26, ADR 0042) — new entry fields:** `sq_snap` = the SQ's monotone per-thread allocation counter at this load's dispatch (the age-key operand of the store→load violation scan, replacing the retired `youngest_older_store_sq_idx` hold pointer); `older_stores_scanned` = the materialised load-side selector bit (True iff every store older than this load has completed translation), re-derived each cycle in `up_process` from the committed SQ watermark `state_sq_oldest_unscanned[tid]` (`bit = watermark == -1 or sq_snap <= watermark`), cleared on every insert; it gates the commit hold and is the functional selector of the violation scan (§3.3); `sre_id` = the load's SRE id, persisted so both violation fire sites can name the invalidated load's epoch to IEW/Commit. |
+
+> **Revision (2026-09-30, LSQ refactor):** LQ-entry additions per Q2-2 / bundle-ization: `predicated` (1) — predicated-false short-circuit flag (no DTLB/CAM/D-Cache; `lsq_execute_resp(predicated=True)`); `cluster_id` / `iq_local_id` — completion routing keys carried on the `lsq_execute_resp` bundle (Q2-7) and matched against the §3.13 shift-register slots (chkassert at the 4 completion sites). `size`/`is_lr` are NOT entry fields — read from the pyisa Instruction object at execute (`inst.size`, `inst.opClass`).
 
 > **plan-set 2026-08-13 update (hypervisor):** one new entry field:
 >
@@ -195,6 +197,8 @@ The LQCoreCL is a sub-block of the LSQ responsible for load queue management, me
 
 > **ADR 0021 update (2026-07-06, C10):** NEW `waiting_split_resp` FSM state. Entered from `translated` when the entry has a `split` field (crosses 4KB page boundary) and Stage C issues two D-Cache requests (§3.10). Exits to `complete` when both fragment responses are received and merged (§3.11). A snoop ReExec (§3.7) on a split load re-enters `waiting_split_resp` after re-issuing both fragment D-Cache requests.
 
+> **Revision (2026-09-30, LSQ refactor):** translation responses commit via the shared DTLB's **multi-slot `translate_result`** (≥ `DTLBPorts` pending result slots/cycle — LSQ_Block_Spec.md §1.6); the LQ VA-probe group issues `DcacheReadPorts`-wide (§1.11). D-Cache responses buffer into a FIFO of depth **`ResponseBufferDepth`** (independent parameter — decoupled from `DTLBPorts` and `SQSize`, LSQ_Block_Spec.md §1.5) drained by the complete/merge paths (§3.5/§3.11).
+
 ---
 
 ## 3. Functionalities
@@ -210,12 +214,12 @@ The LQCoreCL is a sub-block of the LSQ responsible for load queue management, me
 
 > **ADR 0024 (Decision 1):** `insert` does NOT take `size`/`vaddr`/`sq_head` — those arrive at execute time via `execute` (below). The prior signature `insert(seqnum, size, sq_head, pc, strictly_ordered)` is superseded. See "Dispatch-time LSQ allocation (refined)" in CONTEXT.md (LSQ Round 10).
 
-### 3.1a `execute(lq_idx, vaddr, size, tid, is_lr, inst_list_idx, squashed)` — Load Execute (ADR 0024 Decision 1)
+### 3.1a `execute(lq_idx, vaddr, tid, predicated, cluster_id, iq_local_id, inst_list_idx, squashed)` — Load Execute (ADR 0024 Decision 1 + Q2-2)
 
 <!-- ADR 0024 — Decision 1: execute-time method takes dispatch-allocated lq_idx -->
 
 1. Look up the entry at the dispatch-allocated `lq_idx` (no allocation — happened at `insert`).
-2. Capture `vaddr, size, inst_list_idx, is_lr` into the entry (§2 schema). Set `squashed` flag if passed.
+2. Capture `vaddr, inst_list_idx, predicated, cluster_id, iq_local_id` into the entry (§2 schema). Set `squashed` flag if passed. `size` is read from the pyisa Instruction object (`inst.size` — decode-scope metadata, not an execute wire); `is_lr`/`is_sc` are derived from `inst.opClass` (Q2-2, 2026-09-30).
 3. If `squashed=True`: short-circuit to completion (§3.12) — skip DTLB/CAM/D-Cache, send `lsq_execute_resp(squashed=True)` + `fu_or_lsq_done_idx(inst_list_idx)`.
 4. Otherwise: trigger DTLB translation request (via parent `parent_translate_req` or sub-block `translate_req` on TLBI re-translation). On DTLB response, `set_phys_addr` (§3.2) runs the forward/violation/D-Cache continuation.
 
@@ -525,6 +529,7 @@ def up_once_load_translated():
 ```
 
 **Notes:**
+- **Port width (2026-09-30, Q1-1):** `dcache_load_pa_req` issues at **`DcacheReadPorts`** (= 3) per cycle — `load_ports_free` is the per-cycle read-port budget (a split load consumes 2). The legacy `LoadPorts=4 / StorePorts=2` defaults are superseded (LSQ_Block_Spec.md §1.5/§7).
 - **Page boundary only** — LSQ splits at 4KB page boundaries. Within a page, the D-Cache handles cache-line splits internally (cache controller detail, not LSQ concern). Sufficient for correctness (page-boundary split is the only case where different PAs are needed).
 - **No forwarding for split** — split loads skip the SQ CAM `forward_query` entirely (both fragments go to D-Cache). Split loads are rare; forwarding optimization loss is minimal; D-Cache has committed store data.
 - **Tag scheme** — reuse DTLB tag scheme: frag0 D-Cache tag = `lq_idx`; frag1 D-Cache tag = `lq_idx + (LQSize + SQSize)`. Parent's `dcache_resp` handler checks `tag >= (LQSize + SQSize)` to identify frag1. Same routing logic as DTLB `translate_result`.
@@ -637,6 +642,8 @@ def up_once_dcache_resp_merge():
 - **Cancel at squash (Q16):** squashed loads force-ack immediately (bypassing the shift register) and mark the slot `force_success` (silent pop) — see §"Force-early-complete on squash" in ADR 0033 §12.
 
 **Constraint note:** `U(up_once_force_ack_clear) < U(up_once_l1_shift)` and `< U(up_once_l2_shift)` order the Q16 cancel before the natural pop in the same cycle (`lq_core_cl.py` add_constraints). The 4 completion-path cancels (from `up_process` / `up_once_load_translated`) rely on the seqnum suppression as defense-in-depth for any same-cycle cancel/pop race.
+
+**Consistency check (2026-09-30, Q2-7 bundle-ization):** the shift-register entry payload `(cluster_id, iq_local_id, seqnum)` MUST equal the corresponding `lsq_execute_resp` bundle's routing fields — the bundle (Q2-7) carries `(seqnum, rob_idx, alloc_no, cluster_id, iq_local_id, ...)`. **chkassert** at each of the 4 completion sites: when a live shift-register slot exists for the completing entry, `bundle.cluster_id == slot.cluster_id and bundle.iq_local_id == slot.iq_local_id`; a mismatch means the early-ack would route to a stale IQ entry and is dropped (defense-in-depth — same semantic as the D4 seqnum-mismatch suppression).
 
 ---
 

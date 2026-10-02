@@ -359,9 +359,11 @@ class TestClusterConfig:
     def test_mem_cluster_has_address_calc_fu(self):
         """Spec §6: Mem cluster has AddressCalcFU (lat=1)."""
         dut = make_fupool()
-        # 2 AddressCalcFU (lat=1) = 2 FUs
-        assert dut.cfg_num_fus_mem == 2
-        assert dut.cfg_fu_latency_mem == [1, 1]
+        # 2026-09-30 parameter tree (Batch 2 / G8 ruling):
+        # NumFUs_Mem = LoadPorts(3) + storeAddrPorts(2) = 5 AGUs,
+        # all AddressCalcFU (lat=1). (Was 2 pre-Batch-2.)
+        assert dut.cfg_num_fus_mem == 5
+        assert dut.cfg_fu_latency_mem == [1, 1, 1, 1, 1]
 
     def test_max_op_latency_is_20(self):
         """Spec §7: MaxOpLatency=20 (IntDiv)."""

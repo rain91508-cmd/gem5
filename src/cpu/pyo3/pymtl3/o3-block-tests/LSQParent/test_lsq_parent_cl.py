@@ -24,7 +24,8 @@ class TestReset:
         dut = make_lsq_parent()
         # H2: per-port slot arrays — all slots must be None after reset.
         assert all(slot is None for slot in dut.pending_exec_load_slots)
-        assert all(slot is None for slot in dut.pending_exec_store_slots)
+        assert all(slot is None for slot in dut.pending_exec_store_addr)
+        assert all(slot is None for slot in dut.pending_exec_store_data)
 
     def test_after_reset_alloc_zero(self):
         dut = make_lsq_parent()
@@ -68,19 +69,17 @@ class TestExecuteStore:
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
         dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
-        # ADR 0027: STA + STD buffer to TWO per-port slots (one each).
-        non_none = [
-            p
-            for p in range(dut.cfg_store_ports)
-            if dut.pending_exec_store_slots[p] is not None
+        # ADR 0027 + batch 4: STA and STD buffer to INDEPENDENT pools
+        # (one slot each).
+        assert any(
+            slot is not None for slot in dut.pending_exec_store_addr
+        ), "STA slot buffered"
+        data_slots = [
+            slot
+            for slot in dut.pending_exec_store_data
+            if slot is not None and slot["data"] == 0xDEAD
         ]
-        assert len(non_none) == 2
-        slots_with_data = [
-            p
-            for p in non_none
-            if dut.pending_exec_store_slots[p]["data"] == 0xDEAD
-        ]
-        assert len(slots_with_data) == 1, "STD slot carries the data"
+        assert len(data_slots) == 1, "STD slot carries the data"
 
 
 class TestStoreCommit:
@@ -836,7 +835,7 @@ class TestWiringIntegration:
         ), f"lsq_execute_resp not delivered (fired={fired})"
         assert fired[0].seqnum == 7  # seqnum
         assert fired[0].result == 0xCAFE  # data
-        assert fired[0].fault == 0  # fault
+        assert fired[0].fault_info.fault_valid is False  # no fault (batch 11: bare-int field deleted)
 
     def test_store_set_violation_delivered_with_separate_args(self):
         """C9 + ADR 0024 D2: store_set.violation must be called with separate
@@ -995,7 +994,7 @@ class TestTranslationFault:
         ), f"lsq_execute_resp not fired on fault (resp_fired={resp_fired})"
         assert resp_fired[0].seqnum == 7  # seqnum
         assert resp_fired[0].result == 0  # data (0 on fault)
-        assert resp_fired[0].fault == 1  # fault
+        assert resp_fired[0].fault_info.fault_code == 1  # fault (batch 11: descriptor payload)
         # Entry must be completed
         assert dut.lq_core.state_lq[0]["completed"] is True
         assert dut.lq_core.state_lq[0]["fsm"] == "complete"
@@ -1021,7 +1020,7 @@ class TestTranslationFault:
 
     def test_translation_fault_store_completes_with_fault(self):
         """When translate_result returns fault != 0 for a store, the SQ entry
-        must be marked complete/committed and must NOT issue
+        must be marked complete/issued and must NOT issue
         dcache_store_pa_req even when commit_stores is called (ADR 0021 C6)."""
         dut = make_lsq_parent()
         dcache_store_fired = []
@@ -1079,7 +1078,7 @@ class TestTwoStageStoreWriteback:
     store_writeback).  commit_stores is the entry point for the two-stage
     pipeline: stage 1 sets canWB on committed entries; stage 2
     (up_once_writeback_stores) autonomously sends canWB stores to D-Cache
-    in strict SQ program order, serialized by storeInFlight under TSO.
+    in strict SQ program order, serialized by storesInFlight under TSO.
 
     The prior wiring (parent_sq_commit //= sq_store.store_writeback)
     bypassed the canWB gate and TSO serialization, producing out-of-order
@@ -1163,7 +1162,7 @@ class TestTwoStageStoreWriteback:
         Spec §3.6 (commit_stores) + §3.10 (up_once_writeback_stores):
         Stage 1: commit_stores sets canWB=True for entries with seqnum <= youngest.
         Stage 2: up_once_writeback_stores autonomously sends canWB stores to
-        D-Cache in strict SQ program order, serialized by storeInFlight (TSO).
+        D-Cache in strict SQ program order, serialized by storesInFlight (TSO).
         """
         dut = make_lsq_parent()
         store_fired = []
@@ -1349,20 +1348,22 @@ class TestParentDcacheResp:
         to lq_core.dcache_resp (the checker-recognized exposure form).  The
         child's dcache_resp buffers the response to pending_dcache_resp_push
         (verified here instead of overriding the child's method, which the //=
-        connection binds at elaboration time).
+        connection binds at elaboration time).  Batch3-fix: the child
+        buffers to the multi-push queue (single push slot removed).
         """
         dut = make_lsq_parent()
         # LQ idx=0, is_frag1=False
         dut.dcache_load_resp(
             LoadDCacheResp(idx=0, is_frag1=False, data=0xCAFE, fault=0)
         )
-        assert (
-            dut.lq_core.pending_dcache_resp_push is True
-        ), "dcache_load_resp must forward to lq_core.dcache_resp (pending push)"
-        assert dut.lq_core.pending_dcache_resp_push_idx == 0
-        assert dut.lq_core.pending_dcache_resp_push_is_frag1 is False
-        assert dut.lq_core.pending_dcache_resp_push_data == 0xCAFE
-        assert dut.lq_core.pending_dcache_resp_push_fault == 0
+        assert len(
+            dut.lq_core.pending_dcache_resp_push_queue
+        ) == 1, "dcache_load_resp must forward to lq_core.dcache_resp (push queue)"
+        _rq = dut.lq_core.pending_dcache_resp_push_queue[0]
+        assert _rq["idx"] == 0
+        assert _rq["is_frag1"] is False
+        assert _rq["data"] == 0xCAFE
+        assert _rq["fault"] == 0
 
     def test_dcache_resp_sq_frag0_tag_calls_store_complete(self):
         """dcache_resp with SQ frag0 tag (is_sq=1, is_frag1=0) calls
@@ -2121,7 +2122,7 @@ class TestNonSpeculativeHandling:
         # The placeholder commits (fence ROB head): commit_stores covers it.
         dut.commit_stores(tid=0, youngest_seqnum=5)
         dut.sim_tick()  # commit_stores applied: canWB=True
-        dut.sim_tick()  # skip-writeback: committed + disable (+1 fence-pop)
+        dut.sim_tick()  # skip-writeback: issued + disable (+1 fence-pop)
         dut.sim_tick()  # up_clear fence-pop frees the placeholder
         assert (
             dut.sq_store.state_sq[ph_idx]["valid"] is False
@@ -2150,7 +2151,9 @@ class TestNonSpeculativeHandling:
         # The younger store PROCESSES at execute (no barrier polling).
         assert all(
             slot is None or slot["processed"]
-            for slot in dut.pending_exec_store_slots
+            for slot in (
+                dut.pending_exec_store_addr + dut.pending_exec_store_data
+            )
         ), "younger store must not be execute-gated by the placeholder"
         # Commit covering only the placeholder: its canWB is set, the
         # younger store's is NOT (commit-order release).
@@ -2243,7 +2246,7 @@ class TestNonSpeculativeHandling:
         dut.sim_tick()  # commit_stores applied: canWB=True, storesToWB=1
         assert dut.sq_store.state_sq[ph_idx]["canWB"] is True
         assert dut.sq_store.state_storesToWB[0] == 1
-        dut.sim_tick()  # skip-writeback: committed + disable (+1 fence-pop)
+        dut.sim_tick()  # skip-writeback: issued + disable (+1 fence-pop)
         dut.sim_tick()  # up_clear fence-pop frees the placeholder
         assert (
             dut.sq_store.state_storesToWB[0] == 0
@@ -2330,8 +2333,8 @@ class TestSquashedBypass:
             bundle.result == 0
         ), f"execute_resp result: got {bundle.result}, want 0"
         assert (
-            bundle.fault == 0
-        ), f"execute_resp fault: got {bundle.fault}, want 0"
+            bundle.fault_info.fault_valid is False
+        ), f"execute_resp fault_valid: got {bundle.fault_info.fault_valid}, want False"
         assert (
             bundle.squashed is True
         ), f"execute_resp squashed: got {bundle.squashed}, want True"
@@ -2375,8 +2378,8 @@ class TestSquashedBypass:
             bundle.result == 0
         ), f"execute_resp result: got {bundle.result}, want 0"
         assert (
-            bundle.fault == 0
-        ), f"execute_resp fault: got {bundle.fault}, want 0"
+            bundle.fault_info.fault_valid is False
+        ), f"execute_resp fault_valid: got {bundle.fault_info.fault_valid}, want False"
         assert (
             bundle.squashed is True
         ), f"execute_resp squashed: got {bundle.squashed}, want True"
@@ -2674,14 +2677,14 @@ class TestAmoLqSqPair:
 
 class TestPerPortExecuteArrays:
     """H2 (ADR 0024, LSQ_Block_Spec.md §1.2): pending_exec_load/pending_exec_store
-    must be PER-PORT arrays indexed [0..LoadPorts-1] / [0..StorePorts-1] so the
-    IQ may issue up to LoadPorts/StorePorts memory ops per cycle.
+    must be PER-PORT arrays indexed [0..LoadPorts-1] / [0..storeAddrPorts-1] so
+    the IQ may issue up to LoadPorts/storeAddrPorts memory ops per cycle.
 
     Spec §1.2 rdy() requirements:
       execute_load rdy:  any pending_exec_load[p] is None
       execute_store rdy: any pending_exec_store[p] is None
 
-    Config: LoadPorts=4, StorePorts=2 (O3Params).
+    Config: LoadPorts=3, storeAddrPorts=2 (O3Params).
     """
 
     def test_execute_load_rdy_when_all_slots_free(self):
@@ -2695,13 +2698,13 @@ class TestPerPortExecuteArrays:
         ), "execute_load.rdy() should be True when all slots are free"
 
     def test_execute_load_rdy_false_when_all_slots_full(self):
-        """When all LoadPorts (4) load slots are full, execute_load.rdy() is False.
+        """When all LoadPorts (3) load slots are full, execute_load.rdy() is False.
 
         On the scalar impl, the 2nd call overwrites the 1st slot so rdy() stays
         True — this test FAILS on scalar, PASSES on per-port arrays.
         """
         dut = make_lsq_parent()
-        # Fill all 4 load slots WITHOUT ticking (each call buffers to a
+        # Fill all load slots WITHOUT ticking (each call buffers to a
         # different slot on the per-port impl).
         for i in range(dut.cfg_load_ports):
             dut.execute_load(i, vaddr=0x1000 * (i + 1), tid=0)
@@ -2755,10 +2758,10 @@ class TestPerPortExecuteArrays:
 
     def test_multiple_stores_accepted_per_cycle(self):
         """Multiple store execute micro-ops in the same cycle are all buffered
-        and all processed in the next tick (StorePorts=2).
+        and all processed in the next tick (storeAddrPorts=2).
 
         ADR 0027: stores are decomposed into STA + STD micro-ops.  With
-        StorePorts=2, two STA micro-ops (one per store) fill both slots in
+        storeAddrPorts=2, two STA micro-ops (one per store) fill both slots in
         a single cycle, each triggering a DTLB translate_req.  STD micro-ops
         for the same stores are issued in the following cycle."""
         dut = make_lsq_parent()
@@ -2775,28 +2778,27 @@ class TestPerPortExecuteArrays:
             dut.sim_tick()
             dut.sim_tick()
         # Issue 2 STA (execute_store_addr) micro-ops in the SAME cycle —
-        # fills both StorePorts slots (2 micro-ops = 2 slots).
+        # fills both STA slots (2 micro-ops = 2 slots).
         for i, sq_idx in enumerate(sq_idxs):
             dut.execute_store_addr(sq_idx, vaddr=0x3000 + i * 0x10, tid=0)
         non_none = [
-            p
-            for p in range(dut.cfg_store_ports)
-            if dut.pending_exec_store_slots[p] is not None
+            slot
+            for slot in dut.pending_exec_store_addr
+            if slot is not None
         ]
         assert len(non_none) == 2, (
-            f"expected 2 buffered store slots, got {len(non_none)} "
-            f"(slots={dut.pending_exec_store_slots})"
+            f"expected 2 buffered STA slots, got {len(non_none)} "
+            f"(slots={dut.pending_exec_store_addr})"
         )
         dut.sim_tick()  # process both
         processed = [
-            p
-            for p in range(dut.cfg_store_ports)
-            if dut.pending_exec_store_slots[p] is not None
-            and dut.pending_exec_store_slots[p]["processed"]
+            slot
+            for slot in dut.pending_exec_store_addr
+            if slot is not None and slot["processed"]
         ]
         assert len(processed) == 2, (
-            f"expected 2 processed store slots, got {len(processed)} "
-            f"(slots={dut.pending_exec_store_slots})"
+            f"expected 2 processed STA slots, got {len(processed)} "
+            f"(slots={dut.pending_exec_store_addr})"
         )
         assert (
             len(translate_calls) == 2
@@ -2807,13 +2809,13 @@ class TestPerPortExecuteArrays:
         for i, sq_idx in enumerate(sq_idxs):
             dut.execute_store_data(sq_idx, data=0xDEAD + i, tid=0)
         non_none = [
-            p
-            for p in range(dut.cfg_store_ports)
-            if dut.pending_exec_store_slots[p] is not None
+            slot
+            for slot in dut.pending_exec_store_data
+            if slot is not None
         ]
         assert len(non_none) == 2, (
             f"expected 2 buffered STD slots, got {len(non_none)} "
-            f"(slots={dut.pending_exec_store_slots})"
+            f"(slots={dut.pending_exec_store_data})"
         )
         dut.sim_tick()
         dut.sim_tick()  # process STD + commit data_valid
@@ -2826,17 +2828,24 @@ class TestPerPortExecuteArrays:
             ), f"SQ entry {sq_idx} store_data mismatch"
 
     def test_load_ports_capacity(self):
-        """Default config: cfg_load_ports == 4 (O3Params.LoadPorts),
-        cfg_store_ports == 2 (O3Params.StorePorts)."""
+        """Default config: cfg_load_ports == 3 (O3Params.LoadPorts),
+        cfg_store_addr_ports == 2 (O3Params.storeAddrPorts),
+        cfg_store_data_ports == 2 (O3Params.storeDataPorts)."""
         dut = make_lsq_parent()
         assert (
-            dut.cfg_load_ports == 4
-        ), f"expected cfg_load_ports == 4, got {dut.cfg_load_ports}"
+            dut.cfg_load_ports == 3
+        ), f"expected cfg_load_ports == 3, got {dut.cfg_load_ports}"
         assert (
-            dut.cfg_store_ports == 2
-        ), f"expected cfg_store_ports == 2, got {dut.cfg_store_ports}"
-        assert len(dut.pending_exec_load_slots) == 4
-        assert len(dut.pending_exec_store_slots) == 2
+            dut.cfg_store_addr_ports == 2
+        ), (f"expected cfg_store_addr_ports == 2, "
+            f"got {dut.cfg_store_addr_ports}")
+        assert (
+            dut.cfg_store_data_ports == 2
+        ), (f"expected cfg_store_data_ports == 2, "
+            f"got {dut.cfg_store_data_ports}")
+        assert len(dut.pending_exec_load_slots) == 3
+        assert len(dut.pending_exec_store_addr) == 2
+        assert len(dut.pending_exec_store_data) == 2
 
     def test_first_free_slot_reused_after_tick(self):
         """After a load slot is processed and cleared, the next execute_load
@@ -3588,15 +3597,16 @@ class TestN2DecodeInfoAtInsert:
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)
         dut.sim_tick()
         dut.sim_tick()  # set_phys_addr → fsm='executed'
-        # 3. Release the store → canWB=True (rv64ua lrsc Revision 6: an SC's
-        #    canWB is RELEASE-ONLY — commit_stores does NOT set it; only the
+        # 3. Release the store → sc_released=True (rv64ua lrsc Revision 6: an SC's
+        #    write-engine eligibility bit sc_released is RELEASE-ONLY —
+        #    commit_stores does NOT set canWB on it; only the
         #    non-spec release at the ROB head does).  Drive the parent-level
         #    release interface nonSpecInstReady (P2: rob_idx of the SC).
         dut.nonSpecInstReady(rob_idx=1)
         dut.sim_tick()
         dut.sim_tick()
         # 4. Writeback: SC reservation check — no reservation → SC fails fast
-        #    (completed=True, committed=True, no D-Cache write)
+        #    (completed=True, issued=True, no D-Cache write)
         entry = dut.sq_store.state_sq[sq_idx]
         assert entry["is_sc"] is True
         # SC should have fast-completed (no reservation set)
@@ -3605,7 +3615,7 @@ class TestN2DecodeInfoAtInsert:
         ), "No LL reservation should be set"
         # After writeback, the SC fast-fails and is immediately retired by the
         # store-complete batch-pop (Fix A), so the freed slot has valid=False.
-        # sc_failed persists through free and records the failure; committed
+        # sc_failed persists through free and records the failure; issued
         # also persists.  Do NOT assert completed on a freed slot (the pop
         # resets it to False).
         dut.sim_tick()
@@ -3619,8 +3629,8 @@ class TestN2DecodeInfoAtInsert:
             entry["valid"] is False
         ), "failed SC should be retired (valid=False) by the batch-pop"
         assert (
-            entry["committed"] is True
-        ), "failed SC keeps committed=True through fast-fail"
+            entry["issued"] is True
+        ), "failed SC keeps issued=True through fast-fail"
 
 
 class TestEndToEndIntegration:
@@ -3673,7 +3683,7 @@ class TestEndToEndIntegration:
     def test_e2e_simple_store_completion(self):
         """Full flow: insert_store -> execute_store -> DTLB -> fsm=executed
         -> commit_stores -> writeback -> D-Cache store_pa_req ->
-        store_complete (dcache_resp) -> entry completed+committed.
+        store_complete (dcache_resp) -> entry completed+issued.
         ADR 0028: fu_or_lsq_done_idx removed; ADR 0025: ro_inst_executed removed.
         """
         dut = make_lsq_parent()
@@ -3717,8 +3727,8 @@ class TestEndToEndIntegration:
             dut.sq_store.state_sq[sq_idx]["valid"] is False
         ), "SQ entry should be freed after batch-pop"
         assert (
-            dut.sq_store.state_sq[sq_idx]["committed"] is True
-        ), "SQ entry should be committed after writeback"
+            dut.sq_store.state_sq[sq_idx]["issued"] is True
+        ), "SQ entry should be issued after writeback"
 
     # ------------------------------------------------------------------
     # Test 3: Store forwarding to load (SQ forward CAM hit, no D-Cache)
@@ -4006,7 +4016,7 @@ class TestEndToEndIntegration:
         dut.sim_tick()
         dut.sim_tick()  # set_phys_addr -> fsm='executed'
         dut.nonSpecInstReady(rob_idx=SC_SEQNUM)
-        dut.sim_tick()  # release → canWB=True + fsm='executed' (storesToWB buffered)
+        dut.sim_tick()  # release → sc_released=True + fsm='executed' (storesToWB buffered)
         dut.sim_tick()  # up_once_writeback_stores: SC no reservation -> fast-complete
         dut.sim_tick()  # store_complete_notify fires
         dut.sim_tick()  # batch-pop retires the failed SC (valid=False)
@@ -4016,7 +4026,7 @@ class TestEndToEndIntegration:
         )
         # The failed SC fast-completes and is immediately retired by the
         # store-complete batch-pop (Fix A), so the freed slot has valid=False.
-        # sc_failed persists through free; committed persists.  Do NOT assert
+        # sc_failed persists through free; issued persists.  Do NOT assert
         # completed on a freed slot (the pop resets it to False).
         entry = dut.sq_store.state_sq[sq_idx]
         assert (
@@ -4026,8 +4036,8 @@ class TestEndToEndIntegration:
             entry["valid"] is False
         ), "failed SC should be retired (valid=False) by the batch-pop"
         assert (
-            entry["committed"] is True
-        ), "SC should be committed after fast-fail"
+            entry["issued"] is True
+        ), "SC should be issued after fast-fail"
 
     # ------------------------------------------------------------------
     # Test 8: Store backpressure retry
@@ -4058,8 +4068,8 @@ class TestEndToEndIntegration:
             len(store_fired) == 0
         ), "Store should NOT fire when D-Cache not ready (backpressure)"
         assert (
-            dut.sq_store.state_sq[sq_idx]["committed"] is False
-        ), "Store should NOT be committed while blocked by backpressure"
+            dut.sq_store.state_sq[sq_idx]["issued"] is False
+        ), "Store should NOT be issued while blocked by backpressure"
         # Release backpressure: rdy()=True
         dut.dcache_store_pa_req.rdy = lambda: True
         dut.sim_tick()  # up_once_writeback_stores: rdy()=True -> fires
@@ -4068,8 +4078,8 @@ class TestEndToEndIntegration:
             f"(store_fired={store_fired})"
         )
         assert (
-            dut.sq_store.state_sq[sq_idx]["committed"] is True
-        ), "Store should be committed after D-Cache request fires"
+            dut.sq_store.state_sq[sq_idx]["issued"] is True
+        ), "Store should be issued after D-Cache request fires"
         # D-Cache ack -> store_complete -> completed
         dut.dcache_store_resp(
             StoreDCacheResp(idx=sq_idx, is_frag1=False, fault=0)
@@ -4138,7 +4148,7 @@ class TestEndToEndIntegration:
         # The placeholder commits (fence ROB head) — the disable event.
         dut.commit_stores(tid=0, youngest_seqnum=FENCE_SEQ)
         dut.sim_tick()  # commit_stores applied: canWB=True
-        dut.sim_tick()  # skip-writeback: committed + disable (+1 fence-pop)
+        dut.sim_tick()  # skip-writeback: issued + disable (+1 fence-pop)
         dut.sim_tick()  # fence-pop frees the placeholder; hold released
         assert dut.sq_store.state_sq[ph_idx]["valid"] is False
         assert not load_sq_hold(dut, lq_idx), (
@@ -4363,7 +4373,7 @@ class TestEndToEndIntegration:
         dut.sim_tick()
         dut.sim_tick()  # fsm='executed'
         dut.nonSpecInstReady(rob_idx=SC_SEQ)
-        dut.sim_tick()  # release → canWB=True + fsm='executed' (storesToWB buffered)
+        dut.sim_tick()  # release → sc_released=True + fsm='executed' (storesToWB buffered)
         dut.sim_tick()  # writeback: reservation valid → D-Cache write
         dut.sim_tick()  # (settle)
         assert (
@@ -4403,14 +4413,15 @@ class TestEndToEndIntegration:
             + f"fsm={dut.sq_store.state_sq[sq_idx]['fsm']}"
         )
         # nonSpecInstReady clears non_spec → store advances.  rv64ua D2-SC:
-        # the parent also sets canWB + storesToWB at nonSpecInstReady (canWB
-        # at execute), so the SC writes back immediately (fsm='committed').
+        # the parent also sets sc_released + storesToWB at nonSpecInstReady
+        # (release at the ROB head), so the SC writes back immediately
+        # (fsm='issued').
         dut.nonSpecInstReady(rob_idx=1)
-        dut.sim_tick()  # up_process: CAM search clears non_spec + canWB
-        dut.sim_tick()  # writeback engine fires (canWB) → 'committed'
+        dut.sim_tick()  # up_process: CAM search clears non_spec + sets sc_released
+        dut.sim_tick()  # writeback engine fires (sc_released) → 'issued'
         assert dut.sq_store.state_sq[sq_idx]["fsm"] in (
             "executed",
-            "committed",
+            "issued",
         ), (
             f"Store should advance after nonSpecInstReady, got "
             + f"fsm={dut.sq_store.state_sq[sq_idx]['fsm']}"
@@ -4584,9 +4595,10 @@ class TestEndToEndIntegration:
         With ResponseBufferDepth=2, two dcache_resp calls in the
         same cycle are buffered; dcache_resp_stall fires when full."""
         # Build with ResponseBufferDepth=2
-        dut = make_lsq_parent()
-        # Patch LQCoreCL for deeper FIFO (param forwarded in production)
-        dut.lq_core._cfg_ResponseBufferDepth = 2
+        # Batch3-fix: real construction channel (the legacy
+        # `_cfg_ResponseBufferDepth` attribute patch never took effect —
+        # the model reads cfg_ResponseBufferDepth).
+        dut = make_lsq_parent(cfg_ResponseBufferDepth=2)
         dut.lsq_execute_resp.method = lambda *a: None
         dut.dcache_load_pa_req.method = lambda *a: None
 
@@ -4621,12 +4633,45 @@ class TestEndToEndIntegration:
         ), "Second dcache_resp should complete second load from FIFO"
 
     # ------------------------------------------------------------------
+    # Test 19b: Batch 6 -- batch resp drain (spec §7 "drained in
+    # @update_once"): two staged responses complete in ONE tick. The
+    # legacy 1/cycle drain left lq1 unfinished after the first tick.
+    # ------------------------------------------------------------------
+    def test_e2e_dcache_resp_batch_drain(self):
+        """Batch 6: both staged responses drain in the same pass."""
+        dut = make_lsq_parent(cfg_ResponseBufferDepth=2)
+        dut.lsq_execute_resp.method = lambda *a: None
+        dut.dcache_load_pa_req.method = lambda *a: None
+        lq0 = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
+        lq1 = dut.insert_load(seqnum=2, tid=0, pc=0, mem_size=4)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.execute_load(lq0, vaddr=0x1000, tid=0)
+        dut.execute_load(lq1, vaddr=0x2000, tid=0)
+        dut.sim_tick()
+        dut.translate_result(lq0, 0x1000, 0, False, 0)
+        dut.sim_tick()
+        dut.translate_result(lq1, 0x2000, 0, False, 0)
+        dut.sim_tick()
+        dut.dcache_load_resp(
+            LoadDCacheResp(idx=lq0, is_frag1=False, data=0xCAFE, fault=0)
+        )
+        dut.dcache_load_resp(
+            LoadDCacheResp(idx=lq1, is_frag1=False, data=0xBEEF, fault=0)
+        )
+        dut.sim_tick()
+        assert (
+            dut.lq_core.state_lq[lq0]["completed"] is True
+            and dut.lq_core.state_lq[lq1]["completed"] is True
+        ), "Batch drain: both responses should complete in one tick"
+
+    # ------------------------------------------------------------------
     # Test 20: DTLB port arbitration (R3-5)
     # ------------------------------------------------------------------
     def test_e2e_dtlb_port_arbitration(self):
         """GAP-R3-5: DTLBProbeCL supports cfg_DTLBPorts parameter
         and overflow queue for multi-port buffering.
-        Default DTLBPorts=1: single-entry buffer (current behavior).
+        Default DTLBPorts=5: multi-entry admission ring (service still 1/cycle).
         For DTLBPorts>1: queue absorbs concurrent translate_reqs,
         drained sequentially by up_process."""
         dut = make_lsq_parent()
@@ -4635,8 +4680,8 @@ class TestEndToEndIntegration:
             dut.dtlb_probe, "cfg_DTLBPorts"
         ), "DTLBProbeCL should expose cfg_DTLBPorts parameter"
         assert (
-            dut.dtlb_probe.cfg_DTLBPorts == 1
-        ), f"Default DTLBPorts should be 1, got {dut.dtlb_probe.cfg_DTLBPorts}"
+            dut.dtlb_probe.cfg_DTLBPorts == 5
+        ), f"Default DTLBPorts should be 5, got {dut.dtlb_probe.cfg_DTLBPorts}"
         # Verify pending_translate_reqs queue exists
         assert hasattr(
             dut.dtlb_probe, "pending_translate_reqs"
@@ -5219,7 +5264,7 @@ class TestEndToEndIntegration:
         # and the fence-pop frees the slot.
         dut.commit_stores(tid=0, youngest_seqnum=FENCE_SEQ)
         dut.sim_tick()  # commit_stores applied: canWB=True
-        dut.sim_tick()  # skip-writeback: committed + disable (+1 fence-pop)
+        dut.sim_tick()  # skip-writeback: issued + disable (+1 fence-pop)
         dut.sim_tick()  # fence-pop frees the placeholder
         assert dut.sq_store.state_sq[ph_idx]["valid"] is False, (
             "placeholder pops like any SQ entry after its commit"
@@ -5775,7 +5820,7 @@ class TestEndToEndIntegration:
         unified execute_store CalleeIfcCL is REMOVED. All stores use
         execute_store_addr (STA) + execute_store_data (STD).
 
-        SQ entry FSM: idle → translated → waiting_data → executed → committed
+        SQ entry FSM: idle → translated → waiting_data → executed → issued
         (waiting_addr is transient — DTLB provides the wait).
         """
 

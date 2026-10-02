@@ -267,8 +267,6 @@ class O3ControlCL(Component):
         s.commit_loads = s.commit.commit_loads
         s.nonSpecInstReady = s.commit.nonSpecInstReady
         s.violation_ack = s.commit.violation_ack
-        # D9: Commit → IEW/CSRFile architectural fflags write at retirement.
-        s.cmt_csr_write = s.commit.cmt_csr_write
 
         # backward_ctrl_out: driven by up_backward_bus (Frontend consumer)
         s.backward_ctrl_out = CallerIfcCL(Type=None)
@@ -328,6 +326,7 @@ class O3ControlCL(Component):
                 bus.bc_rename_squash_instr_rob_idx = [-1] * nt
                 bus.bc_rename_squash_boundary_prev = [False] * nt
                 bus.bc_rename_squash_pos = [-1] * nt
+                bus.bc_rename_squash_tail_pos = [-1] * nt
                 bus.bc_rob_alloc_ptr = [0] * nt
                 bus.bc_rob_gen = [0] * nt
                 bus.bc_rename_rob_squashing = [False] * nt
@@ -442,6 +441,11 @@ class O3ControlCL(Component):
                 )
                 bus.bc_rename_squash_pos[tid] = (
                     s.commit._next_bc_rename_squash_pos[tid]
+                )
+                # P2 (D3): the ROB tail position at squash time rides the
+                # same bus (consumed by IEW's ic_squash fan-out).
+                bus.bc_rename_squash_tail_pos[tid] = (
+                    s.commit._next_bc_rename_squash_tail_pos[tid]
                 )
                 bus.bc_rob_alloc_ptr[tid] = s.commit._next_bc_rob_alloc_ptr[
                     tid

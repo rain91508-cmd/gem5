@@ -303,29 +303,47 @@ def main(argv=None):
                     )
                 break
 
-            head_info = None
+            # Pre-tick snapshot of EVERY live ROB entry, keyed by seqnum.
+            # Batch commit (N-wide) retires up to commitWidth entries in one
+            # tick; emitting only the pre-tick head would drop the rest of
+            # the batch from the trace.  All entries that retire this tick
+            # have seqnum in (prev_cmt_sn, post-tick tail seqnum].
+            snap = None
             if args.commit_trace and rob._state_count[0] > 0:
-                hp = rob._state_head_ptr[0] % rob._cfg_rob_size
-                entry = rob._state_rob_entries[hp]
-                dests = []
-                for d in range(entry.num_dests):
-                    fr = entry.flat_dest_reg[d]
-                    pr = entry.phys_dest_reg[d]
-                    try:
-                        pval = prf.state_int[pr.flat_index] & 0xFFFFFFFFFFFFFFFF
-                    except IndexError:
-                        pval = 0
-                    dests.append((fr.reg_class, fr.index, pr.flat_index, pval))
-                head_info = (entry.pc, entry.seqnum, dests)
+                snap = {}
+                hp = rob._state_head_ptr[0]
+                cnt = rob._state_count[0]
+                for i in range(cnt):
+                    entry = rob._state_rob_entries[
+                        (hp + i) % rob._cfg_rob_size
+                    ]
+                    dests = []
+                    for d in range(entry.num_dests):
+                        fr = entry.flat_dest_reg[d]
+                        pr = entry.phys_dest_reg[d]
+                        try:
+                            pval = (
+                                prf.state_int[pr.flat_index]
+                                & 0xFFFFFFFFFFFFFFFF
+                            )
+                        except IndexError:
+                            pval = 0
+                        dests.append(
+                            (fr.reg_class, fr.index, pr.flat_index, pval)
+                        )
+                    snap[entry.seqnum] = (entry.pc, entry.seqnum, dests)
 
             dut.sim_tick()
 
             if args.commit_trace:
                 cmt_sn = commit._state_last_committed_seqnum[0]
-                if cmt_sn != prev_cmt_sn and head_info is not None:
-                    pc, seq, dests = head_info
-                    for line in _format_commit_line(pc, seq, dests):
-                        commit_fh.write(line + "\n")
+                if cmt_sn != prev_cmt_sn and snap is not None:
+                    for sn in sorted(
+                        s2 for s2 in snap if prev_cmt_sn < s2 <= cmt_sn
+                    ):
+                        pc, seq, dests = snap[sn]
+                        for line in _format_commit_line(pc, seq, dests):
+                            commit_fh.write(line + "\n")
                 prev_cmt_sn = cmt_sn
 
     def _run_with_line_trace(commit_fh):

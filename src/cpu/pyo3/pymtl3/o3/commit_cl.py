@@ -62,7 +62,6 @@ from .interfaces.rename_commit_fip_ifc import (
     RenameCommitFIPWriteResp,
 )
 from .interfaces.types import (
-    REG_CLASS_FFLAGS,
     FaultInfo,
     PhysRegId,
     RegId,
@@ -123,6 +122,7 @@ class CommitCL(Component):
         cfg_squash_width=P.SquashWidth,
         cfg_rmap_squash_width=P.SquashWidth,
         cfg_rob_size=P.ROBSize,
+        cfg_num_sres=4,
         cfg_initial_pc=0,
     ):
 
@@ -138,6 +138,11 @@ class CommitCL(Component):
         s._cfg_commit_policy = COMMIT_POLICY_ROUND_ROBIN
         s._cfg_trap_latency = cfg_trap_latency
         s._cfg_max_width = cfg_max_width
+        # P1 (plan-set 2026-09-29): the SRE count mirrors ROBCL's default so
+        # the stale-resolve classification can bound its rob_sre_query scan
+        # with a compile-time constant (R_FV02).  o3_control wires both from
+        # the same default; a custom count must be passed to BOTH.
+        s._cfg_num_sres = cfg_num_sres
         s._cfg_max_dest_regs = cfg_max_dest_regs
         s._cfg_squash_width = cfg_squash_width
         # ADR 0005 §0.3 / Spec §1.5: N_fip tracks the RenameMap-side walk
@@ -262,6 +267,12 @@ class CommitCL(Component):
         s._probe_b_sn_rej = 0
         s._probe_b_sre_rej = 0
         s._probe_b_disagree = 0
+        # P1 (plan-set 2026-09-29): resolve_stale_drop census counter —
+        # incremented unconditionally at the Commit drop arm (reported, NOT
+        # gated).  _next_ prefix: written by up_commit (@update_once) and
+        # reset in up_commit_ff, like the _next_diag_* mirrors; it is never
+        # committed to state (census read-out only).
+        s._next_resolve_stale_drop = 0
         s._next_diag_cycle = 0
         s._next_diag_last_cmt = -1
         s._next_diag_stall = 0
@@ -367,6 +378,11 @@ class CommitCL(Component):
         # P7: computed squash-boundary POSITION (fan-out key) + the window
         # state it is derived from (refreshed from rob_resp every cycle).
         s._next_bc_rename_squash_pos = [-1] * s._cfg_max_threads
+        # P2 (plan-set 2026-09-29, ruling D3): the ROB's tail position at
+        # squash time (alloc_count - 1, the walk's own upper bound) — fanned
+        # out on the bc bus at every squash origin so IEW/FUPool/WB mark the
+        # full pre-squash in-flight population regardless of IQ residency.
+        s._next_bc_rename_squash_tail_pos = [-1] * s._cfg_max_threads
         s._next_bc_rob_alloc_count = [0] * s._cfg_max_threads
         s._next_bc_rob_max_entries = [0] * s._cfg_max_threads
         s._next_bc_last_retired = [-1] * s._cfg_max_threads
@@ -564,7 +580,7 @@ class CommitCL(Component):
         # o3_control/o3_core through IEW to CSRFileCL's single-slot
         # CalleeIfcCL; the CSRFile @update_ff commits it. CalleeIfcCL call
         # from Commit's @update_once up_commit — no same-cycle RAW, no
-        # cross-cycle U<U (same SAME-CYCLE rule as cpu_trap/cmt_csr_write).
+        # cross-cycle U<U (same SAME-CYCLE rule as cpu_trap/trap_write).
         s.trap_write = CallerIfcCL(Type=None)
 
         # ADR 0008: 5 LSQ pass-through CallerIfcCL outputs.
@@ -590,13 +606,6 @@ class CommitCL(Component):
         # violation_ack(tid): fire after processing an IEW squash that was
         # triggered by a memory-ordering violation (ic_mispredict_inst empty).
         s.violation_ack = CallerIfcCL(Type=None)
-        # D9: cmt_csr_write(tid, csr_num, value) — Commit writes the
-        # architectural CSRFile at retirement. Used for the fflags dest:
-        # a committing instruction's renamed fflags value (carried in
-        # robhi_dest_fflags_val) becomes the committed fcsr composite.
-        # Wired to CSRFile.write via O3CoreCL/iew_cl.
-        s.cmt_csr_write = CallerIfcCL(Type=None)
-
         # ==================================================================
         # Layer 4: @update_once — per-cycle pipeline (Spec Section 3.1)
         # ==================================================================
@@ -636,6 +645,7 @@ class CommitCL(Component):
             # --------------------------------------------------------------
             # 1. Copy state → next, clear per-cycle flags (Spec 3.1)
             # --------------------------------------------------------------
+
 
             for tid in range(s._cfg_max_threads):
                 s._next_commit_status[tid] = s._state_commit_status[tid]
@@ -756,6 +766,7 @@ class CommitCL(Component):
                 s._next_bc_rename_squash_instr_rob_idx[tid] = -1
                 s._next_bc_rename_squash_boundary_prev[tid] = False
                 s._next_bc_rename_squash_pos[tid] = -1
+                s._next_bc_rename_squash_tail_pos[tid] = -1
                 s._next_bc_rob_alloc_ptr[tid] = 0
                 s._next_bc_rob_gen[tid] = 0
                 s._next_bc_rob_alloc_count[tid] = 0
@@ -873,6 +884,17 @@ class CommitCL(Component):
                 head_resp.last_retired_alloc_no_per_thread
             )
 
+            # Multi-normal-commit (plan-set 2026-09-26, Revision 3 HD-4):
+            # capture the N-wide head batch (up to commitWidth contiguous
+            # entries for the selected thread).  head_resp is guaranteed
+            # non-None here (the P7 refresh above re-polled rob_read_head
+            # when only the buffered rob_resp path ran), and the batch is
+            # consistent with rob_resp.rob_head_inst — both are
+            # combinational reads of committed ROB state within this
+            # @update_once phase.
+            head_batch_insts = head_resp.head_batch_insts
+            head_batch_valid = head_resp.head_batch_valid
+
             # rob_youngest_seqnum is owned by the ROB (ADR 0001); Commit
             # consumes it directly from the ROB response — no local copy.
 
@@ -902,6 +924,12 @@ class CommitCL(Component):
             commit_new_status = [-1] * s._cfg_max_threads
             commit_squash_triggered = [False] * s._cfg_max_threads
             commit_squash_seqnum = [None] * s._cfg_max_threads
+            # Multi-normal-commit: when an IEW squash fires THIS cycle for a
+            # thread, its batch may only retire entries at or older than the
+            # squash boundary (last-kept seqnum) — retiring younger entries
+            # would commit instructions the squash walk then Phase-3
+            # reclaims (FIP free of a committed dest = double-alloc).
+            iew_batch_stop_seqnum = [None] * s._cfg_max_threads
             # P7: per-origin boundary (instruction slot + prev flag) for the
             # ROB squash request — the position-domain boundary key.
             commit_squash_rob_idx = [None] * s._cfg_max_threads
@@ -993,6 +1021,12 @@ class CommitCL(Component):
                     s._next_bc_rename_squash_pos[tid] = _p7_boundary_pos(
                         tid, _c_bidx, _c_prev
                     )
+                    # P2 (D3): the ROB's tail position at squash time — the
+                    # walk kills (boundary_pos, tail_pos]; fan it out so
+                    # FUPool/WB mark the full pre-squash in-flight population.
+                    s._next_bc_rename_squash_tail_pos[tid] = (
+                        s._next_bc_rob_alloc_count[tid] - 1
+                    )
                     commit_new_status[tid] = CommitStatus.ROBSquashing
                     # M-C fix (plan-set 2026-09-07 §Problem M-C): NO FIP ring
                     # clear on superseding squash (replaces the old Spec
@@ -1078,6 +1112,11 @@ class CommitCL(Component):
                     s._next_bc_rename_squash_pos[tid] = _p7_boundary_pos(
                         tid, s._state_squash_after_rob_idx[tid], False
                     )
+                    # P2 (D3): ROB tail position at squash time (see trap
+                    # origin).
+                    s._next_bc_rename_squash_tail_pos[tid] = (
+                        s._next_bc_rob_alloc_count[tid] - 1
+                    )
                     commit_new_status[tid] = CommitStatus.ROBSquashing
                     # M-C fix (plan-set 2026-09-07 §Problem M-C): FIP ring
                     # carried across superseding squashes — no clear (see the
@@ -1155,38 +1194,94 @@ class CommitCL(Component):
                         # A stale or window-outside slot means the identity that
                         # reached us is not the instruction in that slot: raise
                         # rather than silently train the wrong branch.
+                        # P1 (plan-set 2026-09-29, ruling D2): on a peek miss,
+                        # CLASSIFY instead of raising unconditionally.  A
+                        # resolve whose branch position (P7 allocation-position
+                        # domain, the same plain monotone int the SRE
+                        # boundary_pos logic compares) is STRICTLY YOUNGER than
+                        # the thread's active/most-recent squash boundary
+                        # position is a legitimate wrong-path resolve: the walk
+                        # for an older boundary already killed its slot (the
+                        # walk marks is_squashed over (boundary_pos, tail]),
+                        # its BB row was truncated, so training it would
+                        # violate ADR-0048 I1 — count it and DROP (never
+                        # train, never raise).  The boundary operand is
+                        # Commit's EXISTING squash/walk state: the minimum
+                        # boundary_pos over the thread's SQUASHING SREs via
+                        # rob_sre_query (superseding squashes lower SRE
+                        # boundaries monotonically, ADR 0034 §3.2, so the min
+                        # IS the most recent walk's boundary; SREs stay
+                        # SQUASHING until drain, which covers a walk that has
+                        # already finished but not yet drained — the exact
+                        # 1–3-tick window this bug lives in).  Keep the raise
+                        # when no SQUASHING SRE covers the position (Running
+                        # with no active/recent walk): true identity bug —
+                        # ADR-0048 §6 law preserved.
+                        _stale_drop = False
                         if not _pk.found:
-                            raise AssertionError(
-                                "CommitCL ADR-0048 §5: a resolve named a ROB "
-                                f"slot that is not live (tid={_rtid} "
-                                f"rob_idx={_br.bc_resolve_rob_idx}). WriteBack "
-                                "filters wrong-path completions before an event "
-                                "exists, so this is a bug, not a race."
+                            _res_pos = _p7_boundary_pos(
+                                _rtid, _br.bc_resolve_rob_idx, False
                             )
-                        _inst = _pk.inst
-                        _br.bc_resolve_pc = _inst.robhi_pc
-                        # ONE producer converts to the frontend's 0/1 enum
-                        # (BPredUnit v2 §1.2): the ROB and the backend both
-                        # carry a raw byte count.
-                        _br.bc_resolve_inst_size = (
-                            0 if int(_inst.robhi_inst_size) == 2 else 1
-                        )
-                        _br.bc_resolve_branch_type = int(
-                            _inst.robhi_branch_type
-                        )
-                        _br.bc_resolve_is_uncond = bool(
-                            _inst.robhi_is_uncond
-                        )
-                        # `is_call` is in no record on this path; it is derived
-                        # from the branch type rather than added as a field.
-                        from .interfaces.types import BranchType as _BT
+                            _st_sh = s.rob_sre_query()
+                            _st_row = (
+                                _st_sh[_rtid] if _st_sh is not None else None
+                            )
+                            _st_bnd = None
+                            if _st_row is not None:
+                                for _st_sid in range(s._cfg_num_sres):
+                                    if _st_sid >= len(_st_row["sres"]):
+                                        continue
+                                    _st_r = _st_row["sres"][_st_sid]
+                                    if (
+                                        _st_r is not None
+                                        and _st_r["state"] == 2
+                                    ):
+                                        if (
+                                            _st_bnd is None
+                                            or _st_r["boundary_pos"] < _st_bnd
+                                        ):
+                                            _st_bnd = _st_r["boundary_pos"]
+                            if _st_bnd is not None and _res_pos > _st_bnd:
+                                _stale_drop = True
+                                # resolve_stale_drop: diagnostic census counter
+                                # (plan-set §2 P1) — reported, NOT gated.
+                                s._next_resolve_stale_drop += 1
+                            else:
+                                raise AssertionError(
+                                    "CommitCL ADR-0048 §5: a resolve named a ROB "
+                                    f"slot that is not live (tid={_rtid} "
+                                    f"rob_idx={_br.bc_resolve_rob_idx}). WriteBack "
+                                    "filters wrong-path completions before an event "
+                                    "exists, so this is a bug, not a race."
+                                )
+                        if not _stale_drop:
+                            _inst = _pk.inst
+                            # ONE producer converts to the frontend's 0/1 enum
+                            # (BPredUnit v2 §1.2): the ROB and the backend both
+                            # carry a raw byte count.
+                            _br.bc_resolve_pc = _inst.robhi_pc
+                            _br.bc_resolve_inst_size = (
+                                0 if int(_inst.robhi_inst_size) == 2 else 1
+                            )
+                            _br.bc_resolve_branch_type = int(
+                                _inst.robhi_branch_type
+                            )
+                            _br.bc_resolve_is_uncond = bool(
+                                _inst.robhi_is_uncond
+                            )
+                            # `is_call` is in no record on this path; it is derived
+                            # from the branch type rather than added as a field.
+                            from .interfaces.types import BranchType as _BT
 
-                        _br.bc_resolve_is_call = _br.bc_resolve_branch_type in (
-                            int(_BT.CallDirect),
-                            int(_BT.CallIndirect),
-                        )
-                        _br.bc_resolve_bb_idx = _inst.robhi_bb_idx
-                        s._next_bc_resolve[_rtid] = _br
+                            _br.bc_resolve_is_call = (
+                                _br.bc_resolve_branch_type
+                                in (
+                                    int(_BT.CallDirect),
+                                    int(_BT.CallIndirect),
+                                )
+                            )
+                            _br.bc_resolve_bb_idx = _inst.robhi_bb_idx
+                            s._next_bc_resolve[_rtid] = _br
                 if os.environ.get("BGE_DEBUG"):
                     for tid in range(s._cfg_max_threads):
                         if iew.ic_squash[tid]:
@@ -1310,6 +1405,10 @@ class CommitCL(Component):
                             if iew.ic_include_squash_inst[tid]:
                                 squashed_inst -= 1
                             commit_squash_seqnum[tid] = squashed_inst
+                            # Multi-normal-commit: the batch truncation
+                            # boundary = last-kept seqnum (see the
+                            # iew_batch_stop_seqnum declaration above).
+                            iew_batch_stop_seqnum[tid] = squashed_inst
                             # P7: boundary = the squashing instruction's
                             # slot; include=True squashes it too (pos −1).
                             commit_squash_rob_idx[tid] = (
@@ -1330,6 +1429,12 @@ class CommitCL(Component):
                                     iew.ic_squash_rob_idx[tid],
                                     bool(iew.ic_include_squash_inst[tid]),
                                 )
+                            )
+                            # P2 (D3): ROB tail position at squash time (see
+                            # trap origin).  The branch-mispredict overwrite
+                            # below moves only the boundary, not the tail.
+                            s._next_bc_rename_squash_tail_pos[tid] = (
+                                s._next_bc_rob_alloc_count[tid] - 1
                             )
                             commit_squash_triggered[tid] = True
                             commit_new_status[tid] = CommitStatus.ROBSquashing
@@ -1598,6 +1703,13 @@ class CommitCL(Component):
             # Fixed-size array + count (avoids .append() — R24)
             commit_free_list = [None] * s._cfg_n_free
             commit_free_count = 0
+
+            # Bulk commit->RenameMap request (user ruling 2026-09-28):
+            # reset the per-cycle request object; ONE call is issued
+            # at batch end below.
+            rmap_req = s._pre_rmap_req
+            rmap_req.cmt_map_set_req_valid = False
+            rmap_req.cmt_map_count = 0
 
             squash_rob_req = False
             squash_rob_tid = 0
@@ -2326,7 +2438,20 @@ class CommitCL(Component):
                                         s._cfg_trap_latency
                                     )
                         else:
-                            # Normal commit (Spec Section 3.4)
+                            # Normal commit (Spec Section 3.4) — N-wide
+                            # batch (plan-set 2026-09-26, Revision 3
+                            # HD-1..HD-8).  The batch walks up to
+                            # commitWidth contiguous head entries from the
+                            # ROB head export.  Stop conditions (plan §4
+                            # as amended by Revision 3): first squashed
+                            # entry within the range (HD-3); faulted
+                            # entry — stop BEFORE it, leaving it for the
+                            # next-cycle single trap path (HD-2); MCE
+                            # head (status==3, head-time action);
+                            # not-yet-completed entry (non-spec release
+                            # candidate); not can_commit; fetch-BB
+                            # boundary (HD-4).  SerializeAfter retires as
+                            # the batch TAIL (§4).
                             if os.environ.get("PYO3_ILLEGAL_DBG") and (
                                 0x800000E0 <= head.robhi_pc <= 0x80000100
                             ):
@@ -2338,336 +2463,418 @@ class CommitCL(Component):
                                     f"rc={rob_req.rob_retire_count}",
                                     flush=True,
                                 )
-                            # Fix 11: After removing rob_clear_can_commit
-                            # from the non-spec branch, can_commit is only
-                            # set by WriteBack (never cleared). So the else
-                            # branch (executed, no fault, status=1) always
-                            # has head_ready=True — no guard needed.
-                            if os.environ.get("BGE_DEBUG"):
-                                print(
-                                    f"[CMT_COMMIT] seq={head.robhi_seqnum} "
-                                    f"pc=0x{head.robhi_pc:x} is_store={head.robhi_is_store} "
-                                    f"tid={selected_tid}",
-                                    flush=True,
-                                )
-                            # M6 Option B (ADR 0005): write-with-acknowledgment.
-                            # For each dest where allocated_new[d] is True,
-                            # send cmt_map_set_req with arch_reg + new_phys_reg;
-                            # RenameMap returns the OLD phys reg (previously at
-                            # arch_reg in arch_map) via cmt_map_old_phys_reg[d].
-                            # Push the OLD phys reg to FreeList for reclamation.
-                            # When allocated_new[d] is False: no set_req and no
-                            # free — pinned-register reuse (old phys reg is
-                            # still the current one).
-                            for d in range(s._cfg_max_dest_regs):
-                                if d >= head.robhi_num_dests:
+                            _batch_bb = None
+                            _batch_has_store = False
+                            _batch_count = 0
+                            # Last RETIRED entry (the loop reassigns `head`
+                            # per candidate; on a stop-condition break `head`
+                            # names the UNRETired entry — the aggregate must
+                            # take the batch tail instead).
+                            _batch_tail = None
+                            _batch_stop = iew_batch_stop_seqnum[selected_tid]
+                            # Contract fallback: the scalar head export is
+                            # authoritative for the batch's FIRST entry.  A
+                            # ROB (or block-test harness) that fills only
+                            # `rob_head_inst` without the N-wide arrays still
+                            # commits exactly one instruction per cycle.
+                            # Local copies — never mutate the shared
+                            # pre-allocated response object.
+                            _batch_insts = list(head_batch_insts)
+                            _batch_valid = list(head_batch_valid)
+                            if not _batch_valid[0] and rob_resp.rob_head_valid_per_thread[
+                                selected_tid
+                            ]:
+                                _batch_insts[0] = rob_resp.rob_head_inst
+                                _batch_valid[0] = True
+                            for _bk in range(s._cfg_commit_width):
+                                if not _batch_valid[_bk]:
                                     break
-                                if not head.robhi_allocated_new[d]:
-                                    continue
-                                rmap_req = s._pre_rmap_req
-                                rmap_req.cmt_map_set_req_valid = True
-                                rmap_req.cmt_map_arch_reg = (
-                                    head.robhi_flat_dest_reg[d]
-                                )
-                                rmap_req.cmt_map_phys_reg = (
-                                    head.robhi_phys_dest_reg[d]
-                                )
-                                rmap_req.cmt_map_is_commit = True
+                                head = _batch_insts[_bk]
+                                # --- batch stop conditions --------------
                                 if (
-                                    s.cmt_rmap_req.rdy.method is not None
-                                    and s.cmt_rmap_req.rdy()
+                                    _batch_stop is not None
+                                    and head.robhi_seqnum > _batch_stop
                                 ):
-                                    rmap_resp = s.cmt_rmap_req(rmap_req)
-                                    # M6 Option B: cmt_map_old_phys_reg[0]
-                                    # holds the OLD phys reg that was at
-                                    # arch_reg in arch_map. The RenameMap
-                                    # commit_set_req is SINGLE-SLOT — it
-                                    # processes one setEntry per call and
-                                    # always returns the old phys at index 0
-                                    # (NOT index d). D9 (2026-08-10): with the
-                                    # injected fflags dest, instructions can
-                                    # have 2 dests, so reading index [d] here
-                                    # would read a stale/default PhysRegId for
-                                    # d=1 and silently LOSE the fflags old
-                                    # phys — draining the fflags free-list.
-                                    old_phys = rmap_resp.cmt_map_old_phys_reg[
-                                        0
-                                    ]
-                                    new_reg = head.robhi_phys_dest_reg[d]
-                                    if (
-                                        old_phys.flat_index
-                                        != new_reg.flat_index
-                                    ):
-                                        if (
-                                            old_phys.flat_index == 180
-                                            and os.environ.get("SB_TRACE_P180")
-                                        ):
-                                            print(
-                                                f"[CMT_FREE] P180 commit-freed old_phys={old_phys.flat_index} new_reg={new_reg.flat_index} seqnum={head.robhi_seqnum}",
-                                                flush=True,
-                                            )
-                                        if (
-                                            old_phys.flat_index == 175
-                                            and os.environ.get("DF_TRACE_P175")
-                                        ):
-                                            print(
-                                                f"[CMT_FREE] P175 commit-freed old_phys={old_phys.flat_index} new_reg={new_reg.flat_index} seqnum={head.robhi_seqnum}",
-                                                flush=True,
-                                            )
-                                        if os.environ.get(
-                                            "BGE_DEBUG"
-                                        ) and old_phys.flat_index in (
-                                            208,
-                                            209,
-                                            206,
-                                            63,
-                                            80,
-                                        ):
-                                            _ar = head.robhi_flat_dest_reg[d]
-                                            print(
-                                                f"[CMT_FREE] P{old_phys.flat_index} commit-freed new_reg=P{new_reg.flat_index} seqnum={head.robhi_seqnum} arch_reg=rc{_ar.reg_class}i{_ar.index}",
-                                                flush=True,
-                                            )
-                                        commit_free_list[commit_free_count] = (
-                                            old_phys
-                                        )
-                                        commit_free_count += 1
-                                        if (
-                                            os.environ.get("BGE_DEBUG")
-                                            and old_phys.reg_class == 7
-                                        ):
-                                            print(
-                                                f"[CMT_FREE_FF] sn={head.robhi_seqnum} "
-                                                f"pc=0x{head.robhi_pc:x} d={d} "
-                                                f"old=P{old_phys.flat_index} "
-                                                f"new=P{new_reg.flat_index}",
-                                                flush=True,
-                                            )
-
-                            # ROB retire
-                            # rob_retire_ack semantics (Spec Section 3.2):
-                            # Setting rob_retire_req=True with
-                            # rob_retire_count=1 instructs the ROB to drop
-                            # the head entry at the end of this cycle.  The
-                            # ROB does NOT return a per-retire acknowledgment
-                            # pulse; instead, Commit infers completion from
-                            # the next cycle's rob_head_inst pointing at the
-                            # successor instruction (seqnum advances) and
-                            # from the ROB free-entry count incrementing in
-                            # rob_resp.rob_free_entries.  Multiple retires in
-                            # one cycle are not modeled here (commitWidth=1
-                            # in the CL model); the wider-path production
-                            # Commit would set rob_retire_count = N and rely
-                            # on the same successor-observation invariant.
-                            rob_req.rob_retire_req = True
-                            rob_req.rob_retire_thread = selected_tid
-                            rob_req.rob_retire_count = 1
-
-                            # Perf counters: architecturally-executed
-                            # loads/LR/stores/SC.  Classification (mirrors the
-                            # decode _extract_mem_flags mapping):
-                            #   LR   -> robhi_is_lr (opcode 0x2f funct5=2)
-                            #   SC   -> robhi_is_store_conditional (funct5=3)
-                            #   AMO  -> robhi_is_atomic (load+store RMW)
-                            #   load -> robhi_is_load and not LR and not AMO
-                            #   store-> robhi_is_store and not SC and not AMO
-                            if head.robhi_is_lr:
-                                s._next_perf_lr += 1
-                            if head.robhi_is_store_conditional:
-                                s._next_perf_sc += 1
-                            if head.robhi_is_load and not (
-                                head.robhi_is_lr or head.robhi_is_atomic
-                            ):
-                                s._next_perf_loads += 1
-                            if head.robhi_is_store and not (
-                                head.robhi_is_store_conditional
-                                or head.robhi_is_atomic
-                            ):
-                                s._next_perf_stores += 1
-
-                            # Broadcast done_seqnum
-                            s._next_bc_done_seqnum[selected_tid] = (
-                                head.robhi_seqnum
-                            )
-                            s._next_last_committed_seqnum[selected_tid] = (
-                                head.robhi_seqnum
-                            )
-                            # DEBUG: track committed PC for trace
-                            s._next_bc_committed_pc[selected_tid] = (
-                                head.robhi_pc
-                            )
-                            # bpred arc: emit the committed head's bb_idx so
-                            # BAC fires the BPU training walk (Frontend §3.4).
-                            # PRECONDITION, LOAD-BEARING (plan-set 2026-09-24
-                            # §P2, grill 2026-09-25 ruling 5; BAC v2 §0.1 req 4
-                            # and the strong form of BPredUnit §3.3): EVERY
-                            # commit carries a valid `bb_idx`.  The former
-                            # I6/Fix-3 tolerance rode `None` ("no row") down the
-                            # wire as the carrier's documented convention
-                            # (bac_ctrl_ifc.py:45) and the release path skipped
-                            # it silently; that is exactly the hole the strand
-                            # widened into, because an unnamed commit cannot
-                            # arm the BPU's release latch.  It is now a
-                            # should-never-fire.  It is a row index, NOT a
-                            # seqnum, so there is still no numeric fallback.
-                            assert head.robhi_bb_idx is not None, (
-                                "Commit §3.4 precondition (should-never-fire, "
-                                "2026-09-25 ruling 5): the committing ROB head "
-                                f"carries NO bb_idx (tid={selected_tid} "
-                                f"seq={head.robhi_seqnum} "
-                                f"pc=0x{head.robhi_pc:x}). Every instruction "
-                                "must be stamped with the BB row it was "
-                                "predicted in; the BPU's commit release latch "
-                                "is armed from it."
-                            )
-                            s._next_bc_commit_bb_idx[selected_tid] = (
-                                head.robhi_bb_idx
-                            )
-                            # Store flag
-                            commit_committed_stores_flag[selected_tid] = True
-
-                            # ADR 0011: store-to-fetch coherence.  Any retired
-                            # store invalidates the per-thread fetch/merge
-                            # buffers so the next fetch re-reads memory
-                            # (self-modifying-code eventuality).  fence.i is
-                            # NOT gated here: its serialize-after already
-                            # triggers SquashAfterPending → squash → do_squash,
-                            # which invalidates the fetch buffers.  Gating on
-                            # serialize_after (which also covers csrrw-family)
-                            # caused a regression (rv64ui-p-add) — the extra
-                            # flush fired on every CSR write and interfered
-                            # with the squash refetch timing.
-                            if head.robhi_is_store:
-                                s._next_bc_icache_flush[selected_tid] = True
-
-                            # Interrupt gating
-                            s._next_can_handle_interrupts[selected_tid] = True
-
-                            # CSR/MiscReg update (Spec Section 3.4.2)
-                            # NOT needed at commit time in the CL architecture.
-                            # CSR instructions are non-speculative: they block
-                            # in the IQ until nonSpecInstReady from Commit,
-                            # then issue → ReadOperand → FUPool/direct_complete
-                            # → WriteBack → wb_csr_write. The CSR write happens
-                            # at writeback, not commit. See CONTEXT.md:
-                            # "Non-speculative CSR handling" + WB-G4.
-
-                            # PC advance (RVC: use the instruction's actual size)
-                            commit_new_pc[selected_tid] = (
-                                head.robhi_pc + head.robhi_inst_size
-                            )
-
-                            # ADR 0008: fire commit_stores + commit_loads to
-                            # LSQ after a normal commit. The LSQ pops entries
-                            # with seqnum <= youngest_seqnum. Both are safe
-                            # to call every commit (no-op if no matching
-                            # entries).
-                            if (
-                                s.commit_stores.rdy.method is not None
-                                and s.commit_stores.rdy()
-                            ):
-                                s.commit_stores(
-                                    selected_tid,
-                                    head.robhi_seqnum,
-                                    # P7: retiring head's alloc position
-                                    # (pos-domain pop key).
-                                    head.robhi_alloc_no,
-                                )
-                            if (
-                                s.commit_loads.rdy.method is not None
-                                and s.commit_loads.rdy()
-                            ):
-                                s.commit_loads(
-                                    selected_tid,
-                                    head.robhi_seqnum,
-                                    # P7: retiring head's alloc position
-                                    # (pos-domain pop key).
-                                    head.robhi_alloc_no,
-                                )
-
-                            # D9: write the renamed fflags dest to the
-                            # architectural CSRFile at retirement. The value
-                            # was captured by WB in ROBEntry.dest_fflags_val
-                            # and forwarded via robhi_dest_fflags_val. Only
-                            # instructions that renamed an fflags dest
-                            # (flag-raising FPU ops + fcsr-family CSR ops)
-                            # fire this — guarded by scanning robhi_flat_dest_reg
-                            # for a REG_CLASS_FFLAGS dest, so ordinary
-                            # instructions never write fcsr at commit.
-                            # Use CSR 0x003 (fcsr composite) — the CSRFile
-                            # write field-merges into the aliased
-                            # fcsr/fflags/frm views.
-                            _has_fflags_dest = False
-                            # R_FV02: bound by cfg max dest regs, guard on
-                            # robhi_num_dests (same idiom as lines 1185-1187).
-                            for _d in range(s._cfg_max_dest_regs):
-                                if _d >= head.robhi_num_dests:
+                                    # An IEW squash fired this cycle for this
+                                    # thread: never retire past the squash
+                                    # boundary (last-kept seqnum) — younger
+                                    # entries are squashed and must not take
+                                    # commit accounting (plan R2.1: a batch
+                                    # must never retire past a boundary
+                                    # instruction).
                                     break
-                                if _d >= P.MaxDestRegs:
+                                if head.robhi_status == 2:
+                                    # HD-3: stop BEFORE the first squashed
+                                    # entry in the range; it drains via the
+                                    # existing full-width squashed_only
+                                    # path on a later cycle.
+                                    break
+                                if head.robhi_fault.fault_valid:
+                                    # HD-2: stop BEFORE the faulted entry;
+                                    # the existing next-cycle single trap
+                                    # path takes it (anti-re-trigger
+                                    # mechanism preserved).
+                                    break
+                                if head.robhi_status == 3:
+                                    # MCE head: head-time action, next
+                                    # cycle.
                                     break
                                 if (
-                                    head.robhi_flat_dest_reg[_d].reg_class
-                                    == REG_CLASS_FFLAGS
+                                    not head.robhi_executed
+                                    and head.robhi_status == 0
                                 ):
-                                    _has_fflags_dest = True
+                                    # Non-spec release candidate: leave it
+                                    # for the head-time release path.
                                     break
-                            if (
-                                _has_fflags_dest
-                                and s.cmt_csr_write.rdy.method is not None
-                                and s.cmt_csr_write.rdy()
-                            ):
-                                import os as _os_csr
-
-                                if _os_csr.environ.get("BGE_DEBUG"):
+                                if not head.robhi_can_commit:
+                                    # Matches the ROB retire loop's own
+                                    # guard, so the ROB retires exactly
+                                    # _batch_count entries.
+                                    break
+                                # HD-4: the batch NEVER spans a fetch-BB
+                                # boundary — bb_idx must be constant across
+                                # the batch (the BB's last instruction may
+                                # be the batch tail).
+                                if _bk == 0:
+                                    _batch_bb = head.robhi_bb_idx
+                                elif (
+                                    head.robhi_bb_idx is None
+                                    or head.robhi_bb_idx != _batch_bb
+                                ):
+                                    break
+                                # Fix 11: After removing
+                                # rob_clear_can_commit from the non-spec
+                                # branch, can_commit is only set by
+                                # WriteBack (never cleared).
+                                if os.environ.get("BGE_DEBUG"):
                                     print(
-                                        f"[CMT_CSR_WRITE] sn={head.robhi_seqnum} "
-                                        f"val=0x{head.robhi_dest_fflags_val:x} "
-                                        f"ndests={head.robhi_num_dests}",
+                                        f"[CMT_COMMIT] seq={head.robhi_seqnum} "
+                                        f"pc=0x{head.robhi_pc:x} is_store={head.robhi_is_store} "
+                                        f"tid={selected_tid}",
                                         flush=True,
                                     )
-                                s.cmt_csr_write(
-                                    selected_tid,
-                                    0x003,
-                                    head.robhi_dest_fflags_val,
+                                # Bulk one-call-per-cycle protocol (user
+                                # ruling 2026-09-28; supersedes the M6
+                                # Option B per-dest call pattern): the
+                                # batch loop only FILLS the request
+                                # vectors; ONE rdy-gated call is issued
+                                # at batch end (below).  The payload
+                                # vectors are N_commit = commitWidth x
+                                # MaxDestRegs = 16 wide and the RenameMap
+                                # pending buffer is full-cleared every
+                                # cycle, so the whole batch is always
+                                # accepted — no silent drop.
+                                _rmap_n = (
+                                    s._cfg_commit_width
+                                    * s._cfg_max_dest_regs
                                 )
+                                _rmap_seq = [0] * _rmap_n
+                                _rmap_pc = [0] * _rmap_n
+                                rmap_req = s._pre_rmap_req
+                                for d in range(s._cfg_max_dest_regs):
+                                    if d >= head.robhi_num_dests:
+                                        break
+                                    if not head.robhi_allocated_new[d]:
+                                        continue
+                                    _i = rmap_req.cmt_map_count
+                                    rmap_req.cmt_map_set_req_valid = True
+                                    rmap_req.cmt_map_arch_reg[_i] = (
+                                        head.robhi_flat_dest_reg[d]
+                                    )
+                                    rmap_req.cmt_map_phys_reg[_i] = (
+                                        head.robhi_phys_dest_reg[d]
+                                    )
+                                    rmap_req.cmt_map_is_commit[_i] = True
+                                    _rmap_seq[_i] = head.robhi_seqnum
+                                    _rmap_pc[_i] = head.robhi_pc
+                                    rmap_req.cmt_map_count = _i + 1
 
-                            # SerializeAfter Phase 1 / squashAfter (Spec 3.8)
-                            # COMMIT-S3: use dedicated robhi_serialize_after
-                            # flag (not robhi_is_store proxy).
-                            if head.robhi_serialize_after:
-                                s._next_commit_status[selected_tid] = (
-                                    CommitStatus.SquashAfterPending
-                                )
-                                s._next_squash_after_seqnum[selected_tid] = (
+                                # Perf counters: architecturally-executed
+                                # loads/LR/stores/SC — accumulate PER
+                                # ENTRY (plan §5: full per-instruction
+                                # accounting).  Classification mirrors the
+                                # decode _extract_mem_flags mapping.
+                                if head.robhi_is_lr:
+                                    s._next_perf_lr += 1
+                                if head.robhi_is_store_conditional:
+                                    s._next_perf_sc += 1
+                                if head.robhi_is_load and not (
+                                    head.robhi_is_lr or head.robhi_is_atomic
+                                ):
+                                    s._next_perf_loads += 1
+                                if head.robhi_is_store and not (
+                                    head.robhi_is_store_conditional
+                                    or head.robhi_is_atomic
+                                ):
+                                    s._next_perf_stores += 1
+
+                                if head.robhi_is_store:
+                                    _batch_has_store = True
+
+                                _batch_count += 1
+                                _batch_tail = head
+                                if head.robhi_serialize_after:
+                                    # SerializeAfter retires as the batch
+                                    # TAIL (plan §4 stop rules) — the
+                                    # SquashAfterPending latch below fires
+                                    # on it.
+                                    break
+
+                            if _batch_count > 0:
+                                # ONE commit -> RenameMap call per cycle
+                                # (bulk vector payload; user ruling
+                                # 2026-09-28).  rdy-gated: consumes the
+                                # whole batch's old-phys responses and
+                                # feeds the FreeList reclamation below.
+                                if rmap_req.cmt_map_count > 0:
+                                    assert (
+                                        s.cmt_rmap_req.rdy.method is None
+                                        or s.cmt_rmap_req.rdy()
+                                    ), (
+                                        "RenameMap commit_set_req not ready "
+                                        "for the bulk batch call "
+                                        "(should-never-fire: the pending "
+                                        "buffer is N_commit wide and "
+                                        "full-cleared every cycle)"
+                                    )
+                                    rmap_resp = s.cmt_rmap_req(rmap_req)
+                                    for _i in range(rmap_req.cmt_map_count):
+                                        old_phys = (
+                                            rmap_resp.cmt_map_old_phys_reg[_i]
+                                        )
+                                        new_reg = rmap_req.cmt_map_phys_reg[
+                                            _i
+                                        ]
+                                        _d_seq = _rmap_seq[_i]
+                                        _d_pc = _rmap_pc[_i]
+                                        if (
+                                            old_phys.flat_index
+                                            != new_reg.flat_index
+                                        ):
+                                            if (
+                                                old_phys.flat_index == 180
+                                                and os.environ.get(
+                                                    "SB_TRACE_P180"
+                                                )
+                                            ):
+                                                print(
+                                                    f"[CMT_FREE] P180 commit-freed old_phys={old_phys.flat_index} new_reg={new_reg.flat_index} seqnum={_d_seq}",
+                                                    flush=True,
+                                                )
+                                            if (
+                                                old_phys.flat_index == 175
+                                                and os.environ.get(
+                                                    "DF_TRACE_P175"
+                                                )
+                                            ):
+                                                print(
+                                                    f"[CMT_FREE] P175 commit-freed old_phys={old_phys.flat_index} new_reg={new_reg.flat_index} seqnum={_d_seq}",
+                                                    flush=True,
+                                                )
+                                            if os.environ.get(
+                                                "BGE_DEBUG"
+                                            ) and old_phys.flat_index in (
+                                                208,
+                                                209,
+                                                206,
+                                                63,
+                                                80,
+                                            ):
+                                                _ar = (
+                                                    rmap_req.cmt_map_arch_reg[
+                                                        _i
+                                                    ]
+                                                )
+                                                print(
+                                                    f"[CMT_FREE] P{old_phys.flat_index} commit-freed new_reg=P{new_reg.flat_index} seqnum={_d_seq} arch_reg=rc{_ar.reg_class}i{_ar.index}",
+                                                    flush=True,
+                                                )
+                                            commit_free_list[
+                                                commit_free_count
+                                            ] = old_phys
+                                            commit_free_count += 1
+                                            if (
+                                                os.environ.get("BGE_DEBUG")
+                                                and old_phys.reg_class == 7
+                                            ):
+                                                print(
+                                                    f"[CMT_FREE_FF] sn={_d_seq} "
+                                                    f"pc=0x{_d_pc:x} d={_i} "
+                                                    f"old=P{old_phys.flat_index} "
+                                                    f"new=P{new_reg.flat_index}",
+                                                    flush=True,
+                                                )
+
+                                # Aggregate per-thread per-cycle signals —
+                                # written ONCE, taking the LAST retired
+                                # entry of the batch (single-writer
+                                # discipline, plan §5).  `_batch_tail` is
+                                # the last RETIRED entry (NOT `head`, which
+                                # names the stop-condition break entry when
+                                # the loop broke mid-batch).
+                                head = _batch_tail
+                                # ROB retire: one message, count=N.
+                                # rob_retire_ack semantics (Spec Section
+                                # 3.2): the ROB drops the first `count`
+                                # head entries at the end of this cycle;
+                                # Commit infers completion from the next
+                                # cycle's rob_head_inst successor
+                                # observation and from rob_free_entries
+                                # incrementing.
+                                rob_req.rob_retire_req = True
+                                rob_req.rob_retire_thread = selected_tid
+                                rob_req.rob_retire_count = _batch_count
+
+                                # Broadcast done_seqnum = batch tail
+                                s._next_bc_done_seqnum[selected_tid] = (
                                     head.robhi_seqnum
                                 )
-                                # P8 (plan-set 2026-09-25): latch the
-                                # SquashAfter instruction's OWN rob_idx
-                                # here (head is still this instr); used as
-                                # the restore boundary key B at Phase-2
-                                # squash fire, where head has advanced.
-                                s._next_squash_after_rob_idx[
-                                    selected_tid
-                                ] = head.robhi_rob_idx
-                                s._next_squash_after_pc[selected_tid] = (
+                                s._next_last_committed_seqnum[selected_tid] = (
+                                    head.robhi_seqnum
+                                )
+                                # DEBUG: track committed PC for trace
+                                s._next_bc_committed_pc[selected_tid] = (
+                                    head.robhi_pc
+                                )
+                                # bpred arc: emit the committed bb_idx so
+                                # BAC fires the BPU training walk (Frontend
+                                # §3.4).  HD-4: bb_idx is constant across
+                                # the batch, so the tail's row names the
+                                # whole batch — no commit event of any BB
+                                # is lost.  PRECONDITION, LOAD-BEARING
+                                # (plan-set 2026-09-24 §P2, grill
+                                # 2026-09-25 ruling 5; BAC v2 §0.1 req 4):
+                                # EVERY commit carries a valid `bb_idx`
+                                # (checked per entry in the batch loop).
+                                # Should-never-fire.
+                                assert head.robhi_bb_idx is not None, (
+                                    "Commit §3.4 precondition (should-never-fire, "
+                                    "2026-09-25 ruling 5): the committing ROB head "
+                                    f"carries NO bb_idx (tid={selected_tid} "
+                                    f"seq={head.robhi_seqnum} "
+                                    f"pc=0x{head.robhi_pc:x}). Every instruction "
+                                    "must be stamped with the BB row it was "
+                                    "predicted in; the BPU's commit release latch "
+                                    "is armed from it."
+                                )
+                                s._next_bc_commit_bb_idx[selected_tid] = (
+                                    head.robhi_bb_idx
+                                )
+                                # Store flag
+                                commit_committed_stores_flag[selected_tid] = True
+
+                                # ADR 0011: store-to-fetch coherence — ANY
+                                # retired store in the batch invalidates the
+                                # per-thread fetch/merge buffers so the next
+                                # fetch re-reads memory (OR over the batch:
+                                # a later entry never un-invalidates).
+                                # fence.i is NOT gated here: its
+                                # serialize-after already triggers
+                                # SquashAfterPending → squash → do_squash,
+                                # which invalidates the fetch buffers.
+                                # Gating on serialize_after (which also
+                                # covers csrrw-family) caused a regression
+                                # (rv64ui-p-add) — the extra flush fired on
+                                # every CSR write and interfered with the
+                                # squash refetch timing.
+                                if _batch_has_store:
+                                    s._next_bc_icache_flush[selected_tid] = True
+
+                                # Interrupt gating
+                                s._next_can_handle_interrupts[selected_tid] = True
+
+                                # CSR/MiscReg update (Spec Section 3.4.2)
+                                # NOT needed at commit time in the CL architecture.
+                                # CSR instructions are non-speculative: they block
+                                # in the IQ until nonSpecInstReady from Commit,
+                                # then issue → ReadOperand → FUPool/direct_complete
+                                # → WriteBack → wb_csr_write. The CSR write happens
+                                # at writeback, not commit. See CONTEXT.md:
+                                # "Non-speculative CSR handling" + WB-G4.
+
+                                # PC advance (RVC: the batch tail's size)
+                                commit_new_pc[selected_tid] = (
                                     head.robhi_pc + head.robhi_inst_size
                                 )
-                                # round-28 (P1 illegal): seed the commit-origin
-                                # Simple/squashAfter anchor from the serialize-
-                                # after head's OWN bb_idx, captured on the cycle
-                                # SquashAfterPending is set (head is still this
-                                # instr) — NOT at Phase-2 squash-fire, where head
-                                # has advanced past it. Corrigates round-21's
-                                # _next_last_valid_bb_idx (also -1 for BTB-hit).
-                                # I6 (plan-set 2026-09-22, Fix 3): the head's
-                                # OWN row; absent -> -1 (the carrier's
-                                # documented no-anchor sentinel, reset
-                                # init) so bac_cl.py's `< 0` test holds.
-                                s._next_cmt_simple_bb_idx[selected_tid] = (
-                                    head.robhi_bb_idx
-                                    if head.robhi_bb_idx is not None
-                                    else -1
-                                )
+
+                                # ADR 0008 + HD-8: fire commit_stores +
+                                # commit_loads to LSQ ONCE per cycle with the
+                                # BATCH TAIL seqnum/alloc_no — the LSQ pops
+                                # entries with seqnum/pos <= the tail's,
+                                # which covers the whole batch's stores/loads
+                                # in one call (the existing <= pop semantics
+                                # do the rest).  Both are safe to call every
+                                # commit (no-op if no matching entries).
+                                if (
+                                    s.commit_stores.rdy.method is not None
+                                    and s.commit_stores.rdy()
+                                ):
+                                    s.commit_stores(
+                                        selected_tid,
+                                        head.robhi_seqnum,
+                                        # P7: batch-tail alloc position
+                                        # (pos-domain pop key).
+                                        head.robhi_alloc_no,
+                                    )
+                                if (
+                                    s.commit_loads.rdy.method is not None
+                                    and s.commit_loads.rdy()
+                                ):
+                                    s.commit_loads(
+                                        selected_tid,
+                                        head.robhi_seqnum,
+                                        # P7: batch-tail alloc position
+                                        # (pos-domain pop key).
+                                        head.robhi_alloc_no,
+                                    )
+
+                                # ADR 0050 (D9 revision): the D9-1 architectural
+                                # copy commit write (cmt_csr_write of the retired
+                                # fflags dest value to CSR 0x003) is REMOVED. The
+                                # committed fflags value is already exact in the
+                                # physical fflags SRAM at the phys reg the ARCH
+                                # map points to (the fflags dest's arch-map commit
+                                # via commit_set_req keeps the mapping current),
+                                # and ALL fflags/fcsr/frm reads go through the
+                                # mapped read (csr_file.read → fflags_arch_read).
+
+                                # SerializeAfter Phase 1 / squashAfter (Spec 3.8)
+                                # COMMIT-S3: dedicated robhi_serialize_after
+                                # flag.  The serialize-after entry retired as
+                                # the batch TAIL (loop break above), so `head`
+                                # IS that entry here.
+                                if head.robhi_serialize_after:
+                                    s._next_commit_status[selected_tid] = (
+                                        CommitStatus.SquashAfterPending
+                                    )
+                                    s._next_squash_after_seqnum[selected_tid] = (
+                                        head.robhi_seqnum
+                                    )
+                                    # P8 (plan-set 2026-09-25): latch the
+                                    # SquashAfter instruction's OWN rob_idx
+                                    # here (used as the restore boundary key B
+                                    # at Phase-2 squash fire, where head has
+                                    # advanced).
+                                    s._next_squash_after_rob_idx[
+                                        selected_tid
+                                    ] = head.robhi_rob_idx
+                                    s._next_squash_after_pc[selected_tid] = (
+                                        head.robhi_pc + head.robhi_inst_size
+                                    )
+                                    # round-28 (P1 illegal): seed the commit-origin
+                                    # Simple/squashAfter anchor from the serialize-
+                                    # after entry's OWN bb_idx, captured on the cycle
+                                    # SquashAfterPending is set.  Corrigates round-21's
+                                    # _next_last_valid_bb_idx (also -1 for BTB-hit).
+                                    # I6 (plan-set 2026-09-22, Fix 3): the entry's
+                                    # OWN row; absent -> -1 (the carrier's
+                                    # documented no-anchor sentinel, reset
+                                    # init) so bac_cl.py's `< 0` test holds.
+                                    s._next_cmt_simple_bb_idx[selected_tid] = (
+                                        head.robhi_bb_idx
+                                        if head.robhi_bb_idx is not None
+                                        else -1
+                                    )
 
             # --------------------------------------------------------------
             # Deferred trap retire (Fix 5fa46ed7 clobber bug)
@@ -2808,9 +3015,17 @@ class CommitCL(Component):
             # MaxDestRegs <= N_free per cycle (ADR 0002 strict priority), so
             # exhausting the port while commit frees are still pending is a
             # genuine leak-by-construction.
-            for d in range(s._cfg_max_dest_regs):
-                if d >= commit_free_count:
-                    break
+            #
+            # Multi-normal-commit (plan 2026-09-26, Revision 3, HD-5
+            # accounting-width rule): the push loop must cover the WHOLE
+            # batch's enqueue — up to commitWidth x MaxDestRegs(=N_free)
+            # frees per cycle.  The 1-wide leftover bound
+            # `range(s._cfg_max_dest_regs)` silently dropped every batch
+            # free beyond the first MaxDestRegs per cycle (measured on
+            # rv64ui-v-and: 203 of 4312 commit frees lost -> free-list
+            # exhaustion -> rename stall -> forward-progress deadlock;
+            # same root cause as the rv64ua-p-lrsc cycle regression).
+            for d in range(commit_free_count):
                 if fl_free_idx >= s._cfg_n_free:
                     assert commit_free_count <= s._cfg_n_free, (
                         f"[FL_PORT_DROP] FreeList write port "
@@ -3343,6 +3558,8 @@ class CommitCL(Component):
                 s._next_diag_cycle = 0
                 s._next_diag_last_cmt = -1
                 s._next_diag_stall = 0
+                # P1 census counter: reset to the construct init (R17).
+                s._next_resolve_stale_drop = 0
                 s._next_interrupt = _make_fault_info_list()
                 s._next_selected_thread = 0
                 s._next_rr_ptr = 0
@@ -3375,6 +3592,9 @@ class CommitCL(Component):
                     [False] * s._cfg_max_threads
                 )
                 s._next_bc_rename_squash_pos = [-1] * s._cfg_max_threads
+                # P2 (plan-set 2026-09-29, ruling D3): reset the squash-tail
+                # position export (see construct comment).
+                s._next_bc_rename_squash_tail_pos = [-1] * s._cfg_max_threads
                 s._next_bc_rob_alloc_ptr = [0] * s._cfg_max_threads
                 s._next_bc_rob_alloc_count = [0] * s._cfg_max_threads
                 s._next_bc_rob_max_entries = [0] * s._cfg_max_threads

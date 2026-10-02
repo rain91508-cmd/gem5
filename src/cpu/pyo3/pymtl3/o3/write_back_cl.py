@@ -167,6 +167,16 @@ class WriteBackCL(Component):
         # seqnum-path fixture).
         s.state_squash_pos = [None] * s.cfg_max_threads
         s.state_squash_max_pos = [None] * s.cfg_max_threads
+        # P2 (plan-set 2026-09-29, ruling D3, arm b): the per-thread
+        # "ROB squash walk active" level, fed by IEW every cycle from
+        # bc_iew_rob_squashing.  While True, the squash window (state +
+        # pending) is HELD — no auto-clear on in-flight drain — so a
+        # pre-squash completion that escapes FUPool's marking is still
+        # filtered here until the thread leaves ROBSquashing.  The window
+        # is safe to hold: positions are monotone, so a post-squash
+        # completion (alloc > tail_pos) never falls inside (pos, max_pos].
+        s.state_rob_squash_hold = [False] * s.cfg_max_threads
+        s.pending_rob_squash_hold_flag = [False] * s.cfg_max_threads
 
         # -------------------------------------------------------------------
         # Pending — Layer 1 CalleeIfcCL → @update_ff
@@ -228,6 +238,11 @@ class WriteBackCL(Component):
         # IEWCL — only the G5 callable is consumed) and required test stubs
         # to prevent NoneType crashes. See _invoke_mispredict_handler below.
         s.wb_fault = CallerIfcCL()
+        # G10-6 (2026-09-30): FUPool-fallback fault hit counter (see the
+        # fault_detect block in up_process). Always maintained; block
+        # tests may assert == 0 for pure-LSQ scenarios. PYO3_LSQ_WBCHK=1
+        # prints each hit; PYO3_LSQ_WBCHK=strict raises.
+        s._fu_fallback_hits = 0
         s.wb_rob_update = CallerIfcCL()
 
         # -------------------------------------------------------------------
@@ -317,6 +332,26 @@ class WriteBackCL(Component):
             return method
 
         s.ic_squash = CalleeIfcCL(method=_ic_squash_method(), rdy=lambda: True)
+
+        # -------------------------------------------------------------------
+        # P2 (b): walk-active level input (IEW forwards bc_iew_rob_squashing
+        # here every cycle).  Buffered into pending; up_clear commits it to
+        # state_rob_squash_hold and gates the squash-window auto-clear on it.
+        #
+        # R20 WAIVED by the same rule as IEW's violation_signal
+        # (iew_cl.py "single-slot last-wins pulse"): this is a per-thread
+        # LEVEL, rewritten by IEW on every call and consumed unconditionally
+        # (committed to state_rob_squash_hold) every cycle, so a same-cycle
+        # overwrite is not possible and rdy() is legitimately always ready.
+        # -------------------------------------------------------------------
+        def _ic_rob_squash_hold_method(tid, active):
+            s.pending_rob_squash_hold_flag[tid] = active
+
+        # cl_check: allow=R20
+        s.ic_rob_squash_hold = CalleeIfcCL(
+            method=_ic_rob_squash_hold_method,
+            rdy=lambda: True,
+        )
 
         # -------------------------------------------------------------------
         # Layer 1: ic_drain CalleeIfcCL (Spec §1.6, §3.1)
@@ -811,10 +846,12 @@ class WriteBackCL(Component):
                         # D9: fcsr-family CSR ops (csr_num ∈ {0x001, 0x002,
                         # 0x003}) SKIP wb_csr_write — their new value flows
                         # through the physical fflags chain (result_data[1] =
-                        # new_csr_val → fflags_write port → fflags SRAM) and
-                        # reaches the architectural CSRFile via Commit's
-                        # cmt_csr_write at retirement. Non-fcsr CSR ops write
-                        # the CSRFile directly as before (ADR 0011).
+                        # new_csr_val → fflags_write port → fflags SRAM).
+                        # ADR 0050: the committed value is exact at the
+                        # arch-map-pointed phys reg (read via the mapped
+                        # read); no CSRFile commit write exists. Non-fcsr
+                        # CSR ops write the CSRFile directly as before
+                        # (ADR 0011).
                         _is_fcsr_family = bundle.wbinfo.csr_num in (
                             0x001,
                             0x002,
@@ -949,6 +986,31 @@ class WriteBackCL(Component):
                         # (mret/sret/mnret). For ecall/ebreak, actual_target
                         # is 0 (redirect uses mtvec instead).
                         _bundle_fi = getattr(bundle, "fault_info", None)
+                        # G10-6 (2026-09-30): guard the FUPool fallback
+                        # below. Contract: fault_detect with empty/invalid
+                        # fault_info means an FU-sourced fault (ALU/CSR).
+                        # An LSQ fire site that forgets fault_info would
+                        # land in the fallback SILENTLY (fault_addr
+                        # semantics wrong, no error) -- batch-11's
+                        # lq_core:2939 lesson. Count always; print/raise
+                        # under PYO3_LSQ_WBCHK.
+                        if os.environ.get("PYO3_LSQ_WBCHK", "") and (
+                            _bundle_fi is None or not _bundle_fi.fault_valid
+                        ):
+                            s._fu_fallback_hits += 1
+                            _wbchk = os.environ["PYO3_LSQ_WBCHK"]
+                            if _wbchk == "strict":
+                                raise AssertionError(
+                                    "WBCHK: FUPool-fallback fault "
+                                    f"seqnum={bundle.seqnum} "
+                                    f"fault_type={bundle.fault_type}"
+                                )
+                            print(
+                                "[WBCHK] FUPool-fallback fault: "
+                                f"seqnum={bundle.seqnum} "
+                                f"fault_type={bundle.fault_type}",
+                                flush=True,
+                            )
                         # R32: write the pre-allocated per-slot FaultInfo
                         # (WBToROBUpdate's default_factory builds one fresh
                         # FaultInfo per slot for THIS cycle's batch) instead
@@ -1066,9 +1128,9 @@ class WriteBackCL(Component):
             # D9 (2026-08-10): the D3 OR-accrual path (bundle.fp_flags →
             # WB _fp_flags_or → csr_read + wb_csr_write) is REMOVED. The
             # fflags OR-accrual now happens at the FUPool, writing the
-            # renamed fflags phys dest (result_data[1]); the architectural
-            # CSRFile is written by Commit's cmt_csr_write at retirement.
-            # The _fp_flags_or accumulator is gone.
+            # renamed fflags phys dest (result_data[1]); ADR 0050: the
+            # committed value is read via the arch-map mapped read (no
+            # CSRFile commit write). The _fp_flags_or accumulator is gone.
 
         s.up_process = up_process
 
@@ -1089,6 +1151,9 @@ class WriteBackCL(Component):
                 s.state_squash_max_seqnum = [0] * s.cfg_max_threads
                 s.state_squash_pos = [None] * s.cfg_max_threads
                 s.state_squash_max_pos = [None] * s.cfg_max_threads
+                # P2 (b): reset the walk-active hold level.
+                s.state_rob_squash_hold = [False] * s.cfg_max_threads
+                s.pending_rob_squash_hold_flag = [False] * s.cfg_max_threads
                 # R17: reset value matches construct init ([None]*cfg_max_width).
                 # .clear() empties the list so len() tracks the actual item
                 # count at runtime (matches the construct .clear() pattern).
@@ -1107,6 +1172,14 @@ class WriteBackCL(Component):
                 s.state_completion_buf = (
                     s.next_completion_buf
                 )  # commit next_ -> state_
+                # ---- 0. P2 (b): commit the walk-active level ----
+                # Committed FIRST so step 5's auto-clear gate sees the level
+                # latched from LAST cycle's bus delivery (the pending flag is
+                # stable across the ff phase).
+                for tid in range(s.cfg_max_threads):
+                    s.state_rob_squash_hold[tid] = (
+                        s.pending_rob_squash_hold_flag[tid]
+                    )
                 # ---- 1. Apply pending inserts → state_completion_buf ----
                 # R_FV02: use cfg_max_width bound (compile-time constant), not len()
                 #
@@ -1141,6 +1214,21 @@ class WriteBackCL(Component):
                                 "its position twin — the seqnum fallback "
                                 "was removed by directive"
                             )
+                        # P2 (c): while the thread's walk is active the HELD
+                        # state window spans the insert-mark too — a
+                        # pre-squash bundle completing during the walk is
+                        # marked here even after the 1-cycle pending window
+                        # has passed.  The upper bound makes this safe:
+                        # post-squash bundles have alloc > tail_pos
+                        # (positions are monotone).
+                        if (
+                            s.state_rob_squash_hold[_btid]
+                            and s.state_squash_pos[_btid] is not None
+                            and s.state_squash_pos[_btid]
+                            < getattr(bundle, "alloc_no", -1)
+                            <= s.state_squash_max_pos[_btid]
+                        ):
+                            bundle.squashed = True
                     else:
                         # P7: position-domain insert mark.
                         if getattr(bundle, "alloc_no", -1) > (
@@ -1208,8 +1296,16 @@ class WriteBackCL(Component):
                         s.pending_squash_max_pos[tid] = None
 
                 # ---- 5. Auto-clear squash boundary when drained ----
+                # P2 (b): NOT while the thread's squash walk is active — the
+                # window is HELD until the thread leaves ROBSquashing (no
+                # auto-clear on in-flight drain).  Safe: positions are
+                # monotone, so a post-squash completion (alloc > max_pos,
+                # the ROB tail at squash time) never falls inside the window.
                 for tid in range(s.cfg_max_threads):
-                    if s.state_in_flight_count[tid] == 0:
+                    if (
+                        s.state_in_flight_count[tid] == 0
+                        and not s.state_rob_squash_hold[tid]
+                    ):
                         has_pending = False
                         for slot in range(s.cfg_max_width):
                             buf = s.state_completion_buf[slot]

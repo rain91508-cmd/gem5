@@ -250,9 +250,7 @@ def print_marks(records, ro):
         "trap taken (D8)": first(lambda r: r.trapped),
         "return-from-trap": first(lambda r: r.return_target is not None),
         "explicit CSR write": first(
-            lambda r: any(
-                c.source in ("wb_write", "cmt_write") for c in r.csr_writes
-            )
+            lambda r: any(c.source == "wb_write" for c in r.csr_writes)
         ),
         "LR": first(lambda r: r.is_lr),
         "SC verdict (D19)": first(lambda r: r.sc_success is not None),

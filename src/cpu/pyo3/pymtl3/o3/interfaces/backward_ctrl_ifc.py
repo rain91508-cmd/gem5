@@ -324,6 +324,15 @@ class BackwardCtrlBus:
     bc_rename_squash_pos: List[int] = field(
         default_factory=lambda: [-1] * P.MaxThreads
     )
+    # P2 (plan-set 2026-09-29, ruling D3): the ROB's tail position at squash
+    # time — the walk's own upper bound (the walk kills everything in
+    # (boundary_pos, tail_pos]).  Fan-out at squash initiation so FUPool/WB
+    # can mark every pre-squash in-flight bundle REGARDLESS of IQ residency
+    # (replaces the IQ-residency-derived max snapshot).  -1 = the empty-ROB
+    # fallback (no bound).
+    bc_rename_squash_tail_pos: List[int] = field(
+        default_factory=lambda: [-1] * P.MaxThreads
+    )
     bc_rob_alloc_ptr: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
     )
@@ -428,6 +437,9 @@ class BackwardCtrlBus:
                 self.bc_rename_squash_boundary_prev
             ),
             "bc_rename_squash_pos": list(self.bc_rename_squash_pos),
+            "bc_rename_squash_tail_pos": list(
+                self.bc_rename_squash_tail_pos
+            ),
             "bc_rob_alloc_ptr": list(self.bc_rob_alloc_ptr),
             "bc_rob_gen": list(self.bc_rob_gen),
             "bc_rename_rob_squashing": list(self.bc_rename_rob_squashing),
@@ -494,6 +506,9 @@ class BackwardCtrlBus:
             ),
             bc_rename_squash_pos=d.get(
                 "bc_rename_squash_pos", [-1] * P.MaxThreads
+            ),
+            bc_rename_squash_tail_pos=d.get(
+                "bc_rename_squash_tail_pos", [-1] * P.MaxThreads
             ),
             bc_rob_alloc_ptr=d.get("bc_rob_alloc_ptr", [0] * P.MaxThreads),
             bc_rob_gen=d.get("bc_rob_gen", [0] * P.MaxThreads),

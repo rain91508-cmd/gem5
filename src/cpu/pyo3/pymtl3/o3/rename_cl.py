@@ -2551,6 +2551,13 @@ class RenameCL(Component):
             # divergence when dispatch fails.)
             # --------------------------------------------------------------
 
+            # Phys reg invariant (FIP-gated) — evaluated HERE in the
+            # comb phase, where spec_map and FreeList are the same
+            # committed vintage by construction (both change only at
+            # the ff boundary).  Renamed from up_rename_map's flip-time
+            # check: see rename_map.check_phys_reg_invariant.
+            s.rename_map.check_phys_reg_invariant()
+
         # ==================================================================
         # Layer 5: @update_ff — sequential state updates
         # (Spec Section 3.1, 6.4)

@@ -148,6 +148,18 @@ class ROBReadHeadResp:
     head_inst: "ROBHeadInst" = field(default_factory=lambda: ROBHeadInst())
     head_valid: bool = False
     head_ready: bool = False
+    # Multi-normal-commit (plan-set 2026-09-26, Revision 3 HD-4): the
+    # N-wide head export — up to commitWidth CONTIGUOUS head entries for
+    # the requested thread, each carrying the full ROBHeadInst payload
+    # (incl. per-entry robhi_bb_idx).  head_batch_valid[k] marks entries
+    # that exist in the ROB window (head+k); Commit applies the batch
+    # stop conditions (fault/squash/MCE/BB-boundary) on top.
+    head_batch_insts: List["ROBHeadInst"] = field(
+        default_factory=lambda: [ROBHeadInst() for _ in range(P.commitWidth)]
+    )
+    head_batch_valid: List[bool] = field(
+        default_factory=lambda: [False] * P.commitWidth
+    )
     # Per-thread signals (carried for backward bus)
     head_valid_per_thread: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
@@ -205,6 +217,8 @@ class ROBReadHeadResp:
             "head_inst": self.head_inst.to_dict(),
             "head_valid": bool(self.head_valid),
             "head_ready": bool(self.head_ready),
+            "head_batch_insts": [b.to_dict() for b in self.head_batch_insts],
+            "head_batch_valid": list(self.head_batch_valid),
             "head_valid_per_thread": list(self.head_valid_per_thread),
             "head_ready_per_thread": list(self.head_ready_per_thread),
             "free_entries_per_thread": list(self.free_entries_per_thread),
@@ -235,6 +249,16 @@ class ROBReadHeadResp:
             ),
             head_valid=d.get("head_valid", False),
             head_ready=d.get("head_ready", False),
+            head_batch_insts=[
+                ROBHeadInst.from_dict(b)
+                for b in d.get(
+                    "head_batch_insts",
+                    [ROBHeadInst().to_dict() for _ in range(P.commitWidth)],
+                )
+            ],
+            head_batch_valid=d.get(
+                "head_batch_valid", [False] * P.commitWidth
+            ),
             head_valid_per_thread=d.get(
                 "head_valid_per_thread", [False] * P.MaxThreads
             ),
@@ -654,8 +678,9 @@ class ROBHeadInst:
     robhi_dest_misc_reg_val: List[int] = field(
         default_factory=lambda: [0] * P.MaxMiscRegs
     )
-    # D9: renamed fflags dest value (8-bit fcsr composite). Commit writes
-    # it to the architectural CSRFile via cmt_csr_write at retirement.
+    # D9: renamed fflags dest value (8-bit fcsr composite). ADR 0050: the
+    # committed value is read via the arch-map mapped read (no CSRFile
+    # commit write).
     robhi_dest_fflags_val: int = 0
     # ADR 0040 §4 (FINAL DESIGN 2026-08-21): the per-CSR trap/return update
     # dict {csr_num: value} carried to the ROB head. For a return-from-trap

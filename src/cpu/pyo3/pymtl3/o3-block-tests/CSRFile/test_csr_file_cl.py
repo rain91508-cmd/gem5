@@ -18,6 +18,7 @@ from pymtl3 import CalleeIfcCL
 sys.path.insert(0, os.path.dirname(__file__))
 
 from conftest import make_csr_file
+from o3.params import O3Params as P
 
 
 class TestConstruction:
@@ -122,60 +123,68 @@ class TestOverwriteAndReset:
         assert dut.read(tid=0, csr_num=0x301) == 0x800000000014112D
 
 
-class TestTwoWriterSlots:
-    """ADR 0011 extension (F2.1): WB write and Commit write use SEPARATE
-    pending slots — firing both in the same cycle lands both after a tick.
+class TestMappedFflagsRead:
+    """ADR 0050 (D9 revision): the architectural-copy commit write chain
+    (cmt_write / _pending_cmt_write) is RETIRED. The committed fflags value
+    is read through the arch map (fflags_arch_read → rename_map's committed
+    phys fflags reg) out of the physical fflags SRAM (_state_fflags).
 
-    The two-writer shape: WriteBack's wb_csr_write (non-fcsr CSR completion,
-    e.g. 0x340) and Commit's cmt_csr_write (retired fflags dest → 0x003
-    fcsr composite) are both registered writes. Before the F2.1 fix both
-    routed to the SAME _pending_write slot, so a same-cycle fire silently
-    lost one write (the second overwrote the first). Now they use
-    _pending_write / _pending_cmt_write respectively, both consumed by the
-    same @update_ff (up_csr_write).
+    Standalone (unwired fflags_arch_read) the mapped read falls back to the
+    reset arch mapping — phys 0 of the fflags class — so writing the
+    physical fflags reg 0 via the fflags_write port and reading the FP-CSR
+    views exercises the same mapped-read path the wired core uses.
     """
 
-    def test_wb_and_cmt_write_same_cycle_both_land(self):
-        """Fire write() + cmt_write() same cycle → BOTH committed after tick."""
+    def test_fflags_write_then_fp_view_reads(self):
+        """fflags_write (phys 0) + tick → read(0x003/0x001/0x002) views."""
         dut = make_csr_file()
-        # WriteBack writer: non-fcsr CSR (0x340 = mscratch).
-        dut.write(tid=0, csr_num=0x340, value=0xDEADBEEF)
-        # Commit writer: retired fflags dest → fcsr composite (0x003).
-        # Pass an unmasked value to verify the & 0xFF composite mask.
-        dut.cmt_write(tid=0, csr_num=0x003, value=0x1AB)
-        # Both slots occupied → both rdy guards deassert.
-        assert dut.write.rdy() is False
-        assert dut.cmt_write.rdy() is False
-        # Before tick: neither committed.
-        assert dut.read(tid=0, csr_num=0x340) == 0
-        assert dut.read(tid=0, csr_num=0x003) == 0
+        _flat0 = P.FlatIndexBase_FFlags + 0
+        # Write the 8-bit composite 0xAB (= frm 0b101 | fflags 0b01011) to
+        # the committed phys fflags reg 0 (the reset arch mapping).
+        dut.fflags_write_0(_flat0, 0xAB)
         dut.sim_tick()
-        # After tick: both committed (0x1AB masked to 8-bit composite 0xAB).
+        # Mapped read: fcsr composite view.
+        assert dut.read(tid=0, csr_num=0x003) == 0xAB
+        # fflags view (low 5 bits).
+        assert dut.read(tid=0, csr_num=0x001) == (0xAB & 0x1F)
+        # frm view (bits 7:5).
+        assert dut.read(tid=0, csr_num=0x002) == ((0xAB >> 5) & 0x7)
+
+    def test_mapped_read_tracks_arch_map_pointed_phys(self):
+        """With fflags_arch_read wired, the read uses the pointed phys reg,
+        NOT a fixed slot."""
+        dut = make_csr_file()
+        # Inject a rename-map-style source: arch map points at phys 1
+        # (flat index base + 1). Write a DIFFERENT value to each phys so a
+        # fixed-slot read would return the wrong value.
+        dut.fflags_arch_read.method.method = (
+            lambda tid=0: P.FlatIndexBase_FFlags + 1
+        )
+        dut.fflags_write_0(P.FlatIndexBase_FFlags + 0, 0x11)
+        dut.fflags_write_1(P.FlatIndexBase_FFlags + 1, 0x22)
+        dut.sim_tick()
+        assert dut.read(tid=0, csr_num=0x003) == 0x22
+
+    def test_wb_csr_write_and_fflags_write_same_cycle_both_land(self):
+        """Same-cycle WB CSR completion (non-fcsr) + fflags phys write both
+        land (successor of the retired two-writer-slot test)."""
+        dut = make_csr_file()
+        dut.write(tid=0, csr_num=0x340, value=0xDEADBEEF)
+        dut.fflags_write_0(P.FlatIndexBase_FFlags, 0xAB)
+        # The WB pending slot is occupied → its rdy deasserts; the fflags
+        # write port is a separate registered slot (2W per D9-1).
+        assert dut.write.rdy() is False
+        dut.sim_tick()
         assert dut.read(tid=0, csr_num=0x340) == 0xDEADBEEF
         assert dut.read(tid=0, csr_num=0x003) == 0xAB
 
-    def test_wb_and_cmt_write_same_cycle_rdy_restore(self):
-        """After the tick that lands both, both rdy guards reassert."""
+    def test_fflags_views_default_to_zero_after_reset(self):
+        """After reset, the mapped read of the reset arch mapping (phys 0,
+        value 0) returns 0 for all three FP-CSR views."""
         dut = make_csr_file()
-        dut.write(tid=0, csr_num=0x340, value=1)
-        dut.cmt_write(tid=0, csr_num=0x003, value=2)
-        dut.sim_tick()
-        assert dut.write.rdy() is True
-        assert dut.cmt_write.rdy() is True
-
-    def test_cmt_write_field_merge_preserves_frm(self):
-        """cmt_write folds the fflags field into the composite like write."""
-        dut = make_csr_file()
-        # Set frm = 0b111 (7) via the composite first.
-        dut.cmt_write(tid=0, csr_num=0x003, value=0xE0)
-        dut.sim_tick()
-        assert dut.read(tid=0, csr_num=0x003) == 0xE0
-        # fflags view write must preserve the untouched frm field:
-        # fflags 0x1A | frm 0x7 → composite 0xFA.
-        dut.cmt_write(tid=0, csr_num=0x001, value=0x1A)
-        dut.sim_tick()
-        assert dut.read(tid=0, csr_num=0x003) == 0xFA
-        assert dut.read(tid=0, csr_num=0x001) == 0x1A
+        assert dut.read(tid=0, csr_num=0x003) == 0
+        assert dut.read(tid=0, csr_num=0x001) == 0
+        assert dut.read(tid=0, csr_num=0x002) == 0
 
 
 class TestSStatusAlias:

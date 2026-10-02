@@ -119,7 +119,7 @@ class IQCL(Component):
         s.mem_iq = MemIQCL(  # cl_check: allow=R30
             cfg_iq_size=cfg_iq_size_mem,
             cfg_max_threads=cfg_max_threads,
-            cfg_issue_width=P.IssueWidth_Mem,
+            cfg_issue_width=P.NumFUs_Mem,
             cfg_cluster_base=P.Cluster_Base_Mem,
         )
 

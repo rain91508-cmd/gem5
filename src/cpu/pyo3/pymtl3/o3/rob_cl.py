@@ -112,8 +112,9 @@ class ROBEntry:
         "dest_misc_reg_idx",
         "dest_misc_reg_val",
         # D9: the renamed fflags dest value (8-bit fcsr composite). Populated
-        # by WB's wb_rob_update (mirrors dest_misc_reg_val); Commit writes it
-        # to the architectural CSRFile via cmt_csr_write at retirement.
+        # by WB's wb_rob_update (mirrors dest_misc_reg_val); ADR 0050: the
+        # committed value is read via the arch-map mapped read (no CSRFile
+        # commit write).
         "dest_fflags_val",
         # ADR 0040 §4 (FINAL DESIGN 2026-08-21): the per-CSR trap/return
         # update dict {csr_num: value} computed by the FUPool and carried via
@@ -855,6 +856,22 @@ class ROBCL(Component):
                 s._fill_head_inst(resp.head_inst, entry)
                 resp.head_valid = True
                 resp.head_ready = entry.can_commit
+                # Multi-normal-commit (plan-set 2026-09-26, Revision 3
+                # HD-4): export up to commitWidth CONTIGUOUS head entries,
+                # each with the full ROBHeadInst payload (incl. the
+                # per-entry robhi_bb_idx the HD-4 no-BB-span stop needs).
+                # Combinational read of committed state only — the batch
+                # stop conditions (fault/squash/MCE/can_commit/BB) live
+                # in Commit; the ROB export stays raw.
+                for _bk in range(s._cfg_commit_width):
+                    if _bk >= s._state_count[tid]:
+                        break
+                    _lp = s._state_head_ptr[tid] + _bk
+                    if max_e > 0:
+                        _lp = _lp % max_e
+                    _bentry = s._state_rob_entries[s._phys_index(tid, _lp)]
+                    s._fill_head_inst(resp.head_batch_insts[_bk], _bentry)
+                    resp.head_batch_valid[_bk] = True
 
             return resp
 
@@ -2599,7 +2616,8 @@ class ROBCL(Component):
                                                 ][misc_i]
                                             )
                                         # D9: capture the renamed fflags dest
-                                        # value for Commit's cmt_csr_write.
+                                        # value (ADR 0050: retire-time record;
+                                        # no CSRFile commit write).
                                         entry.dest_fflags_val = (
                                             wb.wb_rob_update_fflags_val[i]
                                         )

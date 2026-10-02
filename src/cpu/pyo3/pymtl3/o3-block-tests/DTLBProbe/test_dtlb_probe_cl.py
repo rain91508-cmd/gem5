@@ -20,18 +20,18 @@ class TestReset:
 
     def test_after_reset_no_pending(self):
         dut = make_dtlb_probe()
-        assert dut.pending_translate_req is False
-        assert dut.pending_dtlb_resp is False
-        assert dut.pending_l1_resp is False
+        assert dut.pending_translate_reqs == []
+        assert dut.pending_dtlb_resps == []
+        assert dut.pending_l1_resps == []
 
 
 class TestTranslateReq:
     def test_translate_req_sets_pending(self):
         dut = make_dtlb_probe()
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
-        assert dut.pending_translate_req is True
-        assert dut.pending_translate_tag == 0
-        assert dut.pending_translate_vaddr == 0x1000
+        assert len(dut.pending_translate_reqs) == 1
+        assert dut.pending_translate_reqs[0]["tag"] == 0
+        assert dut.pending_translate_reqs[0]["vaddr"] == 0x1000
 
     def test_translate_req_processed_after_tick(self):
         dut = make_dtlb_probe()
@@ -137,11 +137,11 @@ class TestVIPTCancellation:
         # DTLB re-response with PA (page walk complete)
         dut.dtlb_resp(tag=0, paddr=0x4000, fault=0, miss=False)
         dut.sim_tick()
-        # translate_result is a REGISTERED output (dtlb_probe_cl.py lines
-        # 119-136, 341-352): up_process writes pending_result_*, @update_ff
-        # (up_clear) commits to state_result_*, and up_fire_result fires
-        # translate_result from state_result_* on the NEXT cycle.  One extra
-        # sim_tick lets up_fire_result emit the registered result.
+        # translate_result is a REGISTERED output queue (dtlb_probe_cl.py,
+        # batch 5): up_process appends to pending_result_queue, @update_ff
+        # (up_clear) commits to state_result_queue, and up_fire_result fires
+        # translate_result from state_result_queue on the NEXT cycle.  One
+        # extra sim_tick lets up_fire_result emit the registered result.
         dut.sim_tick()
         assert len(results) == 1
         # translate_result must have l1_hit=False, l1_data=0
@@ -303,7 +303,7 @@ class TestADR0019Ports:
 
     DTLBProbeCL owns the `dcache_va_probe` port group (va_probe_req,
     va_probe_pa, va_probe_resp).  The va_probe port count matches
-    `DTLBPorts` (spec §7 default 1) since va_probe and DTLB are issued
+    `DTLBPorts` (spec §7 default 5) since va_probe and DTLB are issued
     in parallel — every DTLB translation has a matching va_probe.
 
     Load fills (`dcache_load_pa_req`) and store writebacks
@@ -312,11 +312,11 @@ class TestADR0019Ports:
     """
 
     def test_dtlb_ports_param_exists(self):
-        """O3Params has DTLBPorts parameter (ADR 0019, spec §7 default 1)."""
+        """O3Params has DTLBPorts parameter (LSQ refactor: default 5)."""
         from o3.params import O3Params as P
 
         assert hasattr(P, "DTLBPorts")
-        assert P.DTLBPorts == 1  # spec §7 default
+        assert P.DTLBPorts == 5  # LSQ refactor: ub = LoadPorts+storeAddrPorts
 
     def test_dcache_va_probe_req_caller_ifc_exists(self):
         """DTLBProbeCL has dcache_va_probe_req CallerIfcCL (ADR 0019)."""
