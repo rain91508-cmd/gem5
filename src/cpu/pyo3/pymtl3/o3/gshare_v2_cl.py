@@ -58,6 +58,7 @@ from .interfaces.bpu_cpred_ifc_v2 import (
     CPredSquashToReqV2,
     CPredTrainReqV2,
     CPredUpdateHistReqV2,
+    sat_in_dir,
     slot_fold_for,
 )
 from .storage_manager_cl import StorageManager
@@ -253,6 +254,16 @@ class GshareV2CL(Component):
         #     @update_ff) ---
         s._next_counters = [0] * cfg_num_counters
         s._next_ghr = [0] * cfg_num_threads
+        # ADR-0050 D4 IN SHADOW: two counters, one census, and no suppression.
+        # `sat_skip_correct` counts trains the predict-time bit would have skipped
+        # where the RMW read (which shadow mode still performs) confirms the cell
+        # is STILL saturated in that direction; `sat_skip_wrong` counts the ones it
+        # would have skipped and the cell had already de-saturated — the aliasing
+        # case, and the only number that says whether D6 is safe to enable at all.
+        s._state_sat_skip_correct = 0
+        s._next_sat_skip_correct = 0
+        s._state_sat_skip_wrong = 0
+        s._next_sat_skip_wrong = 0
 
         # ------------------------------------------------------------------
         # CalleeIfcCL method bodies (Layer 1 — combinational)
@@ -264,16 +275,27 @@ class GshareV2CL(Component):
             One image for the whole batch (I1): every member is read at the
             same `_state_ghr[tid]`.  No checkpoint touch, no `_next_*` write —
             the ANB entry-alloc path is `chkpt_alloc`, a separate port.
+
+            ADR-0050 D4: the same word answers a second question. `taken_mask`
+            asks `>= 2`; `sat_mask` asks `== 3` / `== 0` of the value already in
+            hand, so the predict-time saturation snapshot costs a wider decode and
+            no access — which is the entire reason D4 can save the RMW's READ
+            rather than its write.
             """
             mask = 0
+            sat = 0
             ghr = s._state_ghr[s._cfg_tid_implicit]
             for i in range(s._cfg_bl_max):
                 if i < req.count:
                     idx = s._counter_index(req.keys[i], ghr)
-                    if s._state_counters[idx] >= 2:
+                    counter = s._state_counters[idx]
+                    taken = counter >= 2
+                    if taken:
                         mask |= 1 << i
+                    if sat_in_dir(counter, taken):
+                        sat |= 1 << i
             return CPredBatchLookupResp(  # cl_check: allow=R32
-                taken_mask=mask
+                taken_mask=mask, sat_mask=sat
             )
 
         def _update_hist_req_method(req):
@@ -454,6 +476,8 @@ class GshareV2CL(Component):
                 s._next_counters[i] = s._state_counters[i]
             for tid in range(s._cfg_num_threads):
                 s._next_ghr[tid] = s._state_ghr[tid]
+            s._next_sat_skip_correct = s._state_sat_skip_correct
+            s._next_sat_skip_wrong = s._state_sat_skip_wrong
 
             # 1. update_hist: k ordered 1-bit pushes (I3), applied in issue
             #    order, one bit each.
@@ -517,6 +541,10 @@ class GshareV2CL(Component):
                 # `_state_ghr` (v1 does this at `gshare_cl.py:548`).
                 s._state_ghr = [0] * cfg_num_threads
                 s._next_ghr = [0] * cfg_num_threads
+                s._state_sat_skip_correct = 0
+                s._next_sat_skip_correct = 0
+                s._state_sat_skip_wrong = 0
+                s._next_sat_skip_wrong = 0
                 s._pending_update_hist = [None] * cfg_max_pending_updates
                 s._pending_update_hist_count = 0
                 s._pending_train_req = [None] * cfg_max_pending_updates
@@ -531,6 +559,8 @@ class GshareV2CL(Component):
                     s._state_counters[i] = s._next_counters[i]
                 for tid in range(s._cfg_num_threads):
                     s._state_ghr[tid] = s._next_ghr[tid]
+                s._state_sat_skip_correct = s._next_sat_skip_correct
+                s._state_sat_skip_wrong = s._next_sat_skip_wrong
                 # Layer 5 MUST NOT clear the pending counts: @update_ff runs
                 # BEFORE @update_once in the CL schedule, so clearing here
                 # would destroy the requests the callee methods just buffered.
@@ -680,6 +710,17 @@ class GshareV2CL(Component):
                 ghr = s._state_ghr[s._cfg_tid_implicit]
         idx = s._counter_index(req.key, ghr)
         counter = s._next_counters[idx]
+        # ADR-0050 D4 shadow: `filter_skip` says the predict-time bit claimed this
+        # train could be omitted.  The cell is read anyway (that read is the access
+        # D6 would save, and shadow mode must not pretend otherwise), and here the
+        # two possibilities are separated: still saturated in the trained direction
+        # means the bit was RIGHT to skip, and de-saturated means the bit was stale
+        # and skipping would have lost a write with no recovery path.
+        if req.filter_skip:
+            if sat_in_dir(counter, req.taken):
+                s._next_sat_skip_correct = s._next_sat_skip_correct + 1
+            else:
+                s._next_sat_skip_wrong = s._next_sat_skip_wrong + 1
         if req.taken:
             s._next_counters[idx] = min(counter + 1, 3)
         else:

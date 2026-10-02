@@ -338,6 +338,19 @@ def main():
     # place for it to be wrong.  A deferred group is neither a drop nor a queue
     # refusal -- it is the port being busy -- and it is the only number that says
     # whether `num_banks` is buying throughput or costing cycles.
+    # ADR-0050 D4 in shadow: the two censuses live on the counter TABLES, because
+    # only a table can see the cell the bit was sampled from.  `sat_skip_correct`
+    # is the traffic D6 could remove; `sat_skip_wrong` is the aliasing case that
+    # says whether removing it would be safe at all.
+    for label, tab in (("cpred", bpu.cpred),
+                       ("cpred_l2", getattr(bpu, "cpred_l2", None))):
+        if tab is None:
+            continue
+        print(
+            f"  {label}.sat_skip_correct = "
+            f"{tab._state_sat_skip_correct}  "
+            f"{label}.sat_skip_wrong = {tab._state_sat_skip_wrong}"
+        )
     for label, arr in (("btb", bpu.btb), ("btb.l2", getattr(bpu, "l2", None))):
         if arr is None:
             continue

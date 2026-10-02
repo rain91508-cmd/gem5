@@ -78,6 +78,7 @@ from .interfaces.bpu_btb_ifc_v2 import (
     BTBWindowReq,
 )
 from .interfaces.bpu_cpred_ifc_v2 import (
+    sat_in_dir,
     CPredBatchLookupReq,
     CPredChkptAllocReq,
     CPredSetGhrReq,
@@ -1349,6 +1350,14 @@ class BPredUnitV2CL(Component):
                 "seqnum": 0,
                 "ft_wbase": 0,
                 "ft_bitmap": 0,
+                # ADR-0050 D4 / R2: one saturation bit per member PER TABLE.
+                # Same writer as `ft_bitmap` (the BB's ending FT, §3.1 step 6),
+                # same 16-bit absolute-slot key, same row lifetime — which is
+                # what invariant I-A ("one member-bearing FT per BB") buys: the
+                # member set is one bitmap deep, so the snapshot rides it field
+                # for field instead of needing its own structure.
+                "sat_l1_bitmap": 0,
+                "sat_l2_bitmap": 0,
             }
 
         # cl_check: const_func
@@ -1438,11 +1447,12 @@ class BPredUnitV2CL(Component):
             return _is_member(row, (pc - row["ft_wbase"]) >> 1)
 
         # cl_check: const_func
-        def _make_train_req(key, taken, ckpt_idx):
+        def _make_train_req(key, taken, ckpt_idx, filter_skip):
             return CPredTrainReqV2(
                 key=key,
                 taken=taken,
                 ckpt_idx=ckpt_idx,
+                filter_skip=filter_skip,
             )
 
         # cl_check: const_func
@@ -2154,6 +2164,9 @@ class BPredUnitV2CL(Component):
                             # against, so an L2 member here is a NEW member
                             # (`l2_new_members`), never a disagreement.
                             'l1_slot_dir': 0,
+                            # 2A.8c: likewise no saturation snapshot — no member
+                            # was read, so no member can be saturated.
+                            'l1_sat_dir': 0,
                             # 2A.4' T5 point 2: the L2 answer for this window,
                             # carried verbatim to finalize. NOTHING compares it
                             # to the provisional triple in this package — no
@@ -2196,9 +2209,14 @@ class BPredUnitV2CL(Component):
 
             # --- step 2: ONE batch lookup at H0 (I1) ---------------------
             taken_mask = 0
+            sat_mask = 0
             lk = s.cpred_batch_lookup_req(_make_batch_req(keys, count))
             if lk is not None:
                 taken_mask = int(lk.taken_mask) & 0xFFFF
+                # ADR-0050 D4: the same read's second answer. Forced-taken
+                # classes below never reach a counter, so they are excluded from
+                # this mask rather than decoded as saturated-taken.
+                sat_mask = int(lk.sat_mask) & 0xFFFF
             # Always-taken classes are forced 1 (§2.4), whatever their counter
             # says — they are never consulted (no GHR bit is pushed for them).
             for i in range(s._cfg_ft_max_branches):
@@ -2351,6 +2369,10 @@ class BPredUnitV2CL(Component):
                         # vet each member against cPred-L2 without a second read
                         # of L1's counter table.
                         'l1_slot_dir': _slot_dir_of(req, taken_mask, count),
+                        # 2A.8c: the predict-time saturation snapshot, re-keyed by
+                        # the SAME helper as the direction vector so the two masks
+                        # cannot drift apart in keying (one law, one re-key).
+                        'l1_sat_dir': _slot_dir_of(req, sat_mask, count),
                         # 2A.4' T5 point 2: see the branch-less push above — the
                         # L2 window answer travels to finalize and is compared
                         # to NOTHING in this package.
@@ -2369,6 +2391,7 @@ class BPredUnitV2CL(Component):
             wrow = _row_at(row_idx)
             wrow["ft_wbase"] = req.window_base
             wrow["ft_bitmap"] = bmap
+            wrow["sat_l1_bitmap"] = _slot_dir_of(req, sat_mask, count)
             if ras_ck != NO_CKPT:
                 wrow["rasCkIdx"] = ras_ck
             if ind_ck != NO_CKPT:
@@ -2587,11 +2610,18 @@ class BPredUnitV2CL(Component):
             if l2w is None or l2w.count == 0:
                 # L2 missed the window outright.  Its triple is then the
                 # no-terminal one — the same shape §3.1 gives a member-less FT —
-                # and any provisional terminal is a SHAPE disagreement.
-                return -1, wbase + FT_SIZE, NO_PRED_TARGET, True
+                # and any provisional terminal is a SHAPE disagreement.  No
+                # member was read, so no member is saturated.
+                return -1, wbase + FT_SIZE, NO_PRED_TARGET, True, 0
             tag_image = w['tag_image']
             bmap = w['bmap']
             slot_dir = w['l1_slot_dir']
+            # ADR-0050 D4/R2: L2's saturation snapshot, accumulated by the read
+            # this stage already performs. Keyed by `rec.offset` directly — the
+            # slot key, not a list position — because L2's member list comes from
+            # a different array than L1's and the two must be comparable bit for
+            # bit at the resolve.
+            sat_dir = 0
             term_slot = -1
             term_rec = None
             for k in range(s._cfg_ft_max_branches):
@@ -2629,6 +2659,8 @@ class BPredUnitV2CL(Component):
                     counter = s.cpred_l2_counter_at(key, tag_image)
                     s._next_cpred_l2_reads = s._next_cpred_l2_reads + 1
                     l2_taken = 1 if int(counter) >= 2 else 0
+                    if sat_in_dir(int(counter), l2_taken == 1):
+                        sat_dir = sat_dir | (1 << off)
                 if (bmap >> off) & 1:
                     l1_taken = (slot_dir >> off) & 1
                     if l1_taken != l2_taken:
@@ -2644,7 +2676,7 @@ class BPredUnitV2CL(Component):
                     term_slot = off
                     term_rec = rec
             if term_rec is None:
-                return -1, wbase + FT_SIZE, NO_PRED_TARGET, True
+                return -1, wbase + FT_SIZE, NO_PRED_TARGET, True, sat_dir
             end_pc = wbase + MIN_INST_SIZE * term_slot + _size_bytes(
                 term_rec.inst_size
             )
@@ -2653,13 +2685,14 @@ class BPredUnitV2CL(Component):
                 # step 4's first arm: a call terminal takes the BTB target (its
                 # RAS push only names a checkpoint, it never moves the target),
                 # so the target IS L2's to answer.
-                return _demote_if_targetless(
+                d_shape = _demote_if_targetless(
                     term_slot,
                     end_pc,
                     _row_target_of(term_rec, wbase),
                     True,
                     wbase + FT_SIZE,
                 )
+                return d_shape[0], d_shape[1], d_shape[2], d_shape[3], sat_dir
             if bt == int(BranchType.Return) or (
                 bool(term_rec.is_indirect) and s._cfg_ipred_enabled
             ):
@@ -2670,14 +2703,15 @@ class BPredUnitV2CL(Component):
                 # target difference for such a terminal and a terminal that only
                 # L2 has is reported as a SHAPE retry — which is what §3.9's
                 # "the triple subsumes every trigger" bullet means.
-                return term_slot, end_pc, NO_PRED_TARGET, False
-            return _demote_if_targetless(
+                return term_slot, end_pc, NO_PRED_TARGET, False, sat_dir
+            d_shape = _demote_if_targetless(
                 term_slot,
                 end_pc,
                 _row_target_of(term_rec, wbase),
                 True,
                 wbase + FT_SIZE,
             )
+            return d_shape[0], d_shape[1], d_shape[2], d_shape[3], sat_dir
 
         def _do_finalize(tid):
             """2A.4' T1 §3.9: the FINALIZE stage — allocate, emit, drop.
@@ -2786,7 +2820,9 @@ class BPredUnitV2CL(Component):
             # `finalize(w)` (it is what decides a RETRY before anything is spent),
             # so the read that feeds it cannot sit below the allocation without
             # pretending the ordering does not matter.  It reads and counts only.
-            l2_slot, l2_end, l2_tgt, l2_owned = _vet_l2_members(tid, w)
+            l2_slot, l2_end, l2_tgt, l2_owned, l2_sat_dir = _vet_l2_members(
+                tid, w
+            )
             # --- 2A.6 T7a: §3.9's triple compare, compared and counted ONLY ----
             # Compared in SLOT space (`w['terminal_slot']`), never by list index:
             # the two stages read two different arrays and their member lists are
@@ -2856,6 +2892,8 @@ class BPredUnitV2CL(Component):
                 wrow = _row_at(row_idx)
                 wrow["ft_wbase"] = w["window_base"]
                 wrow["ft_bitmap"] = w["bmap"]
+                wrow["sat_l1_bitmap"] = w["l1_sat_dir"]
+                wrow["sat_l2_bitmap"] = l2_sat_dir
                 if w["ras_ck"] != NO_CKPT:
                     wrow["rasCkIdx"] = w["ras_ck"]
                 if w["ind_ck"] != NO_CKPT:
@@ -3190,7 +3228,7 @@ class BPredUnitV2CL(Component):
             method=_drain_complete, rdy=lambda: True, Type=None
         )
 
-        def _train_both_tables(key, taken, ckpt_idx):
+        def _train_both_tables(key, taken, ckpt_idx, skip_l1=False, skip_l2=False):
             """2A.4' T6 point 5 / RULING 2026-09-30: the resolve trains BOTH
             counter tables, and a collision follows §3.9's port priority with a
             COUNTED DROP.
@@ -3218,7 +3256,11 @@ class BPredUnitV2CL(Component):
             write compatible: the read takes `_state_counters`, this takes
             `_next_counters`, and `up_process` runs finalize before the resolve.
             """
-            req = _make_train_req(key, taken, ckpt_idx)
+            # ADR-0050 D4 in SHADOW: each leg carries its OWN table's verdict,
+            # because the two tables saturate independently (R2) — a member warm
+            # in L1 is not warm in L2, and one flag for both would be a claim
+            # about "the branch" that neither table's state supports.
+            req = _make_train_req(key, taken, ckpt_idx, skip_l1)
             placed_l1 = 0
             if (not s._cpred_l1_train_claim) and s.cpred_train_req.rdy():
                 s.cpred_train_req(req)
@@ -3238,7 +3280,9 @@ class BPredUnitV2CL(Component):
                 return
             placed_l2 = 0
             if (not s._cpred_l2_train_claim) and s.cpred_l2_train_req.rdy():
-                s.cpred_l2_train_req(req)
+                s.cpred_l2_train_req(
+                    _make_train_req(key, taken, ckpt_idx, skip_l2)
+                )
                 s._cpred_l2_train_claim = True
                 placed_l2 = 1
                 s._next_cpred_l2_train_writes = (
@@ -3331,8 +3375,31 @@ class BPredUnitV2CL(Component):
                         flush=True,
                     )
                 s._next_resolve_train = s._next_resolve_train + 1
+                # ADR-0050 D4's filter, computed but NOT applied (shadow).  Three
+                # conjuncts, and the first is not cosmetic: `ft_off` clamps an
+                # out-of-window PC to 0, so without `resident` a bit of some other
+                # branch's slot would decide this branch's training — the same
+                # clamping hazard the residency primitive exists to close.
+                # `not mispredict` is D4's exemption AND its direction source at
+                # once: on a correct prediction the predicted direction is the
+                # resolved one, which is why no `pred_dir` field is needed.
+                ft_off = _member_ft_off(row, pc)
+                skip_l1 = (
+                    resident
+                    and (not bool(ev.bc_resolve_mispredict))
+                    and ((int(row.get("sat_l1_bitmap", 0)) >> ft_off) & 1) == 1
+                )
+                skip_l2 = (
+                    resident
+                    and (not bool(ev.bc_resolve_mispredict))
+                    and ((int(row.get("sat_l2_bitmap", 0)) >> ft_off) & 1) == 1
+                )
                 _train_both_tables(
-                    _last2byte_key(pc, size), taken, row["ckpt_idx"]
+                    _last2byte_key(pc, size),
+                    taken,
+                    row["ckpt_idx"],
+                    skip_l1,
+                    skip_l2,
                 )
             if arms and s._cfg_update_btb_at_resolve:
                 # §3.5's payload is the REQUEST's decode-known classification,

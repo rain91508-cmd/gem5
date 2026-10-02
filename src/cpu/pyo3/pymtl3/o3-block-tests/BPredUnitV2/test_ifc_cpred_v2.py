@@ -21,18 +21,19 @@ from o3.interfaces.bpu_cpred_ifc_v2 import (
     CPredUpdateHistReqV2,
 )
 
-# Spec §1.6.2 batch_lookup_req: {keys[16], count} → {taken_mask[16]}
+# Spec §1.6.2 batch_lookup_req: {keys[16], count} → {taken_mask[16], sat_mask[16]}
+# (ADR-0050 D4: the saturation snapshot is wider decode of the same read)
 BATCH_LOOKUP_REQ_FIELDS = {"keys", "count"}
-BATCH_LOOKUP_RESP_FIELDS = {"taken_mask"}
+BATCH_LOOKUP_RESP_FIELDS = {"taken_mask", "sat_mask"}
 
 # Spec §1.6.2 update_hist_req: {taken_bit} x k ordered
 UPDATE_HIST_FIELDS = {"taken_bit"}
 
-# Spec §1.6.2 train_req: {key, taken, ckpt_idx}.  `squashed` was DELETED by
+# Spec §1.6.2 train_req: {key, taken, ckpt_idx, filter_skip} (ADR-0050 D4).  `squashed` was DELETED by
 # ADR-0048: it routed between a corrective arm and a commit arm, and the model
 # now has exactly one writer (the resolve event, §3.8).  Amending this set is
 # the contract change itself, which is why the pin exists.
-TRAIN_FIELDS = {"key", "taken", "ckpt_idx"}
+TRAIN_FIELDS = {"key", "taken", "ckpt_idx", "filter_skip"}
 
 # Spec §1.6.2 set_ghr_req: {g}
 SET_GHR_FIELDS = {"g"}

@@ -38,6 +38,7 @@ from .interfaces.bpu_cpred_ifc_v2 import (
     CPredSquashToReqV2,
     CPredTrainReqV2,
     CPredUpdateHistReqV2,
+    sat_in_dir,
     slot_fold_for,
 )
 from .storage_manager_cl import StorageManager
@@ -116,6 +117,11 @@ class BimodalV2CL(Component):
         #     @update_ff) ---
         s._next_counters = [0] * cfg_num_entries
         s._next_ghr = [0] * cfg_num_threads
+        # ADR-0050 D4 IN SHADOW — censuses only, no suppression (2A.8d).
+        s._state_sat_skip_correct = 0
+        s._next_sat_skip_correct = 0
+        s._state_sat_skip_wrong = 0
+        s._next_sat_skip_wrong = 0
         # Committed GHR image, per thread.  Bimodal does not feed the GHR
         # into its index; this image is the H0 a `chkpt_alloc` snapshots and a
         # `chkpt_ghr_at` reads back (§1.6.2).  Seeded in BOTH images on reset
@@ -238,8 +244,14 @@ class BimodalV2CL(Component):
 
         # --- The frozen §1.6.2 port surface ---
         def _batch_lookup(req):
+            # ADR-0050 D4: the same read answers `== 3` / `== 0` as well as
+            # `>= 2`, so the predict-time saturation snapshot costs a wider
+            # decode and no second access. Same rule as gshare, one definition
+            # (`sat_in_dir`), because two engines implementing one spec row must
+            # not be able to disagree about what "saturated" means.
             return CPredBatchLookupResp(  # cl_check: allow=R32
-                taken_mask=s._compute_batch_mask(req.keys, req.count)
+                taken_mask=s._compute_batch_mask(req.keys, req.count),
+                sat_mask=s._compute_sat_mask(req.keys, req.count),
             )
 
         # Request-typed ports (the six §1.6.2 request ports).
@@ -318,6 +330,8 @@ class BimodalV2CL(Component):
                 s._next_counters[i] = s._state_counters[i]
             for tid in range(s._cfg_num_threads):
                 s._next_ghr[tid] = s._state_ghr[tid]
+            s._next_sat_skip_correct = s._state_sat_skip_correct
+            s._next_sat_skip_wrong = s._state_sat_skip_wrong
 
             # set_ghr (corrective §3.4-3).  The port carries no tid (§1.6.2),
             # so the write is implicit-tid — see `_cfg_tid_implicit`.
@@ -359,6 +373,10 @@ class BimodalV2CL(Component):
                 s._next_counters = [0] * cfg_num_entries
                 s._state_ghr = [0] * cfg_num_threads
                 s._next_ghr = [0] * cfg_num_threads
+                s._state_sat_skip_correct = 0
+                s._next_sat_skip_correct = 0
+                s._state_sat_skip_wrong = 0
+                s._next_sat_skip_wrong = 0
                 # §3.7 pending-op hygiene: a request buffered in the reset
                 # cycle must be DROPPED, not drained.  `@update_once` runs
                 # after the flip and re-applies the pending ops, so leaving
@@ -379,6 +397,8 @@ class BimodalV2CL(Component):
                     s._state_counters[i] = s._next_counters[i]
                 for tid in range(s._cfg_num_threads):
                     s._state_ghr[tid] = s._next_ghr[tid]
+                s._state_sat_skip_correct = s._next_sat_skip_correct
+                s._state_sat_skip_wrong = s._next_sat_skip_wrong
                 # Layer 5 MUST NOT clear the pending counts: @update_ff runs
                 # BEFORE @update_once in the CL schedule, so clearing here
                 # would destroy the requests the callee methods just buffered.
@@ -431,6 +451,13 @@ class BimodalV2CL(Component):
         """
         idx = s._counter_index(req.key)
         counter = s._next_counters[idx]
+        # ADR-0050 D4 shadow: the cell is read and written anyway; the census only
+        # says whether the predict-time bit would have been right to skip it.
+        if req.filter_skip:
+            if sat_in_dir(counter, req.taken):
+                s._next_sat_skip_correct = s._next_sat_skip_correct + 1
+            else:
+                s._next_sat_skip_wrong = s._next_sat_skip_wrong + 1
         if req.taken:
             s._next_counters[idx] = min(counter + 1, 3)
         else:
@@ -466,5 +493,21 @@ class BimodalV2CL(Component):
             if i < count:
                 idx = s._counter_index(keys[i])
                 if s._state_counters[idx] >= 2:
+                    mask |= 1 << i
+        return mask
+
+    def _compute_sat_mask(s, keys, count):
+        """ADR-0050 D4: strict saturation in each member's OWN predicted direction.
+
+        Mirrors `_compute_batch_mask` key for key and reads the same cells, which
+        is the point: the filter has to be free, and a second access would make
+        the thing it saves more expensive than the write it omits.
+        """
+        mask = 0
+        for i in range(s._cfg_bl_max):
+            if i < count:
+                idx = s._counter_index(keys[i])
+                counter = s._state_counters[idx]
+                if sat_in_dir(counter, counter >= 2):
                     mask |= 1 << i
         return mask
