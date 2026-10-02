@@ -154,12 +154,22 @@ are separate knobs by ruling.
   bne 2482, lw 1731, sw 2392, rvc 1666) and **`rv64ua-p-lrsc` 17416 → 19290** (accept
   2438 → 2478, BAC refused 1350 → 3646).  Four controls say that move is NOT the new law: the
   census is 0 at every bank count; disabling the bound leaves 19290; deleting the new ctor
-  parameter leaves 19290; seeds 1-4 give 19290 here and 17416 on HEAD.  What is sensitive is the
-  **schedule**: the SCHEDHASH reorders 95 of 97 blocks with an unchanged block set, and a
-  scratch tree carrying only HEAD's logic with the MRU scalar reshaped into a one-element list —
-  semantically identical at one bank — lands on a third number, 17389.  That is #42/#32's
-  phenomenon from a new angle (cycle count as a function of block order, not of the model's
-  laws) and is filed under #42, not held against 2A.8b.
+  parameter leaves 19290; seeds 1-4 give 19290 here and 17416 on HEAD.
+  **The schedule-order explanation written here the same day is RETRACTED (2026-10-03).**  Each
+  tree is stable across every arm — HEAD gives 17416 and the current tree 19290 under plain /
+  `DETERMINISTIC_SCHED=1` / `PYTHONHASHSEED` 0,1,7 / `SCHED_PERM_SEED` 1-4 — and two arms of the
+  current tree differing in **80 of 97 block positions** give the same 19290, so reordering does
+  not move this number.  The 17389 "third mode" is invalid too: that scratch made
+  `_pending_mru` a one-element list and `if s._pending_mru:` on a non-empty list is permanently
+  truthy, so it measured a broken instrument, not a mode.  What survives the bisect: the delta
+  lives in `btb_v2_cl.py` (HEAD's BPU + the new BTB still gives 19290), it is not the port bound
+  and not the ctor parameter, and the per-bank MRU slot is worth 18 cycles (scalar → 19272,
+  refuses unchanged at 3646).  **~1856 cycles remain unattributed**, with a signature of +42 FTs
+  predicted / +40 rows allocated / +40 rows released by squash against identical squash,
+  mispredict and LR/SC counts — the same control flow, walked further between events.  Finding it
+  is a trace diff at the first divergent cycle, and it now BLOCKS the per-bank port
+  restructure (which needs a child component per bank: a factory-built port array is invisible to
+  `cl_checker`, probed and confirmed) rather than being a footnote to it.
 - **Suite: 426 passed + 1 xfail** in BPredUnitV2 (413 + the 13 new port pins), BACV2 110,
   FrontEnd 19.
 - **Uncommitted, all of it.** T7a + T7c + the `ready` consolidation/fold (model:

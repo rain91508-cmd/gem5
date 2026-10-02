@@ -2949,3 +2949,32 @@ Delta integrity clean (only phase_executor.py + fu_pool_cl.py, byte-identical to
   pins with the ADR cited — which is the ordering that makes those pins useful: the spec row
   changes first, the contract test follows it, and the diff shows the decision rather than a
   silent widening.
+
+- 2026-10-03 (#42 correction): **I retract the schedule-order explanation I wrote yesterday for
+  the `lrsc` 17416 → 19290 delta.** It was an inference from "the SCHEDHASH reorders 95 of 97
+  blocks" and it is refuted by experiment: HEAD gives 17416 and the current tree 19290 under
+  *every* arm (plain, `DETERMINISTIC_SCHED=1`, `PYTHONHASHSEED` 0/1/7, `SCHED_PERM_SEED` 1-4),
+  and two arms of the current tree differing in 80 of 97 block positions produce the same 19290.
+  Order does not move this number.
+
+  Also invalid: the 17389 I called "a third mode from a semantically null reshape". That scratch
+  turned `_pending_mru` from a scalar into a one-element list; `if s._pending_mru:` is truthy on a
+  non-empty list, so it measured a broken instrument, not a mode — the same class of mistake as
+  the empty-MD5 digest earlier in this project, and the reason a control must be checked to be
+  capable of failing before it is cited.
+
+  What survives the bisect, all of it measured: the delta lives in `btb_v2_cl.py` (HEAD's BPU +
+  the new BTB still gives 19290); it is not the port bound (disabled → 19290, and the deferral
+  census reads 0 at 1/2/4/8 banks); it is not the new ctor parameter (deleted → 19290); the
+  per-bank MRU slot is worth 18 cycles (reverted to a scalar → 19272, refuses unchanged at 3646).
+  **The remaining ~1856 cycles are unattributed.** The census says what kind of change it is:
+  +42 FTs predicted, +40 rows allocated and +40 rows released by squash, with `ALL squashes`,
+  mispredict squashes, LR/SC/store counts and every other architectural number identical — the
+  same control flow, walked further between events. Next step is a trace diff at the first
+  divergent cycle, not more enumeration of candidates.
+
+  **Consequence for the work the user approved:** per-bank ports become a child component per
+  bank (a factory-built port array is invisible to `cl_checker` — probed, and a deliberate R19
+  violation inside a closure produced zero findings), which is a structural edit. Shipping it on
+  an unexplained 1874-cycle difference would make every later measurement ambiguous, so #42 is
+  now a prerequisite with a *localized* cause rather than a mystery.

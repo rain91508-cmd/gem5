@@ -1391,22 +1391,32 @@ bank the writes and leave that shared and the design buys nothing.
   statement that `rdy()` is deliberately coarser than the truth (the shape `predict_ft.rdy()`
   already has, §7.1) plus an assert that the callee's own bank had room, or a different port
   shape. **Open question for the review, not a task to start silently.**
-- **The dark-`lrsc` cycle move this step produced, stated plainly because it is not explained
-  by this step's law.** Dark gate: six of seven ELFs bit-identical to HEAD (add 2453, bge 2726,
-  bne 2482, lw 1731, sw 2392, rvc 1666); `rv64ua-p-lrsc` **17416 → 19290**, with accept
-  2438 → 2478 and BAC's refused cycles 1350 → 3646. Four controls say the bound is not the
-  cause: the census is 0 at every bank count; disabling the bound leaves 19290; deleting the
-  new ctor parameter leaves 19290; and seeds 1-4 give 19290 on the new tree, 17416 on HEAD. The
-  armed gate is bit-identical between the two trees (2457/2730/2486/2396/1670/17420). What IS
-  sensitive is the *schedule*: the new tree's SCHEDHASH reorders 95 of 97 update blocks with an
-  unchanged block set, and a scratch tree carrying **only** HEAD's logic with the MRU triple
-  reshaped from a scalar into a one-element list — semantically identical at one bank — lands
-  on a third number, 17389. That is #42/#32's phenomenon measured from a new direction: on this
-  ELF the cycle count is a function of block ordering, not of the model's laws, and 2A.8b
-  perturbs the ordering without perturbing a law. It is recorded here as evidence for #42 and
-  NOT as a 2A.8b acceptance criterion.
-
-
+- **The dark-`lrsc` cycle move this step produced is REAL, and the explanation I wrote here
+  the same day was wrong and is retracted.**  Dark gate: six of seven ELFs bit-identical to
+  HEAD (add 2453, bge 2726, bne 2482, lw 1731, sw 2392, rvc 1666); `rv64ua-p-lrsc`
+  **17416 → 19290**, with accept 2438 → 2478 and BAC's refused cycles 1350 → 3646.
+  **The retraction:** I wrote that this was schedule-order sensitivity, on the evidence that
+  the new tree's SCHEDHASH reorders 95 of 97 blocks with an unchanged block set. That inference
+  is refuted by direct experiment (2026-10-03): each tree is *stable* across every arm —
+  HEAD gives 17416 under plain / `DETERMINISTIC_SCHED=1` / `PYTHONHASHSEED` 0,1,7 /
+  `SCHED_PERM_SEED` 1-4, and the current tree gives 19290 under all the same arms — and two
+  arms of the current tree that differ in **80 of 97 block positions** produce the *same*
+  19290. Reordering blocks does not move this number. The 17389 I cited as "a third mode from a
+  semantically null reshape" is not evidence either: that scratch swapped a scalar for a
+  one-element list, and `if s._pending_mru:` on a non-empty list is permanently truthy, so it
+  measured a broken instrument.
+  **What is actually established:** the delta lives in `btb_v2_cl.py` (HEAD's BPU + the new BTB
+  still gives 19290), and it is NOT the port bound — disabling the bound leaves 19290, deleting
+  the new ctor parameter leaves 19290, and the deferral census reads 0 at 1/2/4/8 banks. The
+  per-bank MRU slot accounts for 18 cycles (reverting it to HEAD's scalar gives 19272 with the
+  refuses unchanged). **The remaining ~1856 cycles are unattributed.** The census signature says
+  what kind of change it is: `+42` FTs predicted, `+40` rows allocated AND `+40` rows released
+  by squash, with `ALL squashes`, `mispredict squashes`, LR/SC/store counts and every other
+  architectural number identical — the same control flow, walked further between events.
+  Finding that is a trace-diff at the first divergent cycle, and it is a prerequisite for the
+  per-bank port restructure: banking the ports is a structural edit, and shipping it on a number
+  this unexplained would make every later measurement ambiguous. Filed as #42, which is now
+  *cause-localised, not cause-unknown*.
 **2A.8c — D4's saturation bit in SHADOW, then D2 + D3 + D5.** Files: `gshare_v2_cl.py`,
 `bimodal_v2_cl.py`, `interfaces/bpu_cpred_ifc_v2.py`, BPU §2.1's row, both BTB arrays.
 - **Shadow first, and it suppresses nothing.** Sample `sat_i` from the batch read that already
