@@ -171,6 +171,13 @@ class O3Params:
     # larger, BANKED geometry; its checkpoints are the L1 cPred's list, not a
     # second chain. `TAGE` is phase 2B and raises rather than falling back.
     CPredL2Type = "gshare"  # {gshare, bimodal}; "TAGE" -> phase 2B (raises)
+    # ADR-0050 D2: cPred-L1's bank count. Separate from L2's by R2 — the two
+    # levels are two tables with two index spaces, and a sweep that moves them
+    # together cannot attribute a collision to a level. Default 1 is today's
+    # behavior: one bank, and §1.6.2's index rule verbatim with no bank field.
+    # The count itself is D2's open residual (#49 sweeps it); what is ruled is
+    # that a bank is the PC's 2-byte slot field with the hash strictly above it.
+    CPredNumBanks = 1
     CPredL2NumCounters = 8192  # 2 x the cPred-L1 table (larger geometry)
     CPredL2GhrWidth = 20
     # ADR-0049 10: the bank bit comes from the PC's 2-byte slot field and the

@@ -6,6 +6,119 @@
 
 ***
 
+Last updated: 2026-10-04 (**#54 and #32 CLOSED — no model behavior changed in either; both were
+questions left standing. ADR-0050 gains R7, and the only code touched is a comment block.**)
+
+**#54 (BTB flush surface) → ruled "keep the broadcast, do NOT componentize it"** (ADR-0050 R7;
+`btb_v2_cl.py`'s port block corrected). The task's own worry — that an AND-over-banks guard
+"costs a bank sweep its exactness" — is false here, and not by luck: a bank's flush latch is set
+by the broadcast and cleared by the same cycle's `up_process`, so `rdy()` can only be False
+because a flush is already buffered *this* cycle, and with the one caller the array has the AND
+refuses the whole broadcast rather than admitting a partial one. Per-bank flush CALLERS are the
+actively bad option: they would let a caller invalidate a strict SUBSET of banks, the exact state
+§1.6.1's "carries no address" carve-out exists to make unrepresentable and `L1 ⊆ L2` cannot
+describe. Deleting it as dead was rejected on evidence — `git show 99fa4646bf^` of v1's BPU has
+**no caller either**, so this is a specified port that never had a driver, not a v2 regression,
+and removal means rewriting §1.6.1/§3.6/§4.6/§7.1 to delete a surface whose only defect is an
+unconnected event. **What that leaves is filed, not hidden (#55):** `fetch_cl.py:534` issues an
+I-Cache invalidate on a committed store / `fence.i` and stops there, so the BTB keeps records for
+bytes that are gone — not a correctness hole (the stale target is caught by the mispredict it
+causes, which is why `rv64ui-p-fence_i` passes and no suite sees it) but an accuracy gap, and the
+driver this port waits for.
+
+**#32 (resolve names a dead ROB slot) → closed by measurement at the commit boundary, both
+sides.** The defect had already been fixed, merged, gated AND committed by `b874293a19` (P1
+positional stale-drop + P2 squash-tail bound + WB window hold); what survived was the residual I
+filed while retracting a weak-sampling claim about it, never re-tested since. Measured today,
+each tree with its own `tools/diag/commit_log.py --max-cycles 20000`, every process a fresh hash
+seed: parent `e96ab4aaac` raises on `rv64mi-p-pmpaddr` **8/8** (deterministic there); the fix
+commit raises **0 in 4 draws each** over `pmpaddr`/`ma_fetch`/`zicntr`/`instret_overflow`/`bgeu`
+(20 runs, all halt); this session's tree **0 raises in 40 draws** over `bge`/`bgeu`/`bne`/
+`pmpaddr`/`instret_overflow`. Two corrections on the record: the parent's failure is
+DETERMINISTIC, so "only under the unpinned schedule" described the bge/bgeu exposure and not the
+defect; and P1 deliberately KEEPS the raise for positions no SQUASHING SRE covers — the §6 law was
+narrowed, not removed, and now has a measured negative case on four ELFs. Also recorded against
+me: `rv64ui-p-bgeu` did not reproduce at the parent in 8 draws (0/8) though the original note
+claimed 2-of-5 there, which is what a rate at n=5 and a rate at n=8 both being honest and still
+disagreeing looks like.
+
+Previous 2026-10-03 entries below are in reverse order except that 2A.8d precedes 2A.8e/R6;
+left as-is rather than churned.
+
+Last updated: 2026-10-03 (**2A.8d / #50 LANDED, uncommitted — ADR-0050 D6 enabled, and it
+landed as R5: the BB row's two saturation bits became ONE, sampled for both provider tables
+against the row's own direction.** `_train_both_tables` either issues both counter legs or
+counts one filtered event; `CPredTrainReqV2.filter_skip` and the tables' `sat_skip_*` censuses
+are deleted, because grading a skip needs the RMW read the suppression exists to remove. The
+per-table reading was not merely imprecise, it latched: L1 at 3 with L2 at 0 on a correctly
+predicted taken branch ANDed to 1, withheld the only write that could move L2's cell, and
+re-read the same saturated value on every pass — while `_vet_l2_members` incremented
+`member_disagreements` for that very member in that very cycle. Measured
+(`tools/diag/transport_census.py`): lrsc `cpred.train_filtered = 1007` of 1030 events, dark and
+armed alike, writes 23/23; add 13, bge 7; `pair_skew` 0 everywhere. Gate
+(`tools/diag/commit_log.py --max-cycles 20000`, 7 ELFs): commit streams byte-identical to
+pristine HEAD, 0 diff lines on all seven, cycles 2454/2727/2483/1732/2393/2456/7353 unchanged.
+Suites BPredUnitV2 456 + 1 xfail, BACV2 109, FTQ 168, Commit 70, FrontEnd 19. Docs: ADR-0050
+R5 added + D4/D6/D1 status, spec §1.6.2/§2.1/§3.8/§6.5/§7.1. Open from this package: R1's
+bypass law is still a spec rule the model does not implement (stays with D3), and
+`test_frontend_v2_compose.py` needed #52's bank routing — a migration miss now closed.)
+
+***
+
+Last updated: 2026-10-03 (**2A.8e + ADR-0050 R6 LANDED, uncommitted — cPred's bank field is now
+`slot ^ group` (Grey code), after the group field this package first ruled was measured and
+reversed inside the same session.** The per-bank port census (both engines, on the array:
+`port_reads` / `port_read_accesses` / `port_read_collisions` + write and read-write arms + the
+per-bank vector) and `params.CPredNumBanks` are as filed below; what changed is the field the
+census exists to evaluate. `bank = (key>>2) & mask` — ruled on my analysis that the slot bit's
+low bit is dead on 4-byte-aligned code — took `median`'s vetting collisions at the shipped
+2-bank default from 8937 to **12977**, because compressed code makes co-located 2-byte pairs
+commoner than the reasoning assumed. The XOR keeps both distinctions: **8942 @2** (ties slot),
+**3180 @4** (best of the three), and `add`'s dead banks gone (`[14, 11]` vs slot's `[0, 25]`).
+Still PC-only, so §10's "engineered away, not arbitrated" holds; the residual is a counted
+port collision where a window straddles a group boundary (8 members over 4 banks = 4
+collisions), pinned rather than glossed. Gate unchanged by the reversal: seven dark ELFs
+byte-identical at unchanged cycles; 474 + 1 xfail / BACV2 109 / FTQ 168 / FrontEnd 19 /
+Commit 70; both engines, the contract and `params.py` checker-clean, BPU at its own baseline.
+Spec: §1.6.2 now states the banked index form (it never had) and §7.1's port row carries the
+new expression. On the record: this is the second ruling in two days this package measured into
+a reversal — a field choice whose candidates differ by code density is not settled by argument.)
+
+Previously **2A.8e / #45 + D2-part-1 LANDED, uncommitted — cPred's
+"1R1W per bank" became a measured fact instead of a label.** Both counter engines carry a
+per-bank port census on the array (`port_reads` / `port_read_accesses` /
+`port_read_collisions` + write and read-write arms + the per-bank vector), cPred-L1 gets
+`params.CPredNumBanks` threaded through BAC like L2's already is, and
+`tools/diag/transport_census.py` gained `--cpred-banks` / `--cpred-l2-banks`. Gate: seven ELFs
+byte-identical at unchanged cycles (2454/2727/2483/1732/2393/2456/7353); BPredUnitV2 472
+(+16 new pins), BACV2 109, FTQ 168, FrontEnd 19; `cl_checker` clean on both engines and
+params. Three findings, one of them a correction to the ruling: `median`'s vetting path wants
+2.7 cells per read-cycle and reports **16159 collisions at 1 bank → 0 at 8**, so D2's demand is
+real and invisible on the ISA tests (`kmax = 1`); the collision column moves the write column
+too (1166→1080→1153→1184), which is the index-entropy cost arriving in the same run; and
+**`bank = (key >> 1) & mask` wastes its low bit on 4-byte-aligned code** — a 4B branch's
+last-2-byte key is always on an odd slot, so `add` puts everything in bank 1 at 2 banks and
+leaves 4 of 8 banks empty at 8, making `b` nominal banks `b/2` effective (read `bank_reads`,
+not the knob). Also found: `BimodalV2CL._batch_lookup` answered its two masks with two loops
+over the same cells — the second access D4's own comment forbids — now one pass, carried by the
+both-engine pins since the composed default is gshare.)
+
+Previously **#52 LANDED, uncommitted — the BTB's ports became components: one
+`BTBBankV2CL` child per bank owning its sets, its install and fill buffers, its write port and its
+depth-1 MRU slot, and `BTBv2CL` left with NO addressed port at all (only the flush broadcast, routed
+accessors and census sums). The reason is the guard: a CL `rdy()` takes no argument, so a port shared
+by banks can only say "SOME bank has room" (the §1(a) silent drop) or "EVERY bank has room" (safe,
+worth nothing); per-bank ports make it exact because the requester is the only party holding the
+address. Gated on commit-stream identity, not cycle parity — the logs are byte-identical across banks
+1/2/4, and identical against HEAD on all seven ELFs with no schedule pin at all; BPredUnitV2 446+1xf, FTQ 168, BACV2 109; BPU
+checker violations identical to its own baseline. **#53 filed and closed the same day as no-defect: the
+"242 vs 322 retires at banks=4" alarm was `commit_log.py` sampling the ROB head once per cycle against
+`commitWidth = 8`, now fixed to emit the whole retiring batch (which also cures its `IndexError` on
+`ziccid`). What survives the fix is a real, bank-attributable timing effect with the stream held
+identical — add: 883 FTs predicted / 1867 cyc at 1 bank vs 874 / 1838 at 4 — while the deferral censuses
+read 0 in both columns, so #49's "zero defers therefore banking buys nothing" reading is falsified and
+it needs a new instrument. Also filed #54: `btb_flush_req` is wired and called by nothing.**)
+
 Last updated: 2026-10-02 (**ADR 0050 review round 1 complete — all four open questions ruled, and D4 replaced on the user's proposal. The headline: the checkpoint stores no counter VALUE (still rejected) but one SATURATION BIT PER MEMBER, used as a filter that skips a training write iff the prediction was correct AND the counter was already saturated in that direction at predict time; mispredicts always train. The argument that beats the rejected value copy is asymmetry — a value copy can write a wrong number, this bit can only OMIT a write, so staleness is one-directional and confined to same-cell aliasing behind an intervening mispredict (the only events that clear the bit, 3→2 and 0→1, are by definition mispredicts, and those are never suppressed). It rides `ft_bitmap` field for field: same writer (the ending FT, §3.1 step 6), same slot key, same 16 bits — invariant I-A "one member-bearing FT per BB" is what makes that the whole member set — same row lifetime, and §3.4-2's `ft_off` derivation already reaches any member with no new lookup. No new port: `_batch_lookup_method` already reads every member's cell for its `>= 2` direction test, so `== 3`/`== 0` is wider decode of the same 2-bit word. Two bits per member, one per table, because L1 and L2 saturate independently — which makes a one-sided train NORMAL traffic and forces `cpred_train_pair_skew` to be split into dropped_leg vs filtered_leg or it stops meaning what it says. R1: the bypass feeds the PREDICT read for both arrays, and that is what decouples visibility from buffer depth — ADR-0021 §7's install-visibility gate stops being a free consequence of the commit edge and becomes a functional requirement on the bypass, so §7.1 must state the lookup-path younger-reads-older-write law that no spec has ever said. R3: three depth knobs, not two, because a fill's buffer entry holds a whole window while an install's holds one record — an entry-width difference is a class difference. R4 needed a SECOND pass and is on the record as a refutation of my own question wording: the first answer (MSB-will-not-change) is provably equivalent to "the prediction was correct", because direction IS the MSB and no correct-prediction train can move it, so it collapses the filter into ADR-0048's deleted squash-mode, parks every warm branch at 2/1 where one transient anomaly flips its direction, and saves exactly one write per branch warm-up over strict saturation. Ruled: strict saturation. Consequence for D6, which was dead as written: deciding "already saturated" at the resolve means reading the cell, which IS the RMW read the suppression claimed to save — so D6 is now D4's consequence and must drop before the bank is claimed. Sequencing amended: shadow census (right-skip vs wrong-skip) before any write is dropped, and D2's bank sweep runs against FILTERED traffic, because paying 16 banks' entropy cost to parallelize writes the filter suppresses is the one way this design could end up worse than today. Residual open: cPred-L1's bank count (R2). Docs only — no model or test line changed, nothing committed.**)
 
 Previously 2026-09-30 (**T7c LANDED: `ready` is a real BPU->BAC port, BAC holds on it BEFORE the window read, §6.1's `Ready`/`Busy`/`FinalizeStall` are named and derived, and the armed `hist_full` reject is retired per §3.9 (the one-cycle reject stays). Retiring it was first measured as moving `rv64ua-p-lrsc` armed +1874 cycles; **that number is WITHDRAWN** — it was one run each side, and armed `lrsc` is bimodal (17420 / 19294) on BOTH trees, so the delta means nothing and there is a real determinism regression to explain (task #42). Dark byte-identical. The F-72 forward-progress detector had to become configuration-aware in the same package — its `blocked` conjunct was `predict_refused`, a one-cycle signal. On the record: an intermediate double-gate made `ready_hold_cycles` read 0 and I explained that as upstream blocking; it was an unreachable arm.**) Previously 2026-09-30 (**T7a LANDED: §3.9's triple compare exists, censused by reason (`triple_compared`/`retry_shape`/`retry_target`/`retry_total`), consumes nothing, 16 new pins. It paid for itself by refuting its own first result: the retries it reported were two laws the compare had skipped -- the L2 triple must be read over the FT's forward range (BAC filters L1's read by `start_pc`, the probe does not) and step 4b's targetless demote applies to the L2 side too. Amends T6: §2.4 means a non-conditional member is not a counter question, so `member_disagreements` 3 -> 0 and the "non-vacuity" line in T6's acceptance is withdrawn. All ten locally-runnable ELFs now report `retry_total == 0`, so T7b's retry leg may NOT be built on them -- it needs the branch-dense microbench §6.5 already names. L2-off byte-identical.**) Previously 2026-09-29 (**T2a LANDED (`577e4e7145`): BAC consumes the BPU's committed finalized record at P1.5 -- insert verbatim, advance bacPC, post-insert FTQFull -- generation is provisional-only under the flag, and squash/resteer void both outstanding halves. L2-off control byte-identical (bge 2727 / add 2454, 0-line retire diffs). T2b (ready port, o3_control pass-through, first composed L2-on run) is next. Also filed: task #32, a PRE-EXISTING unpinned-schedule resolve-vs-ROB defect that I first mis-attributed to T2a.**) Previously 2026-09-29 (**T1 LANDED (`fdb952715e`): the accept/finalize transport inside the BPU -- provisional accept allocates nothing, finalize allocates and emits the FTQInsertReq-shaped record; L2-off stays byte-identical, two 2A.1 pins amended to the new contract. Next is T2 (BAC consumes the finalized record).**) Previously 2026-09-29 (**RULING A adopted: 2A.2B + 2A.4 + 2A.5 merge into one package 2A.4′ -- the accept/finalize split cannot be inert at latency 0, because BAC's up_tick precedes the BPU's up_process and BAC's FTQ insert needs the finalize-produced `bb_idx`. It lands behind `cfg_l2_enable` in stages T1-T4, T1 dispatched to an implementer copy. Earlier same day: 2A.3 landed (BAC's two-PC split, cycle-exact, parity assert mutation-verified) and 2A.2 part A landed (in-flight record + accept/finalize censuses). See the 2026-09-29 Current-Focus entries.**) Previously 2026-09-29 (**2A.3 LANDED: BAC's two-PC split (`lookaheadPC` read by generation, advanced on the provisional response; `bacPC`/FTQ only on the finalize leg), cycle-exact with byte-identical retire logs, 7 new BACV2 pins, parity assert mutation-verified. Same day, earlier: 2A.2 split into two parts -- part A (in-flight record + accept/finalize censuses) landed and inert at latency 0; part B (relocating allocation into `_finalize_window`) root-caused by two probes: a deeper call frame changes nothing (3 passed), allocating from `up_process` later in the cycle breaks bge in 3 s -- so the blocker is timing, not framing, and the relocation belongs with the provisional-response latch (2A.5). See the 2026-09-29 Current-Focus entries.**) Previously 2026-09-28 (**ADR-0049 written — the complete L1/L2 multi-cycle BPU design, superseding and merging ADR-0021 — and the v2 BPU/BAC block specs updated with its configuration-scoped sections (§1.8/§3.9/§6.1/§7.1 and §4.6). Standing rule adopted: `seqnum` is diagnostic-only. Earlier same day: doc audit of the v2 specs + ADRs 0021/0047/0048 (7 wrong/stale statements fixed, status prose moved to plans). All docs-only; no code or test changed in either pass, and no commit.**) Previously 2026-09-26 (P7 squash ranges -> allocation positions MERGED to canonical (22 model files; ADR 0010 + ROB Block Spec §3.6.1-3.6.3). ADR-0048 resolve-time training (Step 1 of the L1/L2 BPU) COMMITTED as `96ee4e7923` and merged with it -- 8 code files auto-merged clean, gate ELFs still add 2453 / bne 2482 / illegal 4575 / lrsc 19290.)
@@ -25,6 +138,135 @@ Last updated: 2026-09-26 (**P7 — squash ranges → allocation positions — ME
 ## Current Focus
 
 ## Current Focus
+
+**2026-10-03 — 2A.8e (ADR-0050 D2 part 1) + #45 LANDED, worktree only: cPred's "1R1W per
+bank" became a measured fact, and the first row corrected the ruling.** Both counter engines
+now carry the port census **on the array** — `port_reads` / `port_read_accesses` /
+`port_read_collisions`, plus the write and read-write arms and the per-bank vector — which is
+the #52 lesson applied to cPred: a bound mirrored on the requester is a second place for it to
+be wrong, and the BPU's `cpred_l2_reads` counts requests issued, not banks addressed.
+`params.CPredNumBanks = 1` reaches L1 the way `CPredL2NumBanks` reaches L2, and
+`transport_census.py` gained `--cpred-banks` / `--cpred-l2-banks` — patching `BACV2CL.construct`
+rather than the BPU's, because BAC passes both counts explicitly and rebinding an ignored
+default is how a sweep row comes to read as "banking does nothing".
+
+Measured (`--elf riscv-tests/benchmarks/median.riscv --l2 1 --cpred-l2-banks 1|2|4|8|16`):
+collisions **16159 → 8937 → 5767 → 0 → 0** across 25.5k vetting reads in 9.3k read-cycles, so
+the demand is real, it lives on the READ side, and `add` reports 0 at every bank count because
+`kmax = 1` — the ISA corpus cannot see this resource at all. Two findings the ruling missed,
+both in ADR-0050's D2 section: **the low bank bit is dead on 4-byte-aligned code** (a 4B
+branch's last-2-byte key always lands on an ODD slot, so `add` puts all 25 reads in bank 1 at
+two banks and leaves 4 of 8 banks empty at eight — `b` nominal banks are `b/2` effective, and
+#49 must read `bank_reads`, not the knob), and the **write column moves with the bank count**
+(1166/1080/1153/1184) on identical stimulus, which is the index-entropy price arriving in the
+same screen as the collision win, so no bank count may be chosen from collisions alone.
+
+Deliberately not done: the storage stays one flat array and the guard stays array-wide, because
+a collision is counted and never stalled (§7.1's "counted, not asserted"), and a per-bank
+refusal is #52's `rdy()`-takes-no-argument problem needing a bank to be a component — which
+belongs with D3, since a deferred read is safe only once the bypass can feed the next lookup
+(R1). L1's count stays unruled: 1 is where the sweep starts, not what it concludes.
+
+Found on the way: `BimodalV2CL._batch_lookup` answered `taken_mask` and `sat_mask` with two
+loops over the same keys, re-reading every cell — the second access D4's own comment forbids,
+in the engine whose comment says it is avoided. Collapsed to one pass (behavior-identical), so
+the two engines report identical traffic for an identical window; the composed default is
+gshare at both levels, so that fix is carried by the both-engine pins, not by the ELF streams.
+Gate: seven ELFs byte-identical at unchanged cycles; BPredUnitV2 472 (+16), BACV2 109, FTQ 168,
+FrontEnd 19; `cl_checker` clean on both engines and `params.py`, BAC at its own 1-error baseline.
+
+**2026-10-03 — 2A.8d LANDED (#50), worktree only: ADR-0050 D6 is enabled, and it landed as
+R5 — one row bit for the provider pair instead of R2's two.** `_train_both_tables` now takes
+the row's `sat_bitmap` bit and either issues both counter legs or counts ONE filtered event;
+`CPredTrainReqV2` lost the `filter_skip` field 2A.8c carried, and the tables lost
+`sat_skip_correct`/`sat_skip_wrong` with it, because grading a skip needs the RMW read D6
+exists to remove. **Why the bit had to be merged before any write was suppressed:** the row's
+per-table bits were each sampled against *that table's own* predicted direction, while the
+resolve reads them as "saturated in the direction the run went" — true for L1 (whose direction
+`not mispredict` equates to the resolved one) and false for L2, whose answer S15 exists to make
+free to differ. L1 at 3 with L2 at 0 on a correctly-predicted taken branch therefore ANDed to
+1, withheld the one write that could move L2's cell, and re-set the same bit from that cell's
+value on every later pass: a **latch**, not D4's admitted one lost step, with the model
+incrementing `member_disagreements` on that member in that same cycle. R5's rule: ONE bit, the
+conjunction of both tables saturated against **one** direction (the row's), which is also the
+only conjunction that is not the latch case — an AND of per-table-direction bits is 1 exactly
+when the two tables saturate in opposite directions.
+Measured (`tools/diag/transport_census.py`): lrsc dark and armed both
+`cpred.train_filtered = 1007` with `writes l1=23 l2=23`; add 13/20+20; bge 7/40+40;
+`pair_skew` and `member_disagreements` 0 on every ELF, so the latch case is reachable in this
+corpus only as the constructed pin, mutation-checked by re-aiming the L2 term at L2's own
+direction (that single line flips `test_opposite_saturation_in_the_two_tables_clears_the_bit`
+and nothing else). Gate: `rv64ui-p-{add,bge,bne,lw,sw}` + `rv64uzba-p-add_uw` +
+`rv64uziccid-p-ziccid` commit streams **byte-identical to pristine HEAD** (0 diff lines × 7) at
+identical cycles 2454/2727/2483/1732/2393/2456/7353 — the acceptance claim for a filter whose
+every omission is a no-op. Suites: BPredUnitV2 456 + 1 xfail, BACV2 109, FTQ 168, Commit 70,
+FrontEnd 19. Docs: ADR-0050 (status → ACCEPTED/landing, D4's "two bits" paragraph superseded,
+R2 marked superseded, **R5** added, D6 marked landed), spec §1.6.2 `train_req`, §2.1
+`sat_bitmap`, §3.8's pseudocode + predicate row + the event/write distinction paragraph, §6.5's
+new filter anchor, §7.1's port row. `cl_checker` unchanged at this file's own baseline.
+**Two findings filed against the next package:** `_vet_l2_members` iterates the members the L2
+*array* returns, so an unsettled install reads as a cold counter through the `count == 0`
+early-out (a fixture needs `settle(extra=1)` after `install_both`), and R1's lookup-path law (a
+predict read observing an in-flight write) is a spec rule the model still does not implement —
+it stays with 2A.8c's remaining D3 work. Also fixed: `test_frontend_v2_compose.py` still called
+`btb.update_req` directly, a #52 migration miss.
+
+**2026-10-03 — #52 LANDED, worktree only (nothing staged or committed — review via
+`git diff HEAD`): the BTB's ports become components, closing the remaining half of ADR-0050 D1.**
+`BTBBankV2CL` is new — the old array restricted to one bank's sets, taking the array's geometry plus
+a `cfg_bank_id`, translating global→local set index at its boundary and ASSERTING on a request that
+names a set belonging to a sibling; its MRU slot is a plain scalar again. `BTBv2CL` was rewritten as a
+container holding `cfg_num_banks` of them and keeps **no addressed port**: no `window_req`, no
+`update_req`, no `fill_req` — only the flush broadcast (the one request with no address to route on,
+AND-over-banks) plus routed accessors (`bank_of`, global `_win_index`, `committed_window`,
+`agrees_committed`) and census sums. The BPU's four BTB legs became per-bank `CallerIfcCL` arrays
+routed by one `s._bank_of(array, pc)` accessor, L1 and L2 independently since their bank counts are
+independent (R2), and the BPU's forwarding `btb_window_req.rdy()` became the AND over banks with an
+assert in `_btb_window` that the ROUTED port is free. Why a guard was the whole problem, stated once
+because it is the finding: a CL `rdy()` takes no argument, so a port shared by banks can answer only
+"SOME bank has room" — the §1(a) silent drop, a read accepted on a sibling's availability losing its
+own bank's promotion — or "EVERY bank has room", safe and worth nothing. Per-bank ports dissolve it
+because the requester is the only party holding the address. This closed 2A.8b's open question by its
+SECOND option, not the first: no spec statement was needed that `rdy()` is coarser than the truth.
+**Gate, on this package's rule (commit-stream identity, never cycle parity): with
+`PYMTL3_DETERMINISTIC_SCHED=1`, `tools/diag/commit_log.py` logs are byte-identical across
+`btb_num_banks` ∈ {1,2,4} AND between this tree and HEAD (`9ea90f547d`) on six ELFs** — add 2454, bge
+2727, bne 2483, lw 1732, sw 2393, uzba-p-add_uw 2456, all `# HALTED exit=1`. Numbers thrown around
+mid-session for add (1867 / 2453 / 1838) are RESTATED, not retracted: 1867 and 1838 are `transport_census.py` at banks 1 and 4, 2454 is `commit_log.py` at banks 1, each stable on repeat — the two harnesses just have different cycle baselines, so a cycle number means nothing without naming the harness that produced it.
+suites green per directory: BPredUnitV2 **446 passed + 1 xfail** (was 442; +3 pins new, and
+`test_btb_v2_cl.py`'s DUT re-aimed from the array to `BTBBankV2CL`, since every §3.6 storage law it
+pins now lives in a bank), FTQ 168, BACV2 109. `cl_checker`: both BTB files clean in normal and
+`--fv-strict`; the BPU's violation set is IDENTICAL to its own baseline (45 errors / 1 warning) with
+one extra waiver absorbed — the new waiver is R26 on the single `bank_of` accessor (a pure child
+accessor, the same class as this file's two pre-existing `committed_window`/`agrees_committed` calls),
+and R_FV12 forced the banks to be built by a `const_func` factory instead of a list comprehension. **A
+pymtl3 fact worth keeping: children are registered by the ASSIGNMENT that binds them to the parent,
+so a `[None] * n` template filled element-by-element elaborates as bare Python objects with no
+`construct()` run on them — the symptom is an `AttributeError` for a helper the child never got to
+define, not a missing component.**
+**The false alarm this step produced, and what it left behind that is real (#53, closed
+no-defect).** The first gate read `rv64ui-p-add` retiring 242 instructions at banks=4 against 322 at
+banks 1-2, one instruction missing after each of 80 redirect boundaries, test passing anyway. It was
+the INSTRUMENT: `tools/diag/commit_log.py` sampled the ROB head once per cycle while `commit_cl`
+retires up to `commitWidth = 8` per cycle (`params.py:214`), so any change in how many instructions
+share a commit cycle changes the line count and nothing else. The register values refuted the claim on
+the spot — at 4 banks `add a4,a1,a2` still yields 2 / 0xa / -32768, which needs the supposedly-skipped
+`li a2,1` to have run. Fixed in `commit_log.py` (emit every entry with seqnum in `(prev_cmt_sn,
+cmt_sn]`, the rule `run_o3_trace.py:306` already documented; the same edit also cures the `IndexError`
+on a non-integer destination that had made `rv64uziccid-p-ziccid` unloggable). After the fix banks 1
+and 4 are **byte-identical WITHOUT any pin** on all seven locally runnable ELFs — stronger than the
+pinned result first reported here, and the reason the earlier 242-vs-322 line counts and the "wrong
+stream" phrasing are struck from this file, the ADR and the plan.
+**What banking actually buys, now measured:** `rv64ui-p-add` reads 883 FTs predicted / 1867 cycles at 1
+bank against 874 / 1838 at 4 (2 reps per cell, stable within a bank count, so bank-attributable rather
+than an ordering draw), and every locally runnable ELF is faster at 4 banks. The install and fill
+deferral censuses are **0 in both columns** — which falsifies 2A.8b's reading here that a zero defer
+count means the bank count buys nothing at one thread. The census localises where it comes from: the
+whole printout is identical at 1 and 4 banks except cycles and FTs predicted, and the `k` histogram
+says the nine are all EMPTY windows (`{0: 861, 1: 22}` → `{0: 852, 1: 22}`) — every branch-bearing
+window is predicted the same either way. So it is neither a port waiting nor a prediction arriving
+sooner; it is fetch work behind a redirect that lands inside a window, and no census has an instrument
+for that yet (#49 amended). Also filed #54: `btb_flush_req` is wired and called by nothing.
 
 **2026-10-03 (second merge) — merged `origin/pycpu` again (`fe38a6dd43` LSQ spec re-sync +
 dead-interface sweep: drain FSM, `squash_complete`, `ldstq_count`, `tlbi addr`, `inst_list_idx`; plus

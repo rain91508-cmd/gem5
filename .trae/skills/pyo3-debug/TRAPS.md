@@ -978,3 +978,46 @@ Two failure modes that pass a whole-file `py_compile` yet blow up at
    over `construct()`'s locals). Signature: `NameError: name '<helper>' is not
    defined` at first tick. **Rule:** expose construct helpers on `s` (`s._h =
    _h`) and call `s._h(...)` from module-level code.
+
+## Trap #33 — a commit-log diff can under-print N-wide commit; check the sampler before believing a wrong-stream claim
+
+Discovered 2026-10-03 while gating a BTB bank split (#52 → #53, closed no-defect).
+
+**Symptom.** Two configurations of the SAME model, compared through
+`tools/diag/commit_log.py`, produce different retire COUNTS on a deterministic ELF — one
+reports 242 committed instructions, the other 322 — and BOTH end `# HALTED exit=1`. The
+missing entries are one instruction after each taken-redirect boundary, which reads
+exactly like "a redirect landed one instruction past its target", i.e. like a functional
+defect that a config knob can reach.
+
+**Cause.** `commit_log.py` sampled the ROB **head** once per cycle and printed at most one
+instruction per committed cycle, while `CommitCL` retires up to `P.commitWidth = 8` per
+cycle (`params.py:214`; `rob_retire_count = s._cfg_commit_width`). Any change that shifts
+HOW MANY instructions share a commit cycle therefore changes the line count while the
+architectural stream is untouched. `tools/run_o3_trace.py:306` documents the correct rule
+("emitting only the pre-tick head would drop the rest of the batch"); the lightweight
+logger had never been brought in line with it.
+
+**Rule.** Before concluding "the model executed differently", test the INSTRUMENT on data
+that does not depend on how many lines it printed:
+1. **Compare register VALUES, not line counts.** Here the "wrong" stream still retired
+   `add a4,a1,a2 = 2 / 0xa / -32768`, which is impossible unless the supposedly-skipped
+   `li a2,1` ran. One such check ends the question.
+2. **Look the address up in the gold trace**, in BOTH directions: the model was said to
+   skip `0x800001b0`, and `spike-traces/<test>.trace` contains `li a2, 1` at that PC —
+   so ask what the CL's own neighborhood looks like before assuming the CL is wrong. Note
+   `diff_spike.py` can also mis-align on its own (it reported a mismatch at
+   `0x800000e0 csrwi mnstatus, 8`, which the CL does execute).
+3. **Never use a seqnum DELTA as a retire count.** `_state_last_committed_seqnum` jumps by
+   hundreds across a squash, so `cmt_sn != prev_cmt_sn` counts committed CYCLES; a probe
+   built on it reported `max_pops_in_one_cycle=681`, which is nonsense on its face and was
+   the signal that the probe, not the model, was wrong.
+
+**Corollary, same trap family — a cycle number means nothing without its harness.** For the
+same ELF and same configuration, `transport_census.py` reads 1867 cycles and
+`commit_log.py` reads 2454 (each stable on repeat). Sweep and gate numbers are comparable
+only within one harness, and a "cycle drift" found by comparing across harnesses is an
+artifact. The same session also lost a comparison to a bash bug: `> new_${t}_${b}.log`
+inside a loop where `$t_` parses as one name collapses every file to `new__1.log`, so
+every ELF silently overwrites the last — quote or brace-test filenames, and hash each run
+immediately if you cannot rewrite the loop.

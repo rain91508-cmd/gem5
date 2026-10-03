@@ -111,7 +111,26 @@ def main():
         help="build the core with cfg_l2_enable and this predict_latency "
         "(>= 1); omit for the one-cycle configuration",
     )
+    parser.add_argument(
+        "--btb-banks",
+        type=int,
+        default=None,
+        help="BTB-L1 bank count (ADR-0050 D1). #52 makes a bank a component with "
+        "its own ports, so the bank count changes the STRUCTURE a schedule is "
+        "ordered over — which moves the cycle count without moving a law. That "
+        "means the only honest cross-bank comparison is the committed stream, and "
+        "this flag exists to produce two of them. Omit to keep the default (1).",
+    )
     args = parser.parse_args()
+
+    if args.btb_banks is not None:
+        from o3.bpred_unit_v2_cl import BPredUnitV2CL
+
+        from transport_census import _set_ctor_default
+
+        _set_ctor_default(
+            BPredUnitV2CL.construct, "cfg_btb_l1_num_banks", args.btb_banks
+        )
 
     if args.elf:
         elf_path = args.elf
@@ -156,33 +175,55 @@ def main():
         if dut.halted:
             print(f"# HALTED cyc={cycle} exit={dut.exit_code}", flush=True)
             break
-        # Capture ROB head BEFORE the tick (commit reads head, retires it).
-        head_info = None
+        # Pre-tick snapshot of EVERY live ROB entry, keyed by seqnum.
+        #
+        # Batch commit retires up to `commitWidth` entries in ONE tick, so
+        # sampling only the head printed at most one instruction per committed
+        # CYCLE and silently dropped the rest of the batch. This is not a
+        # cosmetic gap: it made a run with wider batch commit look like a run
+        # that retired FEWER instructions, which is exactly how task #53 came to
+        # be filed against a bank count that turned out to be innocent. The
+        # entries that retire this tick are those with seqnum in
+        # (prev_cmt_sn, post-tick cmt_sn] — the same rule
+        # `tools/run_o3_trace.py:306` documents.
+        snap = None
         if rob._state_count[0] > 0:
-            hp = rob._state_head_ptr[0] % rob._cfg_rob_size
-            entry = rob._state_rob_entries[hp]
-            dests = []
-            for d in range(entry.num_dests):
-                fr = entry.flat_dest_reg[d]
-                cls = fr.reg_class
-                idx = fr.index
-                pr = entry.phys_dest_reg[d]
-                pval = prf.state_int[pr.flat_index] & 0xFFFFFFFFFFFFFFFF
-                dests.append((cls, idx, pr.flat_index, pval))
-            head_info = (entry.pc, entry.seqnum, dests)
+            snap = {}
+            hp = rob._state_head_ptr[0]
+            for i in range(rob._state_count[0]):
+                entry = rob._state_rob_entries[
+                    (hp + i) % rob._cfg_rob_size
+                ]
+                dests = []
+                for d in range(entry.num_dests):
+                    fr = entry.flat_dest_reg[d]
+                    pr = entry.phys_dest_reg[d]
+                    try:
+                        pval = (
+                            prf.state_int[pr.flat_index]
+                            & 0xFFFFFFFFFFFFFFFF
+                        )
+                    except IndexError:
+                        # A destination outside the integer file (float/vector):
+                        # no int-file slot to read, so log the write with no
+                        # value instead of aborting the whole trace.
+                        pval = 0
+                    dests.append((fr.reg_class, fr.index, pr.flat_index, pval))
+                snap[entry.seqnum] = (entry.pc, entry.seqnum, dests)
         dut.sim_tick()
         cmt_sn = commit._state_last_committed_seqnum[0]
-        if cmt_sn != prev_cmt_sn and head_info is not None:
-            pc, seq, dests = head_info
-            print(f"core 0: 0x{pc:08x} seq={seq}", flush=True)
-            for cls, idx, pid, pval in dests:
-                if cls == 0 and idx < 32:  # IntRegClass
-                    nm = RV_NAMES.get(idx, f"x{idx}")
-                    print(
-                        f"core 0: 0 0x{pc:08x} x{idx} 0x{pval:016x}  "
-                        f"({nm}=P{pid})",
-                        flush=True,
-                    )
+        if cmt_sn != prev_cmt_sn and snap is not None:
+            for sn in sorted(s2 for s2 in snap if prev_cmt_sn < s2 <= cmt_sn):
+                pc, seq, dests = snap[sn]
+                print(f"core 0: 0x{pc:08x} seq={seq}", flush=True)
+                for cls, idx, pid, pval in dests:
+                    if cls == 0 and idx < 32:  # IntRegClass
+                        nm = RV_NAMES.get(idx, f"x{idx}")
+                        print(
+                            f"core 0: 0 0x{pc:08x} x{idx} 0x{pval:016x}  "
+                            f"({nm}=P{pid})",
+                            flush=True,
+                        )
         prev_cmt_sn = cmt_sn
 
 

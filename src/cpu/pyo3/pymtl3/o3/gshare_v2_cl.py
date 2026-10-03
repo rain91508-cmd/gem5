@@ -51,6 +51,7 @@ Layer discipline (CL 5-layer pattern)
 from pymtl3 import *
 
 from .interfaces.bpu_cpred_ifc_v2 import (
+    bank_field,
     CPredBatchLookupReq,
     CPredBatchLookupResp,
     CPredChkptAllocReq,
@@ -87,16 +88,20 @@ class GshareV2CL(Component):
         it ONLY in the commit arm (`train_req(squashed=0)`).  The mode is the
         single routing decision (§3.3 / D4) — there is no per-member flag.
     cfg_num_banks : int
-        2A.4' T6 / ADR-0049 §10 (S15/S21b): the number of REAL BANKS in the
-        counter table, a power of two, `1` by default.  At `1` the index rule is
-        §1.6.2's verbatim and this instance is bit-identical to every pre-T6
-        cPred-L1.  At `>= 2` the LOW `log2(cfg_num_banks)` index bits are the
-        bank field and are taken from the PC's 2-byte slot field ALONE; the
-        group, the slot fold and the path history are then applied STRICTLY
-        ABOVE that field, which is what makes the per-member batch read of a
-        co-located pair structurally conflict-free instead of arbitrated.  A
-        hash that reaches the bank field voids the property (§10), so the bank
-        bits are masked OUT of everything except the PC.
+        2A.4' T6 / ADR-0049 §10 (S15/S21b), bank field ruled twice on 2026-10-03
+        (ADR-0050 D2): the number of REAL BANKS in the counter table, a power of
+        two, `1` by default.  At `1` the index rule is §1.6.2's verbatim and this
+        instance is bit-identical to every pre-T6 cPred-L1.  At `>= 2` the LOW
+        `log2(cfg_num_banks)` index bits are the bank field, taken from the PC as
+        `slot ^ group` (Grey code) by the contract's `bank_field()`, with the fold
+        and the path history applied STRICTLY ABOVE that field.  A hash that
+        reaches the bank field voids the property (§10), so the bank bits are
+        masked OUT of everything except the PC.  One bit answers to both parities
+        this way: a 4-byte member's slot bit 0 is fixed by its SIZE, so the group
+        bit carries its spread, and two 2-byte members of one group share a group,
+        so the slot bit separates them.  The residual is a PORT collision, counted,
+        never an alias — see `_counter_index` for both rulings and what each
+        measured like.
     cfg_chkpt_reader : callable or None
         2A.4' T6: "one list of images, two readers, not a second parallel
         chain".  `None` (default) = THIS instance owns the checkpoint
@@ -254,16 +259,50 @@ class GshareV2CL(Component):
         #     @update_ff) ---
         s._next_counters = [0] * cfg_num_counters
         s._next_ghr = [0] * cfg_num_threads
-        # ADR-0050 D4 IN SHADOW: two counters, one census, and no suppression.
-        # `sat_skip_correct` counts trains the predict-time bit would have skipped
-        # where the RMW read (which shadow mode still performs) confirms the cell
-        # is STILL saturated in that direction; `sat_skip_wrong` counts the ones it
-        # would have skipped and the cell had already de-saturated — the aliasing
-        # case, and the only number that says whether D6 is safe to enable at all.
-        s._state_sat_skip_correct = 0
-        s._next_sat_skip_correct = 0
-        s._state_sat_skip_wrong = 0
-        s._next_sat_skip_wrong = 0
+
+        # --- ADR-0050 D2: the per-bank PORT census --------------------------
+        # §7.1 declares this table "1R1W **per bank**", and the law is about the
+        # BANK, so the census lives here rather than as a mirror on the BPU (the
+        # #52 lesson: a bound stated in two places is wrong in whichever one
+        # nobody reads).  Three facts come out of one per-cycle arrival vector:
+        #   bank_reads[b]        lifetime counter reads served by bank b — the
+        #                        direct evidence of §10's "an FT's members land in
+        #                        distinct banks by construction", which is only
+        #                        evidence if it can be uneven.
+        #   port_read_accesses   bank-reads a cycle actually demanded (1 per bank
+        #                        that saw any read).
+        #   port_read_collisions reads - accesses: the cells a 1R-per-bank array
+        #                        was asked for and CANNOT serve in that cycle.
+        # The identity `reads == accesses + collisions` is pinned, because a
+        # census that cannot be reconciled against its own inputs is a number and
+        # not a measurement.
+        #
+        # NOTHING here changes an answer: the model still returns the whole batch
+        # in one cycle, exactly as §7.1's "collisions counted, not asserted"
+        # says.  That is what makes the instrument safe to add before the sweep,
+        # and it is also the divergence D3's bypass buffers exist to close.
+        # Two READ vectors, not one, and R14a is only the proximate reason.
+        # `batch_lookup_req` is the predict path's one-call-for-the-window;
+        # `counter_at` is the L2 vetting path's one-call-per-member. They arrive
+        # on different ports of §1.6.2's surface and R3's taxonomy keeps them
+        # distinct everywhere else, so merging them into one accumulator would
+        # make the census answer "how busy was bank b" and lose "which path made
+        # it busy" — the one question a sweep at two levels still needs to ask.
+        s._pending_batch_reads = [0] * cfg_num_banks
+        s._pending_cell_reads = [0] * cfg_num_banks
+        s._pending_bank_writes = [0] * cfg_num_banks
+        s._state_bank_reads = [0] * cfg_num_banks
+        s._state_bank_writes = [0] * cfg_num_banks
+        s._next_bank_reads = [0] * cfg_num_banks
+        s._next_bank_writes = [0] * cfg_num_banks
+        s._state_port_read_accesses = 0
+        s._state_port_read_collisions = 0
+        s._state_port_write_collisions = 0
+        s._state_port_rw_conflicts = 0
+        s._next_port_read_accesses = 0
+        s._next_port_read_collisions = 0
+        s._next_port_write_collisions = 0
+        s._next_port_rw_conflicts = 0
 
         # ------------------------------------------------------------------
         # CalleeIfcCL method bodies (Layer 1 — combinational)
@@ -288,6 +327,10 @@ class GshareV2CL(Component):
             for i in range(s._cfg_bl_max):
                 if i < req.count:
                     idx = s._counter_index(req.keys[i], ghr)
+                    bank = s._bank_of_index(idx)
+                    s._pending_batch_reads[bank] = (
+                        s._pending_batch_reads[bank] + 1
+                    )
                     counter = s._state_counters[idx]
                     taken = counter >= 2
                     if taken:
@@ -297,6 +340,19 @@ class GshareV2CL(Component):
             return CPredBatchLookupResp(  # cl_check: allow=R32
                 taken_mask=mask, sat_mask=sat
             )
+
+        def _counter_at_method(key, ghr):
+            """One cell, at an explicit image — the L2 vetting read (§1.8).
+
+            Census-bearing for the same reason the batch read is: this is a port
+            access, and D2's whole claim is that the port is per bank. A shared
+            reader calls here once per BTB-resident member, so a `k`-member window
+            is `k` reads on this table in one cycle whatever the batch path did.
+            """
+            idx = s._counter_index(key, ghr)
+            bank = s._bank_of_index(idx)
+            s._pending_cell_reads[bank] = s._pending_cell_reads[bank] + 1
+            return s._state_counters[idx]
 
         def _update_hist_req_method(req):
             """Buffer one speculative GHR push (I3); drained in order."""
@@ -392,6 +448,12 @@ class GshareV2CL(Component):
                 s.chkpt_squash_to(s._cfg_tid_implicit, req.ckpt_idx)
 
         # --- The frozen §1.6.2 port surface ---
+        # R20 waived: the pending vector this writes is a per-bank ACCUMULATOR,
+        # not a bounded queue — one slot per bank, `+= 1` per arrival, drained and
+        # zeroed by `up_process` every cycle.  There is no capacity to overflow and
+        # therefore no guard that could say anything except `True`, which is the
+        # same reasoning as the BTB banks' `window_req` waiver (#52).
+        # cl_check: allow=R20
         s.batch_lookup_req = CalleeIfcCL(
             method=_batch_lookup_method, rdy=lambda: True, Type=CPredBatchLookupReq
         )
@@ -441,10 +503,9 @@ class GshareV2CL(Component):
             rdy=lambda: True,
             Type=None,
         )
+        # cl_check: allow=R20  (accumulator, as for `batch_lookup_req` above)
         s.counter_at = CalleeIfcCL(
-            method=lambda key, ghr: s._state_counters[s._counter_index(key, ghr)],
-            rdy=lambda: True,
-            Type=None,
+            method=_counter_at_method, rdy=lambda: True, Type=None
         )
         # The two list-shape queries are the owner's too: with a shared reader
         # there is no list HERE to ask about (2A.4' T6).
@@ -476,8 +537,16 @@ class GshareV2CL(Component):
                 s._next_counters[i] = s._state_counters[i]
             for tid in range(s._cfg_num_threads):
                 s._next_ghr[tid] = s._state_ghr[tid]
-            s._next_sat_skip_correct = s._state_sat_skip_correct
-            s._next_sat_skip_wrong = s._state_sat_skip_wrong
+            # ADR-0050 D2: the port census follows the same shadow discipline as
+            # the counters, so a cycle that never reaches step 5 cannot lose a
+            # count and `up_gshare` stays a plain commit.
+            for b in range(s._cfg_num_banks):
+                s._next_bank_reads[b] = s._state_bank_reads[b]
+                s._next_bank_writes[b] = s._state_bank_writes[b]
+            s._next_port_read_accesses = s._state_port_read_accesses
+            s._next_port_read_collisions = s._state_port_read_collisions
+            s._next_port_write_collisions = s._state_port_write_collisions
+            s._next_port_rw_conflicts = s._state_port_rw_conflicts
 
             # 1. update_hist: k ordered 1-bit pushes (I3), applied in issue
             #    order, one bit each.
@@ -506,6 +575,42 @@ class GshareV2CL(Component):
                 if i < s._pending_train_count:
                     s._do_train(s._pending_train_req[i], i)
             s._pending_train_count = 0
+
+            # 5. ADR-0050 D2: fold THIS cycle's port arrivals into the census.
+            #    LAST, because step 4 is what buffers the writes; and the pending
+            #    vectors are cleared HERE (the last consumer), not in `up_gshare`,
+            #    which runs before this block in the CL schedule.
+            #    `accesses` counts a bank ONCE per cycle however many cells it was
+            #    asked for, so `reads == accesses + collisions` holds by
+            #    construction — the identity the pins reconcile against, and the
+            #    reason a bank that quietly stopped being counted cannot pass.
+            for b in range(s._cfg_num_banks):
+                rd = s._pending_batch_reads[b] + s._pending_cell_reads[b]
+                wr = s._pending_bank_writes[b]
+                if rd > 0:
+                    s._next_port_read_accesses = (
+                        s._next_port_read_accesses + 1
+                    )
+                if rd > 1:
+                    s._next_port_read_collisions = (
+                        s._next_port_read_collisions + rd - 1
+                    )
+                if wr > 1:
+                    s._next_port_write_collisions = (
+                        s._next_port_write_collisions + wr - 1
+                    )
+                if rd > 0 and wr > 0:
+                    # §7.1's read-first law binds exactly here: the predict that
+                    # saw the OLD value and the train that lands next cycle are
+                    # the same bank in the same cycle.
+                    s._next_port_rw_conflicts = (
+                        s._next_port_rw_conflicts + 1
+                    )
+                s._next_bank_reads[b] = s._next_bank_reads[b] + rd
+                s._next_bank_writes[b] = s._next_bank_writes[b] + wr
+                s._pending_batch_reads[b] = 0
+                s._pending_cell_reads[b] = 0
+                s._pending_bank_writes[b] = 0
 
         s.up_process = up_process
 
@@ -541,10 +646,6 @@ class GshareV2CL(Component):
                 # `_state_ghr` (v1 does this at `gshare_cl.py:548`).
                 s._state_ghr = [0] * cfg_num_threads
                 s._next_ghr = [0] * cfg_num_threads
-                s._state_sat_skip_correct = 0
-                s._next_sat_skip_correct = 0
-                s._state_sat_skip_wrong = 0
-                s._next_sat_skip_wrong = 0
                 s._pending_update_hist = [None] * cfg_max_pending_updates
                 s._pending_update_hist_count = 0
                 s._pending_train_req = [None] * cfg_max_pending_updates
@@ -554,13 +655,36 @@ class GshareV2CL(Component):
                 s._pending_set_ghr_count = 0
                 s._pending_squash_to_req = [None] * cfg_max_pending_updates
                 s._pending_squash_to_count = 0
+                # R17: the reset arm mirrors `construct` exactly, census included
+                # — a port census that survives a reset would report a run that
+                # never happened.
+                s._pending_batch_reads = [0] * cfg_num_banks
+                s._pending_cell_reads = [0] * cfg_num_banks
+                s._pending_bank_writes = [0] * cfg_num_banks
+                s._state_bank_reads = [0] * cfg_num_banks
+                s._state_bank_writes = [0] * cfg_num_banks
+                s._next_bank_reads = [0] * cfg_num_banks
+                s._next_bank_writes = [0] * cfg_num_banks
+                s._state_port_read_accesses = 0
+                s._state_port_read_collisions = 0
+                s._state_port_write_collisions = 0
+                s._state_port_rw_conflicts = 0
+                s._next_port_read_accesses = 0
+                s._next_port_read_collisions = 0
+                s._next_port_write_collisions = 0
+                s._next_port_rw_conflicts = 0
             else:
                 for i in range(s._cfg_num_counters):
                     s._state_counters[i] = s._next_counters[i]
                 for tid in range(s._cfg_num_threads):
                     s._state_ghr[tid] = s._next_ghr[tid]
-                s._state_sat_skip_correct = s._next_sat_skip_correct
-                s._state_sat_skip_wrong = s._next_sat_skip_wrong
+                for b in range(s._cfg_num_banks):
+                    s._state_bank_reads[b] = s._next_bank_reads[b]
+                    s._state_bank_writes[b] = s._next_bank_writes[b]
+                s._state_port_read_accesses = s._next_port_read_accesses
+                s._state_port_read_collisions = s._next_port_read_collisions
+                s._state_port_write_collisions = s._next_port_write_collisions
+                s._state_port_rw_conflicts = s._next_port_rw_conflicts
                 # Layer 5 MUST NOT clear the pending counts: @update_ff runs
                 # BEFORE @update_once in the CL schedule, so clearing here
                 # would destroy the requests the callee methods just buffered.
@@ -598,23 +722,39 @@ class GshareV2CL(Component):
         the L2 per-member prediction (S15) cannot tolerate.  Dropping the shift
         instead is not the fix — see §1.6.2's parity-hole note.
 
-        2A.4' T6 (`cfg_num_banks > 1`, i.e. cPred-L2): the LOW `bank_bits` index
-        bits ARE the bank field and come from the PC's 2-byte slot field alone
-        (`(key >> 1) & bank_mask`); the fold — the SAME contract-owned
-        `slot_fold_for()` term, never a second copy of the rule — and the path
-        history are then applied STRICTLY ABOVE it: the hash is reduced into the
-        WITHIN-BANK space (`% (N >> bank_bits)`) and shifted up into the bits
-        above the field, so nothing but the PC ever writes a bank bit.
-        Reduce-then-shift rather than shift-then-reduce is load-bearing and was
-        measured: discarding the hash's low `bank_bits` drops exactly the entropy
-        that separates ADJACENT 4-byte groups, and aliased two members four bytes
-        apart into one counter.  Two
-        members of one 4-byte group therefore land in DIFFERENT banks by
-        construction (§10: "conflicts are engineered away, not arbitrated"),
-        and no value of `ghr` or of the fold can move a member's bank, which is
-        the property a pin holds.  At `bank_bits == 0` the expression below
-        reduces to §1.6.2's rule verbatim, so a cPred-L1 instance is unchanged
-        to the bit.
+        2A.4' T6 (`cfg_num_banks > 1`): the LOW `bank_bits` index bits ARE the
+        bank field, and the field is `bank_field()` from the contract — the 2-byte
+        slot index XOR the 4-byte group index, raw PC bits only.  The fold (the
+        SAME contract-owned `slot_fold_for()` term, never a second copy of the
+        rule) and the path history are then applied STRICTLY ABOVE it: the hash is
+        reduced into the WITHIN-BANK space (`% (N >> bank_bits)`) and shifted up
+        into the bits above the field, so nothing but the PC ever writes a bank
+        bit.  Reduce-then-shift rather than shift-then-reduce stays load-bearing
+        and measured: discarding the hash's low `bank_bits` drops exactly the
+        entropy that separates ADJACENT groups and aliased two members four bytes
+        apart into one counter.
+
+        RULINGS 2026-10-03, both on the record in ADR-0050 D2.  The field was
+        first the 2-byte SLOT index (§10/S21b as written): for a 4-byte-aligned
+        branch `key = (pc+3)&~1 ≡ 2 (mod 4)`, so bit 0 is CONSTANT 1 — set by
+        instruction SIZE, not by position — and half the banks are unreachable
+        (`rv64ui-p-add`: `bank_reads = [0, 25]` at 2 banks, `[0, 2, 0, 13, 0, 9,
+        0, 1]` at 8).  It was then ruled to the GROUP index alone, which cleared
+        the dead banks and cost more than it saved on compressed code (two 2-byte
+        branches of one group share a bank: `median` vetting collisions 8937 ->
+        12977 at the shipped 2 banks).  The XOR of the two is Grey code, so one
+        bank bit answers to BOTH parities: 8942 @2 and 3180 @4 on `median`, and no
+        dead bank on either program.
+
+        What the XOR does NOT remove: Grey-code truncation is a bijection over 2^b
+        CONSECUTIVE slots, not over arbitrary sets, so a window straddling a group
+        boundary can still double-book a bank.  Counted (`port_read_collisions`),
+        and it is a port collision — never an alias, because the fold keeps the two
+        slots' counters distinct.
+
+        No value of `ghr` or of the fold can move a member's bank, which is the
+        property a pin holds.  At `bank_bits == 0` the expression below reduces to
+        §1.6.2's rule verbatim, so a cPred-L1 instance is unchanged to the bit.
         """
         group = key >> s._cfg_inst_shift
         if (key >> 1) & 1:
@@ -623,9 +763,50 @@ class GshareV2CL(Component):
         b = s._cfg_bank_bits
         if b == 0:
             return group % s._cfg_num_counters
-        bank = (key >> 1) & s._cfg_bank_mask
+        bank = bank_field(key, 1 << b, s._cfg_inst_shift)
         above = group % (s._cfg_num_counters >> b)
         return (above << b) | bank
+
+    def _bank_of_index(s, idx):
+        """ADR-0050 D2: which bank owns this index — the PORT's question.
+
+        One expression, and it is a projection rather than a second hash:
+        `_counter_index` puts the PC's slot-XOR-group field in the LOW
+        `bank_bits` and applies the fold and the history strictly above it, so
+        `idx & mask` recovers the bank and nothing else can. That identity is why
+        the bank needs no lookup table and no arbiter, and why an unbanked table
+        (`bank_bits == 0`, mask 0) answers "bank 0" for every cell — the same code
+        path, one bank, all the traffic on it.
+        """
+        return idx & s._cfg_bank_mask
+
+    def get_perf(s):
+        """ADR-0050 D2: the array's own port census, on the ARRAY.
+
+        Same shape as `BTBBankV2CL`'s per-bank vectors (#52): the per-bank load is
+        reported as a vector, and the derived totals are recomputed here rather
+        than stored a third time, so there is one place that can be wrong.
+        `port_reads` is the number of CELLS asked for; `port_read_accesses` is the
+        number of bank-reads that demands at 1R per bank per cycle; the difference
+        is `port_read_collisions`, and it is the quantity a bank-count sweep exists
+        to drive to zero.
+        """
+        reads = 0
+        writes = 0
+        for b in range(s._cfg_num_banks):
+            reads = reads + s._state_bank_reads[b]
+            writes = writes + s._state_bank_writes[b]
+        return {
+            "num_banks": s._cfg_num_banks,
+            "bank_reads": list(s._state_bank_reads),
+            "bank_writes": list(s._state_bank_writes),
+            "port_reads": reads,
+            "port_writes": writes,
+            "port_read_accesses": s._state_port_read_accesses,
+            "port_read_collisions": s._state_port_read_collisions,
+            "port_write_collisions": s._state_port_write_collisions,
+            "port_rw_conflicts": s._state_port_rw_conflicts,
+        }
 
     def checkpoint_count(s, tid):
         """Live checkpoint entries for `tid` (debug/trace only: O(N) walk).
@@ -679,23 +860,25 @@ class GshareV2CL(Component):
     def _do_train(s, req, slot):
         """Apply one training occurrence to the counter shadow.
 
-        Routing is the MODE, not a payload flag (§3.3 / D4): in `squash` mode
-        only the resolve-time corrective arm (`squashed=1`) writes; in
-        `commit` mode only the commit arm (`squashed=0`) writes.  Exactly one
-        arm is live per mode, so every occurrence gets exactly one counter
-        update and no `trained[]` flag is needed.
+        [ADR-0048 R2] There is exactly one train caller in the model — the BPU's
+        `_do_resolve` — and a branch resolves once, so one write per occurrence is
+        structural.  The line this replaced was
+        `if (mode == "squash") != req.squashed: return`, which silently DISCARDED
+        every counter write whose flag disagreed with the configured mode; leaving
+        it in place would have made the resolve-time train a no-op that no
+        correctness test could see.  The mode knob and the flag are both gone, so
+        nothing here routes.
 
-        The image is the CKPT at `ckpt_idx` (I1 / the H0 reader rule), never
-        the live register: by the time a member trains, the register has
-        advanced past its BB.
+        The image is the CKPT at `ckpt_idx` (I1 / the H0 reader rule), never the
+        live register: by the time a member trains, the register has advanced past
+        its BB.
+
+        ADR-0050 D2: the write is a port access too, and it is censused at the
+        bank the index names.  `IssueWidth_Branch = 1` bounds the write side at one
+        per cycle, so `port_write_collisions` is expected to read zero — which is
+        exactly why it is counted rather than assumed: the bound is a property of
+        the caller, and a table that cannot see the violation cannot report it.
         """
-        # [ADR-0048 R2] No mode gate, no `squashed` test.  There is exactly one
-        # train caller in the model — the BPU's `_do_resolve` — and a branch
-        # resolves once, so one write per occurrence is structural.  The old
-        # line was `if (mode == "squash") != req.squashed: return`, which
-        # silently DISCARDED every counter write whose flag disagreed with the
-        # configured mode: leaving it in place would have made the new
-        # resolve-time train a no-op that no correctness test could see.
         ghr = s._pending_train_ghr[slot]
         if ghr is None:
             # No live ckpt at `ckpt_idx` (out-of-range / already released):
@@ -709,18 +892,9 @@ class GshareV2CL(Component):
             else:
                 ghr = s._state_ghr[s._cfg_tid_implicit]
         idx = s._counter_index(req.key, ghr)
+        bank = s._bank_of_index(idx)
+        s._pending_bank_writes[bank] = s._pending_bank_writes[bank] + 1
         counter = s._next_counters[idx]
-        # ADR-0050 D4 shadow: `filter_skip` says the predict-time bit claimed this
-        # train could be omitted.  The cell is read anyway (that read is the access
-        # D6 would save, and shadow mode must not pretend otherwise), and here the
-        # two possibilities are separated: still saturated in the trained direction
-        # means the bit was RIGHT to skip, and de-saturated means the bit was stale
-        # and skipping would have lost a write with no recovery path.
-        if req.filter_skip:
-            if sat_in_dir(counter, req.taken):
-                s._next_sat_skip_correct = s._next_sat_skip_correct + 1
-            else:
-                s._next_sat_skip_wrong = s._next_sat_skip_wrong + 1
         if req.taken:
             s._next_counters[idx] = min(counter + 1, 3)
         else:

@@ -165,12 +165,19 @@ def install_window(btb, wbase, records):
     Uses the REAL interface (L1 replaced L0's dict-keyed `_state_windows`
     hook): one `update_req` per record, then a tick to commit.  `update_req`
     coalesces same-window updates into one window write.
+
+    ADR-0050 D1 / #52: a window lives in ONE bank (§3.6 keys by the window
+    number, and the bank field comes out of that same index), so the whole list
+    goes to the port of the bank that owns `wbase`.  That is the same single
+    merged window write the array-wide port used to describe — the difference is
+    only that the port now belongs to the bank that can honor it.
     """
     from o3.interfaces.bpu_btb_ifc_v2 import BTBUpdateReqV2
 
+    bank = btb_bank(btb, wbase)
     for r in records:
         off = int(r["offset"])
-        btb.update_req(
+        bank.update_req(
             BTBUpdateReqV2(
                 valid=True,
                 pc=wbase + 2 * off,
@@ -185,6 +192,24 @@ def install_window(btb, wbase, records):
             )
         )
     tick(btb, 2)  # install visibility is 1 cycle after accept (spec §3.6)
+
+
+def btb_bank(btb, pc):
+    """The `BTBBankV2CL` that owns `pc` — #52's routing, spelled once.
+
+    Every test that reaches an array's `window_req`/`update_req`/`fill_req`, or
+    its `_state_*` arrays, goes through here: at the default one bank this is
+    `btb.banks[0]` and the numbers are the array's own, and at more banks it is
+    the only component that can answer for that address at all.
+    """
+    return btb.banks[btb.bank_of(pc)]
+
+
+def btb_read(btb, pc, tid=0):
+    """One `window_req` on the port that owns `pc` (§1.2)."""
+    from o3.interfaces.bpu_btb_ifc_v2 import BTBWindowReq
+
+    return btb_bank(btb, pc).window_req(BTBWindowReq(start_pc=pc, tid=tid))
 
 
 def mk_records(*offsets):

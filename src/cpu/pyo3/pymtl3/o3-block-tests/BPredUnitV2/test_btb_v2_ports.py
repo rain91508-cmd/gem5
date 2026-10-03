@@ -1,4 +1,4 @@
-"""BTBv2CL — 2A.8b: the per-bank write port, the per-bank MRU slot, the fill buffer.
+"""BTBv2CL — the per-bank port bound: 2A.8b's laws, and #52's ports.
 
 Spec: `docs/block_spec_cl/BPredUnit_CL_v2_Block_Spec.md` §1.6.1 (the install
 port and its ≤8-pending depth), §1.2 (the window read and its buffered MRU
@@ -7,7 +7,18 @@ promotion), §3.6 (the window organization, the `(set, tag)` merge, admission
 ADR: 0050 D1 (bank = whole sets; per-bank port, per-bank buffer, per-bank MRU
 slot), R3 (`btb_install_buf_depth` and `btb_fill_buf_depth` are different classes
 because their entries hold different widths).
-Plan: `docs/superpowers/plans/2026-09-28-plan-2a-l1-l2-transport.md` §2A.8b.
+Plan: `docs/superpowers/plans/2026-09-28-plan-2a-l1-l2-transport.md` §2A.8b, and
+#52 for the shape every test here now talks to.
+
+WHAT #52 CHANGED ABOUT THIS FILE, AND WHY THE PINS DID NOT MOVE.  2A.8b bounded
+the ports but left them ARRAY-WIDE inside one component, so `window_req.rdy()`
+could only answer "some bank has room".  #52 makes each bank a `BTBBankV2CL` with
+its own literal `window_req`/`update_req`/`fill_req`, and `BTBv2CL` keeps only the
+traffic that has no address to route on.  Every bound below is therefore now a
+statement about ONE bank's port, which is what §7.1 always said and what the
+shared guard could only approximate.  The one test that pinned the approximation
+— that the guard was an any-reduction — is gone, and `test_a_busy_bank_refuses_
+its_own_read_and_its_sibling_still_accepts` pins the exactness that replaced it.
 
 Clock convention, measured rather than assumed (see `tools/diag` probes at the
 head of 2A.8b): a request issued between `sim_tick()`s is drained by the pass of
@@ -82,10 +93,25 @@ def make_btb(cfg_num_sets=16, cfg_ways=4, cfg_num_banks=1, cfg_tag_bits=16):
     return dut
 
 
+def bank_of(dut, wbase):
+    """The bank a window belongs to — the array's own routing accessor."""
+    return dut.bank_of(wbase)
+
+
+def port(dut, pc):
+    """The child component that owns `pc`, i.e. the thing holding the ports.
+
+    #52: there is no array-wide `window_req`/`update_req`/`fill_req` to call, and
+    a test that reached for one would be pinning the shape the split removed.
+    """
+    return dut.banks[dut.bank_of(pc)]
+
+
 def install(dut, pc, target=0x9000):
-    """One `btb_update_req` (§1.6.1)."""
-    assert dut.update_req.rdy(), "install port not ready (<=8/cycle, §1.6.1)"
-    dut.update_req(
+    """One `btb_update_req` into the owning bank (§1.6.1)."""
+    bank = port(dut, pc)
+    assert bank.update_req.rdy(), "install port not ready (<=8/cycle, §1.6.1)"
+    bank.update_req(
         BTBUpdateReqV2(
             valid=True,
             pc=pc,
@@ -102,19 +128,11 @@ def install(dut, pc, target=0x9000):
 
 
 def read(dut, pc):
-    return dut.window_req(BTBWindowReq(start_pc=pc, tid=0))
-
-
-def bank_of(dut, wbase):
-    return dut._win_index(wbase) & dut._cfg_bank_mask
-
-
-def pending_installs(dut):
-    return sum(1 for r in dut._pending_installs if r.valid)
+    return port(dut, pc).window_req(BTBWindowReq(start_pc=pc, tid=0))
 
 
 def fill_window(dut, wbase, count, target0=0x9000):
-    """One whole-window `fill_req` — the shape R3's entry is defined by."""
+    """One whole-window `fill_req` into the owning bank — R3's entry shape."""
     recs = [
         BTBWindowRecord(
             valid=True,
@@ -125,8 +143,23 @@ def fill_window(dut, wbase, count, target0=0x9000):
         )
         for off in range(count)
     ]
-    dut.fill_req(BTBWindowResp(window_base=wbase, records=recs, count=count))
+    port(dut, wbase).fill_req(
+        BTBWindowResp(window_base=wbase, records=recs, count=count)
+    )
     return recs
+
+
+def pending_installs(dut):
+    """Pending install records summed over the banks — each has its own queue."""
+    return sum(
+        sum(1 for r in bank._pending_installs if r.valid) for bank in dut.banks
+    )
+
+
+def pending_fills(dut):
+    return sum(
+        sum(1 for r in bank._pending_fills if r.valid) for bank in dut.banks
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -153,7 +186,7 @@ def test_a_second_group_in_the_same_bank_is_not_placed_in_the_same_cycle():
         "a second group in the same bank was placed in one cycle: the port is "
         "not bounded, so §7.1's 1R1W per bank is not implemented"
     )
-    assert dut._state_port_defer_cycles == 1, (
+    assert dut.total_port_defer_cycles() == 1, (
         "the bound fired but the census did not count it — the instrument is "
         "decorative and no bank sweep can be read from it"
     )
@@ -181,7 +214,7 @@ def test_a_deferred_group_waits_and_lands_it_is_not_dropped():
         "the deferred group left the buffer and never landed: that is a drop "
         "wearing the name of a wait"
     )
-    assert dut._state_port_defer_cycles == 1, (
+    assert dut.total_port_defer_cycles() == 1, (
         "the census moved again on the way to landing: a defer counted twice is "
         "a census that cannot be summed"
     )
@@ -228,7 +261,7 @@ def test_two_groups_in_two_banks_are_both_placed_in_one_cycle():
         "two groups in two DIFFERENT banks did not both land: the bound is "
         "array-wide, not per-bank, and banking buys nothing"
     )
-    assert dut._state_port_defer_cycles == 0
+    assert dut.total_port_defer_cycles() == 0
 
 
 def test_a_single_issue_never_defers():
@@ -244,7 +277,7 @@ def test_a_single_issue_never_defers():
     install(dut, W0)
     tick(dut, 2)
     assert read(dut, W0).count == 1
-    assert dut._state_port_defer_cycles == 0
+    assert dut.total_port_defer_cycles() == 0
 
 
 # ---------------------------------------------------------------------------
@@ -269,38 +302,84 @@ def test_two_reads_of_two_banks_buffer_two_promotions():
     b1 = bank_of(dut, W1)
     assert b0 != b1
     assert read(dut, W0).count == 1
-    assert dut._pending_mru[b0] is True, "the read buffered no promotion in its bank"
-    assert dut._pending_mru[b1] is False
+    assert dut.banks[b0]._pending_mru is True, (
+        "the read buffered no promotion in its bank"
+    )
+    assert dut.banks[b1]._pending_mru is False
     assert read(dut, W1).count == 1
-    assert dut._pending_mru[b0] is True, (
+    assert dut.banks[b0]._pending_mru is True, (
         "the second read overwrote the FIRST bank's promotion: the slot is still "
         "one for the whole array"
     )
-    assert dut._pending_mru[b1] is True
+    assert dut.banks[b1]._pending_mru is True
 
 
-def test_window_req_rdy_is_the_any_bank_reduction_and_says_so():
-    """A CL `rdy()` takes no argument, so it cannot name the bank a read needs.
+def test_a_busy_bank_refuses_its_own_read_and_its_sibling_still_accepts():
+    """#52: the read guard belongs to a bank, so it can say exactly what it means.
 
-    The guard is therefore "SOME bank has a free slot", which is COARSER than the
-    per-bank truth once two reads can issue in one cycle.  Same shape as §7.1's
-    note on `predict_ft.rdy()`; pinning it is what keeps a future reader from
-    mistaking the guard for a per-bank promise — and the promise would be false,
-    because two reads of the SAME bank in one cycle both pass this guard and the
-    second silently replaces the first promotion.
+    This replaces 2A.8b's pin that the guard was an ANY-REDUCTION — which was a
+    truthful test of a broken shape.  A CL `rdy()` takes no argument, so the one
+    port over all banks could answer only "some bank has a free MRU slot", and a
+    read accepted on that promise was routed to whichever bank its address named.
+    When that bank was the busy one, its promotion was overwritten and lost with
+    no signal anywhere: §1(a)'s silent drop, wearing a guard.
+
+    Banking the PORTS is the fix, and it is the only shape that can be exact: the
+    caller holds the address, `bank_of` names the bank, and the guard that answers
+    is the one for that bank.  The AND over banks — the other array-wide answer,
+    and the one the BPU's own forwarding port falls back to — would be safe but
+    buys nothing, because an idle bank would refuse a read for a sibling's busy-
+    ness.  Both halves are pinned here.
     """
     dut = make_btb(cfg_num_banks=2)
     install(dut, W0)
     install(dut, W1)
     tick(dut, 2)
-    assert dut.window_req.rdy() is True
-    read(dut, W0)
-    read(dut, W1)
-    assert dut.window_req.rdy() is False, (
-        "every bank's slot is taken and the guard still says ready"
+    b0 = bank_of(dut, W0)
+    b1 = bank_of(dut, W1)
+    assert b0 != b1
+    assert dut.banks[b0].window_req.rdy() is True
+    assert dut.banks[b1].window_req.rdy() is True
+    read(dut, W0)  # a hit: this is the call that takes b0's slot
+    assert dut.banks[b0].window_req.rdy() is False, (
+        "the bank that just buffered a promotion still offers its read port, so "
+        "a second read of it would drop the first"
     )
+    assert dut.banks[b1].window_req.rdy() is True, (
+        "an IDLE bank refused a read because a sibling is busy — the AND-over-"
+        "banks failure, and the reason the guard had to move to the bank"
+    )
+    read(dut, W1)
+    assert dut.banks[b1].window_req.rdy() is False
     tick(dut, 1)
-    assert dut.window_req.rdy() is True, "the drain did not release the slots"
+    assert dut.banks[b0].window_req.rdy() is True
+    assert dut.banks[b1].window_req.rdy() is True, (
+        "the drain did not release the slots"
+    )
+
+
+def test_the_array_exposes_no_read_or_write_port_at_all():
+    """#52, stated as an absence: `BTBv2CL` keeps no addressed port to misuse.
+
+    The port surface is the law here.  A shared `window_req`/`update_req`/`fill_req`
+    left on the array would keep every test above passable while the model quietly
+    serialized reads and writes array-wide again, because the guard it answers is
+    the one the caller cannot see through.  `flush_req` is the exception and must
+    stay: it carries no address, so the array is its unit.
+    """
+    dut = make_btb(cfg_num_banks=2)
+    for name in ("window_req", "update_req", "fill_req"):
+        assert not hasattr(dut, name), (
+            f"BTBv2CL.{name} is back — an array-wide port can only guard on "
+            "another bank's availability, which is the defect #52 removed"
+        )
+    assert hasattr(dut, "flush_req"), (
+        "flush has no address to route on; dropping it from the array would "
+        "force the requester to hold a per-bank flush owed-set for no reason"
+    )
+    for bank in dut.banks:
+        for name in ("window_req", "update_req", "fill_req", "flush_req"):
+            assert hasattr(bank, name), f"a bank lost its {name}"
 
 
 # ---------------------------------------------------------------------------
@@ -318,18 +397,19 @@ def test_a_fill_is_one_call_carrying_one_whole_window():
     reservation the port answers is the width of a window.
     """
     dut = make_btb(cfg_num_banks=1)
-    assert dut._cfg_fill_buf_depth == 1
-    assert dut._cfg_fill_pending == dut._cfg_slots, (
+    bank = port(dut, W0)
+    assert bank._cfg_fill_buf_depth == 1
+    assert bank._cfg_fill_pending == bank._cfg_slots, (
         "a depth-1 fill buffer must be exactly one window wide, or the "
         "whole-window reservation is not the whole window"
     )
-    assert dut.fill_req.rdy() is True
+    assert bank.fill_req.rdy() is True
     fill_window(dut, W0, 9)
     tick(dut, 2)
     assert read(dut, W0).count == 9, (
         "a window wider than the install queue did not land as one fill"
     )
-    assert dut._state_fill_port_defer_cycles == 0, (
+    assert dut.total_fill_port_defer_cycles() == 0, (
         "the only fill in a depth-1 buffer cannot meet port pressure; a non-zero "
         "count means the walk deferred something it should have placed"
     )
@@ -347,8 +427,11 @@ def test_a_full_install_queue_cannot_refuse_a_fill():
     for off in range(8):
         install(dut, W0 + 2 * off, target=0x9000 + 0x10 * off)
     assert pending_installs(dut) == 8
-    assert dut.update_req.rdy() is False, "the install queue did not saturate"
-    assert dut.fill_req.rdy() is True, (
+    bank = port(dut, W0)
+    assert bank.update_req.rdy() is False, (
+        "the install queue did not saturate"
+    )
+    assert bank.fill_req.rdy() is True, (
         "install traffic made a fill wait: the two classes are sharing one array"
     )
 
@@ -363,13 +446,16 @@ def test_a_second_fill_waits_for_the_first_to_drain():
     partial placement it cannot.
     """
     dut = make_btb(cfg_num_banks=1)
+    bank = port(dut, W0)
     fill_window(dut, W0, 4)
-    assert dut.fill_req.rdy() is False, (
+    assert bank.fill_req.rdy() is False, (
         "the fill buffer reserved a window and still advertised room for another"
     )
     tick(dut, 2)
     assert read(dut, W0).count == 4
-    assert dut.fill_req.rdy() is True, "the drain did not release the reservation"
+    assert bank.fill_req.rdy() is True, (
+        "the drain did not release the reservation"
+    )
 
 
 def test_fill_records_do_not_merge_with_an_install_group():
@@ -392,6 +478,83 @@ def test_fill_records_do_not_merge_with_an_install_group():
     )
     offs = sorted(r.offset for r in resp.records)
     assert offs == [0, 1]
+
+
+# ---------------------------------------------------------------------------
+# The bank knows which addresses are its own.
+# ---------------------------------------------------------------------------
+
+
+def test_a_bank_raises_on_a_set_it_does_not_own():
+    """#52's ownership boundary: a misrouted request is a NAME, not a wrong answer.
+
+    Routing is now the caller's job, and a caller that routes wrong would otherwise
+    read another bank's rows and get a plausible miss or a plausible stale window —
+    the worst failure shape, because it is silent and it is addressable.  The bank
+    therefore asserts that the global set index it was handed actually falls to it.
+
+    The two classes assert at DIFFERENT times, and the test states that instead of
+    hiding it: a read is a pure read of committed state, so the raise is in the call
+    the caller made.  An install is buffered on the spot (its `pc` is data, and
+    §1.6.1's port accepts up to 8 pending without inspecting them) and the raise
+    comes from the bank's own write pass, one cycle later.  Both are named failures;
+    only the read is synchronous.
+    """
+    dut = make_btb(cfg_num_sets=16, cfg_num_banks=4)
+    owner = bank_of(dut, W0)
+    # The owning bank answers a read normally (no raise).
+    assert read(dut, W0).count == 0
+    for b in range(4):
+        if b == owner:
+            continue
+        with pytest.raises(AssertionError, match="misrouted") as exc:
+            dut.banks[b].window_req(BTBWindowReq(start_pc=W0, tid=0))
+        # The message names the bank that does own it, which is the whole point of
+        # the assert: a misroute tells the caller where the request belonged.
+        assert f"belongs to bank {owner}" in str(exc.value)
+
+    # The install leg, on a fresh DUT: the raise is one tick late, and a broken
+    # bank must not be reused for the next case.
+    for b in range(4):
+        if b == owner:
+            continue
+        dut2 = make_btb(cfg_num_sets=16, cfg_num_banks=4)
+        dut2.banks[b].update_req(
+            BTBUpdateReqV2(
+                valid=True,
+                pc=W0,
+                target=0x9000,
+                tid=0,
+                br_type=int(BranchType.DirectUncond),
+                inst_size=1,
+            )
+        )
+        with pytest.raises(AssertionError, match="misrouted"):
+            tick(dut2, 1)
+
+
+def test_the_bank_split_keeps_every_set_owned_exactly_once():
+    """The partition is a partition: whole sets, none shared, none dropped.
+
+    `cfg_num_banks` is only a knob if the sets land one-to-one, so every set index
+    the §3.6 law produces must be named by exactly one bank as its own and rejected
+    by the rest — and the bank's LOCAL row count must be `num_sets / banks`.
+    """
+    dut = make_btb(cfg_num_sets=16, cfg_num_banks=4)
+    assert dut.banks[0]._cfg_bank_sets == 4
+    seen = {}
+    for w in range(16):
+        gset = dut._win_index(BASE + FT_SIZE * w)
+        seen.setdefault(gset, []).append(bank_of(dut, BASE + FT_SIZE * w))
+    assert sorted(seen) == list(range(16)), "16 windows must cover 16 sets"
+    for gset, banks in seen.items():
+        assert set(banks) == {gset % 4}, (
+            f"set {gset} was routed to {banks}; a set must belong to exactly one "
+            "bank, and to the one its index names"
+        )
+    for b in range(4):
+        owned = [g for g in seen if seen[g] and seen[g][0] == b]
+        assert len(owned) == 4, f"bank {b} owns {len(owned)} sets, expected 4"
 
 
 # ---------------------------------------------------------------------------
@@ -425,7 +588,7 @@ def test_a_reset_leaves_no_pending_write_in_either_array():
     dut.sim_reset()
     tick(dut, 2)
     assert pending_installs(dut) == 0
-    assert sum(1 for r in dut._pending_fills if r.valid) == 0
-    assert not any(dut._pending_mru)
-    assert dut._state_port_defer_cycles == 0
-    assert dut._state_fill_port_defer_cycles == 0
+    assert pending_fills(dut) == 0
+    assert not any(bank._pending_mru for bank in dut.banks)
+    assert dut.total_port_defer_cycles() == 0
+    assert dut.total_fill_port_defer_cycles() == 0

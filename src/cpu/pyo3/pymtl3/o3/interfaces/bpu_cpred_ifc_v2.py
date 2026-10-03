@@ -67,6 +67,54 @@ def slot_fold_for(num_entries: int) -> int:
     return fold
 
 
+def bank_field(key: int, num_banks: int, inst_shift: int = 2) -> int:
+    """ADR-0050 D2 / §10-S21b as RULED TWICE on 2026-10-03: the counter's bank.
+
+    One definition, because the rule is what the conflict-freeness argument rests
+    on and three files used to restate it.  The field is the **2-byte slot index
+    XOR the 4-byte group index**, both taken RAW from the PC — before the S21 slot
+    fold and before the path history, which are applied strictly ABOVE the bank
+    bits.  So the bank stays a pure function of the PC: no `ghr` value moves a
+    member between banks, and no hash can be tuned into or out of a collision.
+
+    `slot ^ group` is `slot ^ (slot >> 1)` truncated — Grey code. That is the
+    whole point: one bank bit now answers to BOTH parities instead of betting on
+    which kind of branch a window holds.
+
+    The two candidates it replaces, and what each measured like on the only local
+    corpus with multi-member windows (`median`, L2 vetting collisions, 25,504 reads):
+
+    | field | 2 banks | 4 banks | dead banks on pure-4B `add` @2 |
+    |---|---|---|---|
+    | `(key >> 1) & m` — §10/S21b as first written | 8937 | 5767 | `[0, 25]` — half unreachable |
+    | `(key >> 2) & m` — ruled, then reversed | 12977 | 3678 | `[11, 14]` |
+    | `(key >> 1) ^ (key >> 2)` — **ruled** | 8942 | **3180** | `[14, 11]` |
+
+    The slot field wastes bit 0 on 4-byte-aligned code: a 4B branch's
+    `_last2byte_key` is `(pc+3)&~1 ≡ 2 (mod 4)`, so `key[1]` is constant 1 and
+    half the banks are unreachable (`rv64ui-p-add`: `[0, 25]` at 2 banks,
+    `[0, 2, 0, 13, 0, 9, 0, 1]` at 8). The group field fixes that and loses the
+    other case — `median` is compressed-code-dense, and two 2-byte branches of one
+    group share a bank, which at the shipped 2-bank default cost MORE than the
+    dead banks did. XOR is strictly better than either at 4 banks and ties the
+    slot field at 2, so the bet is not needed.
+
+    Residual, accepted rather than hidden: Grey-code truncation is a bijection over
+    2^b CONSECUTIVE slots but not over arbitrary sets, so a window whose members
+    straddle a group boundary can still double-book a bank. Those collisions are
+    counted (`port_read_collisions`), never assumed away.
+    """
+    if num_banks & (num_banks - 1) or num_banks < 1:
+        raise ValueError(f"num_banks must be a power of two >= 1, got {num_banks}")
+    if inst_shift < 2:
+        raise ValueError(
+            f"inst_shift={inst_shift}: the group index must be the slot index "
+            "shifted by at least 1, or the bank field XORs a value with itself "
+            "and becomes constant 0 (§1.6.2: cfg_inst_shift is 4-byte granularity)"
+        )
+    return ((key >> 1) ^ (key >> inst_shift)) & (num_banks - 1)
+
+
 @dataclass
 class CPredBatchLookupReq:
     """Spec §1.6.2 `batch_lookup_req`: `{keys[16], count}` — pure read."""
@@ -138,7 +186,7 @@ class CPredUpdateHistReqV2:
 
 @dataclass
 class CPredTrainReqV2:
-    """Spec §1.6.2 `train_req`: `{key, taken, ckpt_idx, filter_skip}`.
+    """Spec §1.6.2 `train_req`: `{key, taken, ckpt_idx}`.
 
     Image = the ckpt at `ckpt_idx` (I1 / the H0 reader rule).  The old
     `squashed` flag is DELETED: it existed to route between a corrective arm
@@ -147,33 +195,39 @@ class CPredTrainReqV2:
     two consumers were live hazards: gshare's released the checkpoint HEAD and
     bimodal's TRUNCATED the checkpoint list from a training call.
 
-    `filter_skip` is ADR-0050 D4's bit as the resolve saw it: the caller says
-    "this train was predicted correctly, and this member's counter was already
-    saturated in the predicted direction at predict time".  It is carried INSTEAD
-    of `pred_taken`, because the two facts the filter needs are not independent --
-    on a correct prediction the predicted direction IS the resolved one, so
-    `not mispredict` supplies the direction and the row's bit supplies the
-    saturation.  A target-only mispredict therefore trains (the exemption reads
-    narrowly), which is the conservative side: D4's bit can only ever OMIT a write,
-    so every doubt must fall toward writing.
+    **ADR-0050 D4's saturation bit is NOT a field here, and D6 (2A.8d) is why.**
+    2A.8c carried `filter_skip` on this request so the TABLE could census the bit
+    against the cell it was about to modify. Enabling the suppression makes that
+    field dead in one step: the saving D6 exists to buy is the table's RMW READ,
+    and a read is only avoided if the request is never addressed at all. So the
+    verdict is consumed at the decision site -- `BPredUnitV2CL._train_both_tables`,
+    which reads the bit out of the BB row and withholds the whole event -- and what
+    arrives here is always a write that must happen. A field this dataclass could
+    carry without ever being true is a surface that invites a reader to filter at the
+    far end of the wire, which is the version that saves nothing.
 
-    **In SHADOW MODE (2A.8c) this field changes nothing about the counter.** The
-    table still performs its read-modify-write and merely censuses whether the bit
-    would have been right (`sat_skip_correct`) or stale (`sat_skip_wrong`); the
-    suppression is 2A.8d, and it waits for those numbers.
+    Note that the verdict is ONE bit for BOTH tables (ADR-0050 R5, 2026-10-03), so a
+    train request here is not independently skippable: either both provider tables
+    get theirs or neither does.  That is also why the bit cannot mean "saturated in
+    the direction *this table* predicted" -- see R5 for the latch that reading sets.
+
+    The same argument retires the table's `sat_skip_correct` / `sat_skip_wrong`
+    censuses: reading the cell to grade the bit is precisely the access that is now
+    gone, so the stale-bit case is no longer observable at runtime. It is instead
+    bounded by argument and by test -- a wrong skip leaves the cell one step below
+    saturation without moving its MSB, so no prediction changes and the next train
+    of that cell restores it (`test_bpu_v8d_train_filter.py`).
     """
 
     key: int = 0
     taken: bool = False
     ckpt_idx: int = 0
-    filter_skip: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "key": _u64(self.key),
             "taken": bool(self.taken),
             "ckpt_idx": self.ckpt_idx,
-            "filter_skip": bool(self.filter_skip),
         }
 
     @classmethod
@@ -182,7 +236,6 @@ class CPredTrainReqV2:
             key=d.get("key", 0),
             taken=d.get("taken", False),
             ckpt_idx=d.get("ckpt_idx", 0),
-            filter_skip=d.get("filter_skip", False),
         )
 
 

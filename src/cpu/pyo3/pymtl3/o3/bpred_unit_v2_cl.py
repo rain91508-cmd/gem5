@@ -194,6 +194,15 @@ class BPredUnitV2CL(Component):
         # in one bank — the pre-banking behavior — and the sweep raises it.
         cfg_btb_l1_num_banks=1,
         cfg_btb_l2_num_banks=1,
+        # ADR-0050 D2: cPred is banked at BOTH levels, and the bank field is the
+        # PC's 2-byte slot field (`bank = (key >> 1) & mask`), with the fold and
+        # the path history applied strictly above it. So an FT's members land in
+        # distinct banks by construction, and the bank count is what makes a
+        # k-member batch read serviceable at 1R-per-bank — the demand D2 measures
+        # (the write side is bounded at one per cycle by `IssueWidth_Branch = 1`).
+        # Default 1 = the whole table is one bank = today's behavior, index
+        # unchanged; the count itself is D2's open residual and #49 sweeps it.
+        cfg_cpred_num_banks=1,
         cfg_ft_size=FT_SIZE,
         cfg_l2_enable=False,
         cfg_predict_latency=2,
@@ -234,6 +243,7 @@ class BPredUnitV2CL(Component):
         s._cfg_cpred_l2_num_counters = cfg_cpred_l2_num_counters
         s._cfg_cpred_l2_ghr_width = cfg_cpred_l2_ghr_width
         s._cfg_cpred_l2_num_banks = cfg_cpred_l2_num_banks
+        s._cfg_cpred_num_banks = cfg_cpred_num_banks
         s._cfg_hist_depth = cfg_hist_depth
         s._cfg_ghr_width = cfg_ghr_width
         s._cfg_num_counters = cfg_num_counters
@@ -458,10 +468,13 @@ class BPredUnitV2CL(Component):
             ):
                 return
             if not s._cfg_l2_enable:
-                # The one-cycle configuration: one array, one port, unchanged.
-                if not s.btb_update_req.rdy():
+                # The one-cycle configuration: one array, and the port is the bank
+                # that owns `pc` (ADR-0050 D1).  At the default one bank this is the
+                # single port it always was.
+                l1_bank = s._bank_of(s.btb, pc)
+                if not s.btb_update_req[l1_bank].rdy():
                     return
-                s.btb_update_req(
+                s.btb_update_req[l1_bank](
                     _make_btb_update_req(
                         tid, pc, target, br_type, inst_size, is_call, is_uncond
                     )
@@ -480,6 +493,11 @@ class BPredUnitV2CL(Component):
             req = _make_btb_update_req(
                 tid, pc, target, br_type, inst_size, is_call, is_uncond
             )
+            # The two legs are ROUTED SEPARATELY: L1 and L2 have independent bank
+            # counts (ADR-0050 R2), so the same PC names a different port in each
+            # array and an atomic dual install needs both of those ports free.
+            l1_bank = s._bank_of(s.btb, pc)
+            l2_bank = s._bank_of(s.l2, pc)
             # §3.9's write priority: fill → update.  A fill claimed L1's write
             # port in THIS pass (§7.1: 1R1W per array), so this update loses the
             # cycle and is DROPPED AND COUNTED.  Losing it is safe for the reason
@@ -502,7 +520,10 @@ class BPredUnitV2CL(Component):
             # Dropping both merely defers: an unadmitted taken conditional
             # mispredicts on every execution and each mispredict re-enters this
             # corrective (the retry argument already documented above).
-            if not s.btb_update_req.rdy() or not s.l2_update_req.rdy():
+            if (
+                not s.btb_update_req[l1_bank].rdy()
+                or not s.l2_update_req[l2_bank].rdy()
+            ):
                 s._next_l1_update_dropped = s._next_l1_update_dropped + 1
                 # 2A.4' T6 (ruling consequence (a)): the L2 counterpart is a
                 # REAL number, not a mirror.  The dual install is atomic, so the
@@ -513,8 +534,8 @@ class BPredUnitV2CL(Component):
                 # skew the ruling forbids.
                 s._next_l2_update_dropped = s._next_l2_update_dropped + 1
                 return
-            s.btb_update_req(req)
-            s.l2_update_req(req)
+            s.btb_update_req[l1_bank](req)
+            s.l2_update_req[l2_bank](req)
 
         # cl_check: const_func
         def _slot_type(rec):
@@ -595,11 +616,20 @@ class BPredUnitV2CL(Component):
             # is elaborated (R29).  §1.8's row is
             # "`btb_window_req` (L1) / L2 probe | same window key, same cycle",
             # and both arrays are the SAME `BTBv2CL` class: same window
-            # organization (§3.6), same install law, one 1R1W port each (§7.1).
-            s.l2_window_req_caller = CallerIfcCL(Type=None)
-            s.l2_window_req_caller //= s.l2.window_req
-            s.l2_update_req = CallerIfcCL(Type=None)
-            s.l2_update_req //= s.l2.update_req
+            # organization (§3.6), same install law, one 1R1W port EACH BANK (§7.1).
+            # ADR-0050 D1/#52: both legs are PER BANK, because the array exposes no
+            # read or write port at all — a shared guard could only answer for some
+            # bank other than the one the address names.  L2 has its own bank count,
+            # so an install routes through a different index in each array.
+            s.l2_window_req_caller = [
+                CallerIfcCL(Type=None) for _ in range(cfg_btb_l2_num_banks)
+            ]
+            s.l2_update_req = [
+                CallerIfcCL(Type=None) for _ in range(cfg_btb_l2_num_banks)
+            ]
+            for _b in range(cfg_btb_l2_num_banks):
+                s.l2_window_req_caller[_b] //= s.l2.banks[_b].window_req
+                s.l2_update_req[_b] //= s.l2.banks[_b].update_req
         if cfg_cpred_type == "gshare":
             s.cpred = GshareV2CL(
                 cfg_ghr_width=cfg_ghr_width,
@@ -607,8 +637,22 @@ class BPredUnitV2CL(Component):
                 cfg_inst_shift=cfg_inst_shift,
                 cfg_num_threads=cfg_num_threads,
                 cfg_hist_depth=cfg_hist_depth,
+                cfg_num_banks=cfg_cpred_num_banks,
             )
         else:
+            if cfg_cpred_num_banks != 1:
+                # Refuse rather than ignore. A bimodal table has no bank field in
+                # its index (§1.6.2's rule for this engine is PC-only), so a
+                # non-1 count here would silently mean "one bank" while the
+                # sweep believed it had raised the port count. The rule is one
+                # expression in gshare's `_counter_index`; extending it to
+                # bimodal is a spec decision, not a wiring one.
+                raise ValueError(
+                    f"BPredUnitV2CL ADR-0050 D2: cfg_cpred_num_banks="
+                    f"{cfg_cpred_num_banks} requires cfg_cpred_type='gshare'; "
+                    "BimodalV2CL's index has no bank field and would report "
+                    "banking it does not perform"
+                )
             s.cpred = BimodalV2CL(
                 cfg_num_entries=cfg_num_counters,
                 cfg_inst_shift=cfg_inst_shift,
@@ -1016,12 +1060,34 @@ class BPredUnitV2CL(Component):
         #                  (or that §3.9's priority gave to an elder writer) is
         #                  DROPPED AND COUNTED, never silent.
         #   `cpred_train_pair_skew`   — a resolve that reached ONE table and not
-        #                  the other.  The ruling's rationale is that a silently
-        #                  stale L1 makes L1/L2 disagree for a reason the model
-        #                  introduced, so the skew is not a correctness failure
-        #                  (a counted drop is legal) but it must be VISIBLE, or the
-        #                  retry census T6/T7 exist to read becomes an artifact of
-        #                  the training rule.
+        #                  the other FOR A PORT REASON.  The ruling's rationale is
+        #                  that a silently stale L1 makes L1/L2 disagree for a
+        #                  reason the model introduced, so the skew is not a
+        #                  correctness failure (a counted drop is legal) but it
+        #                  must be VISIBLE, or the retry census T6/T7 exist to read
+        #                  becomes an artifact of the training rule.
+        #                  2A.8c's shadow briefly raised the question of a SECOND
+        #                  reason — the filter reaching one leg only — and the
+        #                  2026-10-03 ruling below closes it by construction: the
+        #                  filter is one shared bit, so this word keeps exactly its
+        #                  original meaning and needs no qualifier.
+        #   `cpred_train_filtered` — ADR-0050 D6 ENABLED (2A.8d): a training EVENT
+        #                  whose write the resolve never issued, because D4's
+        #                  predict-time bit said the cell was already saturated in
+        #                  the direction this resolve agrees with.  It is counted
+        #                  HERE, at the site that decides, and not in the table: the
+        #                  whole content of the saving is that the table is never
+        #                  addressed at all, and §7.1's read-before-write port is
+        #                  what an RMW read would cost.
+        #                  RULING 2026-10-03: ONE count, not one per table, because
+        #                  the row carries ONE bit — the conjunction of both tables
+        #                  being saturated in the SAME direction (see §2.1's
+        #                  `sat_bitmap` and ADR-0050's amendment to R2).  A leg can
+        #                  therefore never be filtered on its own, which is also why
+        #                  the pair word has no `_filtered` sibling any more: after
+        #                  the merge a skew between the two legs can only be a
+        #                  refused port, which is exactly what
+        #                  `cpred_train_pair_skew` was always built to mean.
         # All of them are `_next_*` working copies written by `up_process` code
         # (`_do_finalize`, `_do_resolve`) and committed by `up_commit`; none is
         # read by a control decision anywhere — T6 ships the read, the census and
@@ -1031,6 +1097,7 @@ class BPredUnitV2CL(Component):
         s._state_l2_new_members = 0
         s._state_cpred_l1_train_writes = 0
         s._state_cpred_l2_train_writes = 0
+        s._state_cpred_train_filtered = 0
         s._state_cpred_l1_update_dropped = 0
         s._state_cpred_l2_update_dropped = 0
         s._state_cpred_train_pair_skew = 0
@@ -1043,6 +1110,7 @@ class BPredUnitV2CL(Component):
         s._next_l2_new_members = 0
         s._next_cpred_l1_train_writes = 0
         s._next_cpred_l2_train_writes = 0
+        s._next_cpred_train_filtered = 0
         s._next_cpred_l1_update_dropped = 0
         s._next_cpred_l2_update_dropped = 0
         s._next_cpred_train_pair_skew = 0
@@ -1220,17 +1288,52 @@ class BPredUnitV2CL(Component):
         # them (F-58/F-59) -- an unused `state_*` is dead state.
 
         # --- Outbound CallerIfcCL forwarding ports ------------------------
-        s.btb_window_req_caller = CallerIfcCL(Type=None)
-        s.btb_window_req_caller //= s.btb.window_req
-        s.btb_update_req = CallerIfcCL(Type=None)
-        s.btb_update_req //= s.btb.update_req
-        # ADR-0050 D1/R3: the fill leg.  L1's array owns a window-shaped pending
+        # ADR-0050 D1 / #52: one port PER BANK on every addressed leg.  `BTBv2CL`
+        # exposes no array-wide `window_req`/`update_req`/`fill_req` any more, and
+        # the reason is the guard, not the wiring: a CL `rdy()` takes no argument,
+        # so an array-wide guard can only say "SOME bank has room" — and a read
+        # accepted on that promise, routed to a bank whose MRU slot is full, loses
+        # its promotion with no signal (the §1(a) silent drop).  Asking the routed
+        # port answers exactly.  `btb.bank_of(pc)` is the routing: the bank field of
+        # the §3.6 set index, so the requester — which is the only party holding the
+        # address — picks the port and the port never has to guess.
+        # The routing itself is ONE accessor with ONE waiver, not six: `bank_of`
+        # is the array's own §3.6 law and a pure read of configuration, so asking
+        # it across a component boundary perturbs no state and no schedule — the
+        # same class as this file's `committed_window`/`agrees_committed` accessors.
+        # Inlining the arithmetic here instead would copy the index law into the
+        # consumer, which is how an array and its requester start disagreeing.
+        s._cfg_btb_l1_num_banks = cfg_btb_l1_num_banks
+
+        def _bank_of(array, pc):
+            """The bank that owns `pc`, asked of the array that holds it.
+
+            L1 and L2 have independent bank counts (ADR-0050 R2), so the same PC
+            names a different port in each array and every routing site has to say
+            which array it means.
+            """
+            return array.bank_of(pc)  # cl_check: allow=R26
+
+        s.btb_window_req_caller = [
+            CallerIfcCL(Type=None) for _ in range(cfg_btb_l1_num_banks)
+        ]
+        s.btb_update_req = [
+            CallerIfcCL(Type=None) for _ in range(cfg_btb_l1_num_banks)
+        ]
+        # ADR-0050 D1/R3: the fill leg.  L1's bank owns a window-shaped pending
         # buffer with its own writer, so a fill is ONE call carrying ONE window
         # rather than up to 16 record calls racing an install queue for room.
         # L2 has no fill caller: §3.9 makes L2 the authority, and a port with no
         # caller is a surface that can silently mislead (R29).
-        s.btb_fill_req = CallerIfcCL(Type=None)
-        s.btb_fill_req //= s.btb.fill_req
+        s.btb_fill_req = [
+            CallerIfcCL(Type=None) for _ in range(cfg_btb_l1_num_banks)
+        ]
+        for _b in range(cfg_btb_l1_num_banks):
+            s.btb_window_req_caller[_b] //= s.btb.banks[_b].window_req
+            s.btb_update_req[_b] //= s.btb.banks[_b].update_req
+            s.btb_fill_req[_b] //= s.btb.banks[_b].fill_req
+        # Flush stays ONE port: it has no address to route on, so the array is its
+        # unit and `BTBv2CL` broadcasts it to every bank.
         s.btb_flush_req = CallerIfcCL(Type=None)
         s.btb_flush_req //= s.btb.flush_req
 
@@ -1350,14 +1453,19 @@ class BPredUnitV2CL(Component):
                 "seqnum": 0,
                 "ft_wbase": 0,
                 "ft_bitmap": 0,
-                # ADR-0050 D4 / R2: one saturation bit per member PER TABLE.
+                # ADR-0050 D4, merged per the 2026-10-03 ruling: ONE saturation bit
+                # per member, set only when BOTH provider tables hold a cell already
+                # saturated in the SAME direction — the direction this row's
+                # prediction takes.  R2 originally asked for a bit per table; the
+                # pair is meaningless as two independent bits because the D6 filter
+                # they serve needs one direction, not two (see
+                # `_vet_l2_members`).
                 # Same writer as `ft_bitmap` (the BB's ending FT, §3.1 step 6),
                 # same 16-bit absolute-slot key, same row lifetime — which is
                 # what invariant I-A ("one member-bearing FT per BB") buys: the
                 # member set is one bitmap deep, so the snapshot rides it field
                 # for field instead of needing its own structure.
-                "sat_l1_bitmap": 0,
-                "sat_l2_bitmap": 0,
+                "sat_bitmap": 0,
             }
 
         # cl_check: const_func
@@ -1447,12 +1555,9 @@ class BPredUnitV2CL(Component):
             return _is_member(row, (pc - row["ft_wbase"]) >> 1)
 
         # cl_check: const_func
-        def _make_train_req(key, taken, ckpt_idx, filter_skip):
+        def _make_train_req(key, taken, ckpt_idx):
             return CPredTrainReqV2(
-                key=key,
-                taken=taken,
-                ckpt_idx=ckpt_idx,
-                filter_skip=filter_skip,
+                key=key, taken=taken, ckpt_idx=ckpt_idx
             )
 
         # cl_check: const_func
@@ -1605,10 +1710,23 @@ class BPredUnitV2CL(Component):
         # ==================================================================
 
         def _btb_window(req):
-            """§1.2: forward the window read to BTB_v2.
+            """§1.2: forward the window read to BTB_v2 — through the owning bank.
 
             `rdy()` is the BTB's (its depth-1 MRU slot), and the response is
             the BTB's — the BPU adds no behaviour and no state on this path.
+
+            The forwarding is ROUTED: `btb.bank_of(req.start_pc)` names the port
+            (the bank field of §3.6's set index), and the assert below is the whole
+            point of #52.  The array-wide port used to answer "SOME bank has a free
+            MRU slot", so a read whose own bank was busy was accepted and its
+            promotion dropped with no trace — the §1(a) silent drop.  Per-bank ports
+            make the guard exact, and this makes a call the guard did not cover a
+            named failure instead of a lost update: `btb_window_req.rdy()` below is
+            the AND over the banks, so any call that asked it finds the routed bank
+            free.  That AND is exact while one window read is issued per cycle
+            (maxFTPerCycle is 1, §1.8) and coarser than the per-bank truth beyond
+            it; the day more than one read is issued per cycle, the bank index moves
+            out onto this port's own surface instead of staying hidden behind it.
 
             §1.5 `btb_window_hit`: this forwarding method is the ONE choke
             point every window read passes through exactly once (BAC issues
@@ -1619,7 +1737,15 @@ class BPredUnitV2CL(Component):
             — a callee may not write `_next_*` (R19/R_FV05), the same split
             `predict_ft` uses for its I1 verdict.
             """
-            resp = s.btb_window_req_caller(req)
+            bank = s._bank_of(s.btb, req.start_pc)
+            assert s.btb_window_req_caller[bank].rdy(), (
+                "BPredUnitV2CL §1.2/ADR-0050 D1: a window read was forwarded to "
+                f"bank {bank} for 0x{req.start_pc:x} while that bank's MRU slot "
+                "was taken — the silent drop per-bank ports exist to remove. "
+                "`btb_window_req.rdy()` is the AND over banks, so a caller that "
+                "asked it cannot reach here."
+            )
+            resp = s.btb_window_req_caller[bank](req)
             if resp is not None and resp.count > 0:
                 s._pending_btb_window_hit = s._pending_btb_window_hit + 1
             return resp
@@ -1635,7 +1761,10 @@ class BPredUnitV2CL(Component):
             the probe is taken from `req.window_base` (the key the L1 read was
             issued with) rather than from anything this stage recomputes.  Same
             key: the response carries `window_base` back, and the T5 pins compare
-            the two.
+            the two.  Same key does NOT mean same port: the probe is routed by
+            `s._bank_of(s.l2, pc)` in L2's OWN numbering, whose bank count is its
+            own knob (ADR-0050 R2), so a window can sit in bank 1 of L1 and bank 3
+            of L2 and the two reads are two different interfaces.
 
             **There is deliberately no `if l1_hit: skip_l2` shortcut here, and
             adding one is a spec violation, not an optimisation.**  §1.8 states
@@ -1656,7 +1785,9 @@ class BPredUnitV2CL(Component):
             accumulators by `up_process` — the same split `_btb_window` uses for
             §1.5's `btb_window_hit`.
             """
-            resp = s.l2_window_req_caller(
+            resp = s.l2_window_req_caller[
+                s._bank_of(s.l2, req.window_base)
+            ](
                 BTBWindowReq(start_pc=req.window_base, tid=req.tid)
             )
             s._pending_l2_reads = s._pending_l2_reads + 1
@@ -2391,7 +2522,9 @@ class BPredUnitV2CL(Component):
             wrow = _row_at(row_idx)
             wrow["ft_wbase"] = req.window_base
             wrow["ft_bitmap"] = bmap
-            wrow["sat_l1_bitmap"] = _slot_dir_of(req, sat_mask, count)
+            # L2 dark: ONE provider table, so the conjunction the merged bit is
+            # defined as has one term.
+            wrow["sat_bitmap"] = _slot_dir_of(req, sat_mask, count)
             if ras_ck != NO_CKPT:
                 wrow["rasCkIdx"] = ras_ck
             if ind_ck != NO_CKPT:
@@ -2530,14 +2663,19 @@ class BPredUnitV2CL(Component):
             # space made a never-droppable write depend on droppable traffic.  The
             # refusal is now the fill buffer's own `rdy()` to answer, and it is
             # still a failure rather than backpressure.
-            assert s.btb_fill_req.rdy(), (
+            # ADR-0050 D1/#52: the fill goes to the ONE bank that owns the window
+            # (§3.6's set index is a pure function of the window base, so a window
+            # never spans banks), and the refusal that would drop it is that bank's
+            # own `rdy()` to answer.
+            fill_bank = s._bank_of(s.btb, wbase)
+            assert s.btb_fill_req[fill_bank].rdy(), (
                 "BPredUnitV2CL §3.9/T5: L1's fill buffer refused window "
-                f"0x{wbase:x} — a fill is NEVER droppable (a record L1 lacks is "
-                "invisible to L1 forever), so a port too busy to take it is a "
-                "bug, not a backpressure case. ADR-0050 R3 sizes the buffer at "
-                "`btb_fill_buf_depth` whole windows."
+                f"0x{wbase:x} in bank {fill_bank} — a fill is NEVER droppable (a "
+                "record L1 lacks is invisible to L1 forever), so a port too busy "
+                "to take it is a bug, not a backpressure case. ADR-0050 R3 sizes "
+                "the buffer at `btb_fill_buf_depth` whole windows PER BANK."
             )
-            s.btb_fill_req(resp)
+            s.btb_fill_req[fill_bank](resp)
 
         def _l1_subset_violations(wbase):
             """2A.4' T5 point 6: `L1 ⊆ L2` for ONE window, as a number.
@@ -2599,7 +2737,12 @@ class BPredUnitV2CL(Component):
             direction it reads per member is exactly what §3.9's compare consumes
             and a second loop would read every counter twice (inflating
             `cpred_l2_reads` and, worse, pretending the L2 stage is two lookups).
-            Returns `(terminal_slot, end_pc, target, target_is_l2s_to_answer)`.
+            Returns `(terminal_slot, end_pc, target, target_is_l2s_to_answer,
+            sat_dir)` — the last being this pass's second answer, the per-member
+            saturation of cPred-L2 in the DIRECTION THE ROW TAKES, which finalize
+            ANDs with the accept leg's to form the row's one `sat_bitmap` (ADR-0050
+            R5).  A member this pass does not read contributes no bit, so a window
+            L2 does not hold, or a member only L2 holds, can never be filtered.
 
             NOTHING here changes control flow: no terminal is recomputed for the
             emit, no retry, no `front` restore.  T7a compares and counts; the
@@ -2616,11 +2759,27 @@ class BPredUnitV2CL(Component):
             tag_image = w['tag_image']
             bmap = w['bmap']
             slot_dir = w['l1_slot_dir']
-            # ADR-0050 D4/R2: L2's saturation snapshot, accumulated by the read
-            # this stage already performs. Keyed by `rec.offset` directly — the
-            # slot key, not a list position — because L2's member list comes from
-            # a different array than L1's and the two must be comparable bit for
-            # bit at the resolve.
+            # ADR-0050 D4's L2 term, accumulated by the read this stage already
+            # performs. Keyed by `rec.offset` directly — the slot key, not a list
+            # position — because L2's member list comes from a different array than
+            # L1's and the two must be comparable bit for bit at the resolve.
+            #
+            # THE DIRECTION IS NOT L2'S. The predicate is "this cell is saturated in
+            # the direction the training event will apply", and the training event is
+            # the resolve, whose direction is the RESOLVED one — which D6's own
+            # exemption (`not mispredict`) makes equal to the row's PROVISIONAL
+            # direction, i.e. L1's. Sampling L2's cell against L2's OWN direction
+            # reads as the same sentence and is not the same fact: on a member where
+            # the two tables disagree it says "saturated in a direction this resolve
+            # is about to move away from", and a write withheld for that reason is
+            # not the one-step loss a stale bit costs — the cell cannot move, so the
+            # bit stays true, so the next occurrence is withheld too. That is a latch,
+            # not a delay, and it is why the merged row bit is the conjunction of two
+            # terms tested against ONE direction rather than an AND of two per-table
+            # bits (an AND of per-table-direction bits is 1 exactly when the tables
+            # disagree in OPPOSITE saturation, which is the latch case again).
+            # A member L1 does not have (`bmap` clear) contributes no term: L2-only
+            # means no provisional direction, and D6's rule under doubt is to write.
             sat_dir = 0
             term_slot = -1
             term_rec = None
@@ -2645,6 +2804,7 @@ class BPredUnitV2CL(Component):
                 if wbase + MIN_INST_SIZE * off < w['start_pc']:
                     continue
                 bt = _slot_type(rec)
+                counter = None
                 if _is_always_taken_class(bt):
                     # §2.4, restated here rather than skipped: a non-cond member
                     # is not a counter QUESTION, so consulting its counter would
@@ -2656,17 +2816,24 @@ class BPredUnitV2CL(Component):
                     key = _last2byte_key(
                         wbase + MIN_INST_SIZE * off, int(rec.inst_size)
                     )
-                    counter = s.cpred_l2_counter_at(key, tag_image)
+                    counter = int(s.cpred_l2_counter_at(key, tag_image))
                     s._next_cpred_l2_reads = s._next_cpred_l2_reads + 1
-                    l2_taken = 1 if int(counter) >= 2 else 0
-                    if sat_in_dir(int(counter), l2_taken == 1):
-                        sat_dir = sat_dir | (1 << off)
+                    l2_taken = 1 if counter >= 2 else 0
                 if (bmap >> off) & 1:
                     l1_taken = (slot_dir >> off) & 1
                     if l1_taken != l2_taken:
                         s._next_member_disagreements = (
                             s._next_member_disagreements + 1
                         )
+                    # D4's L2 term, tested against the direction THE ROW TAKES
+                    # (`l1_taken`) and not against L2's own — see the note above
+                    # `sat_dir`.  `counter is None` is the forced class, which has
+                    # no cell to call saturated; a member absent from `bmap` never
+                    # reaches here and so also contributes no term.
+                    if counter is not None and sat_in_dir(
+                        counter, l1_taken == 1
+                    ):
+                        sat_dir = sat_dir | (1 << off)
                 else:
                     s._next_l2_new_members = s._next_l2_new_members + 1
                 if l2_taken and term_slot < 0:
@@ -2892,8 +3059,13 @@ class BPredUnitV2CL(Component):
                 wrow = _row_at(row_idx)
                 wrow["ft_wbase"] = w["window_base"]
                 wrow["ft_bitmap"] = w["bmap"]
-                wrow["sat_l1_bitmap"] = w["l1_sat_dir"]
-                wrow["sat_l2_bitmap"] = l2_sat_dir
+                # ADR-0050 D4's row bit, one per member: the conjunction of the
+                # accept batch read's saturation and THIS stage's, both tested
+                # against the row's own provisional direction.  Conjunction, not
+                # pair, because its only consumer (D6) withholds BOTH tables'
+                # writes or neither, so a bit that is true is a statement about the
+                # event, not about a table.
+                wrow["sat_bitmap"] = int(w["l1_sat_dir"]) & int(l2_sat_dir)
                 if w["ras_ck"] != NO_CKPT:
                     wrow["rasCkIdx"] = w["ras_ck"]
                 if w["ind_ck"] != NO_CKPT:
@@ -3161,15 +3333,40 @@ class BPredUnitV2CL(Component):
             return not _inflight_at_bound(tid)
 
         # --- The frozen §1.1-§1.5 port surface ----------------------------
-        # The rdy() guard is the BTB's depth-1 MRU slot, which is what bounds
-        # the READ.  `_pending_btb_window_hit` (§1.5 pulse) is not a slot with
-        # availability — it is an accumulator the consumer (`up_process`)
-        # zeroes every pass, so it is always writable and the guard cannot
-        # cover it.  Same shape as `BTBv2CL.window_req`'s own R20 waiver.
+        def _all_window_banks_ready():
+            """`btb_window_req.rdy()` — the AND over the per-bank read ports.
+
+            ADR-0050 D1 / #52.  This port has no address in its request until the
+            request arrives, so it cannot name the bank a read would promote in;
+            the only two array-wide answers are ANY and AND.  The array used ANY,
+            which is the §1(a) silent drop wearing a guard: a read accepted because
+            a SIBLING bank was free was then routed to a full one and its MRU
+            promotion vanished.  AND is the honest half — refusing a read because
+            another bank is busy costs a cycle and states nothing false — and
+            `_btb_window` asserts the routed port so a call that skipped the guard
+            fails by name.
+
+            The AND is EXACT while one window read is issued per cycle, which is
+            the configuration §1.8 fixes (maxFTPerCycle=1, and BAC's hold at
+            `predict_ft.rdy()` issues at most one read per thread per cycle).
+            Beyond that it is coarser than the per-bank truth, and the correction
+            is to put the bank index on this port's own surface, not to weaken the
+            guard back to ANY.
+
+            `_pending_btb_window_hit` (§1.5 pulse) is not a slot with availability
+            — it is an accumulator the consumer (`up_process`) zeroes every pass,
+            so it is always writable and no guard can cover it.  Same shape as the
+            bank's own `window_req` R20 waiver.
+            """
+            for b in range(s._cfg_btb_l1_num_banks):
+                if not s.btb_window_req_caller[b].rdy():
+                    return False
+            return True
+
         # cl_check: allow=R20
         s.btb_window_req = CalleeIfcCL(
             method=_btb_window,
-            rdy=lambda: s.btb_window_req_caller.rdy(),
+            rdy=_all_window_banks_ready,
             Type=BTBWindowReq,
         )
         s.predict_ft = CalleeIfcCL(
@@ -3228,7 +3425,7 @@ class BPredUnitV2CL(Component):
             method=_drain_complete, rdy=lambda: True, Type=None
         )
 
-        def _train_both_tables(key, taken, ckpt_idx, skip_l1=False, skip_l2=False):
+        def _train_both_tables(key, taken, ckpt_idx, skip=False):
             """2A.4' T6 point 5 / RULING 2026-09-30: the resolve trains BOTH
             counter tables, and a collision follows §3.9's port priority with a
             COUNTED DROP.
@@ -3255,43 +3452,77 @@ class BPredUnitV2CL(Component):
             Read-first (§7.1) is what makes the finalize's vetting read and this
             write compatible: the read takes `_state_counters`, this takes
             `_next_counters`, and `up_process` runs finalize before the resolve.
+
+            **ADR-0050 D6, ENABLED (2A.8d): a filtered event issues nothing at
+            all.**  `skip` is the row's ONE saturation bit, and where it is set the
+            event is dropped HERE — before either table is addressed, before either
+            port is asked, before any read.  That placement is the whole point, and
+            it is why the decision cannot live in a table: a 2-bit counter's RMW
+            read IS a port access, so a table-side filter would skip the write and
+            still pay for the read, which buys nothing.  (§7.1 counts "one batch
+            read + one train write" per cycle and has never charged the RMW's read;
+            D6 is what makes that omission cost something.)
+
+            ONE bit for the PAIR, per the RULING 2026-10-03 that replaced ADR-0050
+            R2's per-table bit: the filter withholds both writes or neither, so the
+            row's bit is a statement about the training event, and the conjunction is
+            formed at finalize where both terms exist.  Two consequences are load-
+            bearing and are pinned in `test_bpu_v8d_train_filter.py`: a leg can no
+            longer be filtered alone, so `cpred_train_pair_skew` keeps its original
+            port-only meaning with no `_filtered` sibling; and BOTH terms are tested
+            against the row's PROVISIONAL direction rather than each table's own —
+            an AND of per-table-direction bits would be 1 exactly when the tables
+            disagree in opposite saturation (L1 at 3, L2 at 0), and withholding the
+            L2 write there is not a delayed step but a permanent one, since only that
+            write could move the cell whose value keeps the bit set.
+
+            Skipping also removes the model's only RUNTIME witness of a stale bit:
+            shadow could grade one only because it paid for the read D6 now avoids.
+            What remains is the argument, and the merged bit makes it joint.  A skip
+            that turns out wrong leaves ONE cell a step below saturation; the
+            direction (the MSB) is identical either way, so no prediction and no cycle
+            changes; and the next occurrence re-reads BOTH cells, so the AND fails and
+            both legs are trained — the already-saturated one by a step that is itself
+            a no-op (`min(3+1,3)`, `max(0-1,0)`).  A single event therefore pays back
+            the whole debt in both tables at once.
             """
-            # ADR-0050 D4 in SHADOW: each leg carries its OWN table's verdict,
-            # because the two tables saturate independently (R2) — a member warm
-            # in L1 is not warm in L2, and one flag for both would be a claim
-            # about "the branch" that neither table's state supports.
-            req = _make_train_req(key, taken, ckpt_idx, skip_l1)
-            placed_l1 = 0
+            if skip:
+                s._next_cpred_train_filtered = (
+                    s._next_cpred_train_filtered + 1
+                )
+                return
             if (not s._cpred_l1_train_claim) and s.cpred_train_req.rdy():
-                s.cpred_train_req(req)
+                s.cpred_train_req(_make_train_req(key, taken, ckpt_idx))
                 s._cpred_l1_train_claim = True
                 placed_l1 = 1
                 s._next_cpred_l1_train_writes = (
                     s._next_cpred_l1_train_writes + 1
                 )
             else:
+                placed_l1 = 0
                 s._next_cpred_l1_update_dropped = (
                     s._next_cpred_l1_update_dropped + 1
                 )
             if not s._cfg_l2_enable:
                 # The one-cycle configuration has ONE counter table, so there is
-                # no pair to skew and no second table to train; the census above
-                # is the whole statement.
+                # no pair to skew and no second table to train; the censuses above
+                # are the whole statement.
                 return
-            placed_l2 = 0
             if (not s._cpred_l2_train_claim) and s.cpred_l2_train_req.rdy():
-                s.cpred_l2_train_req(
-                    _make_train_req(key, taken, ckpt_idx, skip_l2)
-                )
+                s.cpred_l2_train_req(_make_train_req(key, taken, ckpt_idx))
                 s._cpred_l2_train_claim = True
                 placed_l2 = 1
                 s._next_cpred_l2_train_writes = (
                     s._next_cpred_l2_train_writes + 1
                 )
             else:
+                placed_l2 = 0
                 s._next_cpred_l2_update_dropped = (
                     s._next_cpred_l2_update_dropped + 1
                 )
+            # Both legs were eligible — the merged bit makes that one condition, not
+            # two — so a split here can only be a port, which is the case this word
+            # was built to see.
             if placed_l1 != placed_l2:
                 s._next_cpred_train_pair_skew = (
                     s._next_cpred_train_pair_skew + 1
@@ -3375,31 +3606,28 @@ class BPredUnitV2CL(Component):
                         flush=True,
                     )
                 s._next_resolve_train = s._next_resolve_train + 1
-                # ADR-0050 D4's filter, computed but NOT applied (shadow).  Three
-                # conjuncts, and the first is not cosmetic: `ft_off` clamps an
-                # out-of-window PC to 0, so without `resident` a bit of some other
-                # branch's slot would decide this branch's training — the same
-                # clamping hazard the residency primitive exists to close.
-                # `not mispredict` is D4's exemption AND its direction source at
-                # once: on a correct prediction the predicted direction is the
-                # resolved one, which is why no `pred_dir` field is needed.
+                # ADR-0050 D6, ENABLED (2A.8d).  Three conjuncts, and the first is
+                # not cosmetic: `ft_off` clamps an out-of-window PC to 0, so without
+                # `resident` a bit of some other branch's slot would decide this
+                # branch's training — the same clamping hazard the residency
+                # primitive exists to close.  `not mispredict` is the filter's
+                # exemption AND its direction source at once: on a correct
+                # prediction the predicted direction is the resolved one, which is
+                # why no `pred_dir` field is needed — and, per the 2026-10-03
+                # ruling, why the row's single bit is sampled against that same
+                # provisional direction in BOTH provider tables rather than against
+                # each table's own.
                 ft_off = _member_ft_off(row, pc)
-                skip_l1 = (
+                skip = (
                     resident
                     and (not bool(ev.bc_resolve_mispredict))
-                    and ((int(row.get("sat_l1_bitmap", 0)) >> ft_off) & 1) == 1
-                )
-                skip_l2 = (
-                    resident
-                    and (not bool(ev.bc_resolve_mispredict))
-                    and ((int(row.get("sat_l2_bitmap", 0)) >> ft_off) & 1) == 1
+                    and ((int(row.get("sat_bitmap", 0)) >> ft_off) & 1) == 1
                 )
                 _train_both_tables(
                     _last2byte_key(pc, size),
                     taken,
                     row["ckpt_idx"],
-                    skip_l1,
-                    skip_l2,
+                    skip,
                 )
             if arms and s._cfg_update_btb_at_resolve:
                 # §3.5's payload is the REQUEST's decode-known classification,
@@ -4156,6 +4384,7 @@ class BPredUnitV2CL(Component):
             s._next_member_disagreements = s._state_member_disagreements
             s._next_l2_new_members = s._state_l2_new_members
             s._next_cpred_l1_train_writes = s._state_cpred_l1_train_writes
+            s._next_cpred_train_filtered = s._state_cpred_train_filtered
             s._next_cpred_l2_train_writes = s._state_cpred_l2_train_writes
             s._next_cpred_l1_update_dropped = s._state_cpred_l1_update_dropped
             s._next_cpred_l2_update_dropped = s._state_cpred_l2_update_dropped
@@ -4478,6 +4707,7 @@ class BPredUnitV2CL(Component):
         s.btb_install_allowed = _btb_install_allowed
         s.btb_resident = _btb_resident
         s.make_btb_update_req = _make_btb_update_req
+        s._bank_of = _bank_of
         # 2A.4' T5: the `L1 ⊆ L2` per-window check, exposed for the same reason
         # the two above are — it is a DECISION (which comparison, on which view),
         # and a pin has to be able to name it.  `assert_l1_subset_of_l2()` below
@@ -4674,6 +4904,7 @@ class BPredUnitV2CL(Component):
                 s._state_member_disagreements = 0
                 s._state_l2_new_members = 0
                 s._state_cpred_l1_train_writes = 0
+                s._state_cpred_train_filtered = 0
                 s._state_cpred_l2_train_writes = 0
                 s._state_cpred_l1_update_dropped = 0
                 s._state_cpred_l2_update_dropped = 0
@@ -4683,6 +4914,7 @@ class BPredUnitV2CL(Component):
                 s._next_member_disagreements = 0
                 s._next_l2_new_members = 0
                 s._next_cpred_l1_train_writes = 0
+                s._next_cpred_train_filtered = 0
                 s._next_cpred_l2_train_writes = 0
                 s._next_cpred_l1_update_dropped = 0
                 s._next_cpred_l2_update_dropped = 0
@@ -4807,6 +5039,9 @@ class BPredUnitV2CL(Component):
                 s._state_member_disagreements = s._next_member_disagreements
                 s._state_l2_new_members = s._next_l2_new_members
                 s._state_cpred_l1_train_writes = s._next_cpred_l1_train_writes
+                s._state_cpred_train_filtered = (
+                    s._next_cpred_train_filtered
+                )
                 s._state_cpred_l2_train_writes = s._next_cpred_l2_train_writes
                 s._state_cpred_l1_update_dropped = (
                     s._next_cpred_l1_update_dropped
@@ -5336,6 +5571,7 @@ class BPredUnitV2CL(Component):
             "cpred_l1_update_dropped": s._state_cpred_l1_update_dropped,
             "cpred_l2_update_dropped": s._state_cpred_l2_update_dropped,
             "cpred_train_pair_skew": s._state_cpred_train_pair_skew,
+            "cpred_train_filtered": s._state_cpred_train_filtered,
             "l2_update_dropped": s._state_l2_update_dropped,
             # 2A.6 T7a: §3.9's triple compare, censused by reason.  The law is
             # `retry_total == retry_shape + retry_target <= triple_compared <=

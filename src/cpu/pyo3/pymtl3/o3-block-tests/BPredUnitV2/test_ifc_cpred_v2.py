@@ -29,11 +29,19 @@ BATCH_LOOKUP_RESP_FIELDS = {"taken_mask", "sat_mask"}
 # Spec §1.6.2 update_hist_req: {taken_bit} x k ordered
 UPDATE_HIST_FIELDS = {"taken_bit"}
 
-# Spec §1.6.2 train_req: {key, taken, ckpt_idx, filter_skip} (ADR-0050 D4).  `squashed` was DELETED by
+# Spec §1.6.2 train_req: {key, taken, ckpt_idx}.  `squashed` was DELETED by
 # ADR-0048: it routed between a corrective arm and a commit arm, and the model
 # now has exactly one writer (the resolve event, §3.8).  Amending this set is
 # the contract change itself, which is why the pin exists.
-TRAIN_FIELDS = {"key", "taken", "ckpt_idx", "filter_skip"}
+#
+# `filter_skip` (ADR-0050 D4, 2A.8c) is DELETED by D6's activation (2A.8d), for
+# the same reason twice: a field that says "you may omit this write" is dead the
+# moment the omission happens upstream, because the point of omitting it is that
+# the table is never addressed -- and the only thing inside the table that could
+# check the bit is the RMW read the suppression exists to avoid.  The bit's
+# decision site is `BPredUnitV2CL._train_both_tables`; a request that reaches this
+# interface is always a write that must happen.
+TRAIN_FIELDS = {"key", "taken", "ckpt_idx"}
 
 # Spec §1.6.2 set_ghr_req: {g}
 SET_GHR_FIELDS = {"g"}
@@ -93,7 +101,7 @@ def test_batch_lookup_resp_round_trips_taken_mask():
     assert CPredBatchLookupResp.from_dict(resp.to_dict()).taken_mask == 0b1011
 
 
-def test_train_req_round_trips_all_four_fields():
+def test_train_req_round_trips_all_three_fields():
     req = CPredTrainReqV2(key=0x40, taken=True, ckpt_idx=5)
     back = CPredTrainReqV2.from_dict(req.to_dict())
     assert back == req

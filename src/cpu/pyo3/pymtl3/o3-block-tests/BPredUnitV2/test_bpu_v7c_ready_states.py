@@ -112,8 +112,10 @@ def install(array, pc, target, br_type=BranchType.DirectCond):
         not in (BranchType.DirectCond, BranchType.IndirectCond),
         inst_size=1,
     )
-    assert array.update_req.rdy()
-    array.update_req(req)
+    # #52: the install port belongs to the bank that owns `pc`.
+    bank = array.banks[array.bank_of(pc)]
+    assert bank.update_req.rdy()
+    bank.update_req(req)
 
 
 def arm(dut, taken=True):
