@@ -49,7 +49,7 @@ Widths per Block §2 (`NumLsElemW = ceil(log2(MaxFlowNum))+1`, `ElemDataW`). All
 
 | Signal | Consumer | Payload | When |
 |--------|----------|---------|------|
-| `vec_flow` | LoadUnit (LoadUnit §1.1) | the load uop fields (incl. `ss_dep`, `sq_snap` per flow) + `vec_replay{elem_idx, mb_index, elem_idx_inside_vd, vec_active, mask}` + `whole_chunk` | ≤ `FlowIssueRate`/cycle during an active load flow loop |
+| `vec_flow` | LoadUnit (LoadUnit §1.1) | the load uop fields (incl. `ss_dep`, `sq_snap` per flow) + `vec_replay{elem_idx, mb_index, elem_idx_inside_vd, vec_active, mask}` (the `whole_chunk` bit is retired — the slice flows are ordinary passes, Q-10 §8.4) | ≤ `FlowIssueRate`/cycle during an active load flow loop |
 | store-addr flow bundle | StoreUnit STA s0 (priority 2; StoreUnit §1.0) | `(tid, sq_phys_idx = phys_start + flow_idx, vaddr, size = EEW/8, rob_idx, pc, storeSetHit=False)` | ≤ `FlowIssueRate`/cycle during an active store flow loop |
 | MergeBuffer `alloc_slot` | MergeBuffer (MergeBuffer §1.1) | `(tid, rob_idx, numLsElem, sew, eew, vma, vta, vl, vstart, vecMode, fof, sext, range_echo(start))` | at `accept_vec_uop` of a **load** — the `mb_index` must exist before any `vec_flow` carries it (V15) |
 | MergeBuffer `old_vd_write` | MergeBuffer (MergeBuffer §1.1) | `(tid, mb_index, old_vd)` | at `execute_vec_load` — the undisturbed-byte merge source (MergeBuffer §3.2) |
@@ -74,7 +74,7 @@ Widths per Block §2 (`NumLsElemW = ceil(log2(MaxFlowNum))+1`, `ElemDataW`). All
 | `vecMode` | `flowNum(uop)` | Notes |
 |-----------|----------------|-------|
 | `UNIT_STRIDE` (per-element) | `VLEN / EEW` | one VLEN-sized chunk per uop; EEW = element width |
-| `UNIT_STRIDE_WHOLE` | **1** | the aligned whole-chunk uop — one flow of `VLENB = VLEN/8` bytes (LoadUnit §3.7 splices it into two 8 B fragments, load-only) |
+| `UNIT_STRIDE_WHOLE` | `VLENB / 8` | the aligned whole-chunk uop — `VLENB/8` flows of 8 B each at `base + 8·slice` (Q-10 unified ≤64-bit-flow rule, response §8.4; load-only, §4 #5) |
 | `STRIDED` | `VLEN / EEW` | address varies, count same |
 | `INDEXED` | `VLEN / EEW` | count follows the **data** element width |
 | `SEGMENT(nf)` | `(nf+1) × (VLEN / EEW)` | enumerate `(field, elem)` pairs, field-fastest (§3.4) |
@@ -109,12 +109,12 @@ In all modes the uop's **participating** flows are further capped by `vl`-derive
 | Mode | Address of flow `k` (element `e = k`, or pair `(f, e)` with `f = k mod (nf+1)`, `e = k div (nf+1)`) |
 |------|---------------------------------------------------|
 | `UNIT_STRIDE` | `base + e × (EEW/8)` |
-| `UNIT_STRIDE_WHOLE` | `base` (one flow, `VLENB` bytes — load-only; §5) |
+| `UNIT_STRIDE_WHOLE` | `base + 8 × slice` for `slice ∈ [0, VLENB/8)` (each flow is one 8 B aligned slice — load-only, §4 #5; Q-10 ruling §8.4) |
 | `STRIDED` | `base + e × stride` (`stride` signed byte stride from the payload) |
 | `INDEXED` | `base + index_operand[e]` (index element of the uop's index width; the index vector value arrives with the uop's address operands) |
 | `SEGMENT(nf)` | `base + (e × (nf+1) + f) × (EEW/8)` — field-fastest: one element's `nf+1` fields are memory-contiguous |
 
-`elem_idx_inside_vd` (the MergeBuffer byte key) = `e × (EEW/8)` for element modes; the whole-chunk flow keys `(0 … VLENB-1)` via its two fragments; segment flows key `(f, e)` to the destination field offset per the register layout (MergeBuffer §2).
+`elem_idx_inside_vd` (the MergeBuffer byte key) = `e × (EEW/8)` for element modes; each whole-chunk slice flow keys its own 8 B range (`8 × slice … 8 × slice + 7`); segment flows key `(f, e)` to the destination field offset per the register layout (MergeBuffer §2).
 
 ### 3.5 Squash (W13)
 
@@ -131,7 +131,7 @@ VectorLSQ does **not** complete uops: the MergeBuffer observes all participating
 2. **Load completion is whole-range:** no flow calls `mark_committed` (LoadUnit §3.7); the MergeBuffer's `mark_range_committed` is the single completion edge (VLQ §3.2 atomicity).
 3. **`vstart`:** elements `< vstart` never access memory and never write the destination (preserved — NOT agnostic); they are participation-skipped, not tail.
 4. **Tail:** elements `≥ vl` never access memory; their destination treatment (`vta`: agnostic-1s vs undisturbed) is a **MergeBuffer** writeback-policy matter (MergeBuffer §3) — VectorLSQ only reports participation correctly.
-5. **Whole-chunk is load-only:** `UNIT_STRIDE_WHOLE` never appears on the store path (a whole-chunk store would exceed the `ElemDataW = 64`-bit store-flow bound, V12); rename must not emit it for stores — assertion at §3.1 #1.
+5. **Whole-chunk is load-only:** `UNIT_STRIDE_WHOLE` never appears on the store path. (Under the Q-10 unified ≤64-bit-flow rule the original V12 bound no longer forbids it, but a whole-chunk store is exactly the flow sequence of an `EEW = 8` unit-stride store — no separate mode is warranted; rename must not emit it for stores — assertion at §3.1 #1.)
 6. **Flow-order freedom:** flows of one uop may complete out of order (different pipeline fates/replays); only the MergeBuffer's bitmap defines uop completion. The `FlowIssueRate` serialization is an issue-side pacing knob, not an ordering guarantee.
 
 ## 5. Simplifications and Explicitly Out of Scope
@@ -147,7 +147,7 @@ VectorLSQ does **not** complete uops: the MergeBuffer observes all participating
 
 | File | Obligation |
 |------|-----------|
-| `test_mode_unit_stride.py` | Per-element addresses `base + e·(EEW/8)`; whole-chunk uop = exactly 1 flow, `whole_chunk` set, load-only (store whole-chunk rejected at accept) |
+| `test_mode_unit_stride.py` | Per-element addresses `base + e·(EEW/8)`; whole-chunk uop = exactly `VLENB/8` 8 B slice flows at `base + 8·slice`, load-only (store whole-chunk rejected at accept) |
 | `test_mode_strided.py` | Signed stride arithmetic incl. negative strides; count `VLEN/EEW` |
 | `test_mode_indexed.py` | Per-element index operand addressing; index-width vs data-width combinations |
 | `test_mode_segment.py` | `nf ∈ 0..7`; field-fastest enumeration; address `base + (e·(nf+1)+f)·(EEW/8)`; flowNum `(nf+1)·(VLEN/EEW)` |

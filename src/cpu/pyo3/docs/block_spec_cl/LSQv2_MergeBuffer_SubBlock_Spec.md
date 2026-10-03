@@ -72,7 +72,7 @@ All CalleeIfcCL inputs buffer into `pending_*` (Layer 1) and apply in this block
 ### 3.1 Flow arrival (`flow_data`)
 
 1. **Stale filter:** drop the arrival unless `slots[mb_index].valid ∧ rob_idx == slots[mb_index].rob_idx` (the slot completed/freed underneath an in-flight flow — §4 #5 / §3.3; LoadUnit's kill discipline already prevents post-squash arrivals, so this window is the non-fof fault discard only).
-2. Write `data_bytes` at `elem_idx_inside_vd` (flow size = `EEW/8` bytes; the whole-chunk flow arrives as its two spliced fragments, LoadUnit §3.7 — each fragment sets its own byte range and its element bit covers the whole-chunk element set) and set `elem_valid[e]` (`e = elem_idx_inside_vd / (EEW/8)`; whole-chunk: all participating element bits at once).
+2. Write `data_bytes` at `elem_idx_inside_vd` over the arrival's own byte range (flow size = `EEW/8` bytes for element modes; a whole-chunk slice flow writes its 8 B range — the former spliced-fragment special case is retired, Q-10 §8.4) and set `elem_valid[e]` (`e = elem_idx_inside_vd / (EEW/8)`; a slice flow sets the bits of the elements its range covers).
 3. Duplicate arrival to an already-valid element is a hard error (LRQ's no-double-enqueue makes it impossible — defensive assert).
 4. Re-evaluate completion (§3.2) after every arrival.
 
@@ -115,7 +115,7 @@ Free every slot whose `rob_idx` is flushed (one pass). No `create_vec_load`, no 
 
 - **`vl_new` sideband:** the `vl` CSR write for a first-fault truncation rides the uop completion machinery; the `create_vec_load` bundle carries it as `vl_new` (Block §3.5(b) addendum — recorded for #22's editorial pass).
 - **`sext` source:** the extension rule arrives on the `VecLSQUop` (`sext: bool`; Block §3.5(a) addendum alongside `fof`). Narrowing loads do not exist in RVV; `EEW > SEW` on the load path is a hard assertion at `alloc_slot`.
-- **Whole-chunk element-bit granularity:** the `UNIT_STRIDE_WHOLE` flow sets all participating element bits on arrival of its two fragments (the fragment pair is one access — LoadUnit §3.7); a fault inside the whole-chunk flow truncates at its first element (per-element precision inside a whole-chunk flow is NOT modeled — recorded; `fof` whole-chunk uops take the `e0` rule at flow granularity).
+- **Whole-chunk granularity (retired special case, Q-10 §8.4):** a whole-chunk uop's `VLENB/8` slice flows each write their own 8 B range and set the element bits they cover — per-element precision is now natural at slice granularity (the former "per-element precision NOT modeled" limitation is lifted); `fof` whole-chunk uops truncate at the first faulting **slice's** first element.
 - **Register-side MGU micro-architecture is out of scope** (card 14): `old_vd` arrives as a value (source operand, W2); the byte-merge happens **here** (§3.2 — the Mgu-equivalent); PhysRegFile write mechanics stay with WriteBack.
 - **No `VlMergeBufferSize`/`VsMergeBufferSize` split** (V7): one shared structure; stores never allocate here.
 - Out of scope: multi-`vl` simultaneous completions (> `VLoadPorts` per cycle are queued, §3.2 #5), compress/expand (`vcompress`) register-motion uops (no memory flows — never allocate here), segment-field assembly beyond the VectorLSQ §3.4 keying, performance counters beyond `mb_full` stalls.
@@ -132,7 +132,7 @@ Free every slot whose `rob_idx` is flushed (one pass). No `create_vec_load`, no 
 | `test_stale_arrival.py` | Flows in flight when a non-`fof` fault completes: late arrivals dropped by the `rob_idx` filter; slot reallocated to a new uop — stale bytes never land |
 | `test_old_vd_merge.py` | Undisturbed cases read `old_vd`; completion waits for `old_vd_write`; agnostic cases ignore it |
 | `test_extension.py` | Widening (`EEW < SEW`): zero/sign extension per `sext`; `EEW == SEW` passthrough; `EEW > SEW` hard-raises at alloc |
-| `test_whole_chunk.py` | Whole-chunk flow: both fragments set the element bits once; fault inside truncates at the flow's first element (§5 pin) |
+| `test_whole_chunk.py` | Whole-chunk uop: `VLENB/8` slice flows each set their own element bits (out-of-order slice arrival converges); fault truncates at the first faulting slice's first element (§5 pin) |
 | `test_squash.py` | Mid-gather squash frees the slot with no outputs; same-cycle arrival for a being-squashed slot dropped |
 | `test_alloc_backpressure.py` | Full buffer → `alloc_slot` NACK → dispatch all-or-nothing holds (I1); freed slot re-allocatable next cycle, not same cycle |
 
