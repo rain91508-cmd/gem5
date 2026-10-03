@@ -263,10 +263,10 @@ class CommitCL(Component):
         # fv-strict P6/R_VAR: the real write context is @update_once, so the
         # counters carry the _next_ prefix (R17 resets added in up_commit_ff).
         # SRE-cancel prototype counters.
-        s._probe_b_checks = 0
-        s._probe_b_sn_rej = 0
-        s._probe_b_sre_rej = 0
-        s._probe_b_disagree = 0
+        s._next_probe_b_checks = 0
+        s._next_probe_b_sn_rej = 0
+        s._next_probe_b_sre_rej = 0
+        s._next_probe_b_disagree = 0
         # P1 (plan-set 2026-09-29): resolve_stale_drop census counter —
         # incremented unconditionally at the Commit drop arm (reported, NOT
         # gated).  _next_ prefix: written by up_commit (@update_once) and
@@ -1367,13 +1367,13 @@ class CommitCL(Component):
                         # agree.  Counters are state (not env-dependent); only
                         # the per-request trace print is env-gated.
                         _sn_rej = iew.ic_squash_seqnum[tid] > rob_youngest
-                        s._probe_b_checks += 1
+                        s._next_probe_b_checks += 1
                         if _sn_rej:
-                            s._probe_b_sn_rej += 1
+                            s._next_probe_b_sn_rej += 1
                         if _sre_rej:
-                            s._probe_b_sre_rej += 1
+                            s._next_probe_b_sre_rej += 1
                         if _sn_rej != _sre_rej:
-                            s._probe_b_disagree += 1
+                            s._next_probe_b_disagree += 1
                             raise RuntimeError(
                                 "Commit IEW-squash CHECKER MISMATCH: the SRE "
                                 "cancel test and the seqnum boundary test "
@@ -1393,10 +1393,10 @@ class CommitCL(Component):
                                 f" req_pos={_req_pos}"
                                 f" sn_rej={int(_sn_rej)}"
                                 f" sre_rej={int(_sre_rej)}"
-                                f" chk={s._probe_b_checks}"
-                                f" snr={s._probe_b_sn_rej}"
-                                f" srer={s._probe_b_sre_rej}"
-                                f" dis={s._probe_b_disagree}",
+                                f" chk={s._next_probe_b_checks}"
+                                f" snr={s._next_probe_b_sn_rej}"
+                                f" srer={s._next_probe_b_sre_rej}"
+                                f" dis={s._next_probe_b_disagree}",
                                 file=sys.stderr,
                                 flush=True,
                             )
@@ -3558,6 +3558,11 @@ class CommitCL(Component):
                 s._next_diag_cycle = 0
                 s._next_diag_last_cmt = -1
                 s._next_diag_stall = 0
+                # SRE-cancel prototype counters (R17: _next_* written by @update_once).
+                s._next_probe_b_checks = 0
+                s._next_probe_b_sn_rej = 0
+                s._next_probe_b_sre_rej = 0
+                s._next_probe_b_disagree = 0
                 # P1 census counter: reset to the construct init (R17).
                 s._next_resolve_stale_drop = 0
                 s._next_interrupt = _make_fault_info_list()

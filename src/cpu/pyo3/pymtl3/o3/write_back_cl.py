@@ -104,7 +104,7 @@ class WriteBackCL(Component):
         # Undecorated helpers in construct() are not checked by R32.
         # P1: carries the completing branch's rob_idx (ROB slot identity)
         # so Commit's mispredict recovery keys rob_find on it.
-        s._probe_b_wb_reports = 0
+        s._next_probe_b_wb_reports = 0
 
         def _invoke_mispredict_handler(
             seqnum, tid, actual_target, branch_taken, rob_idx=0, sre_id=-1
@@ -242,7 +242,7 @@ class WriteBackCL(Component):
         # fault_detect block in up_process). Always maintained; block
         # tests may assert == 0 for pure-LSQ scenarios. PYO3_LSQ_WBCHK=1
         # prints each hit; PYO3_LSQ_WBCHK=strict raises.
-        s._fu_fallback_hits = 0
+        s._next_fu_fallback_hits = 0
         s.wb_rob_update = CallerIfcCL()
 
         # -------------------------------------------------------------------
@@ -838,7 +838,7 @@ class WriteBackCL(Component):
                                     bundle.wbinfo.new_csr_val,
                                 )
                     if bundle.branch_mispredict:
-                        s._probe_b_wb_reports += 1
+                        s._next_probe_b_wb_reports += 1
                         # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL
                         # removed — IEWCL (merged IEWControl) consumes via the
                         # G5 cfg_wb_mispredict_handler callable exclusively.
@@ -950,7 +950,7 @@ class WriteBackCL(Component):
                         if os.environ.get("PYO3_LSQ_WBCHK", "") and (
                             _bundle_fi is None or not _bundle_fi.fault_valid
                         ):
-                            s._fu_fallback_hits += 1
+                            s._next_fu_fallback_hits += 1
                             _wbchk = os.environ["PYO3_LSQ_WBCHK"]
                             if _wbchk == "strict":
                                 raise AssertionError(
@@ -1118,6 +1118,9 @@ class WriteBackCL(Component):
                 s.pending_squash_max_seqnum = [0] * s.cfg_max_threads
                 s.pending_squash_pos = [None] * s.cfg_max_threads
                 s.pending_squash_max_pos = [None] * s.cfg_max_threads
+                # R17: diag counters written by up_process (@update_once).
+                s._next_probe_b_wb_reports = 0
+                s._next_fu_fallback_hits = 0
             else:
                 s.state_completion_buf = (
                     s.next_completion_buf
