@@ -198,9 +198,16 @@ LSQ 表项的分配是**两段式**的，由后端的 `LsqEnqCtrl` 与 LSQ 协�
 | VStd 数据写 PSQ、PSQ 向量掩码 / inactive 槽机制、VSQ `reqNum` 记账 | **已接线** | §6.9、§7.7、§7.8 |
 | 向量 Load 写回向量 RF（`vldout`/`toVecRf/toV0Rf`）与向量 IQ 唤醒（`vldS3WakeUp`） | **已接线** | §5.5 |
 | LDU/STA 的 `vectorIssue` 专用入口 | **仅枚举保留**（`LoadEntrance/StoreEntrance` 含 `vectorIssue`，s0 仲裁源列表未接入；`vecldin_valid` 等性能计数硬接 false） | §5.2、§6.2 |
-| strided / indexed 等非连续访存的逐元素迭代 | **未完成**（`NewStoreQueue` 注释 `Todo[vector]: support vector non-continuous store`；`LqWriteBundle` 的 `elemIdx/isLastElem/is_first_ele` 等在 LDU s3 为 `DontCare // TODO: remove this`） | §5.5、§7.4 |
+| strided / indexed 等非连续访存的逐元素迭代 | **未完成，且不设陷阱**：按「`rs1` 处单次 16 B 访问」执行，错误结果**静默**产生（行为细节见下注） | §5.5、§7.4、下注 |
 | 向量异常 / 非缓存向量访存 | **未完成**：向量访存命中 Uncache 区直接产生访问错（`afVectorUncache`）；向量 STA 不上报异常（`Todo[Vector]: support vector exception`） | §5.5、§6.9、§7.5 |
 | `vecInactive`（掩码屏蔽元素）置位者 | **未接线**（PSQ 侧机制完整，置位逻辑在未接入的向量拆分路径中） | §7.8 |
+
+> **strided / indexed 的当前行为（重要细节）**：这三类 mop（strided、indexed-unordered、indexed-ordered）的编码**存在且译码合法**（`VlduType`/`VstuType` 四种 mop 齐全），但执行侧：
+> ① **地址生成是纯标量式的**——`vaddr = rs1 + SignExt(imm[11:0])`（`NewLoadUnit.scala:182`，向量 uop 的 imm 为 0，故即基地址 `rs1`）；没有任何 stride/index 运算，rs2（stride / 索引寄存器）不参与寻址；
+> ② **无逐元素迭代**——`elemIdx / isLastElem / is_first_ele / uop_unit_stride_fof` 在 LDU s3 全部 `DontCare // TODO`；
+> ③ **不设非法指令陷阱**——`isStrided` / `isIndexed` 谓词的唯一使用者是触发器分类与寄存器写回侧的 MGU（`isIndexedVls` 仅决定写回掩码按 SEW 还是 EEW 解释，`NewMgu.scala:27`，不影响访存侧），因此一条 strided/indexed uop 会**正常发射，并按「`rs1` 处单次 16 B 访问」执行，错误数据静默写回/读入，无任何异常**。
+> **例外（退化为正确的情形）**：stride 恰等于元素宽度且所有元素落在该 16 B 窗口内（如 `vlse32.v` LMUL=1、stride=4 ≡ `vle32.v`）；仅元素 0 有效（vl=1）；indexed 全零索引。
+> **功能模型要点**：复现当前快照时，应将 strided/indexed 建模为「`rs1` 处单次 16 B 访问」（或在模型中按「未实现、结果未定义」关闭），而非按 RVWMO 语义建模，也非陷阱。
 
 ---
 
@@ -568,11 +575,13 @@ StoreQueue 顶层（`StoreQueue`）封装 VSQ + PSQ：VSQ 向 PSQ 输出 `preCom
 | `C_RAR`     | `¬rarFull ∨ ¬isAfter(uop.lqIdx, ldWbPtr)`（RAR 有空或自己已是最老 Load）                                                                              |
 | `C_RAW`     | `¬rawFull ∨ blockSqIdx.isNotAfter(stAddrReadySqPtr)`                                                                                       |
 | `C_UNCACHE` | （延迟 1 拍的）`mmioWakeup` / `ncWakeup` 的 `lqIdx === uop.lqIdx`                                                                                 |
-| `C_SMF`     | `blockSqIdx.isNotAfter(sqDeqPtr)`（阻塞它的跨页 Store 已出队）                                                                                        |
+| `C_SMF`     | `blockSqIdx.isNotAfter(sqDeqPtr)`——`blockSqIdx` 为 Load **自己的 `sqIdx`**，即**所有更老 Store 都已出队**（其数据已入 Sbuffer/更下层）后重试，剩余字节由多源拼装补齐（§8.2）          |
 | `C_MF`      | 恒假路径，`blocking := false`（源码内 `assert(false)`，待删除）                                                                                          |
 
 另有 `fast_tlb_hint` 快路径：在 s0 每拍直接给匹配 id 的 `C_TM` 表项清 `blocking`（不等运行时评估）。  
 **唤醒取消**：`storeIssueScoreBoard` 与 `wakeupToLRQCancel`（STA/STD 发射各级 `og0/og1/s0/s1Cancel`）比对，若唤醒来源的 Store uop 被取消，则维持/恢复阻塞（`storeAddrWakeupCancelVec` / `storeDataWakeupCancelVec`），防止为已取消的 Store 白白重发。
+
+   > **等待目标的粒度**：每个 LRQ 表项只有**一个** `blockSqIdx` 寄存器——同一时刻至多显式等待**一条** Store；多个 cause 并存时按优先级取指针（`C_MA` 的 `addr_inv_sq_idx` > `C_FF` 的 `data_inv_sq_idx` > `uop.sqIdx`，`LoadQueueReplay.scala` 的 `nextBlockSqIdx`）。「等待多条 Store」只以两种隐式形式出现：① **strict 模式**——`blockSqIdx = load.sqIdx − 1`，配合 `stAddrReadySqPtr.isAfter(...)` 这类**按序推进指针**条件，语义等价于「所有更老 Store 的地址（数据）就绪」；② 各解除条件中以队列为参照的析取项（指针越条件、`sqEmpty`）天然覆盖整个区间。唤醒侧同样每表项只做 one-hot 的单 Store `sqIdx` 匹配（源码断言唤醒源数 ≤ 1）。
 
 1. **出队（重发）两级流水**：
    - **s0（选择）**：候选 = `allocated ∧ ¬scheduled ∧ ¬blocking`，先按原因类分级——高优先类 = `C_DM ∨ C_FF ∨ C_UNCACHE`（含上拍 l2 hint 刚解除者），bank 内任一高优先候选存在则低优先整列让路；每 bank 内再选最老：先按**程序序**（`uop.lqIdx` 匹配 `ldWbPtr + 0..3` 窗口，`OldestSelectStride` = 4，位置 0 命中优先于 1..3），无程序序命中则按 **AgeDetector**（40 项年龄矩阵，入队序最老）；最终 `Mux(程序序有效, 程序序, age)`。选中者置 `scheduled`。
@@ -801,10 +810,12 @@ Store 在 SQ 中的停留时间不可预知，让 Load 等待 Store 写入 Sbuff
 - **年龄窗口**：仅考虑 `deqPtr` 与查询 Load 的 `sqIdx` 之间的表项（循环队列需分低/高两段计算；越界的 Load 钳位到 `physicalQueueUpper`）。
 - **地址匹配**：虚地址匹配（页 Tag + 16 B 字内偏移；跨 16 B 的 Store 额外比较 `next16B`；CBO 按整行 `sameLine`），并要求 `addrValid`。
 - **字节重叠**：Store 的字节范围与 Load 的字节范围有交集。
-- **选择**：在所有匹配者中取**最年轻**的一条（`findYoungest`）。
+- **选择**：在所有匹配者中取**最年轻**的一条（`findYoungest`，one-hot 单选——SQ 至多提供**一条** Store 的数据）。**多匹配本身不判失败**：`s2SafeForward = ¬multiMatch ∨ fullOverlap`——只要最年轻者**完整覆盖** Load 的字节，多个更老 Store 同时重叠无关紧要（其字节被年轻者取代）；多匹配且覆盖不全才失败。
 - **数据合成**：把选中 Store 的数据与掩码按 Load 的字节偏移**旋转对齐**，再与 Load 的结束掩码相与，得到字节粒度的 `forwardData` / `forwardMask`。
 
 > **与 V2 的重要差异**：V2 支持**从 SQ 中多条 Store 按字节合并**后前递给一条 Load；v3 改为**只从单条最年轻的匹配 Store 前递**，若该 Store 不能完整覆盖 Load 所需字节，则判定前递失败并让 Load 重发（对应新增的重发原因 `C_SMF`）。这一调整正是 V2 文档中「昆明湖 V3 计划调整前递方式」的落地：以少量重发换取大幅简化的查找逻辑（不再需要对 SQ 全部表项的全部字节做多路地址匹配与顺序比较）。
+
+> **「一条 Store」的准确边界——每源一条，而非每 Load 一条**：SQ 前递失败仅指 **SQ 这一个源**覆盖不全；Load 的**最终数据**仍可在 s2 数据合并通路按**字节**多源拼装——被选中 SQ Store 写过的字节以前递数据为准（最高优先），其未覆盖的字节由更老的 Store（已排空到 Sbuffer）、MSHR/TileLink-D 或 DCache 补齐。因此「覆盖不全 → `C_SMF` 重发」的真正含义是：单靠 SQ 内最年轻匹配 Store 无法给出**全部**字节；待该 Load 之前的 Store 全部出队后重试，剩余字节已落入 Sbuffer/更下层，重发即可成功。
 
 ### 8.3 三段流水划分
 
@@ -821,13 +832,25 @@ Store 在 SQ 中的停留时间不可预知，让 Load 等待 Store 写入 Sbuff
 | 信号               | 含义                                                     | Load 侧后果                              |
 | ---------------- | ------------------------------------------------------ | ------------------------------------- |
 | `dataInvalid`    | 匹配到 Store 但其**数据未就绪**，附带应等待的 `sqIdx`                   | 重发（`C_FF`），LRQ 等该 Store 数据就绪后唤醒       |
-| `addrInvalid`    | 匹配到 Store 但其**地址未就绪**，附带 `sqIdx`                       | 重发；亦是 MDP 等待的依据                       |
+| `addrInvalid`    | **仅 MDP 预测的 Load 会收到**：等待目标 Store 的地址未就绪（非 strict：`waitSqIdx`；strict：任一更老 Store 地址无效，附 `load.sqIdx − 1`） | 重发（`C_MA`），LRQ 等待目标地址就绪后唤醒            |
 | `matchInvalid`   | 虚地址匹配但**物理地址不匹配**（虚实别名）                                | `RedirectLevel.flush` 回滚，从该 Load 重新取指 |
 | `forwardInvalid` | 多匹配但最年轻者未完整覆盖 / 非零 CBO（无数据） / 命中 UnalignQueue（跨页不支持前递） | 重发（`C_SMF` 等）                         |
+
+> **`addrInvalid` 的盲区**：普通 Load 的前递虚匹配本身就要求 `addrValid`（§8.2），因此**未预测依赖的 Load 无法通过前递发现「地址未知的更老 Store」**——这一盲区由 LoadQueueRAW 事后发现并回滚（§7.3）。
+
+**`C_FF` 的等待与旁路链路**：s2 前递选中 Store 数据未就绪 → `dataInvalid(data_inv_sq_idx)` → `C_FF`。两条捷径可跳过 LRQ：① 若该 Store 的数据在本拍/上一拍已写入（LoadUnit 的 `stdDataWrite` 前一/当前拍匹配 `data_inv_sq_idx`）→ **快速重发**；② 入队时生产者已就绪（STD 发射级唤醒或 `storeDataWrite` 命中）→ `blocking` 初值即为 false。否则 LRQ 以 `blockSqIdx = data_inv_sq_idx` 阻塞（§7.4），解除后重发，SQ 前递返回 `forwardData / forwardMask` 完成旁路；覆盖不全则转 `C_SMF`（单 Store 前递策略，§8.2）。
 
 ### 8.5 前递源汇总
 
 一条 Load 的数据可能来自：**SQ 前递**、**Uncache 缓冲旁路**（NC/MMIO 重发）、**Sbuffer 前递**、**MSHR 数据**、**TileLink-D 返回数据**、**DCache 命中数据**；s2 按 §5.3 的优先级合并。
+
+合并是**按字节**进行的：每个源以自己的字节掩码（如 SQ 的 `forwardMask`、Sbuffer 的 `forwardMask`）声明自己能提供哪些字节，最终数据逐字节取「拥有该字节的最高优先源」。由此得出源数量的准确边界——
+
+- **来自 SQ 的数据至多一条 Store**（最年轻匹配者，§8.2）；
+- **来自 Sbuffer 的数据**：按行 Tag 匹配（16 条目 CAM，查询定位于行内一个 16 B 字），Load 访问 ≤ 16 B 且对齐后不跨行，故至多命中**同一行的两类条目**——`valid`（正在积累）与 `inflight`（正在排空）各一，逐字节 **valid（较新 Store）覆盖 inflight（较老 Store）**（`Sbuffer.scala:844-853`）；
+- 其余字节由 MSHR / TileLink-D / DCache 补齐。
+
+即「多 Store 数据合并」从未消失，只是**从 SQ 内部移到了源之间**：SQ 内部严守单 Store 选择（覆盖不全即 `C_SMF` 重发），跨源的字节拼装在 LoadUnit 的 s2 合并通路完成。
 
 ---
 
@@ -974,16 +997,20 @@ NC Load 之所以可以推测执行，正因 NC 幂等且只要求 RVWMO 弱序�
 
 **两张表**：
 
-| 表                                    | 索引   | 容量           | 功能                                                                      |
-| ------------------------------------ | ---- | ------------ | ----------------------------------------------------------------------- |
-| **SSIT**（Store Set Identifier Table） | PC   | 1024 项（直接映射） | 每条 Load/Store 有一个（不一定唯一的）SSID 标记其所属 Set；表项含 `valid` / `ssid` / `strict` |
-| **LFST**（Last Fetched Store Table）   | SSID | 64 组 × 2 位   | 给出该 Set 中最新一条 Store 的信息，即 Load 需要等待的 Store                              |
+| 表                                    | 索引   | 容量                                 | 功能                                                                                                                             |
+| ------------------------------------ | ---- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| **SSIT**（Store Set Identifier Table） | PC   | 1024 项（直接映射）                       | 每条 Load/Store 有**一个** `ssid`（原论文的「双 SSID」设计未实现）；表项含 `valid` / `ssid` / `strict`                                                 |
+| **LFST**（Last Fetched Store Table）   | SSID | 64 组 × **2 槽**（每槽 `valid` + `SqPtr`） | 记录该 Set 内**尚未发射**的 Store（循环缓冲 + `allocPtr`，溢出计数）；Load 读出**最新的仍有效槽位**作为等待目标                                                        |
 
-**流程**：SSIT 在 **Decode** 阶段按 PC 读出，结果随 uop 送到 Rename；LFST 在 **Rename** 阶段按 SSID 读出 `shouldWait` 与 `sqIdx`；Dispatch 据此设置 `loadWaitBit` / `waitSqIdx` / `loadWaitStrict`，使该 Load 在发射队列中等待指定 Store。
+**流程**（`MemCtrl` 位于后端 ctrlblock；实现见 `StoreSet.scala` / `Dispatch.scala`）：SSIT 在 **Decode** 阶段按折叠 PC 读出 `ssid` / `strict`，随 uop 送 Rename（`Rename.scala:428`：`loadWaitStrict` 先验地等于 `SSIT.strict`）；LFST 在 **Dispatch** 阶段读写——Store 分发时把 `sqIdx` 写入所属 Set 的 2 槽循环缓冲（同组多条同 SSID Store 按 `olderSameSsidStores` 偏移槽位），STA s1 写回时经 `updateLFST`（条件：TLB 命中、标量、非非对齐尾）清除自己的槽位；Load 读出 `shouldWait`（Set 内存在未发射 Store，或同拍更早分发的同 SSID Store）与 `sqIdx` = **该 Set 最年轻的未发射 Store**（倒序扫描取最新有效槽）。Dispatch 据此覆写（`Dispatch.scala:783-787`）：`loadWaitBit := LFST.shouldWait`、`waitSqIdx := LFST.sqIdx`、`loadWaitStrict := SSIT.strict ∧ shouldWait ∧ strictShouldWait`（`strictShouldWait` 要求 Set 内未发射 Store **> 1**，否则 strict 过滤退化为普通等待——有专门 perf 事件 `lfst_strict_pred_filtered`）。冲刷恢复时 LFST 按 `sqRedirectPtr` 清除被杀 Store 的槽位并修复 `allocPtr`。
 
-**违例惩罚**：Load 执行时若 `storeSetHit` 且所等待的 Store 地址仍无效，则置重发原因 `C_MA`，转入 LRQ，待该 Store 地址就绪（`stAddrReadySqPtr` / `stAddrReadyVec`）后唤醒。SQ 侧另有 `strict` 模式的精确等待逻辑。
+**关键语义：预测目标是单条 Store，且不阻塞发射**。`loadWaitBit` 不进发射队列反压——Load **照常发射**，等待由 SQ 前递裁决：s2 若 `waitSqIdx` 的 `addrValid = false` → `addrInvalid(waitSqIdx)` → `C_MA` → LRQ（execute-then-replay）。因此「Set 内有多条未发射 Store」只会让预测目标收敛到最年轻的一条；「等待多条 Store」只有 strict 一种形式（见下）。
 
-**训练**：STA s1 通过 `updateLFST` 上报 `sqIdx` / `ssid` / `storeSetHit`；RAW 违例发生时经 `mdpTrain` 送出重定向信息，用于更新 SSIT/LFST（PC 经 XOR 折叠哈希索引）。
+**strict 升级**：同一 SSID 内的 load/store 再次违例（`strictTrain` = 双方均已分配且 `ssid` 相同，`StoreSet.scala:229`）→ SSIT 该 Load 表项的 `strict` 位置位，并经 Dispatch 的三重过滤（上式）生效；strict Load 的 `waitSqIdx = load.sqIdx − 1`，用**按序推进**的 `stAddrReadySqPtr` 判「所有更老 Store 地址就绪」。`strictResetPeriod` 计数器周期性清零全部 strict 位，防止永久保守。
+
+**违例惩罚**：`C_MA` 入 LRQ 后 `blockSqIdx` = 非严格 `waitSqIdx`（MDP 预测的那条 Store）、严格 `load.sqIdx − 1`；解除条件与唤醒取消见 §7.4。
+
+**训练**：STA s1 经 `updateLFST` 上报 `sqIdx` / `ssid` / `storeSetHit`（供 LFST 清槽）；RAW 违例发生时经 `mdpTrain` 送出含 load/store 双方 PC 的重定向，SSIT 按四情形更新（`StoreSet.scala:271-330`）——① 均未分配：各分配一个 SSID（取双方 XOR 折叠值的**较小者**）；② 仅一方已分配：未分配方并入对方；③ 双方已分配且 SSID 不同：合并为较小 SSID 的「胜者」；④ SSID 相同：触发 strict（见上）。PC 经 XOR 折叠哈希索引。
 
 **开关**：`StoreSetEnable = true`、`LFSTEnable = true`，另有运行时记录 `EnableMdp`（默认 true）与 CSR 位 `LVPRED_DISABLE`（复位为不禁用）、`STORESET_WAIT_STORE`、`STORESET_NO_FAST_WAKEUP`（复位均为 0）。
 
@@ -1207,3 +1234,6 @@ L2 TileLink Probe
 8. **新增 §14**：屏障、原子序与 snoop 的处理——§14.1 Fence 家族（`FenceOpcodes` 解码属性、Fence FU 六态状态机、`sbIsEmpty` 构成、逐指令效果表、三种 Sbuffer 排空来源互斥）；§14.2 aq/rl（位被解码忽略、全部原子统一 `NoSpec + BlockBack` 最强序、AtomicsUnit 排空 Sbuffer）；§14.3 snoop（ProbeQueue 通路与仲裁优先级、MSHR/LR-SC 阻塞、s3 降权与 ProbeAck、`io.lsu.release` 联动 RAR、Sbuffer 脏数据靠排空重检串行化）。
 9. **补全向量访存**（本版增量）：新增 §4.3「向量访存指令如何拆分并到达 LSQ」——LMUL/EMUL 拆分公式（`uopNum = max(1, iEmul, dEmul) × NF`，译码级完成）、`numLsElem` 槽位计费（当前恒 1、多槽机制预留）、`LsqEnqCtrl` 逐 uop 前缀和、VStd 数据 uop 的发射路径（整数区 Dispatch → 向量区 VStd IQ → `StdExeUnit.vstdIn`）、以及 §4.3.5 当前实现状态表（已接线 / 枚举保留 / 未完成三级标注）；新增 §5.5 向量 Load 执行（`VB/VH/VW/VD` 归一 16 B 访问、`alignedType`、`vldout` 向量写回与 `vldS3WakeUp`、向量 NC 访问错）；新增 §6.9 向量 Store 执行（STA 零偏移掩码、VStd 数据通路、向量 STA 不写回 ROB、`vecInactive` 规划）；§7.1/§7.4/§7.5/§7.7/§7.8 逐队列补入「向量相关」段落（VLQ `isvec` 与多槽机制、LRQ 向量重发请求重建、Uncache 对向量不透明、VSQ `reqNum` 记账、PSQ `vecInactive` 全链路跳过）；§3.4 补入向量参数表。
 10. **§7.6 增补 CAM 结构清单**：明确 LSQ 实例化的 3 个 CAM 阵列（RAR paddr CAM、RAW paddr CAM、RAW mask CAM）各自接线的比较组与用途、未接线组（含无实例化的 `LqVAddrModule`），以及功能等效 CAM 的手写并联比较器（Uncache 旁路、LRQ 唤醒匹配、PSQ 前递查找、UnalignQueue），并辨析年龄选择逻辑与 Sbuffer CAM 的归属。
+11. **MDP / 前递失败细节修正与补全**：§11.1 更正 LFST 描述（64 组 × 2 槽未发射 Store 循环缓冲、Dispatch 级读写、读出目标 = Set 内最年轻未发射 Store）、补入 `loadWaitBit` 不阻塞发射的 execute-then-replay 语义、Dispatch 三重 strict 过滤、strict 升级与 `strictResetPeriod` 清零、SSIT 四情形训练；§8.4 更正 `addrInvalid` 的适用范围（仅 MDP 预测 Load，普通 Load 的前递匹配要求 `addrValid`，地址未知盲区由 LoadQueueRAW 事后发现）并补入 `C_FF` 的等待与旁路链路（快速重发捷径、LRQ 阻塞、重发旁路）；§7.4 补入「等待目标粒度」辨析（单 `blockSqIdx`，多条 Store 仅经 strict 指针语义隐式表达）。
+12. **§4.3.5 增补 strided/indexed 当前行为注记**：明确这三类 mop 编码合法但执行侧按「`rs1` 处单次 16 B 访问」运行（纯标量寻址、无 stride/index 运算、`elemIdx` 等字段 DontCare）、**不设非法指令陷阱**、错误结果静默产生；列出游退化为正确的例外情形（stride = 元素宽度且落在单窗口内、vl=1、全零索引）与功能模型建模要点。
+13. **§8.2 / §8.5 / §7.4 前递源数量边界澄清**：§8.2 补入多匹配容忍规则（`s2SafeForward = ¬multiMatch ∨ fullOverlap`，最年轻者完整覆盖即放行）与「每源一条，非每 Load 一条」边界（跨源字节拼装在 s2 合并通路完成，SQ 内部严守单 Store）；§8.5 改写为按字节合并语义——SQ 至多一条 Store、Sbuffer 至多同一行 valid/inflight 两类条目（valid 逐字节覆盖 inflight，`Sbuffer.scala:844-853`）、其余由 MSHR/TileLink-D/DCache 补齐，并注明「多 Store 合并」从 SQ 内部移到了源之间；§7.4 修正 `C_SMF` 行（`blockSqIdx` 为 Load 自身 `sqIdx`，解除 = 所有更老 Store 均已出队）。
