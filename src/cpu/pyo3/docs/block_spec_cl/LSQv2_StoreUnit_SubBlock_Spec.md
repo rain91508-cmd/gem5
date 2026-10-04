@@ -139,9 +139,10 @@ Per-thread: `state_su[tid] = { sta[], std[], vstd[], rsv, sc_rec, xhold }`.
 ### 3.6 Misaligned store (ADR 0005, in-entry two-fragment)
 
 1. Head and tail translate as two STA passes (§3.1 #3); the head's hit result waits in `xhold`.
-2. Both hit → **one** `write_addr(paddr=frag0, paddr2=frag1, cross=True, …)` (single-phase, PSQ §3.1); the RAW call carries **two** payload slots (frag0 key+mask, frag1 key+mask — same `rob_idx`), counted against the `storeAddrPorts` width (replaces XS's `UnalignQueue`, §5).
+2. Both hit → **one** `write_addr(paddr=frag0, paddr2=frag1, cross=True, …)` (single-phase, PSQ §3.1) carrying **both** fragments' E2 classifications (`memory_type` = head pass, `memory_type2` = tail pass — F-62); the RAW call carries **two** payload slots (frag0 key+mask, frag1 key+mask — same `rob_idx`), counted against the `storeAddrPorts` width (replaces XS's `UnalignQueue`, §5). If the two instances' combined RAW payload slots exceed the per-cycle budget, the second instance's RAW call defers one cycle, its addr-ready event firing at the deferred call's edge (F-60).
 3. Either fragment faults → one `write_addr(has_exception=True)` (the faulting fragment's FaultInfo answers the STA response); no RAW call.
 4. Drain of a `cross` slot (frag0 resp → frag1 issue, `is_frag1` routing) is PSQ §3.5/ADR 0022 machinery — not this block's.
+5. **Head outcome vs tail disposition (F-59):** a head **Nack** (TLB miss → §3.2 #3) or head **fault** drops the injected tail and its pending state (zero side-effects — no write, no RAW, no LFST); the STA re-issue restarts the pair from s0. The tail injects during the head's s1 — **before** the Nack/fault verdict — so the drop is the only sound disposition.
 
 ### 3.7 Ordering rules (normative)
 
@@ -192,11 +193,11 @@ An STA/STD/VStd pass whose `rob_idx` (uop id for VStd) is flushed by the committ
 | `test_sta_miss_fault.py` | TLB miss → Nack, zero side-effects (no write_addr/RAW/LFST), frontier holds (RAW §3.1 #1 observable); fault → `has_exception` write, no RAW, `FaultInfo` response (ADR 0039). |
 | `test_sta_std_order.py` | STA-before-STD and STD-before-STA both reach `allValid` (with PSQ); double-STA/double-STD → hard raise. |
 | `test_std_delivery.py` | Byte-lane shaping per size; `cbo_zero` forces zeros; non-zero CBO marker write; `squashed=True` dropped; once-per-slot assert. |
-| `test_raw_drive.py` | RAW payload keys/masks golden; cross store = two frag slots same `rob_idx`; miss/fault → no call; `whole_line` for CBO (ADR 0018). |
+| `test_raw_drive.py` | RAW payload keys/masks golden; cross store = two frag slots same `rob_idx`; miss/fault → no call; `whole_line` for CBO (ADR 0018); dual cross-store same-cycle ⇒ second call deferred one cycle within the slot budget (F-60). |
 | `test_sc.py` | `set_reservation` sets; `sc_eval` success → resolution write + rd=0 completion + reservation cleared; fail → rd=1 + cleared; unresolved SC never drains (with PSQ); squash clears younger reservations; reservation-valid-only verdict (§5 pin). |
 | `test_vstd.py` | Multi-flow delivery: right byte lanes per flow, one `write_data` per flow, `FlowIssueRate` pacing, masked-off flows skipped (`vec_inactive` slots untouched), re-triggered uop does NOT re-deliver (stale-data pin), VStd-priority arbitration. |
 | `test_amo.py` | STD bypass carries `rs2_data`+`amo_op`; result data returns via the same port and writes the SQ-half slot. |
-| `test_misaligned.py` | Two independent translates (page-cross pair); combined single `write_addr` with `paddr2/cross`; frag-fault merges; tail priority (deadlock-free). |
+| `test_misaligned.py` | Two independent translates (page-cross pair); combined single `write_addr` with `paddr2/cross` carrying both `memory_type`/`memory_type2` (F-62); frag-fault merges; tail priority (deadlock-free); head Nack/fault ⇒ tail dropped with zero side-effects (F-59); dual cross-store same-cycle RAW deferral (F-60). |
 | `test_tlbi.py` | Stale marking, effect suppression while stale, eager re-translate, `has_stale` truth. |
 | `test_v2f2_endpoint.py` | Data-ready event timing = the `write_data` edge (never at release/executed); a load woken via the frontier on the next edge can already forward (with PSQ + LRQ). |
 

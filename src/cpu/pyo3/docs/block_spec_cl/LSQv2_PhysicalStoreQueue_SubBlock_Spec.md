@@ -29,7 +29,7 @@ Widths: `PsIdxW = ceil(log2(PSQSize))`; physical pointers monotone extended (slo
 
 | Port | Caller (parent row) | Payload | Per-cycle bound | Semantics |
 |---|---|---|---|---|
-| `write_addr` | StoreUnit STA completion (W4) | `(tid, slots: [(sq_phys_idx, vaddr, paddr, paddr2, byte_mask, size, cross, is_cbo, cbo_type, memory_type, has_exception, barrier)] ≤ storeAddrPorts)` | 1 call | Single-phase address write (§3.1): sets the data-entry address fields + `ctrl.addrValid` + `memory_type` (E2 delivers it with the translation — no s2 backfill, §5). `paddr2` present only for the in-entry two-fragment case (ADR 0005). |
+| `write_addr` | StoreUnit STA completion (W4) | `(tid, slots: [(sq_phys_idx, vaddr, paddr, paddr2, memory_type2, byte_mask, size, cross, is_cbo, cbo_type, memory_type, has_exception, barrier)] ≤ storeAddrPorts)` | 1 call | Single-phase address write (§3.1): sets the data-entry address fields + `ctrl.addrValid` + `memory_type` (E2 delivers it with the translation — no s2 backfill, §5). `paddr2`/`memory_type2` present only for the in-entry two-fragment case (ADR 0005; `memory_type2` = the tail pass's own E2 classification, F-62). |
 | `write_data` | StoreUnit STD / VStd (W2/W4) | `(tid, slots: [(sq_phys_idx, data, byte_mask, sc_outcome, cbo_zero)] ≤ storeDataPorts + VStoreDataPorts)` | 1 call | Data write (§3.2): `≤ 64 bit` per flow (V12); `cbo_zero` forces zeros; `sc_outcome ∈ {none, success, failed}` resolves SC slots. |
 | `forward_query` | LoadUnit s2 (W3) | `(tid, reqs: [(slot, paddr, byte_mask, sq_snap)] ≤ LoadPorts)` | 1 call | Store→load forwarding (§3.3). Response registered, read at the load's s3. |
 | `set_can_wb_range` | VSQ (VSQ §1.2) | `(tid, phys_lo, phys_hi)` | ≤ 1/cycle | Commit scan input (§3.4). |
@@ -60,6 +60,7 @@ Per-thread: `state_psq[tid] = { data[i], ctrl[i] for i ∈ [0, PSQSize) } + { de
 | Field | Written by | Meaning |
 |---|---|---|
 | `vaddr`, `paddr`, `paddr2` | `write_addr` | Full VA (low 12 bits = page offset), PA, and the second-fragment PA (ADR 0005 in-entry model — `paddr2` valid iff `cross`). |
+| `memory_type`, `memory_type2` | `write_addr` | Per-fragment E2 classifications; `memory_type2` valid iff `cross` (a page-crossing store may straddle two attribute sets — F-62). |
 | `byte_mask` | `write_addr` | Byte enables of the flow (frag0; frag1's mask is derived from `size`/`vaddr` at use). |
 | `size` | `write_addr` | 1/2/4/8 (scalar) or chunk (vector whole flows; ≤ 16 B slot data width `VLENB`… store flows are ≤ `ElemDataW/8` = 8 B, V12). |
 | `data` | `write_data` | Store data (`cbo_zero` forced to 0). |
@@ -115,7 +116,7 @@ For slots in `[phys_lo, phys_hi)` (the VSQ-retired range): set `ctrl.committed` 
 
 Head slot `deq_ptr` is drain-eligible when: `allocated ∧ allValid ∧ ¬has_exception ∧ (is_sc ? (sc_released ∧ sc_state≠pending) : committed)` — **release ≠ commit** (v1 §1.13): an SC drains on its ROB-head release, before its ROB retirement ever reaches `set_can_wb_range`; a `sc_state=success` SC issues the PA request below, a `sc_state=failed` SC takes the no-op pop. Each cycle, in order from the head while `in_flight < DcacheWritePorts` (per thread):
 
-- **normal / NC / device / CBO / successful-SC:** issue `dcache_store_pa_req(paddr, size, data, cbo_type, memory_type, idx, is_frag1=0)` — one uniform path; `memory_type` rides every request (E3; the TB responder owns device/NC semantics, I11). `cross` slots then issue frag1 (`paddr2`, `is_frag1=1`) after frag0's resp (ADR 0005/0022).
+- **normal / NC / device / CBO / successful-SC:** issue `dcache_store_pa_req(paddr, size, data, cbo_type, memory_type, idx, is_frag1=0)` — one uniform path; `memory_type` rides every request (E3; the TB responder owns device/NC semantics, I11). `cross` slots then issue frag1 (`paddr2`, `memory_type2`, `is_frag1=1`) after frag0's resp (ADR 0005/0022) — each fragment rides its **own** classification (F-62).
 - **`has_exception` or `sc_failed` or `vec_inactive`:** **no-op pop** — no PA request (the slot must not write; it still pops in order).
 - **barrier:** no-op pop once committed (in-order drain guarantees all older stores are already drained — the fence's drain condition is satisfied by construction at the head; the barrier's *frontier* role is §3.6).
 

@@ -1046,10 +1046,10 @@ class BPredUnitV2CL(Component):
         # the fill claimed, not a bare boolean: §3.6's admission rule 1 merges a
         # window's installs into ONE write, so an update of the very same window
         # shares the fill's port cycle instead of competing with it.
-        # cl_check: allow=R_VAR  (same-pass claim, deliberately not `_pending_` /
-        # `_next_` / `_state_`: cleared at the top of `up_process`, written by
+        # (same-pass claim, deliberately not `_pending_` / `_next_` /
+        # `_state_`: cleared at the top of `up_process`, written by
         # `_do_finalize`, read by `_do_resolve` — all inside one pass.)
-        s._l1_fill_claim = -1
+        s._l1_fill_claim = -1  # cl_check: allow=R_VAR
         # --- 2A.4' T6: the cPred-L2 direction stage's own censuses -----------
         # One law per number, in the same style as the T5 block above:
         #   `cpred_l2_reads`          — per-member counter reads the finalize
@@ -1196,9 +1196,9 @@ class BPredUnitV2CL(Component):
         # them real rather than decorative the day a second resolve arrives in
         # the same pass.  This is the T5 `_l1_fill_claim` pattern extended to the
         # training writes exactly as the ruling's consequence (b) requires.
-        # cl_check: allow=R_VAR (same-pass claim, cleared at the top of
-        # `up_process`, no `_state_*` mirror by design).
-        s._cpred_l1_train_claim = False
+        # (same-pass claim, cleared at the top of `up_process`, no
+        # `_state_*` mirror by design.)
+        s._cpred_l1_train_claim = False  # cl_check: allow=R_VAR
         s._cpred_l2_train_claim = False
         # --- 2A.4' T1: the one-deep per-tid finalize skid ----------------
         # §3.9's EMIT line lands here and stays here until T2 gives BAC the

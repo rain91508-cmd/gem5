@@ -511,13 +511,12 @@ class LQCoreCL(Component):
         # Shadow checker counters (plan §13.3) — DIAGNOSTIC ONLY, incremented
         # inside the env-gated scan; plain Python ints (same pattern as the
         # retired §12 YOUNGEST_PROBE counters).
-        s._b_agechk_evals = 0
-        s._b_agechk_scans = 0
-        s._b_agechk_mismatch = 0
-        s._b_agechk_old_younger = 0
-        s._b_agechk_new_younger = 0
-        s._b_agechk_violations = 0
-        s._b_agechk_printed_scans = 0
+        s._next_b_agechk_evals = 0
+        s._next_b_agechk_scans = 0
+        s._next_b_agechk_mismatch = 0
+        s._next_b_agechk_old_younger = 0
+        s._next_b_agechk_new_younger = 0
+        s._next_b_agechk_violations = 0
 
         # Sticky violation state (Spec §3.7, ADR 0003) — per-thread
         s.state_violation_valid = [False] * s.cfg_max_threads
@@ -2289,7 +2288,7 @@ class LQCoreCL(Component):
                     # the same site and MUST AGREE.  The counters and the raise
                     # are UNCONDITIONAL (counter state is not env-dependent);
                     # only the per-event trace print is env-gated.
-                    s._b_agechk_scans += 1
+                    s._next_b_agechk_scans += 1
 
                     # Part B (defensive hardening, plan §3.3, Spec §3.7
                     # snoop-scan pattern): scan the FULL per-thread LQ range
@@ -2417,16 +2416,16 @@ class LQCoreCL(Component):
                         # older => seqnum(L) < seqnum(S), so old_younger=False
                         # == load_younger).
                         load_younger = (not bit_set) and (d_sq >= 1)
-                        s._b_agechk_evals += 1
+                        s._next_b_agechk_evals += 1
                         old_younger = (
                             entry["seqnum"] > s.pending_violation_store_seq
                         )
                         if old_younger:
-                            s._b_agechk_old_younger += 1
+                            s._next_b_agechk_old_younger += 1
                         if load_younger:
-                            s._b_agechk_new_younger += 1
+                            s._next_b_agechk_new_younger += 1
                         if old_younger != load_younger:
-                            s._b_agechk_mismatch += 1
+                            s._next_b_agechk_mismatch += 1
                             if os.environ.get("LSQ_AGE_CHECK"):
                                 print(
                                     "[LSQ_AGE_CHECK] MISMATCH "
@@ -2509,7 +2508,7 @@ class LQCoreCL(Component):
                     s.pending_violation_detected = violation_found
                     s.pending_violation_seqnum = violator_seqnum
                     if violation_found:
-                        s._b_agechk_violations += 1
+                        s._next_b_agechk_violations += 1
                         if os.environ.get("DF_TRACE_P175"):
                             import os as _os_lq
 
@@ -3343,13 +3342,12 @@ class LQCoreCL(Component):
                     False
                 ] * s.cfg_max_threads
                 s.pending_oldest_unscanned_val = [-1] * s.cfg_max_threads
-                s._b_agechk_evals = 0
-                s._b_agechk_scans = 0
-                s._b_agechk_mismatch = 0
-                s._b_agechk_old_younger = 0
-                s._b_agechk_new_younger = 0
-                s._b_agechk_violations = 0
-                s._b_agechk_printed_scans = 0
+                s._next_b_agechk_evals = 0
+                s._next_b_agechk_scans = 0
+                s._next_b_agechk_mismatch = 0
+                s._next_b_agechk_old_younger = 0
+                s._next_b_agechk_new_younger = 0
+                s._next_b_agechk_violations = 0
                 s.pending_violation_ack = False
                 s.pending_violation_ack_tid = 0
                 s.pending_violation_commit = False
@@ -3789,12 +3787,12 @@ class LQCoreCL(Component):
             ) == 0:
                 print(
                     f"[LSQ_AGE_CHECK] cyc={s._state_diag_cycle} "
-                    f"scans={s._b_agechk_scans} "
-                    f"evals={s._b_agechk_evals} "
-                    f"seqnum_younger={s._b_agechk_old_younger} "
-                    f"snapshot_younger={s._b_agechk_new_younger} "
-                    f"mismatches={s._b_agechk_mismatch} "
-                    f"violations={s._b_agechk_violations} "
+                    f"scans={s._next_b_agechk_scans} "
+                    f"evals={s._next_b_agechk_evals} "
+                    f"seqnum_younger={s._next_b_agechk_old_younger} "
+                    f"snapshot_younger={s._next_b_agechk_new_younger} "
+                    f"mismatches={s._next_b_agechk_mismatch} "
+                    f"violations={s._next_b_agechk_violations} "
                     # TEMPORARY probe (task 3d): load-side selector
                     # non-vacuity.
                     f"bit_pop_blocked={_BIT_PROBE['pop_blocked']} "

@@ -192,7 +192,7 @@ Frozens inherited verbatim from v1 (ADR 0003 sticky+ack violation handshake; ADR
 
 ### 3.4 E3 — `memoryType` on the L1 probe and the D-Cache PA access
 
-`VAProbeReq`/`VAProbePA` and `LoadToDCacheReq`/`StoreToDCacheReq` carry `memory_type`. **Uncached/device (`isCacheable == false`) never initiates an L1 probe** — the probe is skipped entirely and the access goes straight to the PA channel (probe-skip decision owned by LoadUnit; see §5 slice table). The type is observable at the TB responder on every PA request.
+`VAProbeReq`/`VAProbePA` and `LoadToDCacheReq`/`StoreToDCacheReq` carry `memory_type`. **Uncached/device (`isCacheable == false`) never initiates an L1 probe** — the probe is skipped entirely and the access goes straight to the PA channel (probe-skip decision owned by LoadUnit; see §5 slice table). The type is observable at the TB responder on every PA request. **Cross stores carry per-fragment types** (F-62): the two PA requests of a `cross` slot ride the slot's `memory_type` (frag0) and `memory_type2` (frag1) — the STA head/tail passes' two E2 classifications are both preserved into the slot (PSQ §1/§3.5).
 
 ### 3.5 E4 — vector access + writeback
 
@@ -215,7 +215,7 @@ VecLSQUop:
 ```
 
 What the LSQ may assume (assertions fire on violation — these are the contract):
-1. `numLsElem == flowNum(uop)` per the VectorLSQ spec §2 formula (`VLEN/EEW` flows for element uops; the whole-chunk unit-stride uop is 1 flow; segment uops enumerate `(field, elem)` pairs), capped by `vl`-derived participation.
+1. `numLsElem == flowNum(uop)` per the VectorLSQ spec §2 formula (`VLEN/EEW` flows for element uops; the whole-chunk unit-stride uop is `VLENB/8` 8 B slice flows — Q-10 §8.4; segment uops enumerate `(field, elem)` pairs), capped by `vl`-derived participation.
 2. `lsqIdxEnd − lsqIdxStart == numLsElem`, and the range the LSQ actually allocates equals the echo (rename and LSQ pointers agree — the two-stage allocation of XS §4.2).
 3. Uops of one instruction carry consecutive `uopIdx` and non-overlapping ranges in program order.
 4. `vstart ≤ vl`, `vl ≤ LMUL × VLEN/SEW` (VLMAX of the uop).
@@ -337,7 +337,7 @@ LR executes as a load; SC occupies both an LQ entry (result) and an SQ entry (AD
 ### 6.4 Vector uop (load, unit-stride; other modes in VectorLSQ §3)
 
 1. Decode/rename split the instruction; dispatch calls `insert_load` with the `VecLSQUop` payload (§3.5(a)); VectorLSQ + VLQ reserve `[start, start+numLsElem)` atomically; assertions check the echo (I1).
-2. Issue: `execute_vec_load` (one call per uop, `VLoadPorts`) → VectorLSQ computes flow addresses (base + elemIdx·EEW; whole-chunk = 1 flow of `VLENB` bytes) and issues flows into the LoadUnit at `FlowIssueRate` (default 1/cycle, serialized within the uop).
+2. Issue: `execute_vec_load` (one call per uop, `VLoadPorts`) → VectorLSQ computes flow addresses (base + elemIdx·EEW; whole-chunk = `VLENB/8` slice flows of 8 B at `base + 8·slice` — Q-10 §8.4) and issues flows into the LoadUnit at `FlowIssueRate` (default 1/cycle, serialized within the uop).
 3. Each flow is one LoadUnit pass (probe/forward/RAR/RAW per flow); flow bytes land in the uop's merge-buffer slot keyed by `elemIdxInsideVd` (MergeBuffer §1).
 4. On uop completion (all active flows valid, mask/tail/`vstart` applied): ONE `create_vec_load` whole-register write (E4b) + vector scoreboard set; VLQ marks the WHOLE range `committed` atomically (per-uop completion semantics).
 5. Redirect before completion ⇒ whole-range cancel (I1) + merge-buffer slot release.
