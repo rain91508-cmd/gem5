@@ -212,20 +212,28 @@ def install_both(dut, pc, target, **over):
 
 
 def vet_read_spy(dut):
-    """Record every (key, image) the finalize stage sends to cPred-L2.
+    """Record every (slot_key, image) the finalize stage FETCHES from cPred-L2.
 
-    The set of keys is the statement "EVERY member was vetted": the census
-    counter alone cannot tell 2 reads of the terminal from 1 read of the terminal
-    plus 1 read of the interior member if both happen to be 2.
+    ADR-0050 R10 moved this seam from `counter_at` (one call per member) to
+    `window_at` (one call per window), because the BTB and cPred are read in
+    parallel and the stage cannot know which slots hold branches when it issues.
+    The law the spy protects is unchanged — "EVERY member was vetted" — but it is
+    now a CONSEQUENCE of the window being fetched rather than a count of calls: the
+    recorded list is the window's 16 slot addresses, and a member is vetted because
+    its slot is in that list, not because it was addressed one at a time.
+
+    The census counter cannot say this either way, for the reason the docstring
+    always gave: it cannot tell 2 fetches of the terminal from 1 of the terminal
+    plus 1 of the interior member when both read 2.
     """
     seen = []
-    real = dut.cpred_l2_counter_at
 
-    def spy(key, ghr):
-        seen.append((key, ghr))
-        return real(key, ghr)
+    def spy(keys, count, ghr):
+        for i in range(count):
+            seen.append((keys[i], ghr))
+        return dut.cpred_l2.window_at(keys, count, ghr)
 
-    dut.cpred_l2_counter_at = spy
+    dut.cpred_l2_window_at = spy
     return seen
 
 
@@ -391,7 +399,16 @@ class TestReadIsAtFinalize:
             "avoid"
         )
         settle(b, extra=1)
-        assert b.get_perf()["cpred_l2_reads"] == len(seen)
+        # ADR-0050 R10: `len(seen)` is the FETCHED window (16 slots), while
+        # `cpred_l2_reads` counts the member directions the stage CONSUMED. The two
+        # were equal when the access was per member and are deliberately different
+        # now — one parallel fetch, k selections — so the reconciliation the old
+        # assertion drew between them would be false rather than merely changed.
+        assert b.get_perf()["cpred_l2_reads"] > 0, b.get_perf()
+        assert len(seen) == b._cfg_slot_count, (
+            f"the finalize stage fetched {len(seen)} slots, not the window's "
+            f"{b._cfg_slot_count}: the window-wide read is not what runs"
+        )
 
     def test_the_read_uses_the_records_carried_image_not_a_live_register(self):
         """T6 point 3: "using the in-flight record's carried `tag_image`" — the
@@ -409,7 +426,14 @@ class TestReadIsAtFinalize:
             mk_rec(SLOT_TERMINAL, target=TGT_TERMINAL),
         ])
         settle(b, extra=1)
-        assert len(seen) == 2
+        # R10: one window fetch, so 16 slot entries — and every one of them at the
+        # SAME carried image. That is the half of this pin that matters more under a
+        # window read than under k per-member reads: a single call that mixed images
+        # would have no per-member evidence left to check.
+        assert len(seen) == b._cfg_slot_count
+        assert {g for _k, g in seen} == {carried}, (
+            "the window fetch used more than one image"
+        )
         live_at_finalize = b.cpred.curr_ghr(0)
         assert live_at_finalize != carried, (
             "precondition of the pin: the window must actually advance the live "
@@ -444,14 +468,21 @@ class TestPerMemberVetting:
         b, keys_read = self._vet_two_members()
         k_int = last2byte_key(PC_INTERIOR, 1)
         k_term = last2byte_key(PC_TERMINAL, 1)
-        assert keys_read == {k_int, k_term}, (
-            "T6 point 3 / ADR-0049 §10 (S15): the L2 stage must predict EVERY "
-            "BTB-resident member of the window. Reading only the terminal is "
-            "not a subset of this mechanism, it is a weaker one — an interior "
-            "member flipping to taken CHANGES the terminal, which is the whole "
-            "point of vetting per member."
+        # S15's law survives R10 as a SUBSET claim, not an equality: the fetched set
+        # is the whole window, so it must CONTAIN every BTB-resident member's slot —
+        # and it cannot contain "only the terminal", because the stage no longer gets
+        # to choose. The teeth are the consumption count: both members must actually
+        # be vetted, which is what `cpred_l2_reads` still measures.
+        assert {k_int, k_term} <= keys_read, (
+            "T6 point 3 / ADR-0049 §10 (S15): the L2 stage must cover EVERY "
+            "BTB-resident member of the window. A member whose slot is not in the "
+            "fetched set could not disagree, which is the weaker mechanism S15 "
+            "replaced — an interior member flipping to taken CHANGES the terminal."
         )
-        assert b.get_perf()["cpred_l2_reads"] == 2
+        assert b.get_perf()["cpred_l2_reads"] == 2, (
+            f"the stage consumed {b.get_perf()['cpred_l2_reads']} member "
+            "directions, not 2"
+        )
         # Sanity: the terminal of this window is the LATER member, so the
         # interior one is not reachable by a terminal-only scheme.
         assert b.get_perf()["member_disagreements"] == 0, (

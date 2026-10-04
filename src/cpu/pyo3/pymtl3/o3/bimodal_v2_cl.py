@@ -139,6 +139,16 @@ class BimodalV2CL(Component):
         s._cfg_bank_mask = 0
         s._pending_batch_reads = [0] * s._cfg_num_banks
         s._pending_cell_reads = [0] * s._cfg_num_banks
+        # A train is an RMW: `_do_train` reads the cell to compute the next value,
+        # so the write occupies the READ port too. Counted separately because
+        # §7.1's read-first law binds the predict path against it, not against
+        # itself. GshareV2CL's census block carries the full rationale; this engine
+        # carries the same numbers at `num_banks = 1` so §7.1's port budget means
+        # one thing in either engine (§1.6.2 lets cPred-L1 be either).
+        s._pending_rmw_reads = [0] * s._cfg_num_banks
+        # R14a: one writer per pending variable — the window fetch cannot share
+        # `_pending_batch_reads` with the accept-path batch read.
+        s._pending_window_reads = [0] * s._cfg_num_banks
         s._pending_bank_writes = [0] * s._cfg_num_banks
         s._state_bank_reads = [0] * s._cfg_num_banks
         s._state_bank_writes = [0] * s._cfg_num_banks
@@ -152,6 +162,8 @@ class BimodalV2CL(Component):
         s._next_port_read_collisions = 0
         s._next_port_write_collisions = 0
         s._next_port_rw_conflicts = 0
+        s._state_port_rmw_reads = 0
+        s._next_port_rmw_reads = 0
 
         # ------------------------------------------------------------------
         # CalleeIfcCL method bodies (Layer 1 — combinational)
@@ -358,6 +370,39 @@ class BimodalV2CL(Component):
         s.counter_at = CalleeIfcCL(  # cl_check: allow=R20
             method=_counter_at_method, rdy=lambda: True, Type=None
         )
+
+        def _window_at_method(keys, count, ghr):
+            """ADR-0050 R10: the window read, same port as `GshareV2CL.window_at`.
+
+            `ghr` is accepted and ignored — bimodal's index is PC-only (§1.6.2),
+            and the caller is the L2 vetting stage, which passes the window's
+            `tag_image` without knowing which engine it was given. §1.8 makes
+            either engine a legal cPred-L2, so the surfaces must be interchangeable
+            even where one of them has no use for an argument.
+
+            One bank (R10 leaves bimodal unbanked — `cfg_num_banks` is a gshare
+            index rule), so the whole window is charged to bank 0: that IS the
+            port statement, 16 cells against one bank's read ports.
+            """
+            # R_FV02: a `range()` bound must be a constant or a cfg value, never
+            # `len(...)`; the window's slot count is §1.6.2's fixed 16.
+            values = [0] * s._cfg_bl_max
+            for i in range(s._cfg_bl_max):
+                if i >= count:
+                    break
+                idx = s._counter_index(keys[i])
+                bank = s._bank_of_index(idx)
+                s._pending_window_reads[bank] = (
+                    s._pending_window_reads[bank] + 1
+                )
+                values[i] = s._state_counters[idx]
+            return values
+
+        # The waiver is the same as `counter_at`'s: a per-bank accumulator with no
+        # capacity to overflow, so no `rdy()` could say anything except True.
+        s.window_at = CalleeIfcCL(  # cl_check: allow=R20
+            method=_window_at_method, rdy=lambda: True, Type=None
+        )
         s.checkpoint_empty_req = CalleeIfcCL(
             method=lambda tid: s.chkpt_is_empty(tid), rdy=lambda: True, Type=None
         )
@@ -394,6 +439,7 @@ class BimodalV2CL(Component):
             s._next_port_read_collisions = s._state_port_read_collisions
             s._next_port_write_collisions = s._state_port_write_collisions
             s._next_port_rw_conflicts = s._state_port_rw_conflicts
+            s._next_port_rmw_reads = s._state_port_rmw_reads
 
             # set_ghr (corrective §3.4-3).  The port carries no tid (§1.6.2),
             # so the write is implicit-tid — see `_cfg_tid_implicit`.
@@ -418,7 +464,19 @@ class BimodalV2CL(Component):
             # reconciles against it, so a bank that quietly stopped being counted
             # cannot pass.
             for b in range(s._cfg_num_banks):
-                rd = s._pending_batch_reads[b] + s._pending_cell_reads[b]
+                # `pdrd` = the predict path's demand; `rmw` = the train's own read
+                # of the cell it updates. The read port serves the sum, but
+                # read-first only BINDS the two against each other, so
+                # `port_rw_conflicts` is keyed on `pdrd` — otherwise every train
+                # would report a conflict with itself and the column would stop
+                # meaning "the predict would have had to wait".
+                pdrd = (
+                    s._pending_batch_reads[b]
+                    + s._pending_cell_reads[b]
+                    + s._pending_window_reads[b]
+                )
+                rmw = s._pending_rmw_reads[b]
+                rd = pdrd + rmw
                 wr = s._pending_bank_writes[b]
                 if rd > 0:
                     s._next_port_read_accesses = (
@@ -432,14 +490,17 @@ class BimodalV2CL(Component):
                     s._next_port_write_collisions = (
                         s._next_port_write_collisions + wr - 1
                     )
-                if rd > 0 and wr > 0:
+                if pdrd > 0 and wr > 0:
                     s._next_port_rw_conflicts = (
                         s._next_port_rw_conflicts + 1
                     )
                 s._next_bank_reads[b] = s._next_bank_reads[b] + rd
                 s._next_bank_writes[b] = s._next_bank_writes[b] + wr
+                s._next_port_rmw_reads = s._next_port_rmw_reads + rmw
                 s._pending_batch_reads[b] = 0
                 s._pending_cell_reads[b] = 0
+                s._pending_rmw_reads[b] = 0
+                s._pending_window_reads[b] = 0
                 s._pending_bank_writes[b] = 0
 
         s.up_process = up_process
@@ -481,6 +542,8 @@ class BimodalV2CL(Component):
                 # that never happened.
                 s._pending_batch_reads = [0] * s._cfg_num_banks
                 s._pending_cell_reads = [0] * s._cfg_num_banks
+                s._pending_rmw_reads = [0] * s._cfg_num_banks
+                s._pending_window_reads = [0] * s._cfg_num_banks
                 s._pending_bank_writes = [0] * s._cfg_num_banks
                 s._state_bank_reads = [0] * s._cfg_num_banks
                 s._state_bank_writes = [0] * s._cfg_num_banks
@@ -490,10 +553,12 @@ class BimodalV2CL(Component):
                 s._state_port_read_collisions = 0
                 s._state_port_write_collisions = 0
                 s._state_port_rw_conflicts = 0
+                s._state_port_rmw_reads = 0
                 s._next_port_read_accesses = 0
                 s._next_port_read_collisions = 0
                 s._next_port_write_collisions = 0
                 s._next_port_rw_conflicts = 0
+                s._next_port_rmw_reads = 0
                 # The checkpoint StorageManager seeds its OWN state and
                 # shadows in its `@update_ff` reset arm, so no explicit
                 # reset call exists here (v1's `_do_reset_chkpt` is a
@@ -510,6 +575,7 @@ class BimodalV2CL(Component):
                 s._state_port_read_collisions = s._next_port_read_collisions
                 s._state_port_write_collisions = s._next_port_write_collisions
                 s._state_port_rw_conflicts = s._next_port_rw_conflicts
+                s._state_port_rmw_reads = s._next_port_rmw_reads
                 # Layer 5 MUST NOT clear the pending counts: @update_ff runs
                 # BEFORE @update_once in the CL schedule, so clearing here
                 # would destroy the requests the callee methods just buffered.
@@ -568,6 +634,7 @@ class BimodalV2CL(Component):
         """
         idx = s._counter_index(req.key)
         bank = s._bank_of_index(idx)
+        s._pending_rmw_reads[bank] = s._pending_rmw_reads[bank] + 1
         s._pending_bank_writes[bank] = s._pending_bank_writes[bank] + 1
         counter = s._next_counters[idx]
         if req.taken:
@@ -621,6 +688,7 @@ class BimodalV2CL(Component):
             "bank_writes": list(s._state_bank_writes),
             "port_reads": reads,
             "port_writes": writes,
+            "port_rmw_reads": s._state_port_rmw_reads,
             "port_read_accesses": s._state_port_read_accesses,
             "port_read_collisions": s._state_port_read_collisions,
             "port_write_collisions": s._state_port_write_collisions,

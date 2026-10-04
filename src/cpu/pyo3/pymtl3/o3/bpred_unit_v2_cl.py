@@ -203,6 +203,7 @@ class BPredUnitV2CL(Component):
         # Default 1 = the whole table is one bank = today's behavior, index
         # unchanged; the count itself is D2's open residual and #49 sweeps it.
         cfg_cpred_num_banks=1,
+        cfg_cpred_port_class="2R1W",
         cfg_ft_size=FT_SIZE,
         cfg_l2_enable=False,
         cfg_predict_latency=2,
@@ -212,6 +213,7 @@ class BPredUnitV2CL(Component):
         cfg_cpred_l2_num_counters=8192,
         cfg_cpred_l2_ghr_width=20,
         cfg_cpred_l2_num_banks=2,
+        cfg_cpred_l2_port_class="1RW",
     ):
         if cfg_cpred_type not in SUPPORTED_CPRED_TYPES:
             raise ValueError(
@@ -244,6 +246,8 @@ class BPredUnitV2CL(Component):
         s._cfg_cpred_l2_ghr_width = cfg_cpred_l2_ghr_width
         s._cfg_cpred_l2_num_banks = cfg_cpred_l2_num_banks
         s._cfg_cpred_num_banks = cfg_cpred_num_banks
+        s._cfg_cpred_port_class = cfg_cpred_port_class
+        s._cfg_cpred_l2_port_class = cfg_cpred_l2_port_class
         s._cfg_hist_depth = cfg_hist_depth
         s._cfg_ghr_width = cfg_ghr_width
         s._cfg_num_counters = cfg_num_counters
@@ -631,6 +635,10 @@ class BPredUnitV2CL(Component):
                 s.l2_window_req_caller[_b] //= s.l2.banks[_b].window_req
                 s.l2_update_req[_b] //= s.l2.banks[_b].update_req
         if cfg_cpred_type == "gshare":
+            # cl_check: allow=R30  (same treatment as `btb`/`l2`/`hist_buf` above:
+            # the array's own query ports — curr_ghr, chkpt_*, and since R10
+            # window_at — are exercised by tests and by the L2 leg, not
+            # re-exported at this level.)
             s.cpred = GshareV2CL(
                 cfg_ghr_width=cfg_ghr_width,
                 cfg_num_counters=cfg_num_counters,
@@ -638,6 +646,7 @@ class BPredUnitV2CL(Component):
                 cfg_num_threads=cfg_num_threads,
                 cfg_hist_depth=cfg_hist_depth,
                 cfg_num_banks=cfg_cpred_num_banks,
+                cfg_port_class=cfg_cpred_port_class,
             )
         else:
             if cfg_cpred_num_banks != 1:
@@ -653,7 +662,7 @@ class BPredUnitV2CL(Component):
                     "BimodalV2CL's index has no bank field and would report "
                     "banking it does not perform"
                 )
-            s.cpred = BimodalV2CL(
+            s.cpred = BimodalV2CL(  # cl_check: allow R30
                 cfg_num_entries=cfg_num_counters,
                 cfg_inst_shift=cfg_inst_shift,
                 cfg_num_threads=cfg_num_threads,
@@ -690,13 +699,14 @@ class BPredUnitV2CL(Component):
                 return s.cpred.curr_ghr(tid)
 
             if cfg_cpred_l2_type == "gshare":
-                s.cpred_l2 = GshareV2CL(
+                s.cpred_l2 = GshareV2CL(  # cl_check: allow=R30
                     cfg_ghr_width=cfg_cpred_l2_ghr_width,
                     cfg_num_counters=cfg_cpred_l2_num_counters,
                     cfg_inst_shift=cfg_inst_shift,
                     cfg_num_threads=cfg_num_threads,
                     cfg_hist_depth=cfg_hist_depth,
                     cfg_num_banks=cfg_cpred_l2_num_banks,
+                    cfg_port_class=cfg_cpred_l2_port_class,
                     cfg_chkpt_reader=_shared_chkpt_ghr,
                     cfg_ghr_reader=_shared_curr_ghr,
                 )
@@ -707,7 +717,7 @@ class BPredUnitV2CL(Component):
                 # accidentally single-valued.  A bimodal table is unbanked by
                 # §1.6.2's own reading (no path history to fold), so the bank
                 # field is not passed to it.
-                s.cpred_l2 = BimodalV2CL(
+                s.cpred_l2 = BimodalV2CL(  # cl_check: allow R30
                     cfg_num_entries=cfg_cpred_l2_num_counters,
                     cfg_inst_shift=cfg_inst_shift,
                     cfg_num_threads=cfg_num_threads,
@@ -720,6 +730,12 @@ class BPredUnitV2CL(Component):
             # set_ghr — is the OWNER's and is not wired twice by design.
             s.cpred_l2_counter_at = CallerIfcCL(Type=None)
             s.cpred_l2_counter_at //= s.cpred_l2.counter_at
+            # ADR-0050 R10: ONE window read per vetted window, at the carried image.
+            # The BTB and cPred are read in parallel, so the L2 stage cannot know
+            # which slots hold branches when it issues either; `counter_at` remains
+            # for its own callers and is no longer this stage's access.
+            s.cpred_l2_window_at = CallerIfcCL(Type=None)
+            s.cpred_l2_window_at //= s.cpred_l2.window_at
             s.cpred_l2_train_req = CallerIfcCL(Type=None)
             s.cpred_l2_train_req //= s.cpred_l2.train_req
         s.ras = RASCL(
@@ -1473,8 +1489,17 @@ class BPredUnitV2CL(Component):
             return CPredChkptAllocReq(ghr=ghr)
 
         # cl_check: const_func
-        def _make_batch_req(keys, count):
-            return CPredBatchLookupReq(keys=keys, count=count)
+        def _make_batch_req(keys, count, window_keys=None, window_count=0):
+            """ADR-0050 R10: `window_keys` carries the window's PORT occupancy; the
+            answered keys stay the member list. Both are pre-allocated to the
+            structural maximum (R24), and `window_count = 0` reverts to the
+            member-counted access R6/R8/R9 measured."""
+            return CPredBatchLookupReq(
+                keys=keys,
+                count=count,
+                window_keys=list(window_keys) if window_keys else [],
+                window_count=window_count,
+            )
 
         # cl_check: const_func
         def _make_hist_req(taken_bit):
@@ -2339,9 +2364,25 @@ class BPredUnitV2CL(Component):
                     classes[i] = _slot_type(rec)
 
             # --- step 2: ONE batch lookup at H0 (I1) ---------------------
+            # ADR-0050 R10: the counter read is the WINDOW, not the member list.
+            # The BTB and cPred are read in parallel, so which slots hold branches
+            # is not known when the read is issued; the hardware reads every
+            # 2-byte slot in the range and selects afterwards. `wkeys` carries that
+            # occupancy. The keys are the slot addresses themselves: a slot address
+            # is already 2-byte aligned, so `_last2byte_key` at 2-byte size is the
+            # identity, and a member's own key (its instruction's LAST 2 bytes) is
+            # always one of these slots — which is why the array charges the window
+            # and does not also charge the members.
             taken_mask = 0
             sat_mask = 0
-            lk = s.cpred_batch_lookup_req(_make_batch_req(keys, count))
+            wkeys = [0] * s._cfg_ft_max_branches
+            wslots = s._cfg_slot_count
+            for i in range(s._cfg_ft_max_branches):
+                if i < wslots:
+                    wkeys[i] = req.window_base + MIN_INST_SIZE * i
+            lk = s.cpred_batch_lookup_req(
+                _make_batch_req(keys, count, wkeys, wslots)
+            )
             if lk is not None:
                 taken_mask = int(lk.taken_mask) & 0xFFFF
                 # ADR-0050 D4: the same read's second answer. Forced-taken
@@ -2783,6 +2824,16 @@ class BPredUnitV2CL(Component):
             sat_dir = 0
             term_slot = -1
             term_rec = None
+            # ADR-0050 R10: the L2 stage's access is the WINDOW, issued once here.
+            # The slots are the window's own 2-byte addresses; a member's cell is
+            # selected below by slot position `(key - wbase) >> 1`, which lands on
+            # slot off for a 2-byte branch and off+1 for a 4-byte one — exactly the
+            # two slots `_last2byte_key` distinguishes, so no member can select a
+            # cell this read did not fetch.
+            wkeys = [0] * s._cfg_ft_max_branches
+            for i in range(s._cfg_ft_max_branches):
+                wkeys[i] = wbase + MIN_INST_SIZE * i
+            l2vals = s.cpred_l2_window_at(wkeys, s._cfg_slot_count, tag_image)
             for k in range(s._cfg_ft_max_branches):
                 if k >= l2w.count:
                     continue
@@ -2816,7 +2867,13 @@ class BPredUnitV2CL(Component):
                     key = _last2byte_key(
                         wbase + MIN_INST_SIZE * off, int(rec.inst_size)
                     )
-                    counter = int(s.cpred_l2_counter_at(key, tag_image))
+                    # R10: a SELECTION from the window read above, not an access —
+                    # the port was charged once for the whole window. `cpred_l2_reads`
+                    # keeps its meaning as the directions this stage consumes, so the
+                    # read-port truth lives in the array's own census (bank_reads),
+                    # which is where §7.1 says it belongs.
+                    slot_pos = (key - wbase) >> 1
+                    counter = int(l2vals[slot_pos])
                     s._next_cpred_l2_reads = s._next_cpred_l2_reads + 1
                     l2_taken = 1 if counter >= 2 else 0
                 if (bmap >> off) & 1:

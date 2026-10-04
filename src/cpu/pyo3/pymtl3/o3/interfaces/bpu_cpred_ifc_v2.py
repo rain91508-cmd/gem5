@@ -67,42 +67,58 @@ def slot_fold_for(num_entries: int) -> int:
     return fold
 
 
-def bank_field(key: int, num_banks: int, inst_shift: int = 2) -> int:
-    """ADR-0050 D2 / §10-S21b as RULED TWICE on 2026-10-03: the counter's bank.
+def bank_field(
+    key: int, num_banks: int, inst_shift: int = 2, field: str = "fold"
+) -> int:
+    """ADR-0050 R10: the counter's bank, for a WINDOW-WIDE read.
 
     One definition, because the rule is what the conflict-freeness argument rests
-    on and three files used to restate it.  The field is the **2-byte slot index
-    XOR the 4-byte group index**, both taken RAW from the PC — before the S21 slot
-    fold and before the path history, which are applied strictly ABOVE the bank
-    bits.  So the bank stays a pure function of the PC: no `ghr` value moves a
-    member between banks, and no hash can be tuned into or out of a collision.
+    on. The field is taken RAW from the PC — before the S21 slot fold and before
+    the path history, which are applied strictly ABOVE the bank bits — so the bank
+    stays a pure function of the PC: no `ghr` value moves a member between banks,
+    and no hash can be tuned into or out of a collision.
 
-    `slot ^ group` is `slot ^ (slot >> 1)` truncated — Grey code. That is the
-    whole point: one bank bit now answers to BOTH parities instead of betting on
-    which kind of branch a window holds.
+    **`fold` (the ruled form): the 4-byte group index, with the 2-byte slot
+    parity folded into the field's TOP bit.**
 
-    The two candidates it replaces, and what each measured like on the only local
-    corpus with multi-member windows (`median`, L2 vetting collisions, 25,504 reads):
+        slot = key >> 1;  group = key >> inst_shift;  b = log2(num_banks)
+        bank = (group ^ ((slot & 1) << (b - 1))) & (num_banks - 1)
+
+    The access this is sized for is the whole FT window — 16 consecutive 2-byte
+    slots — because the BTB and cPred are read in parallel and the slots that hold
+    branches are not known when the counter read is issued. A field that is not
+    injective over 16 CONSECUTIVE slots therefore makes the predictor collide with
+    itself. Parity is the bit that buys that injectivity, and WHERE it is spent is
+    the whole design:
+
+      * spent in a LOW bit (the plain slot field) it is wasted, because a 4-byte
+        branch's `_last2byte_key` is `(pc+3)&~1 ≡ 2 (mod 4)`, i.e. `slot & 1` is
+        constant 1 — half the banks become unreachable for ordinary code
+        (measured: 8/16 at 16 banks, 16/32 at 32);
+      * spent in the field's TOP bit, as here, it separates the two slots of one
+        group AND keeps every bank reachable, because group owns the low `b-1`
+        bits and a 16-slot window spans 8 groups — so no two slots of a window can
+        alias at `num_banks = 32` at ANY window alignment.
+
+    That is why the L2 count is `2 x window slots` rather than `window slots`: the
+    window occupies exactly 16 of the 32 banks and leaves exactly 16 idle for the
+    training RMW (R10). At `num_banks = 16` the same field peaks at 2 slots per
+    bank, which is what a 2R1W register bank serves without refusal.
+
+    `grey` is kept as an explicit alternative because that is what R6 ruled for a
+    MEMBER-COUNTED access, and the numbers behind it are the reason the form was
+    not simply discarded: on `median`'s L2 vetting path (25,504 reads),
 
     | field | 2 banks | 4 banks | dead banks on pure-4B `add` @2 |
     |---|---|---|---|
     | `(key >> 1) & m` — §10/S21b as first written | 8937 | 5767 | `[0, 25]` — half unreachable |
     | `(key >> 2) & m` — ruled, then reversed | 12977 | 3678 | `[11, 14]` |
-    | `(key >> 1) ^ (key >> 2)` — **ruled** | 8942 | **3180** | `[14, 11]` |
+    | `(key >> 1) ^ (key >> 2)` — R6, superseded by R10 | 8942 | **3180** | `[14, 11]` |
 
-    The slot field wastes bit 0 on 4-byte-aligned code: a 4B branch's
-    `_last2byte_key` is `(pc+3)&~1 ≡ 2 (mod 4)`, so `key[1]` is constant 1 and
-    half the banks are unreachable (`rv64ui-p-add`: `[0, 25]` at 2 banks,
-    `[0, 2, 0, 13, 0, 9, 0, 1]` at 8). The group field fixes that and loses the
-    other case — `median` is compressed-code-dense, and two 2-byte branches of one
-    group share a bank, which at the shipped 2-bank default cost MORE than the
-    dead banks did. XOR is strictly better than either at 4 banks and ties the
-    slot field at 2, so the bet is not needed.
-
-    Residual, accepted rather than hidden: Grey-code truncation is a bijection over
-    2^b CONSECUTIVE slots but not over arbitrary sets, so a window whose members
-    straddle a group boundary can still double-book a bank. Those collisions are
-    counted (`port_read_collisions`), never assumed away.
+    R10 supersedes it on a changed premise, not a measured defeat: Grey's residual
+    (a bijection over 2^b consecutive slots, not over a run straddling that
+    boundary — 46.9% of 16-slot windows double-book a bank at 32 banks) is harmless
+    when a window reads `k` members and fatal when it reads all 16.
     """
     if num_banks & (num_banks - 1) or num_banks < 1:
         raise ValueError(f"num_banks must be a power of two >= 1, got {num_banks}")
@@ -112,25 +128,62 @@ def bank_field(key: int, num_banks: int, inst_shift: int = 2) -> int:
             "shifted by at least 1, or the bank field XORs a value with itself "
             "and becomes constant 0 (§1.6.2: cfg_inst_shift is 4-byte granularity)"
         )
-    return ((key >> 1) ^ (key >> inst_shift)) & (num_banks - 1)
+    if num_banks == 1:
+        # One bank: the field has no bits to spend, and R10's shift by b-1 would
+        # be a shift by -1. Kept explicit so a `num_banks=1` engine (bimodal, and
+        # every unbanked sweep baseline) does not silently take the 32-bank path.
+        return 0
+    slot = key >> 1
+    group = key >> inst_shift
+    top = num_banks >> 1
+    if field == "fold":
+        return (group ^ ((slot & 1) * top)) & (num_banks - 1)
+    if field == "grey":
+        return (slot ^ group) & (num_banks - 1)
+    raise ValueError(f"unknown bank field {field!r}: expected 'fold' or 'grey'")
 
 
 @dataclass
 class CPredBatchLookupReq:
-    """Spec §1.6.2 `batch_lookup_req`: `{keys[16], count}` — pure read."""
+    """Spec §1.6.2 `batch_lookup_req`: `{keys[16], count}` — pure read.
+
+    ADR-0050 R10 adds `window_base` / `window_slots`, and they carry PORT
+    OCCUPANCY, not answers. The BTB and cPred are read in parallel, so at counter-
+    read time it is not known which slots hold branches: the hardware reads the
+    window's `window_slots` consecutive 2-byte slots and selects afterwards. The
+    model still decodes only `count` member keys (their `taken_mask`/`sat_mask` bits
+    are the only ones any consumer reads), so these fields change no answer — they
+    are what lets the array report the reads a window actually asks for instead of
+    the reads the BTB happened to have named. `window_slots = 0` means "charge the
+    keys only", which is the member-counted access R6/R8/R9 measured.
+
+    The window's slots arrive as KEYS, not as a base to be re-derived: the
+    last-2-byte rule that turns a PC into a counter key belongs to the requester
+    (§1.6.2), and an array that re-implemented it would be a second copy of the rule
+    this contract exists to keep single.
+    """
 
     keys: List[int] = None
     count: int = 0
+    window_keys: List[int] = None
+    window_count: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "keys": [_u64(k) for k in (self.keys or [])],
             "count": self.count,
+            "window_keys": [_u64(k) for k in (self.window_keys or [])],
+            "window_count": self.window_count,
         }
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "CPredBatchLookupReq":
-        return cls(keys=list(d.get("keys", [])), count=d.get("count", 0))
+        return cls(
+            keys=list(d.get("keys", [])),
+            count=d.get("count", 0),
+            window_keys=list(d.get("window_keys", [])),
+            window_count=d.get("window_count", 0),
+        )
 
 
 @dataclass

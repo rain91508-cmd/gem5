@@ -9,6 +9,155 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-10-04: **R10 built and gated — cPred banked for a window-wide read, and the gate came back
+  cleaner than expected.** The user's ruling had two parts: the parallel BTB/cPred access (which makes
+  the model's BTB-filtered counter read an access the hardware cannot make), and the geometry that
+  follows from it. Landed: the fold bank field, `CPredNumBanks 1→16` with a 2R1W port class,
+  `CPredL2NumBanks 2→32` with 1RW, `window_at()` on both engines, and a census that reconciles
+  `reads` on one class and `ops` on the other. L2's vetting stage went from k `counter_at` calls to one
+  window read plus k selections, which incidentally retired the "a second loop reads every counter
+  twice" worry §1.8 carries.
+  **The measurements came out of the tools' own asserts, which is the only reason they were
+  findable.** `transport_census.py` raised on the first armed run because my `reads == served + over`
+  identity had become stale for a shared port — the model was right, my instrument was wrong. R14a
+  fired because the window read was accumulating into `_pending_batch_reads` beside the accept read,
+  the same one-writer rule that split `batch` from `cell` earlier in the day. And a first `sed`-style
+  edit silently no-op'd its own anchor while still printing a success line, which is why the
+  gshare write site needed a second pass — three scripts in this package asserted their anchor
+  instead of trusting it.
+  **Two equalities carry the design.** On `median --l2 1 --seed 1`: L1 180,656 window-charged reads
+  with 0 collisions and 0 defers, so the 2R1W L1 serves its own window with nothing left over. On L2
+  245,760 reads + 1,104 writes with `collisions == 1,174 == train_defers` — read-first as arithmetic
+  identity: the predictor never loses a port to its own maintenance, every unserved op was a training
+  op. And cycles at 16 banks are identical under Grey and fold (48,220), which finally separates the
+  two things the single word "banking" had been covering all session: the field relabels banks (moves
+  port pressure, 0 vs 57 collisions) while the count changes the within-bank modulus (moves
+  predictions, 44,519 → 48,220).
+  **Gate: 7/7 PASS, six streams byte-identical to HEAD at identical cycles, one figure moved.** The
+  one that moved, `rv64uziccid-p-ziccid`, diffs as `1791a1792,1816` — insertions only, zero deletions,
+  every line in the tohost/exit region — so the test body commits the same instructions and only the
+  tail and its timing differ: 7355 → 7469. Two facts I did not expect and both change how earlier
+  numbers should be read. (1) `diff_spike.py` diverges at instruction #38 for all seven ELFs on BOTH
+  trees — an extra retired instruction at `0x800000e0` with a `seq` gap of 208→313 there, i.e. a
+  replayed init-trampoline instruction the model commits and Spike does not log — which means the
+  gold-trace tool cannot currently serve as this project's pass/fail gate, and the gate had to rest
+  on same-tool HEAD-vs-new equality instead. Filed as #58, with the reproducing command. (2) **Three
+  harnesses report three cycle counts for one ELF on one tree**: `add` = 2454 (`commit_log.py`), 2456
+  (`run_o3_trace.py`), 1870 (`transport_census.py`). That last gap is a different stopping point, not
+  rounding, and it retroactively bounds every percentage in ADR-0050 D2/R8/R9: those numbers are
+  comparable inside their own tool and nowhere else.
+  Checker: 76 findings against 74 at baseline; the 2 extras are R30 warnings that the L1 array's new
+  `window_at` is not re-exported at the BPU — true (only the L2 leg calls it), and not waivable where
+  the construction sits, because the rule resolves instantiation lines by scanning `construct`'s
+  top-level statements. Recorded rather than suppressed. Suites: BPredUnitV2 481+1, BACV2 109, FTQ 168,
+  Commit 70, FrontEnd 19. D3's buffer and the `(bank, idx)` bypass remain unimplemented, so
+  `train_defers` is still demand, not latency. Nothing committed.
+
+- 2026-10-04: **R9 — the train is an RMW — and the armed path's schedule dependence it exposed.
+  One question about bank alignment produced a spec statement, an instrument fix, and a defect.**
+  The user picked #48's option 1 (per-bank write buffers, reads stay counted-not-served) and asked,
+  in passing, whether cPred's bank selection agrees between the read and the write — "so same address
+  actually reads the same location from the write?". That is the question a bypass design hinges on,
+  and the answer is not one sentence. **Bank: yes, structurally** — `bank_field` is a function of the
+  key alone, because reduce-then-shift puts the hash's entropy strictly above the field, so no image
+  can move a member between banks; that is also exactly what makes the sweep's bank column
+  interpretable. **Cell: only conditionally** — the predict path hashes the live GHR, the train hashes
+  the checkpoint H0 it captured at accept, and those coincide because ADR-0048 made the resolve train
+  at the image that predicted. The exception is `_do_train`'s own documented fallback when
+  `ckpt_idx` is dead. Recorded as a constraint on code that does not exist yet: **D3's bypass forwards
+  on `(bank, idx)` exactly** — bank-only would forward across cells, key-only would forward across
+  images.
+  **What the question then exposed was mine, not the model's.** `_do_train` reads the cell to compute
+  `min(c+1,3)`, so a train occupies the bank's READ port; the census filed it under writes. That made
+  §7.1's "read-first" law look vacuous when it is actually the arbitration rule between a predictor
+  and its own maintenance. Corrected in both engines with a third vector, and the collision column
+  moved the way an honest correction should: a little (`+92/+58/+62/+57` at 1/2/4/16 banks — exactly
+  the pre-existing `rw` counts), and instructively (**the 57 at 16 banks are the entire residue**, so
+  the predictor is conflict-free there and only the update waits, 0.12% of cycles). The user's own
+  concern — "16 banks still leaves no cycle for training as predict may need all banks" — was the
+  right shape and the wrong magnitude: it needs a 16-member window, and measured `k` tops out at 4.
+  D6's filter also got its number: 2006 RMW reads withheld against 1106 performed.
+  **Then the restatement did not reproduce.** `median --l2 1` halted at 43550 where the table written
+  that same morning says 47633. The A/B settled it: new tree unpinned 43550 (3/3), HEAD
+  copy unpinned 44326 (2/2), **both trees at `--seed 1` and `--seed 2`: 47633**. The trees' seven dark
+  commit streams are byte-identical, so the 9.4% is intra-cycle block order and nothing else — and
+  because the tool seeds `random` at 42 while `_perm_seed` stays unset, each tree repeats its own
+  answer perfectly, which is what made this look like stability for so long. **The dark path turned
+  out to move the same way**: identical geometry and semantics give 47535 at `--seed 1` against 44519
+  unpinned (+6.8%), and the PREDICT traffic shifts with it (24521 → 25618). A different number of
+  predictions is a different execution, so this is not a stopwatch artifact — it is the #42 class, and
+  unlike lrsc it does not agree across schedules. The instrument rule is immediate (any quoted cycle
+  or traffic number names its `--seed`, and comparisons hold it fixed; the armed cycle column of this
+  morning's table, including its "L2@16 is free at +0.08%" reading, is void and marked so in D2 and
+  R8 — and pinned at one seed the armed count is literally the SAME at 1/2/4/8/16 banks, 47633 five
+  times over, which is what "counted, not stalled" looks like when nothing can be refused). What
+  survives across both schedules is the ORDER: 4 banks best, 16 worst — while the price itself moves
+  from +4.1% to +1.4%, so a percentage without a seed is not a measurement. The model rule is the
+  uncomfortable one: under the standing position that ff/flip scheduling correctly models the
+  flip-flop, an order-dependent outcome is a defect. Filed as
+  #57 with the reproduction recipe, and explicitly *not* closed by pinning.
+  **The two sentences before the next paragraph are too strong, and the correction belongs in this
+  entry rather than in a footnote.** The test that settles it is a STREAM diff, not a cycle diff:
+  `median` through `commit_log.py` at `--seed 1`, 2, 3 and unpinned commits an **identical 18,290-line
+  instruction stream** — same PCs, same architectural values — cycles apart by **one tick** (47536 vs
+  47535), speculative counters apart by ~0.01% (FTs predicted 28700 vs 28703), and the only content
+  differences are the `(a3=P86)` rename annotations, which follow Python object allocation order. So
+  "a different number of predictions is a different execution" was wrong: the program committed is
+  the same; what differs is how much speculation the front end burns. That makes #57 a
+  performance-model precision problem rather than a correctness hunt — and it also means the
+  instrument was being compared across tools that were never meant to share numbers, because the same
+  ELF on the same tree reads **2454 cycles in `commit_log` and 1870 in `transport_census`**. Every
+  cycle figure in this session now names its tool as well as its seed, the ordering claims that do
+  survive are stated at both orders in ADR-0050 R9 (4 banks best, 16 worst in both; the price moves
+  +4.1% → +1.4%), and the L2 sweep's cycle column is void as a comparison.
+  **Verification of the correction itself:** gate 7 ELFs byte-identical vs the HEAD-baseline copy at
+  unchanged cycles; BPredUnitV2 477 (+3 new pins, one of which — a train with no predict in the cycle
+  — exists so the new term cannot ride on the batch numbers); BACV2/FTQ/Commit/FrontEnd exact;
+  `cl_checker --fv-strict` identical to baseline at 0 errors / 27 warnings / 10 waivers.
+
+- 2026-10-04: **#49's bank-count sweep run — the curve exists, it plateaus where the arithmetic
+  says, and it refuses to license a default change.** Zero model files touched; the deliverable is
+  two tables and one structural finding in ADR-0050 D2, plus the plan's 2A.8f.
+  **Sizing was the request, not an afterthought:** the user said keep it reasonable, so this is two
+  1-D sweeps (L1 dark at 1/2/4/16, L2 armed at 1/2/4/8/16) rather than the 5×5 grid the original
+  T7d text implied — 34 cells, `median` and `add` to halt, `dhrystone` on a fixed equal 25k window,
+  and 3-draw repeats on two cells before any number was read. The repeats are why the cycle column
+  is interpretable at all: reads drift ≤0.1% (5675/5675/5669), so a 0.08% cycle difference is
+  "no measured cost" and a 4.1% one is not. Two earlier measurement mistakes in this arc — a `grep
+  -o 'collisions=' | head -1` that read L1's line while reporting L2, and a three-arm comparison
+  where a killed run had overwritten a variant copy so two "arms" were one tree — are the reason
+  the drift floor came first.
+  **What the numbers say.** L1 dark: 15524 → 8823 → 3272 → 0 collisions for 1 → 2 → 4 → 16 banks;
+  L2 armed: 16159 → 8942 → 3180 → (3185) → 0. `rv64ui-p-add` reports ZERO at every count on both
+  levels, which is §3 step 1's phantom-resource failure mode confirmed from the other side: a sweep
+  over the ISA corpus alone would have concluded banking is free and unmeasurable.
+  **The plateau is the finding nobody had written down.** 4 → 8 banks does not improve the L2
+  column. `slot ^ group` is a bijection over `2^b` consecutive slots and repeats after that, so a
+  16-slot window contains 8 duplicate-bank pairs at 8 banks; whole-window conflict-freeness needs
+  `num_banks = slots = 16` exactly, and every count between 4 and 16 pays the entropy
+  (`log2(N) − b` of index bits) without buying the guarantee. That was derived from the expression
+  and then the two cells were run to check it — the order matters for the record, because it is the
+  first D2 prediction that came out of R6's own math rather than out of a census.
+  **And the price is not throughput.** L1@16 reaches zero collisions and costs +4.1% cycles against
+  the shipping @1 row (+5.4% against the fastest row); L1@4 is the fastest cell in the table while
+  still colliding 13% of the time. Nothing stalls on a
+  collision yet, so every cycle move here is the changed index re-aliasing branches — the accuracy
+  price of banking, with the collision column its only benefit. A configuration can be paid to
+  bank. That converts §3 step 4's worry from a hypothetical into a measured case, and it is exactly
+  why no shipped default moved: `CPredNumBanks` stays 1, `CPredL2NumBanks` stays 2. The only cell
+  with no measured cost and a real benefit is L2 at 16, which is noted as the free option rather
+  than taken, since the free-looking half of the pair is the half D3 will re-price.
+  **Ruled on this evidence (ADR-0050 R8, same day):** neither default moves — `CPredNumBanks` stays
+  1, `CPredL2NumBanks` stays 2 — because the benefit column becomes cycle counts only once a
+  collision can cost a cycle, which is D3. L2@16 is recorded in the ADR's R8 table as the first
+  candidate to move once it can be priced. The ruling is about the model's inability to stall, not a
+  claim that 1/2 is the right geometry, and the check is stated with it: re-run this exact table
+  after D3 and see whether banking *saves* cycles; if it does not, R8 was right for the wrong reason.
+  **Left open, deliberately:** a bank count becomes a design choice when a collision costs a cycle,
+  which is #48's D2 part 2 (bank-as-component, per-bank guard) plus D3 (bypass buffers, R1's law).
+  T7d's other half — the write-**law** sweep — was never in scope and is now its own task (#56),
+  because leaving it inside a closed #49 is how it would have been lost.
+
 - 2026-10-04: **#54 and #32 closed — one by refusing a refactor, one by bisecting a defect that
   had already been fixed and never re-tested.** Neither changed model behavior; both were
   questions that had been left standing, and #32 in particular was a claim of mine that had outlived

@@ -21,9 +21,14 @@ from o3.interfaces.bpu_cpred_ifc_v2 import (
     CPredUpdateHistReqV2,
 )
 
-# Spec §1.6.2 batch_lookup_req: {keys[16], count} → {taken_mask[16], sat_mask[16]}
-# (ADR-0050 D4: the saturation snapshot is wider decode of the same read)
-BATCH_LOOKUP_REQ_FIELDS = {"keys", "count"}
+# Spec §1.6.2 batch_lookup_req: {keys[16], count, window_keys[16], window_count}
+#   → {taken_mask[16], sat_mask[16]}
+# ADR-0050 D4: the saturation snapshot is wider decode of the same read.
+# ADR-0050 R10: `window_keys` / `window_count` carry PORT OCCUPANCY for the
+# parallel BTB+cPred read — the window's slots are read, the members are answered.
+# They add no answer field, and `window_count = 0` is the pre-R10 member-counted
+# access, which is why they are a superset rather than a substitution.
+BATCH_LOOKUP_REQ_FIELDS = {"keys", "count", "window_keys", "window_count"}
 BATCH_LOOKUP_RESP_FIELDS = {"taken_mask", "sat_mask"}
 
 # Spec §1.6.2 update_hist_req: {taken_bit} x k ordered

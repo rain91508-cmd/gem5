@@ -6,6 +6,159 @@
 
 ***
 
+Last updated: 2026-10-04 (**ADR-0050 R10 BUILT — fold bank field, cPred-L1 16 banks × 2R1W,
+cPred-L2 32 banks × 1RW, and the counter read is the WINDOW, not the member list. Uncommitted; the
+cycle gate is re-baselined rather than passed, and D3's buffer still does not exist.**)
+
+Premise, from the user: the BTB and cPred are read in **parallel**, so which slots hold branches is
+unknown when the counter read issues — and the model's BTB-filtered read (`bac_v2_cl.py:1114-1150`)
+was describing an access the hardware cannot make. Landed: `bank_field(..., field="fold")` with the
+slot parity in the field's **top** bit (in a low bit it is wasted on 4-byte code — R6's objection to
+the plain slot field still holds); `CPredNumBanks 1→16`, `CPredL2NumBanks 2→32`, port classes
+threaded BAC→BPU→both engines; `window_at(keys,count,ghr)` on **both** engines returning per-slot
+VALUES (a mask cannot express R5's disagreement case); L2's vetting stage went from k `counter_at`
+calls to one window read plus k selections; the census became port-class aware. Measured on
+`median --l2 1 --seed 1` to halt: L1 **180,656 reads, 0 collisions, 0 defers**; L2 **245,760 reads +
+1,104 writes, 1,174 collisions and train_defers = 1,174 — equal**, because read-first means a
+prediction never loses the port to its own maintenance. Cycles at 16 banks are IDENTICAL under Grey
+and fold (48,220), which separates what the word "banking" had been covering: the field moves port
+pressure only, the count moves the within-bank modulus and therefore predictions. Two things came out
+of the tool's own asserts rather than from review: my `reads == served + over` identity was stale
+against the shared-port class (it raised on the first armed run), and R14a fired on the window read
+sharing `_pending_batch_reads` with the accept read — the same one-writer rule that split
+`batch`/`cell` earlier today. Verification: BPredUnitV2 481 + 1 xfail, BACV2 109, FTQ 168, Commit
+70, FrontEnd 19; `cl_checker --fv-strict` over the six touched files **76 findings vs 74 at the HEAD
+baseline**, the 2 extras being R30 warnings that L1's new `window_at` is not re-exported at the BPU —
+true, and not waivable from a construction inside an `if/else`, so recorded rather than suppressed.
+GATE RUN, and it passes: 7 ELFs × two trees through `run_o3_trace.py --seed 1`, streams normalized by
+dropping `seq=` and the `(a3=P86)` rename annotations. **Six of seven are byte-identical in committed
+stream AND identical in cycles** (add 2456, bge 2729, bne 2485, lw 1734, sw 2395, add_uw 2458) — R10
+moved nothing for them, which is the small-key-set case of the 48,220 finding: no within-bank
+aliasing, so a bank count or field permutes labels without moving a value. **The seventh,
+`rv64uziccid-p-ziccid`, is `1791a1792,1816`: insertions only, zero deletions, and every inserted line
+in the tohost/exit region** — the test body commits identically and the cycle figure moves
+7355 → **7469**, which is the one re-baselined number this package produces. 7/7 `RESULT: PASS` on
+both trees.
+
+Two tool facts the gate exposed and that every earlier cycle figure inherits. (1) The gold-trace diff
+diverges at **instruction #38 for all seven ELFs on BOTH trees** — one extra retired instruction at
+`0x800000e0` in the init trampoline (`seq` jumps 208 → 313 there, i.e. a replayed instruction the
+model commits and Spike does not), shared startup code, pre-existing, and NOT R10's; recorded as an
+open item rather than treated as a pass/fail signal. (2) **Three harnesses, three cycle bases** for
+the same ELF on the same tree: `rv64ui-p-add` = 2454 (`commit_log`), 2456 (`run_o3_trace`), 1870
+(`transport_census`). The last is not a rounding difference — the census harness stops at a different
+point — so D2/R9/R10's percentage claims are only comparable *within* their own tool, which is now
+stated wherever one is quoted.
+
+STILL OPEN: D3's buffer + `(bank, idx)` bypass, without which `train_defers` is demand and not
+latency.
+
+Previous entry follows.
+
+Last updated: 2026-10-04 (**ADR-0050 R9 + #57: a counter write is a read-modify-write, and the
+model's cycle count depends on intra-cycle block order — in the DARK configuration too. Found by
+asking one question about bank alignment — the answer split in half, and each half cost something.
+Model files touched: both counter engines + the census tool. Nothing committed.**)
+
+**The question.** Do the read and write paths agree about which bank a key lives in? **The BANK
+agrees by construction**: `bank_field = (slot ^ group) & mask` depends on the key alone — no `ghr`,
+no fold, no image — which is why reduce-then-shift stayed load-bearing, and
+`test_the_history_never_moves_a_member_off_its_bank` pins it. **The CELL agrees only conditionally**:
+the predict read hashes the live register, the train hashes the checkpoint H0 captured at accept,
+and those are the same value because ADR-0048 makes the resolve train at the image that predicted —
+except on `_do_train`'s documented fallback (no live ckpt at `ckpt_idx`), where they are not. So
+**D3's bypass must forward on an exact `(bank, idx)` match**; keyed on the bank it would forward a
+counter from a different cell whenever the images disagree, and keyed on the key it would forward
+across images. Recorded before the bypass exists so it cannot be designed wrong later.
+
+**What it exposed in the instrument.** `_do_train` computes `min(c+1,3)`/`max(c-1,0)` FROM THE CELL,
+so every unsaturated train reads the array. The census filed it under writes only, which made
+§7.1's "1R1W per bank, **read-first**" look vacuous — there was nothing to arbitrate because half the
+read demand was invisible. Corrected in both engines: a third per-bank vector `_pending_rmw_reads`
+(own writer, R14a), `port_reads = predict + rmw`, a reported `port_rmw_reads`, and
+`port_rw_conflicts` keyed on the **predict** reads only — a train is not a second requester
+contending with itself. Restated on `median` dark (cPred-L1, to halt): collisions
+15524→**15616** @1, 8823→8881 @2, 3272→3334 @4, and **0→57 @16** — the rise at every row is exactly
+the `rw` count, and **all 57 residual collisions at 16 banks are maintenance**, 0.12% of cycles.
+That answers the worry that a wide predictor starves training: it would need a window with a member
+in every bank, and measured `k` never approaches 16. It also gives D6's filter a port number:
+`train_filtered = 2006` means 2006 RMW reads never happened against 1106 that did — the saturation
+bit removes about twice the read traffic it removes write traffic, which §6.5 claimed in words.
+
+**Cycle counts are harness- and order-dependent; the committed result is NOT — and the stronger claim
+I wrote earlier today is retracted by a stream diff.**
+Restating `median --l2 1` gave 43550 where the same morning's table said 47633. The A/B: new tree
+unpinned **43550 (3/3 identical)**, HEAD-baseline copy unpinned **44326 (2/2)**, and BOTH trees at
+`--seed 1` AND `--seed 2` → **47633**, exactly the recorded number. The trees' 7-ELF dark commit
+streams are byte-identical at unchanged cycles (2454/2727/2483/1732/2393/2456/7353, `diff -q` on all
+seven), so a 9.4% armed swing is produced by *nothing but the order of `@update_once` blocks inside
+a cycle* — `DynamicSchedulePass._perm_seed` unset plus the tool's `random.seed(42)` makes that order
+deterministic per tree, which is why each tree repeats its own answer so convincingly. **Dark moves
+the same way in that harness** (44519 unpinned → 47535 at `--seed 1`, +6.8%) and its predict reads
+moved with it (24521 → 25618) — which I read as "a different number of predictions is a different
+execution". **The stream diff refutes that**: the same ELF through `commit_log.py` at `--seed 1`, 2, 3
+and unpinned commits an **identical 18,290-line instruction stream** — same PCs, same architectural
+values — with cycles differing by **one tick** (47536 vs 47535) and its speculative counters by
+~0.01% (FTs predicted 28700 vs 28703); the only content differences are the `(a3=P86)`
+physical-register annotations, which ride Python object order. So order moves **timing and burned
+speculation, not the program** — a performance-model precision issue, which is how #57 is now scoped,
+and nothing in the geometry ruling depends on it. Two instrument facts fell out of the same test:
+`commit_log` and `transport_census` are **not interchangeable** (same ELF, same tree — `add` reads
+2454 in the gate, 1870 in the census), so a cycle figure must name its tool as well as its seed; and
+the census harness is the only place the order sensitivity shows. What still stands: this morning's
+L2 cycle column (including "+0.08% = free at 16 banks") is void as a comparison, and the ordering
+claims are restated at both orders in R9 (**4 banks best, 16 worst, in both**; the price itself moves
++4.1% → +1.4%, so a percentage without a tool-and-seed label is not a measurement).
+
+**Verification.** BPredUnitV2 **477 + 1 xfail** (474 + 3 new pins: a train with no predict still asks
+for a read; a predict + a train on one bank are two reads; the forced write-collision pair now
+asserts both halves and `rw=0`), BACV2 109, FTQ 168, Commit 70, FrontEnd 19;
+`cl_checker --fv-strict` on both engines **0 errors / 27 warnings / 10 waivers, identical to the
+HEAD-baseline copy** (the 27 are pre-existing R30s on `chkpt`). Model files touched:
+`gshare_v2_cl.py`, `bimodal_v2_cl.py`, `tools/diag/transport_census.py`; docs: ADR-0050 R9,
+spec §7.1's array-ports row.
+
+Previous 2026-10-04 entries below.
+
+Last updated: 2026-10-04 (**#49's bank-count sweep RUN — the curve is measured, and it does not
+license a default change. No model file touched; ADR-0050 D2 + this board + the plan record it.**)
+
+`tools/diag/transport_census.py --l2 1 [--cpred-banks N | --cpred-l2-banks N]`, 34 cells sized to
+finish in one sitting: cPred-L1 at 1/2/4/16 **dark** and cPred-L2 at 1/2/4/8/16 **armed** on
+`median` to halt, `rv64ui-p-add` as the zero-signal control, `dhrystone` on an equal 25k window,
+3-draw repeats to fix the drift floor (reads ±0.1% — a floor on the CENSUS COUNTERS in the dark
+configuration, wrongly quoted the same day as if it bounded the cycle column too; see the entry
+above). Four results, one of them structural and new to the ADR:
+
+- **The demand is real and concentrated where ADR-0049 put it.** L2 armed: collisions
+  16159 → 8942 → 3180 → **0** from 1 → 2 → 4 → 16 banks; L1 dark 15524 → 8823 → 3272 → **0**.
+  `add` reports **zero at every count on both levels** (22 and 25 reads), exactly as `kmax = 1`
+  predicts — so the ISA corpus cannot price this knob and would have concluded "banking is free".
+- **The curve plateaus before it is flat, at the number the arithmetic gives.** 3180 @4 → 3185 @8.
+  `slot ^ group` is a bijection over `2^b` CONSECUTIVE slots; a 16-slot window has 8 duplicate-bank
+  pairs at 8 banks, so whole-window conflict-freeness needs `num_banks = slots = 16` and anything
+  in between pays the entropy without buying the guarantee.
+- **The cycle column is a price — and it is one schedule's price.** L1@16 costs **+4.1% cycles against the
+  shipping @1 row (+5.4% against the fastest row) at zero predict-collisions**; L1@4 is the fastest
+  cell (−1.2% vs shipping) with 13% collisions. Re-run at a pinned seed the same series reads
+  47535/46779/**46161**/48220: **4 banks still best, 16 still worst, and the price itself moves to
+  +1.4%**. Nothing stalls yet, so every cycle move is the index change re-aliasing branches — a
+  configuration can be *paid* to bank; the ordering is robust, the percentage is not.
+- Balance is layout, not structure: `median`@4 reads `[5550, 10591, 8727, 23]`, `add`@4
+  `[4, 2, 7, 9]` all-live where the same cell under the pre-R6 slot field read `[0, 25]`.
+
+**Ruling taken on this evidence — ADR-0050 R8:** `CPredNumBanks` stays 1, `CPredL2NumBanks` stays
+2 — the collision column becomes cycle counts only once a collision can cost a cycle, which is D3.
+L2@16 is recorded as the first candidate to move, **and it now waits on #57 as well as on D3**: the
+armed cycle numbers it would be judged on are schedule-order dependent, so "free on today's
+instrument" was never a measured claim. The
+sweep is an input to #48 (D2 part 2 per-bank guard + D3 bypass), not a verdict; re-running this
+table after D3 is the check that the guard does something. T7d's write-**law** half is filed open.
+2A.8d/2A.8e/R6/#54/#32 are committed as `0bfb5d9048`; this record is uncommitted and no push
+was made or implied.
+
+Previous 2026-10-04 entries below.
+
 Last updated: 2026-10-04 (**#54 and #32 CLOSED — no model behavior changed in either; both were
 questions left standing. ADR-0050 gains R7, and the only code touched is a comment block.**)
 

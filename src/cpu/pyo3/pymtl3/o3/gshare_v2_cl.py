@@ -132,6 +132,7 @@ class GshareV2CL(Component):
         cfg_hist_depth=64,
         cfg_max_pending_updates=None,
         cfg_num_banks=1,
+        cfg_port_class="2R1W",
         cfg_chkpt_reader=None,
         cfg_ghr_reader=None,
     ):
@@ -162,6 +163,31 @@ class GshareV2CL(Component):
         s._cfg_num_banks = cfg_num_banks
         s._cfg_bank_bits = bank_bits
         s._cfg_bank_mask = cfg_num_banks - 1
+        # ADR-0050 R10: the PORT CLASS is a second, independent fact about a bank,
+        # and it is the reason `cfg_num_banks` alone never answered the banking
+        # question. `2R1W` = two read ports plus a write port (L1, register
+        # implemented: an extra read port on a 256-cell column is a mux). `1RW` =
+        # ONE port that reads or writes (L2, SRAM-shaped: prediction takes it, the
+        # training RMW needs it TWICE — read then write — and takes the bank only
+        # where the window is not reading).
+        #
+        # `cfg_read_ports` is the R-port count; `cfg_write_shares_port` says
+        # whether a write consumes one of them, which is the whole difference
+        # between the classes and the reason a `1RW` table can be saturated by its
+        # own maintenance. Census-only: neither changes a value or a decision.
+        if cfg_port_class == "2R1W":
+            s._cfg_read_ports = 2
+            s._cfg_write_shares_port = False
+        elif cfg_port_class == "1RW":
+            s._cfg_read_ports = 1
+            s._cfg_write_shares_port = True
+        else:
+            raise ValueError(
+                f"cfg_port_class must be '2R1W' or '1RW', got {cfg_port_class!r} "
+                "(ADR-0050 R10: the port class is ruled per level, so an unknown "
+                "name cannot be defaulted without picking an SRAM style)"
+            )
+        s._cfg_port_class = cfg_port_class
         # The shared-list mode (T6): `None` = this instance owns the list.
         s._cfg_chkpt_reader = cfg_chkpt_reader
         # 2A.4' T6: the live-register fallback in `_do_train` reads the OWNER's
@@ -290,6 +316,24 @@ class GshareV2CL(Component):
         # it busy" — the one question a sweep at two levels still needs to ask.
         s._pending_batch_reads = [0] * cfg_num_banks
         s._pending_cell_reads = [0] * cfg_num_banks
+        # A TRAIN IS A READ TOO. `_do_train` reads the cell to compute
+        # `min(c+1,3)`/`max(c-1,0)`, so a training occurrence occupies the bank's
+        # READ port as well as its write port — which on a 1R1W array is a third
+        # reader of the same port the two paths above already claim. Counting it
+        # separately (R14a: one writer per vector, and this one is `_do_train`)
+        # keeps §7.1's "read-first" law meaningful: with the predict read winning,
+        # it is the train's RMW that defers, so the cost lands as update LATENCY,
+        # never as prediction throughput. A census that filed the train under
+        # writes alone reported a bank's read demand ~4% low on `median` and made
+        # read-first sound vacuous.
+        s._pending_rmw_reads = [0] * cfg_num_banks
+        # R14a again, arriving the same way it did for `cell` vs `batch`: the
+        # window fetch is a SECOND writer to the read side, so it gets its own
+        # vector rather than sharing `_pending_batch_reads` with the accept leg.
+        # They are also different facts — one is the accept path's parallel BTB
+        # read at the live register, the other is §1.8's finalize read at the
+        # window's carried image.
+        s._pending_window_reads = [0] * cfg_num_banks
         s._pending_bank_writes = [0] * cfg_num_banks
         s._state_bank_reads = [0] * cfg_num_banks
         s._state_bank_writes = [0] * cfg_num_banks
@@ -299,10 +343,16 @@ class GshareV2CL(Component):
         s._state_port_read_collisions = 0
         s._state_port_write_collisions = 0
         s._state_port_rw_conflicts = 0
+        s._state_port_rmw_reads = 0
+        s._state_port_ops = 0
+        s._state_port_train_defers = 0
         s._next_port_read_accesses = 0
         s._next_port_read_collisions = 0
         s._next_port_write_collisions = 0
         s._next_port_rw_conflicts = 0
+        s._next_port_rmw_reads = 0
+        s._next_port_ops = 0
+        s._next_port_train_defers = 0
 
         # ------------------------------------------------------------------
         # CalleeIfcCL method bodies (Layer 1 — combinational)
@@ -324,13 +374,40 @@ class GshareV2CL(Component):
             mask = 0
             sat = 0
             ghr = s._state_ghr[s._cfg_tid_implicit]
+            # ADR-0050 R10: the access is the WINDOW, not the member list. The BTB
+            # and cPred are read in parallel, so which slots hold branches is not
+            # known when the counter read is issued; the hardware reads the window's
+            # consecutive slots and the consumer selects afterwards. Charging only
+            # `count` keys is what R6/R8/R9 measured, and it understates a bank's
+            # read demand by the whole non-member part of the window — on `median`,
+            # 2.7 cells asked instead of 16.
+            #
+            # Census-only: `taken_mask`/`sat_mask` are still built from the member
+            # keys alone, so no slot the BTB did not name can influence a
+            # prediction. The keys are supplied by the requester because the
+            # last-2-byte rule is §1.6.2's, not the array's.
+            if req.window_count and req.window_keys:
+                for i in range(s._cfg_bl_max):
+                    if i < req.window_count:
+                        wbank = s._bank_of_index(
+                            s._counter_index(req.window_keys[i], ghr)
+                        )
+                        s._pending_batch_reads[wbank] = (
+                            s._pending_batch_reads[wbank] + 1
+                        )
             for i in range(s._cfg_bl_max):
                 if i < req.count:
                     idx = s._counter_index(req.keys[i], ghr)
                     bank = s._bank_of_index(idx)
-                    s._pending_batch_reads[bank] = (
-                        s._pending_batch_reads[bank] + 1
-                    )
+                    if not (req.window_count and req.window_keys):
+                        # Member-counted access: the keys ARE the charge. With a
+                        # window charged, these same keys already sit inside it (a
+                        # window-wide read covers every slot address in the range,
+                        # and a member's last-2-byte key is one of them), so
+                        # counting them again would double-book their banks.
+                        s._pending_batch_reads[bank] = (
+                            s._pending_batch_reads[bank] + 1
+                        )
                     counter = s._state_counters[idx]
                     taken = counter >= 2
                     if taken:
@@ -342,17 +419,57 @@ class GshareV2CL(Component):
             )
 
         def _counter_at_method(key, ghr):
-            """One cell, at an explicit image — the L2 vetting read (§1.8).
+            """One cell, at an explicit image — debug/fv and the pre-R10 vetting read.
 
             Census-bearing for the same reason the batch read is: this is a port
-            access, and D2's whole claim is that the port is per bank. A shared
-            reader calls here once per BTB-resident member, so a `k`-member window
-            is `k` reads on this table in one cycle whatever the batch path did.
+            access, and D2's whole claim is that the port is per bank. ADR-0050 R10
+            moved the armed L2 vetting to `window_at` (one window read, k
+            selections), so a caller that reaches this method is asking for a
+            single-cell access and it is charged as one — which is exactly why it
+            stays a separate port rather than a convenience wrapper.
             """
             idx = s._counter_index(key, ghr)
             bank = s._bank_of_index(idx)
             s._pending_cell_reads[bank] = s._pending_cell_reads[bank] + 1
             return s._state_counters[idx]
+
+        def _window_at_method(keys, count, ghr):
+            """ADR-0050 R10: the WINDOW read at an explicit image — §1.8's L2 stage.
+
+            Same law as `batch_lookup_req` (which reads the window at the LIVE
+            register because the accept leg owns that image), but the armed L2
+            stage looks its window up at the in-flight record's `tag_image` — the
+            H0 the window was predicted with (S3). One call per window; the mask
+            bits are keyed by WINDOW SLOT position, so a member's direction is bit
+            `(key - window_base) >> 1` and there is no per-member access to count.
+
+            This is the access-shape change the port ruling required: with the BTB
+            and cPred read in parallel, the L2 stage cannot read only the members
+            either. Charging the window per member (`counter_at` in a k-loop) both
+            inflated `cpred_l2_reads` and, as §1.8's own note says, pretended the
+            L2 stage was k lookups rather than one.
+
+            Signature follows `counter_at(key, ghr)`, not the batch request: the
+            image is a positional argument here, so no field of
+            `CPredBatchLookupReq` is repurposed to carry it.
+            """
+            # Per-slot VALUES, not masks: §1.8's vetting stage must test L2's cell
+            # against the direction the ROW (L1) took — R5's conjunction — and a
+            # `sat_mask` computed from this read's own direction cannot express the
+            # disagreeing case, which is the one case the conjunction is about. A
+            # 16-entry value list is also what makes the selection free: the access
+            # happened here, once; the consumer indexes into it.
+            values = [0] * s._cfg_bl_max
+            for i in range(s._cfg_bl_max):
+                if i >= count:
+                    break
+                idx = s._counter_index(keys[i], ghr)
+                bank = s._bank_of_index(idx)
+                s._pending_window_reads[bank] = (
+                    s._pending_window_reads[bank] + 1
+                )
+                values[i] = s._state_counters[idx]
+            return values
 
         def _update_hist_req_method(req):
             """Buffer one speculative GHR push (I3); drained in order."""
@@ -507,6 +624,14 @@ class GshareV2CL(Component):
         s.counter_at = CalleeIfcCL(
             method=_counter_at_method, rdy=lambda: True, Type=None
         )
+        # ADR-0050 R10: one WINDOW read per call, at the caller's image. Rdy is
+        # True for the same reason `batch_lookup_req`'s is: the read accumulators
+        # are per-bank counters drained every cycle, not bounded queues, so there
+        # is no capacity for a read to overflow into.
+        # cl_check: allow=R20
+        s.window_at = CalleeIfcCL(
+            method=_window_at_method, rdy=lambda: True, Type=None
+        )
         # The two list-shape queries are the owner's too: with a shared reader
         # there is no list HERE to ask about (2A.4' T6).
         if cfg_chkpt_reader is None:
@@ -547,6 +672,9 @@ class GshareV2CL(Component):
             s._next_port_read_collisions = s._state_port_read_collisions
             s._next_port_write_collisions = s._state_port_write_collisions
             s._next_port_rw_conflicts = s._state_port_rw_conflicts
+            s._next_port_rmw_reads = s._state_port_rmw_reads
+            s._next_port_ops = s._state_port_ops
+            s._next_port_train_defers = s._state_port_train_defers
 
             # 1. update_hist: k ordered 1-bit pushes (I3), applied in issue
             #    order, one bit each.
@@ -585,31 +713,74 @@ class GshareV2CL(Component):
             #    construction — the identity the pins reconcile against, and the
             #    reason a bank that quietly stopped being counted cannot pass.
             for b in range(s._cfg_num_banks):
-                rd = s._pending_batch_reads[b] + s._pending_cell_reads[b]
+                # Two DIFFERENT read quantities, because read-first binds only one
+                # of them. `pdrd` is the predict path's demand (window batch + L2
+                # vetting cell); `rmw` is the train's own read of the cell it is
+                # about to update. Both are read-port ops: a bank cannot tell a
+                # requester from an internal step of another one. But a bank that
+                # only ever trained in a cycle did not have a read/write CONFLICT,
+                # it had one access doing both — hence `port_rw_conflicts` keys on
+                # `pdrd`, or the column would count every train in the run.
+                pdrd = (
+                    s._pending_batch_reads[b]
+                    + s._pending_cell_reads[b]
+                    + s._pending_window_reads[b]
+                )
+                rmw = s._pending_rmw_reads[b]
+                rd = pdrd + rmw
                 wr = s._pending_bank_writes[b]
-                if rd > 0:
-                    s._next_port_read_accesses = (
-                        s._next_port_read_accesses + 1
+                # ADR-0050 R10: the PORT CLASS decides how much of this a bank can
+                # serve in one cycle. `2R1W` (L1) serves two reads plus a write;
+                # `1RW` (L2) serves ONE op total, and a train's RMW is two of them
+                # (read, then write), so on the SRAM-shaped level the writes are
+                # port traffic too and the predict wins the contention.
+                #
+                # `accesses` now counts SERVED port-cycles, so the conservation
+                # identity keeps its shape — `ops == served + over-subscribed` —
+                # and a bank that silently stopped being counted still cannot pass.
+                if s._cfg_write_shares_port:
+                    ops = rd + wr
+                    served = 1 if ops > 0 else 0
+                    over = ops - 1 if ops > 1 else 0
+                    # On a shared port the write column is not a separate facility:
+                    # `port_write_collisions` keeps its meaning (writes that wanted
+                    # the same bank in the same cycle), while `over` is what the one
+                    # port could not do at all.
+                    wcoll = wr - 1 if wr > 1 else 0
+                else:
+                    ops = rd
+                    served = s._cfg_read_ports if ops >= s._cfg_read_ports else ops
+                    over = ops - s._cfg_read_ports if ops > s._cfg_read_ports else 0
+                    wcoll = wr - 1 if wr > 1 else 0
+                s._next_port_read_accesses = (
+                    s._next_port_read_accesses + served
+                )
+                s._next_port_read_collisions = (
+                    s._next_port_read_collisions + over
+                )
+                if wr > 0 and s._cfg_write_shares_port and ops > s._cfg_read_ports:
+                    # Read-first on a shared port: the predict is served and the
+                    # TRAIN is what waits. This is D3's buffer becoming reachable,
+                    # counted rather than assumed.
+                    s._next_port_train_defers = (
+                        s._next_port_train_defers + (ops - s._cfg_read_ports)
                     )
-                if rd > 1:
-                    s._next_port_read_collisions = (
-                        s._next_port_read_collisions + rd - 1
-                    )
-                if wr > 1:
+                if wcoll:
                     s._next_port_write_collisions = (
-                        s._next_port_write_collisions + wr - 1
+                        s._next_port_write_collisions + wcoll
                     )
-                if rd > 0 and wr > 0:
-                    # §7.1's read-first law binds exactly here: the predict that
-                    # saw the OLD value and the train that lands next cycle are
-                    # the same bank in the same cycle.
+                if pdrd > 0 and wr > 0:
                     s._next_port_rw_conflicts = (
                         s._next_port_rw_conflicts + 1
                     )
                 s._next_bank_reads[b] = s._next_bank_reads[b] + rd
                 s._next_bank_writes[b] = s._next_bank_writes[b] + wr
+                s._next_port_rmw_reads = s._next_port_rmw_reads + rmw
+                s._next_port_ops = s._next_port_ops + ops
                 s._pending_batch_reads[b] = 0
                 s._pending_cell_reads[b] = 0
+                s._pending_rmw_reads[b] = 0
+                s._pending_window_reads[b] = 0
                 s._pending_bank_writes[b] = 0
 
         s.up_process = up_process
@@ -660,6 +831,8 @@ class GshareV2CL(Component):
                 # never happened.
                 s._pending_batch_reads = [0] * cfg_num_banks
                 s._pending_cell_reads = [0] * cfg_num_banks
+                s._pending_rmw_reads = [0] * cfg_num_banks
+                s._pending_window_reads = [0] * cfg_num_banks
                 s._pending_bank_writes = [0] * cfg_num_banks
                 s._state_bank_reads = [0] * cfg_num_banks
                 s._state_bank_writes = [0] * cfg_num_banks
@@ -669,10 +842,16 @@ class GshareV2CL(Component):
                 s._state_port_read_collisions = 0
                 s._state_port_write_collisions = 0
                 s._state_port_rw_conflicts = 0
+                s._state_port_rmw_reads = 0
+                s._state_port_ops = 0
+                s._state_port_train_defers = 0
                 s._next_port_read_accesses = 0
                 s._next_port_read_collisions = 0
                 s._next_port_write_collisions = 0
                 s._next_port_rw_conflicts = 0
+                s._next_port_rmw_reads = 0
+                s._next_port_ops = 0
+                s._next_port_train_defers = 0
             else:
                 for i in range(s._cfg_num_counters):
                     s._state_counters[i] = s._next_counters[i]
@@ -685,6 +864,9 @@ class GshareV2CL(Component):
                 s._state_port_read_collisions = s._next_port_read_collisions
                 s._state_port_write_collisions = s._next_port_write_collisions
                 s._state_port_rw_conflicts = s._next_port_rw_conflicts
+                s._state_port_rmw_reads = s._next_port_rmw_reads
+                s._state_port_ops = s._next_port_ops
+                s._state_port_train_defers = s._next_port_train_defers
                 # Layer 5 MUST NOT clear the pending counts: @update_ff runs
                 # BEFORE @update_once in the CL schedule, so clearing here
                 # would destroy the requests the callee methods just buffered.
@@ -790,6 +972,13 @@ class GshareV2CL(Component):
         number of bank-reads that demands at 1R per bank per cycle; the difference
         is `port_read_collisions`, and it is the quantity a bank-count sweep exists
         to drive to zero.
+
+        `port_reads` INCLUDES `port_rmw_reads`: a train reads the cell it updates,
+        and the read port cannot tell that access from a requester's. Exposing the
+        term separately is what lets a sweep say how much of a bank's read demand
+        is prediction and how much is maintenance — read-first binds those two
+        differently, so one number for both would report a collision the law says
+        cannot cost anything.
         """
         reads = 0
         writes = 0
@@ -802,6 +991,11 @@ class GshareV2CL(Component):
             "bank_writes": list(s._state_bank_writes),
             "port_reads": reads,
             "port_writes": writes,
+            "port_rmw_reads": s._state_port_rmw_reads,
+            "port_ops": s._state_port_ops,
+            "port_train_defers": s._state_port_train_defers,
+            "port_class": s._cfg_port_class,
+            "read_ports": s._cfg_read_ports,
             "port_read_accesses": s._state_port_read_accesses,
             "port_read_collisions": s._state_port_read_collisions,
             "port_write_collisions": s._state_port_write_collisions,
@@ -893,6 +1087,11 @@ class GshareV2CL(Component):
                 ghr = s._state_ghr[s._cfg_tid_implicit]
         idx = s._counter_index(req.key, ghr)
         bank = s._bank_of_index(idx)
+        # The RMW's read is a read-port access on this bank (see the census block
+        # in `construct`), and it is counted BEFORE the write it feeds: a D6-
+        # suppressed train never reaches either line, which is the port cost the
+        # filter exists to remove.
+        s._pending_rmw_reads[bank] = s._pending_rmw_reads[bank] + 1
         s._pending_bank_writes[bank] = s._pending_bank_writes[bank] + 1
         counter = s._next_counters[idx]
         if req.taken:

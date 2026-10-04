@@ -379,6 +379,98 @@ is not "prefer the group field" or "prefer the slot field" — it is that a fiel
 two candidates differ by which *code density* they favor cannot be settled by reasoning about
 which case is rarer, and the census that decides it is four numbers on one program.
 
+**#49's sweep, run 2026-10-04 — the bank-count curve, and it is not monotone.**
+`tools/diag/transport_census.py --l2 1 [--cpred-banks N | --cpred-l2-banks N]`, 34 cells, three
+programs, one draw per cell with 3-draw repeats on two cells to establish the drift floor. The
+collision column is reads that a 1R-per-bank array could not serve in the cycle it was asked;
+nothing stalls yet, so this measures **demand and price, not savings**.
+
+cPred-L1 on `median`, dark (the table's own path), run to halt:
+
+| banks | reads | accesses | collisions | rate | cycles |
+|---|---|---|---|---|---|
+| 1 (shipping) | 24521 | 8997 | 15524 | 63% | 44519 |
+| 2 | 25101 | 16278 | 8823 | 35% | 44533 |
+| 4 | 24891 | 21619 | 3272 | 13% | **43989** |
+| 16 | 29969 | 29969 | **0** | 0% | 46361 (+4.1% vs shipping, +5.4% vs the fastest row) |
+
+cPred-L2 on `median`, armed (`--l2 1`), run to halt. **The cycle column of this table is VOID as a
+comparison — see the first caveat below; the collision and rate columns stand.** (Restated with the
+RMW counted and a pinned schedule in R9.)
+
+| banks | reads | accesses | collisions | rate | cycles |
+|---|---|---|---|---|---|
+| 1 | 25504 | 9345 | 16159 | 63% | 47633 |
+| 2 (shipping) | 25504 | 16562 | 8942 | 35% | 47633 |
+| 4 | 25443 | 22263 | 3180 | 12% | 47538 |
+| 8 | 25530 | 22345 | 3185 | 12% | 47672 |
+| 16 | 25530 | 25530 | **0** | 0% | 47672 |
+
+Controls and caveats, all of them load-bearing:
+
+- **CYCLE COUNTS ARE HARNESS- AND ORDER-DEPENDENT; THE COMMITTED RESULT IS NOT.** Found the next day
+  while restating the same cells for R9: `median --l2 1` at `--cpred-l2-banks 2` halts at **47633**
+  with a pinned intra-cycle schedule (`--seed 1` and `--seed 2` both), at **43550** on this session's
+  tree unpinned (3/3 draws identical), and at **44326** on the HEAD baseline unpinned (2/2) — a 9.4%
+  spread produced by the order of `@update_once` blocks inside a cycle. **The claim first written in
+  this bullet was too strong, and a stream diff is what settles it, not a cycle diff.** `median`
+  through `commit_log.py` at `--seed 1`, 2, 3 and unpinned: the committed instruction stream is
+  **identical** — 18,290 lines, same PCs, same architectural values; the only differences are the
+  `(a3=P86)` physical-register *annotations* (rename free-list naming, which rides Python object
+  order) and 6 lines of speculative counters differing by ~0.01% (FTs predicted 28700 vs 28703).
+  Cycles: 47536 vs 47535 — **one tick**. So order moves timing and burned speculation, not the
+  program: a performance-model precision problem, not a correctness hole. Two facts the cycle columns
+  must carry: four orders agree within a tick in `commit_log` while the same geometry in
+  `transport_census` reads 44519 unpinned against 47535 pinned (+6.8%); and census's `rv64ui-p-add`
+  figure (1870) is **not** the gate's (2454) for the same ELF and tree. The two tools' cycle numbers
+  are not interchangeable, so every quoted cycle names its tool and its seed. What this retracts:
+  "predict traffic 24521 → 25618 means a different execution" — the execution is the same program
+  committed; what differs is how much speculation the front end burns along the way.
+- **`rv64ui-p-add` reports zero collisions at every bank count on both levels** (22 and 25 reads),
+  exactly as §3 step 1 predicted from `kmax = 1`. The ISA corpus cannot price this knob; the sweep
+  would have concluded "banking is free" from it, which is the phantom-resource failure mode.
+- **8 banks is worse than a step toward 16 — it is a plateau.** L2 goes 3180 → 3185 from 4 to 8.
+  The reason is structural and was not in this ADR before: `slot ^ group` is a bijection over
+  `2^b` CONSECUTIVE slots and repeats after that, so a 16-slot window has 8 duplicate-bank pairs
+  at 8 banks. Full-window conflict-freeness needs `num_banks = slots = 16` exactly, and anything
+  between 4 and 16 pays the entropy without buying the guarantee. Predicted from the arithmetic,
+  then confirmed by the two runs.
+- **The cycle column moved, and it is not a throughput number.** L1@16 is +4.1% cycles against the
+  shipping @1 row (+5.4% against the fastest row) with ZERO predict-collisions; L1@4 is the fastest
+  cell in the table at 13% collisions and −1.2% versus shipping. Since nothing stalls,
+  every cycle difference here is the index change re-aliasing branches — i.e. this is the accuracy
+  PRICE of banking, and the collision column is its only benefit, so a configuration can be paid
+  to bank. That is the case §3 step 4 warned about, measured. **The percentages are one schedule's;
+  the ordering is not** — R9 re-ran this exact series at a pinned intra-cycle seed and 4 banks stayed
+  best / 16 stayed worst while @16's price moved from +4.1% to +1.4% and the whole level shifted
+  +6.8%.
+- **Drift floor — and what it did NOT cover.** 3 draws per config at a fixed 15k window gave reads
+  5675/5675/5669 (L1=1) and 6445/6445/6450 (L1=4) — ≤0.1%. That is a floor on the CENSUS COUNTERS
+  under one fixed schedule, and it was wrongly quoted the same day as if it bounded the *cycle*
+  column too. It bounds nothing across schedules: re-running the same geometry with a pinned
+  `--seed` moves the dark level **+6.8%** and the armed level +9.4%, and moves the PREDICT TRAFFIC
+  with it (+4.5%) — so a repeated number here means "the same tree, the same permutation", not "the
+  model's answer". Every cycle figure in this section is restated at both schedules in R9, and the
+  one that survives is the ordering (4 banks best, 16 worst), not any single percentage — including
+  the "+0.08% ⇒ L2@16 costs nothing" reading, which is void outright: at a pinned seed the armed
+  cycle count is *identical at all five bank counts*, so banking's measured cost there is zero and
+  its measured benefit is zero too, because nothing stalls.
+- **Balance is program layout, not structure.** L1@4 on `median` distributes
+  `[5550, 10591, 8727, 23]` — bank 3 nearly idle — while `add`@4 is `[4, 2, 7, 9]`, all four
+  live. The second vector is R6's fix visible in the field: the same cell under the old slot
+  field read `[0, 25]`.
+- `dhrystone` on an equal 25k-cycle window: L1 collisions 150 → 65 from 1 to 4 banks, L2 zero at
+  every count — consistent with its 0.73% k≥2 share, and a reminder that a partial-window row
+  prices only what the window covered.
+
+**What this settles, and what it deliberately does not.** It settles the question §3 step 4 asked:
+the demand exists, it is concentrated in the vetting path, and it saturates at the point the
+structure predicts. It does NOT justify changing a shipped default on its own, because the benefit
+column is unrealizable until a collision costs something — which is D3. The reading to carry into
+D2 part 2 and D3 is therefore: design the per-bank guard and the bypass so that the collision
+counts above become cycle counts, and then re-run this table; a bank count chosen now is a bet
+that spends measured accuracy to buy unmeasurable service.
+
 **Still open in D2, and what part 1 deliberately did not do.** The storage is still one flat
 array and the *guard* is still array-wide: what landed is accounting, not per-bank ports.
 Turning a collision into a stall needs the requester to be refused by one bank while its
@@ -877,3 +969,228 @@ stops one stage short: `fetch_cl.py` issues an I-Cache invalidate on a committed
 correctness hole — a stale target is caught by the mispredict it causes, which is what makes
 the absence tolerable and also what makes it invisible to every suite we run. It is an
 accuracy gap, and it is the driver this port is waiting for. Filed as #55.
+
+### R8 — The shipped cPred bank counts stay 1 (L1) and 2 (L2) until a collision can cost a cycle. **Ruled 2026-10-04, on #49's sweep.**
+
+The sweep gives D2 a real demand curve and no real service number: with no per-bank refusal, a
+collision is counted and served in the same cycle anyway, so banking's only *measurable* effect
+today is the index entropy it spends. Two rows make the asymmetry concrete — **L1@16 reaches zero
+collisions and costs +4.1% cycles against the shipping row (+5.4% against the fastest), while L1@4
+is the fastest cell in the table and still collides 13%** (`median`, dark, run to halt). A
+configuration can be *paid* to bank. So both defaults stay:
+
+| knob | shipped | collisions today | why not moved now |
+|---|---|---|---|
+| `params.CPredNumBanks` | **1** | 15524 (63%) | 4 banks is the best cell in BOTH schedules (−1.2% unpinned, −2.9% at a pinned seed), but that is re-aliasing luck rather than service — no request can be refused, so nothing is saved; 16 banks is the worst cell in both (+4.1% / +1.4%) |
+| `params.CPredL2NumBanks` | **2** | 8942 (35%) | 16 zeroes the predict column, yet at a pinned seed the armed run reports the SAME cycles at 1, 2, 4, 8 and 16 banks (47633 five times over) — nothing to win yet. Its unpinned cost was never measurable at all: the armed cycle numbers it would be judged on move 9.4% on schedule order alone (first caveat above, #57), so this knob waits on #57 as well as on D3 |
+
+**What would make R8 wrong, and how it gets checked.** R8 is a statement about the model's current
+inability to stall, not a verdict that the geometry is right. #48's D2 part 2 (bank = child
+component, so one bank can refuse a read while its sibling is served) plus D3's bypass buffers
+(R1's law: a deferred read must still be visible to the next cycle's lookup) are exactly what turn
+the collision column into cycle counts. The same command re-run after D3 is the check: if banking
+does not then *save* cycles, R8 was right for the wrong reason and the whole curve is a cost.
+
+### R9 — A counter write is a read-modify-write: the bank's read port serves prediction AND maintenance. **Ruled 2026-10-04, found by asking whether read and write agree about banks.**
+
+The question that produced it was about alignment — does the write path name the same bank the
+read path does? The answer splits, and both halves turned out to matter more than the question.
+
+- **The bank agrees by construction.** `bank_field(key, N) = (slot ^ group) & (N-1)` depends on the
+  key alone: no `ghr`, no slot fold, no image can move it (`_counter_index` reduces the hash into
+  the bits ABOVE the field, which is why reduce-then-shift stayed load-bearing). Both paths derive
+  the bank from their own index through the same two functions, so a disagreement would be an
+  arithmetic identity failing, and `test_the_history_never_moves_a_member_off_its_bank` pins it
+  across five images.
+- **The CELL agrees only conditionally.** The predict read hashes the live register; the train
+  hashes the checkpoint's H0 captured at accept (`_pending_train_ghr`). Those are the same value
+  because ADR-0048 makes the resolve train at the image that predicted — that is the design, not a
+  coincidence — but `_do_train`'s documented fallback (no live ckpt at `ckpt_idx` → the owner's
+  live register) is exactly the case where they differ. **Consequence for D3, recorded before the
+  bypass exists so it cannot be designed wrong later: a bypass forwards on an exact `(bank, idx)`
+  match. Keyed on the bank it would forward a counter from a different cell whenever the images
+  disagree; keyed on the key it would forward across images.**
+
+**What the question exposed in the instrument.** `_do_train` computes `min(c+1,3)`/`max(c-1,0)`
+from the cell, so every unsaturated train is a READ of the array followed by a write. The census
+filed it under writes only, so `port_reads` reported the predict path's demand and called the rest
+a write. §7.1's "1R1W per bank, **read-first**" then had nothing to arbitrate — the law looked
+vacuous because the column it governs was under-counted by the entire write side. Corrected: a
+third per-bank vector `_pending_rmw_reads` (its own writer, `R14a`), `port_reads = predict + rmw`,
+and a new reported term `port_rmw_reads` so a row can say how much of a bank's read demand is
+maintenance. `port_rw_conflicts` deliberately keys on the PREDICT reads only: a train is not a
+second requester contending with itself, and a column that counted it that way would report every
+train in the run.
+
+**The measurement, restated on `median` dark (cPred-L1), run to halt:**
+
+| banks | predict reads | rmw reads | reads | accesses | collisions | cycles |
+|---|---|---|---|---|---|---|
+| 1 | 24521 | 1069 | 25590 | 9974 | 15616 | 44519 |
+| 2 | 25101 | 1065 | 26166 | 17285 | 8881 | 44533 |
+| 4 | 24891 | 1037 | 25928 | 22594 | 3334 | **43989** |
+| 16 | 29969 | 1106 | 31075 | 31018 | **57** | 46361 |
+
+Three things this says that the predict-only column could not:
+
+1. **The collision column rises by exactly the `rw` count at every bank number** (92/58/62/57 —
+   the cycles where a predict read and a train shared a bank). The RMW is not a large new demand;
+   it is a small one that lands in the same cycles as everything else already counted.
+2. **At 16 banks the predictor is conflict-free and the residual 57 are all maintenance.** So the
+   worry that a wide predict starves training — "the predict may need all the banks" — is a bound
+   and not a fact: it would need a window with members in every bank, and the measured `k` never
+   gets near 16. 57 collisions in 46361 cycles is 0.12%, and read-first says those cycles cost the
+   UPDATE a cycle, not the prediction one.
+3. **D6's filter is now a port saving with a number on it.** `train_filtered = 2006` on this row
+   means 2006 RMW reads never happened, against 1106 that did: the saturation bit removes roughly
+   twice the read traffic it removes write traffic, which is the claim §6.5 made in words and the
+   census can now make in counts.
+
+R8 is unchanged by this and slightly strengthened: the extra demand is ~4% of the read column, so
+no bank-count conclusion here flips sign, and the geometry that zeroes the predict column is still
+16.
+
+**The dark level, restated at the SAME pinned seed, because R8's whole price column rests on it**
+(`median`, cPred-L1, `--seed 1`, run to halt; the unpinned column is the D2 table above):
+
+| banks | predict | rmw | reads | accesses | collisions | cycles pinned | cycles unpinned |
+|---|---|---|---|---|---|---|---|
+| 1 (shipping) | 25618 | 1067 | 26685 | 10364 | 16321 | 47535 | 44519 |
+| 2 | 26313 | 1059 | 27372 | 18074 | 9298 | 46779 | 44533 |
+| 4 | 26085 | 1037 | 27122 | 23676 | 3446 | **46161** | **43989** |
+| 16 | 30855 | 1103 | 31958 | 31898 | 60 | 48220 | 46361 |
+
+- **The ORDERING is schedule-robust; the MAGNITUDES are not.** In both schedules 4 banks is the
+  best cell and 16 the worst. Versus shipping, @16 is **+4.1% unpinned but only +1.4% pinned**, and
+  @4 is −1.2% versus −2.9%. So the qualitative claim R8 rests on — *banking to 16 pays accuracy for
+  a port guarantee the model cannot yet cash* — survives changing the schedule, and the specific
+  percentages quoted from any single run must carry the word "schedule" as part of their units.
+- **The level itself moves +6.8%** (44519 → 47535 at identical geometry and identical semantics),
+  and so does the burned speculation: predict reads go 24521 → 25618 (+4.5%). **This bullet
+  originally read "a different number of predictions is a different execution", and that is
+  refuted**: the same ELF through `commit_log.py` at four different orders commits an
+  **identical** 18,290-line instruction stream with identical architectural values, within **one
+  tick** (47536 vs 47535) and ~0.01% on its speculative counters. Same program, different amount of
+  speculation burned on the way — and note `commit_log` and `transport_census` are also not
+  interchangeable as instruments (`add`: 2454 vs 1870 for the same ELF and tree). The `rmw` column
+  is the most stable thing in the table (1067/1059/1037/1103 vs 1069/1065/1037/1106), which is what
+  you would expect of a count driven by resolved branches.
+- **The 16-bank residue is maintenance again**: 60 collisions, all RMW, against 0 on the predict
+  path — the same shape as the armed level's 44. Two independent levels, two schedules, same
+  conclusion: at `num_banks = window slots` the predictor is conflict-free and only the update waits.
+
+### R10 — cPred is banked for a WINDOW-WIDE read: fold field, L1 16 banks × 2R1W, L2 32 banks × 1RW. **Ruled 2026-10-04; supersedes R6's field choice and retires R8's "change nothing".**
+
+**The premise changed, not the arithmetic.** Everything in R6/R8/R9 priced a bank field against a read
+of the window's BRANCH MEMBERS, which is what the model does today: BAC reads the BTB window, filters
+`r.valid`, and hands `predict_ft` `count=n` records (`bac_v2_cl.py:1114-1150`), so cPred is addressed
+only for slots the BTB already claims. That premise is wrong for the hardware this ADR describes: the
+BTB and cPred are read **in parallel**, so at cPred time it is not known which slots hold branches.
+The access is therefore the whole window — **16 slots per predicted FT, at both levels** — and the port
+budget is sized for that instead of for `k`. R8's "wait for D3 before choosing a count" was waiting for
+something the access pattern had already decided: at 1 bank, a window-wide read asks 16 cells of one
+port, which is not a thing any SRAM does.
+
+**Field.** A window-wide read needs a field injective over 16 CONSECUTIVE slots. Measured over all 4096
+window alignments (max slots landing in one bank = the reads that bank's port must serve;
+`reachability` = banks seen by 4-byte-aligned traffic, which is all a counter table ever stores):
+
+| field | expression | nb | max slots/bank | banks touched by a window | 4B-only reachability |
+|---|---|---|---|---|---|
+| R6 Grey | `slot ^ group` | 16 | 2 | 12.0 / 16 | 16/16 |
+| R6 Grey | `slot ^ group` | 32 | 2 | 14.0 / 32 | 32/32 |
+| plain slot | `slot & (N-1)` | 16 | 1 | 16 / 16 | **8/16** |
+| plain slot | `slot & (N-1)` | 32 | 1 | 16 / 32 | **16/32** |
+| **fold** | `group ^ (parity << (b-1))` | 16 | **2** | 15.5 / 16 | 16/16 |
+| **fold** | `group ^ (parity << (b-1))` | 32 | **1** | **16 / 32** | **32/32** |
+
+The fold puts the 2-byte **slot parity in the field's top bit** rather than its bottom, and that single
+choice is the difference between R6's rejection of the plain slot field and keeping the property R6
+wanted. Parity is *constant* for 4-byte-aligned code, so a field spending a low bit on it leaves half
+the banks unreachable — measured 8/16 and 16/32, exactly the defect that produced R6 — while a field
+spending the top bit on it reaches every bank *and* still separates the two slots of one group. At
+`nb = 32` the group owns the low 4 bits and a 16-slot window spans 8 groups, so two slots of a window
+cannot alias at any alignment: **that is why the L2 count is 2 × the window's slots** rather than a
+larger or smaller number — the window occupies exactly 16 banks and leaves exactly 16 idle. At
+`nb = 16` the same field peaks at 2 per bank, which is what a 2-read-port bank serves.
+
+**Ports, per level.**
+- **cPred-L1: 16 banks, 2R1W, register-implemented.** Two reads and one write per bank per cycle. The
+  window-wide read's 2-per-bank peak fits the two read ports with no refusal, and the training RMW's
+  read takes the leftover, which the measured occupancy says is free in ~97% of train cycles (0.5
+  double-occupied banks across 16). Registers, because an extra read port on a 256-cell column is a mux
+  rather than a third of an SRAM.
+- **cPred-L2: 32 banks, 1RW SRAM, prediction takes priority.** One port per bank makes a training
+  occurrence **two port-cycles** — RMW read, then write — available only where the window is not
+  reading. A train whose bank is one of the 16 the window occupies defers into that bank's buffer, which
+  is what makes D3 reachable, R1's bypass law load-bearing, and R9's `(bank, idx)` exact-match forward a
+  requirement instead of a preference.
+
+**What it costs, kept separate from what it buys.** The bank field is the low bits of the counter index,
+so 16 banks spend 4 index bits at L1 (4096 → 256 cells/bank) and 32 spend 5 at L2 (8192 → 256). That is
+the **accuracy** price, measured in R9's dark series at +1.4% to +4.1% depending on harness and order;
+it is not a port price, and no bank count removes it. What the ruling buys is a port model that a
+parallel BTB/cPred access can actually meet.
+
+**Build order, so the record and the code cannot drift.** (1) `bank_field` gains a per-level form and
+the fold becomes the rule at both levels; (2) the census charges 16 reads per predicted window — D2's
+`port_reads` rises ~9× on `median` (2.7 members → 16 slots) and the collision columns are recomputed
+against 2R and 1RW respectively; (3) `cpred_train_buf_depth` becomes reachable on L2 with the
+`(bank, idx)` bypass; (4) §7.1's single "1R1W per bank" row splits into two port classes by array and
+§1.6.2's batch read becomes window-wide with the BTB selection moved after the read; (5) R6's pins and
+`test_bpu_v6_cpred_l2.py`'s index model are restated for the fold, and R8 is retired with its reasoning
+left visible rather than deleted — it was correct about a model that this ruling replaces.
+
+**R10 as measured on `median` (`--seed 1`, run to halt, L2 armed).** Both levels now charge the
+window, and the two port classes separate cleanly:
+
+| level | banks | class | predict reads | rmw | writes | reads | accesses | collisions | train defers |
+|---|---|---|---|---|---|---|---|---|---|
+| cPred-L1 | 16 | 2R1W | 179,552 | 1,104 | 1,104 | 180,656 | 180,656 | **0** | **0** |
+| cPred-L2 | 32 | 1RW | 244,656 | 1,104 | 1,104 | 245,760 | 245,690 | 1,174 | **1,174** |
+
+- **L1 serves its own window with nothing left to count**: 16 slots over 16 banks at two reads
+  per bank → 0 collisions, 0 defers. The 6× growth in `port_reads` over R9's member-counted figure
+  (29,969 → 179,552) IS the parallel-access premise, priced.
+- **On L2 every over-subscribed op is a train op** — `collisions == train_defers == 1,174`, exactly.
+  That equality is read-first as a measured fact rather than a slogan: the predictor never lost a
+  port to its own maintenance, and 1,174 training port-cycles (of 1,104 train events, each needing
+  read AND write on one port) queued. D3's buffer is what has to absorb them, which makes the
+  `(bank, idx)` forward load-bearing rather than precautionary.
+- **Cycles are field-independent at a fixed bank count — checkable, not assumed.** R9's Grey series
+  at `--seed 1`/16 banks read 48,220 and R10's fold reads 48,220: the field permutes WHICH BANK a
+  key names, so it moves port pressure (0 collisions where Grey had 57) without moving a value. The
+  bank COUNT moves the within-bank modulus `N >> b`, which is why it moves cycles at all (44,519 at
+  1 bank → 48,220 at 16). This is falsiable the moment a program shows within-bank aliasing, where
+  the field would reach predictions too — and it is the reason R8's "+1.4%/+4.1%" price is a price of
+  the COUNT, not of this field choice.
+
+
+**The armed level, restated at a PINNED intra-cycle schedule (`--seed 1`), which is the only form
+these numbers are comparable in.** cPred-L2 on `median`, armed, to halt:
+
+| banks | predict | rmw | reads | accesses | collisions | cycles |
+|---|---|---|---|---|---|---|
+| 1 | 25504 | 1166 | 26670 | 10390 | 16280 | 47633 |
+| 2 (shipping) | 25504 | 1077 | 26581 | 17571 | 9010 | 47633 |
+| 4 | 25504 | 1153 | 26657 | 23397 | 3260 | 47633 |
+| 8 | 25504 | 1184 | 26688 | 23455 | 3233 | 47633 |
+| 16 | 25504 | 1196 | 26700 | 26656 | **44** | 47633 |
+
+Four things this settles that the unpinned table could not:
+
+- **The predict column reproduces D2's original numbers exactly** (25504 at every row, the same
+  figure this morning's batch reported), which is what identifies `--seed 1` as the schedule that
+  batch actually ran, and makes the two tables comparable cell for cell.
+- **The plateau is real, not noise.** 3260 @4 → 3233 @8 is the Grey-injectivity limit showing up
+  with the RMW counted; the unpinned table's 3180 → 3185 was the same structure plus a different
+  schedule. 16 banks leaves **44** collisions, all maintenance, and no predict-path conflict at
+  all — the same shape as L1's 57.
+- **The cycle column is now flat at 47633 across all five bank counts.** That is the honest reading
+  of "counted, not stalled": with nothing refusing a request, the bank count is invisible to
+  performance, and this morning's 47633/47633/47538/47672/47672 wobble was entirely the schedule
+  artifact #57, not an effect of banking. Any D2 claim of the form "N banks costs/saves cycles" has
+  to be re-measured at a pinned schedule before it can be quoted at all.
+- **The RMW term is the same size at both levels** (~1100–1200 reads against ~1000 writes, since a
+  D6-suppressed train costs neither), so the correction moves the demand curve by ~4% and changes
+  no conclusion — which is why R8 stands.

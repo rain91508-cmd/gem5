@@ -416,16 +416,41 @@ def main():
         if tab is None:
             continue
         pp = tab.get_perf()
-        assert pp["port_reads"] == (
+        # The reconciliation identity is PORT-CLASS dependent (ADR-0050 R10), and
+        # getting this wrong is not a crash, it is two columns that silently mean
+        # different things at the two levels:
+        #   2R1W (L1) — the write port is its own facility, so a bank-cycle's ops
+        #     are exactly its reads:  reads == served + over.
+        #   1RW  (L2) — one port serves everything, so a train's WRITE is port
+        #     traffic too:        ops (= reads + writes) == served + over.
+        # Asserting the first form on the second class is the bug this run caught.
+        demand = (
+            pp["port_reads"]
+            if pp["port_class"] == "2R1W"
+            else pp["port_ops"]
+        )
+        assert demand == (
             pp["port_read_accesses"] + pp["port_read_collisions"]
         ), f"{label}: port census does not reconcile: {pp}"
+        # The RMW term has to be printed, not folded silently into `reads`: it is
+        # the part of a bank's read demand that comes from MAINTENANCE, and the
+        # whole D2 argument is about how much a bank does before the predictor
+        # asks for anything. Without it a row that rose only because trains got
+        # counted reads like a program that suddenly became branch-dense.
+        assert pp["port_rmw_reads"] <= pp["port_reads"], (
+            f"{label}: {pp['port_rmw_reads']} RMW reads out of "
+            f"{pp['port_reads']} total — the term cannot exceed its own sum"
+        )
         print(
             f"  {label}: banks={pp['num_banks']} reads={pp['port_reads']} "
+            f"(predict={pp['port_reads'] - pp['port_rmw_reads']} "
+            f"rmw={pp['port_rmw_reads']}) "
             f"accesses={pp['port_read_accesses']} "
             f"collisions={pp['port_read_collisions']} "
             f"writes={pp['port_writes']} "
             f"wcoll={pp['port_write_collisions']} "
-            f"rw={pp['port_rw_conflicts']}"
+            f"rw={pp['port_rw_conflicts']} "
+            f"train_defers={pp['port_train_defers']}"
         )
         print(f"    bank_reads = {pp['bank_reads']}")
     for label, arr in (("btb", bpu.btb), ("btb.l2", getattr(bpu, "l2", None))):
