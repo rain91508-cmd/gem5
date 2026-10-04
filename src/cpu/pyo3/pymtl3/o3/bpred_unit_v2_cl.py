@@ -998,6 +998,12 @@ class BPredUnitV2CL(Component):
         s._state_accept_multift = 0
         s._next_accept_multift = 0
         s._pending_accept = [0] * cfg_num_threads
+        # Both marks are the DARK-mode accept leg's.  With the transport armed
+        # the finalize stage runs in the `@update_once` phase, so it pays
+        # `_next_finalize_count` and spends the allocation pair directly: a
+        # `_pending_*` slot it also wrote would be a pending variable written
+        # from two contexts (R_VAR), which is what the split in `_do_finalize`
+        # exists to avoid.
         s._pending_finalize = [0] * cfg_num_threads
         s._pending_provisional_alloc = [0] * cfg_num_threads
         # --- 2A.4' T5: the L2 access path's own censuses ---------------------
@@ -1277,6 +1283,10 @@ class BPredUnitV2CL(Component):
         # the accumulator increment can live in `up_process` (a callee may not
         # write `_next_*`, R19/R_FV05) without adding a second pending buffer
         # the `_predict_rdy` guard would then have to account for (R20).
+        # With the transport ARMED this slot is never written: the accept leg
+        # allocates nothing, and `_do_finalize` hands the same tuple back as its
+        # return value (`up_process` applies both through
+        # `_apply_predict_effects`), so no `@update_once` block writes here.
         s._pending_predict = [None] * cfg_num_threads
         s._pending_update = [None] * cfg_num_threads
         s._pending_squash = [None] * cfg_num_threads
@@ -1881,8 +1891,21 @@ class BPredUnitV2CL(Component):
             s._pending_inflight_count[tid] = idx + 1
             s._pending_accept[tid] = s._pending_accept[tid] + 1
 
+        def _spend_alloc_pair(tid, tag_image):
+            """The ONE site that spends `hist_alloc`+`chkpt_alloc`.
+
+            `_do_finalize` is the only caller that needs no stage check: under
+            the transport the pair IS finalize's, so a spend from here is by
+            definition not provisional.  Every other caller goes through the
+            guarded entry below, which is why the tripwire can live there
+            without a second context writing the census buffer (R_VAR).
+            """
+            row_idx = s.hist_alloc(tid, _make_row(tid))
+            ckpt_idx = s.cpred_chkpt_alloc(_make_ckpt_req(tag_image))
+            return row_idx, ckpt_idx
+
         def _alloc_pair(tid, tag_image, stage):
-            """§3.1 entry: the ONE site that spends `hist_alloc`+`chkpt_alloc`.
+            """§3.1 entry: the GUARDED allocation pair, for every non-finalize caller.
 
             2A.4' T1 (ruling A).  With `cfg_l2_enable` the pair belongs to the
             FINALIZE stage and to nothing else — an allocation spent anywhere
@@ -1904,9 +1927,7 @@ class BPredUnitV2CL(Component):
                 s._pending_provisional_alloc[tid] = (
                     s._pending_provisional_alloc[tid] + 1
                 )
-            row_idx = s.hist_alloc(tid, _make_row(tid))
-            ckpt_idx = s.cpred_chkpt_alloc(_make_ckpt_req(tag_image))
-            return row_idx, ckpt_idx
+            return _spend_alloc_pair(tid, tag_image)
 
         # cl_check: const_func
         def _end_pc_of(req, terminal_idx):
@@ -2994,15 +3015,16 @@ class BPredUnitV2CL(Component):
             # full FTQ stalls finalize and transitively `ready`" is the same
             # law from the consumer's side.  Both terms are ONE condition, not
             # two stall paths: a stalled finalize does nothing at all —
-            #     * it does NOT allocate (`_alloc_pair` is below, unreachable),
+            #     * it does NOT allocate (`_spend_alloc_pair` is below, unreachable),
             #     * it does NOT emit (`_next_finalized` keeps the value
             #       `up_process` loaded from `_state_finalized`, so the record
             #       already in the skid SURVIVES the stall),
             #     * it does NOT drop the window (the head, its slot and its age
             #       are untouched, so the window stays at the head, in order,
             #       and the stall is one condition rather than a new queue),
-            #     * it does NOT move the finalize census (`_pending_finalize`
-            #       is written below the emit), so the census stays a statement
+            #     * it does NOT move the finalize census (`_next_finalize_count`
+            #       is paid below the emit, and no row effects are returned), so
+            #       the census stays a statement
             #       about delivery rather than about the clock.  RULING 2 says
             #       why that matters: the law this census is judged by is
             #       `accept == finalize + voided`, and a stall that moved the
@@ -3082,9 +3104,7 @@ class BPredUnitV2CL(Component):
             allocated = 0
             i1_violation = 0
             if s._next_ANB[tid]:
-                row_idx, ckpt_idx = _alloc_pair(
-                    tid, w['tag_image'], _STAGE_FINALIZE
-                )
+                row_idx, ckpt_idx = _spend_alloc_pair(tid, w['tag_image'])
                 # The row's own H0 image (I1): the row records WHICH checkpoint
                 # holds its H0, so a later commit/squash trains at exactly the
                 # image this BB looked up with — never the live register (§0's
@@ -3149,18 +3169,28 @@ class BPredUnitV2CL(Component):
                 slots_valid=w["bmap"],
                 slot_size=w["slot_size"],
             )
-            # The row effects ride the ONE channel `up_process` already drains
-            # for `predict_ft` (this block runs just before it), so the
+            # The row effects go back to `up_process` as this call's RETURN
+            # value, which the same pass hands to `_apply_predict_effects`
+            # alongside the callee's `_pending_predict` record — so the
             # one-cycle configuration and this one publish `cur_bb_idx`/ANB from
-            # the same code.
-            s._pending_predict[tid] = (
+            # ONE function, and the pending buffer stays a callee-only channel
+            # (R_VAR).  A return value rather than a second buffer: this block
+            # runs in the `@update_once` phase, so nothing it hands over can be
+            # silently overwritten and no `rdy()` guard has to account for it
+            # (R20 governs callee buffers, not intra-pass handoffs).
+            row_effects = (
                 row_idx,
                 arm_anb,
                 allocated,
                 w["count"],
                 i1_violation,
             )
-            s._pending_finalize[tid] = 1
+            # The finalize census is paid straight into this pass's accumulator,
+            # which `up_process` seeded from `_state_finalize_count` above the
+            # kill set.  The dark-mode accept leg cannot do the same (a callee
+            # may not write `_next_*`, R19/R_FV05), which is why it marks
+            # `_pending_finalize` and this stage does not.
+            s._next_finalize_count = s._next_finalize_count + 1
             # --- DROP (§3.9): the window leaves the in-flight set ------------
             # T3a: dropping the head is a POP of the ring, not a clear of one
             # latch — the cursor advances to the next slot, which is also where
@@ -3195,6 +3225,49 @@ class BPredUnitV2CL(Component):
                 # the one write in this model that may NOT be silently declined,
                 # and a refusal must name itself as a failure.
                 _fill_l1_from_l2(w)
+            return row_effects
+
+        def _apply_predict_effects(tid, p):
+            """§3.1 entry / step 6: the ONE implementation of a window's register effects.
+
+            `p` is `(row_idx, arm_anb, allocated, count, i1_violation)`.  Both
+            producers hand the same tuple here — the callee through
+            `_pending_predict[tid]`, `_do_finalize` through its return value —
+            so `cur_bb_idx`, ANB, the allocation total and the §1.5/2A.8a
+            pulses are published identically in the one-cycle and the armed
+            configuration.  It writes `_next_*` because it runs inside
+            `up_process`, which is the only `@update_once` pass that consumes a
+            predict (R19/R_FV05: a CalleeIfcCL may not write `_next_*`, which is
+            why the verdict rides in rather than being accumulated at the call).
+            """
+            row_idx, arm, allocated, count, i1_flag = p
+            s._next_cur_bb_idx[tid] = row_idx
+            if arm:
+                s._next_ANB[tid] = 1
+            else:
+                s._next_ANB[tid] = 0
+            # §1.5 perf pulses: `multimember_ft` proves the k>=2 folding path
+            # ran (F-14).
+            s._next_alloc_total = s._next_alloc_total + allocated
+            # The perf pulses read the CURRENT pass's working copy, not the
+            # pre-load, so they count this tick's FT (§1.5).
+            s._next_predicted_ft = s._next_predicted_ft + 1
+            if count > 1:
+                s._next_multimember_ft = s._next_multimember_ft + 1
+            # 2A.8a: the same `count`, histogrammed.  `sum(hist[1:]) ==
+            # multimember_ft` holds by expression, not by argument.
+            assert count <= s._cfg_ft_max_branches, (
+                "BPredUnitV2CL §1.2: a window reported more records "
+                f"than FT_MAX_BRANCHES (count={count}, "
+                f"max={s._cfg_ft_max_branches}) — the histogram "
+                "bucket would overflow, and so would the window."
+            )
+            s._next_ft_k_hist[count] = s._next_ft_k_hist[count] + 1
+            # §0 I1: the PREDICATE is evaluated at the predict itself (in
+            # `predict_ft` / in `_do_finalize`, on the settled views that lookup
+            # used); only the accumulator increment lives here.
+            if i1_flag:
+                s._next_i1_violation = s._next_i1_violation + 1
 
         def _buffer_update(req):
             """§1.3: buffer one commit event for this pass.
@@ -4548,14 +4621,17 @@ class BPredUnitV2CL(Component):
             #
             # --- 2A.4' T1/T3a: the FINALIZE stage (cfg_l2_enable only) -------
             # BEFORE the predict drain on purpose: `_do_finalize` allocates the
-            # row the accept leg could not allocate, and hands the register
-            # effects over on the SAME `_pending_predict` channel the one-cycle
-            # callee uses, so `cur_bb_idx`/ANB/`alloc_total`/the pulses are
-            # applied by ONE piece of code in both configurations.  With L2
-            # dark this block does not exist.  T3a ages/admits the ring first and
+            # row the accept leg could not allocate, and RETURNS the register
+            # effects, which the predict drain below applies through the same
+            # `_apply_predict_effects` the one-cycle callee feeds — so
+            # `cur_bb_idx`/ANB/`alloc_total`/the pulses are applied by ONE
+            # function in both configurations, at the same point in the pass.
+            # With L2 dark this block does not exist and every slot stays None.
+            # T3a ages/admits the ring first and
             # only then emits the HEAD, if it is due.  RULING 1 moved §3.1's entry
             # verdict into that emit (`_do_finalize`), RULING 2 added the void
             # census to this kill set.
+            l2_effects = [None] * s.cfg_num_threads
             if s._cfg_l2_enable:
                 for tid in range(s.cfg_num_threads):
                     # 2A.4' T3b: publish this pass's FTQ-full level BEFORE the
@@ -4591,52 +4667,25 @@ class BPredUnitV2CL(Component):
                         s._next_finalized[tid] = None
                     else:
                         _advance_inflight(tid)
-                        _do_finalize(tid)
+                        l2_effects[tid] = _do_finalize(tid)
 
             # --- predict_ft register effects (§3.1 entry / step 6) -------
+            # TWO producers, ONE applier.  The dark-mode callee buffers its
+            # record in `_pending_predict` (a callee may not write `_next_*`),
+            # and the armed finalize stage returns the same tuple from
+            # `_do_finalize`.  Which one is non-None is decided by the
+            # configuration alone, so a cycle can never carry two claims on one
+            # tid's registers -- and the pending slot stays callee-written
+            # (R_VAR).
             for tid in range(s.cfg_num_threads):
                 p = s._pending_predict[tid]
                 if p is not None:
-                    row_idx, arm, allocated, count, i1_flag = p
-                    s._next_cur_bb_idx[tid] = row_idx
-                    if arm:
-                        s._next_ANB[tid] = 1
-                    else:
-                        s._next_ANB[tid] = 0
-                    # §1.5 perf pulses: `multimember_ft` proves the k>=2
-                    # folding path ran (F-14).  They live here, not in the
-                    # callee, because a CalleeIfcCL may not write `next_*`
-                    # (R_FV05).
-                    s._next_alloc_total = s._next_alloc_total + allocated
-                    # The perf pulses read the CURRENT pass's working copy, not
-                    # the pre-load, so they count this tick's FT (§1.5).
-                    s._next_predicted_ft = s._next_predicted_ft + 1
-                    if count > 1:
-                        s._next_multimember_ft = s._next_multimember_ft + 1
-                    # 2A.8a: the same `count`, histogrammed.  Placed here
-                    # rather than in the callee for the same reason as the
-                    # census above (R19/R_FV05: a CalleeIfcCL may not write
-                    # `_next_*`), and it reads the same variable so
-                    # `sum(hist[1:]) == multimember_ft` holds by expression,
-                    # not by argument.
-                    assert count <= s._cfg_ft_max_branches, (
-                        "BPredUnitV2CL §1.2: a window reported more records "
-                        f"than FT_MAX_BRANCHES (count={count}, "
-                        f"max={s._cfg_ft_max_branches}) — the histogram "
-                        "bucket would overflow, and so would the window."
-                    )
-                    s._next_ft_k_hist[count] = (
-                        s._next_ft_k_hist[count] + 1
-                    )
-                    # §0 I1: the PREDICATE is evaluated at the predict itself
-                    # (in `predict_ft`, on the settled views that lookup used);
-                    # only the accumulator write lives here, because a
-                    # CalleeIfcCL may not write `_next_*` (R19/R_FV05).  The
-                    # verdict rode in on this pass's `_pending_predict` record,
-                    # whose last consumer (and therefore clearer) is this block.
-                    if i1_flag:
-                        s._next_i1_violation = s._next_i1_violation + 1
+                    _apply_predict_effects(tid, p)
+                    # This pass is the record's last consumer, so it clears.
                     s._pending_predict[tid] = None
+                e = l2_effects[tid]
+                if e is not None:
+                    _apply_predict_effects(tid, e)
 
             # --- §1.5 pulse `predict_refused`: pay this pass's verdict -------
             # Buffered by the `predict_ft` callee (which may not write
@@ -4665,6 +4714,11 @@ class BPredUnitV2CL(Component):
             # `maxFTPerCycle` is a cycle in which the bound arithmetic of
             # `_inflight_at_bound` was leaning on S18 instead of proving it —
             # counted here rather than assumed away (§7.1's asserted value).
+            # Both marks are the DARK-mode callee's: with the transport armed the
+            # finalize stage pays `_next_finalize_count` itself and the pair is
+            # spent through `_spend_alloc_pair`, so these two slots contribute
+            # nothing and the `+= 0` is what keeps the two configurations in ONE
+            # accumulator rather than two census definitions.
             for tid in range(s.cfg_num_threads):
                 if not s._cfg_l2_enable:
                     # Dark: slot 0 of the pending buffer is this cycle's census

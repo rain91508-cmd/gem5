@@ -6,6 +6,46 @@
 
 ***
 
+Last updated: 2026-10-04 (**R_VAR fixed on `bpred_unit_v2_cl.py` — the finalize stage stops writing
+callee buffers. Uncommitted, no behavior change, and it produced the strongest evidence yet for #57:
+a COMMENT moves the cycle count by 24%.**
+
+Verified all three findings at lines 1001/1002/1280 (the previous agent quoted 941/942/1196 — that is
+pre-merge numbering): `_pending_predict`, `_pending_finalize` and `_pending_provisional_alloc` were
+each written by a callee method AND from `up_process` (through `_do_finalize` and through
+`_alloc_pair` reached by it), which falsified the declaration block's own header — "Layer 1 buffers
+(written ONLY by the callee methods)". No clobber was possible: `_do_finalize` runs only under
+`_cfg_l2_enable`, and the callee's `_pending_predict`/`_alloc_pair` sites only under `if not l2:`, so
+the finding indicts the *stated* law, not a live race. Split exactly as the checker advises:
+`_do_finalize` now **returns** its row-effect tuple and `up_process` applies both producers through
+one new `_apply_predict_effects(tid, p)` at the same point in the pass; the finalize census pays
+`_next_finalize_count` directly (it is Layer 2-4, so it needs no pending mark); and `_alloc_pair`
+keeps the T1 tripwire while the actual `hist_alloc`+`cpred_chkpt_alloc` spend moves to a new
+`_spend_alloc_pair` that only `_do_finalize` calls, so the provisional census is written by a callee
+context alone. The previous agent's defence — that the split contradicts the ruling because a second
+pending buffer would need an R20 `rdy()` guard — is **inverted**: R20 governs *callee* buffers, and a
+return value is not one. Pins moved with the mechanism: T1's "no finalize yet" now also reads the
+accumulator (`_next_finalize_count == 0`), and the skid-ring's `_pending_predict is None` arm is
+annotated as unarmed-by-construction with the `(accept, finalize) == (2, 2)` equality named as the
+arm that actually bites.
+
+Verification. `cl_checker --fv-strict o3/bpred_unit_v2_cl.py` from `pymtl3/`: **39 errors / 3
+warnings, against 42 / 3 measured on the same file before the edit — the 3 R_VAR errors are gone and
+nothing new appeared.** BPredUnitV2 481 passed + 1 xfailed, BACV2 109, FTQ 168, Commit 70, FrontEnd
+19, each in its own directory. The gate is `tools/run_o3_trace.py <elf> --no-ifc-trace
+--no-line-trace --seed 1 -o <dir>`, seven ELFs, streams normalized by dropping `seq=` and the
+`(a3=P86)` annotations: **7/7 PASS and the committed streams are byte-identical to a tree holding
+HEAD's file verbatim** (six differ only in the `# HALTED cyc=` trailer). But that same control
+experiment says the cycle column cannot be read as an effect of this change: `rv64ui-p-add` prints
+**CYCLES=1872** on the edited tree and **2456** on HEAD's file, while inserting **one comment line**
+at line 1 of `bpred_unit_v2_cl.py` in the copy — `diff` against HEAD is that line and nothing else —
+prints **1870** with the same byte-identical stream. A comment moves the figure by 24%; the refactor
+lands 2 cycles from the comment-only control (trailers 1869 vs 1867). **#57 is therefore not merely
+block-order sensitive but line-position sensitive, and any cycle claim that has not held the source
+file byte-stable is measuring the schedule, not the model.**
+
+Previous entry follows.
+
 Last updated: 2026-10-04 (**ADR-0050 R9+R10 COMMITTED as `43fa9bab43` — fold bank field,
 cPred-L1 16 banks × 2R1W, cPred-L2 32 banks × 1RW, and the counter read is the WINDOW, not the
 member list. Gate run and passed with one figure re-baselined; D3's buffer still does not exist, so
