@@ -54,4 +54,20 @@
 
 ## Verdict
 
-The spec set is now **cflow-era consistent end-to-end**: 220 audited divergences resolved across all 15 files with supersession notes at every strike, the load/store symmetry realized (VLQ↔VSQ per-uop, LRQ↔PSQ+ORB per-cflow), and the frozen v1 port surface untouched. The 29 ADR-silent gaps above are the complete open list — none blocks Batch-1 Lane-A tests (LQSupport/VLQ/RAR/RAW are Gate-2-clean); the g-5/g-6/g-10/g-11 cluster touches the frozen-port/CBO surface and should be ruled before the S-family §6 tests are authored.
+The spec set is **cflow-era consistent in mechanism**: 220 audited divergences resolved across all 15 files with supersession notes at every strike, the load/store symmetry realized (VLQ↔VSQ per-uop, LRQ↔PSQ+ORB per-cflow), and the frozen v1 port surface untouched.
+
+## CORRECTIONS (2026-10-05, after two independent Gate-2 reviews)
+
+Two reviews (`review_2026-10-05-lsqv2-gate2-cflow-spec-audit.md`, `review_2026-10-05-lsq-v2-gate2-cflow-spec-fidelity.md`) audited this record against the raw files. The following claims in it were **wrong or overstated** and are retracted here (see `docs/reviews/response_2026-10-05-gate2-cflow-spec-reviews.md` for the full adjudication):
+
+1. **"Cross-consistency sweep clean" (item 1) is FALSE.** Live cross-file contradictions survived: H6 (`sq_phys_idx` two key spaces), H7 (`PSQCredits` two owners/counters), H2 (AMO-DRAIN cycle), M2 (Block §4 cflow-compute attribution), M11 (live `sc_released` route in the parent), M12 (`st_addr_ready_ptr`/`st_addr_ready_vec` in StoreSetCL).
+2. **"All superseded-term stragglers classified … no live normative uses found" (item 2) is FALSE.** Three live uses, all outside the nine-term sweep list: `sc_released` (`LSQParentCL` §3.3), `st_addr_ready_ptr` + a phantom `st_addr_ready_vec` (`StoreSetCL` §3.5), and `ByteMaskW` (`LQSupport` §1.3 — the term was never on the sweep list). The sweep's term list was incomplete.
+3. **Item 3's "W5/alloc_slot cross-family edges consistent … verified fixed by V's pass" is FALSE for MB.** `MergeBuffer` §1.2's W5 payload is `(tid, rob_idx)` and was NOT updated to the VLQ's `(lq_idx)`-keyed form (M16/C1-6). The VLQ and parent W5 rows were updated; MB's was not.
+4. **The per-family class tallies are wrong** (the row counts 54/49/38/33/46 = 220 are correct). Block "19/21/12/4" sums to 56 for a 54-row table; family S "22/15/12/—" does not match the S table's own labels; family V "12/7/8/6" contradicts its table (9/9/8/6). Correct in a later pass if these tables are kept as standing records.
+5. **The gap index is 28 rows, not 29.** **g-8 is absent with no tombstone** (the commit message's "g-1..g-15" promises an ID that does not exist). The genuinely-unruled gaps below are otherwise confirmed.
+
+**Lane-A correction:** Lane-A (LQSupport/VLQ/RAR/RAW) is **NOT** fully Gate-2-clean — LQSupport (§1.3 `ByteMaskW`, H11) and RAW (`:79`'s "eligibility form is the same test" clause, H12) each need a fix; VLQ and RAR are clean.
+
+## Verdict (restated)
+
+The Gate-2 *mechanism translation* is faithful and the audit trail is usable — but the record **overstated its own completeness** in the four ways above, and the set has live cross-file contradictions (the review's H/C1 list) that this sweep missed. The consolidated gap list below is the working open list (28 IDs; g-8 never existed).
