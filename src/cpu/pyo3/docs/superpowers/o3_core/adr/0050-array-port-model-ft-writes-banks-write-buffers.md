@@ -11,10 +11,20 @@ ruling 2026-10-02 keeps it, taking throughput from banking instead. Refines ADR-
 ("Ports and the write law"); it does not supersede it, and §9's priority list survives
 unchanged in meaning — what changes is what "port" names.
 Landed so far: **D1** (BTB indexed banking, one child component per bank) with #52 on
-2026-10-03, and **D4 + D6** with the §2A.8d run on 2026-10-03 — the latter as amended by
+2026-10-03, **D4 + D6** with the §2A.8d run on 2026-10-03 — the latter as amended by
 **R5**, which replaced D4's per-table bit pair with one row bit before any write was ever
-suppressed. **D2** (cPred banking), **D3** (bypass write buffers) and **D5**'s drop
-vocabulary are still open and are the remaining items of §3.
+suppressed, **D2** (cPred banking at both levels) with R9 + R10 on 2026-10-04, and **D3**
+(the per-bank bypass write buffer) with R1 on 2026-10-05. **D5**'s drop vocabulary is the
+remaining item of §3.
+
+D3's landing differs from its ruling in two recorded ways, both found by measurement
+rather than review: (1) the buffer was extended to the counter array ONLY — the BTB keeps
+its `§1.6` "pure read of committed state" law, which is a consequence of its one-cycle
+deferral rather than a competing principle, and R1's own argument is why cPred could not
+keep that law once its queue could hold an occurrence longer than one cycle; (2) the
+census could not simply be reinterpreted, because charging only landed writes silently
+zeroed `port_train_defers`, the R10 column D3 exists to explain — so DEMAND and LANDING
+are two columns now. See §6 for both.
 
 **Review round 1 (2026-10-02) settled R1-R4 in §5; R4 needed a second pass, because the
 first answer turned out to be equivalent to train-on-mispredict-only. Round 2 (2026-10-03,
@@ -1194,3 +1204,89 @@ Four things this settles that the unpinned table could not:
 - **The RMW term is the same size at both levels** (~1100–1200 reads against ~1000 writes, since a
   D6-suppressed train costs neither), so the correction moves the demand curve by ~4% and changes
   no conclusion — which is why R8 stands.
+
+## 6. D3 + R1 landed as ruled (2026-10-05), and the four decisions it needed
+
+D3 and R1 were written as a decision and a yes/no. Landing them required four rulings the
+ADR had not made, and two of the answers reversed what this document said. Recorded here
+because the sequence file (`docs/superpowers/plans/`) carries implementation state and the
+block spec carries functional description only — neither is the right home for "what the
+decision cost".
+
+**D3.1 — the deferral law is the PORT CLASS, not the bank count. Ruled: 1RW only.**
+A `2R1W` bank has a write port of its own and two read ports, so a prediction cannot
+starve a maintenance access; a `1RW` bank can and does. L1 therefore keeps a buffer that
+is provably empty, which is reported (`train_buf_peak == 0`, `bypass_hits == 0`) rather
+than assumed — a structure nobody can show unused is a structure a future reader will
+"fix" by giving it a law. The rejected alternative was to let 2R1W defer too, on R9's
+observation that a window taking both read ports starves the RMW read; it was rejected
+because it would have invalidated every R9/R10 sweep row for no measured gain, and the
+starvation it models is a *throughput* effect that the shipped 16-bank count already
+absorbs (L1: 180,656 reads, 0 collisions).
+
+**D3.2 — a queued train costs TWO consecutive port-cycles. Ruled.**
+The read cycle composes the value and flips the entry `needs_read → needs_write`; the next
+served cycle writes it. The alternative — charge both when the entry is enqueued — is the
+cheaper census and a false one: it claims a read port at the same moment as a write port
+on an array defined as having one. This is R9's "a write IS a read-modify-write" carried
+to its timing consequence.
+
+**D3.3 — bimodal is banked before it is buffered. Ruled.**
+`BimodalV2CL` had `cfg_num_banks = 1` hard-coded, no bank field in its index and no port
+class, so "the port is busy" was not expressible there at all and D3 was gshare-only by
+accident. The ADR's "per bank, both levels" then meant "per bank of one of the two
+engines". Banking it first makes the deferral law uniform. The premise that had to be
+retired is the one the code argued from: that an engine with no path history cannot be
+banked. The bank field is raw PC bits; history is what the index applies strictly ABOVE
+the field. Bimodal loses the second term and keeps the first, so it banks cleanly, and at
+`bank_bits == 0` its index reduces algebraically to its own previous rule — pinned, not
+asserted in prose.
+
+**D3.4 — `cpred_train_buf_depth` = 2 (L1) / 4 (L2).** Depth >1 is affordable only because
+R1's bypass preserves install-visibility; with a bypass a queued cell is visible at any
+age, so depth stops being a correctness parameter and becomes a latency one.
+
+### What the landing reversed
+
+**(a) The census could not be reinterpreted, only extended.** The plan said
+`port_writes`/`bank_writes` should come to mean "writes that LANDED". Implemented that
+way, `port_train_defers` — computed as `ops > read_ports when wr > 0` — silently read
+ZERO in exactly the case it exists to report, because a deferred train no longer charged
+a write. Three pins caught it as failures. The columns are therefore separate: `…writes`
+is demand (what R9/R10 measured, unchanged, so the sweep history stays comparable) and
+`…writes_landed` plus `train_buf_*` are D3's facts.
+
+**(b) R1's bypass had to stop being a callee.** Counting merged reads where the merge
+happens means writing `_next_*` from a `CalleeIfcCL`, which R_FV05 forbids and
+fv-strict will not waive. The hits are charged to per-path `_pending_*` vectors and paid
+by `up_process` — the same shape the read census already used, and R14a is why they are
+three vectors and not one.
+
+### The measurement that makes D3 worth having
+
+`tools/diag/transport_census.py --elf riscv-tests/benchmarks/median.riscv --l2 1 --seed 1
+--max-cycles 60000` (halted `cyc=47951`):
+
+| | L1 16×2R1W | L2 32×1RW |
+|---|---|---|
+| demand columns | reads 180,656 · collisions 0 · writes 1,104 · defers 0 | reads 245,760 · collisions 1,174 · writes 1,104 · defers 1,174 |
+| queue | landed 1,104 · enqueued 0 · peak 0 · residual 0 · hits 0 | landed 1,104 · **enqueued 70** · requeued 527 · **peak 1** · residual 0 · overflow 0 · **bypass_hits 20** |
+
+The demand columns are identical to R10's published rows, which is what (a) bought. The
+substance is the ratio: **1,174 refused port-cycles resolve to 70 retained occurrences and
+a queue one deep**, every update landing and nothing stranded. R10's defers column was
+counting contention; D3 shows contention was never backlog. R9/R10's "banking is a sizing
+parameter, and the port saving becomes a cycle saving only when read-first is a refusal"
+is now measured rather than predicted — and the refusal is cheap.
+
+### The rate law, and why the bank count is not sufficient
+
+A bank needs **two idle port-cycles per training arrival** (D3.2). `num_banks = 2 ×
+window_slots` supplies idle *banks*; only an advancing window base supplies idle *cycles
+for a particular bank*. Measured on the 32-bank shape: with a stationary window covering
+one bank the queue fills at `depth + 1` arrivals — identical to a one-bank array — while
+with advancing bases the same count drains to `peak 1, residual 0`. So the R10 count is
+necessary and not sufficient, and D3's overflow refusal names the rate law rather than
+advising "raise the depth", which would only postpone the same line. The shipped
+configuration is safe because sequential code advances its window, not because 32 banks
+guarantees it.

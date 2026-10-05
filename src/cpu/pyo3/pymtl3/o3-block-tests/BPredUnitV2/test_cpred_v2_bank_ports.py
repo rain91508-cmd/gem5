@@ -16,12 +16,15 @@ mirror gets read). `cpred_l2_reads` on the BPU counts the requests the vetting s
 ISSUES; that is a fact about a caller and stays where it is. This file counts what
 the table was ASKED for, per bank, per cycle.
 
-WHAT THE CENSUS DOES NOT DO. It changes no answer. The model still returns the whole
-batch in the cycle it is asked, exactly as §7.1's "counted not asserted" says, so
-every number here is a measurement of a demand the design has not yet decided to
-serve or stall on — that decision is D3 (bypass buffers) and the sweep is #49. A
-census that could change behavior could not be landed before the sweep it exists to
-inform.
+WHAT THE CENSUS USED TO DO, AND WHAT IT DOES NOW. Until ADR-0050 D3 this file counted a
+demand the design had not decided to serve or stall on: the model returned the whole
+batch in the cycle it was asked and wrote the train anyway, so every number here was a
+measurement of contention with no consequence. D3 gave the shared-port (`1RW`) class a
+per-bank train buffer and made read-first a REFUSAL, so a deferred train does not touch
+its cell, and R1 made a read answer from the buffered value while it waits. The identity
+below still holds because `port_writes` stayed DEMAND and landing became its own column
+(`port_writes_landed`) — collapsing the two would have zeroed `port_train_defers`, the
+R10 column this package exists to explain, and three pins caught that before review did.
 
 THE ARITHMETIC EVERY PIN RETURNS TO. For one cycle and one bank: `rd` cells were
 asked for, which is ONE bank-read of service (`accesses`) and `rd - 1` cells the port
@@ -42,6 +45,8 @@ from o3.interfaces.bpu_cpred_ifc_v2 import (  # noqa: E402
     SLOT_FOLD_MASK,
     CPredBatchLookupReq,
     CPredTrainReqV2,
+    bank_field,
+    slot_fold_for,
 )
 from pymtl3 import DefaultPassGroup  # noqa: E402
 
@@ -54,6 +59,7 @@ def make_gshare(
     ghr_width=8,
     hist_depth=16,
     port_class="2R1W",
+    train_buf_depth=2,
 ):
     from o3.gshare_v2_cl import GshareV2CL
 
@@ -65,13 +71,20 @@ def make_gshare(
         cfg_hist_depth=hist_depth,
         cfg_num_banks=num_banks,
         cfg_port_class=port_class,
+        cfg_train_buf_depth=train_buf_depth,
     )
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut
 
 
-def make_bimodal(num_entries=64, hist_depth=16):
+def make_bimodal(
+    num_entries=64,
+    num_banks=1,
+    hist_depth=16,
+    port_class="2R1W",
+    train_buf_depth=2,
+):
     from o3.bimodal_v2_cl import BimodalV2CL
 
     dut = BimodalV2CL(
@@ -79,6 +92,9 @@ def make_bimodal(num_entries=64, hist_depth=16):
         cfg_inst_shift=2,
         cfg_num_threads=1,
         cfg_hist_depth=hist_depth,
+        cfg_num_banks=num_banks,
+        cfg_port_class=port_class,
+        cfg_train_buf_depth=train_buf_depth,
     )
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
@@ -117,6 +133,45 @@ def batch(dut, keys):
 def settle(dut, ticks=2):
     for _ in range(ticks):
         dut.sim_tick()
+
+# The D3 pins below run on BOTH engines. D3's laws are per port class, and after
+# #61 the two engines implement the queue independently, so an engine-local pin
+# would let the second one drift silently — the same reason `counter_step` and
+# `bank_field` moved into the contract rather than staying per-engine.
+ENGINES = ["gshare", "bimodal"]
+
+
+def build(engine, num_banks=1, port_class="1RW", depth=2, entries=8192):
+    """One geometry, either engine."""
+    if engine == "gshare":
+        return make_gshare(
+            num_counters=entries,
+            num_banks=num_banks,
+            port_class=port_class,
+            train_buf_depth=depth,
+        )
+    return make_bimodal(
+        num_entries=entries,
+        num_banks=num_banks,
+        port_class=port_class,
+        train_buf_depth=depth,
+    )
+
+
+def idx_of(dut, key):
+    """The cell a key names, in whichever signature this engine has.
+
+    gshare folds a path history into its index and bimodal has none (§1.6.2's
+    reading of the second engine), so `_counter_index` takes 2 arguments in one and
+    1 in the other. The arity is read from the engine rather than from a table the
+    pin would have to keep current.
+    """
+    import inspect
+
+    params = inspect.signature(dut._counter_index).parameters
+    if "ghr" in params:
+        return dut._counter_index(key, 0)
+    return dut._counter_index(key)
 
 
 # ---------------------------------------------------------------------------
@@ -559,20 +614,47 @@ def test_two_trains_on_one_bank_in_one_cycle_are_counted_not_hidden():
     )
 
 
-def test_a_read_and_a_write_on_the_same_bank_in_one_cycle_is_the_read_first_case():
-    """§7.1's read-first law names an interaction, so it needs a witness.
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_read_and_a_write_on_the_same_bank_in_one_cycle_is_the_read_first_case(engine):
+    """§7.1's read-first law names an interaction, so it needs a witness WITH TEETH.
 
-    "A same-cycle read+write to the same counter index gives the predict the OLD
-    value and the write lands next cycle" — the model implements that by reading
-    `_state_*` and writing `_next_*`, and this counts the cycles where the law is
-    actually load-bearing rather than vacuous.
+    This pin used to count `port_rw_conflicts` on a 2R1W bank, where the law cannot
+    bind at all: a 2R1W bank has two read ports and a write port of its own, so a
+    same-cycle read and write do not contend and the column it asserted is a number
+    about a conflict that costs nothing. D3 made the same sentence mean two different
+    things depending on the class, so the pin now runs the shared-port geometry and
+    asserts the CONSEQUENCE, not just the count: the prediction was served and the
+    write did not land in the cycle that asked for it.
+
+    The docstring's claim ("the write lands next cycle") was also false until D3 —
+    the model read `_state_*` and wrote `_next_*` in the same pass, so the write
+    landed in the SAME cycle and the law was only a statement about which VIEW the
+    read used. That gap is exactly what the queue closes.
     """
-    dut = make_gshare(num_counters=64, num_banks=4)
+    dut = build(engine, num_banks=4, port_class="1RW", entries=64, depth=4)
     key = window_keys(1)[0]
+    idx = idx_of(dut, key)
     batch(dut, [key])
     dut.train_req(CPredTrainReqV2(key=key, taken=True, ckpt_idx=0))
-    settle(dut)
-    assert dut.get_perf()["port_rw_conflicts"] == 1, dut.get_perf()
+    settle(dut, ticks=1)
+    perf = dut.get_perf()
+    assert perf["port_rw_conflicts"] == 0, (
+        f"a 1RW bank reported {perf['port_rw_conflicts']} read/write conflicts "
+        "before its census was even paid — the column stopped naming the cycle it "
+        "is about"
+    )
+    settle(dut, ticks=1)
+    perf = dut.get_perf()
+    assert perf["port_rw_conflicts"] == 1, perf
+    assert perf["train_buf_enqueued"] == 1, (
+        "the read and the write contended and nothing was parked: read-first is "
+        "still only a count, which is the state this package exists to end"
+    )
+    assert perf["port_writes_landed"] == 0, perf
+    assert dut._state_counters[idx] == 0, (
+        "the write landed in the cycle the prediction took the port — the law is "
+        "described in §7.1 and not implemented in the array"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -611,26 +693,48 @@ def test_raising_the_l1_count_moves_cells_within_banks_not_between_them():
     assert banks == fold_banks(keys, 4), banks
     assert sorted(set(banks)) == [0, 1, 2, 3], banks
     for key in keys:
-        idx = dut._counter_index(key, 0)
+        idx = idx_of(dut, key)
         assert idx % 4 == dut._bank_of_index(idx)
 
 
-def test_bimodal_refuses_a_bank_count_it_cannot_perform():
-    """A knob that is silently ignored is worse than no knob.
+def test_bimodal_performs_the_bank_count_it_used_to_refuse():
+    """RESTATED by ADR-0050 D3 Phase A, and the restatement is the point.
 
-    Bimodal's index has no bank field (§1.6.2's rule for that engine is PC-only),
-    so `cfg_cpred_num_banks=4` on a bimodal L1 would report four banks to the sweep
-    while the array remained one. The composition raises at construction — before
-    `apply()` has run a cycle — rather than defaulting.
+    This pin used to assert the OPPOSITE: `BPredUnitV2CL(cfg_cpred_type="bimodal",
+    cfg_cpred_num_banks=2)` raised, on the reasoning that bimodal's index has no
+    bank field, so the count "would report banking it does not perform". The
+    reasoning was sound while the premise held — a silently-ignored knob is worse
+    than no knob — and Phase A removed the premise by giving this engine the same
+    §1.6.2 partition gshare has. So the guard is not deleted, it is inverted: the
+    composition now has to thread the count AND the engine has to perform it, which
+    is what the bank projection below checks against the contract's own field.
+
+    A pin that merely stopped failing would not have caught a threading bug (count
+    accepted, mask still 0), so the assertion is on the observable consequence: four
+    banks, four distinct bank numbers over a 2-byte-spaced window, and each index's
+    low bits agreeing with the projection.
     """
     from o3.bpred_unit_v2_cl import BPredUnitV2CL
 
-    with pytest.raises(ValueError, match="cfg_cpred_num_banks"):
-        BPredUnitV2CL(
-            cfg_cpred_type="bimodal",
-            cfg_num_counters=256,
-            cfg_cpred_num_banks=2,
-        ).apply(DefaultPassGroup())
+    b = BPredUnitV2CL(
+        cfg_cpred_type="bimodal",
+        cfg_num_counters=256,
+        cfg_cpred_num_banks=4,
+    )
+    b.apply(DefaultPassGroup())
+    b.sim_reset()
+    assert b.cpred._cfg_num_banks == 4, (
+        "the BPU accepted the count and the engine still owns one bank — the "
+        "silently-ignored knob this guard existed to refuse"
+    )
+    assert b.cpred._cfg_bank_mask == 3, b.cpred._cfg_bank_mask
+    keys = window_keys(8)
+    banks = [b.cpred._bank_of_index(b.cpred._counter_index(k)) for k in keys]
+    assert banks == fold_banks(keys, 4), banks
+    assert sorted(set(banks)) == [0, 1, 2, 3], banks
+    for key in keys:
+        idx = b.cpred._counter_index(key)
+        assert idx % 4 == b.cpred._bank_of_index(idx)
 
 
 def test_the_bpu_reports_both_levels_bank_counts_separately():
@@ -655,10 +759,19 @@ def test_the_bpu_reports_both_levels_bank_counts_separately():
     assert b.cpred_l2._cfg_num_banks == 2
 
 
-def test_reset_clears_the_port_census():
+@pytest.mark.parametrize("engine", ENGINES)
+def test_reset_clears_the_port_census(engine):
     """R17's behavioral twin: a census that survives a reset reports a run that
-    never happened, and the sweep would read it as traffic."""
-    dut = make_gshare(num_counters=64, num_banks=4)
+    never happened, and the sweep would read it as traffic.
+
+    Extended for D3 to the queue's own columns AND the queue contents. The counters
+    are the visible half, but a reset that zeroed them while leaving
+    `_state_train_valid` set would strand an occurrence that then lands on the
+    post-reset table — a stale update arriving in a cleared world, which is the
+    #32 class of defect rather than a census artifact. Both engines, because both
+    wrote their own reset arm.
+    """
+    dut = build(engine, num_banks=4, port_class="1RW", entries=64, depth=4)
     batch(dut, window_keys(4))
     settle(dut)
     assert dut.get_perf()["port_reads"] == 4
@@ -668,6 +781,22 @@ def test_reset_clears_the_port_census():
     assert perf["port_reads"] == 0, perf
     assert perf["port_writes"] == 0, perf
     assert perf["bank_reads"] == [0] * 4, perf
+    assert perf["bank_writes_landed"] == [0] * 4, perf
+    for k in (
+        "train_buf_enqueued",
+        "train_buf_requeued",
+        "train_buf_drained",
+        "train_buf_residual",
+        "train_buf_peak",
+        "train_buf_overflow",
+        "bypass_hits",
+    ):
+        assert perf[k] == 0, f"{k} survived a reset: {perf[k]}"
+    assert not any(dut._state_train_valid), (
+        "the reset zeroed the REPORT but not the QUEUE: an occurrence is still "
+        "armed to write the cleared table"
+    )
+    assert not any(dut._next_train_valid), dut._next_train_valid
 
 
 # ---------------------------------------------------------------------------
@@ -754,3 +883,567 @@ def test_a_window_read_fits_two_read_ports_at_16_banks():
         f"{len(reachable)} of 16 banks — the defect that made R6 reject the plain "
         "slot field, reintroduced by spending the parity bit in the wrong place"
     )
+
+
+# ---------------------------------------------------------------------------
+# ADR-0050 D3 Phase A — bimodal gains the bank field and a port class.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("maker", [make_gshare, make_bimodal])
+def test_both_engines_service_the_same_demand_under_the_same_port_class(maker):
+    """Parity has to hold on the SERVICING columns, or it says nothing about ports.
+
+    `port_reads` was already equal between the engines, and that equality was
+    compatible with the two arrays having different ports: bimodal computed
+    `accesses = 1 if rd > 0` regardless of what it was called, so a 4-member batch
+    on a nominally `2R1W` bank reported ONE access and three collisions — the 1RW
+    answer, in an engine configured as 2R1W. §7.1's port budget is one law only if
+    the columns that decide it agree, which is the whole content of this pin.
+
+    Stimulus: one 4-member batch (4 read demands), then one train, whose RMW is a
+    FIFTH read demand and a write. On one 2-port bank the batch serves 2 and refuses
+    2; the train's cycle serves its single read and refuses nothing — a 2R1W write
+    has a port of its own, which is the second half of why it never defers.
+    """
+    dut = maker()
+    batch(dut, window_keys(4))
+    settle(dut)
+    dut.train_req(CPredTrainReqV2(key=window_keys(1)[0], taken=True, ckpt_idx=0))
+    settle(dut)
+    perf = dut.get_perf()
+    assert perf["port_class"] == "2R1W", perf
+    assert perf["read_ports"] == 2, perf
+    assert perf["port_reads"] == 5, perf
+    assert perf["port_read_accesses"] == 3, (
+        f"two cycles on a 2-read-port bank serve 2 + 1: got "
+        f"{perf['port_read_accesses']}. One access means the engine is still "
+        "counting a 1R port, which makes §7.1's budget two laws wearing one name"
+    )
+    assert perf["port_read_collisions"] == 2, perf
+    assert (
+        perf["port_read_accesses"] + perf["port_read_collisions"]
+        == perf["port_reads"]
+    ), perf
+    # On 2R1W `ops` is the READ demand alone — the write has its own port, so it
+    # never enters the arbitration. This is the column D3 Phase B moves, and only
+    # on a shared port.
+    assert perf["port_ops"] == 5, perf
+    assert perf["port_train_defers"] == 0, (
+        "a 2R1W bank deferred a train: the deferral law is a property of the PORT "
+        "CLASS (R10), and an engine that parks writes it cannot starve has just "
+        "invented latency its hardware does not have"
+    )
+
+
+def test_bimodal_bank_field_at_one_bank_reduces_to_todays_index():
+    """The Phase A neutrality PROOF, not the claim.
+
+    Before this package bimodal's `cfg_num_banks` was a hard-coded 1 and its index
+    had no bank field, so "one bank" described the engine instead of configuring it.
+    Adding the partition is only safe if the one-bank answer is the SAME INTEGER for
+    every key — the expected value is re-derived here from §1.6.2's rule verbatim
+    (`group = key >> inst_shift`, odd-slot fold, reduce into the table) rather than
+    read back from the code under test.
+    """
+    dut = make_bimodal(num_entries=64, num_banks=1)
+    fold = slot_fold_for(64)
+    for i in range(512):
+        key = WBASE + 2 * i
+        group = key >> 2
+        if (key >> 1) & 1:
+            group ^= fold
+        expect = group % 64
+        idx = dut._counter_index(key)
+        assert idx == expect, (f"key {key:#x}: {idx} != {expect}")
+        assert dut._bank_of_index(idx) == 0, (
+            "an unbanked table answered a non-zero bank: the mask stopped being 0"
+        )
+
+
+def test_bimodal_and_gshare_put_the_same_key_in_the_same_bank():
+    """One bank field, two engines — and neither gets to define it locally.
+
+    The field is `bank_field()` in the contract module (R10's fold), which is the
+    only reason this comparison is even possible: gshare's index additionally XORs
+    the path history, and bimodal has none, so the two ENGINES genuinely hash
+    differently. What must not differ is the answer to "which bank owns this PC",
+    because a sweep that changes the bank count at one level would otherwise be
+    changing the level's engine too. History and fold move the WITHIN-BANK index and
+    never the bank — the property §1.6.2's partition exists to provide.
+    """
+    g = make_gshare(num_counters=64, num_banks=4)
+    b = make_bimodal(num_entries=64, num_banks=4)
+    for i in range(256):
+        key = WBASE + 2 * i
+        want = bank_field(key, 4)
+        assert g._bank_of_index(g._counter_index(key, 0)) == want, (
+            f"gshare key {key:#x}: bank != the contract's field"
+        )
+        assert b._bank_of_index(b._counter_index(key)) == want, (
+            f"bimodal key {key:#x}: bank != the contract's field — the engine is "
+            "reporting banking it does not perform, which is the reason the BPU "
+            "used to raise for this combination"
+        )
+    # And the fold is genuinely applied ABOVE the field, not consumed by it: two
+    # members 2 bytes apart in one group share a bank (the field's parity bit is
+    # what separates them there) and must still get different CELLS.
+    pair = [WBASE, WBASE + 2]
+    assert b._counter_index(pair[0]) != b._counter_index(pair[1]), (
+        "S21's alias is back: the odd-slot fold was reduced into the within-bank "
+        "space but a bank partition swallowed it, so a 2B branch at offset 0 and "
+        "one at offset 2 of the same group train the same counter again"
+    )
+
+
+def test_bimodal_refuses_a_geometry_it_cannot_partition():
+    """The guards gshare has had since 2A.4' T6, now on the second engine.
+
+    A non-power-of-two bank count would silently truncate the field mask, and an
+    unknown port class would silently pick an SRAM style — both are the kind of
+    misconfiguration that reports a clean census for a table that was never built.
+    """
+    with pytest.raises(ValueError):
+        make_bimodal(num_entries=64, num_banks=3)
+    with pytest.raises(ValueError):
+        make_bimodal(num_entries=64, num_banks=128)
+    with pytest.raises(ValueError):
+        make_bimodal(port_class="1R1W")
+
+
+# ---------------------------------------------------------------------------
+# ADR-0050 D3 — the train buffer. What a deferred occurrence costs, and what it
+# must NOT do to the array.
+# ---------------------------------------------------------------------------
+
+
+def shared_port_bank(engine):
+    """ONE bank, 1RW: every predict occupies the only port the bank has."""
+    return build(engine)
+
+
+
+
+
+def test_both_engines_share_the_d3_key_vocabulary():
+    """The duplicated engines must report the same NAMES, or §7.1 is two laws.
+
+    Cheap and structural: one instance of each, both untouched, and the two
+    `get_perf()` key sets compared. A column gshare has and bimodal lacks is a
+    claim about the array that only half the arrays can be checked against.
+    """
+    g = build("gshare").get_perf()
+    b = build("bimodal").get_perf()
+    assert set(g) == set(b), (
+        f"gshare-only {sorted(set(g) - set(b))} / bimodal-only "
+        f"{sorted(set(b) - set(g))}"
+    )
+
+
+def _predict_then_train(dut, key, taken=True):
+    """One predict read and one train to the same bank, in the same cycle."""
+    batch(dut, [key])
+    dut.train_req(CPredTrainReqV2(key=key, taken=taken, ckpt_idx=0))
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_deferred_train_does_not_write_the_cell(engine):
+    """D3's first law, and the line between a buffer and a census.
+
+    Before this package the write landed ANYWAY and the census counted the
+    oversubscription after the fact — so `port_train_defers` described a port the
+    model never actually withheld, and R10's defers column was demand wearing
+    latency's clothes. The assertion here is on the ARRAY: a train that lost the
+    cycle has not touched the counter.
+
+    `idx` is computed at `ghr = 0` because checkpoint 0 does not exist, which is the
+    `_do_train` live-register fallback (`req.ckpt_idx` misses, the reader falls
+    back, and this instance's own register is 0). The fallback is pinned rather than
+    trusted: an occurrence indexed one way by the arbitration and another way by the
+    write would silently miss its own bypass.
+    """
+    dut = build(engine)
+    key = window_keys(1)[0]
+    idx = idx_of(dut, key)
+    _predict_then_train(dut, key)
+    settle(dut, ticks=2)
+    perf = dut.get_perf()
+    assert dut._state_counters[idx] == 0, (
+        "the deferred train wrote its cell anyway: the queue exists but nothing "
+        "obeys it, which is the exact defect D3 was opened for"
+    )
+    assert perf["train_buf_enqueued"] == 1, perf
+    assert perf["port_writes"] == 1, perf
+    assert perf["port_writes_landed"] == 0, perf
+    # And the prediction went through unhindered — read-first protects the
+    # predict, never the maintenance.
+    assert perf["port_read_accesses"] >= 1, perf
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_queued_train_lands_two_cycles_after_its_bank_frees_up(engine):
+    """Ruling 2: an RMW on a shared port is TWO port-cycles, not one.
+
+    The bank is free from the cycle after the arrival, and the occurrence still
+    takes two of those cycles — one to read and compose, one to write. A single
+    service cycle would be claiming that a 1RW SRAM reads and writes in the same
+    access, which is the thing R9 exists to forbid. Tick counts are stated
+    explicitly because `up_ff` runs BEFORE `up_once` in the CL schedule, so a
+    write performed in cycle N is only in `_state_*` from cycle N+1 — the same one
+    pass of lag that makes R1's bypass well-defined.
+    """
+    dut = build(engine)
+    key = window_keys(1)[0]
+    idx = idx_of(dut, key)
+    _predict_then_train(dut, key)
+    settle(dut, ticks=2)
+    assert dut._state_counters[idx] == 0, (
+        "the write landed on the cycle its read was served: the RMW was charged "
+        "as one port-cycle"
+    )
+    settle(dut, ticks=1)
+    assert dut._state_counters[idx] == 0, (
+        "two cycles of service for a single-port RMW — if this fires early the "
+        "queue is draining read and write in one pass"
+    )
+    settle(dut, ticks=1)
+    perf = dut.get_perf()
+    assert dut._state_counters[idx] == 1, (
+        f"the queued train never landed: cell is {dut._state_counters[idx]}"
+    )
+    assert perf["port_writes_landed"] == 1, perf
+    assert perf["train_buf_drained"] == 1, perf
+    assert perf["train_buf_residual"] == 0, perf
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_two_trains_buffered_to_one_cell_compose_instead_of_overwrite(engine):
+    """D3 clause 2, the load-bearing one: two taken trains reach 2, not 1.
+
+    A merge that OVERWRITES turns two updates into one. On a BTB record that is
+    §3.6's rule and recoverable; on a 2-bit counter it is a lost training event with
+    no recovery path (D5), and it is invisible to every correctness test in the
+    tree because nothing re-issues the missing update. Both trains are parked in the
+    SAME cycle at the same cell, which is the only stimulus where a merge is even
+    exercised — one train per cycle would compose trivially by hitting the array.
+    """
+    dut = build(engine)
+    key = window_keys(1)[0]
+    idx = idx_of(dut, key)
+    batch(dut, [key])
+    dut.train_req(CPredTrainReqV2(key=key, taken=True, ckpt_idx=0))
+    dut.train_req(CPredTrainReqV2(key=key, taken=True, ckpt_idx=0))
+    settle(dut, ticks=10)
+    perf = dut.get_perf()
+    assert dut._state_counters[idx] == 2, (
+        f"two buffered taken trains left the cell at "
+        f"{dut._state_counters[idx]}: the queue kept the last writer and dropped "
+        "the first, which is D3's explicitly rejected merge"
+    )
+    assert perf["port_writes_landed"] == 2, perf
+    assert perf["train_buf_enqueued"] == 2, perf
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_queued_pair_that_nets_to_zero_still_moves_the_cell(engine):
+    """Fold vs net-then-clamp: [not-taken, taken] on a base of 0 reaches 1.
+
+    The two implementations differ ONLY where a step is cut short by the clamp, and
+    a base of 0 is where that happens: the first train cannot move below 0, so the
+    pair's NET is zero while its FOLD is one step up. A merge that summed the deltas
+    and clamped once would leave the cell exactly where it started and still report
+    two landed writes — which is why this pin reads the cell, not the census.
+    """
+    dut = build(engine)
+    key = window_keys(1)[0]
+    idx = idx_of(dut, key)
+    batch(dut, [key])
+    dut.train_req(CPredTrainReqV2(key=key, taken=False, ckpt_idx=0))
+    dut.train_req(CPredTrainReqV2(key=key, taken=True, ckpt_idx=0))
+    settle(dut, ticks=10)
+    assert dut._state_counters[idx] == 1, (
+        f"cell is {dut._state_counters[idx]}: a not-taken that the clamp already "
+        "refused was netted against the following taken instead of applied in "
+        "order, which loses the update silently and with no recovery path"
+    )
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_queued_train_is_visible_to_the_next_read_while_the_cell_is_stale(engine):
+    """R1's bypass, with the ARRAY and the ANSWER disagreeing on purpose.
+
+    The merge is the whole reason a buffer deeper than one cycle is allowed at all
+    (R1: it decouples visibility from depth), so it needs a pin that can only pass
+    if the read is merged: two queued taken trains on a base of 0 give the cell the
+    value 2 and the direction FLIPS at 2, while `_state_counters` still holds 0. An
+    implementation that reads the array alone answers not-taken here and would
+    otherwise sail through every other pin in this file.
+
+    Asserted TWO ticks after the arrivals, not one. `@update_ff` runs BEFORE
+    `@update_once` in the CL schedule, so an occurrence parked during cycle N's
+    arbitration is not in `_state_train_*` until cycle N+1's edge — and reading
+    `_next_train_*` is forbidden by L5. That puts the "queue holds it, the array
+    does not" window at tick 2, which is the same one-cycle lag the shipped design
+    pays everywhere else; `settle`'s default of 2 ticks would have run the queue
+    past its first write and quietly tested nothing.
+    """
+    dut = build(engine)
+    key = window_keys(1)[0]
+    idx = idx_of(dut, key)
+    batch(dut, [key])
+    dut.train_req(CPredTrainReqV2(key=key, taken=True, ckpt_idx=0))
+    dut.train_req(CPredTrainReqV2(key=key, taken=True, ckpt_idx=0))
+    settle(dut, ticks=2)
+    assert dut._state_counters[idx] == 0, (
+        "the cell already holds the value the bypass is supposed to be supplying: "
+        "no disagreement, no test"
+    )
+    assert dut.counter_at(key, 0) == 2, (
+        "the read answered the committed cell while two taken trains sat in that "
+        "bank's queue — the bypass is not wired into `counter_at`, and depth >1 is "
+        "therefore unlicensed"
+    )
+    settle(dut, ticks=6)
+    perf = dut.get_perf()
+    assert perf["bypass_hits"] > 0, (
+        f"a merged answer was produced and not counted: {perf['bypass_hits']} "
+        "hits. Without this column 'the lookup sees buffered work' is a sentence in "
+        "a docstring rather than a number a run reports"
+    )
+    assert dut._state_counters[idx] == 2, (
+        "the queue's view and the array's view never converged: the composition "
+        "the read saw was not the composition the write performed"
+    )
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_the_bypass_reads_the_committed_queue_and_not_this_passes_working_copy(engine):
+    """L5, pinned directly: which VIEW the merge reads.
+
+    A predict read is a CALLEE in the combinational phase, and the CL schedule gives
+    no order between `M(train_req)` and `M(batch_lookup_req)` inside one cycle —
+    #42's defect was exactly a read whose answer depended on that permutation. So
+    the bypass must merge from `_state_train_*` and must NOT look at `_next_train_*`.
+    That is not something a traffic stimulus can demonstrate (the two views are
+    usually the same), so this writes the two views deliberately apart and reads the
+    answer: the committed queue changes it, the working copy does not.
+
+    It also pins the ADR-0021 §7 consequence: an occurrence enqueued at N is visible
+    from N+1, which is a property of the MERGE, not of the depth being 1.
+    """
+    dut = build(engine)
+    key = window_keys(1)[0]
+    idx = idx_of(dut, key)
+
+    # (a) Committed queue holds a taken step the array has not applied.
+    dut._state_train_valid[0] = True
+    dut._state_train_idx[0] = idx
+    dut._state_train_taken[0] = 1
+    dut._state_train_phase[0] = 0
+    assert dut._state_counters[idx] == 0
+    assert dut.counter_at(key, 0) == 1, (
+        "the committed queue was ignored: the merge is dead code"
+    )
+
+    # (b) Same occurrence in the working copy ONLY must NOT be visible.
+    dut2 = build(engine)
+    idx2 = idx_of(dut2, key)
+    dut2._next_train_valid[0] = True
+    dut2._next_train_idx[0] = idx2
+    dut2._next_train_taken[0] = 1
+    dut2._next_train_phase[0] = 0
+    assert dut2.counter_at(key, 0) == 0, (
+        "the read merged this pass's `_next_*` copy, so the answer now depends on "
+        "whether `train_req` ran before `batch_lookup_req` this cycle — the "
+        "order-dependent defect #42 was filed for, reintroduced through the bypass"
+    )
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_batch_answer_and_its_saturation_bit_come_from_the_merged_value(engine):
+    """R1's bypass reaches the DECISIONS, not only the direction — which is risk #3.
+
+    D4's `sat_mask` is what ADR-0050 D6's suppression filter reads at the resolve, so
+    if the bypass feeds the direction but not saturation, the filter grades an event
+    against a cell the predictor had already been told to treat as moved. This pins
+    the whole response off ONE merged value: taken occurrences queue up and the
+    batch's own read reports taken AND saturated while `_state_counters` still holds 0.
+
+    It doubles as the `any age` half of R1's law — the merge is read over a queue at
+    age three, so an implementation that consulted only the head or only the newest
+    entry fails here.
+
+    The precondition is asserted on `_state_train_*` and not on `train_buf_enqueued`:
+    the census lags its own pass by the commit edge (`@update_ff` runs before
+    `@update_once`), so reading the counter here reports two cycles of work after
+    three have run. The queue occupancy is the view the bypass reads, so it is also
+    the view the answer must be predicted from.
+    """
+    dut = build(engine, num_banks=1, port_class="1RW", entries=64, depth=8)
+    key = window_keys(1)[0]
+    idx = idx_of(dut, key)
+
+    # Park occurrences, one per cycle, each behind a predict that takes the port, so
+    # nothing lands and the queue ages.
+    for _ in range(4):
+        batch(dut, [key])
+        dut.train_req(CPredTrainReqV2(key=key, taken=True, ckpt_idx=0))
+        settle(dut, ticks=1)
+    queued = sum(1 for v in dut._state_train_valid if v)
+    assert queued >= 3, (
+        f"only {queued} occurrence(s) in the committed queue: the merge below would "
+        "answer from one step and the pin would pass without testing age"
+    )
+    assert dut._state_counters[idx] == 0, (
+        "something landed while every cycle held a predict — read-first is not "
+        "binding and the queue is decorative"
+    )
+
+    # A read now sees the composition of everything queued, to strong-taken (3).
+    resp = dut.batch_lookup_req(CPredBatchLookupReq(keys=[key], count=1))
+    assert resp.taken_mask & 1, (
+        "the batch answered from the committed cell: taken trains were queued and "
+        "the direction they compose to is invisible to the predict"
+    )
+    assert resp.sat_mask & 1, (
+        "the direction merged but the saturation bit did not, so D6's filter grades "
+        "the next resolve against a counter the predictor has already been shown as "
+        "moved — the two halves of one read must come from one value"
+    )
+    assert dut._state_counters[idx] == 0, (
+        "reading the queue wrote the array: the bypass is a merge, not a drain"
+    )
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_2r1w_engine_never_defers_so_its_bypass_never_fires(engine):
+    """The other half of ruling 1: L1 has the structure and cannot use it.
+
+    `bypass_hits == 0` at 2R1W is not a vacuous zero — it is the measurement that
+    the shared port is the ONLY thing that can park a train, and it is what licenses
+    saying L1's `predict_latency = 1` holds unconditionally rather than "holds so
+    far". Same engine, same code, different class, opposite census column.
+    """
+    dut = build(engine, num_banks=1, port_class="2R1W", entries=64)
+    key = window_keys(1)[0]
+    for _ in range(4):
+        _predict_then_train(dut, key)
+        settle(dut, ticks=1)
+    settle(dut, ticks=2)
+    perf = dut.get_perf()
+    assert perf["bypass_hits"] == 0, perf
+    assert perf["train_buf_peak"] == 0, perf
+    assert perf["train_buf_enqueued"] == 0, perf
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_2r1w_bank_never_defers_and_shows_its_peak_at_zero(engine):
+    """Ruling 1, as a MEASUREMENT: the deferral law is the port class, so L1 parks
+    nothing. A structure that is never used has to be shown unused, not assumed
+    empty — otherwise §7.1's "per bank, both levels" row describes a knob that
+    changes nothing at one level and the sweep cannot tell the difference.
+    """
+    dut = build(engine, num_banks=1, port_class="2R1W", entries=64)
+    key = window_keys(1)[0]
+    idx = idx_of(dut, key)
+    for _ in range(4):
+        _predict_then_train(dut, key)
+        settle(dut, ticks=1)
+    settle(dut, ticks=2)
+    perf = dut.get_perf()
+    assert perf["train_buf_peak"] == 0, (
+        f"a 2R1W bank queued {perf['train_buf_peak']} train(s): the shared read "
+        "port is the only thing that can starve a train, and this class has a "
+        "write port of its own"
+    )
+    assert perf["train_buf_enqueued"] == 0, perf
+    assert perf["port_writes"] == perf["port_writes_landed"], perf
+    assert dut._state_counters[idx] == 3, (
+        f"4 taken trains on a dedicated write port left the cell at "
+        f"{dut._state_counters[idx]}: 3 is strong-taken and the ceiling of a 2-bit "
+        "saturating counter, so a value above it would mean the step function is "
+        "not saturating, and a value below it would mean a landing was skipped"
+    )
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_the_buffer_drains_when_the_window_moves_at_the_shipped_geometry(engine):
+    """Conservation at the geometry §7.1 actually ships: every asked write lands.
+
+    Three failures look identical from outside — a dropped update, a queue that
+    deadlocks, a census that stopped counting — and one identity separates them:
+    `port_writes == port_writes_landed + train_buf_residual`. The stimulus is
+    sequential code at the ruled L2 shape (32 banks, 1RW, one 16-slot window per
+    cycle, one train per cycle), because THAT is the configuration the bank count
+    was chosen for: a 16-slot window leaves 16 banks idle, and a moving base means a
+    given bank is among them periodically.
+
+    `peak == 1` is the interesting half. It says the queue is not decoration — a
+    train really does wait a cycle — while staying at one deep, which is the
+    quantitative form of "the bank count is sized right" that R10 asserted and #49
+    could only measure as collisions.
+    """
+    dut = build(engine, num_banks=32, port_class="1RW", depth=4)
+    for i in range(40):
+        wbase = WBASE + 2 * (16 * i)
+        batch(dut, window_keys(16, wbase))
+        dut.train_req(
+            CPredTrainReqV2(key=wbase + 2 * (i % 16), taken=True, ckpt_idx=0)
+        )
+        settle(dut, ticks=1)
+    settle(dut, ticks=12)
+    perf = dut.get_perf()
+    assert perf["train_buf_overflow"] == 0, perf
+    assert perf["train_buf_residual"] == 0, (
+        f"{perf['train_buf_residual']} occurrence(s) still queued after a long "
+        "drain: a queue that never empties is a deadlock wearing a buffer's clothes"
+    )
+    assert perf["port_writes"] == 40, perf
+    assert perf["port_writes_landed"] == 40, perf
+    assert (
+        perf["port_writes"]
+        == perf["port_writes_landed"] + perf["train_buf_residual"]
+    ), perf
+    assert perf["train_buf_enqueued"] == 40, (
+        "nothing was ever deferred, so this run says nothing about D3: at 32 "
+        "banks with a moving window every train should at least wait its turn"
+    )
+    assert perf["train_buf_peak"] == 1, perf
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_stationary_window_starves_its_banks_at_any_bank_count(engine):
+    """The assert's non-vacuity, and the finding that came with it.
+
+    The tempting reading of R10 is that 32 banks makes starvation impossible. It
+    does not: a bank needs TWO idle port-cycles per training occurrence (R9 again),
+    and a window that keeps covering the same bank leaves it NO idle cycles, so the
+    queue fills at `depth + 1` arrivals with 32 banks exactly as it does with one.
+    What saves the shipped configuration is the bank count AND an advancing window
+    base — which is why the pin above moves its `wbase` and this one does not.
+
+    Asserting the raise rather than a number: this is a refusal to represent the
+    pattern, and the refusal has to be observable, not a census column a reader has
+    to remember to check.
+    """
+    dut = build(engine, num_banks=32, port_class="1RW", depth=4)
+    target = WBASE + 2
+    tb = bank_field(target, 32)
+    # Geometry guard: find a 16-slot window that covers the target's bank, and
+    # prove it covers it on EVERY cycle it is re-issued from the same base.
+    wbase = None
+    for i in range(4096):
+        cand = WBASE + 2 * i
+        if tb in {bank_field(cand + 2 * j, 32) for j in range(16)}:
+            wbase = cand
+            break
+    assert wbase is not None, "no 16-slot window covers the target bank — geometry changed"
+    assert tb in {bank_field(wbase + 2 * j, 32) for j in range(16)}, wbase
+
+    with pytest.raises(AssertionError, match="train buffer is full"):
+        for _ in range(6):
+            batch(dut, window_keys(16, wbase))
+            dut.train_req(
+                CPredTrainReqV2(key=target, taken=True, ckpt_idx=0)
+            )
+            settle(dut, ticks=1)

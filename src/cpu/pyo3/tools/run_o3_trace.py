@@ -195,8 +195,31 @@ def main(argv=None):
         "--seed",
         type=int,
         default=None,
-        help="Set PYMTL3_SEED and PYTHONHASHSEED for reproducibility.",
+        help="Intra-cycle schedule seed. Sets PYMTL3_SCHED_PERM_SEED (the only "
+        "knob pymtl3 actually reads for schedule order) and PYMTL3_SEED, and "
+        "derives random.seed from it. See --sched-random for why that matters.",
     )
+    parser.add_argument(
+        "--sched-random",
+        action="store_true",
+        help="Use pymtl3's DEFAULT intra-cycle order instead of the deterministic "
+        "base order. Under this mode a cycle count is NOT reproducible across "
+        "processes: measured on rv64ui-p-add, 5 consecutive solo runs of the "
+        "identical command gave 1873, 1873, 2456, 1873, 2456 while the committed "
+        "streams were byte-identical (md5 c5220eccc0c9) in all five — a 583-cycle, "
+        "a quarter of the run, pure-timing divergence. Cause, stated by pymtl3 "
+        "(DynamicSchedulePass.schedule_intra_cycle): the block set `V` is a Python "
+        "set and its iteration order 'depends on id()/hash of function objects, "
+        "which varies across processes'. PYTHONHASHSEED does not fix it (that "
+        "governs str/bytes hashing, not default object hashing — verified: "
+        "PYTHONHASHSEED 0/1/2/3 at launch all gave 2729), and setting it inside an "
+        "already-running interpreter does not set it at all. The perm seed does not "
+        "reach this either: 13 distinct PYMTL3_SCHED_PERM_SEED values all produced "
+        "the SAME family, so the fast order is not a tie-break the seeded shuffle "
+        "can choose. #57: the order dependence is a model defect (a missing "
+        "constraint), and this flag exists to hunt it, not to publish through it.",
+    )
+
     parser.add_argument(
         "--mem-latency",
         type=int,
@@ -214,8 +237,28 @@ def main(argv=None):
 
     if args.seed is not None:
         os.environ["PYMTL3_SEED"] = str(args.seed)
+        # PYMTL3_SCHED_PERM_SEED is the knob the scheduler actually reads, and
+        # setting it implies pymtl3's deterministic base order as well (its own
+        # code: a permutation seed only makes sense on a reproducible base).
+        os.environ["PYMTL3_SCHED_PERM_SEED"] = str(args.seed)
+        # Inert for THIS interpreter — PYTHONHASHSEED only takes effect at
+        # interpreter startup. Kept for any child process, and no longer claimed
+        # as the reason `--seed` is reproducible.
         os.environ["PYTHONHASHSEED"] = str(args.seed)
         random.seed(args.seed)
+    if not args.sched_random:
+        os.environ.setdefault("PYMTL3_DETERMINISTIC_SCHED", "1")
+    # Every published cycle number has to name its schedule mode, so print it.
+    print(
+        "SCHEDULE: "
+        + (
+            "RANDOM (process-nondeterministic; cycle counts NOT reproducible)"
+            if args.sched_random
+            else "deterministic base order"
+        )
+        + "  perm_seed="
+        + os.environ.get("PYMTL3_SCHED_PERM_SEED", "none")
+    )
 
     elf_path = _resolve_elf(args.test)
     test_name = os.path.splitext(os.path.basename(elf_path))[0]
@@ -283,6 +326,38 @@ def main(argv=None):
     commit = dut.core.control.commit
     rob = dut.core.control.rob
     prf = dut.core.iew.phys_reg_file
+
+    # ADR-0050 #57 hunt, env-gated (SCHED_HUNT_DUMP=<index.tsv path>). Records the
+    # intra-cycle order THIS process runs under, alongside the cycle count it
+    # produces, in one process — which is the whole point: the fast family is
+    # unreachable by perm seed (measured: 13 seeds, one family), so it has to be
+    # found by sampling nondeterministic runs, and `dump_sched_hq.py` never ticks,
+    # so it cannot pair an order with a result.
+    #
+    # Generated SCC wrappers are read via their own __name__, which pymtl3 sets to
+    # "SCC<n>__member,member,..." — the unconstrained @update_once blocks whose
+    # relative order is the thing under investigation are FUSED into those wrappers,
+    # so a host-qualified top-level-only dump would hide exactly the difference.
+    _hunt_path = os.environ.get("SCHED_HUNT_DUMP")
+    _hunt_names: list = []
+    _hunt_hash = ""
+    if _hunt_path:
+        import hashlib
+
+        _hostmap = {}
+        for _c in dut._dsl.all_components:
+            for _b in getattr(_c._dsl, "upblks", set()):
+                _hostmap[_b] = _c
+            for _b in getattr(_c._dsl, "update_ff", set()):
+                _hostmap[_b] = _c
+        for _b in dut._sched.update_schedule:
+            _h = _hostmap.get(_b, dut)
+            _hunt_names.append(
+                f"{_h._dsl.full_name}::{getattr(_b, '__name__', None) or repr(_b)}"
+            )
+        _hunt_hash = hashlib.sha1(
+            "\n".join(_hunt_names).encode()
+        ).hexdigest()[:12]
 
     line_file = None
     commit_file = None
@@ -387,6 +462,16 @@ def main(argv=None):
     cycle = dut.sim_cycle_count()
 
     print(f"HALTED={halted} EXIT={exit_code} CYCLES={cycle}")
+    if _hunt_path:
+        _hunt_dir = os.path.dirname(_hunt_path) or "."
+        os.makedirs(_hunt_dir, exist_ok=True)
+        with open(_hunt_path, "a") as _f:
+            _f.write(f"{cycle}\t{_hunt_hash}\t{test_name}\n")
+        _order_file = os.path.join(_hunt_dir, f"sched_{_hunt_hash}.txt")
+        if not os.path.exists(_order_file):
+            with open(_order_file, "w") as _f:
+                _f.write("\n".join(_hunt_names) + "\n")
+        print(f"SCHED_HUNT cycles={cycle} order={_hunt_hash}")
     outputs = []
     if args.ifc_trace:
         size = os.path.getsize(ifc_path)

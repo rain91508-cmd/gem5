@@ -6,6 +6,173 @@
 
 ***
 
+Last updated: 2026-10-05 (**#57 root-caused and the instrument fixed: cycle counts were never
+reproducible across processes, and the mechanism is pymtl3's default intra-cycle order. Uncommitted.**
+
+**The mechanism, stated by pymtl3 itself.** `DynamicSchedulePass.schedule_intra_cycle` builds its
+block set `V`, and the default (`else`) branch comments it: *"Non-deterministic (default): rely on
+set/dict iteration order."* That order feeds `kosaraju_scc` and a deque-Kahn walk, so two processes
+can produce two **different but topologically valid** schedules from the same tree. The deterministic
+branch exists precisely because *"Set iteration order depends on id()/hash of function objects, which
+varies across processes."*
+
+**Measured on `rv64ui-p-add`, one ELF, one tree, one command.** 10 solo runs with the
+nondeterministic order: **9 × 2456, 1 × 1873** — a 583-cycle, 24% swing, with the committed stream
+byte-identical in every case (normalized md5 `c5220eccc0c9`). 23 runs with the order pinned
+(13 distinct `PYMTL3_SCHED_PERM_SEED` values, 5 with `PYMTL3_DETERMINISTIC_SCHED=1` alone, 5 with the
+new tool default): **2456 every time**. So (i) the swing is real and stochastic, (ii) pinning removes
+it, and (iii) **no permutation seed ever reached the fast family** — the fast order is not a tie-break
+the seeded shuffle can choose, which is why the earlier "concurrency causes it" reading was wrong (it
+was an unrepresentative 3-of-5 sample) and why "each tree repeats its own answer" was wrong too.
+
+**Three hypotheses I raised and then refuted by measurement, recorded because each was plausible
+enough to have been written down as fact:** (1) *process overlap* — variance appears in solo runs;
+(2) *`PYTHONHASHSEED`* — set genuinely at interpreter launch to 0/1/2/3, every run gave 2729 on
+`bge`; that variable governs `str`/`bytes` hashing, not the default object hashing the scheduler's set
+actually depends on, and `--seed` was setting it *after* startup anyway, i.e. a no-op for the process
+it claims to make reproducible; (3) *`random.seed`* — `random` is used only in the perm-seed branch.
+
+**Instrument fix (all three cycle-publishing harnesses, default = reproducible, opt-out preserved).**
+`tools/run_o3_trace.py`: `--seed` now sets `PYMTL3_SCHED_PERM_SEED` (the knob the scheduler reads) and
+the deterministic base order is on by default; `--sched-random` opts out, and its help text carries the
+measurement so nobody re-discovers it. A `SCHEDULE:` line is printed on every run, because a cycle
+number that does not name its schedule mode is not checkable. `tools/diag/transport_census.py` and
+`tools/diag/commit_log.py` default to the same base order (verified: 2453 twice on `add`, against the
+fast-family 1870 they used to report).
+
+**What this invalidates, and the correction now marked in place.** My own 2026-10-04 claim that
+"three harnesses, three cycle bases (`transport_census` 1870 vs `run_o3_trace` 2456)" described
+different measurement points is **retracted** — after pinning, the tools differ by 3 cycles, not 24%.
+The exposure is wider than a mislabel: every single-sample cycle number in this project's records is in
+this class, including ADR-0050 D1's seven-ELF "faster at 4 banks" table (bge 2727→2371, lw
+1732→1500, add 2454→1871 — the target values are all fast-family numbers, so that table's *entire*
+delta is suspect) and R9/R10's cycle columns. **Committed-stream comparisons are unaffected** and
+still stand, which is what D1/D3's conclusions actually rested on.
+
+**STILL OPEN — this is a model defect, not just a tool one.** Pinning selects one order; it does not
+justify it. A valid order that the declared constraints permit should not be able to change the cycle
+count by 24% while leaving the architectural result identical; under the standing rule that ff/flip
+scheduling correctly models the flip-flop, that means **a constraint is missing**. The next step is
+`SCHED_BISECT.md`'s playbook against a fast-vs-slow schedule pair on `rv64ui-p-add` to name the pair of
+blocks whose relative order is load-bearing, then decide which of them should be constrained. The
+cycle columns above should not be re-measured until that is settled, or they will be pinned to an
+arbitrary order rather than a correct one.
+
+Previous entry follows.
+
+***
+
+Last updated: 2026-10-05 (**ADR-0050 D3 + R1 LANDED — cPred's deferred train is now a queue, not a
+count, and the counter reads answer from it. Uncommitted. The headline is a ratio: R10's 1,174
+"deferred trains" were 1,174 refused port-cycles resolving to 70 retained occurrences, a queue one
+deep, every update landed.**
+
+Premise, from the user choosing this over #55/#58: `train_defers` was demand and not latency, so
+every R10 timing claim was provisional. Four rulings the ADR had not made (recorded as **D3.1–D3.4**
+in ADR-0050 §6, deliberately not `R11+` because the file already uses `R14a` for a *checker* rule):
+deferral is a property of the **port class** so `2R1W` never defers and L1's buffer is *provably*
+empty rather than untested; a queued train costs **two consecutive port-cycles** (read composes →
+write lands); **bimodal is banked before it is buffered** — it had `cfg_num_banks = 1` hard-coded, no
+bank field and no port class, so "the port is busy" was inexpressible there and §7.1's "per bank,
+both levels" described one engine; depth **2 (L1) / 4 (L2)**. Phase A's premise had to be retired
+too: the code argued that an engine with no path history cannot be banked, but the bank field is raw
+PC bits and history is what the index applies strictly *above* it, so bimodal loses the second term
+and keeps the first — and at `bank_bits = 0` its index reduces algebraically to its own previous
+rule, which is pinned rather than asserted.
+
+**Two reversals, both found by measurement rather than review.** (1) The approved plan said
+`port_writes` should come to mean "writes that landed". Implemented that way, `port_train_defers` —
+computed as `ops > read_ports when wr > 0` — read **zero in exactly the case it exists to report**,
+because a deferred train no longer charged a write; three pins (:192, :450, :494) caught it as
+failures. Demand and landing are separate columns now, which is also why R10's published rows stay
+comparable. (2) Counting bypass hits where the merge happens means writing `_next_*` from a
+`CalleeIfcCL`, which R_FV05 forbids and fv-strict will not waive; hits are charged to per-path
+`_pending_*` vectors and paid in `up_process`, and R14a is why that is three vectors, not one.
+
+**The rate law, and where the user's rule needed qualifying.** A bank needs **two idle port-cycles
+per arrival**. `num_banks = 2 × window_slots` supplies idle *banks*; only an **advancing** window
+base supplies idle cycles for a *particular* bank. Measured on the shipped 32-bank shape: a
+stationary covering window fills the queue at `depth + 1` arrivals — identical to one bank — while
+advancing bases drain to `peak 1, residual 0`. So the count is necessary and not sufficient, the
+overflow refusal names the rate law instead of advising "raise the depth" (which only postpones the
+same line), and the shipped configuration is safe because sequential code moves its window.
+
+**Measured** — `tools/diag/transport_census.py --elf riscv-tests/benchmarks/median.riscv --l2 1
+--seed 1 --max-cycles 60000`, halted `cyc=47951`. L1 16×2R1W: reads 180,656 (predict 179,552 + rmw
+1,104), collisions 0, writes 1,104, defers 0, landed 1,104, enqueued 0, peak 0, residual 0,
+bypass_hits 0 — the demand columns byte-equal to R10's row. L2 32×1RW: reads 245,760 (predict
+244,656 + rmw 1,104), collisions 1,174, writes 1,104, defers 1,174, landed 1,104, **enqueued 70**,
+requeued 527, **peak 1**, residual 0, overflow 0, **bypass_hits 20**. A free coherence check fell
+out: L2's `rw=70` conflicts equal its `enqueued=70`, because both name one event — a read on the
+bank and a write wanting it in the same cycle.
+
+**Verification.** BPredUnitV2 **511 passed + 1 xfailed**, BACV2 109, FTQ 168, Commit 70, FrontEnd 19,
+Decode 115, Fetch 197 (one pytest session per directory, Trap #30). `cl_checker --fv-strict` at
+baseline on every touched file: gshare **0 errors / 27 warnings**, bimodal clean, params clean,
+contract clean, bpred 39 / 3. `bac_v2_cl.py` reports 1 error (an R26 direct `s.bpu.notify_ftq_full`
+call) verified **pre-existing** — HEAD's copy of that file produces the same single error and my diff
+there is 4 lines. Pins: the D3 set is parametrized over **both** engines, plus
+`test_both_engines_share_the_d3_key_vocabulary` (a column one engine can report and the other cannot
+is a claim about the array that only half the arrays can be checked against), and
+`test_a_batch_answer_and_its_saturation_bit_come_from_the_merged_value` closes the risk that D6's
+filter grades an event against a cell the predictor had already been shown as moved. One pin's
+precondition had to move off the census onto committed queue occupancy: the census lags its own pass
+by the commit edge (`@update_ff` runs before `@update_once`), so three ticks report two cycles of
+work — the same lag that makes R1's bypass well-defined.
+
+**Docs.** Block spec §1.6.2's banked rule now carries the R10 fold (the Grey text and the `2^b > 2`
+condition were both stale), with R1's merge clause written into `batch_lookup_req` and qualified
+against the old "changes no answer" sentence, which was about *which cells a window names*, not about
+*what value each cell has*; `train_req` states a write is not a landing; §3.8's read-first note is
+completed ("the write is not merely delayed by one cycle"); §7.1's `array ports` /
+`cpred_table_ports` rows name the port classes, `cpred_num_banks` moves 1/2 → **16/32** and drops the
+falsified "with the counts as shipped, no request ever can [be refused]", and
+`cpred_train_buf_depth` becomes a real row with the class law, the two-cycle cost, the refusal-not-
+drop rule and the rate law. ADR-0050's status line and new §6 as above; the test file's header retires
+its own "It changes no answer" disclaimer.
+
+**GATE RUN (#66), and it says D3 is dark-neutral.** `tools/run_o3_trace.py riscv-tests/isa/<elf>
+--no-ifc-trace --no-line-trace --seed 1 -o <dir>` over seven ELFs on the working tree and on a
+HEAD-equivalent copy (`tools/make_pymtl3_copy.sh d3-head` + `git show HEAD:` for the six changed
+model files), streams normalized by dropping `seq=` and the `(a3=P…)` annotations: **14/14 PASS and
+the committed streams are content-identical in all 14 comparisons** — the only diff lines anywhere are
+the `# HALTED cyc=` trailers. That matches the configuration, not optimism: composed runs are dark
+(`cfg_l2_enable=False`), so `cpred_l2` is never constructed and L1's `2R1W` banks take the no-queue
+branch of `_train_arbitrate`. Proved rather than argued:
+`transport_census.py --elf riscv-tests/isa/rv64uziccid-p-ziccid --seed 1` reads `cfg_l2_enable =
+False`, `cyc=7466`, and `train_buf: depth=2 asked=176 landed=176 enqueued=0 requeued=0 drained=0
+peak=0 residual=0 overflow=0 bypass_hits=0` — the queue is inert on an ELF, and the armed path that
+produced `bypass_hits=20` is not the path any composed run takes. So my own pre-gate expectation that
+this package would move the stream was wrong about the gate, and correct only for armed runs.
+
+**One real number and one measurement-integrity finding, both from re-testing rather than trusting
+the first pass.**
+- *Real, reproducible, small:* `rv64uziccid-p-ziccid` costs **+4 cycles** (working tree 7473 twice,
+  HEAD 7469 twice) with a byte-identical stream. A **comment-only control** on the same copy (one
+  line at the top of `gshare_v2_cl.py`, `diff` vs HEAD exactly that line) gave 7469 twice — so this
+  time the shift is attributable to the package and not to source position. But D3 has no semantic
+  path in the dark configuration (the columns above), so the only mechanism I can identify is #57's
+  schedule sensitivity at small magnitude. **Recorded as "+4 cycles, stream-neutral, mechanism
+  unidentified", not as a hardware cost.**
+- *Measurement integrity, and it revises #57:* the first sweep's odd numbers (`bge` 2373, `lw` 1502,
+  `add` 1870 — a "fast family" ~13% off the solo values) all came from jobs I had launched
+  **concurrently**. Re-running the same tree alone gave 2729 four times; three concurrent copies of
+  the *same* command gave **2373, 2729, 2729**. So cycle counts are not reproducible across processes
+  when runs overlap, even for a byte-stable tree. I tested the obvious mechanism and it is **refuted**:
+  `PYTHONHASHSEED` genuinely set at interpreter launch (0, 1, 2, 3, plus a repeat) yields 2729 every
+  time, so string-hash order is not the driver, and `--seed`'s help text ("Set PYMTL3_SEED and
+  PYTHONHASHSEED for reproducibility") overpromises — it sets `os.environ["PYTHONHASHSEED"]` after the
+  interpreter is already running, which is a no-op for that process. Yesterday's comment-control on
+  `rv64ui-p-add` (2456 → 1870) should therefore be re-read: the fast/slow family tracks **how the run
+  was launched**, not what the file contains, and #57's claim that "each tree repeats its own answer"
+  is too strong. **No mechanism is known**; the finding is the reproduction recipe.
+
+STILL OPEN: #57 is now the blocking item for every published cycle column (D1's seven-ELF "faster at
+4 banks" table and R9/R10's cycle columns are all in the same exposure class); D5's drop vocabulary
+(ADR-0050 §3's last item); #55; #58.
+
+Previous entry follows.
+
 Last updated: 2026-10-04 (**R_VAR fixed on `bpred_unit_v2_cl.py` — the finalize stage stops writing
 callee buffers. Uncommitted, no behavior change, and it produced the strongest evidence yet for #57:
 a COMMENT moves the cycle count by 24%.**
@@ -90,6 +257,16 @@ the same ELF on the same tree: `rv64ui-p-add` = 2454 (`commit_log`), 2456 (`run_
 (`transport_census`). The last is not a rounding difference — the census harness stops at a different
 point — so D2/R9/R10's percentage claims are only comparable *within* their own tool, which is now
 stated wherever one is quoted.
+
+> **RETRACTED 2026-10-05 by #57.** The 1870 figure was not a different measurement point: it is the
+> same cycle count the other harnesses produce when their process happens to draw the other valid
+> intra-cycle order. Measured after pinning that order, `transport_census.py` on `rv64ui-p-add` gives
+> **cyc=2453 twice**, against `run_o3_trace`'s 2456 — a 3-cycle offset between the tools, not 24%. So
+> "three harnesses, three cycle bases" is wrong in its large component; what survives is only that the
+> tools differ by a few cycles. The consequence for D2/R9/R10 is the opposite of the one recorded
+> here: their percentages were comparable across tools all along, and the samples that looked
+> incomparable were **unreproducible single draws**, which is a measurement-integrity problem, not a
+> property of the tools.
 
 STILL OPEN: D3's buffer + `(bank, idx)` bypass, without which `train_defers` is demand and not
 latency.

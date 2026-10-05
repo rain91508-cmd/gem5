@@ -1947,3 +1947,36 @@ flagged, not with the suite silenced.
 two machines in one process under two global seeds and reports the **first tick** their
 front-end decisions diverge, with the differing field named. End-to-end counts say two modes
 exist; that says where they separate.
+
+**2A.8j — ADR-0050 D3 + R1: the deferred train becomes a queue, and the counter reads answer
+from it. LANDED 2026-10-05, uncommitted.**
+
+The package 2A.8i left explicitly open: R10 counted `train_defers` and then wrote the cell anyway,
+so the column was demand wearing latency's clothes and every R10 timing claim was provisional.
+Landed as D3.1–D3.4 in ADR-0050 §6: deferral is a property of the **port class** (`1RW` only, so
+L1's buffer is *provably* empty and reported as such); a queued train costs **two consecutive
+port-cycles**; **bimodal is banked first**, which retired the code's premise that an engine without
+path history cannot be banked (the field is raw PC bits; history is applied strictly above it);
+depth **2 (L1) / 4 (L2)**.
+
+Two of this package's answers came from measurement, not review, and both reversed a written plan.
+The census could not be *reinterpreted* — making `port_writes` mean "landed" silently zeroed
+`port_train_defers`, the number D3 exists to explain, and three pins in
+`test_cpred_v2_bank_ports.py` (:192, :450, :494) failed rather than letting it through; demand and
+landing are now separate columns, which is also why R10's published rows remain byte-comparable.
+And R1's bypass hit-count could not live where the merge lives: that is a `CalleeIfcCL` writing
+`_next_*`, which R_FV05 will not waive, so the hits ride per-path `_pending_*` vectors paid by
+`up_process` — three vectors because R14a gives one pending variable one writer.
+
+The finding that qualifies 2A.8i's own reasoning: a bank needs **two idle port-cycles per
+arrival**, so `num_banks = 2 × window_slots` buys idle *banks* and only an **advancing** window base
+buys idle cycles for a *particular* bank. Measured at the shipped 32-bank shape — a stationary
+covering window fills the queue at `depth + 1` arrivals, exactly like a one-bank array, while
+advancing bases drain to `peak 1 / residual 0`. The overflow refusal therefore names the rate law
+rather than advising a deeper buffer, which would only postpone the same assert.
+
+Numbers, commands and pin list are in `docs/status.md` (2026-10-05 entry) and ADR-0050 §6; the
+headline is that **1,174 refused port-cycles resolved to 70 retained occurrences, a queue one deep,
+with every update landed and nothing stranded** — the contention R10 measured was never a backlog.
+`bypass_hits = 20` is the reason the gate (next item, #66) is a re-baseline rather than a
+confirmation: merged values reached predictions, and those feed R5's conjunction and D4's filter.

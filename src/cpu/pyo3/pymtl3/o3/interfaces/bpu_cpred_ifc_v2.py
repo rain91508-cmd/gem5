@@ -143,6 +143,21 @@ def bank_field(
     raise ValueError(f"unknown bank field {field!r}: expected 'fold' or 'grey'")
 
 
+def counter_step(value: int, taken: bool) -> int:
+    """The 2-bit saturating-counter step — ONE definition, both engines, both paths.
+
+    ADR-0050 D3 clause 2 makes composition of buffered trains a LEFT FOLD of this
+    function over the queue in enqueue order, which means the fold and the write
+    must be the same function or the value a read merged and the value that landed
+    can disagree. Putting it in the contract rather than in each engine is also what
+    stops the second engine from growing its own saturation silently — the same
+    reason `sat_in_dir` and `slot_fold_for` live here.
+    """
+    if taken:
+        return min(value + 1, 3)
+    return max(value - 1, 0)
+
+
 @dataclass
 class CPredBatchLookupReq:
     """Spec §1.6.2 `batch_lookup_req`: `{keys[16], count}` — pure read.
