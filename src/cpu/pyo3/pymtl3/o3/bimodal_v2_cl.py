@@ -118,15 +118,52 @@ class BimodalV2CL(Component):
         s._next_counters = [0] * cfg_num_entries
         s._next_ghr = [0] * cfg_num_threads
         # ADR-0050 D4 IN SHADOW — censuses only, no suppression (2A.8d).
-        s._state_sat_skip_correct = 0
-        s._next_sat_skip_correct = 0
-        s._state_sat_skip_wrong = 0
-        s._next_sat_skip_wrong = 0
         # Committed GHR image, per thread.  Bimodal does not feed the GHR
         # into its index; this image is the H0 a `chkpt_alloc` snapshots and a
         # `chkpt_ghr_at` reads back (§1.6.2).  Seeded in BOTH images on reset
         # (§3.7).
         s._state_ghr = [0] * cfg_num_threads
+
+        # --- ADR-0050 D2: the per-bank PORT census --------------------------
+        # Same four facts as `GshareV2CL`, same shape, so the two engines report
+        # identical traffic for identical access patterns — an engine-dependent
+        # port number would make the §7.1 law two laws, which is the mistake D4's
+        # shared `sat_in_dir` exists to prevent.
+        #
+        # Bimodal has ONE bank and it is NOT a knob: §1.6.2's normative index rule
+        # has no bank field for either engine today, and the banked variant exists
+        # only in gshare's L2 geometry (ADR-0049 §10/S21b). Whether cPred-L1 banks
+        # at all is ADR-0050 D2's open residual, so the census is written against
+        # `num_banks` and the answer is an index-rule change, not a rewrite here.
+        s._cfg_num_banks = 1
+        s._cfg_bank_mask = 0
+        s._pending_batch_reads = [0] * s._cfg_num_banks
+        s._pending_cell_reads = [0] * s._cfg_num_banks
+        # A train is an RMW: `_do_train` reads the cell to compute the next value,
+        # so the write occupies the READ port too. Counted separately because
+        # §7.1's read-first law binds the predict path against it, not against
+        # itself. GshareV2CL's census block carries the full rationale; this engine
+        # carries the same numbers at `num_banks = 1` so §7.1's port budget means
+        # one thing in either engine (§1.6.2 lets cPred-L1 be either).
+        s._pending_rmw_reads = [0] * s._cfg_num_banks
+        # R14a: one writer per pending variable — the window fetch cannot share
+        # `_pending_batch_reads` with the accept-path batch read.
+        s._pending_window_reads = [0] * s._cfg_num_banks
+        s._pending_bank_writes = [0] * s._cfg_num_banks
+        s._state_bank_reads = [0] * s._cfg_num_banks
+        s._state_bank_writes = [0] * s._cfg_num_banks
+        s._next_bank_reads = [0] * s._cfg_num_banks
+        s._next_bank_writes = [0] * s._cfg_num_banks
+        s._state_port_read_accesses = 0
+        s._state_port_read_collisions = 0
+        s._state_port_write_collisions = 0
+        s._state_port_rw_conflicts = 0
+        s._next_port_read_accesses = 0
+        s._next_port_read_collisions = 0
+        s._next_port_write_collisions = 0
+        s._next_port_rw_conflicts = 0
+        s._state_port_rmw_reads = 0
+        s._next_port_rmw_reads = 0
 
         # ------------------------------------------------------------------
         # CalleeIfcCL method bodies (Layer 1 — combinational)
@@ -249,12 +286,34 @@ class BimodalV2CL(Component):
             # decode and no second access. Same rule as gshare, one definition
             # (`sat_in_dir`), because two engines implementing one spec row must
             # not be able to disagree about what "saturated" means.
+            #
+            # ONE LOOP, deliberately. This called `_compute_batch_mask` and then
+            # `_compute_sat_mask`, which walked the same keys reading the same
+            # cells a second time — i.e. the second access the comment above
+            # forbids, in the engine whose comment said it was avoided. With D6
+            # live the two questions are answered from the value already in hand,
+            # and ADR-0050 D2 counts the read, so a doubled loop would have
+            # reported `2k` cells demanded for a `k`-member window.
+            mask = 0
+            sat = 0
+            for i in range(s._cfg_bl_max):
+                if i < req.count:
+                    idx = s._counter_index(req.keys[i])
+                    s._pending_batch_reads[
+                        s._bank_of_index(idx)
+                    ] = s._pending_batch_reads[s._bank_of_index(idx)] + 1
+                    counter = s._state_counters[idx]
+                    taken = counter >= 2
+                    if taken:
+                        mask |= 1 << i
+                    if sat_in_dir(counter, taken):
+                        sat |= 1 << i
             return CPredBatchLookupResp(  # cl_check: allow=R32
-                taken_mask=s._compute_batch_mask(req.keys, req.count),
-                sat_mask=s._compute_sat_mask(req.keys, req.count),
+                taken_mask=mask, sat_mask=sat
             )
 
         # Request-typed ports (the six §1.6.2 request ports).
+        # cl_check: allow=R20  (per-bank accumulator, as for `counter_at`.)
         s.batch_lookup_req = CalleeIfcCL(
             method=_batch_lookup, rdy=lambda: True, Type=CPredBatchLookupReq
         )
@@ -296,10 +355,53 @@ class BimodalV2CL(Component):
         # `ghr` is accepted and IGNORED: bimodal's index is the PC key alone.
         # The argument is kept so the query keeps gshare's signature (§1.6.2
         # "same names and signatures") and a debug caller is portable.
-        s.counter_at = CalleeIfcCL(
-            method=lambda key, ghr: s._state_counters[s._counter_index(key)],
-            rdy=lambda: True,
-            Type=None,
+        # cl_check: allow=R20  (per-bank accumulator, not a bounded queue — the
+        # slot cannot overflow, so no guard could say anything but True.)
+        def _counter_at_method(key, ghr):
+            idx = s._counter_index(key)
+            bank = s._bank_of_index(idx)
+            s._pending_cell_reads[bank] = s._pending_cell_reads[bank] + 1
+            return s._state_counters[idx]
+
+        # The waiver belongs to the PORT, not the body: R20 asks whether the
+        # `rdy()` guard covers the pending state the method writes, and here the
+        # answer is that the state is an unbounded-by-construction per-bank
+        # accumulator, so no guard could say anything except True.
+        s.counter_at = CalleeIfcCL(  # cl_check: allow=R20
+            method=_counter_at_method, rdy=lambda: True, Type=None
+        )
+
+        def _window_at_method(keys, count, ghr):
+            """ADR-0050 R10: the window read, same port as `GshareV2CL.window_at`.
+
+            `ghr` is accepted and ignored — bimodal's index is PC-only (§1.6.2),
+            and the caller is the L2 vetting stage, which passes the window's
+            `tag_image` without knowing which engine it was given. §1.8 makes
+            either engine a legal cPred-L2, so the surfaces must be interchangeable
+            even where one of them has no use for an argument.
+
+            One bank (R10 leaves bimodal unbanked — `cfg_num_banks` is a gshare
+            index rule), so the whole window is charged to bank 0: that IS the
+            port statement, 16 cells against one bank's read ports.
+            """
+            # R_FV02: a `range()` bound must be a constant or a cfg value, never
+            # `len(...)`; the window's slot count is §1.6.2's fixed 16.
+            values = [0] * s._cfg_bl_max
+            for i in range(s._cfg_bl_max):
+                if i >= count:
+                    break
+                idx = s._counter_index(keys[i])
+                bank = s._bank_of_index(idx)
+                s._pending_window_reads[bank] = (
+                    s._pending_window_reads[bank] + 1
+                )
+                values[i] = s._state_counters[idx]
+            return values
+
+        # The waiver is the same as `counter_at`'s: a per-bank accumulator with no
+        # capacity to overflow, so no `rdy()` could say anything except True.
+        s.window_at = CalleeIfcCL(  # cl_check: allow=R20
+            method=_window_at_method, rdy=lambda: True, Type=None
         )
         s.checkpoint_empty_req = CalleeIfcCL(
             method=lambda tid: s.chkpt_is_empty(tid), rdy=lambda: True, Type=None
@@ -330,8 +432,14 @@ class BimodalV2CL(Component):
                 s._next_counters[i] = s._state_counters[i]
             for tid in range(s._cfg_num_threads):
                 s._next_ghr[tid] = s._state_ghr[tid]
-            s._next_sat_skip_correct = s._state_sat_skip_correct
-            s._next_sat_skip_wrong = s._state_sat_skip_wrong
+            for b in range(s._cfg_num_banks):
+                s._next_bank_reads[b] = s._state_bank_reads[b]
+                s._next_bank_writes[b] = s._state_bank_writes[b]
+            s._next_port_read_accesses = s._state_port_read_accesses
+            s._next_port_read_collisions = s._state_port_read_collisions
+            s._next_port_write_collisions = s._state_port_write_collisions
+            s._next_port_rw_conflicts = s._state_port_rw_conflicts
+            s._next_port_rmw_reads = s._state_port_rmw_reads
 
             # set_ghr (corrective §3.4-3).  The port carries no tid (§1.6.2),
             # so the write is implicit-tid — see `_cfg_tid_implicit`.
@@ -349,6 +457,51 @@ class BimodalV2CL(Component):
             # squash_to: dispatched into the StorageManager (already buffered
             # in Layer 1); nothing to do on the counter table or the register.
             s._pending_squash_to_count = 0
+
+            # ADR-0050 D2: fold THIS cycle's port arrivals into the census, then
+            # clear the pending vectors (this block is their last consumer).
+            # `reads == accesses + collisions` holds by construction, and a pin
+            # reconciles against it, so a bank that quietly stopped being counted
+            # cannot pass.
+            for b in range(s._cfg_num_banks):
+                # `pdrd` = the predict path's demand; `rmw` = the train's own read
+                # of the cell it updates. The read port serves the sum, but
+                # read-first only BINDS the two against each other, so
+                # `port_rw_conflicts` is keyed on `pdrd` — otherwise every train
+                # would report a conflict with itself and the column would stop
+                # meaning "the predict would have had to wait".
+                pdrd = (
+                    s._pending_batch_reads[b]
+                    + s._pending_cell_reads[b]
+                    + s._pending_window_reads[b]
+                )
+                rmw = s._pending_rmw_reads[b]
+                rd = pdrd + rmw
+                wr = s._pending_bank_writes[b]
+                if rd > 0:
+                    s._next_port_read_accesses = (
+                        s._next_port_read_accesses + 1
+                    )
+                if rd > 1:
+                    s._next_port_read_collisions = (
+                        s._next_port_read_collisions + rd - 1
+                    )
+                if wr > 1:
+                    s._next_port_write_collisions = (
+                        s._next_port_write_collisions + wr - 1
+                    )
+                if pdrd > 0 and wr > 0:
+                    s._next_port_rw_conflicts = (
+                        s._next_port_rw_conflicts + 1
+                    )
+                s._next_bank_reads[b] = s._next_bank_reads[b] + rd
+                s._next_bank_writes[b] = s._next_bank_writes[b] + wr
+                s._next_port_rmw_reads = s._next_port_rmw_reads + rmw
+                s._pending_batch_reads[b] = 0
+                s._pending_cell_reads[b] = 0
+                s._pending_rmw_reads[b] = 0
+                s._pending_window_reads[b] = 0
+                s._pending_bank_writes[b] = 0
 
         s.up_process = up_process
 
@@ -373,10 +526,6 @@ class BimodalV2CL(Component):
                 s._next_counters = [0] * cfg_num_entries
                 s._state_ghr = [0] * cfg_num_threads
                 s._next_ghr = [0] * cfg_num_threads
-                s._state_sat_skip_correct = 0
-                s._next_sat_skip_correct = 0
-                s._state_sat_skip_wrong = 0
-                s._next_sat_skip_wrong = 0
                 # §3.7 pending-op hygiene: a request buffered in the reset
                 # cycle must be DROPPED, not drained.  `@update_once` runs
                 # after the flip and re-applies the pending ops, so leaving
@@ -388,6 +537,28 @@ class BimodalV2CL(Component):
                 s._pending_squash_to_count = 0
                 s._pending_set_ghr = [None] * cfg_max_pending_updates
                 s._pending_set_ghr_count = 0
+                # R17: the reset arm restates `construct` exactly, census
+                # included — a port census that survives a reset reports a run
+                # that never happened.
+                s._pending_batch_reads = [0] * s._cfg_num_banks
+                s._pending_cell_reads = [0] * s._cfg_num_banks
+                s._pending_rmw_reads = [0] * s._cfg_num_banks
+                s._pending_window_reads = [0] * s._cfg_num_banks
+                s._pending_bank_writes = [0] * s._cfg_num_banks
+                s._state_bank_reads = [0] * s._cfg_num_banks
+                s._state_bank_writes = [0] * s._cfg_num_banks
+                s._next_bank_reads = [0] * s._cfg_num_banks
+                s._next_bank_writes = [0] * s._cfg_num_banks
+                s._state_port_read_accesses = 0
+                s._state_port_read_collisions = 0
+                s._state_port_write_collisions = 0
+                s._state_port_rw_conflicts = 0
+                s._state_port_rmw_reads = 0
+                s._next_port_read_accesses = 0
+                s._next_port_read_collisions = 0
+                s._next_port_write_collisions = 0
+                s._next_port_rw_conflicts = 0
+                s._next_port_rmw_reads = 0
                 # The checkpoint StorageManager seeds its OWN state and
                 # shadows in its `@update_ff` reset arm, so no explicit
                 # reset call exists here (v1's `_do_reset_chkpt` is a
@@ -397,8 +568,14 @@ class BimodalV2CL(Component):
                     s._state_counters[i] = s._next_counters[i]
                 for tid in range(s._cfg_num_threads):
                     s._state_ghr[tid] = s._next_ghr[tid]
-                s._state_sat_skip_correct = s._next_sat_skip_correct
-                s._state_sat_skip_wrong = s._next_sat_skip_wrong
+                for b in range(s._cfg_num_banks):
+                    s._state_bank_reads[b] = s._next_bank_reads[b]
+                    s._state_bank_writes[b] = s._next_bank_writes[b]
+                s._state_port_read_accesses = s._next_port_read_accesses
+                s._state_port_read_collisions = s._next_port_read_collisions
+                s._state_port_write_collisions = s._next_port_write_collisions
+                s._state_port_rw_conflicts = s._next_port_rw_conflicts
+                s._state_port_rmw_reads = s._next_port_rmw_reads
                 # Layer 5 MUST NOT clear the pending counts: @update_ff runs
                 # BEFORE @update_once in the CL schedule, so clearing here
                 # would destroy the requests the callee methods just buffered.
@@ -443,21 +620,23 @@ class BimodalV2CL(Component):
     def _do_train(s, req):
         """Apply one training occurrence to the counter shadow.
 
-        Routing is the MODE, not a payload flag (§3.3 / D4): in `squash` mode
-        only the resolve-time corrective arm (`squashed=1`) writes; in
-        `commit` mode only the commit arm (`squashed=0`) writes.  Exactly one
-        arm is live per mode, so each occurrence gets exactly one update and
-        no `trained[]` flag is needed.
+        One writer, unconditionally: ADR-0048 leaves the RESOLVE as the only
+        training event in the model, so there is no mode to route between and no
+        `squashed` flag to read -- the deleted flag decided WHETHER a write
+        happened at the site that had already committed to it, which is the class
+        of silent discard P2.8 removed.
+
+        ADR-0050 D6 asks the same question one level up and answers it in the
+        caller, not here: the no-op train is withheld BEFORE this port is called,
+        because the only thing that can prove a 2-bit cell is already saturated is
+        the read of it, and that read is the access the suppression exists to
+        avoid.  So `req` carries no filter field and this function has one job.
         """
         idx = s._counter_index(req.key)
+        bank = s._bank_of_index(idx)
+        s._pending_rmw_reads[bank] = s._pending_rmw_reads[bank] + 1
+        s._pending_bank_writes[bank] = s._pending_bank_writes[bank] + 1
         counter = s._next_counters[idx]
-        # ADR-0050 D4 shadow: the cell is read and written anyway; the census only
-        # says whether the predict-time bit would have been right to skip it.
-        if req.filter_skip:
-            if sat_in_dir(counter, req.taken):
-                s._next_sat_skip_correct = s._next_sat_skip_correct + 1
-            else:
-                s._next_sat_skip_wrong = s._next_sat_skip_wrong + 1
         if req.taken:
             s._next_counters[idx] = min(counter + 1, 3)
         else:
@@ -486,28 +665,32 @@ class BimodalV2CL(Component):
             group ^= s._cfg_slot_fold
         return group % s._cfg_num_entries
 
-    def _compute_batch_mask(s, keys, count):
-        """Read the counter table for the first `count` keys (pure read)."""
-        mask = 0
-        for i in range(s._cfg_bl_max):
-            if i < count:
-                idx = s._counter_index(keys[i])
-                if s._state_counters[idx] >= 2:
-                    mask |= 1 << i
-        return mask
+    def _bank_of_index(s, idx):
+        """ADR-0050 D2: which bank owns this index — the PORT's question.
 
-    def _compute_sat_mask(s, keys, count):
-        """ADR-0050 D4: strict saturation in each member's OWN predicted direction.
-
-        Mirrors `_compute_batch_mask` key for key and reads the same cells, which
-        is the point: the filter has to be free, and a second access would make
-        the thing it saves more expensive than the write it omits.
+        Bimodal's index has no bank field (§1.6.2's rule, unchanged for this
+        engine), so this is the constant 0 and the whole table is ONE bank. It
+        exists as a named projection so the census code is identical to gshare's:
+        the day the index gains a bank field, only this function changes.
         """
-        mask = 0
-        for i in range(s._cfg_bl_max):
-            if i < count:
-                idx = s._counter_index(keys[i])
-                counter = s._state_counters[idx]
-                if sat_in_dir(counter, counter >= 2):
-                    mask |= 1 << i
-        return mask
+        return idx & s._cfg_bank_mask
+
+    def get_perf(s):
+        """ADR-0050 D2: the array's own port census (see `GshareV2CL.get_perf`)."""
+        reads = 0
+        writes = 0
+        for b in range(s._cfg_num_banks):
+            reads = reads + s._state_bank_reads[b]
+            writes = writes + s._state_bank_writes[b]
+        return {
+            "num_banks": s._cfg_num_banks,
+            "bank_reads": list(s._state_bank_reads),
+            "bank_writes": list(s._state_bank_writes),
+            "port_reads": reads,
+            "port_writes": writes,
+            "port_rmw_reads": s._state_port_rmw_reads,
+            "port_read_accesses": s._state_port_read_accesses,
+            "port_read_collisions": s._state_port_read_collisions,
+            "port_write_collisions": s._state_port_write_collisions,
+            "port_rw_conflicts": s._state_port_rw_conflicts,
+        }

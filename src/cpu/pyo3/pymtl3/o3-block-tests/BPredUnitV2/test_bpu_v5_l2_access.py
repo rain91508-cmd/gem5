@@ -29,6 +29,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 
+from conftest import btb_bank  # noqa: E402
 from o3.interfaces.bpu_btb_ifc_v2 import BTBUpdateReqV2, BTBWindowReq  # noqa: E402
 from o3.interfaces.types import BranchType  # noqa: E402
 from pymtl3 import DefaultPassGroup  # noqa: E402
@@ -100,8 +101,12 @@ def seed(array, pc, target, **over):
         is_uncond=over.get("is_uncond", False),
         inst_size=over.get("inst_size", 1),
     )
-    assert array.update_req.rdy(), "the install buffer of the seeded array"
-    array.update_req(req)
+    # ADR-0050 D1 / #52: the install port belongs to the bank that owns `pc`,
+    # so a seed that reaches the ARRAY would be calling a port the array does not
+    # have.  At the default one bank this is the same port it always was.
+    bank = array.banks[array.bank_of(pc)]
+    assert bank.update_req.rdy(), "the install buffer of the seeded array's bank"
+    bank.update_req(req)
 
 
 def l2_probe_spy(dut):
@@ -113,18 +118,23 @@ def l2_probe_spy(dut):
     PC".  §1.8's "same window key" is a statement about the request, so this
     wraps the BPU's own caller leg and records what it was handed.
 
-    The BPU calls `s.l2_window_req_caller` (a `CallerIfcCL` connected to
-    `s.l2.window_req`), so replacing the attribute with a pass-through spy
-    intercepts exactly the call under test and changes nothing else.
+    The BPU calls `s.l2_window_req_caller[bank]` — one `CallerIfcCL` per L2
+    bank, each wired to that bank's `window_req` (#52) — so every leg gets its own
+    pass-through spy and the capture sees the probe wherever the window routes.
+    The spy returns the real port's response, so nothing else changes.
     """
     seen = []
-    real = dut.l2_window_req_caller
 
-    def spy(req):
-        seen.append(req)
-        return real(req)
+    def make_spy(real):
+        def spy(req):
+            seen.append(req)
+            return real(req)
 
-    dut.l2_window_req_caller = spy
+        return spy
+
+    dut.l2_window_req_caller = [
+        make_spy(real) for real in dut.l2_window_req_caller
+    ]
     return seen
 
 
@@ -211,8 +221,12 @@ class TestL2ProbeAtAccept:
         b = build()
         seed(b.l2, WBASE, 0x9000)
         settle(b)
-        way = b.l2._find_way_state(b.l2._state_ways, b.l2._win_index(WBASE),
-                                   b.l2._win_tag(WBASE))
+        l2_bank = b.l2.banks[b.l2.bank_of(WBASE)]
+        way = l2_bank._find_way_state(
+            l2_bank._state_ways,
+            l2_bank._win_index(WBASE),
+            l2_bank._win_tag(WBASE),
+        )
         assert way >= 0
         predict(b, WBASE, [mk_rec(0, target=0x9000)])
         # §1.2: the hit BUFFERS one MRU promotion in the read's own cycle.  This
@@ -220,17 +234,16 @@ class TestL2ProbeAtAccept:
         # `_state_lru` diff would not prove it, because the install that seeded
         # the window already promoted that way to MRU and re-promoting MRU is a
         # no-op.
-        # 2A.8b / ADR-0050 D1's fourth finding: the slot belongs to the BANK, not
-        # to the array.  Read as an array-wide scalar it serialized every read
-        # behind one buffered promotion no matter how many banks existed, which
-        # is the no-op this index removes.  At the default one bank the pin names
-        # bank 0 by the same mask the model uses, not by a literal 0.
-        bank = b.l2._win_index(WBASE) & b.l2._cfg_bank_mask
-        assert b.l2._pending_mru[bank] is True, (
+        # 2A.8b / ADR-0050 D1's fourth finding, and #52's reason for existing: the
+        # slot belongs to the BANK — not to the array as a shared scalar, and not
+        # as an array-wide LIST that a shared port had to index.  `l2_bank` above is
+        # the child that owns this window, so its slot is one plain latch and no
+        # index can name the wrong bank.
+        assert l2_bank._pending_mru is True, (
             "the L2 read of a hit window buffered no MRU promotion: the probe is "
             "not reaching the array's read port"
         )
-        assert b.l2._pending_mru_way[bank] == way
+        assert l2_bank._pending_mru_way == way
 
 
 class TestAllocateAlwaysInL2:
@@ -275,8 +288,8 @@ class TestAllocateAlwaysInL2:
         pc = WBASE + 0x10
         resolve_only(b, fin.bb_idx, pc, target=0x9100, taken=True)
         settle(b)
-        lru1 = list(b.btb._state_lru)
-        lru2 = list(b.l2._state_lru)
+        lru1 = list(btb_bank(b.btb, WBASE)._state_lru)
+        lru2 = list(btb_bank(b.l2, WBASE)._state_lru)
         rec1 = b.btb.committed_window(WBASE).records[0].target
         rec2 = b.l2.committed_window(WBASE).records[0].target
         assert rec1 == rec2 == 0x9100
@@ -285,8 +298,13 @@ class TestAllocateAlwaysInL2:
         # code.
         resolve_only(b, fin.bb_idx, pc, target=0x9100, taken=True)
         settle(b)
-        assert list(b.btb._state_lru) == lru1, "L1's no-op perturbed replacement"
-        assert list(b.l2._state_lru) == lru2, (
+        # The LRU rows are the OWNING bank's (#52): an array-wide row list no
+        # longer exists, and the rows of a bank this window does not live in could
+        # not have been touched by it anyway.
+        assert (
+            list(btb_bank(b.btb, WBASE)._state_lru) == lru1
+        ), "L1's no-op perturbed replacement"
+        assert list(btb_bank(b.l2, WBASE)._state_lru) == lru2, (
             "L2 treated the identical re-install differently from L1 — the "
             "admission rule is no longer shared"
         )
@@ -379,7 +397,7 @@ class TestFillAtFinalize:
             "R3 sizes the fill buffer by whole windows precisely so that this "
             "cannot happen"
         )
-        assert b.btb._state_fill_port_defer_cycles == 0, (
+        assert b.btb.total_fill_port_defer_cycles() == 0, (
             "one fill in a depth-1 window buffer cannot meet port pressure; a "
             "non-zero count here means the fill deferred something else"
         )

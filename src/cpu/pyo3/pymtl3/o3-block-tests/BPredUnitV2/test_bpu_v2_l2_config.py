@@ -65,7 +65,10 @@ def one_predict(dut):
 
 
 def read_l2(dut, pc):
-    return dut.l2.window_req(BTBWindowReq(start_pc=pc, tid=0))
+    """L2's window read, through the port of the bank that owns `pc` (#52)."""
+    return dut.l2.banks[dut.l2.bank_of(pc)].window_req(
+        BTBWindowReq(start_pc=pc, tid=0)
+    )
 
 
 class TestL2ConfigurationSurface:
@@ -308,11 +311,14 @@ class TestL2IsInertUntilLatencyOpens:
         depends on; the hit-promotes half is pinned in `test_bpu_v5_l2_access.py`.
         """
         b = build(cfg_l2_enable=True)
-        before = list(b.l2._state_lru)
+        # #52: an array's replacement state IS its banks' rows, so "exactly as
+        # reset" is now checked over every bank — the same claim, stated where the
+        # rows actually live.
+        before = [list(bank._state_lru) for bank in b.l2.banks]
         one_predict(b)
         assert b._state_l2_reads == 1, (
             "the probe fired — this is no longer a pin of an absent L2 read"
         )
         assert (
-            list(b.l2._state_lru) == before
+            [list(bank._state_lru) for bank in b.l2.banks] == before
         ), "a MISS probe promoted a way: the L2 read is not the pure read §1.2 says"

@@ -46,6 +46,12 @@ from test_bpred_unit_v2_cl import (  # noqa: E402
 WBASE = 0x1000
 STRONG_TAKEN = 3
 WEAK_NT = 0
+#: The two values whose MSB matches a direction but are NOT saturated in it, i.e.
+#: the two cells D4's bit must call "not skippable".  `WEAK_NT` above is 0, which
+#: is in fact the SATURATED not-taken value; the name predates ADR-0050 D4 and is
+#: left alone because its other users only want a bottom-of-range cell.
+WEAK_TAKEN = 2
+WEAK_NOT_TAKEN = 1
 
 
 @pytest.fixture(params=["gshare", "bimodal"])
@@ -135,37 +141,65 @@ def census(dut):
 
 
 class TestCounterStrengthensOnCorrectResolutions:
+    """A CORRECT resolution trains, and trains all the way to saturation.
+
+    THE gate for ADR-0048: before that change every resolution here produced no
+    event at all, so the counter stayed wherever its last mispredict left it.
+
+    The seed moved BEFORE `one_member_bb`, and ADR-0050 D6 is why that matters.
+    Seeding after the BB's predict writes a cell whose value the row has never
+    seen: the row's saturation bit describes the pre-seed cell, so the resolve
+    filters on a verdict about a counter somebody else moved — and no legal model
+    event can do that, because training happens only at a resolve, so the only
+    write that can land between a predict and its own resolve is an older
+    branch's, and that one is a mispredict train by construction. Under shadow
+    mode the stale bit changed nothing, so the ordering went unnoticed; with the
+    suppression live it suppresses the very writes this class exists to prove, and
+    both tests here read `[0, 0, 0, 0]` from a cell that never moved.
+    """
+
     def test_a_stably_taken_conditional_saturates_its_counter(self, bpu):
-        """THE gate for this change. Every resolution here is CORRECT, so the
-        pre-ADR-0048 model produced no event for any of them and the counter
-        stayed wherever its last mispredict left it."""
-        bb = one_member_bb(bpu, WBASE, 0x9000).bb_idx
+        """A weakly-TAKEN cell reaches saturation on correct taken resolutions."""
         key = last2byte_key(WBASE, 1)
+        # Fresh BPU: the live GHR is 0, and the H0 image the row will carry is the
+        # register as the predict finds it, so 0 is the index the predict reads.
+        seed(bpu, key, 0, WEAK_TAKEN)
+        bb = one_member_bb(bpu, WBASE, 0x9000).bb_idx
         h0 = ckpt_ghr_of(bpu, bb)
-        seed(bpu, key, h0, WEAK_NT)
-        assert read(bpu, key, h0) == WEAK_NT
+        assert read(bpu, key, h0) == WEAK_TAKEN, (
+            "the row's own predict did not read the seeded cell — the test's "
+            "index derivation and the model's have diverged"
+        )
 
         seen = []
         for _ in range(4):
             resolve_only(bpu, bb, WBASE, 0x9000, taken=True)
             seen.append(read(bpu, key, h0))
-        assert seen == [1, 2, 3, 3], (
-            f"counter did not strengthen and saturate; observed {seen}"
+        # 2->3 once, then the clamp: the row's bit was sampled from an
+        # UNSATURATED cell, so D6 withholds nothing and all four legs are written.
+        assert seen == [3, 3, 3, 3], (
+            f"counter did not strengthen to saturation; observed {seen}"
+        )
+        assert bpu.get_perf()["cpred_l1_train_writes"] == 4, (
+            "four correct resolutions on an unsaturated cell issued fewer than "
+            "four writes — the filter engaged on a bit that said do not skip"
         )
 
     def test_a_stably_not_taken_member_pulls_its_counter_down(self, bpu):
         """The mirror case, equally new: a resident member resolving not-taken
         as predicted weakens its counter instead of being silent."""
-        bb = one_member_bb(bpu, WBASE, 0x9000).bb_idx
         key = last2byte_key(WBASE, 1)
+        seed(bpu, key, 0, WEAK_NOT_TAKEN)
+        bb = one_member_bb(bpu, WBASE, 0x9000).bb_idx
         h0 = ckpt_ghr_of(bpu, bb)
-        seed(bpu, key, h0, STRONG_TAKEN)
+        assert read(bpu, key, h0) == WEAK_NOT_TAKEN
 
         resolve_only(bpu, bb, WBASE, 0x0, taken=False)
-        assert read(bpu, key, h0) == 2, "a correct NT did not weaken"
+        assert read(bpu, key, h0) == WEAK_NT, "a correct NT did not weaken"
         for _ in range(3):
             resolve_only(bpu, bb, WBASE, 0x0, taken=False)
         assert read(bpu, key, h0) == WEAK_NT
+        assert bpu.get_perf()["cpred_l1_train_writes"] == 4
 
 
 class TestTrainHasNoCheckpointSideEffect:

@@ -1,24 +1,27 @@
 # LSQv2_MergeBuffer — the vector gather stage (V7/V15/V16) — SubBlock_Spec
 
-> **Parent spec:** [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md) §1 (merge-buffer slot definition), §2 (`MergeBufferSize`, `MaxFlowNum`), §3.5(b) (`vldout` channel), §6.4 (vector walk #3–#4)
+> **Parent spec:** [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md) §0 (merge-buffer slot), §2 (`MergeBufferSize`, `MaxFlowNum`), §3.5(b) (`vldout` channel, Q40), §3.6 (`vec_exec_context`, `mb_free_count`), §6.4 (vector walk #2–#4)
 > **Wiring parent:** [LSQv2_LSQParentCL_SubBlock_Spec.md](LSQv2_LSQParentCL_SubBlock_Spec.md) §1.2 rows W5/W13
-> **Consumes:** VectorLSQ (`alloc_slot` + `old_vd_write`), LoadUnit s3 (`flow_data` / `flow_fault`), squash fan-out (W13)
-> **Produces:** `create_vec_load` (E4b, ONE per uop), VLQ `mark_range_committed` (W5)
+> **Consumes:** VectorLSQ (`alloc_slot` + `vec_exec_context`), Vector-LDU s3 (cflow return beats / faults), squash fan-out (W13)
+> **Produces:** `create_vec_load` (E4b, ONE per load uop — fired when THAT uop's bitmap fills, Q40), VLQ uop-granular completion mark (W5)
 > **Behavioral reference:** XS `VlMergeBuffer` + the Mgu merge stage (XS spec §5.4 vector slice) — the per-element bitmap is the load-bearing structure (plan-set §1: "the main reason the merge buffer is a real structure rather than a counter")
 > **v1 reference:** none — v1 has zero vector memory (this spec is entirely new)
 > **Implementation:** `pymtl3/o3/lsq_v2/merge_buffer_cl.py`
-> **Decisions carried:** V7 (single per-uop merge buffer), V15 (mask/`vta`/`vstart` all in), V16 (full first-fault — partial success inside the buffer), E4b, ADR 0033 §10 (completion-signal shape)
+> **Decisions carried:** V7 (single per-uop merge buffer), V15 (mask/`vta`/`vstart` all in), V16 (full first-fault — partial success inside the buffer), E4b, ADR 0033 §10 (completion-signal shape), **ADR 0043** (§6a MergeBuffer unchanged-in-shape + exec-context, §11 `vec_exec_context` ratified + `mb_free_count` in admission, Q40 per-uop `create_vec_load`) — the authority for every vector/cflow mechanism here
 
-The MergeBuffer is the gather stage of the vector load path: **one slot per in-flight vector load uop** (V7), holding up to `MaxFlowNum` flow records plus a **per-element valid bitmap**. Flows arrive from the LoadUnit in any order and land by `(mb_index, elem_idx_inside_vd)`; when every participating element has arrived (or a fault truncates the uop, V16), the slot performs the Mgu-equivalent assembly — mask (`vma`), tail (`vta`), `vstart`, EEW→SEW extension — against the delivered old destination value, and fires exactly **ONE** whole-register `create_vec_load` (E4b) plus the VLQ `mark_range_committed` edge (W5). One sentence: **many flows in, one register out — and the bitmap, not a counter, defines "done".**
+The MergeBuffer is the gather stage of the vector load path: **one slot per in-flight vector load uop** (V7), holding a **per-element byte bitmap** (shape unchanged — ADR 0043 §6a) plus the exec-context state (`mask[VLEN]` + `has_mask`, B-4/Q39). **Cflow return beats arrive in any order and write their bytes via the reverse bank map** (line + bankaddr → element byte); re-issued cflows re-write idempotently; the per-element byte bitmap is unchanged. When every participating element has arrived (or a fault truncates the uop, V16), the slot performs the Mgu-equivalent assembly — mask (`vma`), tail (`vta`), `vstart`, EEW→SEW extension — against the delivered old destination value, and fires exactly **ONE `create_vec_load` per uop** (E4b) — **for uop k when uop k's bitmap fills, not the whole instruction's** (Q40) — plus the VLQ uop-granular completion mark (W5). One sentence: **many cflows in, one register out per uop — and the bitmap, not a counter, defines "done".**
 
 ## 0. Inherited Frozen Decisions (no re-litigation)
 
-- **V7:** a **single shared** per-uop merge structure (no `VlMergeBufferSize`/`VsMergeBufferSize` split — stores never use it). `MergeBufferSize` = one slot per in-flight vector load uop (Block §2: 16 XS-sized / 8 minimal).
+- **V7:** a **single shared** per-uop merge structure (no `VlMergeBufferSize`/`VsMergeBufferSize` split — stores never use it). `MergeBufferSize` = one slot per in-flight vector load uop (Block §2: 16 XS-sized / 8 minimal; bound ≥ 8 = uopNum_max, Block §2.6).
 - **V15:** element mask (`vma`), tail policy (`vta`), and `vstart` are all **in** scope and are assembly-time concerns (§3.2).
 - **V16:** full first-fault (unit-stride fault-only-first) — **partial success**: elements before the faulting one commit, `vl` truncates, element-0 faults trap (§4). Vector exceptions must NOT reuse the scalar whole-instruction-fault path (plan-set §1 risk 1c).
-- **E4b:** exactly one `create_vec_load(seqnum, tid, dest_vec_reg, data, squashed=False, fault_info=None)` per uop, with `fu_real_complete` + the vector-scoreboard ready-bit in the same cycle (ADR 0033 §10 shape); the PhysRegFile value write stays with WriteBack at N+1. **V16 addendum:** the completion carries a `vl_new` sideband (`None` unless a first-fault truncation fired — §4; Block §3.5(b) signature addendum, recorded at #22).
-- **V15-identity:** the slot is allocated at dispatch (`mb_index` born before any `vec_flow` carries it — VectorLSQ §1.2) and released **only** by whole-uop completion or squash — a replaying flow always finds its slot (LRQ §3.1).
-- **I5/I6:** ≤ 1 call per interface per cycle; det=1. Slot holds `MaxFlowNum` flow records (Block §2).
+- **E4b + Q40 (per-uop `create_vec_load`):** exactly one `create_vec_load(seqnum, tid, dest_vec_reg, data, squashed=False, fault_info=None, vl_new=None)` per uop — **fired when THAT uop's bitmap fills** (Q40; required by R1-load: the head commits uop k's register while younger siblings still gather), with `fu_real_complete` + the **per-uop-destination** vector-scoreboard ready-bit in the same cycle (ADR 0033 §10 shape); the PhysRegFile value write stays with WriteBack at N+1. A consumer of `vd+k` issues as soon as uop k's write lands. vstart-resume: uops fully below `vstart` re-issue `create_vec_load` with no-access semantics (§3.5). **V16 addendum:** the completion carries a `vl_new` sideband (`None` unless a first-fault truncation fired — §4; Block §3.5(b) signature, recorded at #22).
+- **B-4/Q39 (exec-context, ratified — ADR 0043 §11):** the slot gains `mask[VLEN]` + `has_mask`; the mask and `old_vd` reach the MergeBuffer via the **`vec_exec_context(tid, mb_index, vma_mask[VLEN], old_vd[VLEN])`** call fired with `execute_vec_load` (VectorLSQ §1.2) — generalizing the former `old_vd_write`; **never the dispatch payload** (Q-2: a dispatch-time register value is unreadable). Completion counts elements in `[vstart, min(vl, vl_eff)) ∩ mask`.
+- **B-5 (`dest_vec_reg` on the slot):** `dest_vec_reg` rides the `alloc_slot` payload; **`reg_offset` is retired by construction** — one uop writes exactly one VLEN register.
+- **V15-identity:** the slot is allocated at dispatch (`mb_index` born before any cflow carries it — VectorLSQ §1.2; `mb_free_count` is part of the load admission conjunction, Q38 — a load uop reserves its VLQ entry AND its MB slot at dispatch) and released **only** by whole-uop completion or squash — a replaying cflow always finds its slot (LRQ §3.1).
+- **ADR 0043 §6a (shape unchanged):** per-uop slot, per-element byte bitmap; cflow return beats write their bytes via the reverse bank map; re-issued cflows re-write idempotently; the exec-context call rides the uop-level execute call.
+- **I5/I6:** ≤ 1 call per interface per cycle; det=1.
 
 ## 1. Interfaces
 
@@ -28,118 +31,134 @@ All CalleeIfcCL inputs buffer into `pending_*` (Layer 1) and apply in this block
 
 | Port | Kind | Timing | Why |
 |------|------|--------|-----|
-| `alloc_slot` | CalleeIfcCL, combinational return | dispatch (VectorLSQ `accept_vec_uop` pass) | `mb_index` must join the uop record the same cycle (V15 identity); part of the all-or-nothing reservation (I1) |
-| `flow_data` / `flow_fault` | CalleeIfcCL | LoadUnit s3 of a completing/faulting vector flow | one per flow completion; out-of-order by construction (§3.1) |
-| `create_vec_load` | CallerIfcCL | the completion pass | E4b — one per uop, never two |
-| `mark_range_committed` | CallerIfcCL (W5) | same completion pass | VLQ whole-range atomic mark (VLQ §3.2) |
+| `alloc_slot` | CalleeIfcCL, combinational return | dispatch (VectorLSQ `accept_vec_uop` pass) | `mb_index` must join the uop record the same cycle (V15 identity); part of the all-or-nothing load admission (I1 + `mb_free_count`, Q38) |
+| `vec_exec_context` | CalleeIfcCL | with `execute_vec_load` (W2) | the mask + `old_vd` are issue-time register reads (Q-2); the exec-context precondition must be satisfiable before any cflow completes |
+| cflow return beat / fault | CalleeIfcCL | Vector-LDU s3 of a completing/faulting cflow | one per cflow completion; out-of-order by construction (§3.1) |
+| `create_vec_load` | CallerIfcCL | the completion pass | E4b — one per uop, never two; per-uop timing (Q40) |
+| VLQ uop completion mark | CallerIfcCL (W5) | same completion pass | the uop-granular completion edge (VLQ §3; one per-uop entry) |
 
 ### 1.1 CalleeIfcCL
 
 | Port | Caller | Payload | Bound | Semantics |
 |------|--------|---------|-------|-----------|
-| `alloc_slot` | VectorLSQ (VectorLSQ §1.2) | `(tid, rob_idx, numLsElem, sew, eew, vma, vta, vl, vstart, vecMode, fof, sext, range_echo(start))` | ≤ `VLoadPorts` | Reserve a slot; return `(ok, mb_index)` **combinationally**. On `¬ok` (no free slot) the whole dispatch reservation NACKs — the MB slot is part of the I1 all-or-nothing reservation. |
-| `old_vd_write` | VectorLSQ (VectorLSQ §1.2; value rides `execute_vec_load`, W2) | `(tid, mb_index, old_vd[VLENB bytes])` | 1 call | The old destination register value (read as a uop source operand at issue) — the undisturbed-byte source for the §3.2 assembly. Must arrive before completion; a masked/tail-undisturbed completion with no `old_vd` yet **waits** (§3.2 #4). |
-| `flow_data` | LoadUnit s3 (LoadUnit §3.7) | `(mb_index, rob_idx, elem_idx_inside_vd, mask, data)` | ≤ LoadPorts vector flows | One flow's bytes landed (§3.1). `rob_idx` filters stale arrivals (§3.1 #3). |
-| `flow_fault` | LoadUnit s3 (LoadUnit §3.7) | `(mb_index, rob_idx, elem_idx_inside_vd, fault_info)` | ≤ LoadPorts vector flows | One flow faulted (§4, V16). |
-| `squash` | Squash fan-out (W13) | `(tid, flushed_rob_idx_set)` | 1 call | Free slots of flushed uops (§3.3). |
+| `alloc_slot` | VectorLSQ (VectorLSQ §1.2) | `(tid, rob_idx, dest_vec_reg, nsLsElem, sew, eew, vma, vta, vl, vstart, vecMode, fof, sext, entry_id)` | ≤ `VLoadPorts` | Reserve a slot; return `(ok, mb_index)` **combinationally**. On `¬ok` (no free slot) the whole dispatch reservation NACKs — the MB slot is part of the I1 all-or-nothing admission (Q38: a load uop reserves its VLQ entry AND its MB slot at dispatch). `dest_vec_reg` latches on the slot (B-5). |
+| `vec_exec_context` | VectorLSQ (VectorLSQ §1.2; fired with `execute_vec_load`, W2) | `(tid, mb_index, vma_mask[VLEN], old_vd[VLEN])` | 1 call | The exec-context write (B-4/Q39): latches `mask`/`has_mask` + `old_vd` on the slot. Must arrive before completion; an assembly case needing the context with `has_exec_context` still False **waits** (§3.2 #4). Generalizes the former `old_vd_write` (mask rides the same call — a dispatch-time mask is unreadable, Q-2). |
+| cflow return beat | Vector-LDU s3 (LoadUnit §3.7-class) | `(mb_index, rob_idx, elem_idx_inside_vd, mask, data)` — the beat's bytes pre-scattered by the **reverse bank map** (line + bankaddr → element byte) | ≤ LoadPorts vector cflows | One cflow's bytes landed (§3.1). `rob_idx` filters stale arrivals (§3.1 #3). **Idempotent re-write:** a re-issued cflow's beat re-writes the same bytes — a duplicate write to an already-valid element is legal and value-identical (re-issue re-reads nothing — Block §3.5(a)), asserted value-equal in tests. |
+| cflow return fault | Vector-LDU s3 | `(mb_index, rob_idx, elem_idx_inside_vd, fault_info)` | ≤ LoadPorts vector cflows | One cflow faulted (§4, V16). |
+| `squash` | Squash fan-out (W13) | `(tid, flushed_rob_idx_set)` | 1 call | Free slots of flushed uops (§3.3) — whole-slot (uop-granular). |
 
 ### 1.2 CallerIfcCL outputs
 
 | Signal | Consumer | Payload | When |
 |--------|----------|---------|------|
-| `create_vec_load` | `lsq_execute_resp` (E4b) | `(seqnum, tid, dest_vec_reg, data, fault_info=None, vl_new=None)` + `fu_real_complete` + vector scoreboard set | The completion pass (§3.2/§4). `vl_new` is the V16 truncation echo (`None` on normal completion; Block §3.5(b) addendum — #22 editorial). |
-| VLQ `mark_range_committed` | VLQ (W5) | `(tid, start, num, rob_idx)` | Same completion pass — the single whole-range completion edge (VLQ §3.2; LoadUnit flows never mark individually). |
-| `mb_free_count` | dispatch router (W1 admission) | free slot count | Combinational read for the I1 admission check. |
+| `create_vec_load` | `lsq_execute_resp` (E4b) | `(seqnum, tid, dest_vec_reg, data, fault_info=None, vl_new=None)` + `fu_real_complete` + the **per-uop-destination** vector-scoreboard set (Q40) | The completion pass (§3.2/§4), **when THAT uop's bitmap fills** (Q40 — not the whole instruction's). `vl_new` is the V16 truncation echo (`None` on normal completion; Block §3.5(b) — #22 editorial). `dest_vec_reg` from the slot (B-5; `reg_offset` retired by construction). |
+| VLQ uop completion mark | VLQ (W5) | `(tid, rob_idx)` — the uop-granular mark | Same completion pass — the single completion edge for the uop's ONE VLQ entry (VLQ §3; per-uop allocation, ADR 0043 §6a). |
+| `mb_free_count` | parent status publication table (Block §3.6) → dispatch admission (W1) | free slot count | Combinational read; part of the load admission conjunction (Q38). |
 
 ## 2. Slot State
 
 | Field | Reset | Written when | Function |
 |-------|-------|--------------|----------|
 | `valid`, `tid`, `rob_idx` | invalid | `alloc_slot` / completion / `squash` | Slot identity; `rob_idx` is the stale-arrival filter key. |
-| `numLsElem, sew, eew, vma, vta, vl, vstart, vecMode, fof, sext` | — | `alloc_slot` (only) | Uop shape + assembly policy. |
-| `range_start` | — | `alloc_slot` (only) | VLQ range echo for `mark_range_committed(start, numLsElem, rob_idx)`. |
-| `old_vd[VLENB]` | — | `old_vd_write` (only) | Undisturbed-byte source. |
-| `has_old_vd` | False | `old_vd_write` | Assembly precondition (§3.2 #4). |
-| `data_bytes[VLENB]` | — | `flow_data` | The gather array (byte-addressed by `elem_idx_inside_vd`). |
-| `elem_valid[MaxFlowNum]` | 0 | `flow_data` | **Per-element valid bitmap** — the completion definition (V16). |
-| `fault_info`, `fault_elem`, `has_fault` | none/0/False | `flow_fault` (min-element wins, §4 #2) | First-fault record. |
+| `dest_vec_reg` | — | `alloc_slot` (only) | The uop's destination register (B-5) — rides the completion (`create_vec_load`); one uop writes exactly one VLEN register (`reg_offset` retired by construction). |
+| `nsLsElem, sew, eew, vma, vta, vl, vstart, vecMode, fof, sext, entry_id` | — | `alloc_slot` (only) | Uop shape + assembly policy; `entry_id` = the VLQ entry (the uop-granular mark target, W5). |
+| `old_vd[VLEN]` | — | `vec_exec_context` (only) | Undisturbed-byte source. |
+| `mask[VLEN]` + `has_mask` | 0 / False | `vec_exec_context` (only) | The exec-context mask (B-4/Q39) — the participation test's mask source (never the dispatch payload, Q-2). |
+| `has_exec_context` | False | `vec_exec_context` | Assembly precondition (§3.2 #4) — **generalizes `has_old_vd`**: the mask and `old_vd` arrive as one context. |
+| `data_bytes[VLENB]` | — | cflow return beat | The gather array (byte-addressed by `elem_idx_inside_vd`; the beat's bytes arrive reverse-bank-mapped). |
+| `elem_valid[MaxFlowNum]` | 0 | cflow return beat | **Per-element valid bitmap** — the completion definition (V16); re-issued beats re-write idempotently (value-identical). |
+| `fault_info`, `fault_elem`, `has_fault` | none/0/False | cflow return fault (min-element wins, §4 #2) | First-fault record. |
 | `done` | False | completion pass | Exactly-once guard for `create_vec_load`. |
 
-**Participation (normative):** element `e` **participates** iff `vstart ≤ e < vl` AND its `vec_active` (mask) — the latter is known per flow from the uop mask (carried on the uop record via VectorLSQ; masked-off elements are born not-pending: they occupy VLQ entries but never arrive here — VectorLSQ §4 #1). Elements `< vstart` and `≥ vl` never arrive either; they are assembly-policy cases, not pending elements.
+**Participation (normative):** element `e` **participates** iff `vstart ≤ e < min(vl, vl_eff)` AND `mask[e]` — the mask is the exec-context mask (B-4/Q39; masked-off elements are **born not-pending and allocate nothing** — no cflow, no LRQ entry — VectorLSQ §4 #1; their bytes come from the assembly rule below, never from memory). Elements `< vstart` and `≥ vl` never arrive either; they are assembly-policy cases, not pending elements. (This generalizes the former per-flow `vec_active` knowledge — under cflow formation the mask is applied at the Vector-LDU, and the slot holds its own copy via the exec-context.)
 
 ## 3. Functionalities
 
-### 3.1 Flow arrival (`flow_data`)
+### 3.1 Cflow return beat arrival
 
-1. **Stale filter:** drop the arrival unless `slots[mb_index].valid ∧ rob_idx == slots[mb_index].rob_idx` (the slot completed/freed underneath an in-flight flow — §4 #5 / §3.3; LoadUnit's kill discipline already prevents post-squash arrivals, so this window is the non-fof fault discard only).
-2. Write `data_bytes` at `elem_idx_inside_vd` over the arrival's own byte range (flow size = `EEW/8` bytes for element modes; a whole-chunk slice flow writes its 8 B range — the former spliced-fragment special case is retired, Q-10 §8.4) and set `elem_valid[e]` (`e = elem_idx_inside_vd / (EEW/8)`; a slice flow sets the bits of the elements its range covers).
-3. Duplicate arrival to an already-valid element is a hard error (LRQ's no-double-enqueue makes it impossible — defensive assert).
+1. **Stale filter:** drop the arrival unless `slots[mb_index].valid ∧ rob_idx == slots[mb_index].rob_idx` (the slot completed/freed underneath an in-flight cflow — §4 #5 / §3.3; the Vector-LDU kill discipline already prevents post-squash arrivals, so this window is the non-fof fault discard only).
+2. Write `data_bytes` at `elem_idx_inside_vd` over the beat's own byte range (the beat's bytes are reverse-bank-mapped: line + bankaddr → element byte; flow size = `EEW/8` bytes for element modes; a whole-chunk slice beat writes its 8 B range — the former spliced-fragment special case is retired, Q-10 §8.4) and set `elem_valid[e]` (`e = elem_idx_inside_vd / (EEW/8)`; a slice beat sets the bits of the elements its range covers).
+3. **Idempotent re-write (normative):** a re-issued cflow's beat re-writes its bytes — legal, value-identical (a replayed cflow re-translates and re-queries from its LRQ entry's stored resolved address; nothing is re-read, so the bytes cannot differ), and never un-sets bits. Assert value-equality on the re-write path. The per-element byte bitmap is unchanged (ADR 0043 §6a).
 4. Re-evaluate completion (§3.2) after every arrival.
 
-### 3.2 Completion → ONE `vldout` (Mgu-equivalent assembly)
+### 3.2 Completion → ONE per-uop `vldout` (Mgu-equivalent assembly)
 
-1. **Completion condition** (re-evaluated per arrival): `has_fault ?` per §4 : every participating element valid.
+1. **Completion condition** (re-evaluated per arrival): `has_fault ?` per §4 : every participating element valid (`[vstart, min(vl, vl_eff)) ∩ mask` — B-4/Q39).
 2. **Assembly** (one pass, VLEN bits out): per element `e`:
    - `e < vstart` → **preserved** (`old_vd` bytes — `vstart` is never agnostic, RVV rule);
    - participating → gathered bytes, extended `EEW → SEW` per `sext` (zero/sign; moot when `EEW == SEW`);
-   - masked-off (`vec_active = 0`, within `[vstart, vl)`) → `vma ? all-ones : old_vd`;
+   - masked-off (`mask[e] = 0`, within `[vstart, vl)`) → `vma ? all-ones : old_vd`;
    - tail (`e ≥ vl_eff`) → `vta ? all-ones : old_vd` (`vl_eff` per §4 on truncation, else `vl`).
-3. **Fire, one pass:** `create_vec_load(..., data, fault_info=None, vl_new)` + `fu_real_complete` + scoreboard set (E4b/ADR 0033) **and** VLQ `mark_range_committed(start, numLsElem, rob_idx)` (W5) — same pass, one edge each; set `done`; free the slot (available for `alloc_slot` from the next cycle).
-4. **old_vd precondition:** if any assembly case reads `old_vd` and `has_old_vd` is still False, completion **waits** (the value rides `execute_vec_load`, which precedes any flow's completion by pipeline construction — the wait is a defensive backstop, asserted short in tests).
-5. **Completion arbitration:** multiple slots completing same-cycle → oldest `rob_idx` first, `≤ VLoadPorts` `create_vec_load` per cycle; losers re-fire next cycle (they are done — no loss, no re-assembly).
+3. **Fire, one pass:** `create_vec_load(..., dest_vec_reg, data, fault_info=None, vl_new)` + `fu_real_complete` + the per-uop-destination vector-scoreboard set (E4b/ADR 0033; Q40) **and** the VLQ uop completion mark `(tid, rob_idx)` (W5) — same pass, one edge each; set `done`; free the slot (available for `alloc_slot` from the next cycle).
+4. **Exec-context precondition (generalizes the old_vd precondition):** if any assembly case reads `old_vd` or the participation test needs `mask`, and `has_exec_context` is still False, completion **waits** (the context rides `execute_vec_load`, which precedes any cflow's completion by pipeline construction — the wait is a defensive backstop, asserted short in tests). Since every completion's participation test reads `mask`, `has_exec_context` is in effect required by all completions.
+5. **Per-uop timing (Q40, normative):** the ONE `create_vec_load` for uop k fires when **uop k's bitmap** fills — NOT when the whole instruction completes (required by R1-load: the head commits uop k's register while younger siblings still gather; a consumer of `vd+k` issues as soon as uop k's write lands — the vector scoreboard ready-bit is **per-uop-destination**). Sibling uops' slots are independent; whole-instruction writeback is the exact stall R1-load removes.
+6. **Completion arbitration:** multiple slots completing same-cycle → oldest `rob_idx` first, `≤ VLoadPorts` `create_vec_load` per cycle; losers re-fire next cycle (they are done — no loss, no re-assembly).
 
 ### 3.3 Squash (W13)
 
-Free every slot whose `rob_idx` is flushed (one pass). No `create_vec_load`, no `mark_range_committed` for a squashed uop — its VLQ range dies by `cancel_after` (W13 order 1) and its flows die in the pipeline (LoadUnit §3.4 row 1). A same-cycle flow arrival for a being-squashed slot is dropped by the §3.1 #1 filter.
+Free every slot whose `rob_idx` is flushed (one pass, whole-slot — uop-granular). No `create_vec_load`, no VLQ mark for a squashed uop — its VLQ entry dies by the uop-granular cancel (W13 order 1) and its cflows die in the pipeline (the redirect kill filter; LRQ freed with cause=killed). A same-cycle cflow arrival for a being-squashed slot is dropped by the §3.1 #1 filter. **The `rob_idx` filter for late arrivals is unchanged** — it is what makes the whole-slot free safe against beats still in flight.
 
 ### 3.4 First-fault (`flow_fault`, V16)
 
-1. Latch the fault: `e = elem_idx_inside_vd / (EEW/8)`; keep the **minimum** faulting element (`fault_elem = min(fault_elem, e)` with its `FaultInfo`) — flows may fault out of order; truncation is at the smallest faulting element regardless of arrival order.
+1. Latch the fault: `e = elem_idx_inside_vd / (EEW/8)`; keep the **minimum** faulting element (`fault_elem = min(fault_elem, e)` with its `FaultInfo`) — cflows may fault out of order; truncation is at the smallest faulting element regardless of arrival order. **Min-element logic unchanged** (V16).
 2. **`fof` uop, `fault_elem == e0`** (the first participating element, `e0 = vstart` after participation): **trap** — complete with `create_vec_load(fault_info, vl_new=None)`; no data write; gathered bytes discarded.
 3. **`fof` uop, `fault_elem > e0`:** **partial success** — `vl_eff := fault_elem`; the completion condition becomes "every participating element `< fault_elem` valid" (elements `≥ fault_elem` become don't-care; their late arrivals are dropped by #5); assembly runs per §3.2 with `vl := vl_eff`; fire with `vl_new = fault_elem` (the `vl` truncation echo).
 4. **Non-`fof` uop:** any fault → whole-uop fault completion (trap, as #2) as soon as the minimum fault arrives — earlier gathered bytes discarded; later arrivals dropped by #5.
-5. **Post-fault-completion arrivals:** the slot frees at the fault completion; late flow arrivals for the freed/reallocated slot fail the §3.1 #1 `rob_idx` filter (that is what the filter exists for).
-6. A faulting flow does **not** set its `elem_valid` bit and does **not** write `data_bytes` (the PA is moot — LoadUnit §3.4 row 2 discipline).
+5. **Post-fault-completion arrivals:** the slot frees at the fault completion; late cflow arrivals for the freed/reallocated slot fail the §3.1 #1 `rob_idx` filter (that is what the filter exists for).
+6. A faulting cflow does **not** set its `elem_valid` bit and does **not** write `data_bytes` (the PA is moot — Vector-LDU discipline).
+7. **The load's R2/R3 mirror (cross-ref — ADR 0043 §6a/§8):** the load's own fault (or vleff's `vl` truncation) plays the R2/R3 role with vstart-resume semantics (Spike VI_LD leaves `vd[0..i-1]` dirty at traps — the same ISA blessing as stores); a parked/failing uop holds its VLQ entry open. The trap-time `vstart` computation is the parent/commit rules' (Block §6.4a step 5 shape), not this block's.
+
+### 3.5 vstart-resume re-issue (Q40)
+
+On trap-resume re-execution, uops fully below `vstart` **re-issue `create_vec_load` with no-access semantics** (R3's no-access no-ops; Block §3.5(b)). The vector scoreboard ready-bit is per-uop-destination, so each such uop's re-write must land to re-arm its consumers. **[GAP g-V6 — FLAGGED, not resolved:** whether a below-`vstart` uop's re-issue **re-writes** its destination register (a real value write, preserving nothing — the register was already written by the pre-trap execution) or **skips the value write** while still firing the scoreboard/completion edges is NOT ruled by ADR 0043 (its Q40 line says only "re-issue with no-access semantics"; CONTEXT's per-uop-create_vec_load record says "the spec pins re-write vs skip" — this is that pin, and it is open). Do not implement either silently; take it to the architect.]
 
 ## 4. Timing
 
 | Event | Latency |
 |-------|---------|
 | `alloc_slot` → `(ok, mb_index)` | combinational return; state at next edge |
-| `flow_data` → bitmap visible | same pass applied; completion re-evaluated same pass |
-| completion → `create_vec_load` + `mark_range_committed` | one pass (both edges together); register value write at WriteBack N+1 (E4b) |
+| `vec_exec_context` → context visible | same pass applied; edge-committed |
+| cflow return beat → bitmap visible | same pass applied; completion re-evaluated same pass |
+| completion → `create_vec_load` + VLQ mark | one pass (both edges together); register value write at WriteBack N+1 (E4b) |
 | `squash` → slot freed | one pass; slot re-allocatable next cycle |
 | slot freed → re-allocatable | next cycle (no same-cycle free→alloc of one slot — admission reads FF state) |
 
 ## 5. Simplifications and Explicitly Out of Scope
 
 - **`vl_new` sideband:** the `vl` CSR write for a first-fault truncation rides the uop completion machinery; the `create_vec_load` bundle carries it as `vl_new` (Block §3.5(b) addendum — recorded for #22's editorial pass).
-- **`sext` source:** the extension rule arrives on the `VecLSQUop` (`sext: bool`; Block §3.5(a) addendum alongside `fof`). Narrowing loads do not exist in RVV; `EEW > SEW` on the load path is a hard assertion at `alloc_slot`.
-- **Whole-chunk granularity (retired special case, Q-10 §8.4):** a whole-chunk uop's `VLENB/8` slice flows each write their own 8 B range and set the element bits they cover — per-element precision is now natural at slice granularity (the former "per-element precision NOT modeled" limitation is lifted); `fof` whole-chunk uops truncate at the first faulting **slice's** first element.
-- **Register-side MGU micro-architecture is out of scope** (card 14): `old_vd` arrives as a value (source operand, W2); the byte-merge happens **here** (§3.2 — the Mgu-equivalent); PhysRegFile write mechanics stay with WriteBack.
+- **`sext` source:** the extension rule arrives on the `VecLSQUop` (`sext: bool`; Block §3.5(a) alongside `fof`). Narrowing loads do not exist in RVV; `EEW > SEW` on the load path is a hard assertion at `alloc_slot`.
+- **Whole-chunk granularity (retired special case, Q-10 §8.4):** a whole-chunk uop's `VLENB/8` slice cflows each write their own 8 B range and set the element bits they cover — per-element precision is natural at slice granularity; `fof` whole-chunk uops truncate at the first faulting **slice's** first element.
+- **Register-side MGU micro-architecture is out of scope** (card 14): `old_vd` + `mask` arrive as the exec-context value (issue-time reads, W2); the byte-merge happens **here** (§3.2 — the Mgu-equivalent); PhysRegFile write mechanics stay with WriteBack.
 - **No `VlMergeBufferSize`/`VsMergeBufferSize` split** (V7): one shared structure; stores never allocate here.
-- Out of scope: multi-`vl` simultaneous completions (> `VLoadPorts` per cycle are queued, §3.2 #5), compress/expand (`vcompress`) register-motion uops (no memory flows — never allocate here), segment-field assembly beyond the VectorLSQ §3.4 keying, performance counters beyond `mb_full` stalls.
+- Out of scope: multi-`vl` simultaneous completions (> `VLoadPorts` per cycle are queued, §3.2 #6), compress/expand (`vcompress`) register-motion uops (no memory cflows — never allocate here), segment-field assembly beyond the VectorLSQ §3.4 keying, performance counters beyond `mb_full` stalls, **cflow formation / the forward bank map** (Vector-LDU's — its spec; the reverse map is consumed, not computed, here).
 
 ## 6. Test Obligations (TDD) — `pymtl3/o3-block-tests/LSQv2_MergeBuffer/`
 
 | File | Obligation |
 |------|-----------|
-| `test_ooo_arrival.py` | Out-of-order flow arrival → exactly ONE `create_vec_load`; completion condition is the bitmap, not a counter; duplicate arrival hard-raises |
-| `test_mask.py` | Masked-off elements: occupy VLQ entries (VectorLSQ side), never arrive, assemble per `vma` (ones vs `old_vd`) |
+| `test_ooo_arrival.py` | Out-of-order cflow return beats → exactly ONE `create_vec_load`; completion condition is the bitmap, not a counter; idempotent re-write of a re-issued beat (value-equal assert) |
+| `test_mask.py` | Masked-off elements: born not-pending (allocate nothing — no cflow ever arrives), assemble per `vma` (ones vs `old_vd`); the mask comes from `vec_exec_context` (B-4) — a mask arriving only at issue unblocks completion (the B-4 deadlock regression) |
 | `test_tail.py` | Tail elements per `vta` (ones vs `old_vd`); `vl < VLMAX` cases across modes |
 | `test_vstart.py` | Elements `< vstart` always preserved (never agnostic); `vstart > 0` with mask+tail combined |
 | `test_first_fault.py` | `fof`: element-`e0` fault → trap, no write, `vl_new=None`; fault at `k > e0` → partial success, `vl_new = k`, trap NOT taken; non-`fof` fault → whole-uop trap; two faults out of order → minimum element wins |
-| `test_stale_arrival.py` | Flows in flight when a non-`fof` fault completes: late arrivals dropped by the `rob_idx` filter; slot reallocated to a new uop — stale bytes never land |
-| `test_old_vd_merge.py` | Undisturbed cases read `old_vd`; completion waits for `old_vd_write`; agnostic cases ignore it |
+| `test_stale_arrival.py` | Cflows in flight when a non-`fof` fault completes: late arrivals dropped by the `rob_idx` filter; slot reallocated to a new uop — stale bytes never land |
+| `test_exec_context_merge.py` | (was `test_old_vd_merge`) Undisturbed cases read `old_vd`; the participation test reads the exec-context mask; completion waits for `vec_exec_context` (`has_exec_context`); agnostic cases ignore it |
+| `test_per_uop_writeback.py` | (new, Q40) uop k's `create_vec_load` fires when uop k's bitmap fills while younger siblings still gather; the scoreboard ready-bit is per-uop-destination (consumer of `vd+k` issues on uop k's write, not the instruction's); uop k's VLQ mark fires with it |
+| `test_reverse_bank_map.py` | (new) a beat's bytes land at the reverse-bank-mapped element offsets (line + bankaddr → element byte) across VLEN tiers (VLEN=128 bankaddr=2b … 512 bankaddr=0b) |
 | `test_extension.py` | Widening (`EEW < SEW`): zero/sign extension per `sext`; `EEW == SEW` passthrough; `EEW > SEW` hard-raises at alloc |
-| `test_whole_chunk.py` | Whole-chunk uop: `VLENB/8` slice flows each set their own element bits (out-of-order slice arrival converges); fault truncates at the first faulting slice's first element (§5 pin) |
-| `test_squash.py` | Mid-gather squash frees the slot with no outputs; same-cycle arrival for a being-squashed slot dropped |
-| `test_alloc_backpressure.py` | Full buffer → `alloc_slot` NACK → dispatch all-or-nothing holds (I1); freed slot re-allocatable next cycle, not same cycle |
+| `test_whole_chunk.py` | Whole-chunk uop: `VLENB/8` slice cflows each set their own element bits (out-of-order slice arrival converges); fault truncates at the first faulting slice's first element (§5 pin) |
+| `test_squash.py` | Mid-gather squash frees the slot whole (no outputs); same-cflow-cycle arrival for a being-squashed slot dropped |
+| `test_alloc_backpressure.py` | Full buffer → `alloc_slot` NACK → dispatch all-or-nothing holds (I1 + `mb_free_count` in the admission conjunction, Q38); freed slot re-allocatable next cycle, not same cycle |
 
 ## 7. v1 Delta (what this retires)
 
-Entirely new — v1 has no vector memory path. Nothing is retired. The scalar `create_load` path (LoadUnit §3.4 row 6) is untouched; `create_vec_load` is additive on the frozen `lsq_execute_resp` bundle (E4b, an approved Block §3.5(b) extension).
+Entirely new vs v1 — v1 has no vector memory path. Nothing is retired against v1. The scalar `create_load` path (LoadUnit) is untouched; `create_vec_load` is additive on the frozen `lsq_execute_resp` bundle (E4b, an approved Block §3.5(b) extension).
 
-## 8. Open Items
+**Superseded v2-draft mechanisms (struck at Gate 2 per ADR 0043; do not re-introduce):** `old_vd_write` (→ `vec_exec_context(tid, mb_index, vma_mask, old_vd)`, B-4/Q39); `has_old_vd` (→ `has_exec_context`); the whole-**range** VLQ completion mark `mark_range_committed(start, num, rob_idx)` (→ the uop-granular mark on the uop's ONE VLQ entry — per-uop allocation, ADR 0043 §6a); whole-instruction-gated writeback (→ per-uop Q40); `flow_data`/`flow_fault` per-flow arrival semantics (→ cflow return beats, reverse-bank-mapped, idempotent on re-issue); the `range_echo(start)` alloc payload field (→ `entry_id`); the duplicate-arrival hard error (→ legal idempotent re-write — a re-issued cflow re-writes value-identically; the defensive assert moves to value-equality).
 
-None.
+## 8. Open Items (flagged — ADR-silent; for the architect)
+
+1. **Q40 re-write-vs-skip pin [g-V6]:** below-`vstart` uops re-issue `create_vec_load` with no-access semantics — but whether the re-issue re-writes the destination register value or skips the value write (firing only the completion/scoreboard edges) is not ruled (§3.5). ADR 0043's Q40 line and the CONTEXT record both defer to "the spec pins it" — this flag IS that pin, unresolved.
+2. **Whole-chunk first-fault slice mapping [g-V7]:** V16 truncation at "the first faulting slice's first element" assumes the fault's `elem_idx_inside_vd` maps into the slice's element range — carried from the prior draft; ADR 0043 is silent on whole-chunk × first-fault interaction under cflows.
+3. **`create_vec_load` `seqnum` field [g-V8]:** the frozen E4b bundle carries `seqnum` (pass-through only, Block §3.1 seqnum ban); its producer here is unstated — the uop payload carries no seqnum (Block §3.5(a)). Presumed the dispatch-pass-through on `alloc_slot` (Block §3.1 discipline); flagged, not invented.
+4. **Multiple uops of one instruction, one `vl_new` [g-V9]:** on a first-fault truncation, `vl_new` is fired with the truncating uop's completion; whether sibling uops' completions (older, already-gathered) also fire `vl_new` or only the youngest/truncating one is not ruled (Spike writes `vl` once at the trap; the load-mirror R2 shape says one trap).

@@ -225,7 +225,15 @@ class TestT1AcceptAllocatesNothing:
         )
         assert dut._pending_finalize[0] == 0, (
             "and no finalize happened yet: with the transport armed the "
-            "finalize mark is the FINALIZE stage's, not the callee's"
+            "finalize census is the FINALIZE stage's, not the callee's — and "
+            "the stage pays `_next_finalize_count` directly rather than marking "
+            "a pending slot, since it runs in the `@update_once` phase"
+        )
+        assert dut._next_finalize_count == 0, (
+            "the accumulator itself, not just the mark: `accept()` was called "
+            "without a tick, so `up_process` never ran and nothing could have "
+            "been paid. This is the arm that would light up if finalize's "
+            "census moved back to the callee."
         )
 
     def test_the_record_carries_the_triple_the_accept_returned(self):

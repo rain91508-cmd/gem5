@@ -164,12 +164,15 @@ class BACV2(Component):
         cfg_initial_pc=0,
         cfg_ftq_entries=P.FTQEntries,
         cfg_cpred_type="gshare",
+        cfg_cpred_num_banks=P.CPredNumBanks,
+        cfg_cpred_port_class=P.CPredPortClass,
         cfg_l2_enable=False,
         cfg_predict_latency=2,
         cfg_cpred_l2_type=P.CPredL2Type,
         cfg_cpred_l2_num_counters=P.CPredL2NumCounters,
         cfg_cpred_l2_ghr_width=P.CPredL2GhrWidth,
         cfg_cpred_l2_num_banks=P.CPredL2NumBanks,
+        cfg_cpred_l2_port_class=P.CPredL2PortClass,
     ):
         s._cfg_num_threads = cfg_num_threads
         s._cfg_initial_pc = cfg_initial_pc
@@ -188,6 +191,11 @@ class BACV2(Component):
         s.bpu = BPredUnitV2CL(  # cl_check: allow=R30
             cfg_num_threads=cfg_num_threads,
             cfg_cpred_type=cfg_cpred_type,
+            # ADR-0050 D2: L1's bank count travels the same route as L2's, so the
+            # composed tree declares both in `params.py` and a sweep patches ONE
+            # level (see `tools/diag/transport_census.py`).
+            cfg_cpred_num_banks=cfg_cpred_num_banks,
+            cfg_cpred_port_class=cfg_cpred_port_class,
             cfg_l2_enable=cfg_l2_enable,
             cfg_predict_latency=cfg_predict_latency,
             # 2A.4' T6: the second DIRECTION stage's geometry is a cfg block of
@@ -200,6 +208,7 @@ class BACV2(Component):
             cfg_cpred_l2_num_counters=cfg_cpred_l2_num_counters,
             cfg_cpred_l2_ghr_width=cfg_cpred_l2_ghr_width,
             cfg_cpred_l2_num_banks=cfg_cpred_l2_num_banks,
+            cfg_cpred_l2_port_class=cfg_cpred_l2_port_class,
         )
         s.ftq = FTQCL(  # cl_check: allow=R30
             cfg_ftq_entries=cfg_ftq_entries,

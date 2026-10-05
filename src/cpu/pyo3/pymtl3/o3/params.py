@@ -171,12 +171,27 @@ class O3Params:
     # larger, BANKED geometry; its checkpoints are the L1 cPred's list, not a
     # second chain. `TAGE` is phase 2B and raises rather than falling back.
     CPredL2Type = "gshare"  # {gshare, bimodal}; "TAGE" -> phase 2B (raises)
+    # ADR-0050 D2: cPred-L1's bank count. Separate from L2's by R2 — the two
+    # levels are two tables with two index spaces, and a sweep that moves them
+    # ADR-0050 R10 — both counts are sized for a WINDOW-WIDE read, because the BTB
+    # and cPred are read in parallel and the slots holding branches are not known
+    # when the counter read is issued. The access is therefore the window's 16
+    # consecutive 2-byte slots, not its k branch members, and the bank count is
+    # chosen against that: with the fold field (slot parity in the field's TOP bit),
+    # a 16-slot window peaks at 2 banks' worth at 16 banks and at 1 at 32 banks.
+    #
+    # The port class travels with the count, and the two levels differ on purpose:
+    # L1 is register-implemented (256 cells per column), where an extra read port is
+    # a mux, so 16 banks x 2R1W serves the window AND the training RMW without
+    # refusal. L2 is SRAM-shaped and gets 32 x 1RW — one port per bank, prediction
+    # first, and the training RMW (2 port-cycles) uses the 16 banks the window left
+    # idle or defers into that bank's buffer (D3, R1's bypass law).
+    CPredNumBanks = 16
+    CPredPortClass = "2R1W"
     CPredL2NumCounters = 8192  # 2 x the cPred-L1 table (larger geometry)
     CPredL2GhrWidth = 20
-    # ADR-0049 10: the bank bit comes from the PC's 2-byte slot field and the
-    # fold/path history is applied strictly ABOVE it, so a co-located pair never
-    # contends a bank. 2 banks = the one slot bit S21b names as the bank field.
-    CPredL2NumBanks = 2
+    CPredL2NumBanks = 32
+    CPredL2PortClass = "1RW"
 
     # RAS configuration (Spec Section 8.2)
     RASDepth = 32

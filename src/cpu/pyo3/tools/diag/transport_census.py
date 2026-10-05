@@ -70,6 +70,11 @@ _BPU_FIELDS = (
     "cpred_l1_train_writes",
     "cpred_l2_train_writes",
     "cpred_train_pair_skew",
+    # ADR-0050 D6 (2A.8d): events whose write the filter withheld.  ONE count, not
+    # one per table: the row carries the conjunction of both tables being saturated
+    # in the direction the row takes, so a leg is never filtered alone and the pair
+    # word above keeps its port-only meaning (2026-10-03 ruling on R2).
+    "cpred_train_filtered",
     "cpred_l1_update_dropped",
     "cpred_l2_update_dropped",
     # T7a: §3.9's triple compare by reason.  The law is
@@ -148,7 +153,7 @@ def main():
         default=None,
         help="BTB-L1 bank count (ADR-0050 D1). A bank owns whole SETS, so this "
         "is the number that says how many merged window writes L1 can place per "
-        "cycle; `btb._state_port_defer_cycles` is what it buys back. Default is "
+        "cycle; `btb.total_port_defer_cycles()` is what it buys back. Default is "
         "1 -- the whole array in one bank -- so a run that does not pass this "
         "flag is measuring the bound, not the absence of one.",
     )
@@ -159,6 +164,23 @@ def main():
         help="BTB-L2 bank count. Independent of L1's by R2: the two arrays cut "
         "different things, and a sweep that moves them together cannot tell "
         "which array's port a cycle difference came from.",
+    )
+    ap.add_argument(
+        "--cpred-banks",
+        type=int,
+        default=None,
+        help="cPred-L1 bank count (ADR-0050 D2). The bank field is the PC's 2-byte "
+        "slot field, so this moves cells WITHIN banks and never a member between "
+        "them: what it changes is index entropy (`log2(N) - b` bits to the hash) "
+        "and how many of a k-member batch read one cycle can serve. Default 1.",
+    )
+    ap.add_argument(
+        "--cpred-l2-banks",
+        type=int,
+        default=None,
+        help="cPred-L2 bank count. Independent of L1's by R2, which is the whole "
+        "reason the sweep has to move them separately: a cycle difference with both "
+        "raised cannot be attributed to a level.",
     )
     args = ap.parse_args()
 
@@ -186,6 +208,36 @@ def main():
         print(
             f"[census] BTB banks: L1={args.btb_banks or 'default'} "
             f"L2={args.btb_l2_banks or 'default'}"
+        )
+
+    if args.cpred_banks is not None or args.cpred_l2_banks is not None:
+        # PATCH LEVEL MATTERS, and this is the trap: `_set_ctor_default` rebinds a
+        # DEFAULT, so it only reaches the model for a name nobody passes
+        # explicitly. BAC owns the BPU and DOES pass both cPred bank counts
+        # through from `params.py`, so patching `BPredUnitV2CL.construct` for them
+        # would be inert — the first sweep row would read as "banking changes
+        # nothing". The BTB bank counts are the opposite case: BAC does NOT pass
+        # them, so `--btb-banks` above correctly patches the BPU. A knob's route is
+        # a fact about the tree, not about the flag.
+        from o3.bac_v2_cl import BACV2 as BACV2CL
+
+        if args.cpred_banks is not None:
+            _set_ctor_default(
+                BACV2CL.construct, "cfg_cpred_num_banks", args.cpred_banks
+            )
+        if args.cpred_l2_banks is not None:
+            _set_ctor_default(
+                BACV2CL.construct,
+                "cfg_cpred_l2_num_banks",
+                args.cpred_l2_banks,
+            )
+        # A counter bank is NOT a set partition: it takes the low `log2(b)` index
+        # bits, which the hash would otherwise have used. So a sweep row that
+        # improves `port_read_collisions` and worsens accuracy is the expected
+        # shape of this knob, and the two numbers have to be read together.
+        print(
+            f"[census] cPred banks: L1={args.cpred_banks or 'default'} "
+            f"L2={args.cpred_l2_banks or 'default'}"
         )
 
     if args.l1_sets is not None or args.l1_ways is not None:
@@ -338,26 +390,82 @@ def main():
     # place for it to be wrong.  A deferred group is neither a drop nor a queue
     # refusal -- it is the port being busy -- and it is the only number that says
     # whether `num_banks` is buying throughput or costing cycles.
-    # ADR-0050 D4 in shadow: the two censuses live on the counter TABLES, because
-    # only a table can see the cell the bit was sampled from.  `sat_skip_correct`
-    # is the traffic D6 could remove; `sat_skip_wrong` is the aliasing case that
-    # says whether removing it would be safe at all.
+    # ADR-0050 D6, ENABLED (2A.8d): the filter's traffic is counted where the
+    # decision is made.  2A.8c's two censuses lived on the TABLES because grading
+    # the predict-time bit against the cell needed the cell -- the same RMW read
+    # that D6 exists to avoid.  With the suppression on, that read does not happen,
+    # so `sat_skip_correct` / `sat_skip_wrong` are gone from the tables and what
+    # remains is the ONE count of events whose write was never issued.  One and not
+    # two, because the row's bit is the conjunction over both provider tables
+    # (2026-10-03 ruling on R2): a leg is never filtered alone, so there is no
+    # filtered-skew quantity left to subtract before a write-port conflict can be
+    # called real traffic -- `cpred_train_pair_skew` above stayed port-only.
+    perf = bpu.get_perf()
+    print(
+        f"  cpred.train_filtered = {perf.get('cpred_train_filtered')}  "
+        f"(events; writes: l1={perf.get('cpred_l1_train_writes')} "
+        f"l2={perf.get('cpred_l2_train_writes')})"
+    )
+    # ADR-0050 D2: the counter table's OWN port census, read off the tables. Same
+    # reason as the BTB banks above — "1R1W per bank" is the array's law, and the
+    # requester's `cpred_l2_reads` counts requests issued, not banks addressed.
+    # `reads == accesses + collisions` is asserted here rather than eyeballed: a
+    # sweep row that does not reconcile is an instrument failure, not a result.
     for label, tab in (("cpred", bpu.cpred),
                        ("cpred_l2", getattr(bpu, "cpred_l2", None))):
         if tab is None:
             continue
-        print(
-            f"  {label}.sat_skip_correct = "
-            f"{tab._state_sat_skip_correct}  "
-            f"{label}.sat_skip_wrong = {tab._state_sat_skip_wrong}"
+        pp = tab.get_perf()
+        # The reconciliation identity is PORT-CLASS dependent (ADR-0050 R10), and
+        # getting this wrong is not a crash, it is two columns that silently mean
+        # different things at the two levels:
+        #   2R1W (L1) — the write port is its own facility, so a bank-cycle's ops
+        #     are exactly its reads:  reads == served + over.
+        #   1RW  (L2) — one port serves everything, so a train's WRITE is port
+        #     traffic too:        ops (= reads + writes) == served + over.
+        # Asserting the first form on the second class is the bug this run caught.
+        demand = (
+            pp["port_reads"]
+            if pp["port_class"] == "2R1W"
+            else pp["port_ops"]
         )
+        assert demand == (
+            pp["port_read_accesses"] + pp["port_read_collisions"]
+        ), f"{label}: port census does not reconcile: {pp}"
+        # The RMW term has to be printed, not folded silently into `reads`: it is
+        # the part of a bank's read demand that comes from MAINTENANCE, and the
+        # whole D2 argument is about how much a bank does before the predictor
+        # asks for anything. Without it a row that rose only because trains got
+        # counted reads like a program that suddenly became branch-dense.
+        assert pp["port_rmw_reads"] <= pp["port_reads"], (
+            f"{label}: {pp['port_rmw_reads']} RMW reads out of "
+            f"{pp['port_reads']} total — the term cannot exceed its own sum"
+        )
+        print(
+            f"  {label}: banks={pp['num_banks']} reads={pp['port_reads']} "
+            f"(predict={pp['port_reads'] - pp['port_rmw_reads']} "
+            f"rmw={pp['port_rmw_reads']}) "
+            f"accesses={pp['port_read_accesses']} "
+            f"collisions={pp['port_read_collisions']} "
+            f"writes={pp['port_writes']} "
+            f"wcoll={pp['port_write_collisions']} "
+            f"rw={pp['port_rw_conflicts']} "
+            f"train_defers={pp['port_train_defers']}"
+        )
+        print(f"    bank_reads = {pp['bank_reads']}")
     for label, arr in (("btb", bpu.btb), ("btb.l2", getattr(bpu, "l2", None))):
         if arr is None:
             continue
+        # #52: a defer is a fact about ONE bank's port, so the array reports the
+        # sum and the per-bank vector.  The vector is what a bank sweep (#49) has
+        # to read: a total can fall while one bank stays saturated, and a total
+        # alone cannot tell that apart from traffic simply not arriving.
         print(
             f"  {label}.cfg_num_banks = {arr._cfg_num_banks}  "
-            f"install_port_defer_cycles = {arr._state_port_defer_cycles}  "
-            f"fill_port_defer_cycles = {arr._state_fill_port_defer_cycles}"
+            f"install_port_defer_cycles = {arr.total_port_defer_cycles()}  "
+            f"fill_port_defer_cycles = {arr.total_fill_port_defer_cycles()}  "
+            f"per_bank_install_defers = "
+            f"{[bank._state_port_defer_cycles for bank in arr.banks]}"
         )
     missing = []
     for name in _BPU_FIELDS:

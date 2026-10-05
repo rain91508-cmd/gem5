@@ -39,6 +39,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from o3.interfaces.bpu_btb_ifc_v2 import BTBUpdateReqV2  # noqa: E402
 from o3.interfaces.bpu_cpred_ifc_v2 import (  # noqa: E402
     SLOT_FOLD_MASK,
+    bank_field,
     slot_fold_for,
 )
 from o3.interfaces.types import BranchType  # noqa: E402
@@ -116,8 +117,16 @@ def l1_index(key, ghr, num_counters=L1_COUNTERS):
 
 
 def l2_index(key, ghr, num_counters=L2_COUNTERS, num_banks=L2_BANKS):
-    """§10/S21b's BANKED rule, recomputed: the bank field is the PC's 2-byte
-    slot field ALONE, and the group/fold/history are applied strictly ABOVE it.
+    """§10/S21b's BANKED rule as RULED 2026-10-03 (ADR-0050 D2): the bank field is
+    the PC's 4-BYTE GROUP index ALONE, and the fold and history are applied
+    strictly ABOVE it.
+
+    It used to be `(key >> 1) & mask` — the 2-byte slot field. That bit is
+    `key[1]`, the fold's own predicate, so the bank paid a hash bit to repeat a
+    distinction the index already made; and for a 4-byte-aligned branch
+    `key = (pc+3) & ~1 ≡ 2 (mod 4)`, so the slot index is always ODD and half the
+    banks were unreachable on RVC-free code (`rv64ui-p-add` put all 25 vetting
+    reads in bank 1 of 2). Measured, not argued — see ADR-0050's D2 section.
 
     `slot_fold_for()` is IMPORTED from the contract, not re-derived — the same
     function both engines are required to use (§1.6.2: "the contract is the
@@ -129,24 +138,30 @@ def l2_index(key, ghr, num_counters=L2_COUNTERS, num_banks=L2_BANKS):
     if (key >> 1) & 1:
         group ^= slot_fold_for(num_counters)
     h = group ^ ghr
-    bank = (key >> 1) & bank_mask
+    bank = bank_field(key, num_banks, INST_SHIFT)
     above = h % (num_counters >> bank_bits)
     return (above << bank_bits) | bank
 
 
-def l2_index_fold_at_bank_bit(key, ghr, num_counters=L2_COUNTERS):
-    """The COUNTEREXAMPLE: the same rule with the fold allowed to touch the bank
-    bit.  Not a configuration — a number this file compares the real rule
-    against, because "conflict-freeness is structural" only means something if
-    the non-structural alternative is shown to collide.  The fold applies exactly
-    when `key[1]` is set, so letting it reach bit 0 flips the bank of precisely
-    the odd-slot member and puts the co-located pair back in ONE bank."""
+def l2_index_hash_in_bank_bit(key, ghr, num_counters=L2_COUNTERS):
+    """The COUNTEREXAMPLE: the same rule with the HASH allowed to reach the bank
+    field.  Not a configuration — a number this file compares the real rule
+    against, because "the bank is a pure function of the PC" only means something
+    if the non-PC alternative is shown to break it.
+
+    Under the 2026-10-03 group rule the bank bits and the folded group field
+    overlap at bit 0, so the fold term is no longer the safe way to demonstrate
+    the hazard — taking the bank from the post-hash value is. Here `bank = h &
+    mask` with `h = group ^ fold ^ ghr`, which is exactly what §10 forbids: two
+    members of adjacent groups sharing a bank whenever the history says so, and a
+    member CHANGING bank as the path history moves.
+    """
     bank_mask = L2_BANKS - 1
     group = key >> INST_SHIFT
     fold = slot_fold_for(num_counters) if (key >> 1) & 1 else 0
     h = group ^ fold ^ ghr
-    bank = ((key >> 1) & bank_mask) ^ (fold & bank_mask)
-    above = h % (num_counters >> 1)
+    bank = h & bank_mask
+    above = h >> 1
     return (above << 1) | bank
 
 
@@ -180,8 +195,11 @@ def install(array, pc, target, inst_size=1, br_type=BranchType.DirectCond):
         is_uncond=False,
         inst_size=inst_size,
     )
-    assert array.update_req.rdy(), "the install buffer of the seeded array"
-    array.update_req(req)
+    # #52: the install port belongs to the bank that owns `pc`; at the default
+    # one bank that is the port this seed was always using.
+    bank = array.banks[array.bank_of(pc)]
+    assert bank.update_req.rdy(), "the install buffer of the seeded array"
+    bank.update_req(req)
 
 
 def install_both(dut, pc, target, **over):
@@ -194,20 +212,28 @@ def install_both(dut, pc, target, **over):
 
 
 def vet_read_spy(dut):
-    """Record every (key, image) the finalize stage sends to cPred-L2.
+    """Record every (slot_key, image) the finalize stage FETCHES from cPred-L2.
 
-    The set of keys is the statement "EVERY member was vetted": the census
-    counter alone cannot tell 2 reads of the terminal from 1 read of the terminal
-    plus 1 read of the interior member if both happen to be 2.
+    ADR-0050 R10 moved this seam from `counter_at` (one call per member) to
+    `window_at` (one call per window), because the BTB and cPred are read in
+    parallel and the stage cannot know which slots hold branches when it issues.
+    The law the spy protects is unchanged — "EVERY member was vetted" — but it is
+    now a CONSEQUENCE of the window being fetched rather than a count of calls: the
+    recorded list is the window's 16 slot addresses, and a member is vetted because
+    its slot is in that list, not because it was addressed one at a time.
+
+    The census counter cannot say this either way, for the reason the docstring
+    always gave: it cannot tell 2 fetches of the terminal from 1 of the terminal
+    plus 1 of the interior member when both read 2.
     """
     seen = []
-    real = dut.cpred_l2_counter_at
 
-    def spy(key, ghr):
-        seen.append((key, ghr))
-        return real(key, ghr)
+    def spy(keys, count, ghr):
+        for i in range(count):
+            seen.append((keys[i], ghr))
+        return dut.cpred_l2.window_at(keys, count, ghr)
 
-    dut.cpred_l2_counter_at = spy
+    dut.cpred_l2_window_at = spy
     return seen
 
 
@@ -373,7 +399,16 @@ class TestReadIsAtFinalize:
             "avoid"
         )
         settle(b, extra=1)
-        assert b.get_perf()["cpred_l2_reads"] == len(seen)
+        # ADR-0050 R10: `len(seen)` is the FETCHED window (16 slots), while
+        # `cpred_l2_reads` counts the member directions the stage CONSUMED. The two
+        # were equal when the access was per member and are deliberately different
+        # now — one parallel fetch, k selections — so the reconciliation the old
+        # assertion drew between them would be false rather than merely changed.
+        assert b.get_perf()["cpred_l2_reads"] > 0, b.get_perf()
+        assert len(seen) == b._cfg_slot_count, (
+            f"the finalize stage fetched {len(seen)} slots, not the window's "
+            f"{b._cfg_slot_count}: the window-wide read is not what runs"
+        )
 
     def test_the_read_uses_the_records_carried_image_not_a_live_register(self):
         """T6 point 3: "using the in-flight record's carried `tag_image`" — the
@@ -391,7 +426,14 @@ class TestReadIsAtFinalize:
             mk_rec(SLOT_TERMINAL, target=TGT_TERMINAL),
         ])
         settle(b, extra=1)
-        assert len(seen) == 2
+        # R10: one window fetch, so 16 slot entries — and every one of them at the
+        # SAME carried image. That is the half of this pin that matters more under a
+        # window read than under k per-member reads: a single call that mixed images
+        # would have no per-member evidence left to check.
+        assert len(seen) == b._cfg_slot_count
+        assert {g for _k, g in seen} == {carried}, (
+            "the window fetch used more than one image"
+        )
         live_at_finalize = b.cpred.curr_ghr(0)
         assert live_at_finalize != carried, (
             "precondition of the pin: the window must actually advance the live "
@@ -426,14 +468,21 @@ class TestPerMemberVetting:
         b, keys_read = self._vet_two_members()
         k_int = last2byte_key(PC_INTERIOR, 1)
         k_term = last2byte_key(PC_TERMINAL, 1)
-        assert keys_read == {k_int, k_term}, (
-            "T6 point 3 / ADR-0049 §10 (S15): the L2 stage must predict EVERY "
-            "BTB-resident member of the window. Reading only the terminal is "
-            "not a subset of this mechanism, it is a weaker one — an interior "
-            "member flipping to taken CHANGES the terminal, which is the whole "
-            "point of vetting per member."
+        # S15's law survives R10 as a SUBSET claim, not an equality: the fetched set
+        # is the whole window, so it must CONTAIN every BTB-resident member's slot —
+        # and it cannot contain "only the terminal", because the stage no longer gets
+        # to choose. The teeth are the consumption count: both members must actually
+        # be vetted, which is what `cpred_l2_reads` still measures.
+        assert {k_int, k_term} <= keys_read, (
+            "T6 point 3 / ADR-0049 §10 (S15): the L2 stage must cover EVERY "
+            "BTB-resident member of the window. A member whose slot is not in the "
+            "fetched set could not disagree, which is the weaker mechanism S15 "
+            "replaced — an interior member flipping to taken CHANGES the terminal."
         )
-        assert b.get_perf()["cpred_l2_reads"] == 2
+        assert b.get_perf()["cpred_l2_reads"] == 2, (
+            f"the stage consumed {b.get_perf()['cpred_l2_reads']} member "
+            "directions, not 2"
+        )
         # Sanity: the terminal of this window is the LATER member, so the
         # interior one is not reachable by a terminal-only scheme.
         assert b.get_perf()["member_disagreements"] == 0, (
@@ -538,8 +587,16 @@ class TestFoldIsAboveTheBankBit:
                     ), f"index drift at key={key:#x} ghr={ghr:#x}"
 
     def test_a_colocated_pair_never_shares_a_bank(self):
-        """The two branches of ONE 4-byte group: bank 0 and bank 1, by
-        construction — §10: "conflicts are engineered away, not arbitrated"."""
+        """§10's "conflicts are engineered away, not arbitrated", for the pair.
+
+        The two 2-byte slots of one 4-byte group share a GROUP index, so any field
+        built from the group alone puts them in one bank: ruling the group field in
+        (2026-10-03, reversed the same day) took `median`'s vetting collisions from
+        8937 to 12977 at the shipped 2 banks. The ruled field XORs the slot index
+        in, which separates them — and the slot field alone could not do the
+        four-byte case, so it takes both bits to satisfy this pin and
+        `test_four_byte_branches_do_not_pile_into_one_bank` together.
+        """
         b = build()
         for g in range(0x1000, 0x1400, 4):
             for ghr in (0, 3, 0x55):
@@ -549,6 +606,30 @@ class TestFoldIsAboveTheBankBit:
                     f"co-located pair {g:#x}/{g + 2:#x} landed in bank "
                     f"{i0 & 1} — the batch read of one window would collide"
                 )
+                assert i0 != i1, (
+                    f"the two slots of group {g:#x} share counter {i0}: S21's fold "
+                    "is not separating them, which is an alias, not a collision"
+                )
+
+    def test_four_byte_branches_do_not_pile_into_one_bank(self):
+        """The other half of the same trade: a four-byte member must also spread.
+
+        A 4B branch's `_last2byte_key` is `(pc+3)&~1 ≡ 2 (mod 4)`, so its slot
+        index is always ODD and the slot field's bit 0 was set by instruction SIZE
+        rather than by position — `rv64ui-p-add` measured `bank_reads = [0, 25]` at
+        2 banks, half the ports permanently idle. XORing in the group bit is what
+        makes consecutive groups alternate again.
+        """
+        b = build()
+        groups = [0x1000 + 4 * i for i in range(8)]
+        banks = [b.cpred_l2._counter_index(k, 0) & (L2_BANKS - 1) for k in groups]
+        # These keys are raw PCs (this file's convention), not `_last2byte_key`
+        # results, so the phase of the alternation is not the interesting part —
+        # that it alternates, and that both banks appear, is.
+        assert all(banks[i] != banks[i + 1] for i in range(7)), banks
+        assert set(banks) == set(range(L2_BANKS)), (
+            "a bank is unreachable for four-byte code: " + str(banks)
+        )
 
     def test_the_bank_is_a_pure_function_of_the_pc(self):
         """No value of the path history or of the fold may move a member's bank,
@@ -562,40 +643,40 @@ class TestFoldIsAboveTheBankBit:
             assert len(banks) == 1, (
                 f"bank of key {key:#x} varies with the history: {banks}"
             )
-            assert banks == {(key >> 1) & 1}, (
-                f"bank of key {key:#x} is not its 2-byte slot field"
+            assert banks == {bank_field(key, L2_BANKS, INST_SHIFT)}, (
+                f"bank of key {key:#x} is not the ruled slot^group field"
             )
 
-    def test_the_same_pair_would_collide_if_the_fold_touched_the_bank_bits(
+    def test_the_pair_would_change_bank_if_the_hash_reached_the_bank_bits(
         self,
     ):
-        """THE PIN the plan asks for: the counterexample must actually collide,
-        or the property above is vacuous.  The fold is applied when `key[1]` is
-        set, so letting it reach bit 0 flips the bank of exactly the odd-slot
-        member and puts the pair back in one bank."""
-        real_collisions = 0
-        bad_collisions = 0
-        for g in range(0x1000, 0x1400, 4):
-            for ghr in (0, 3, 0x55):
-                k0, k1 = g, g + 2
-                if (k0 >> 1) & 1 == (k1 >> 1) & 1:
-                    continue
-                i0 = l2_index(k0, ghr)
-                i1 = l2_index(k1, ghr)
-                if (i0 & 1) == (i1 & 1):
-                    real_collisions += 1
-                j0 = l2_index_fold_at_bank_bit(k0, ghr)
-                j1 = l2_index_fold_at_bank_bit(k1, ghr)
-                if (j0 & 1) == (j1 & 1):
-                    bad_collisions += 1
-        assert real_collisions == 0, (
-            f"{real_collisions}/N co-located pairs share a bank under the real "
-            "rule — §10's structural conflict-freeness is not holding"
+        """THE PIN the plan asks for: the counterexample must actually break the
+        property, or the claim above is vacuous.
+
+        Re-aimed by the group ruling. The hazard was never the fold — under the
+        slot rule the fold term reached bit 0; under the group rule bit 0 of the
+        bank IS bit 0 of the group field, so the fold can no longer demonstrate
+        anything. What still matters, and what §10 actually forbids, is the HASH
+        contributing a bank bit: then a member's bank moves with the path history,
+        and the conflict-freeness a sweep attributes to geometry is really luck.
+        """
+        real_varies = 0
+        bad_varies = 0
+        for key in range(0x1000, 0x1100, 4):
+            for ghr in (0, 1, 2, 3, 0x55, 0xAA):
+                r = {l2_index(key, g) & 1 for g in (0, 1, 2, 3, 0x55, 0xAA)}
+                b_ = {l2_index_hash_in_bank_bit(key, g) for g in (0, 1, 2, 3, 0x55, 0xAA)}
+                if len(r) > 1:
+                    real_varies += 1
+                if len(b_) > 1:
+                    bad_varies += 1
+        assert real_varies == 0, (
+            f"{real_varies} keys changed bank with the history under the real "
+            "rule — the bank is not PC-only, so nothing here is structural"
         )
-        assert bad_collisions > 0, (
-            "the fold-at-the-bank-bit counterexample did NOT collide, so this "
-            "pin proves nothing: check that the fold is odd and that slot 1 is "
-            "the member the fold applies to"
+        assert bad_varies > 0, (
+            "the hash-in-bank-bit counterexample did NOT move any bank, so this "
+            "pin proves nothing"
         )
 
     def test_cpred_l1_keeps_the_unbanked_rule(self):
@@ -623,7 +704,18 @@ class TestFoldIsAboveTheBankBit:
 
 class TestResolveTrainsBothTables:
     def _one_resolve(self, b, taken=True):
-        """Allocate a row for one window, then resolve its branch (§3.8)."""
+        """Allocate a row for one window, then resolve its branch (§3.8).
+
+        `mispredict=True` is not decoration and ADR-0050 D6 is why it appeared.
+        The row's own predict reads a counter seeded to `STRONG_NT`, so the
+        prediction is not-taken while this helper resolves taken — the resolution
+        disagrees with it, and the resolve event has said so all along; the flag
+        simply had no consequence while every resolve trained. It has one now: D4's
+        filter exempts mispredicts precisely so a strengthening write is never
+        withheld, and these pins are about the PAIR's port accounting, so they must
+        exercise an ELIGIBLE leg. Filtering this resolve instead would have the
+        collision pins quietly measuring the filter.
+        """
         install_both(b, PC_TERMINAL, TGT_TERMINAL)
         predict(b, WBASE + 2 * SLOT_TERMINAL, [mk_rec(SLOT_TERMINAL)])
         settle(b)
@@ -631,7 +723,14 @@ class TestResolveTrainsBothTables:
         seed_l1(b, last2byte_key(PC_TERMINAL, 1), STRONG_NT)
         seed_l2(b, last2byte_key(PC_TERMINAL, 1), STRONG_NT)
         settle(b, extra=0)
-        resolve_only(b, row_idx, PC_TERMINAL, target=TGT_TERMINAL, taken=taken)
+        resolve_only(
+            b,
+            row_idx,
+            PC_TERMINAL,
+            target=TGT_TERMINAL,
+            taken=taken,
+            mispredict=True,
+        )
         settle(b)
         return row_idx
 
@@ -789,14 +888,19 @@ class TestMemberDisagreementsHasTeeth:
         seed_l2(b, k_int, STRONG_TAKEN)
         settle(b, extra=0)
 
-        real = b.l2_window_req_caller
+        # #52: the probe leg is one port PER L2 bank, so the mutation blinds
+        # every leg — whichever one the window routes through must read empty.
+        real = list(b.l2_window_req_caller)
 
-        def neutered(req):
-            resp = real(req)
-            resp.count = 0
-            return resp
+        def make_neutered(fn):
+            def neutered(req):
+                resp = fn(req)
+                resp.count = 0
+                return resp
 
-        b.l2_window_req_caller = neutered
+            return neutered
+
+        b.l2_window_req_caller = [make_neutered(fn) for fn in real]
         predict(b, WBASE + 2 * SLOT_INTERIOR, [
             mk_rec(SLOT_INTERIOR, target=TGT_INTERIOR),
             mk_rec(SLOT_TERMINAL, target=TGT_TERMINAL),

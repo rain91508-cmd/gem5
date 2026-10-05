@@ -37,7 +37,7 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 
 import pytest  # noqa: E402
-from o3.interfaces.bpu_btb_ifc_v2 import BTBWindowReq  # noqa: E402
+from conftest import btb_bank, btb_read  # noqa: E402
 from o3.interfaces.types import BranchType  # noqa: E402
 from test_bpred_unit_v2_cl import (  # noqa: E402
     counters_at,
@@ -55,8 +55,11 @@ def probe_btb_window(dut, wbase):
 
     A window read is a pure read of committed state, so this observes exactly
     what the BAC's record filter will see on the next fetch.
+
+    #52: the array has no read port to call, and does not need one — a window
+    lives in one bank, so the port is that bank's and the records are identical.
     """
-    resp = dut.btb.window_req(BTBWindowReq(start_pc=wbase, tid=0))
+    resp = btb_read(dut.btb, wbase)
     return list(resp.records[: resp.count])
 
 
@@ -64,14 +67,19 @@ def slot_target_of(dut, wbase, offset):
     """The resolved target the record at `offset` claims, via the pool.
 
     Reads the per-set slot pool at the record's own pool index — the address
-    the BTB would hand a consumer at predict time (§3.6).
+    the BTB would hand a consumer at predict time (§3.6).  The pool is a bank's
+    private storage, so both the row index and the pool stride are taken from the
+    bank that owns `wbase` (its LOCAL numbering, which equals the array's at one
+    bank); reaching them through the array would name a row that bank does not
+    hold.
     """
+    bank = btb_bank(dut.btb, wbase)
     for r in probe_btb_window(dut, wbase):
         if int(r.offset) == offset:
-            set_idx = dut.btb._index(wbase)
+            set_idx = bank._index(wbase)
             return int(
-                dut.btb._state_targets[
-                    set_idx * dut.btb._cfg_pool + int(r.slot)
+                bank._state_targets[
+                    set_idx * bank._cfg_pool + int(r.slot)
                 ].target
             )
     raise AssertionError(f"no record at offset {offset} in window {wbase:#x}")
@@ -649,23 +657,28 @@ class TestInstallPortDiscipline:
         b = make_bpu_v2()
         r = one_member_bb(b, rec_offset=8)
 
+        # #52: the install port is PER BANK, so the port this corrective uses is
+        # the one WBASE routes to — and the spy below has to be on THAT port, or
+        # the test would be watching a port the model never touches.
+        port = b.btb_update_req[b.btb.bank_of(WBASE)]
+
         # The port must be idle before the corrective (nothing pending).
-        assert b.btb_update_req.rdy() is True
+        assert port.rdy() is True
 
         calls = []
         # `CallerIfcCL.rdy` is a `CallerPort`; its bound callee-side function
         # lives in `.method`, which is what the port dispatches to.
-        real_rdy = b.btb_update_req.rdy.method
+        real_rdy = port.rdy.method
 
         def spy():
             calls.append(1)
             return real_rdy()
 
-        b.btb_update_req.rdy.method = spy
+        port.rdy.method = spy
         try:
             correct(b, r.bb_idx, 0x1000, 0x9000, True)
         finally:
-            b.btb_update_req.rdy.method = real_rdy
+            port.rdy.method = real_rdy
         assert calls, (
             "the corrective never consulted `btb_update_req.rdy()` — the "
             "install is not going through the BTB's install port"

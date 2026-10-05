@@ -262,7 +262,10 @@ class FrontendV2Driver:
         """
         from o3.interfaces.bpu_btb_ifc_v2 import BTBUpdateReqV2
 
-        self.dut.bac.bpu.btb.update_req(
+        # #52: the install port lives on the bank that owns `pc`'s set; the
+        # container deliberately exposes no array-wide write port any more.
+        btb = self.dut.bac.bpu.btb
+        btb.banks[btb.bank_of(pc)].update_req(
             BTBUpdateReqV2(
                 valid=True,
                 pc=pc,
