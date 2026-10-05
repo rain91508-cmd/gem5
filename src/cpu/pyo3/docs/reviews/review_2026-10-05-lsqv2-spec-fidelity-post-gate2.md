@@ -194,21 +194,23 @@ This should not be lost in the findings list:
 
 ## 7. Recommended fix pass (small, bounded)
 
-**Gate H — before any implementation (the three that block):**
+**Gate H — before any implementation (the four that block):**
 1. **`uop_id`** — pick one tuple in `Block` and align `:24/:34/:298/:310` to §0's `(entry_id, uop_idx)` (C5). *One file, five lines.*
 2. **`allValid`** — define it in `PSQ §2` (or write the drain gate as `addrValid ∧ dataValid`) and align `VSQ:115`, `StoreUnit:137/170/220`. *Three files.*
 3. **The RAW-registration producer for ORB-routed cflows** (`SU:80` vs `SU:127`, the missing residency discriminator) — an **architect ruling**, since it decides whether the store's RAW check is a PSQ output or a StoreUnit obligation, and R5's visibility hold depends on it (H4). Resolve together with the two-fact carrier (H5) — they are the same seam.
 
+4. **g-5 — the cflow beat payload width** (promoted on cross-review; see §8) — an **ADR amendment**: approve the fifth frozen-port extension for `StoreToDCacheReq` (up to `VLENB` bank-scattered bytes + a byte-key set). *Architect ruling; without it every cflow drain is unimplementable as frozen.*
+
 **Gate M — one interlocking docs pass:**
-4. `RAW:21` strike/reword (H1) — one sentence.
-5. `PSQ:195` reword to R5's condition (H2).
-6. `Parent:57` W6 gains the generation edge (H3); `LQSupport:18` R2 wording (H6); `LQSupport:32` alloc-width + LRQ birth point (M5).
-7. I16's third conjunct dropped from `Block:73`, `LoadUnit:26`, `Parent:54` (H7).
-8. `VectorLSQ:122`/`:205` stale flags struck (M2); `Block:178` `+1` corrected (M9); `Parent:134` consumer row (M3); `LRQ:48`/`:113` reworded (M4).
-9. `Block:136` `uopNum` formula normalised to the `{1,2,4,8}` clamp (M1).
-10. `PSQ:143`/`:147` excepting/NC-atomic carve-out for `raw-check-complete` (H9).
-11. `MergeBuffer:79`/`:99` stale filter re-keyed (H10).
-12. Record correction: ADR 0043 Status (H11), plan-set Status (M17), the two stale CONTEXT records (C12), the new gap ids registered, the class tallies fixed.
+5. `RAW:21` strike/reword (H1) — one sentence.
+6. `PSQ:195` reword to R5's condition (H2).
+7. `Parent:57` W6 gains the generation edge (H3); `LQSupport:18` R2 wording (H6); `LQSupport:32` alloc-width + LRQ birth point (M5).
+8. I16's third conjunct dropped from `Block:73`, `LoadUnit:26`, `Parent:54` (H7).
+9. `VectorLSQ:122`/`:205` stale flags struck (M2); `Block:178` `+1` corrected (M9); `Parent:134` consumer row (M3); `LRQ:48`/`:113` reworded (M4).
+10. `Block:136` `uopNum` formula normalised to the `{1,2,4,8}` clamp (M1).
+11. `PSQ:143`/`:147` excepting/NC-atomic carve-out for `raw-check-complete` (H9).
+12. `MergeBuffer:79`/`:99` stale filter re-keyed (H10).
+13. Record correction: ADR 0043 Status (H11), plan-set Status (M17), the two stale CONTEXT records (C12), the new gap ids registered, the class tallies fixed.
 
 **Gate L — the editorial sweep** (the LOW list) — bundle into the same pass; in particular the local `...IdxW` lines and the `check_complete` spelling, since both are claimed-clean.
 
@@ -216,7 +218,19 @@ This should not be lost in the findings list:
 
 ---
 
-## 8. Appendix — closure scorecard for the two Gate-2 reviews
+## 8. Cross-review reconciliation (added after the `origin/pycpu` merge)
+
+The merge of `origin/pycpu` (`21400df8b4`) brought in a **second, independent third-generation review of the same two commits** — `review_2026-10-06-lsqv2-spec-set-closure.md` (+ its ten panel reports under `lsqv2-closure-2026-10-06/`), commissioned separately. Its brief and method were materially the same as this review's (ten auditors, ADR-first, fixlogs untrusted), and **the two agree on the verdict**: translation substantially faithful (~90 % / "faithful but not implementation-ready"), the set **not** closed, and the same dominant defect shape — *retired text surviving in the file the fix wave did not visit*. Its named instances (R2 in `LQSupport §0`; R3 in the parent's W6 and `LQSupport`; R5 in `RAW §0`) are **the same defects this review reports as H1/H3/H6**; its "identity vocabulary" blocker (BLK-01) is this review's C5/H-1 (`uop_id`); its 114-row claim matrix (78 APPLIED / 9 PARTIAL / 5 NOT APPLIED) is consistent with this review's ~42-of-52 closure scorecard.
+
+**One substantive divergence, resolved in favour of the cross-review.** Upstream rates **g-5** (the cflow beat's payload width vs the frozen 64-bit `StoreToDCacheReq.data`) as a **blocking** design hole, not a parked parameter: at parity a beat must carry up to `VLENB` = 16 B (8× the frozen field at VLEN=512), ADR §1 rules "**one** dcache beat per cflow", no fifth frozen-port extension has been approved (plan-set 1 §1.4: "Nothing else may move"), so **every** cflow drain — PSQ drain engine, vector store path, testbench responder — is unimplementable as frozen. This review verified the arithmetic (`Block:142` `ElemDataW = 64`; `Block:134` `VLENB = VLEN/8`; `Block:33` one cflow = one line) and **accepts the stronger reading**: the specs handle g-5 correctly as an ADR-silent point ("state what must be carried, invent nothing"), but a *blocking* hole cannot coexist with the commit's "spec set closed" claim, and §4-H11's finding about the record layer covers the same failure. **g-5 is therefore promoted to this review's blocker list** — it joins the three Gate-H items in §7 and, unlike them, requires an **ADR amendment** (approve the fifth frozen-port extension), not a text fix.
+
+**No other material disagreement.** Upstream's §4 explicitly refutes two reviewer claims (the parent's §3.4 visibility row and the placeholder exception in the R1-amended gate) and finds both *applied* — this review agrees, reporting them as landed (§2.2).
+
+---
+
+
+
+## 9. Appendix — closure scorecard for the two Gate-2 reviews
 
 | Set | Closed | Partial | Not closed | New defects |
 |---|---|---|---|---|
