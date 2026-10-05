@@ -4,18 +4,20 @@
 > **Sibling specs:** all `LSQv2_*_SubBlock_Spec.md` §6 (their tests consume these injectors)
 > **gem5 reference:** none — testbench-side obligation (the v1 harness lives in `pymtl3/o3-block-tests/Testbench/conftest.py`)
 > **Implementation:** `pymtl3/o3-block-tests/LSQv2_TestbenchInjection/` (injector fixtures + tests)
-> **ADRs carried:** ADR 0022 (tag scheme — injector never fabricates tags), ADR 0039 (`FaultInfo` descriptors)
+> **ADRs carried:** ADR 0022 (tag scheme — injector never fabricates tags; **+ epoch on translate responses**, ADR 0043 §11), ADR 0039 (`FaultInfo` descriptors), [ADR 0043](../superpowers/o3_execute/adr/0043-lsqv2-gather-scatter-cflow-psq-orb-nsq.md) §1/§2/§11 (cflow-beat responder; the vector uop stub's E4a operand set + per-uop decomposition; maintenance-action responder for CBO drains)
 
-The LSQ v2 has three behaviours that have **no producer** in the model as it stands: RAR release marking (nothing snoops this core), per-test PMA regions (no attribute source exists), and vector uops (decode/rename splitting is Batch VEC-D, parallel). This spec defines the testbench-side injection surface that makes those behaviours testable from day one, plus the responder-side assertions every memoryType test relies on. It specifies the **harness**, not LSQ behaviour; every injector drives an already-specified LSQ port (Block spec §3) and adds no LSQ-internal reach.
+The LSQ v2 has three behaviours that have **no producer** in the model as it stands: RAR release marking (nothing snoops this core), per-test PMA regions (no attribute source exists), and vector uops (decode/rename splitting is Batch VEC-D, parallel). This spec defines the testbench-side injection surface that makes those behaviours testable from day one, plus the responder-side assertions every memoryType test relies on. **ADR 0043 additions:** the dcache responder serves **cflow beats** (VLEN-bank-parallel, one beat per cflow), the vector uop stub emits the instruction→uops decomposition with the E4a operand set, translate responses carry the ADR 0022 tag + **epoch**, and a maintenance-action responder serves CBO drains. It specifies the **harness**, not LSQ behaviour; every injector drives an already-specified LSQ port (Block spec §3) and adds no LSQ-internal reach.
 
 ## 0. Inherited Frozen Decisions (no re-litigation)
 
 - **V2/R4:** the RAR release injector is mandatory — structure present ≠ behaviour validated (plan risk 2).
-- **V11/R7:** the PMA table is injected at construction / per test; classification semantics are Block §5 (this spec only injects).
+- **V11/R7:** the PMA table is injected at construction / per test; classification semantics are Block §5 (this spec only injects). **Q-9 form:** module-level truth-table tests use a **hand-written oracle** — importing the model's own classifier as the test oracle is forbidden (Q-9 ruling; Block §7 audit line).
 - **V14/R7:** a decode/rename **stub emits synthetic VLEN-sized uops first** so LSQ vector block tests run before VEC-D lands; the real split proceeds in parallel against Block §3.5(a).
 - **R4/V4:** the three memory interfaces stay TB-served (monkey-patch surface, `conftest.py:209-219` pattern).
 - **I5/I6:** injectors call LSQ ports ≤ 1 call/port/cycle; det=1 for every test; the injection API must not perturb scheduling.
 - **I11:** there is no Uncache queue; NC/MMIO assertions run against the normal pipeline + LRQ replay, never against an uncache buffer.
+- **ADR 0043 §1/§2a:** the responder serves **cflow beats** — one dcache beat per cflow, up to one byte per bank (VLENB banks); the UnalignQueue second-PA drain order (scalar cross-line: low-side then high-side, in order) is observable at the responder.
+- **ADR 0043 §11:** translate responses carry the ADR 0022 tag **+ epoch** (a re-issue after TLBI must never consume the pre-invalidation result); addressed CBO drains issue **maintenance actions** (cbo.clean/flush/inval = no data write; cbo.zero = a real zero-byte write) — the responder must serve them, not treat them as ordinary stores.
 
 ## 1. RAR Release Injector (V2)
 
@@ -45,27 +47,33 @@ The LSQ v2 has three behaviours that have **no producer** in the model as it sta
 | Feeds | Block §5 tests (truth table per region × PBMT); LoadUnit probe-skip tests; PSQ memoryType-on-request tests. |
 | Constraint | Regions may overlap — last match wins (Block §2.5); the injector does not merge or validate semantics beyond the Block §2.6 constraints. |
 
-## 3. Vector Uop Stub (V14)
+## 3. Vector Uop Stub (V14; ADR 0043 §1 — the instruction→uops→cflows decomposition)
 
 **Purpose.** Emit synthetic VLEN-sized vector uops conforming to Block §3.5(a) so VectorLSQ/MergeBuffer/VStd block tests run before real decode/rename exists.
 
 | Item | Contract |
 |---|---|
-| API | `emit_vec_uop(VecLSQUop, pc, seqnum, rob_idx, dispatch_slot, sre_id)` — performs the `insert_load`/`insert_store` call with the payload attached; `emit_vec_instr(list_of_uops)` — consecutive uops of one instruction (consecutive `uopIdx`, non-overlapping ranges, program order). |
-| Field derivation | The stub computes `numLsElem` from `(VLEN, EEW, vecMode, vl, nf)` per the VectorLSQ spec §2 formula — the SAME formula the DUT asserts against (hand-off assertion #1, Block §3.5(a)). A `raw_flow_count` override exists for negative tests (assertion must fire). |
-| Execute side | For loads: the stub calls `execute_vec_load(lsq_idx_start, base_vaddr, index_data, tid, ...)` once per uop (VectorLSQ spec §1); for store addresses `execute_vec_store_addr(...)`; store data is delivered per flow via `execute_store_data` from the VStd stub producer (StoreUnit spec §3). |
-| Coverage knobs | `vl`, `vstart`, `vma`/`vta`, mask pattern (v0 bits), addressing mode (all four), misalignment of `base_vaddr`, first-fault target element (faulting PA for the TB memory). |
-| Negative cases | inconsistent `numLsElem` vs derivation; `lsqIdxEnd − lsqIdxStart ≠ numLsElem`; `vstart > vl` — each must trip the corresponding Block §3.5(a) assertion (hard raise). |
+| API | `emit_vec_uop(VecLSQUop, pc, seqnum, rob_idx, dispatch_slot, sre_id)` — performs the `insert_load`/`insert_store` call with the payload attached; `emit_vec_instr(list_of_uops)` — consecutive uops of one instruction (consecutive `uopIdx`, ONE shared `rob_idx` per instruction — D-1=B, ADR 0043 §8; program order). |
+| Instruction→uops decomposition | The stub emits the decode-side split itself: LMUL/nf/EEW slicing into up-to-`uopNum` VLEN-sized uops, each carrying its own `nsLsElem`, `vl`/`vstart` pre-slices, `uopIdx`, `vecMode` (**fixed by the instruction form — B-16: alignment never selects the mode**), `vma`/`vta`, `fof`, `sext`. The whole-chunk unit-stride uop decomposes as `VLENB/8` 8 B slice flows (Q-10 §8.4). |
+| Field derivation | The stub computes `nsLsElem` from `(VLEN, EEW, vecMode, nf)` per the VectorLSQ spec §2 formula — the SAME static function the DUT asserts against (hand-off assertion #1, Block §3.5(a); I15 — **`vl` is NOT a formula term**, B-15: it is a coverage knob). A `raw_flow_count` override exists for negative tests (assertion must fire). |
+| Execute side (E4a operand set — B-6/Q39) | For loads: the stub calls `execute_vec_load(tid, rob_idx, base_vaddr, stride, idx_operand[≤VLEN], vma_mask[VLEN], old_vd[VLEN])` **once per uop** (Block §3.5(a)) **and fires `vec_exec_context(tid, mb_index, vma_mask, old_vd)` with it** (B-4); for store addresses `execute_vec_store(tid, rob_idx, base_vaddr, stride, idx_operand[≤VLEN], vma_mask[VLEN])` once per uop. All operands are register-file-shaped values the stub fabricates (the ReadOperand role is stubbed). Store data is delivered **once per uop** via `execute_store_data` (the `vstd[uop]` latch — Block §3.5(c)); the per-cflow `write_data` routing is DUT behaviour. |
+| Credit/admission observability | The stub can drive the admission conjunction's branches: PSQ-credit shortfall (uop parks in the NSQ — parent §3.6), NSQ-full backpressure, and the load-side `mb_free_count` exhaustion. `nsLsElem`/`psLsElem` bookkeeping is DUT-side; the stub asserts the credit conservation observable (Block I1 check clause). |
+| Completion observation | Per-uop `create_vec_load` (Q40): the stub asserts uop k's `create_vec_load` fires when uop k's bitmap fills — NOT when the whole instruction completes; the vector scoreboard ready-bit is per-uop-destination. |
+| Coverage knobs | `vl`, `vstart`, `vma`/`vta`, mask pattern (v0 bits), addressing mode (all four), misalignment of `base_vaddr` (**vector unaligned RAISES at s0** — ADR 0043 §7: the stub uses it as a negative case, expecting the address-misaligned FaultInfo, never a fragment merge), first-fault target element (faulting PA for the TB memory), bank-conflict patterns within one line (cflow splits — up to one byte per bank per beat, a two-active-byte same-bank pair splits). |
+| Negative cases | inconsistent `nsLsElem` vs derivation; `vstart > vl`; `vecMode` alignment-dependent fabrication (B-16 violation shape) — each must trip the corresponding Block §3.5(a) assertion (hard raise). (The `lsqIdxEnd − lsqIdxStart ≠ numLsElem` case is retired with the range echo — ranges no longer exist, ADR 0043 §6a.) |
 
-## 4. Responder Obligations (memoryType observability)
+## 4. Responder Obligations (memoryType observability + cflow beats + epoch + maintenance actions)
 
 The TB responders (load/store PA, VA probe) extend the v1 `conftest.py` monkey-patch surface:
 
-1. **Type observable:** every `LoadToDCacheReq`/`StoreToDCacheReq` received by the responder records `memory_type`; tests assert the recorded value equals the classification expected for the access (Block §5).
+1. **Type observable:** every `LoadToDCacheReq`/`StoreToDCacheReq` received by the responder records `memory_type`; tests assert the recorded value equals the classification expected for the access (Block §5). **Hand-written oracle only (Q-9):** the expected-value tables are hand-written per test — importing the model's own classifier as the oracle is forbidden.
 2. **Probe-skip assertion:** for accesses whose expected `memory_type` has `isCacheable == false`, the responder/probe monitor asserts **zero** `VAProbeReq`/`VAProbePA` with a matching tag (Block §3.4).
-3. **E2 responder:** the DTLB responder computes `memory_type = classify(paddr, pbmt)` (Block §5.2 — the same function, imported from the model package; the TB never re-implements classification) and returns it on `translate_result`.
-4. **Counters:** per-type request counters (`req_cacheable`, `req_nc`, `req_mmio`, …), `probe_req_count`, `probe_skip_count` — exposed to tests; at least one test asserts each counter (acceptance below).
+3. **E2 responder:** the DTLB responder computes `memory_type = classify(paddr, pbmt)` (Block §5.2 — the same function, imported from the model package; the TB never re-implements classification) and returns it on `translate_result` **with the ADR 0022 tag + epoch stamp** (ADR 0043 §11): the responder's epoch counter advances on `tlbi_inv`; a response stamped with a stale epoch must be discarded by the DUT — the responder never fabricates tags (ADR 0022), it echoes the request's tag and stamps the current epoch.
+4. **Counters:** per-type request counters (`req_cacheable`, `req_nc`, `req_mmio`, …), `probe_req_count`, `probe_skip_count`, **`cflow_beat_count`, `epoch_stale_drop_count`** — exposed to tests; at least one test asserts each counter (acceptance below).
 5. **LRQ replay visibility:** NC/MMIO loads replay through the LRQ (I11) — the responder observes the SAME access re-issued after a replay cycle; no uncache-buffer bypass exists to observe.
+6. **Cflow beats (ADR 0043 §1/§2a):** the dcache interface accepts **VLEN-bank-parallel beats** — one beat per cflow, up to one byte per bank (VLENB banks) per beat. **[GAP g-5:** the Block spec flags the beat payload width vs the frozen 64-bit `StoreToDCacheReq.data` (Block §2.1) — one beat carries up to `VLENB` bytes, exceeding the frozen field at every VLEN. The Block resolution (none stated — flagged there) governs; this responder's obligation is stated conditionally: **serve whatever beat payload shape Block §3.1/E3 freezes**, and record `bankaddr`-level byte placement so tests can assert the reverse bank map. Flagged, not resolved.] The responder asserts the K-beat discipline (≤ `DcacheWritePorts` beats in flight within one VSQ entry) and the VSQ program-order beat issue.
+7. **UnalignQueue second-PA drain order (scalar cross-line):** a line-crossing scalar store's drain issues the low-side PA then the high-side PA **in order** — the responder records both requests and asserts the order (ADR 0043 §11's scalar-misaligned rule).
+8. **Maintenance-action responder (CBO drains — ADR 0043 §11):** an addressed CBO's drain beat is a **maintenance action**, not a data write: `cbo.clean/flush/inval` = record the action + line (no memory mutation beyond the action's semantics the TB models — none in v2); `cbo.zero` = a real write of zero bytes to the line. The responder counts `cbo_action_count` per type; tests assert a FENCE and a CBO never share a VSQ entry (two drain shapes for a program with both).
 
 ## 5. Determinism and Scheduling Discipline
 
@@ -81,15 +89,16 @@ Red tests under `pymtl3/o3-block-tests/LSQv2_TestbenchInjection/` must exist bef
 | File | Obligation |
 |---|---|
 | `test_rar_release_injector.py` | deterministic fire cycle; `release_count`/`release_seen_by_dut` counters; one-per-cycle serialization under bursts; **negative case: zero releases ⇒ zero RAR flushes over a scripted run** |
-| `test_pma_injection.py` | per-test region table replaces default; PBMT override reaches `translate_result`; default table = all cacheable |
-| `test_vec_uop_stub.py` | hand-off assertions #1–#4 trip on malformed uops (negative); well-formed uops allocate ranges atomically |
-| `test_responder_memtype.py` | type recorded on every PA request; probe-skip counter > 0 on NC accesses and probe_req_count == 0 for them; per-type counters asserted |
+| `test_pma_injection.py` | per-test region table replaces default; PBMT override reaches `translate_result`; default table = all cacheable; **hand-written oracle discipline (Q-9)** — the expected-value table is literal, never the model's classifier |
+| `test_vec_uop_stub.py` | hand-off assertions #1–#4 trip on malformed uops (negative: `nsLsElem` mismatch, `vstart > vl`); well-formed uops allocate ONE VSQ/VLQ entry per uop atomically; the E4a operand set + `vec_exec_context` fire once per uop; per-uop `create_vec_load` (uop k fires on uop k's bitmap fill); bank-conflict cflow splits observable; vector-unaligned fabrication raises at s0 (negative) |
+| `test_responder_memtype.py` | type recorded on every PA request; probe-skip counter > 0 on NC accesses and probe_req_count == 0 for them; per-type counters asserted; **epoch: a stale-epoch response is discarded by the DUT** (re-issue after `tlbi_inv` never consumes the pre-invalidation result); **cflow beats: one beat per cflow, ≤ K in flight per VSQ entry, VSQ program order; UnalignQueue low-then-high drain order; CBO maintenance actions served (clean/flush/inval = no data write; zero = real zeros); `cflow_beat_count`/`epoch_stale_drop_count`/`cbo_action_count` asserted** |
 | `test_injection_determinism.py` | same seed ⇒ identical injection trace across two det=1 runs |
 
 ## 7. v1 Delta
 
-Replaces/extends the v1 TB surface in `pymtl3/o3-block-tests/Testbench/conftest.py:209-219` (the four monkey-patched memory callers): the responders gain `memory_type` recording (E3) and the E2 field; the snoop driver is re-purposed from "coarse invalidation pulses" (v1 ADR 0016 testing) to the release injector (E1); the vector stub is entirely new (v1 has zero vector memory — plan §0.4 R1). v1 block tests are unaffected until cutover (they construct v1 classes).
+Replaces/extends the v1 TB surface in `pymtl3/o3-block-tests/Testbench/conftest.py:209-219` (the four monkey-patched memory callers): the responders gain `memory_type` recording (E3) and the E2 field; the snoop driver is re-purposed from "coarse invalidation pulses" (v1 ADR 0016 testing) to the release injector (E1); the vector stub is entirely new (v1 has zero vector memory — plan §0.4 R1). **Gate 2 (ADR 0043):** the responder serves cflow beats (VLEN-bank-parallel; [g-5] beat-width flag carried) + the UnalignQueue drain order + CBO maintenance actions; translate responses carry the ADR 0022 tag + epoch; the vector stub emits the instruction→uops decomposition with the E4a operand set, `vec_exec_context`, per-uop `create_vec_load`, and `nsLsElem` (B-15: no `vl` term; B-16: `vecMode` fixed at decode). v1 block tests are unaffected until cutover (they construct v1 classes).
 
 ## 8. Open Items
 
-None. (VEC-D's real decode/rename producer will replace the stub's emit side but keeps the Block §3.5(a) contract — tracked in the plan-set Batch VEC-D, not an open item of this spec.)
+- **[g-5]** The cflow beat payload width on `StoreToDCacheReq` (one beat ≤ `VLENB` bytes vs the frozen 64-bit `data` field — Block §2.1's flag). The responder's §4 #6 obligation is stated conditionally on the Block resolution; no shape invented here.
+- **[g-9]** The vector-LFST CSR's name/address (StoreSet §5/§8 flag) — if the CSR is testbench-writable for A/B tests, its identity must be ruled first.
