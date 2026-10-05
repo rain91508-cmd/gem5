@@ -72,7 +72,9 @@ def install_type(
     is_uncond=False,
     inst_size=1,
 ):
-    dut.update_req(
+    # #52: the array has no install port — the bank that owns `pc` does.  With
+    # one set there is one bank, so this is the same port it always was.
+    dut.banks[dut.bank_of(pc)].update_req(
         BTBUpdateReqV2(
             valid=True,
             pc=pc,
@@ -132,7 +134,9 @@ class TestBrTypeEncodingIsTheLandedBranchType:
             ret_btb, base, BTB_V2_TYPE_RETURN, is_return=True, target=0xBEEF
         )
         settle(ret_btb)
-        rr = ret_btb.window_req(BTBWindowReq(start_pc=base, tid=0))
+        rr = ret_btb.banks[ret_btb.bank_of(base)].window_req(
+            BTBWindowReq(start_pc=base, tid=0)
+        )
         assert rr.count == 1
         assert rr.records[0].br_type == int(BranchType.Return)
         assert rr.records[0].target == 0, "a Return must consume no target slot"
@@ -142,7 +146,9 @@ class TestBrTypeEncodingIsTheLandedBranchType:
         cond_btb = make_btb()
         install_type(cond_btb, base, BTB_V2_TYPE_COND, target=0xC0DE)
         settle(cond_btb)
-        cr = cond_btb.window_req(BTBWindowReq(start_pc=base, tid=0))
+        cr = cond_btb.banks[cond_btb.bank_of(base)].window_req(
+            BTBWindowReq(start_pc=base, tid=0)
+        )
         assert cr.count == 1
         assert cr.records[0].br_type == int(BranchType.DirectCond)
         assert cr.records[0].target == 0xC0DE

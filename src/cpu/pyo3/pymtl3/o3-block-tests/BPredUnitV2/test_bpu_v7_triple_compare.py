@@ -46,6 +46,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from o3.interfaces.bpu_btb_ifc_v2 import BTBUpdateReqV2  # noqa: E402
 from o3.interfaces.bpu_cpred_ifc_v2 import (  # noqa: E402
     SLOT_FOLD_MASK,
+    bank_field,
     slot_fold_for,
 )
 from o3.interfaces.types import BranchType  # noqa: E402
@@ -130,16 +131,16 @@ def l1_index(key, ghr, num_counters=L1_COUNTERS):
 
 
 def l2_index(key, ghr, num_counters=L2_COUNTERS, num_banks=L2_BANKS):
-    """§10/S21b's BANKED rule, recomputed: the bank field is the PC's 2-byte slot
-    field ALONE, and the group/fold/history are applied strictly ABOVE it.
-    `slot_fold_for()` comes from the contract, not re-derived here."""
+    """§10/S21b's BANKED rule as ruled 2026-10-03 (ADR-0050 D2): the bank field is
+    the PC's 4-byte GROUP index ALONE, with the fold and history strictly above
+    it.  `slot_fold_for()` comes from the contract, not re-derived here."""
     bank_bits = num_banks.bit_length() - 1
     bank_mask = num_banks - 1
     group = key >> INST_SHIFT
     if (key >> 1) & 1:
         group ^= slot_fold_for(num_counters)
     h = group ^ ghr
-    bank = (key >> 1) & bank_mask
+    bank = bank_field(key, num_banks, INST_SHIFT)
     above = h % (num_counters >> bank_bits)
     return (above << bank_bits) | bank
 
@@ -172,8 +173,11 @@ def install(array, pc, target, inst_size=1, br_type=BranchType.DirectCond):
         not in (BranchType.DirectCond, BranchType.IndirectCond),
         inst_size=inst_size,
     )
-    assert array.update_req.rdy(), "the install buffer of the seeded array"
-    array.update_req(req)
+    # #52: the install port belongs to the bank that owns `pc`; at the default
+    # one bank that is the port this seed was always using.
+    bank = array.banks[array.bank_of(pc)]
+    assert bank.update_req.rdy(), "the install buffer of the seeded array"
+    bank.update_req(req)
 
 
 def arm_both(dut, pc, target, **over):
@@ -587,14 +591,19 @@ class TestCompareHasTeeth:
         geometry of the seeded window."""
         b = build()
         arm_window(b)
-        real = b.l2_window_req_caller
+        # #52: the probe leg is one port PER L2 bank, so the mutation blinds
+        # every leg — whichever one the window routes through must read empty.
+        real = list(b.l2_window_req_caller)
 
-        def neutered(req):
-            resp = real(req)
-            resp.count = 0
-            return resp
+        def make_neutered(fn):
+            def neutered(req):
+                resp = fn(req)
+                resp.count = 0
+                return resp
 
-        b.l2_window_req_caller = neutered
+            return neutered
+
+        b.l2_window_req_caller = [make_neutered(fn) for fn in real]
         drive(b)
         settle(b)
         perf = perf_of(b)

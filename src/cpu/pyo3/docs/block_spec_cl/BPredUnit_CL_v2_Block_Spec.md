@@ -217,13 +217,26 @@ existence-only checks are explicitly NOT an implementation of it (§0's
 inst_size}` — ≤8/cycle pending, coalesced per window; `btb_flush`
 (invalidate-all; called from reset/SMC path as v1).
 
+**Every one of these ports belongs to a BANK, not to the array** (ADR-0050 D1, §7.1's
+"1R1W per bank"). The array is `btb_num_banks` banks, each owning whole sets of §3.6's
+index space; the request carries an address, and `bank = index(address) mod btb_num_banks`
+(§3.6's set index, low `log2(btb_num_banks)` bits) selects which bank's port serves it. The
+**requester** performs that selection, because no port guard can: a guard answers whether
+the port may be used and takes no argument, so a guard shared by banks could report only
+that some bank or every bank is free, and a request accepted on the first would be routed to
+a busy bank and lose its effect silently. A bank therefore holds the request for a set it
+does not own to be a caller bug, not a miss. `btb_flush` is the single exception — it carries
+no address, so it is the whole array's operation and no bank selection applies. Buffer
+depths (§7.1's `btb_install_buf_depth`, `btb_fill_buf_depth`) are per bank for the same
+reason: the buffer is the bank's.
+
 #### 1.6.2 cPred_v2 (gshare_v2):
 
 | Port | Signature | Semantics |
 |---|---|---|
-| `batch_lookup_req` | `{keys[16], count} → {taken_mask[16], sat_mask[16]}` | **Pure read** of counters at `(index(key_i, _ghr))`; zero SM touches; no `_next_*` writes (occupancy-unchanged is a §6 test). `sat_mask` bit i = "member i's counter is STRICTLY saturated in the direction `taken_mask` bit i predicts" — `3` for taken, `0` for not-taken, and deliberately NOT `2`/`1` (ADR-0050 D4/R4: the 2→3 step is what buys the hysteresis bit its whole function, so counting it as saturated would collapse the filter into train-on-mispredict-only). It is a wider decode of the word the direction test already reads, which is the reason it costs no access. Replaces v1 fused `lookup_req` (alloc removed). `index()` is normative — see the index rule below |
+| `batch_lookup_req` | `{keys[16], count} → {taken_mask[16], sat_mask[16]}` | **Pure read** of counters at `(index(key_i, _ghr))`; zero SM touches; no `_next_*` writes (occupancy-unchanged is a §6 test). `sat_mask` bit i = "member i's counter is STRICTLY saturated in the direction `taken_mask` bit i predicts" — `3` for taken, `0` for not-taken, and deliberately NOT `2`/`1` (ADR-0050 D4/R4: the 2→3 step is what buys the hysteresis bit its whole function, so counting it as saturated would collapse the filter into train-on-mispredict-only). It is a wider decode of the word the direction test already reads, which is the reason it costs no access. Replaces v1 fused `lookup_req` (alloc removed). `index()` is normative — see the index rule below | **ADR-0050 R10: the read is the WINDOW, not the member list.** `batch_lookup_req` carries `window_keys[16] / window_count` alongside `keys / count`: the BTB and cPred are read in parallel, so which slots hold branches is not known when the counter read is issued — the hardware reads every 2-byte slot in the window range and the consumer selects afterwards. `window_count = 0` means the member-counted access (what §1.6.2 described before R10 and what every pre-R10 measurement used). The window fields change **no answer**: `taken_mask` / `sat_mask` are keyed by batch position over `keys` exactly as before, so a slot the BTB did not name cannot influence a prediction. The keys are supplied by the requester because the last-2-byte rule is this section's, not the array's.
 | `update_hist_req` | `{taken_bit}` ×k ordered | Buffered into the existing pending array; applied in issue order by `up_process` (1 bit each, program order = records order) |
-| `train_req` | `{key, taken, ckpt_idx, filter_skip}` | Per-event counter training; image = ckpt at `ckpt_idx` (I1). `filter_skip` = "this member was predicted correctly AND its counter was saturated in that direction at predict time, so this write changes nothing" — ADR-0050 D4's bit as the resolve saw it, read from the row rather than from the table, because deciding it at the resolve would mean the RMW read the filter exists to avoid. It carries no direction of its own: on a correct prediction the predicted direction IS the resolved one. **Currently reported and censused only; the counter is written regardless** (the suppression is a separate decision, and it waits on the shadow numbers). **The key is `_last2byte_key(pc, inst_size)` with `pc = row.ft_wbase + 2*ft_off`** — derived by the caller (§3.3/§3.4), never carried. Where a slot is already last-2-byte addressed (BAC §0.2), the key is that slot directly; applying `_last2byte_key` to an already-l2b address double-rounds and is wrong for every 32-bit branch. Replaces v1's payload (`pc/uncond/bb_idx/restore_ghr/update_ghr/no_lookup/...` deleted — mode routing per §3.3) |
+| `train_req` | `{key, taken, ckpt_idx}` | Per-event counter training; image = ckpt at `ckpt_idx` (I1). A train is a counter write and nothing else (§3.8, ADR-0048): no mode routing, no squash flag, no corrective arm. **The write may be withheld before the request is issued** — ADR-0050 D6 decides at the resolve from the row's `sat_bitmap`, so a table is never addressed for an event whose cells are all already saturated in the direction the resolve agrees with; the request therefore carries no filter field, because a field the table had to see would mean the table had already been read. **The key is `_last2byte_key(pc, inst_size)` with `pc = row.ft_wbase + 2*ft_off`** — derived by the caller (§3.3/§3.4), never carried. Where a slot is already last-2-byte addressed (BAC §0.2), the key is that slot directly; applying `_last2byte_key` to an already-l2b address double-rounds and is wrong for every 32-bit branch. Replaces v1's payload (`pc/uncond/bb_idx/restore_ghr/update_ghr/no_lookup/...` deleted — mode routing per §3.3) |
 | `set_ghr_req` | `{g}` | **v2 new**: overwrite `_next_ghr ← g` (corrective §3.4-3; single writer besides the `update_hist` drain). **Intra-`up_process` order is normative: `update_hist` → `set_ghr` → `squash_to` → `train`** — truncation is last and touches no register state |
 | `squash_to_req` | `{ckpt_idx}` | **Truncate ckpt list strictly younger ONLY — no GHR write**. The register is written solely by `set_ghr_req` (§3.4-3) and by the `update_hist` drain, so §3.4's `g'` cannot be clobbered by a same-pass truncation |
 | `chkpt_alloc` | `{ghr} → idx` | ANB entry-alloc path only (§3.1 entry) |
@@ -245,6 +258,26 @@ The index is computed by each cPred's `_counter_index` and the key by
 (`slot_fold_for`) live in `interfaces/bpu_cpred_ifc_v2.py`, the contract both
 implementations share, so the fold cannot drift between them; TAGE's future
 `gindex` folds the same term.
+
+The **banked form** (`cfg_num_banks = 2^b > 2`, ADR-0050 D2 / ADR-0049 §10) splits
+the same expression instead of changing it:
+
+```
+bank_i  = ((key_i >> 1) ^ (key_i >> cfg_inst_shift)) & (num_banks - 1)   # slot ^ group
+index_i = ((group_i ^ fold_i ^ ghr) % (N >> b) << b) | bank_i            # both levels
+```
+
+The bank field is **raw PC bits** — taken before the fold and before the history,
+which are reduced into the WITHIN-BANK space and shifted above it, so no `ghr`
+value can move a member between banks (§10's "conflicts are engineered away, not
+arbitrated"). XORing the 2-byte slot index with the 4-byte group index is Grey
+code, and it is what lets ONE bank bit answer to both distinctions: a 4-byte
+branch's `key[1]` is fixed by its size, so its spread comes from the group bit;
+two 2-byte branches of one group share a group, so theirs comes from the slot bit.
+At `b = 0` the form reduces to the two lines above verbatim, which is what makes a
+`num_banks = 1` instance bit-identical to an unbanked one. Both engines take the
+field from one contract helper (`bank_field`), for the same reason they share
+`slot_fold_for` and `sat_in_dir`.
 
 - **The `>> cfg_inst_shift` is NOT redundant** with the `_last2byte_key`
   normalisation and **must not be dropped**. A 4B branch's key is always
@@ -390,8 +423,9 @@ the pipeline's FIFO structure rather than by a tag. Row identity and the resolve
 tag are unchanged (`bb_idx`; `(rob_idx, window-generation)` per ADR-0048 §2).
 
 **Arrays.** Both L1 and L2 are this block's storage: same window organization
-(§3.6), `L2Entries = 16 × L1Entries`, `L2Ways = 8`, **1R1W per array, read-first**
-(§7.1). cPred is likewise two-stage: **cPred-L1** = gshare or bimodal as §1.6.2;
+(§3.6), `L2Entries = 16 × L1Entries`, `L2Ways = 8`, **1R1W per bank, read-first** (§1.6.1,
+§7.1) — and the two arrays' bank counts are independent knobs, because they cut the same
+index space at different depths. cPred is likewise two-stage: **cPred-L1** = gshare or bimodal as §1.6.2;
 **cPred-L2** = selectable {gshare, TAGE} and it vets **every** BTB-resident member
 of the window with the bank/slot partition of §1.6.2's fold rule extended to the
 TAGE `gindex` (ADR-0049 §10/§11).
@@ -410,8 +444,7 @@ TAGE `gindex` (ADR-0049 §10/§11).
 | `seqnum` | SeqnumWidth | alloc (0) / fill-at-fill | debug only, no logic |
 | `ft_wbase` | AddrWidth | §3.1 step 6, by the **ending FT** | §3.3 commit-mode train; §3.4-1/2 derivation |
 | `ft_bitmap` | 16 bits | §3.1 step 6, by the **ending FT** (`bit_i = 1` iff some record has `offset == i`) | §3.4-2 `k_cnt`; commit-mode member identification. **This is the canonical member-set representation for the whole v2 frontend** — the FTQ's `slots_valid` (BAC §1.1 / delta §1.1) uses the identical bit-per-slot encoding, so the two agree bit-for-bit and no conversion exists at any boundary |
-| `sat_l1_bitmap` | 16 bits | §3.1 step 6, by the **ending FT**, from its own predict-time batch read | ADR-0050 D4's training filter at §3.8. Same slot key as `ft_bitmap`, same writer, same lifetime — which is what invariant I-A ("one member-bearing FT per BB") pays for: the member set is one bitmap deep, so a per-member snapshot rides it field for field and needs no structure of its own |
-| `sat_l2_bitmap` | 16 bits | §3.9 finalize, from the L2 vetting read the stage already performs per BTB-resident member | Same, for the **second** counter table. Two bits per member, one per table, because the two tables saturate independently (ADR-0050 R2): a member warm in L1 is not warm in L2, and one flag covering both would be a claim about "the branch" that neither table's state supports |
+| `sat_bitmap` | 16 bits | §3.9 finalize, as the conjunction of the ending FT's own predict-time batch read and the L2 vetting read the same stage already performs per BTB-resident member | ADR-0050 D4's training filter at §3.8: `bit_i = 1` iff **every** counter table that this member's training event will write is already saturated in the direction the row takes. Same slot key as `ft_bitmap`, same writer, same lifetime — which is what invariant I-A ("one member-bearing FT per BB") pays for: the member set is one bitmap deep, so a per-member snapshot rides it field for field and needs no structure of its own. ONE bit for the provider pair because the consumer withholds both tables' writes or neither, and ONE direction for both terms because the resolve's direction is the row's, not each table's — see ADR-0050 R5 for the case a per-table direction would latch |
 
 **`{ft_wbase, ft_bitmap}` — the BB member bitmap (R7/R11).** Built on the BB's
 **ending FT** (only an ending FT has BTB-hit cond members) and written into the
@@ -979,13 +1012,29 @@ resolve(ev):
              # training predicate only. 5b's agreement test is the array's job.
   arms     = ev.taken                                        # §3.5 condition 1
   if class(ev) is conditional and (resident or arms):
-        cPred.train_req{ key  = _last2byte_key(ev.pc, ev.size),
-                         taken = ev.taken,
-                         ckpt_idx = R.ckpt_idx }        # I1/H0-reader, unchanged
+        skip = resident and not ev.mispredict              # ADR-0050 D4's filter,
+               and bit(R.sat_bitmap, off(ev.pc))           # applied at §3.8's D6
+        if not skip:                                       # decision, not a hint
+            cPred.train_req{ key  = _last2byte_key(ev.pc, ev.size),
+                             taken = ev.taken,
+                             ckpt_idx = R.ckpt_idx }       # I1/H0-reader, unchanged
+        else:  count the EVENT as filtered and address no counter table
   if arms:
         §3.5 conditions 3-6 → btb_update_req(...)       # port-polled; the array
                                                         # applies 5b on the write
 ```
+
+**A training EVENT and a training WRITE are two things (ADR-0050 D6).** The event is
+always counted and always releases/installs whatever it owes; the *write* is what the
+filter withholds, and it withholds it **before the table is addressed**. Deciding inside
+a table would need that table's read-modify-write — the read is a port access, and it is
+the access this §3.8 port budget has never charged — so a late decision saves a write
+nobody contends for and buys nothing. The three conjuncts above are load-bearing:
+`resident` because `off(pc)` clamps an out-of-window PC to slot 0 (the same hazard §3.5's
+residency primitive exists to close), and `not ev.mispredict` because it is both the
+exemption and the direction source — on a correct prediction the direction the row took
+IS the resolved one, which is why neither the row nor `train_req` carries a direction
+field. `R.sat_bitmap` is that same row direction (§2.1).
 
 **Why `R.ckpt_idx` is the right image for *any* member.** `batch_lookup` reads
 `_state_ghr[tid]` **once** and derives every member's index from that one image,
@@ -1007,6 +1056,7 @@ an interior member exactly as it does the terminal's — which is what makes
 | Resident member, correct NT | **yes** — pulls toward weak-NT | no (condition 1 fails) |
 | Resident member, correct taken, record **agrees** | **yes** — **saturates** | request issued, **write suppressed** (5b, in the array) |
 | Resident member, correct taken, record **stale** | **yes** — **saturates** | request issued, **write repairs the cell in place** |
+| Resident member, correct prediction, `sat_bitmap` bit set | **event counted, write withheld** (D6): the request is never issued, so no counter table is addressed and no port is claimed | per 5b, independently — the install leg is not filtered |
 | BTB-miss, resolves taken | **yes** — seeds the counter the install asserts | yes (allocate) |
 | BTB-miss, resolves NT | **no** | no |
 | Always-taken class | **no** | yes (conditions 3-4) |
@@ -1340,6 +1390,7 @@ test).
 | per-member train | every member of a multi-member FT is trained, **once per member, by its own resolve event** — `IssueWidth_Branch = 1`, so one resolve and therefore one counter update per cycle (§3.8's Ports note; the transport is a single pending slot, no vector). The member's index is §1.6.2's **normative** rule — one shared `ghr` for the whole batch, per-member differentiation coming from `group_i` and the `slot_i` fold, i.e. from the member's own PC. **`H₀ << k_i | 0^k_i` is NOT an index expression** and must not be read as one: it is §3.4-2's GHR-repair formula, which folds the older members' outcome bits into the *history register*, a different object from the *counter index*. Written **only** by the resolve event (§3.8, ADR-0048 — the train modes this row once named are deleted) |
 | **index-rule pair** | two arithmetic properties of `_counter_index`, per cPred: **all-4B reachability** — N distinct 4B branches map to N distinct indices (kills any rule that drops `>> cfg_inst_shift`), and **in-group distinctness** — the two 2B slots of one 4-byte group never share an index (kills any rule that drops the `key[1]` fold). Pinned as arithmetic tests because weakening either term is *silent*: the counters still read and write, only accuracy moves |
 | **composition-order sweep** (2026-09-24) | across a `PYMTL3_SCHED_PERM_SEED` sweep: `i1_violation == 0` AND seed-identical cycle/commit counts — pins the two §4.6 parent edges. Required because the block suites pass under the WRONG drain placement (unit tests are schedule-blind to edge 2; measured 2026-09-24) |
+| **training-write filter** (ADR-0050 D4/D6/R5) | the row's `sat_bitmap` is a CONJUNCTION over the provider tables with BOTH terms tested against the row's own direction, and a set bit costs no access at all. Pinned as four separate claims: a filtered event leaves the table unaddressed (a `rdy()` spy must not see a request) while the event is still counted; a mispredict is exempt even on a saturated cell, and an out-of-window PC may not borrow slot 0's bit; one unsaturated table clears the shared bit and both legs then write; and **opposite** saturations (L1 at 3, L2 at 0) must clear it too — under a per-table direction they AND to 1, the write that could move the cell is withheld, and the bit that its own value set keeps it withheld (a latch, not the one lost step a stale bit costs). Mutation-checked: sampling the L2 term against L2's own direction fails the last pin |
 
 **No-fallback posture (R15).** These are **assertions that fail the
 simulation**, not tolerant paths: `alloc_total == rel_commit + rel_squash`;
@@ -1365,7 +1416,7 @@ BPU's pre-call assert makes it unreachable from this block.
 | `requiresBTBHit` | true | unchanged |
 | `updateBTBAtResolve` | true | composed default (§3.5). **Renamed from `updateBTBAtSquash`** — ADR-0048 R6 moved the install to the resolve event, so the old name became false on the day it moved |
 | ~~`cfg_cpred_train_mode`~~ | — | **DELETED (ADR-0048).** One writer (§3.8); `commit` mode was never constructible, and the "`commit` required for TAGE" rationale is void (§3.3, ADR-0048 §4) |
-| `cpred_table_ports` | 1R1W **per bank** | §3.8/§7: one batch read + one train write per cycle. The **bank count is the throughput term**, not the port width: a batch read of `k` members is served as one counter per bank in the same cycle, and a second training write in the same cycle is conflict-free only when the two members fall in distinct banks (§1.6.2's bank field, `bank = (key >> 1) & mask`, is the member's own PC slot, which is what makes one FT's members land in different banks *by construction*). **Read-first**, collisions counted not asserted. `IssueWidth_Branch = 1` bounds the write side at one per cycle regardless of bank count (§3.8) |
+| `cpred_table_ports` | 1R1W **per bank** | §3.8/§7: one batch read + one train write per cycle. The **bank count is the throughput term**, not the port width: a batch read of `k` members is served as one counter per bank in the same cycle, and a second training write in the same cycle is conflict-free only when the two members fall in distinct banks (§1.6.2's bank field, `bank = ((key >> 1) ^ (key >> cfg_inst_shift)) & mask` — the PC's slot index XOR its 4-byte group index, is the member's own PC, which is what makes one FT's members land in different banks *by construction*). **Read-first**, collisions counted not asserted. `IssueWidth_Branch = 1` bounds the write side at one per cycle regardless of bank count (§3.8). **A filtered event claims neither the W port nor the RMW's read** (ADR-0050 D6): the omission is decided from the row's `sat_bitmap` before the bank is named, which is the only placement where it saves an access — the read the RMW performs is the access this row has never charged, and D6 is what makes that charge |
 | `bpuLatency` | 1 | **fixed for the one-cycle configuration.** The multi-cycle (L1/L2) configuration replaces it with `L2Enable` + `predict_latency` and an L1 stage of 1 cycle — §7.1, ADR-0049 §12 |
 | `instShiftAmt` | 2 | cPred key path only; BTB uses FT_SHIFT=5 window math instead. It sets the counter table's group granularity to 4 bytes; the slot fold above (§1.6.2) is what restores 2-byte resolution |
 | `SLOT_FOLD_MASK` | 0x01000193 (odd, fixed) | §1.6.2: XORed into the counter-index group when `key[1]` is set. Not a config knob — the oddness is the property the tests pin |
@@ -1378,7 +1429,11 @@ BPU's pre-call assert makes it unreachable from this block.
 | `predict_latency` | 2 | L2 response latency, **also** the in-flight bound and the skid depth. L1's stage is **1** and is not a knob |
 | `L2Entries` / `L2Ways` | 16 × `L1Entries` / 8 | L2 capacity and associativity; same window/slot organization as L1 (§3.6) |
 | `cPred_L2_type` | `gshare` | **{gshare, TAGE}**. No single-cycle TAGE configuration exists (GK-2); TAGE arrives with phase 2B |
-| array ports | 1R1W each, **read-first** | Write priority and drop rules in §3.9; a lost L1 *update* is recoverable, a lost *fill* is not |
+| array ports | 1R1W **per bank, per array**, **read-first** | Write priority and drop rules in §3.9; a lost L1 *update* is recoverable, a lost *fill* is not. The bank that serves a request is selected by the requester from §3.6's set index (§1.6.1), never by a shared guard. **On a counter array a write IS a read-modify-write**, so a training occurrence occupies the bank's READ port as well as its write port: the read a bank must serve in a cycle is `predict reads + trains`, not `predict reads`. Read-first then has real content — it arbitrates a predict read against a *maintenance* read, and what waits is the UPDATE, never the prediction, so banking's cost lands on counter latency and its benefit on predict throughput. This is also why D6's suppression (§6.5) is a port saving and not merely a write saving: the withheld access is the RMW's read |
+| `btb_num_banks` (L1) / `btb_l2_num_banks` (L2) | 1 / 1 | `2^n ≤ num_sets`, both levels' counts independent (ADR-0050 R2). A bank owns WHOLE sets — the target pool, the LRU row and the slot claims are set-local, so a bank that split a set would re-couple what banking separates. Throughput claim: one merged window write per bank per cycle, and one buffered MRU promotion per bank per cycle. **The committed stream does not depend on this knob** (verified byte-identical at 1 and 4 banks), while the cycle count does — more banks retire the same instructions in fewer cycles, so this is a performance parameter, not a semantic one |
+| `btb_install_buf_depth` / `btb_fill_buf_depth` | 8 records / 1 window | **Per bank**, and two knobs because the entries have different widths (ADR-0050 R3): an install's entry holds one record and is droppable (§3.9), a fill's holds a whole window and is never droppable, so a fill must never wait on install traffic and the two may not share one buffer |
+| `cpred_train_buf_depth` | per bank, both levels | Training writes, one counter cell per entry (ADR-0050 R3); cPred's own bank count is D2 and is still open |
+| `cpred_num_banks` (L1) / `cpred_l2_num_banks` (L2) | 1 / 2 | The bank field is `(slot ^ group) & (N-1)` from the counter key (§1.6.2, ADR-0050 R6) — a function of the key alone, so **no path history, slot fold or checkpoint image can move a member between banks**, which is what makes both columns of a bank sweep mean one thing. Two effects share the word "bank", and only one of them is throughput: the bank field is also the low bits of the counter index, so raising `N` spends `log2(N) − b` index bits and **re-aliasing changes predictions and therefore cycles**; the port effect changes nothing at all until a request can be refused (with the counts as shipped, no request ever can). Measured consequence: at a fixed intra-cycle schedule the L2 bank sweep runs 1 → 16 banks with a cycle count flat to the unit, while the collision column falls 16280 → 44 (ADR-0050 D2/R9). The knob is therefore a **sizing** parameter, not a performance one — a port saving only becomes a cycle saving when §7.1's read-first law is implemented as a refusal, which is ADR-0050 D3 |
 | `maxFTPerCycle` | **1** | Asserted by BAC; the §6.1 bound is `predict_latency × 1` |
 | TAGE: `numTables`, per-table lengths, banks | typical values, all configurable | The bank bit comes from the PC's 2-byte slot field; folded path history touches index bits **above** it (§1.6.2, ADR-0049 §10/§11) |
 

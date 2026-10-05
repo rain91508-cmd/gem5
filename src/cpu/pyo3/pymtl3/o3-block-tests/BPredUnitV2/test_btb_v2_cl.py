@@ -1,8 +1,17 @@
-"""Tests for BTBv2CL — window-organized BTB (CL level), v2 frontend.
+"""Tests for the BTB_v2 storage laws — on `BTBBankV2CL`, the component that holds them.
 
 Spec: `docs/block_spec_cl/BPredUnit_CL_v2_Block_Spec.md` — §1.2 (ports),
 §1.6.1 (sub-block ports), **§3.6 (storage — the primary reference)**, §7 (params).
 Plan: `docs/superpowers/plans/2026-09-20-plan-v2-tdd.md` §4 (Layer 1).
+
+#52 moved this file's DUT from `BTBv2CL` to `BTBBankV2CL`, and the reason is that
+the two are no longer the same component: the array is now a partition of banks
+with no storage of its own, while everything §3.6 pins — the window organization,
+the per-set target pool, the per-set LRU row, admission 1-4, the re-tag destroy —
+is a property of ONE bank's sets.  A bank constructed with `cfg_num_banks=1` owns
+every set of the array, so its LOCAL set index is the array's GLOBAL one and not
+one expectation below changes.  The array's own laws (routing, per-bank ports, the
+flush broadcast, the census sum) are pinned in `test_btb_v2_ports.py`.
 
 TDD: every test below was watched fail (RED) before the production code that
 makes it pass was written; the RED evidence is quoted in the Layer 1 report.
@@ -32,7 +41,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(__file__))
 
 from conftest import tick
-from o3.btb_v2_cl import BTBv2CL
+from o3.btb_bank_v2_cl import BTBBankV2CL
 from o3.interfaces.bpu_btb_ifc_v2 import (
     BTBFlushReq,
     BTBUpdateReqV2,
@@ -57,13 +66,20 @@ def make_btb(
     cfg_ft_size=FT_SIZE,
     cfg_num_threads=1,
 ):
-    """Construct a BTBv2CL DUT with real pymtl3 simulation setup."""
-    dut = BTBv2CL(
+    """Construct a one-bank BTB DUT with real pymtl3 simulation setup.
+
+    `cfg_num_banks=1` is the degenerate partition: this bank owns all
+    `cfg_num_sets` rows, so the array's set numbering and the bank's local
+    numbering are the same numbers (§3.6's index law with no bank field).
+    """
+    dut = BTBBankV2CL(
         cfg_num_sets=cfg_num_sets,
         cfg_ways=cfg_ways,
         cfg_tag_bits=cfg_tag_bits,
         cfg_ft_size=cfg_ft_size,
         cfg_num_threads=cfg_num_threads,
+        cfg_num_banks=1,
+        cfg_bank_id=0,
     )
     dut.apply(DefaultPassGroup())
     dut.sim_reset()

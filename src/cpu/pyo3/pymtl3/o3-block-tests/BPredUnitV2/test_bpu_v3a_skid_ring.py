@@ -248,7 +248,12 @@ class TestT3aBoundRefusal:
         ), "the violating window left no record in the pending buffer"
         assert dut._pending_accept[0] == 2, "two marks, not three"
         assert dut._pending_predict[0] is None, (
-            "a violation buffers no register effects either"
+            "a violation buffers no register effects either. NOTE: with the "
+            "transport armed this slot is never written at all (the accept leg "
+            "allocates nothing and `_do_finalize` returns its effects to "
+            "`up_process`), so this arm can only fail if the callee starts "
+            "buffering a record it has no row for. The arm that actually bites "
+            "is the `(accept_count, finalize_count) == (2, 2)` equality below."
         )
         # bound accepts + one emit per cycle: draining both takes `bound`
         # cycles for the head plus one per further window.

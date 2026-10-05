@@ -6,6 +6,313 @@
 
 ***
 
+Last updated: 2026-10-04 (**R_VAR fixed on `bpred_unit_v2_cl.py` — the finalize stage stops writing
+callee buffers. Uncommitted, no behavior change, and it produced the strongest evidence yet for #57:
+a COMMENT moves the cycle count by 24%.**
+
+Verified all three findings at lines 1001/1002/1280 (the previous agent quoted 941/942/1196 — that is
+pre-merge numbering): `_pending_predict`, `_pending_finalize` and `_pending_provisional_alloc` were
+each written by a callee method AND from `up_process` (through `_do_finalize` and through
+`_alloc_pair` reached by it), which falsified the declaration block's own header — "Layer 1 buffers
+(written ONLY by the callee methods)". No clobber was possible: `_do_finalize` runs only under
+`_cfg_l2_enable`, and the callee's `_pending_predict`/`_alloc_pair` sites only under `if not l2:`, so
+the finding indicts the *stated* law, not a live race. Split exactly as the checker advises:
+`_do_finalize` now **returns** its row-effect tuple and `up_process` applies both producers through
+one new `_apply_predict_effects(tid, p)` at the same point in the pass; the finalize census pays
+`_next_finalize_count` directly (it is Layer 2-4, so it needs no pending mark); and `_alloc_pair`
+keeps the T1 tripwire while the actual `hist_alloc`+`cpred_chkpt_alloc` spend moves to a new
+`_spend_alloc_pair` that only `_do_finalize` calls, so the provisional census is written by a callee
+context alone. The previous agent's defence — that the split contradicts the ruling because a second
+pending buffer would need an R20 `rdy()` guard — is **inverted**: R20 governs *callee* buffers, and a
+return value is not one. Pins moved with the mechanism: T1's "no finalize yet" now also reads the
+accumulator (`_next_finalize_count == 0`), and the skid-ring's `_pending_predict is None` arm is
+annotated as unarmed-by-construction with the `(accept, finalize) == (2, 2)` equality named as the
+arm that actually bites.
+
+Verification. `cl_checker --fv-strict o3/bpred_unit_v2_cl.py` from `pymtl3/`: **39 errors / 3
+warnings, against 42 / 3 measured on the same file before the edit — the 3 R_VAR errors are gone and
+nothing new appeared.** BPredUnitV2 481 passed + 1 xfailed, BACV2 109, FTQ 168, Commit 70, FrontEnd
+19, each in its own directory. The gate is `tools/run_o3_trace.py <elf> --no-ifc-trace
+--no-line-trace --seed 1 -o <dir>`, seven ELFs, streams normalized by dropping `seq=` and the
+`(a3=P86)` annotations: **7/7 PASS and the committed streams are byte-identical to a tree holding
+HEAD's file verbatim** (six differ only in the `# HALTED cyc=` trailer). But that same control
+experiment says the cycle column cannot be read as an effect of this change: `rv64ui-p-add` prints
+**CYCLES=1872** on the edited tree and **2456** on HEAD's file, while inserting **one comment line**
+at line 1 of `bpred_unit_v2_cl.py` in the copy — `diff` against HEAD is that line and nothing else —
+prints **1870** with the same byte-identical stream. A comment moves the figure by 24%; the refactor
+lands 2 cycles from the comment-only control (trailers 1869 vs 1867). **#57 is therefore not merely
+block-order sensitive but line-position sensitive, and any cycle claim that has not held the source
+file byte-stable is measuring the schedule, not the model.**
+
+Previous entry follows.
+
+Last updated: 2026-10-04 (**ADR-0050 R9+R10 COMMITTED as `43fa9bab43` — fold bank field,
+cPred-L1 16 banks × 2R1W, cPred-L2 32 banks × 1RW, and the counter read is the WINDOW, not the
+member list. Gate run and passed with one figure re-baselined; D3's buffer still does not exist, so
+`train_defers` is demand rather than latency.**
+
+Premise, from the user: the BTB and cPred are read in **parallel**, so which slots hold branches is
+unknown when the counter read issues — and the model's BTB-filtered read (`bac_v2_cl.py:1114-1150`)
+was describing an access the hardware cannot make. Landed: `bank_field(..., field="fold")` with the
+slot parity in the field's **top** bit (in a low bit it is wasted on 4-byte code — R6's objection to
+the plain slot field still holds); `CPredNumBanks 1→16`, `CPredL2NumBanks 2→32`, port classes
+threaded BAC→BPU→both engines; `window_at(keys,count,ghr)` on **both** engines returning per-slot
+VALUES (a mask cannot express R5's disagreement case); L2's vetting stage went from k `counter_at`
+calls to one window read plus k selections; the census became port-class aware. Measured on
+`median --l2 1 --seed 1` to halt: L1 **180,656 reads, 0 collisions, 0 defers**; L2 **245,760 reads +
+1,104 writes, 1,174 collisions and train_defers = 1,174 — equal**, because read-first means a
+prediction never loses the port to its own maintenance. Cycles at 16 banks are IDENTICAL under Grey
+and fold (48,220), which separates what the word "banking" had been covering: the field moves port
+pressure only, the count moves the within-bank modulus and therefore predictions. Two things came out
+of the tool's own asserts rather than from review: my `reads == served + over` identity was stale
+against the shared-port class (it raised on the first armed run), and R14a fired on the window read
+sharing `_pending_batch_reads` with the accept read — the same one-writer rule that split
+`batch`/`cell` earlier today. Verification: BPredUnitV2 481 + 1 xfail, BACV2 109, FTQ 168, Commit
+70, FrontEnd 19; `cl_checker --fv-strict` over the six touched files **76 findings vs 74 at the HEAD
+baseline**, the 2 extras being R30 warnings that L1's new `window_at` is not re-exported at the BPU —
+true, and not waivable from a construction inside an `if/else`, so recorded rather than suppressed.
+GATE RUN, and it passes: 7 ELFs × two trees through `run_o3_trace.py --seed 1`, streams normalized by
+dropping `seq=` and the `(a3=P86)` rename annotations. **Six of seven are byte-identical in committed
+stream AND identical in cycles** (add 2456, bge 2729, bne 2485, lw 1734, sw 2395, add_uw 2458) — R10
+moved nothing for them, which is the small-key-set case of the 48,220 finding: no within-bank
+aliasing, so a bank count or field permutes labels without moving a value. **The seventh,
+`rv64uziccid-p-ziccid`, is `1791a1792,1816`: insertions only, zero deletions, and every inserted line
+in the tohost/exit region** — the test body commits identically and the cycle figure moves
+7355 → **7469**, which is the one re-baselined number this package produces. 7/7 `RESULT: PASS` on
+both trees.
+
+Two tool facts the gate exposed and that every earlier cycle figure inherits. (1) The gold-trace diff
+diverges at **instruction #38 for all seven ELFs on BOTH trees** — one extra retired instruction at
+`0x800000e0` in the init trampoline (`seq` jumps 208 → 313 there, i.e. a replayed instruction the
+model commits and Spike does not), shared startup code, pre-existing, and NOT R10's; recorded as an
+open item rather than treated as a pass/fail signal. (2) **Three harnesses, three cycle bases** for
+the same ELF on the same tree: `rv64ui-p-add` = 2454 (`commit_log`), 2456 (`run_o3_trace`), 1870
+(`transport_census`). The last is not a rounding difference — the census harness stops at a different
+point — so D2/R9/R10's percentage claims are only comparable *within* their own tool, which is now
+stated wherever one is quoted.
+
+STILL OPEN: D3's buffer + `(bank, idx)` bypass, without which `train_defers` is demand and not
+latency.
+
+Previous entry follows.
+
+Last updated: 2026-10-04 (**ADR-0050 R9 + #57: a counter write is a read-modify-write, and the
+model's cycle count depends on intra-cycle block order — in the DARK configuration too. Found by
+asking one question about bank alignment — the answer split in half, and each half cost something.
+Model files touched: both counter engines + the census tool. Nothing committed.**)
+
+**The question.** Do the read and write paths agree about which bank a key lives in? **The BANK
+agrees by construction**: `bank_field = (slot ^ group) & mask` depends on the key alone — no `ghr`,
+no fold, no image — which is why reduce-then-shift stayed load-bearing, and
+`test_the_history_never_moves_a_member_off_its_bank` pins it. **The CELL agrees only conditionally**:
+the predict read hashes the live register, the train hashes the checkpoint H0 captured at accept,
+and those are the same value because ADR-0048 makes the resolve train at the image that predicted —
+except on `_do_train`'s documented fallback (no live ckpt at `ckpt_idx`), where they are not. So
+**D3's bypass must forward on an exact `(bank, idx)` match**; keyed on the bank it would forward a
+counter from a different cell whenever the images disagree, and keyed on the key it would forward
+across images. Recorded before the bypass exists so it cannot be designed wrong later.
+
+**What it exposed in the instrument.** `_do_train` computes `min(c+1,3)`/`max(c-1,0)` FROM THE CELL,
+so every unsaturated train reads the array. The census filed it under writes only, which made
+§7.1's "1R1W per bank, **read-first**" look vacuous — there was nothing to arbitrate because half the
+read demand was invisible. Corrected in both engines: a third per-bank vector `_pending_rmw_reads`
+(own writer, R14a), `port_reads = predict + rmw`, a reported `port_rmw_reads`, and
+`port_rw_conflicts` keyed on the **predict** reads only — a train is not a second requester
+contending with itself. Restated on `median` dark (cPred-L1, to halt): collisions
+15524→**15616** @1, 8823→8881 @2, 3272→3334 @4, and **0→57 @16** — the rise at every row is exactly
+the `rw` count, and **all 57 residual collisions at 16 banks are maintenance**, 0.12% of cycles.
+That answers the worry that a wide predictor starves training: it would need a window with a member
+in every bank, and measured `k` never approaches 16. It also gives D6's filter a port number:
+`train_filtered = 2006` means 2006 RMW reads never happened against 1106 that did — the saturation
+bit removes about twice the read traffic it removes write traffic, which §6.5 claimed in words.
+
+**Cycle counts are harness- and order-dependent; the committed result is NOT — and the stronger claim
+I wrote earlier today is retracted by a stream diff.**
+Restating `median --l2 1` gave 43550 where the same morning's table said 47633. The A/B: new tree
+unpinned **43550 (3/3 identical)**, HEAD-baseline copy unpinned **44326 (2/2)**, and BOTH trees at
+`--seed 1` AND `--seed 2` → **47633**, exactly the recorded number. The trees' 7-ELF dark commit
+streams are byte-identical at unchanged cycles (2454/2727/2483/1732/2393/2456/7353, `diff -q` on all
+seven), so a 9.4% armed swing is produced by *nothing but the order of `@update_once` blocks inside
+a cycle* — `DynamicSchedulePass._perm_seed` unset plus the tool's `random.seed(42)` makes that order
+deterministic per tree, which is why each tree repeats its own answer so convincingly. **Dark moves
+the same way in that harness** (44519 unpinned → 47535 at `--seed 1`, +6.8%) and its predict reads
+moved with it (24521 → 25618) — which I read as "a different number of predictions is a different
+execution". **The stream diff refutes that**: the same ELF through `commit_log.py` at `--seed 1`, 2, 3
+and unpinned commits an **identical 18,290-line instruction stream** — same PCs, same architectural
+values — with cycles differing by **one tick** (47536 vs 47535) and its speculative counters by
+~0.01% (FTs predicted 28700 vs 28703); the only content differences are the `(a3=P86)`
+physical-register annotations, which ride Python object order. So order moves **timing and burned
+speculation, not the program** — a performance-model precision issue, which is how #57 is now scoped,
+and nothing in the geometry ruling depends on it. Two instrument facts fell out of the same test:
+`commit_log` and `transport_census` are **not interchangeable** (same ELF, same tree — `add` reads
+2454 in the gate, 1870 in the census), so a cycle figure must name its tool as well as its seed; and
+the census harness is the only place the order sensitivity shows. What still stands: this morning's
+L2 cycle column (including "+0.08% = free at 16 banks") is void as a comparison, and the ordering
+claims are restated at both orders in R9 (**4 banks best, 16 worst, in both**; the price itself moves
++4.1% → +1.4%, so a percentage without a tool-and-seed label is not a measurement).
+
+**Verification.** BPredUnitV2 **477 + 1 xfail** (474 + 3 new pins: a train with no predict still asks
+for a read; a predict + a train on one bank are two reads; the forced write-collision pair now
+asserts both halves and `rw=0`), BACV2 109, FTQ 168, Commit 70, FrontEnd 19;
+`cl_checker --fv-strict` on both engines **0 errors / 27 warnings / 10 waivers, identical to the
+HEAD-baseline copy** (the 27 are pre-existing R30s on `chkpt`). Model files touched:
+`gshare_v2_cl.py`, `bimodal_v2_cl.py`, `tools/diag/transport_census.py`; docs: ADR-0050 R9,
+spec §7.1's array-ports row.
+
+Previous 2026-10-04 entries below.
+
+Last updated: 2026-10-04 (**#49's bank-count sweep RUN — the curve is measured, and it does not
+license a default change. No model file touched; ADR-0050 D2 + this board + the plan record it.**)
+
+`tools/diag/transport_census.py --l2 1 [--cpred-banks N | --cpred-l2-banks N]`, 34 cells sized to
+finish in one sitting: cPred-L1 at 1/2/4/16 **dark** and cPred-L2 at 1/2/4/8/16 **armed** on
+`median` to halt, `rv64ui-p-add` as the zero-signal control, `dhrystone` on an equal 25k window,
+3-draw repeats to fix the drift floor (reads ±0.1% — a floor on the CENSUS COUNTERS in the dark
+configuration, wrongly quoted the same day as if it bounded the cycle column too; see the entry
+above). Four results, one of them structural and new to the ADR:
+
+- **The demand is real and concentrated where ADR-0049 put it.** L2 armed: collisions
+  16159 → 8942 → 3180 → **0** from 1 → 2 → 4 → 16 banks; L1 dark 15524 → 8823 → 3272 → **0**.
+  `add` reports **zero at every count on both levels** (22 and 25 reads), exactly as `kmax = 1`
+  predicts — so the ISA corpus cannot price this knob and would have concluded "banking is free".
+- **The curve plateaus before it is flat, at the number the arithmetic gives.** 3180 @4 → 3185 @8.
+  `slot ^ group` is a bijection over `2^b` CONSECUTIVE slots; a 16-slot window has 8 duplicate-bank
+  pairs at 8 banks, so whole-window conflict-freeness needs `num_banks = slots = 16` and anything
+  in between pays the entropy without buying the guarantee.
+- **The cycle column is a price — and it is one schedule's price.** L1@16 costs **+4.1% cycles against the
+  shipping @1 row (+5.4% against the fastest row) at zero predict-collisions**; L1@4 is the fastest
+  cell (−1.2% vs shipping) with 13% collisions. Re-run at a pinned seed the same series reads
+  47535/46779/**46161**/48220: **4 banks still best, 16 still worst, and the price itself moves to
+  +1.4%**. Nothing stalls yet, so every cycle move is the index change re-aliasing branches — a
+  configuration can be *paid* to bank; the ordering is robust, the percentage is not.
+- Balance is layout, not structure: `median`@4 reads `[5550, 10591, 8727, 23]`, `add`@4
+  `[4, 2, 7, 9]` all-live where the same cell under the pre-R6 slot field read `[0, 25]`.
+
+**Ruling taken on this evidence — ADR-0050 R8:** `CPredNumBanks` stays 1, `CPredL2NumBanks` stays
+2 — the collision column becomes cycle counts only once a collision can cost a cycle, which is D3.
+L2@16 is recorded as the first candidate to move, **and it now waits on #57 as well as on D3**: the
+armed cycle numbers it would be judged on are schedule-order dependent, so "free on today's
+instrument" was never a measured claim. The
+sweep is an input to #48 (D2 part 2 per-bank guard + D3 bypass), not a verdict; re-running this
+table after D3 is the check that the guard does something. T7d's write-**law** half is filed open.
+2A.8d/2A.8e/R6/#54/#32 are committed as `0bfb5d9048`; this record is uncommitted and no push
+was made or implied.
+
+Previous 2026-10-04 entries below.
+
+Last updated: 2026-10-04 (**#54 and #32 CLOSED — no model behavior changed in either; both were
+questions left standing. ADR-0050 gains R7, and the only code touched is a comment block.**)
+
+**#54 (BTB flush surface) → ruled "keep the broadcast, do NOT componentize it"** (ADR-0050 R7;
+`btb_v2_cl.py`'s port block corrected). The task's own worry — that an AND-over-banks guard
+"costs a bank sweep its exactness" — is false here, and not by luck: a bank's flush latch is set
+by the broadcast and cleared by the same cycle's `up_process`, so `rdy()` can only be False
+because a flush is already buffered *this* cycle, and with the one caller the array has the AND
+refuses the whole broadcast rather than admitting a partial one. Per-bank flush CALLERS are the
+actively bad option: they would let a caller invalidate a strict SUBSET of banks, the exact state
+§1.6.1's "carries no address" carve-out exists to make unrepresentable and `L1 ⊆ L2` cannot
+describe. Deleting it as dead was rejected on evidence — `git show 99fa4646bf^` of v1's BPU has
+**no caller either**, so this is a specified port that never had a driver, not a v2 regression,
+and removal means rewriting §1.6.1/§3.6/§4.6/§7.1 to delete a surface whose only defect is an
+unconnected event. **What that leaves is filed, not hidden (#55):** `fetch_cl.py:534` issues an
+I-Cache invalidate on a committed store / `fence.i` and stops there, so the BTB keeps records for
+bytes that are gone — not a correctness hole (the stale target is caught by the mispredict it
+causes, which is why `rv64ui-p-fence_i` passes and no suite sees it) but an accuracy gap, and the
+driver this port waits for.
+
+**#32 (resolve names a dead ROB slot) → closed by measurement at the commit boundary, both
+sides.** The defect had already been fixed, merged, gated AND committed by `b874293a19` (P1
+positional stale-drop + P2 squash-tail bound + WB window hold); what survived was the residual I
+filed while retracting a weak-sampling claim about it, never re-tested since. Measured today,
+each tree with its own `tools/diag/commit_log.py --max-cycles 20000`, every process a fresh hash
+seed: parent `e96ab4aaac` raises on `rv64mi-p-pmpaddr` **8/8** (deterministic there); the fix
+commit raises **0 in 4 draws each** over `pmpaddr`/`ma_fetch`/`zicntr`/`instret_overflow`/`bgeu`
+(20 runs, all halt); this session's tree **0 raises in 40 draws** over `bge`/`bgeu`/`bne`/
+`pmpaddr`/`instret_overflow`. Two corrections on the record: the parent's failure is
+DETERMINISTIC, so "only under the unpinned schedule" described the bge/bgeu exposure and not the
+defect; and P1 deliberately KEEPS the raise for positions no SQUASHING SRE covers — the §6 law was
+narrowed, not removed, and now has a measured negative case on four ELFs. Also recorded against
+me: `rv64ui-p-bgeu` did not reproduce at the parent in 8 draws (0/8) though the original note
+claimed 2-of-5 there, which is what a rate at n=5 and a rate at n=8 both being honest and still
+disagreeing looks like.
+
+Previous 2026-10-03 entries below are in reverse order except that 2A.8d precedes 2A.8e/R6;
+left as-is rather than churned.
+
+Last updated: 2026-10-03 (**2A.8d / #50 LANDED, uncommitted — ADR-0050 D6 enabled, and it
+landed as R5: the BB row's two saturation bits became ONE, sampled for both provider tables
+against the row's own direction.** `_train_both_tables` either issues both counter legs or
+counts one filtered event; `CPredTrainReqV2.filter_skip` and the tables' `sat_skip_*` censuses
+are deleted, because grading a skip needs the RMW read the suppression exists to remove. The
+per-table reading was not merely imprecise, it latched: L1 at 3 with L2 at 0 on a correctly
+predicted taken branch ANDed to 1, withheld the only write that could move L2's cell, and
+re-read the same saturated value on every pass — while `_vet_l2_members` incremented
+`member_disagreements` for that very member in that very cycle. Measured
+(`tools/diag/transport_census.py`): lrsc `cpred.train_filtered = 1007` of 1030 events, dark and
+armed alike, writes 23/23; add 13, bge 7; `pair_skew` 0 everywhere. Gate
+(`tools/diag/commit_log.py --max-cycles 20000`, 7 ELFs): commit streams byte-identical to
+pristine HEAD, 0 diff lines on all seven, cycles 2454/2727/2483/1732/2393/2456/7353 unchanged.
+Suites BPredUnitV2 456 + 1 xfail, BACV2 109, FTQ 168, Commit 70, FrontEnd 19. Docs: ADR-0050
+R5 added + D4/D6/D1 status, spec §1.6.2/§2.1/§3.8/§6.5/§7.1. Open from this package: R1's
+bypass law is still a spec rule the model does not implement (stays with D3), and
+`test_frontend_v2_compose.py` needed #52's bank routing — a migration miss now closed.)
+
+***
+
+Last updated: 2026-10-03 (**2A.8e + ADR-0050 R6 LANDED, uncommitted — cPred's bank field is now
+`slot ^ group` (Grey code), after the group field this package first ruled was measured and
+reversed inside the same session.** The per-bank port census (both engines, on the array:
+`port_reads` / `port_read_accesses` / `port_read_collisions` + write and read-write arms + the
+per-bank vector) and `params.CPredNumBanks` are as filed below; what changed is the field the
+census exists to evaluate. `bank = (key>>2) & mask` — ruled on my analysis that the slot bit's
+low bit is dead on 4-byte-aligned code — took `median`'s vetting collisions at the shipped
+2-bank default from 8937 to **12977**, because compressed code makes co-located 2-byte pairs
+commoner than the reasoning assumed. The XOR keeps both distinctions: **8942 @2** (ties slot),
+**3180 @4** (best of the three), and `add`'s dead banks gone (`[14, 11]` vs slot's `[0, 25]`).
+Still PC-only, so §10's "engineered away, not arbitrated" holds; the residual is a counted
+port collision where a window straddles a group boundary (8 members over 4 banks = 4
+collisions), pinned rather than glossed. Gate unchanged by the reversal: seven dark ELFs
+byte-identical at unchanged cycles; 474 + 1 xfail / BACV2 109 / FTQ 168 / FrontEnd 19 /
+Commit 70; both engines, the contract and `params.py` checker-clean, BPU at its own baseline.
+Spec: §1.6.2 now states the banked index form (it never had) and §7.1's port row carries the
+new expression. On the record: this is the second ruling in two days this package measured into
+a reversal — a field choice whose candidates differ by code density is not settled by argument.)
+
+Previously **2A.8e / #45 + D2-part-1 LANDED, uncommitted — cPred's
+"1R1W per bank" became a measured fact instead of a label.** Both counter engines carry a
+per-bank port census on the array (`port_reads` / `port_read_accesses` /
+`port_read_collisions` + write and read-write arms + the per-bank vector), cPred-L1 gets
+`params.CPredNumBanks` threaded through BAC like L2's already is, and
+`tools/diag/transport_census.py` gained `--cpred-banks` / `--cpred-l2-banks`. Gate: seven ELFs
+byte-identical at unchanged cycles (2454/2727/2483/1732/2393/2456/7353); BPredUnitV2 472
+(+16 new pins), BACV2 109, FTQ 168, FrontEnd 19; `cl_checker` clean on both engines and
+params. Three findings, one of them a correction to the ruling: `median`'s vetting path wants
+2.7 cells per read-cycle and reports **16159 collisions at 1 bank → 0 at 8**, so D2's demand is
+real and invisible on the ISA tests (`kmax = 1`); the collision column moves the write column
+too (1166→1080→1153→1184), which is the index-entropy cost arriving in the same run; and
+**`bank = (key >> 1) & mask` wastes its low bit on 4-byte-aligned code** — a 4B branch's
+last-2-byte key is always on an odd slot, so `add` puts everything in bank 1 at 2 banks and
+leaves 4 of 8 banks empty at 8, making `b` nominal banks `b/2` effective (read `bank_reads`,
+not the knob). Also found: `BimodalV2CL._batch_lookup` answered its two masks with two loops
+over the same cells — the second access D4's own comment forbids — now one pass, carried by the
+both-engine pins since the composed default is gshare.)
+
+Previously **#52 LANDED, uncommitted — the BTB's ports became components: one
+`BTBBankV2CL` child per bank owning its sets, its install and fill buffers, its write port and its
+depth-1 MRU slot, and `BTBv2CL` left with NO addressed port at all (only the flush broadcast, routed
+accessors and census sums). The reason is the guard: a CL `rdy()` takes no argument, so a port shared
+by banks can only say "SOME bank has room" (the §1(a) silent drop) or "EVERY bank has room" (safe,
+worth nothing); per-bank ports make it exact because the requester is the only party holding the
+address. Gated on commit-stream identity, not cycle parity — the logs are byte-identical across banks
+1/2/4, and identical against HEAD on all seven ELFs with no schedule pin at all; BPredUnitV2 446+1xf, FTQ 168, BACV2 109; BPU
+checker violations identical to its own baseline. **#53 filed and closed the same day as no-defect: the
+"242 vs 322 retires at banks=4" alarm was `commit_log.py` sampling the ROB head once per cycle against
+`commitWidth = 8`, now fixed to emit the whole retiring batch (which also cures its `IndexError` on
+`ziccid`). What survives the fix is a real, bank-attributable timing effect with the stream held
+identical — add: 883 FTs predicted / 1867 cyc at 1 bank vs 874 / 1838 at 4 — while the deferral censuses
+read 0 in both columns, so #49's "zero defers therefore banking buys nothing" reading is falsified and
+it needs a new instrument. Also filed #54: `btb_flush_req` is wired and called by nothing.**)
+
 Last updated: 2026-10-04 (**cl_checker VAR-family sweep — 16 R_VAR errors + 6 R14 warnings CLEARED on o3/, committed `--no-verify` on pycpu (this commit; model files + status.md together).** Scope = R_VAR/R14/R14a/R14b/R15/R19 (R14a/R14b/R15/R19 were already clean; o3/ started at 19 R_VAR errors + 6 R14 warnings). Three mechanisms: (1) bpred `_l1_fill_claim` / `_cpred_l1_train_claim` / `_cpred_l2_train_claim` were ALREADY waived — the `# cl_check: allow=R_VAR` markers sat at the TOP of multi-line comment blocks, one line above `is_suppressed`'s scan window (violation−1 .. violation+5), which is what gshare_v2_cl.py's "unsuppressible finding" note actually observed; markers re-placed onto the declaration lines, line-count neutral. (2) Twelve update_once-written debug counters renamed per the checker suggestion and commit_cl's own documented convention ("counters carry the _next_ prefix (R17 resets added in up_commit_ff)"): commit `_probe_b_{checks,sn_rej,sre_rej,disagree}` → `_next_probe_b_*` (+5 reset lines in up_commit_ff), wb `_probe_b_wb_reports`/`_fu_fallback_hits` → `_next_*` (+3 reset lines in up_clear), lq `_b_agechk_{evals,scans,mismatch,old_younger,new_younger,violations}` → `_next_b_agechk_*` (resets already present in up_clear); the dead `_b_agechk_printed_scans` (init-value writes only, zero readers tree-wide) DELETED (−2 lines). (3) OPEN BY USER DECISION (2026-10-04: "do not add waiver for bpred_unit_v2_cl.py yet") — the three bpred R_VAR multi-context errors (`_pending_finalize`/`_pending_provisional_alloc`/`_pending_predict`) stay UNWAIVED and reported: the dual context (callee_method + update_once producers of the same per-cycle census) is BY DESIGN per the 1190-1195 ruling (no second pending buffer, else the `_predict_rdy` guard must grow for R20), so the dual-context R_VAR waiver (lq_core_cl.py:423 precedent) remains the recommended mechanism for when the user re-visits; the checker's split suggestion contradicts that ruling. Gate: det=1 (PYTHONHASHSEED=1, PYMTL3_SCHED_PERM_SEED=42) 5-ELF commit_log gate cycle-EXACT vs pristine copy sa-varfix-base-pymtl3 with byte-IDENTICAL commit streams — add 2454 / bne 2483 / sw 2393 / illegal 4579 / lrsc 18354, all # HALTED exit=1, zero raises; matches the recorded 2026-10-01 baseline exactly. NOTE: under tools/sched_bisect/pyo3_run_one.py the edited tree re-rolls the documented det=1 layout lottery (lrsc 17416 vs 18353, illegal 4576 vs 4578; SCHEDHASH identical c7c37894026d nblk=95, streams identical; pristine is driver-invariant, edited tree is not) — the ±2..5 line shifts move co_firstlineno tie-breaks; recorded per the layout-matched-controls rule (line 336), no action. Checker totals o3/: 115 → 99 errors, 58 → 52 warnings, 176 waivers unchanged, ZERO new violations of any rule (pre-existing R17 22 / R23 / R24 / R_FV02 / R_FV08 / R_FV12 / R32 findings untouched, only line-shifted).**)
 
 Last updated: 2026-10-02 (**ADR 0050 review round 1 complete — all four open questions ruled, and D4 replaced on the user's proposal. The headline: the checkpoint stores no counter VALUE (still rejected) but one SATURATION BIT PER MEMBER, used as a filter that skips a training write iff the prediction was correct AND the counter was already saturated in that direction at predict time; mispredicts always train. The argument that beats the rejected value copy is asymmetry — a value copy can write a wrong number, this bit can only OMIT a write, so staleness is one-directional and confined to same-cell aliasing behind an intervening mispredict (the only events that clear the bit, 3→2 and 0→1, are by definition mispredicts, and those are never suppressed). It rides `ft_bitmap` field for field: same writer (the ending FT, §3.1 step 6), same slot key, same 16 bits — invariant I-A "one member-bearing FT per BB" is what makes that the whole member set — same row lifetime, and §3.4-2's `ft_off` derivation already reaches any member with no new lookup. No new port: `_batch_lookup_method` already reads every member's cell for its `>= 2` direction test, so `== 3`/`== 0` is wider decode of the same 2-bit word. Two bits per member, one per table, because L1 and L2 saturate independently — which makes a one-sided train NORMAL traffic and forces `cpred_train_pair_skew` to be split into dropped_leg vs filtered_leg or it stops meaning what it says. R1: the bypass feeds the PREDICT read for both arrays, and that is what decouples visibility from buffer depth — ADR-0021 §7's install-visibility gate stops being a free consequence of the commit edge and becomes a functional requirement on the bypass, so §7.1 must state the lookup-path younger-reads-older-write law that no spec has ever said. R3: three depth knobs, not two, because a fill's buffer entry holds a whole window while an install's holds one record — an entry-width difference is a class difference. R4 needed a SECOND pass and is on the record as a refutation of my own question wording: the first answer (MSB-will-not-change) is provably equivalent to "the prediction was correct", because direction IS the MSB and no correct-prediction train can move it, so it collapses the filter into ADR-0048's deleted squash-mode, parks every warm branch at 2/1 where one transient anomaly flips its direction, and saves exactly one write per branch warm-up over strict saturation. Ruled: strict saturation. Consequence for D6, which was dead as written: deciding "already saturated" at the resolve means reading the cell, which IS the RMW read the suppression claimed to save — so D6 is now D4's consequence and must drop before the bank is claimed. Sequencing amended: shadow census (right-skip vs wrong-skip) before any write is dropped, and D2's bank sweep runs against FILTERED traffic, because paying 16 banks' entropy cost to parallelize writes the filter suppresses is the one way this design could end up worse than today. Residual open: cPred-L1's bank count (R2). Docs only — no model or test line changed, nothing committed.**)
@@ -43,6 +350,134 @@ Last updated: 2026-09-26 (**P7 — squash ranges → allocation positions — ME
 **2026-10-04 — GATHER/SCATTER ARCHITECTURE GRILLED (25 rulings) — ADR 0043 WRITTEN; spec edits NOT yet applied (Gate 2 must be re-authored against it).** The architect proposed and ruled a new cflow-based architecture (grill log in CONTEXT.md's 25 new term records; ADR `docs/superpowers/o3_execute/adr/0043-lsqv2-gather-scatter-cflow-psq-orb-nsq.md`; plan-set Rev S3). Core: **cflow** = Vector-STA coalesced per-64B-line unit (bank-shaped VLEN-sized PSQ entry: buffer byte n ↔ dcache bank n, banks = VLENB always, per-byte bankaddr, ONE beat per cflow, bank-conflict splits; symmetric on the load side — one translation + one beat per cflow). **Store side:** free-list PSQ (dispatch reserves nsLsElem worst-case credits, STA computes cflows and allocates psLsElem actual + releases the delta), ORB = smart PSQ extension (free-list+linked per-thread, oldest-best promotion, full bidirectional swap incl. addr-ready evictions — visibility frontier is the SOLE correctness pillar, reader-guard stalls swaps mid-read), VST-only NSQ (VSQ-order promotion), VSQ-id age matrix for forwarding, uniform {line PA, 64b bitmap} forwarding key + intra-uop match guard at all three match sites (replaces v1 AMO self-skip + HD-2 + C-1's forwarding half), drain = VSQ-ordered with K beats/uop. **D-1=B + R1 head-early per-uop drain / R2 drain-then-trap (vstart = uop_idx*(VLEN/EEW)+elem, byte-exact Spike parity) / R3 post-vstart cancel** — Spike-grounded (VI_ST_INDEX:1328/VI_LD:1245 write elements immediately, never roll back; my earlier 'partial drain unsound' claim was WRONG — a head instruction can't be squashed by younger-path events). **Load side redesigned:** VLQ per-uop (mirrors VSQ — closes A-2 and B-13), LRQ = the load's per-CFLOW physical structure (every load cflow incl. scalar allocates 1 entry, freed at completion OOO; replay = same entry + cause; LRQ-full stalls GENERATION — VLD-NSQ withdrawn, no load ORB; LRQSize independent of VLQSize, I12 superseded), loads mirror R1-R3 commit, MDP/ordering gates per-uop, MergeBuffer unchanged per-uop/per-element. **Scope cuts:** vector unaligned RAISES (UnalignQueue scalar-only; F-61/F-62 superseded); vector-store LFST entries CSR-gated (per-uop, not per-cflow). Naming: nsLsElem/psLsElem replace numLsElem (sweep at Gate 2). vstart 3-case semantics (redirect=0 by invariant; trap-resume; drain-then-interrupt). STD uop-granular + per-cflow routing + ORB temp-store for early STD.
 
 **2026-10-03/04 — LSQv2 spec-set REFINEMENT — Phase 1 COMPLETE + re-verified after merge; PENDING GRILL GATE.** Three parallel analyzers (docs-only; nothing committed) → reports `docs/reviews/analysis_2026-10-03-lsq-v2-{A,B,C}-*.md`; synthesis = `docs/superpowers/plans/2026-10-03-plan-set-lsq-v2-refinement.md` (§1 cross-fix conflicts X-1…X-9, §3.1a re-verification, §5 grill list, §6 gate plan). **All three: architecture intact, gaps are in wiring not model.** A (v1-inherited): 27 items → KEEP 20 / ADAPT 7 / DROP 1 gap; 10 spec gaps; 6 decisions — headline ADAPTs: A-20 TLBI "unchanged from v1" is false (stale set is pipeline passes; PSQ/VSQ have ZERO `stale` notion ⇒ stale store addresses can release RAW/wake strict waiters), A-21 one sticky violation register cannot hold a held RAR loser + a new RAW detection, A-4 `sq_snap` off-by-`reqNum` ⇒ silently dropped RAW registration. B (multi-flow gather/scatter): **the count IS static** in (vecMode,EEW,VLEN,nf) — **re-verified adversarially 2026-10-04 (merging `63cb97e9e7`) across every legal RVV mode: STANDS** (addresses/participation/occupancy vary at runtime; the reserved count does not); BUT the scheme is **not wireable** — **B-6 (no vector execute call carries base/stride/index/mask) is THE gather/scatter blocker, promoted to Gate-1**; XS has **nothing implemented to inherit** (spec §4.3.5 "逐元素迭代未完成" single-16B-at-rs1 silent-wrong; `Rename.scala:367` `numLsElem:=1.U`; `GenRealFlowNum` zero call sites). Plus 3 deadlocks: **B-4 mask never reaches the MergeBuffer ⇒ masked loads never complete**, B-3 maximal vector store instruction needs ≤512 PSQ slots vs 64, B-13 redirect boundary inside a range = permanent hang; B-1 `uop_id:=rob_idx` false for vector (XS §4.3.1) ⇒ `vstd[u]` collision. Verification found 3 more spec-text defects (B-14 Block §3.5(a)#1 "capped by vl-derived participation"; B-15 TB derives numLsElem from vl; B-16 mode-selection-not-decode-stated). C (AMO/ordering): feasible with amendments; **premise correction — v1's AMO is NOT `non_spec`** (`lsq_parent_cl.py:893`), its LQ half is a speculative load ordered by forwarding+repair; biggest risk **C-4: the AMO's SQ half can retire but never `committed` ⇒ in-order drain HOL-blocks the thread**; plus C-6 the SC verdict is wrong (v2 says "`reservation_valid` only"; v1 code checks 3 terms), C-9 misaligned AMO is *actively wrong* (v2 splits it), C-8 NC/MMIO AMO fault unspecified. **Also flagged: 12 ruled-but-UNAPPLIED edits from response §8.1/§8.2/§8.4 (§8.8 "applied" record incomplete) — new Gate 0 sweep.** Next: grill gate (one decision at a time; D-1 uop→ROB identity and D-6 VLEN roadmap are the two HARD ones; D-1 gates B-1/B-3/A-2).
+**2026-10-03 — 2A.8e (ADR-0050 D2 part 1) + #45 LANDED, worktree only: cPred's "1R1W per
+bank" became a measured fact, and the first row corrected the ruling.** Both counter engines
+now carry the port census **on the array** — `port_reads` / `port_read_accesses` /
+`port_read_collisions`, plus the write and read-write arms and the per-bank vector — which is
+the #52 lesson applied to cPred: a bound mirrored on the requester is a second place for it to
+be wrong, and the BPU's `cpred_l2_reads` counts requests issued, not banks addressed.
+`params.CPredNumBanks = 1` reaches L1 the way `CPredL2NumBanks` reaches L2, and
+`transport_census.py` gained `--cpred-banks` / `--cpred-l2-banks` — patching `BACV2CL.construct`
+rather than the BPU's, because BAC passes both counts explicitly and rebinding an ignored
+default is how a sweep row comes to read as "banking does nothing".
+
+Measured (`--elf riscv-tests/benchmarks/median.riscv --l2 1 --cpred-l2-banks 1|2|4|8|16`):
+collisions **16159 → 8937 → 5767 → 0 → 0** across 25.5k vetting reads in 9.3k read-cycles, so
+the demand is real, it lives on the READ side, and `add` reports 0 at every bank count because
+`kmax = 1` — the ISA corpus cannot see this resource at all. Two findings the ruling missed,
+both in ADR-0050's D2 section: **the low bank bit is dead on 4-byte-aligned code** (a 4B
+branch's last-2-byte key always lands on an ODD slot, so `add` puts all 25 reads in bank 1 at
+two banks and leaves 4 of 8 banks empty at eight — `b` nominal banks are `b/2` effective, and
+#49 must read `bank_reads`, not the knob), and the **write column moves with the bank count**
+(1166/1080/1153/1184) on identical stimulus, which is the index-entropy price arriving in the
+same screen as the collision win, so no bank count may be chosen from collisions alone.
+
+Deliberately not done: the storage stays one flat array and the guard stays array-wide, because
+a collision is counted and never stalled (§7.1's "counted, not asserted"), and a per-bank
+refusal is #52's `rdy()`-takes-no-argument problem needing a bank to be a component — which
+belongs with D3, since a deferred read is safe only once the bypass can feed the next lookup
+(R1). L1's count stays unruled: 1 is where the sweep starts, not what it concludes.
+
+Found on the way: `BimodalV2CL._batch_lookup` answered `taken_mask` and `sat_mask` with two
+loops over the same keys, re-reading every cell — the second access D4's own comment forbids,
+in the engine whose comment says it is avoided. Collapsed to one pass (behavior-identical), so
+the two engines report identical traffic for an identical window; the composed default is
+gshare at both levels, so that fix is carried by the both-engine pins, not by the ELF streams.
+Gate: seven ELFs byte-identical at unchanged cycles; BPredUnitV2 472 (+16), BACV2 109, FTQ 168,
+FrontEnd 19; `cl_checker` clean on both engines and `params.py`, BAC at its own 1-error baseline.
+
+**2026-10-03 — 2A.8d LANDED (#50), worktree only: ADR-0050 D6 is enabled, and it landed as
+R5 — one row bit for the provider pair instead of R2's two.** `_train_both_tables` now takes
+the row's `sat_bitmap` bit and either issues both counter legs or counts ONE filtered event;
+`CPredTrainReqV2` lost the `filter_skip` field 2A.8c carried, and the tables lost
+`sat_skip_correct`/`sat_skip_wrong` with it, because grading a skip needs the RMW read D6
+exists to remove. **Why the bit had to be merged before any write was suppressed:** the row's
+per-table bits were each sampled against *that table's own* predicted direction, while the
+resolve reads them as "saturated in the direction the run went" — true for L1 (whose direction
+`not mispredict` equates to the resolved one) and false for L2, whose answer S15 exists to make
+free to differ. L1 at 3 with L2 at 0 on a correctly-predicted taken branch therefore ANDed to
+1, withheld the one write that could move L2's cell, and re-set the same bit from that cell's
+value on every later pass: a **latch**, not D4's admitted one lost step, with the model
+incrementing `member_disagreements` on that member in that same cycle. R5's rule: ONE bit, the
+conjunction of both tables saturated against **one** direction (the row's), which is also the
+only conjunction that is not the latch case — an AND of per-table-direction bits is 1 exactly
+when the two tables saturate in opposite directions.
+Measured (`tools/diag/transport_census.py`): lrsc dark and armed both
+`cpred.train_filtered = 1007` with `writes l1=23 l2=23`; add 13/20+20; bge 7/40+40;
+`pair_skew` and `member_disagreements` 0 on every ELF, so the latch case is reachable in this
+corpus only as the constructed pin, mutation-checked by re-aiming the L2 term at L2's own
+direction (that single line flips `test_opposite_saturation_in_the_two_tables_clears_the_bit`
+and nothing else). Gate: `rv64ui-p-{add,bge,bne,lw,sw}` + `rv64uzba-p-add_uw` +
+`rv64uziccid-p-ziccid` commit streams **byte-identical to pristine HEAD** (0 diff lines × 7) at
+identical cycles 2454/2727/2483/1732/2393/2456/7353 — the acceptance claim for a filter whose
+every omission is a no-op. Suites: BPredUnitV2 456 + 1 xfail, BACV2 109, FTQ 168, Commit 70,
+FrontEnd 19. Docs: ADR-0050 (status → ACCEPTED/landing, D4's "two bits" paragraph superseded,
+R2 marked superseded, **R5** added, D6 marked landed), spec §1.6.2 `train_req`, §2.1
+`sat_bitmap`, §3.8's pseudocode + predicate row + the event/write distinction paragraph, §6.5's
+new filter anchor, §7.1's port row. `cl_checker` unchanged at this file's own baseline.
+**Two findings filed against the next package:** `_vet_l2_members` iterates the members the L2
+*array* returns, so an unsettled install reads as a cold counter through the `count == 0`
+early-out (a fixture needs `settle(extra=1)` after `install_both`), and R1's lookup-path law (a
+predict read observing an in-flight write) is a spec rule the model still does not implement —
+it stays with 2A.8c's remaining D3 work. Also fixed: `test_frontend_v2_compose.py` still called
+`btb.update_req` directly, a #52 migration miss.
+
+**2026-10-03 — #52 LANDED, worktree only (nothing staged or committed — review via
+`git diff HEAD`): the BTB's ports become components, closing the remaining half of ADR-0050 D1.**
+`BTBBankV2CL` is new — the old array restricted to one bank's sets, taking the array's geometry plus
+a `cfg_bank_id`, translating global→local set index at its boundary and ASSERTING on a request that
+names a set belonging to a sibling; its MRU slot is a plain scalar again. `BTBv2CL` was rewritten as a
+container holding `cfg_num_banks` of them and keeps **no addressed port**: no `window_req`, no
+`update_req`, no `fill_req` — only the flush broadcast (the one request with no address to route on,
+AND-over-banks) plus routed accessors (`bank_of`, global `_win_index`, `committed_window`,
+`agrees_committed`) and census sums. The BPU's four BTB legs became per-bank `CallerIfcCL` arrays
+routed by one `s._bank_of(array, pc)` accessor, L1 and L2 independently since their bank counts are
+independent (R2), and the BPU's forwarding `btb_window_req.rdy()` became the AND over banks with an
+assert in `_btb_window` that the ROUTED port is free. Why a guard was the whole problem, stated once
+because it is the finding: a CL `rdy()` takes no argument, so a port shared by banks can answer only
+"SOME bank has room" — the §1(a) silent drop, a read accepted on a sibling's availability losing its
+own bank's promotion — or "EVERY bank has room", safe and worth nothing. Per-bank ports dissolve it
+because the requester is the only party holding the address. This closed 2A.8b's open question by its
+SECOND option, not the first: no spec statement was needed that `rdy()` is coarser than the truth.
+**Gate, on this package's rule (commit-stream identity, never cycle parity): with
+`PYMTL3_DETERMINISTIC_SCHED=1`, `tools/diag/commit_log.py` logs are byte-identical across
+`btb_num_banks` ∈ {1,2,4} AND between this tree and HEAD (`9ea90f547d`) on six ELFs** — add 2454, bge
+2727, bne 2483, lw 1732, sw 2393, uzba-p-add_uw 2456, all `# HALTED exit=1`. Numbers thrown around
+mid-session for add (1867 / 2453 / 1838) are RESTATED, not retracted: 1867 and 1838 are `transport_census.py` at banks 1 and 4, 2454 is `commit_log.py` at banks 1, each stable on repeat — the two harnesses just have different cycle baselines, so a cycle number means nothing without naming the harness that produced it.
+suites green per directory: BPredUnitV2 **446 passed + 1 xfail** (was 442; +3 pins new, and
+`test_btb_v2_cl.py`'s DUT re-aimed from the array to `BTBBankV2CL`, since every §3.6 storage law it
+pins now lives in a bank), FTQ 168, BACV2 109. `cl_checker`: both BTB files clean in normal and
+`--fv-strict`; the BPU's violation set is IDENTICAL to its own baseline (45 errors / 1 warning) with
+one extra waiver absorbed — the new waiver is R26 on the single `bank_of` accessor (a pure child
+accessor, the same class as this file's two pre-existing `committed_window`/`agrees_committed` calls),
+and R_FV12 forced the banks to be built by a `const_func` factory instead of a list comprehension. **A
+pymtl3 fact worth keeping: children are registered by the ASSIGNMENT that binds them to the parent,
+so a `[None] * n` template filled element-by-element elaborates as bare Python objects with no
+`construct()` run on them — the symptom is an `AttributeError` for a helper the child never got to
+define, not a missing component.**
+**The false alarm this step produced, and what it left behind that is real (#53, closed
+no-defect).** The first gate read `rv64ui-p-add` retiring 242 instructions at banks=4 against 322 at
+banks 1-2, one instruction missing after each of 80 redirect boundaries, test passing anyway. It was
+the INSTRUMENT: `tools/diag/commit_log.py` sampled the ROB head once per cycle while `commit_cl`
+retires up to `commitWidth = 8` per cycle (`params.py:214`), so any change in how many instructions
+share a commit cycle changes the line count and nothing else. The register values refuted the claim on
+the spot — at 4 banks `add a4,a1,a2` still yields 2 / 0xa / -32768, which needs the supposedly-skipped
+`li a2,1` to have run. Fixed in `commit_log.py` (emit every entry with seqnum in `(prev_cmt_sn,
+cmt_sn]`, the rule `run_o3_trace.py:306` already documented; the same edit also cures the `IndexError`
+on a non-integer destination that had made `rv64uziccid-p-ziccid` unloggable). After the fix banks 1
+and 4 are **byte-identical WITHOUT any pin** on all seven locally runnable ELFs — stronger than the
+pinned result first reported here, and the reason the earlier 242-vs-322 line counts and the "wrong
+stream" phrasing are struck from this file, the ADR and the plan.
+**What banking actually buys, now measured:** `rv64ui-p-add` reads 883 FTs predicted / 1867 cycles at 1
+bank against 874 / 1838 at 4 (2 reps per cell, stable within a bank count, so bank-attributable rather
+than an ordering draw), and every locally runnable ELF is faster at 4 banks. The install and fill
+deferral censuses are **0 in both columns** — which falsifies 2A.8b's reading here that a zero defer
+count means the bank count buys nothing at one thread. The census localises where it comes from: the
+whole printout is identical at 1 and 4 banks except cycles and FTs predicted, and the `k` histogram
+says the nine are all EMPTY windows (`{0: 861, 1: 22}` → `{0: 852, 1: 22}`) — every branch-bearing
+window is predicted the same either way. So it is neither a port waiting nor a prediction arriving
+sooner; it is fetch work behind a redirect that lands inside a window, and no census has an instrument
+for that yet (#49 amended). Also filed #54: `btb_flush_req` is wired and called by nothing.
 
 **2026-10-03 (second merge) — merged `origin/pycpu` again (`fe38a6dd43` LSQ spec re-sync +
 dead-interface sweep: drain FSM, `squash_complete`, `ldstq_count`, `tlbi addr`, `inst_list_idx`; plus

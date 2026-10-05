@@ -1,30 +1,36 @@
-"""ADR-0050 D4 — the per-member saturation snapshot, sampled and censused, suppressing nothing.
+"""ADR-0050 D4 — the per-member saturation snapshot: sampled, keyed, carried.
 
 Spec: `docs/block_spec_cl/BPredUnit_CL_v2_Block_Spec.md` §1.6.2 (the
-`batch_lookup_req` response row that gained `sat_mask`, and the `train_req` row
-that gained `filter_skip`), §2.1 (the two row fields, same writer/slot key as
-`ft_bitmap`), §3.8 (the resolve as the only training site).
-ADR: 0050 D4 + R4 (strict saturation) + R2 (one bit per member PER TABLE).
-Plan: `docs/superpowers/plans/2026-09-28-plan-2a-l1-l2-transport.md` §2A.8c.
+`batch_lookup_req` response row that gained `sat_mask`), §2.1 (the row field
+`sat_bitmap`, same writer and slot key as `ft_bitmap`), §3.8 (the resolve as the
+only training site).
+ADR: 0050 D4 + R4 (strict saturation) + the 2026-10-03 amendment that replaced R2's
+per-table bit with ONE bit per member for the provider pair.
+Plan: `docs/superpowers/plans/2026-09-28-plan-2a-l1-l2-transport.md` §2A.8c;
+the suppression that consumes all of this is §2A.8d.
 
-WHY THIS IS A SHADOW AND WHY THAT IS A TESTABLE THING.
-The bit is sampled at predict and read at resolve, and the counter write happens
-ANYWAY. Two consequences, both pinned below: the filter's arithmetic is exercised
-on the same cell the write touches (so `sat_skip_wrong` can be forced rather than
-hoped for), and the census's authority to *describe* a future suppression comes
-from the RMW read shadow mode still performs — a suppression shipped before those
-numbers existed is 2A.0's S6 mistake, and the plan says so.
+WHAT THIS FILE PINS NOW, AND WHAT MOVED. The bit's PRODUCTION is untouched by D6:
+which cell counts as saturated (R4, strict — 3 for taken, 0 for not-taken, never 2
+or 1), that it costs no access because it is a wider decode of the word the
+direction test already reads, that both engines take the rule from the contract
+module instead of each keeping a private one, and that the row carries it keyed by
+ABSOLUTE WINDOW SLOT with the same writer and lifetime as `ft_bitmap`. What moved
+is everything that GRADED the bit against the cell a train was about to modify:
+`sat_skip_correct` / `sat_skip_wrong` on the tables and the five tests that drove
+them. Grading needed the read-modify-write; D6's entire saving is that the table is
+never addressed; the two cannot coexist. The composition those five established is
+re-pinned here at the decision site (a saturated member's write withheld, a
+mispredict's not, an out-of-window PC not borrowing slot 0's bit), and the
+suppression's own semantics — the withheld access, the recovery from a stale bit,
+and the merge that makes one bit govern BOTH provider tables — are
+`test_bpu_v8d_train_filter.py`.
 
-The census lives on the TABLE, not on the BPU: only a table can see the cell the
-bit was sampled against. The BPU's job is to say "this member was predicted
-correctly and the row's bit was set"; the table says whether that was TRUE.
-
-THE `wrong` ARM IS FORCED, NOT WAITED FOR. Measured on the local corpus,
-`sat_skip_wrong == 0` everywhere (add 13/32, bge 7/47, lrsc 1007/1029 correct, all
-with zero wrong). That is a fact about this traffic, not proof of safety — so the
-aliasing case is manufactured here by making the resolve's verdict disagree with
-the cell it lands on. A suppression enabled on a census whose negative arm only
-ever read zero would be enabled on an instrument that cannot see the hazard.
+WHY THE SAMPLING PINS MATTER MORE NOW, NOT LESS. Under D6 the bit is not a
+diagnostic, it is the input to a write-suppression decision, so a wrong "saturated"
+silently costs a counter step instead of merely printing a census line. That raises
+the bar on exactly the three things this file keeps: the strict reading (R4's
+refutation of the MSB-only answer), the slot keying, and the residency conjunct that
+guards the `ft_off` clamp.
 """
 
 import os
@@ -38,7 +44,6 @@ from o3.gshare_v2_cl import GshareV2CL  # noqa: E402
 from o3.interfaces.bpu_cpred_ifc_v2 import (  # noqa: E402
     SLOT_FOLD_MASK,
     CPredBatchLookupReq,
-    CPredTrainReqV2,
     sat_in_dir,
 )
 from pymtl3 import DefaultPassGroup  # noqa: E402
@@ -86,15 +91,6 @@ def load(dut, idx, value):
 def settle(dut, n=2):
     for _ in range(n):
         dut.sim_tick()
-
-
-def train(dut, taken, filter_skip=False, key=KEY):
-    dut.train_req(
-        CPredTrainReqV2(
-            key=key, taken=taken, ckpt_idx=0, filter_skip=filter_skip
-        )
-    )
-    settle(dut)
 
 
 # ---------------------------------------------------------------------------
@@ -150,88 +146,19 @@ def test_batch_lookup_reports_saturation_from_the_read_it_already_takes():
 
 
 # ---------------------------------------------------------------------------
-# The shadow census, including the arm no workload produces.
+# Where the shadow's own censuses went.
+#
+# Five tests lived here (`...counts_as_correct`, `the_shadow_still_WRITES...`,
+# `...counts_as_the_wrong_arm...`, `an_unfiltered_train_moves_neither_census`,
+# `reset_clears_both_censuses...`) and ADR-0050 D6 deleted their SUBJECT, not just
+# their assertions. Each graded the predict-time bit against the cell the train was
+# about to modify, and the only way to inspect that cell is the read-modify-write
+# the suppression now avoids; a table that is never addressed cannot have an
+# opinion about a bit it never saw. They are not deleted silently: the composition
+# they established -- bit set + correct prediction => write withheld -- is re-pinned
+# at the decision site in `test_bpu_v8d_train_filter.py`, together with the arms
+# they had (mispredict exempt, stale bit recoverable).
 # ---------------------------------------------------------------------------
-
-
-def test_a_skippable_train_on_a_still_saturated_cell_counts_as_correct():
-    """The bit got it right: predicted correctly, cell still saturated.
-
-    This is the traffic D6 exists to remove — and on `rv64ua-p-lrsc` it is 1007 of
-    1029 trains, which is why the shadow measurement was worth doing before any
-    suppression.
-    """
-    g = make()
-    idx = v2_index(g, KEY, 0)
-    load(g, idx, 3)
-    train(g, taken=True, filter_skip=True)
-    assert g._state_sat_skip_correct == 1
-    assert g._state_sat_skip_wrong == 0
-
-
-def test_the_shadow_still_WRITES_the_counter():
-    """Suppression is 2A.8d. Here the bit is READ and the write happens.
-
-    The mirror image of the bug this package would ship if it enabled D6 on the
-    same commit: a filter that silently omits writes while nobody has measured the
-    wrong-skip rate. If this pin ever passes by failing, the shadow is no longer a
-    shadow.
-    """
-    g = make()
-    idx = v2_index(g, KEY, 0)
-    load(g, idx, 2)
-    train(g, taken=True, filter_skip=True)
-    assert g._state_counters[idx] == 3, (
-        "a filtered train did not write the counter — shadow mode became a "
-        "suppression without anyone deciding that"
-    )
-
-
-def test_a_stale_bit_counts_as_the_wrong_arm_not_as_silence():
-    """NON-VACUITY of the safety census: the aliasing case, manufactured.
-
-    The row said "saturated", the cell is not (an older resolve already moved it),
-    so a suppression would have LOST a write. `taken=False` against a cell at 2
-    makes the verdict disagree with the state directly. Measured on the local
-    corpus this arm is 0 everywhere — which is exactly why it must be forced
-    somewhere, or D6 would be enabled on an instrument that cannot see the only
-    hazard that matters.
-    """
-    g = make()
-    idx = v2_index(g, KEY, 0)
-    load(g, idx, 2)
-    train(g, taken=False, filter_skip=True)
-    assert g._state_sat_skip_wrong == 1
-    assert g._state_sat_skip_correct == 0
-    assert g._state_counters[idx] == 1, "shadow still writes"
-
-
-def test_an_unfiltered_train_moves_neither_census():
-    """The censuses count FILTER VERDICTS, not trains.
-
-    Without this, `sat_skip_correct` would be a synonym for "trained a warm
-    branch" and the ratio that sizes D6 would be meaningless.
-    """
-    g = make()
-    idx = v2_index(g, KEY, 0)
-    load(g, idx, 3)
-    train(g, taken=True, filter_skip=False)
-    assert g._state_sat_skip_correct == 0
-    assert g._state_sat_skip_wrong == 0
-    assert g._state_counters[idx] == 3
-
-
-def test_reset_clears_both_censuses_to_their_construct_values():
-    """R17 in its runtime form: the reset values are the constructed values."""
-    g = make()
-    idx = v2_index(g, KEY, 0)
-    load(g, idx, 3)
-    train(g, taken=True, filter_skip=True)
-    assert g._state_sat_skip_correct == 1
-    g.sim_reset()
-    settle(g)
-    assert g._state_sat_skip_correct == 0
-    assert g._state_sat_skip_wrong == 0
 
 
 # ---------------------------------------------------------------------------
@@ -315,39 +242,50 @@ class TestRowCarriesTheSnapshot:
         resp = one_member_bb(bpu, WBASE, 0x9000, rec_offset=SLOT)
         row = bpu.hist_get_by_index(resp.bb_idx)
         assert (int(row["ft_bitmap"]) >> SLOT) & 1, "member not where it was put"
-        assert (int(row["sat_l1_bitmap"]) >> SLOT) & 1 == 1, (
+        assert (int(row["sat_bitmap"]) >> SLOT) & 1 == 1, (
             "the saturation snapshot is not keyed by absolute window slot"
         )
-        assert (int(row["sat_l1_bitmap"]) & 1) == 0, (
+        assert (int(row["sat_bitmap"]) & 1) == 0, (
             "bit 0 set means the mask is keyed by batch position"
         )
 
-    def test_a_correct_prediction_on_a_saturated_member_is_censused_skippable(
-        self, bpu
-    ):
-        """End to end: predict saturated → resolve correctly → the table reports
-        the write as omittable, and STILL PERFORMS IT.
+    def test_a_correct_prediction_on_a_saturated_member_is_suppressed(self, bpu):
+        """End to end: predict saturated → resolve correctly → the leg is WITHHELD.
 
-        This is the composition that makes the ELF measurement (1007 of 1029 on
-        `lrsc`) mean what it says: the bit travels from the batch read through the
-        row into the train request, and both conjuncts of D4's filter hold.
+        This is the composition that makes the ELF measurement (1007 of 1030 on
+        `rv64ua-p-lrsc`) mean what it says: the bit travels from the batch read
+        into the row, the resolve reads it there, and `_train_both_tables` does not
+        address the table at all. Before D6 this pin asserted the write happened
+        anyway and the table reported the omission as available; now the omission
+        IS the behavior, so the observables are the BPU's — the training EVENT is
+        still counted, the WRITE is not, and the counter does not move.
         """
         key, h0 = saturate(bpu)
         resp = one_member_bb(bpu, WBASE, 0x9000, rec_offset=SLOT)
-        before = bpu.cpred._state_sat_skip_correct
+        perf0 = bpu.get_perf()
+        before = perf0["cpred_train_filtered"]
+        writes0 = perf0["cpred_l1_train_writes"]
         resolve_only(bpu, resp.bb_idx, PC, 0x9000, taken=True)
-        assert bpu.cpred._state_sat_skip_correct == before + 1, (
+        perf = bpu.get_perf()
+        assert perf["cpred_train_filtered"] == before + 1, (
             "a warm, correctly-predicted member did not present as skippable: "
-            "the shadow would be measuring nothing"
+            "the filter never engaged, so the ELF census is measuring nothing"
         )
-        assert bpu.cpred._state_sat_skip_wrong == 0
-        assert read(bpu, key, h0) == 3, "shadow must not suppress"
+        assert perf["cpred_l1_train_writes"] == writes0, (
+            "the leg was still issued — D6 suppresses the write, not the event, "
+            "but the event's write is the whole content of the saving"
+        )
+        assert read(bpu, key, h0) == 3, (
+            "the withheld write changed the cell — it should have been a no-op"
+        )
 
     def test_a_mispredict_is_exempt_even_when_the_bit_is_set(self, bpu):
-        """D4's exemption is not decorative: a mispredict trains, full stop.
+        """D4's exemption has teeth now, and this is the only thing that gives it
+        any: before D6 an exempt and a non-exempt resolve both wrote, so the
+        conjunct could not be observed at all.
 
         The counter is at 3 and the row's bit is set, so the ONLY thing between
-        this resolve and a skipped write is `not mispredict` — and that conjunct is
+        this resolve and a withheld write is `not mispredict` — and that conjunct is
         also the source of the predicted direction (a mispredicted branch predicted
         the opposite of what resolved). It is why no `pred_dir` field exists on the
         train request or in the row: the direction is implied, and a second copy of
@@ -356,17 +294,21 @@ class TestRowCarriesTheSnapshot:
         key, h0 = saturate(bpu)
         resp = one_member_bb(bpu, WBASE, 0x9000, rec_offset=SLOT)
         row = bpu.hist_get_by_index(resp.bb_idx)
-        assert (int(row["sat_l1_bitmap"]) >> SLOT) & 1, "precondition: bit set"
-        before = bpu.cpred._state_sat_skip_correct
+        assert (int(row["sat_bitmap"]) >> SLOT) & 1, "precondition: bit set"
+        perf0 = bpu.get_perf()
         # Resolved NOT taken against a strong-taken counter: that is a mispredict.
         resolve_only(
             bpu, resp.bb_idx, PC, 0x9000, taken=False, mispredict=True
         )
-        assert bpu.cpred._state_sat_skip_correct == before, (
+        perf = bpu.get_perf()
+        assert perf["cpred_train_filtered"] == perf0["cpred_train_filtered"], (
             "a mispredict was offered to the filter — D4's exemption is not the "
             "only thing deciding skip, and the deleted squash-mode writer is back"
         )
-        assert bpu.cpred._state_sat_skip_wrong == 0
+        assert perf["cpred_l1_train_writes"] == perf0["cpred_l1_train_writes"] + 1, (
+            "the exempt leg was not issued: the exemption protects a write that "
+            "then never happens, which is indistinguishable from suppressing it"
+        )
         assert read(bpu, key, h0) == 2, (
             "the exempt train must still weaken the counter"
         )
@@ -384,13 +326,12 @@ class TestRowCarriesTheSnapshot:
         row = bpu.hist_get_by_index(resp.bb_idx)
         # Make slot 0 look saturated to any reader that indexes blindly.
         bpu.hist_get_by_index(resp.bb_idx)  # re-read: rows are dicts
-        row["sat_l1_bitmap"] = int(row["sat_l1_bitmap"]) | 0b01
-        before = bpu.cpred._state_sat_skip_correct
+        row["sat_bitmap"] = int(row["sat_bitmap"]) | 0b01
+        before = bpu.get_perf()["cpred_train_filtered"]
         outside = WBASE + 64  # a different window: align_down(pc,32) != ft_wbase
         key_out = last2byte_key(outside, 1)
         seed(bpu, key_out, ghr_of(bpu), 3)
         resolve_only(bpu, resp.bb_idx, outside, 0x9000, taken=True)
-        assert bpu.cpred._state_sat_skip_correct == before, (
-            "an out-of-window PC filtered on slot 0's bit — the clamping hazard "
-            "the residency test exists to close, now inside the filter"
-        )
+        assert (
+            bpu.get_perf()["cpred_train_filtered"] == before
+        ), "an out-of-window PC filtered on slot 0's bit — the clamping hazard "            "the residency test exists to close, now inside the filter"
