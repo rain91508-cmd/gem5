@@ -24,6 +24,12 @@ if hasattr(Component, "reset_test_state"):
     Component.reset_test_state()
 _seed = os.environ.get("PYMTL3_SEED", "42")
 random.seed(int(_seed))
+# ADR-0050 #57: pin pymtl3's intra-cycle base order so the CYCLE COUNT in this
+# log is reproducible across processes. Setting PYMTL3_SEED/random.seed above
+# does not do it: the scheduler reads PYMTL3_DETERMINISTIC_SCHED, and its default
+# branch orders blocks by set iteration, which varies per process. A committed
+# STREAM never varied in the measurements — only the cycle number did.
+os.environ.setdefault("PYMTL3_DETERMINISTIC_SCHED", "1")
 
 # --- Path setup: find the pymtl3 directory ---
 _HERE = os.path.dirname(os.path.abspath(__file__))

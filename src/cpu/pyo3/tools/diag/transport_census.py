@@ -182,10 +182,40 @@ def main():
         "reason the sweep has to move them separately: a cycle difference with both "
         "raised cannot be attributed to a level.",
     )
+    ap.add_argument(
+        "--cpred-train-buf",
+        type=int,
+        default=None,
+        help="cPred-L1 per-bank train buffer depth (ADR-0050 D3/R3). Expected to "
+        "read ZERO defers at any depth, because L1 is 2R1W: a write owns its port "
+        "and the RMW read has two, so nothing can be starved by a prediction. The "
+        "flag exists so that claim is MEASURABLE rather than asserted — a sweep "
+        "that raises depth and moves nothing has shown the structure is dead code "
+        "at this level, which is the result, not a null.",
+    )
+    ap.add_argument(
+        "--cpred-l2-train-buf",
+        type=int,
+        default=None,
+        help="cPred-L2 per-bank train buffer depth. This is the level where a "
+        "deferred train really waits, so the columns to read together are "
+        "train_buf_peak / requeued / residual: depth bounds the queue, and a "
+        "residual that never empties is starvation rather than backlog. See the "
+        "rate law in `train_buf_overflow`'s assert message: an occurrence costs "
+        "its bank TWO port-cycles, so a bank needs two idle cycles per arrival.",
+    )
     args = ap.parse_args()
 
     if args.seed:
         os.environ["PYMTL3_SCHED_PERM_SEED"] = str(args.seed)
+    # ADR-0050 #57: pymtl3's DEFAULT intra-cycle order is built from set/dict
+    # iteration over block objects, so its iteration order varies across processes
+    # and a cycle count is not reproducible — measured on rv64ui-p-add, 1 of 10
+    # solo runs of the identical command landed in a 1873-cycle family against
+    # 2456, with a byte-identical committed stream. Opt out with
+    # PYMTL3_DETERMINISTIC_SCHED=0 when hunting the ordering itself.
+    if os.environ.get("PYMTL3_DETERMINISTIC_SCHED", "1") != "0":
+        os.environ["PYMTL3_DETERMINISTIC_SCHED"] = "1"
     random.seed(42)
 
     if args.btb_banks is not None or args.btb_l2_banks is not None:
@@ -231,6 +261,23 @@ def main():
                 "cfg_cpred_l2_num_banks",
                 args.cpred_l2_banks,
             )
+        # ADR-0050 D3/R3: the train-buffer depths travel the SAME route as the
+        # bank counts, because BAC passes both through to the BPU and from there to
+        # the engines. Patching `BACV2CL.construct` is the only non-inert place —
+        # the same reasoning as the note above about a knob's route being a fact
+        # about the tree rather than about the flag.
+        if args.cpred_train_buf is not None:
+            _set_ctor_default(
+                BACV2CL.construct,
+                "cfg_cpred_train_buf_depth",
+                args.cpred_train_buf,
+            )
+        if args.cpred_l2_train_buf is not None:
+            _set_ctor_default(
+                BACV2CL.construct,
+                "cfg_cpred_l2_train_buf_depth",
+                args.cpred_l2_train_buf,
+            )
         # A counter bank is NOT a set partition: it takes the low `log2(b)` index
         # bits, which the hash would otherwise have used. So a sweep row that
         # improves `port_read_collisions` and worsens accuracy is the expected
@@ -238,6 +285,8 @@ def main():
         print(
             f"[census] cPred banks: L1={args.cpred_banks or 'default'} "
             f"L2={args.cpred_l2_banks or 'default'}"
+            f"  train_buf: L1={args.cpred_train_buf or 'default'} "
+            f"L2={args.cpred_l2_train_buf or 'default'}"
         )
 
     if args.l1_sets is not None or args.l1_ways is not None:
@@ -452,6 +501,59 @@ def main():
             f"rw={pp['port_rw_conflicts']} "
             f"train_defers={pp['port_train_defers']}"
         )
+        # ADR-0050 D3: the queue's own columns, printed alongside rather than folded
+        # into the line above because they answer a different question. `writes` is
+        # DEMAND — what the banks were asked to write — and it is the term R9/R10's
+        # `train_defers` arithmetic reads. `landed` is what reached a cell. Before D3
+        # they were the same number, which is exactly why the census could report a
+        # deferral while the array behaved as if the port were free.
+        print(
+            f"    train_buf: depth={pp['train_buf_depth']} "
+            f"asked={pp['port_writes']} landed={pp['port_writes_landed']} "
+            f"enqueued={pp['train_buf_enqueued']} "
+            f"requeued={pp['train_buf_requeued']} "
+            f"drained={pp['train_buf_drained']} "
+            f"peak={pp['train_buf_peak']} "
+            f"residual={pp['train_buf_residual']} "
+            f"overflow={pp['train_buf_overflow']} "
+            f"bypass_hits={pp['bypass_hits']}"
+        )
+        # Conservation. Every write asked for either landed or is still queued, so
+        # the two columns and the residual close. This is the assertion that
+        # separates the three failures that look identical from the outside: a
+        # dropped update, a queue that deadlocks, and a census that stopped counting.
+        assert (
+            pp["port_writes"]
+            == pp["port_writes_landed"] + pp["train_buf_residual"]
+        ), (
+            f"{label}: {pp['port_writes']} writes asked for, "
+            f"{pp['port_writes_landed']} landed, "
+            f"{pp['train_buf_residual']} still queued — the books do not close, so "
+            "an occurrence was neither written nor retained"
+        )
+        # A run reported at halt must have drained. A non-zero residual here is not a
+        # dropped update (the conservation above would have caught that) but a queue
+        # that never got its port — starvation, which the rate law in the engine's
+        # overflow message describes and `requeued > 0` would predict.
+        assert pp["train_buf_residual"] == 0, (
+            f"{label}: {pp['train_buf_residual']} occurrence(s) still queued at "
+            "the end of the run — the census is reporting a deferral that never "
+            "settled, so its `landed` column is not comparable with another row"
+        )
+        assert pp["train_buf_overflow"] == 0, (
+            f"{label}: train_buf_overflow is non-zero, which means the engine's "
+            "assert should have fired first — the census counted a full buffer it "
+            "did not refuse"
+        )
+        # R1's bypass is load-bearing, not decorative: a run that deferred trains
+        # and never merged one into a read has a queue nothing can see.
+        if pp["train_buf_enqueued"] > 0:
+            assert pp["bypass_hits"] > 0, (
+                f"{label}: {pp['train_buf_enqueued']} occurrence(s) were parked "
+                "and no read ever answered from the queue — R1's bypass is "
+                "unreachable, so depth > 1 is unlicensed and every one of those "
+                "parked updates was invisible to the predictor"
+            )
         print(f"    bank_reads = {pp['bank_reads']}")
     for label, arr in (("btb", bpu.btb), ("btb.l2", getattr(bpu, "l2", None))):
         if arr is None:
