@@ -131,18 +131,44 @@ cosim_isa() {
 run_one() {
   local name="$1"
   local elf="$ISA_DIR/$name"
-  local cap perm
+  local cap perm schedargs
   cap="$(cosim_cap "$name")"
-  perm="$(perm_seed "$name")"
+  # Schedule mode. `pinned` (default) is the historical behavior: pymtl3's
+  # deterministic base order plus a per-test permutation seed. `nondet` leaves
+  # BOTH variables unset so the run takes pymtl3's default branch, whose block
+  # order comes from set/dict iteration over block objects and therefore varies
+  # across processes -- i.e. the ONE order family the permuted-pinned sweep
+  # cannot reach. See #57/#67: 13 perm seeds produced a single cycle family on
+  # rv64ui-p-add while the unpinned order produced a second family in ~1 of 10
+  # processes, so without this mode the farm explores a subset and reports it
+  # as schedule coverage.
+  schedargs=()
+  perm=""
+  if [ "${PYO3_SCHED_MODE:-pinned}" = "pinned" ]; then
+    perm="$(perm_seed "$name")"
+    schedargs=(PYMTL3_DETERMINISTIC_SCHED=1 "PYMTL3_SCHED_PERM_SEED=$perm")
+  else
+    # Explicitly unset: the vars may be exported by the caller or by a parent
+    # shard, and a leaked value here would silently make the "coverage" shard
+    # run the same schedules as the pinned one.
+    schedargs=(-u PYMTL3_DETERMINISTIC_SCHED -u PYMTL3_SCHED_PERM_SEED)
+  fi
   local t0 t1 el out rc line
   t0=$(date +%s)
-  out=$(env PYTHONHASHSEED=0 PYMTL3_SEED=0 PYMTL3_DETERMINISTIC_SCHED=1 \
-          PYMTL3_SCHED_PERM_SEED="$perm" COSIM_PERM="$perm" \
+  out=$(env "${schedargs[@]}" PYTHONHASHSEED=0 PYMTL3_SEED=0 SCHED_ORDER_RECORD=1 COSIM_PERM="$perm" \
         timeout "$TIMEOUT" python3 "$RUNNER" --elf "$elf" --test "$name" \
           --isa "$(cosim_isa "$name")" --max-cycles "$cap" \
           --enable --quiet 2>&1)
   rc=$?
   t1=$(date +%s); el=$((t1-t0))
+  # Fold this run's schedule identity into the perm token so EVERY result row
+  # (PASS or FAIL) carries the order it ran under -- one point of edit instead
+  # of five printf branches, and it means a nondet shard row can be compared
+  # against a pinned shard row for the same test (#57/#67).
+  local ohash
+  ohash=$(printf '%s\n' "$out" | grep -m1 -oE '^SCHED_ORDER hash=[0-9a-f]+')
+  ohash=${ohash#SCHED_ORDER hash=}
+  perm="${perm}${ohash:+ order=$ohash}"
   # The driver's final RESULT line is authoritative when present.
   local res
   res=$(printf '%s\n' "$out" | grep '^RESULT ' | tail -1)
@@ -177,10 +203,12 @@ run_one() {
 export -f run_one perm_seed cosim_cap cosim_isa
 export ISA_DIR RUNNER TIMEOUT MAX_CYCLES SUITE_SUFFIX BASE_SEED \
        FENCE_I_CYCLES MA_DATA_CYCLES LRSC_CYCLES VV_CYCLES \
-       PYMTL3_SEED PYTHONHASHSEED PYO3_PYMTL3_COPY COSIM_ISA_MAP
+       PYMTL3_SEED PYTHONHASHSEED PYO3_PYMTL3_COPY COSIM_ISA_MAP \
+       PYO3_SCHED_MODE
 
 echo "=== pyo3 co-sim (-${SUITE_SUFFIX}-): ${#TESTS[@]} tests (D20 exclusions dropped the rest) ==="
 echo "per-test wall timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES} jobs=${JOBS} shard=${PYO3_SHARD:-<none>}"
+echo "schedule mode=${PYO3_SCHED_MODE:-pinned} (pinned = det base order + per-test perm; nondet = pymtl3 default set-iteration order)"
 echo ""
 
 TMP_RESULTS="$(mktemp "$PYO3/.cosim_results.XXXXXX")"
@@ -208,7 +236,8 @@ persist_results() {
   GEM5_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
   GEM5_REF="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
   {
-    echo "# suite=${PYO3_SUITE_NAME:-cosim-${SUITE_SUFFIX}}"
+    echo "# suite=${PYO3_SUITE_NAME:-cosim-${SUITE_SUFFIX}${PYO3_SCHED_MODE:+-}${PYO3_SCHED_MODE:-pinned}}"
+    echo "# sched_mode=${PYO3_SCHED_MODE:-pinned}"
     echo "# shard=${PYO3_SHARD:-none}"
     echo "# tests=${#ALL_TESTS[@]}"
     echo "# base_seed=${BASE_SEED}"

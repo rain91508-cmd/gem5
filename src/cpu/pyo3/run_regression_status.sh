@@ -104,13 +104,28 @@ run_one() {
   # disables the permutation (det-only). The recorded perm reproduces this
   # test's schedule via PYMTL3_SCHED_PERM_SEED=<perm>.
   perm=""
-  permargs=(PYMTL3_DETERMINISTIC_SCHED=1)
-  if [ "${PYO3_SCHED_PERM:-1}" != "0" ]; then
-    perm="$(perm_seed "$name")"
-    permargs+=("PYMTL3_SCHED_PERM_SEED=$perm")
+  # Schedule mode (see run_cosim_all.sh for the full rationale, #57/#67):
+  # `pinned` keeps det base order (+ optional per-test perm); `nondet` unsets
+  # both so pymtl3's set-iteration order -- the family a permuted-pinned sweep
+  # provably cannot reach -- is what actually runs.
+  permargs=()
+  if [ "${PYO3_SCHED_MODE:-pinned}" = "pinned" ]; then
+    permargs=(PYMTL3_DETERMINISTIC_SCHED=1)
+    if [ "${PYO3_SCHED_PERM:-1}" != "0" ]; then
+      perm="$(perm_seed "$name")"
+      permargs+=("PYMTL3_SCHED_PERM_SEED=$perm")
+    fi
+  else
+    permargs=(-u PYMTL3_DETERMINISTIC_SCHED -u PYMTL3_SCHED_PERM_SEED)
   fi
+  # Schedule identity folded into the same token (see run_cosim_all.sh): a PASS
+  # row that names its order is what makes a pinned/nondet comparison possible.
+  local ohash
+  ohash=$(printf '%s\n' "$out" | grep -m1 -oE '^SCHED_ORDER hash=[0-9a-f]+')
+  ohash=${ohash#SCHED_ORDER hash=}
   ptok=""
   [ -n "$perm" ] && ptok=" perm=$perm"
+  [ -n "$ohash" ] && ptok="$ptok order=$ohash"
   # Capture the WHOLE worker stdout (not just the tail): the worker emits the
   # RESULT line last, preceded by a machine-readable `PERF <k=v,...>` group
   # line on a halted (PASS/FAIL) run. We reduce it to ONE atomic line per test
@@ -144,7 +159,7 @@ export -f run_one
 export -f perm_seed
 export WORKER ISA_DIR MAX_CYCLES TIMEOUT FENCE_I_CYCLES MA_DATA_CYCLES \
        LRSC_CYCLES VV_CYCLES PYMTL3_SEED PYTHONHASHSEED PYO3_PYMTL3_COPY \
-       BASE_SEED PYO3_SCHED_PERM
+       BASE_SEED PYO3_SCHED_PERM PYO3_SCHED_MODE
 
 echo "=== FULL STATUS.MD REGRESSION (canonical, PYMTL3_SEED=0 PYTHONHASHSEED=0, PYO3_PYMTL3_COPY=${PYO3_PYMTL3_COPY:-<unset/canonical>}) ==="
 echo "tests=$((${#TESTS[@]}+0)) timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES} jobs=${JOBS} shard=${PYO3_SHARD:-<none>} perm_base=${BASE_SEED} det=1"
@@ -189,6 +204,7 @@ persist_results() {
   GEM5_REF="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
   {
     echo "# suite=${PYO3_SUITE_NAME:-p-}"
+    echo "# sched_mode=${PYO3_SCHED_MODE:-pinned}"
     echo "# shard=${PYO3_SHARD:-none}"
     echo "# base_seed=${BASE_SEED}"
     if [ -n "$GEM5_SHA" ]; then
