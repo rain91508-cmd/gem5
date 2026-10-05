@@ -38,6 +38,8 @@ from .interfaces.bpu_cpred_ifc_v2 import (
     CPredSquashToReqV2,
     CPredTrainReqV2,
     CPredUpdateHistReqV2,
+    bank_field,
+    counter_step,
     sat_in_dir,
     slot_fold_for,
 )
@@ -54,8 +56,103 @@ class BimodalV2CL(Component):
         cfg_num_threads=1,
         cfg_hist_depth=64,
         cfg_max_pending_updates=None,
+        cfg_num_banks=1,
+        cfg_port_class="2R1W",
+        cfg_train_buf_depth=2,
     ):
         s._cfg_num_entries = cfg_num_entries
+        # ADR-0050 D3 Phase A: the bank count was a hard-coded 1 here, with the
+        # reason recorded below (`_counter_index` had no bank field, so a knob
+        # would have reported banking the table does not perform). That premise
+        # is retired by giving this engine the SAME index rule gshare has — the
+        # bank field is the PC's slot field, the fold lands strictly above it —
+        # which is what makes §7.1's "per bank, both levels" one law for both
+        # engines instead of an engine accident.
+        if cfg_num_entries & (cfg_num_entries - 1) != 0:
+            raise ValueError(
+                f"cfg_num_entries must be a power of 2, got {cfg_num_entries}"
+            )
+        if cfg_num_banks & (cfg_num_banks - 1) != 0 or cfg_num_banks < 1:
+            raise ValueError(
+                f"cfg_num_banks must be a power of 2 >= 1, got {cfg_num_banks}"
+            )
+        if cfg_num_banks > cfg_num_entries:
+            raise ValueError(
+                f"cfg_num_banks ({cfg_num_banks}) cannot exceed "
+                f"cfg_num_entries ({cfg_num_entries})"
+            )
+        # The width is derived by explicit halving, as gshare derives it: no `/`,
+        # no `bit_length()` in this model's style.
+        bank_bits = 0
+        _t = cfg_num_banks
+        for _i in range(32):
+            if _t > 1:
+                bank_bits = bank_bits + 1
+                _t = _t // 2
+        s._cfg_bank_bits = bank_bits
+        s._cfg_bank_mask = cfg_num_banks - 1
+        # ADR-0050 R10: the PORT CLASS is the second, independent fact about a
+        # bank, and it is the reason `cfg_num_banks` alone never answered the
+        # banking question. It is also why bimodal could not express a deferred
+        # train before now: without a shared-port class there is no cycle in which
+        # the read port is busy, so nothing can wait for it.
+        if cfg_port_class == "2R1W":
+            s._cfg_read_ports = 2
+            s._cfg_write_shares_port = False
+        elif cfg_port_class == "1RW":
+            s._cfg_read_ports = 1
+            s._cfg_write_shares_port = True
+        else:
+            raise ValueError(
+                f"cfg_port_class must be '2R1W' or '1RW', got {cfg_port_class!r} "
+                "(ADR-0050 R10: the port class is ruled per level, so an unknown "
+                "name cannot be defaulted without picking an SRAM style)"
+            )
+        s._cfg_port_class = cfg_port_class
+        # ADR-0050 D3: the per-bank train buffer, the same structure gshare has.
+        # Depth is per BANK (R3's `cpred_train_buf_depth`), power of two >= 1 — and
+        # 1 stays legal because that is the depth the install-visibility gate needs
+        # when there is no bypass, so a sweep must be able to sit on it.
+        if cfg_train_buf_depth < 1 or (
+            cfg_train_buf_depth & (cfg_train_buf_depth - 1)
+        ) != 0:
+            raise ValueError(
+                f"cfg_train_buf_depth must be a power of 2 >= 1, got "
+                f"{cfg_train_buf_depth} (ADR-0050 R3: the knob names a bank's "
+                "buffer, so a non-power-of-two would silently truncate the slot "
+                "arithmetic)"
+            )
+        s._cfg_train_buf_depth = cfg_train_buf_depth
+        s._cfg_train_buf_entries = cfg_num_banks * cfg_train_buf_depth
+        # The queue is REAL STATE, not a pending latch: an entry can sit here for
+        # more than one cycle and R1's bypass has to see it at any age. Slot fields
+        # mirror `GshareV2CL` one for one, and the composition step is the
+        # CONTRACT's `counter_step` rather than a local copy, so the value a read
+        # merges and the value that lands cannot drift by one clamp between engines.
+        s._next_train_idx = [0] * s._cfg_train_buf_entries
+        s._next_train_taken = [0] * s._cfg_train_buf_entries
+        s._next_train_phase = [0] * s._cfg_train_buf_entries
+        s._next_train_value = [0] * s._cfg_train_buf_entries
+        s._next_train_valid = [False] * s._cfg_train_buf_entries
+        s._state_train_idx = [0] * s._cfg_train_buf_entries
+        s._state_train_taken = [0] * s._cfg_train_buf_entries
+        s._state_train_phase = [0] * s._cfg_train_buf_entries
+        s._state_train_value = [0] * s._cfg_train_buf_entries
+        s._state_train_valid = [False] * s._cfg_train_buf_entries
+        s._state_train_buf_enqueued = 0
+        s._state_train_buf_requeued = 0
+        s._state_train_buf_drained = 0
+        s._state_train_buf_overflow = 0
+        s._state_train_buf_residual = 0
+        s._state_train_buf_peak = 0
+        s._next_train_buf_enqueued = 0
+        s._next_train_buf_requeued = 0
+        s._next_train_buf_drained = 0
+        s._next_train_buf_overflow = 0
+        s._next_train_buf_residual = 0
+        s._next_train_buf_peak = 0
+        s._state_bypass_hits = 0
+        s._next_bypass_hits = 0
         s._cfg_inst_shift = cfg_inst_shift
         # §1.6.2 / S21: the odd fold term, reduced into this table's addresses.
         s._cfg_slot_fold = slot_fold_for(cfg_num_entries)
@@ -130,13 +227,13 @@ class BimodalV2CL(Component):
         # port number would make the §7.1 law two laws, which is the mistake D4's
         # shared `sat_in_dir` exists to prevent.
         #
-        # Bimodal has ONE bank and it is NOT a knob: §1.6.2's normative index rule
-        # has no bank field for either engine today, and the banked variant exists
-        # only in gshare's L2 geometry (ADR-0049 §10/S21b). Whether cPred-L1 banks
-        # at all is ADR-0050 D2's open residual, so the census is written against
-        # `num_banks` and the answer is an index-rule change, not a rewrite here.
-        s._cfg_num_banks = 1
-        s._cfg_bank_mask = 0
+        # Bimodal is banked by the SAME rule as gshare (D3 Phase A): the low
+        # `bank_bits` of the index are the PC's slot field and the fold is applied
+        # strictly above them, so `cfg_num_banks` is a knob here rather than a
+        # description. At the default of 1 bank every cell projects to bank 0 and
+        # every number below is what it was before, which is the reduction the
+        # port-surface pins hold.
+        s._cfg_num_banks = cfg_num_banks
         s._pending_batch_reads = [0] * s._cfg_num_banks
         s._pending_cell_reads = [0] * s._cfg_num_banks
         # A train is an RMW: `_do_train` reads the cell to compute the next value,
@@ -150,10 +247,24 @@ class BimodalV2CL(Component):
         # `_pending_batch_reads` with the accept-path batch read.
         s._pending_window_reads = [0] * s._cfg_num_banks
         s._pending_bank_writes = [0] * s._cfg_num_banks
+        # ADR-0050 D3: DEMAND (`_pending_bank_writes`, the column R9/R10's defers
+        # arithmetic reads) and LANDING (what actually reached a cell) are two facts.
+        # Collapsing them is the mistake gshare's census pins caught: charging only
+        # landings makes a deferred train contribute `wr = 0`, which silently zeroes
+        # `port_train_defers` — the number D3 exists to explain.
+        s._pending_bank_writes_landed = [0] * s._cfg_num_banks
+        # R1's bypass hits, one vector PER READ PATH: a callee may not write
+        # `_next_*` (R_FV05) and R14a will not let three callees share one pending
+        # counter, so each path charges its own and `up_process` pays the sum.
+        s._pending_batch_hits = [0] * s._cfg_num_banks
+        s._pending_cell_hits = [0] * s._cfg_num_banks
+        s._pending_window_hits = [0] * s._cfg_num_banks
         s._state_bank_reads = [0] * s._cfg_num_banks
         s._state_bank_writes = [0] * s._cfg_num_banks
         s._next_bank_reads = [0] * s._cfg_num_banks
         s._next_bank_writes = [0] * s._cfg_num_banks
+        s._state_bank_writes_landed = [0] * s._cfg_num_banks
+        s._next_bank_writes_landed = [0] * s._cfg_num_banks
         s._state_port_read_accesses = 0
         s._state_port_read_collisions = 0
         s._state_port_write_collisions = 0
@@ -164,6 +275,13 @@ class BimodalV2CL(Component):
         s._next_port_rw_conflicts = 0
         s._state_port_rmw_reads = 0
         s._next_port_rmw_reads = 0
+        # ADR-0050 R9/R10: on a shared port an operation is a port-CYCLE, so the
+        # census needs the quantity that a read-only count cannot express — and
+        # the defers column is the one D3 turns from a demand count into a latency.
+        s._state_port_ops = 0
+        s._next_port_ops = 0
+        s._state_port_train_defers = 0
+        s._next_port_train_defers = 0
 
         # ------------------------------------------------------------------
         # CalleeIfcCL method bodies (Layer 1 — combinational)
@@ -302,7 +420,11 @@ class BimodalV2CL(Component):
                     s._pending_batch_reads[
                         s._bank_of_index(idx)
                     ] = s._pending_batch_reads[s._bank_of_index(idx)] + 1
-                    counter = s._state_counters[idx]
+                    counter = s._buf_lookup(idx)
+                    if s._buf_hit(idx, counter):
+                        s._pending_batch_hits[
+                            s._bank_of_index(idx)
+                        ] = s._pending_batch_hits[s._bank_of_index(idx)] + 1
                     taken = counter >= 2
                     if taken:
                         mask |= 1 << i
@@ -361,7 +483,10 @@ class BimodalV2CL(Component):
             idx = s._counter_index(key)
             bank = s._bank_of_index(idx)
             s._pending_cell_reads[bank] = s._pending_cell_reads[bank] + 1
-            return s._state_counters[idx]
+            value = s._buf_lookup(idx)
+            if s._buf_hit(idx, value):
+                s._pending_cell_hits[bank] = s._pending_cell_hits[bank] + 1
+            return value
 
         # The waiver belongs to the PORT, not the body: R20 asks whether the
         # `rdy()` guard covers the pending state the method writes, and here the
@@ -395,7 +520,11 @@ class BimodalV2CL(Component):
                 s._pending_window_reads[bank] = (
                     s._pending_window_reads[bank] + 1
                 )
-                values[i] = s._state_counters[idx]
+                values[i] = s._buf_lookup(idx)
+                if s._buf_hit(idx, values[i]):
+                    s._pending_window_hits[bank] = (
+                        s._pending_window_hits[bank] + 1
+                    )
             return values
 
         # The waiver is the same as `counter_at`'s: a per-bank accumulator with no
@@ -440,6 +569,29 @@ class BimodalV2CL(Component):
             s._next_port_write_collisions = s._state_port_write_collisions
             s._next_port_rw_conflicts = s._state_port_rw_conflicts
             s._next_port_rmw_reads = s._state_port_rmw_reads
+            s._next_port_ops = s._state_port_ops
+            s._next_port_train_defers = s._state_port_train_defers
+            # D3: the queue is state, so it follows the same shadow discipline as
+            # the counters — `up_process` works the copy, `up_bimodal` publishes it.
+            # That is also what makes R1's bypass well-defined: a callee read sees the
+            # queue as of the previous edge, never one half-rewritten by this pass.
+            for e in range(s._cfg_train_buf_entries):
+                s._next_train_valid[e] = s._state_train_valid[e]
+                s._next_train_idx[e] = s._state_train_idx[e]
+                s._next_train_taken[e] = s._state_train_taken[e]
+                s._next_train_phase[e] = s._state_train_phase[e]
+                s._next_train_value[e] = s._state_train_value[e]
+            s._next_train_buf_enqueued = s._state_train_buf_enqueued
+            s._next_train_buf_requeued = s._state_train_buf_requeued
+            s._next_train_buf_drained = s._state_train_buf_drained
+            s._next_train_buf_overflow = s._state_train_buf_overflow
+            s._next_train_buf_residual = s._state_train_buf_residual
+            s._next_train_buf_peak = s._state_train_buf_peak
+            s._next_bypass_hits = s._state_bypass_hits
+            for b in range(s._cfg_num_banks):
+                s._next_bank_writes_landed[b] = (
+                    s._state_bank_writes_landed[b]
+                )
 
             # set_ghr (corrective §3.4-3).  The port carries no tid (§1.6.2),
             # so the write is implicit-tid — see `_cfg_tid_implicit`.
@@ -448,10 +600,12 @@ class BimodalV2CL(Component):
                     s._next_ghr[s._cfg_tid_implicit] = s._pending_set_ghr[i].g
             s._pending_set_ghr_count = 0
 
-            # train (counter table; routing by cfg_cpred_train_mode, §3.3/D4)
-            for i in range(s._cfg_max_pending_updates):
-                if i < s._pending_train_count:
-                    s._do_train(s._pending_train_req[i])
+            # train (counter table; routing by cfg_cpred_train_mode, §3.3/D4).
+            # ADR-0050 D3: this is the ARBITRATION, not the write — on a shared port
+            # a train whose bank is serving a prediction does not touch the cell, it
+            # goes into that bank's buffer and is served later, read cycle then write
+            # cycle. On a 2R1W bank nothing can be starved and it applies as before.
+            s._train_arbitrate()
             s._pending_train_count = 0
 
             # squash_to: dispatched into the StorageManager (already buffered
@@ -478,17 +632,38 @@ class BimodalV2CL(Component):
                 rmw = s._pending_rmw_reads[b]
                 rd = pdrd + rmw
                 wr = s._pending_bank_writes[b]
-                if rd > 0:
-                    s._next_port_read_accesses = (
-                        s._next_port_read_accesses + 1
-                    )
-                if rd > 1:
-                    s._next_port_read_collisions = (
-                        s._next_port_read_collisions + rd - 1
-                    )
+                # ADR-0050 R10: the port CLASS decides what a bank's cycle can
+                # serve, and the two classes are different arithmetic, not a
+                # constant. Bimodal previously hard-coded the shared-port reading
+                # (`accesses = 1 if rd > 0`) whatever it was called, so the same
+                # access pattern reported differently in the two engines — which
+                # is exactly the two-laws mistake D2's shared census exists to
+                # prevent.
+                if s._cfg_write_shares_port:
+                    # One port, read OR write: a train's RMW is TWO port-cycles
+                    # (R9), so `ops` counts the write's read and its write.
+                    ops = rd + wr
+                    served = 1 if ops > 0 else 0
+                    over = ops - 1 if ops > 1 else 0
+                else:
+                    # Two read ports plus a write port of its own: the write never
+                    # competes, so `ops` is the read demand alone.
+                    ops = rd
+                    if ops >= s._cfg_read_ports:
+                        served = s._cfg_read_ports
+                    else:
+                        served = ops
+                    over = ops - s._cfg_read_ports if ops > s._cfg_read_ports else 0
                 if wr > 1:
                     s._next_port_write_collisions = (
                         s._next_port_write_collisions + wr - 1
+                    )
+                s._next_port_read_accesses = (
+                    s._next_port_read_accesses + served
+                )
+                if over > 0:
+                    s._next_port_read_collisions = (
+                        s._next_port_read_collisions + over
                     )
                 if pdrd > 0 and wr > 0:
                     s._next_port_rw_conflicts = (
@@ -497,6 +672,34 @@ class BimodalV2CL(Component):
                 s._next_bank_reads[b] = s._next_bank_reads[b] + rd
                 s._next_bank_writes[b] = s._next_bank_writes[b] + wr
                 s._next_port_rmw_reads = s._next_port_rmw_reads + rmw
+                s._next_port_ops = s._next_port_ops + ops
+                # ADR-0050 R10: on a shared port, a write exists and the demand
+                # exceeds the one port, the UPDATE waits (never the prediction).
+                # Today this is a count of demand; D3 Phase B turns it into the
+                # number of trains actually parked in the bank's buffer.
+                if (
+                    wr > 0
+                    and s._cfg_write_shares_port
+                    and ops > s._cfg_read_ports
+                ):
+                    s._next_port_train_defers = (
+                        s._next_port_train_defers
+                        + (ops - s._cfg_read_ports)
+                    )
+                s._next_bank_writes_landed[b] = (
+                    s._next_bank_writes_landed[b]
+                    + s._pending_bank_writes_landed[b]
+                )
+                s._pending_bank_writes_landed[b] = 0
+                s._next_bypass_hits = (
+                    s._next_bypass_hits
+                    + s._pending_batch_hits[b]
+                    + s._pending_cell_hits[b]
+                    + s._pending_window_hits[b]
+                )
+                s._pending_batch_hits[b] = 0
+                s._pending_cell_hits[b] = 0
+                s._pending_window_hits[b] = 0
                 s._pending_batch_reads[b] = 0
                 s._pending_cell_reads[b] = 0
                 s._pending_rmw_reads[b] = 0
@@ -545,6 +748,40 @@ class BimodalV2CL(Component):
                 s._pending_rmw_reads = [0] * s._cfg_num_banks
                 s._pending_window_reads = [0] * s._cfg_num_banks
                 s._pending_bank_writes = [0] * s._cfg_num_banks
+                s._pending_bank_writes_landed = [0] * s._cfg_num_banks
+                s._pending_batch_hits = [0] * s._cfg_num_banks
+                s._pending_cell_hits = [0] * s._cfg_num_banks
+                s._pending_window_hits = [0] * s._cfg_num_banks
+                s._state_bank_writes_landed = [0] * s._cfg_num_banks
+                s._next_bank_writes_landed = [0] * s._cfg_num_banks
+                # D3: a reset EMPTIES the queue. A train still in flight at the flush
+                # point belongs to path space the reset has discarded, and letting its
+                # write reach the table afterwards is the same class of defect as a
+                # stale row landing in a cleared world.
+                s._state_train_valid = [False] * s._cfg_train_buf_entries
+                s._state_train_idx = [0] * s._cfg_train_buf_entries
+                s._state_train_taken = [0] * s._cfg_train_buf_entries
+                s._state_train_phase = [0] * s._cfg_train_buf_entries
+                s._state_train_value = [0] * s._cfg_train_buf_entries
+                s._next_train_valid = [False] * s._cfg_train_buf_entries
+                s._next_train_idx = [0] * s._cfg_train_buf_entries
+                s._next_train_taken = [0] * s._cfg_train_buf_entries
+                s._next_train_phase = [0] * s._cfg_train_buf_entries
+                s._next_train_value = [0] * s._cfg_train_buf_entries
+                s._state_train_buf_enqueued = 0
+                s._state_train_buf_requeued = 0
+                s._state_train_buf_drained = 0
+                s._state_train_buf_overflow = 0
+                s._state_train_buf_residual = 0
+                s._state_train_buf_peak = 0
+                s._next_train_buf_enqueued = 0
+                s._next_train_buf_requeued = 0
+                s._next_train_buf_drained = 0
+                s._next_train_buf_overflow = 0
+                s._next_train_buf_residual = 0
+                s._next_train_buf_peak = 0
+                s._state_bypass_hits = 0
+                s._next_bypass_hits = 0
                 s._state_bank_reads = [0] * s._cfg_num_banks
                 s._state_bank_writes = [0] * s._cfg_num_banks
                 s._next_bank_reads = [0] * s._cfg_num_banks
@@ -559,6 +796,10 @@ class BimodalV2CL(Component):
                 s._next_port_write_collisions = 0
                 s._next_port_rw_conflicts = 0
                 s._next_port_rmw_reads = 0
+                s._state_port_ops = 0
+                s._state_port_train_defers = 0
+                s._next_port_ops = 0
+                s._next_port_train_defers = 0
                 # The checkpoint StorageManager seeds its OWN state and
                 # shadows in its `@update_ff` reset arm, so no explicit
                 # reset call exists here (v1's `_do_reset_chkpt` is a
@@ -571,11 +812,29 @@ class BimodalV2CL(Component):
                 for b in range(s._cfg_num_banks):
                     s._state_bank_reads[b] = s._next_bank_reads[b]
                     s._state_bank_writes[b] = s._next_bank_writes[b]
+                    s._state_bank_writes_landed[b] = (
+                        s._next_bank_writes_landed[b]
+                    )
+                for e in range(s._cfg_train_buf_entries):
+                    s._state_train_valid[e] = s._next_train_valid[e]
+                    s._state_train_idx[e] = s._next_train_idx[e]
+                    s._state_train_taken[e] = s._next_train_taken[e]
+                    s._state_train_phase[e] = s._next_train_phase[e]
+                    s._state_train_value[e] = s._next_train_value[e]
+                s._state_train_buf_enqueued = s._next_train_buf_enqueued
+                s._state_train_buf_requeued = s._next_train_buf_requeued
+                s._state_train_buf_drained = s._next_train_buf_drained
+                s._state_train_buf_overflow = s._next_train_buf_overflow
+                s._state_train_buf_residual = s._next_train_buf_residual
+                s._state_train_buf_peak = s._next_train_buf_peak
+                s._state_bypass_hits = s._next_bypass_hits
                 s._state_port_read_accesses = s._next_port_read_accesses
                 s._state_port_read_collisions = s._next_port_read_collisions
                 s._state_port_write_collisions = s._next_port_write_collisions
                 s._state_port_rw_conflicts = s._next_port_rw_conflicts
                 s._state_port_rmw_reads = s._next_port_rmw_reads
+                s._state_port_ops = s._next_port_ops
+                s._state_port_train_defers = s._next_port_train_defers
                 # Layer 5 MUST NOT clear the pending counts: @update_ff runs
                 # BEFORE @update_once in the CL schedule, so clearing here
                 # would destroy the requests the callee methods just buffered.
@@ -617,6 +876,233 @@ class BimodalV2CL(Component):
         """
         return s.chkpt_alloc_sm(s._cfg_tid_implicit, (True, ghr))
 
+    # ------------------------------------------------------------------
+    # ADR-0050 D3: the per-bank train buffer. One structure with `GshareV2CL`,
+    # deliberately not shared code: these two engines are the two implementations
+    # of the SAME frozen §1.6.2 surface, and what must be shared is the LAWS — so
+    # the saturating step is the contract's `counter_step`, the bank field is the
+    # contract's `bank_field`, and what is duplicated here is CL plumbing
+    # (`_next_*`/`_state_*` arrays and the pass that moves them), which is exactly
+    # what the second engine exists to be a second implementation of.
+    # ------------------------------------------------------------------
+
+    def _buf_slot(s, bank, j):
+        """Flat slot for queue position `j` of bank `bank`."""
+        return bank * s._cfg_train_buf_depth + j
+
+    def _buf_count(s, bank):
+        """Occupancy of one bank's queue, off the same-pass working copy.
+
+        Entries are kept contiguous from slot 0, so "queue order" IS "slot order" —
+        the identity `_buf_base` folds along.
+        """
+        n = 0
+        for j in range(s._cfg_train_buf_depth):
+            if s._next_train_valid[s._buf_slot(bank, j)]:
+                n = n + 1
+        return n
+
+    def _buf_base(s, bank, upto, idx):
+        """D3 clause 2: the value occurrence `upto` composes ONTO.
+
+        A left fold over the committed cell and every OLDER queued occurrence to the
+        same cell, in queue order: a phase-1 entry contributes the value its own read
+        composed (it has not reached the array yet), a phase-0 entry contributes one
+        step. Not a net — `min/max` do not distribute, so [not-taken, taken] on a base
+        of 0 folds to 1 while a net-and-clamp gives 0, and the lost update has no
+        recovery path (D5).
+        """
+        value = s._state_counters[idx]
+        for j in range(s._cfg_train_buf_depth):
+            if j >= upto:
+                break
+            e = s._buf_slot(bank, j)
+            if not s._next_train_valid[e]:
+                continue
+            if s._next_train_idx[e] != idx:
+                continue
+            if s._next_train_phase[e] == 1:
+                value = s._next_train_value[e]
+            else:
+                value = counter_step(value, s._next_train_taken[e] == 1)
+        return value
+
+    def _buf_enqueue(s, bank, idx, taken, phase, value):
+        """Park one occurrence at the tail of its bank's queue. Full is an assert.
+
+        The message carries the RATE LAW, because "raise the depth" is the wrong
+        advice for the case that actually reaches it: an occurrence costs its bank
+        TWO port-cycles (R9) and read-first gives it only the cycles the predict
+        left, so a bank needs two idle cycles per arrival. R10's bank count supplies
+        idle banks; only an ADVANCING window base supplies idle cycles for a
+        PARTICULAR bank.
+        """
+        free = -1
+        for j in range(s._cfg_train_buf_depth):
+            cand = s._buf_slot(bank, j)
+            if not s._next_train_valid[cand]:
+                free = cand
+                break
+        if free < 0:
+            s._next_train_buf_overflow = s._next_train_buf_overflow + 1
+            assert False, (
+                "BimodalV2CL §7.1/D3: bank "
+                f"{bank}'s train buffer is full at depth "
+                f"{s._cfg_train_buf_depth}. A dropped training update has no "
+                "recovery path (D5), so this is a refusal to represent the access "
+                "pattern, not a backpressure state. A train costs TWO port-cycles "
+                "and read-first gives it only cycles the predict left, so a bank "
+                "needs two idle cycles per arrival: 2 x the window's slots gives "
+                "idle BANKS, and only an advancing window base gives a PARTICULAR "
+                "bank idle cycles (measured in gshare: 32 banks with a stationary "
+                "covering window overflow at depth+1 arrivals, the same count with "
+                "moving bases drains to residual 0). If the pattern is a fixed "
+                "window, raising the depth postpones this line rather than fixing "
+                "the configuration."
+            )
+        s._next_train_valid[free] = True
+        s._next_train_idx[free] = idx
+        s._next_train_taken[free] = taken
+        s._next_train_phase[free] = phase
+        s._next_train_value[free] = value
+        return free
+
+    def _buf_pop_head(s, bank):
+        """Retire the head and keep the queue contiguous (slot order = age order)."""
+        for j in range(s._cfg_train_buf_depth):
+            e = s._buf_slot(bank, j)
+            if j + 1 < s._cfg_train_buf_depth:
+                n = s._buf_slot(bank, j + 1)
+                s._next_train_valid[e] = s._next_train_valid[n]
+                s._next_train_idx[e] = s._next_train_idx[n]
+                s._next_train_taken[e] = s._next_train_taken[n]
+                s._next_train_phase[e] = s._next_train_phase[n]
+                s._next_train_value[e] = s._next_train_value[n]
+            else:
+                s._next_train_valid[e] = False
+
+    def _predict_demand(s, bank):
+        """The predict path's read demand on this bank, THIS cycle."""
+        return (
+            s._pending_batch_reads[bank]
+            + s._pending_cell_reads[bank]
+            + s._pending_window_reads[bank]
+        )
+
+    def _buf_lookup(s, idx):
+        """R1's bypass: the merged value a read of `idx` returns while a train owns it.
+
+        Reads `_state_train_*` and NOTHING else. A predict read is a callee in the
+        combinational phase, and the CL schedule gives no order between
+        `M(train_req)` and `M(batch_lookup_req)` within a cycle — merging from
+        `_pending_*`/`_next_*` would make the answer depend on that permutation,
+        which is #42's defect. Reading the committed queue gives ADR-0021 §7's
+        "accepted at N, visible at N+1", and that gate is what licenses depth > 1.
+        """
+        value = s._state_counters[idx]
+        bank = s._bank_of_index(idx)
+        for j in range(s._cfg_train_buf_depth):
+            e = s._buf_slot(bank, j)
+            if not s._state_train_valid[e]:
+                continue
+            if s._state_train_idx[e] != idx:
+                continue
+            if s._state_train_phase[e] == 1:
+                value = s._state_train_value[e]
+            else:
+                value = counter_step(value, s._state_train_taken[e] == 1)
+        return value
+
+    def _buf_hit(s, idx, value):
+        """True when the merged answer differs from the committed cell."""
+        return value != s._state_counters[idx]
+
+    def _train_arbitrate(s):
+        """D3: what a training occurrence costs its bank this cycle.
+
+        2R1W: a write owns its port and the RMW read has two, so nothing can be
+        starved by a prediction and the occurrence applies in the cycle it arrives —
+        the queue stays provably empty (`train_buf_peak == 0`).
+        1RW: one port, and an RMW needs it twice in two consecutive cycles;
+        read-first gives the cycle to the prediction, and the occurrence that lost
+        does NOT touch `_next_counters`. Service is head-first, then this cycle's
+        arrivals, so composition stays a fold in enqueue order.
+        """
+        if not s._cfg_write_shares_port:
+            for i in range(s._cfg_max_pending_updates):
+                if i < s._pending_train_count:
+                    s._do_train(s._pending_train_req[i])
+            return
+
+        port_busy = [False] * s._cfg_num_banks
+        before = [0] * s._cfg_num_banks
+        for b in range(s._cfg_num_banks):
+            before[b] = s._buf_count(b)
+            if s._predict_demand(b) > 0:
+                port_busy[b] = True
+                continue
+            e = s._buf_slot(b, 0)
+            if not s._next_train_valid[e]:
+                continue
+            if s._next_train_phase[e] == 0:
+                base = s._buf_base(b, 0, s._next_train_idx[e])
+                s._next_train_value[e] = counter_step(
+                    base, s._next_train_taken[e] == 1
+                )
+                s._next_train_phase[e] = 1
+                port_busy[b] = True
+                continue
+            idx = s._next_train_idx[e]
+            s._next_counters[idx] = s._next_train_value[e]
+            s._pending_bank_writes_landed[b] = (
+                s._pending_bank_writes_landed[b] + 1
+            )
+            s._next_train_buf_drained = s._next_train_buf_drained + 1
+            s._buf_pop_head(b)
+            port_busy[b] = True
+        for b in range(s._cfg_num_banks):
+            if before[b] > 0 and s._buf_count(b) >= before[b]:
+                s._next_train_buf_requeued = (
+                    s._next_train_buf_requeued + 1
+                )
+
+        for i in range(s._cfg_max_pending_updates):
+            if i >= s._pending_train_count:
+                break
+            req = s._pending_train_req[i]
+            if req is None:
+                continue
+            idx = s._counter_index(req.key)
+            bank = s._bank_of_index(idx)
+            taken = 1 if req.taken else 0
+            # Demand is charged whether or not the port serves it: `port_reads`
+            # counts it and `port_train_defers` is computed from it. What the queue
+            # changes is the landing, not the ask.
+            s._pending_rmw_reads[bank] = s._pending_rmw_reads[bank] + 1
+            s._pending_bank_writes[bank] = s._pending_bank_writes[bank] + 1
+            if port_busy[bank]:
+                s._buf_enqueue(bank, idx, taken, 0, 0)
+                s._next_train_buf_enqueued = (
+                    s._next_train_buf_enqueued + 1
+                )
+            else:
+                base = s._buf_base(bank, s._buf_count(bank), idx)
+                s._buf_enqueue(
+                    bank, idx, taken, 1, counter_step(base, taken == 1)
+                )
+                port_busy[bank] = True
+
+        peak = 0
+        residual = 0
+        for b in range(s._cfg_num_banks):
+            n = s._buf_count(b)
+            residual = residual + n
+            if n > peak:
+                peak = n
+        s._next_train_buf_residual = residual
+        if peak > s._next_train_buf_peak:
+            s._next_train_buf_peak = peak
+
     def _do_train(s, req):
         """Apply one training occurrence to the counter shadow.
 
@@ -636,11 +1122,16 @@ class BimodalV2CL(Component):
         bank = s._bank_of_index(idx)
         s._pending_rmw_reads[bank] = s._pending_rmw_reads[bank] + 1
         s._pending_bank_writes[bank] = s._pending_bank_writes[bank] + 1
+        # This path is the 2R1W class, reached only when nothing can withhold the
+        # cycle, so the write it performs IS a landing. `_train_arbitrate`'s
+        # shared-port branch charges the same column when a queued head finally
+        # writes; those are the only two writers, which is what makes
+        # `port_writes - port_writes_landed` exactly the backlog in either class.
+        s._pending_bank_writes_landed[bank] = (
+            s._pending_bank_writes_landed[bank] + 1
+        )
         counter = s._next_counters[idx]
-        if req.taken:
-            s._next_counters[idx] = min(counter + 1, 3)
-        else:
-            s._next_counters[idx] = max(counter - 1, 0)
+        s._next_counters[idx] = counter_step(counter, req.taken)
 
     def _chkpt_ghr_at(s, tid, idx):
         """Stored H0 image at `idx`, or None when the slot is not live."""
@@ -659,19 +1150,40 @@ class BimodalV2CL(Component):
         IS applied: bimodal has the same 4-byte-group alias this removes, and
         no history to distinguish the pair, so it needs the fold more than
         gshare does.
+
+        ADR-0050 D3 Phase A adds the bank partition, and it is ONE expression
+        with gshare's: the low `bank_bits` index bits are the PC's slot field
+        from the contract's `bank_field()` (R10's fold — parity in the field's
+        TOP bit, so a 4-byte-aligned key cannot leave half the banks dead), and
+        the fold is reduced into the WITHIN-BANK space and shifted strictly above
+        it. Reduce-then-shift rather than shift-then-reduce stays load-bearing for
+        the same reason gshare states it: discarding the hash's low `bank_bits`
+        drops exactly the entropy that separates adjacent groups.
+
+        At `bank_bits == 0` the expression below reduces to §1.6.2's rule
+        verbatim, which is what makes the default one-bank table unchanged to the
+        bit — a reduction the port-surface pin holds, not a claim in prose.
         """
         group = key >> s._cfg_inst_shift
         if (key >> 1) & 1:
             group ^= s._cfg_slot_fold
-        return group % s._cfg_num_entries
+        b = s._cfg_bank_bits
+        if b == 0:
+            return group % s._cfg_num_entries
+        bank = bank_field(key, 1 << b, s._cfg_inst_shift)
+        above = group % (s._cfg_num_entries >> b)
+        return (above << b) | bank
 
     def _bank_of_index(s, idx):
         """ADR-0050 D2: which bank owns this index — the PORT's question.
 
-        Bimodal's index has no bank field (§1.6.2's rule, unchanged for this
-        engine), so this is the constant 0 and the whole table is ONE bank. It
-        exists as a named projection so the census code is identical to gshare's:
-        the day the index gains a bank field, only this function changes.
+        A projection rather than a second hash, exactly as gshare's:
+        `_counter_index` puts the PC's slot field in the LOW `bank_bits` and
+        applies the fold strictly above it, so `idx & mask` recovers the bank and
+        nothing else can. An unbanked table (`bank_bits == 0`, mask 0) answers
+        "bank 0" for every cell — the same code path, one bank, all the traffic on
+        it. This is the function whose old docstring promised it would be the only
+        thing to change when the index gained a bank field; D3 Phase A is that day.
         """
         return idx & s._cfg_bank_mask
 
@@ -679,9 +1191,11 @@ class BimodalV2CL(Component):
         """ADR-0050 D2: the array's own port census (see `GshareV2CL.get_perf`)."""
         reads = 0
         writes = 0
+        landed = 0
         for b in range(s._cfg_num_banks):
             reads = reads + s._state_bank_reads[b]
             writes = writes + s._state_bank_writes[b]
+            landed = landed + s._state_bank_writes_landed[b]
         return {
             "num_banks": s._cfg_num_banks,
             "bank_reads": list(s._state_bank_reads),
@@ -693,4 +1207,26 @@ class BimodalV2CL(Component):
             "port_read_collisions": s._state_port_read_collisions,
             "port_write_collisions": s._state_port_write_collisions,
             "port_rw_conflicts": s._state_port_rw_conflicts,
+            # ADR-0050 R10: the key SET is the port surface. An engine missing
+            # `port_ops` cannot be asked whether its shared port saturated, so the
+            # two engines report the same names whether or not a given geometry
+            # ever drives them past zero.
+            "port_ops": s._state_port_ops,
+            "port_train_defers": s._state_port_train_defers,
+            "port_class": s._cfg_port_class,
+            "read_ports": s._cfg_read_ports,
+            # ADR-0050 D3: the same key vocabulary as `GshareV2CL.get_perf`. The
+            # columns may all read zero at an unbanked 2R1W geometry, and that is
+            # the measurement rather than an absence — an engine that cannot report
+            # them cannot be shown to defer nothing.
+            "port_writes_landed": landed,
+            "bank_writes_landed": list(s._state_bank_writes_landed),
+            "train_buf_depth": s._cfg_train_buf_depth,
+            "train_buf_enqueued": s._state_train_buf_enqueued,
+            "train_buf_requeued": s._state_train_buf_requeued,
+            "train_buf_drained": s._state_train_buf_drained,
+            "train_buf_overflow": s._state_train_buf_overflow,
+            "train_buf_residual": s._state_train_buf_residual,
+            "train_buf_peak": s._state_train_buf_peak,
+            "bypass_hits": s._state_bypass_hits,
         }

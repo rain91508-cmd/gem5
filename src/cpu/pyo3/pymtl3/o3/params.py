@@ -192,6 +192,22 @@ class O3Params:
     CPredL2GhrWidth = 20
     CPredL2NumBanks = 32
     CPredL2PortClass = "1RW"
+    # ADR-0050 D3 / R3: the per-BANK train buffer, one counter cell per entry.
+    #
+    # The two levels differ because their ports differ, not because one array is
+    # busier. L1 is 2R1W: a write owns its port and the RMW read has two, so a
+    # prediction cannot starve a train and the queue is provably never used —
+    # `train_buf_peak == 0` is a measurement of that, and depth 2 is the slack the
+    # assert is written against rather than a capacity anyone expects to spend.
+    #
+    # L2 is 1RW with ~1,174 deferred trains in a `median` run (R10's column), which
+    # spread over 32 banks and ~47k cycles is roughly 0.08 occurrences per bank per
+    # cycle — so 4 is slack, not a limit, and a sweep can move it without changing
+    # a law. R1 is why either value can exceed 1 at all: the bypass makes a queued
+    # cell visible to a lookup at any age, which decouples correctness from depth
+    # and leaves depth as a timing question.
+    CPredTrainBufDepth = 2
+    CPredL2TrainBufDepth = 4
 
     # RAS configuration (Spec Section 8.2)
     RASDepth = 32

@@ -204,6 +204,7 @@ class BPredUnitV2CL(Component):
         # unchanged; the count itself is D2's open residual and #49 sweeps it.
         cfg_cpred_num_banks=1,
         cfg_cpred_port_class="2R1W",
+        cfg_cpred_train_buf_depth=2,
         cfg_ft_size=FT_SIZE,
         cfg_l2_enable=False,
         cfg_predict_latency=2,
@@ -214,6 +215,7 @@ class BPredUnitV2CL(Component):
         cfg_cpred_l2_ghr_width=20,
         cfg_cpred_l2_num_banks=2,
         cfg_cpred_l2_port_class="1RW",
+        cfg_cpred_l2_train_buf_depth=4,
     ):
         if cfg_cpred_type not in SUPPORTED_CPRED_TYPES:
             raise ValueError(
@@ -248,6 +250,9 @@ class BPredUnitV2CL(Component):
         s._cfg_cpred_num_banks = cfg_cpred_num_banks
         s._cfg_cpred_port_class = cfg_cpred_port_class
         s._cfg_cpred_l2_port_class = cfg_cpred_l2_port_class
+        # ADR-0050 D3/R3: the per-bank train buffer depth, one knob per level.
+        s._cfg_cpred_train_buf_depth = cfg_cpred_train_buf_depth
+        s._cfg_cpred_l2_train_buf_depth = cfg_cpred_l2_train_buf_depth
         s._cfg_hist_depth = cfg_hist_depth
         s._cfg_ghr_width = cfg_ghr_width
         s._cfg_num_counters = cfg_num_counters
@@ -647,26 +652,26 @@ class BPredUnitV2CL(Component):
                 cfg_hist_depth=cfg_hist_depth,
                 cfg_num_banks=cfg_cpred_num_banks,
                 cfg_port_class=cfg_cpred_port_class,
+                cfg_train_buf_depth=cfg_cpred_train_buf_depth,
             )
         else:
-            if cfg_cpred_num_banks != 1:
-                # Refuse rather than ignore. A bimodal table has no bank field in
-                # its index (§1.6.2's rule for this engine is PC-only), so a
-                # non-1 count here would silently mean "one bank" while the
-                # sweep believed it had raised the port count. The rule is one
-                # expression in gshare's `_counter_index`; extending it to
-                # bimodal is a spec decision, not a wiring one.
-                raise ValueError(
-                    f"BPredUnitV2CL ADR-0050 D2: cfg_cpred_num_banks="
-                    f"{cfg_cpred_num_banks} requires cfg_cpred_type='gshare'; "
-                    "BimodalV2CL's index has no bank field and would report "
-                    "banking it does not perform"
-                )
+            # ADR-0050 D3 Phase A retired the raise that used to sit here. It
+            # refused a non-1 `cfg_cpred_num_banks` for this engine because
+            # bimodal's index had no bank field, so the count "would report
+            # banking it does not perform" — and it named extending the rule to
+            # bimodal as a SPEC decision rather than a wiring one, which is what
+            # the phase did. Now that `BimodalV2CL._counter_index` puts the same
+            # contract-owned `bank_field()` in the low bits and folds strictly
+            # above it, threading the count and the class is wiring, and the two
+            # engines cannot disagree about what §7.1's port budget means.
             s.cpred = BimodalV2CL(  # cl_check: allow R30
                 cfg_num_entries=cfg_num_counters,
                 cfg_inst_shift=cfg_inst_shift,
                 cfg_num_threads=cfg_num_threads,
                 cfg_hist_depth=cfg_hist_depth,
+                cfg_num_banks=cfg_cpred_num_banks,
+                cfg_port_class=cfg_cpred_port_class,
+                cfg_train_buf_depth=cfg_cpred_train_buf_depth,
             )
         # --- 2A.4' T6: the second counter stage (cPred-L2) ----------------
         # Constructed with the transport, exactly like `s.l2` is, so the dark
@@ -707,6 +712,7 @@ class BPredUnitV2CL(Component):
                     cfg_hist_depth=cfg_hist_depth,
                     cfg_num_banks=cfg_cpred_l2_num_banks,
                     cfg_port_class=cfg_cpred_l2_port_class,
+                    cfg_train_buf_depth=cfg_cpred_l2_train_buf_depth,
                     cfg_chkpt_reader=_shared_chkpt_ghr,
                     cfg_ghr_reader=_shared_curr_ghr,
                 )
@@ -714,14 +720,26 @@ class BPredUnitV2CL(Component):
                 # §7.1 keeps {gshare, TAGE} for the L2 stage and §7 keeps
                 # bimodal as an engine; the bimodal branch exists so the knob
                 # is total over `SUPPORTED_CPRED_L2_TYPES` rather than
-                # accidentally single-valued.  A bimodal table is unbanked by
-                # §1.6.2's own reading (no path history to fold), so the bank
-                # field is not passed to it.
+                # accidentally single-valued.
+                #
+                # D3 Phase A threads the geometry here too. The comment in this
+                # branch used to reason that a bimodal table is unbanked because
+                # it has "no path history to fold" — which conflates two different
+                # terms. The BANK field is raw PC bits (`bank_field()` in the
+                # contract: the 2-byte slot's parity XOR the 4-byte group), so it
+                # needs no history at all; history is what the index applies
+                # STRICTLY ABOVE the field. Bimodal loses the second term and keeps
+                # the first, which is why it can be banked and why refusing to pass
+                # the count was describing one engine's hash as if it were the
+                # partition rule.
                 s.cpred_l2 = BimodalV2CL(  # cl_check: allow R30
                     cfg_num_entries=cfg_cpred_l2_num_counters,
                     cfg_inst_shift=cfg_inst_shift,
                     cfg_num_threads=cfg_num_threads,
                     cfg_hist_depth=cfg_hist_depth,
+                    cfg_num_banks=cfg_cpred_l2_num_banks,
+                    cfg_port_class=cfg_cpred_l2_port_class,
+                    cfg_train_buf_depth=cfg_cpred_l2_train_buf_depth,
                 )
             # The L2's two legs this package actually drives: the per-member
             # direction read at FINALIZE (§1.8's stage law — the accept leg
