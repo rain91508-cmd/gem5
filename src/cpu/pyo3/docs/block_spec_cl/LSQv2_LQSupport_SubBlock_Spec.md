@@ -1,24 +1,25 @@
 # LSQv2_LQSupport — shared parts: FreeList + partial-PA hash CAM + mask CAM — SubBlock_Spec
 
 > **Parent spec:** [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md) §2 (sizes), §4
-> **Reference (logic relocated from):** XS `LoadQueueData.scala` / `FreeList.scala` (XS spec §7.6); consumed by [LSQv2_LoadQueueRAR](LSQv2_LoadQueueRAR_SubBlock_Spec.md), [LSQv2_LoadQueueRAW](LSQv2_LoadQueueRAW_SubBlock_Spec.md), [LSQv2_LoadQueueReplay](LSQv2_LoadQueueReplay_SubBlock_Spec.md)
+> **Reference (logic relocated from):** XS `LoadQueueData.scala` / `FreeList.scala` (XS spec §7.6); consumed by [LSQv2_LoadQueueRAR](LSQv2_LoadQueueRAR_SubBlock_Spec.md), [LSQv2_LoadQueueRAW](LSQv2_LoadQueueRAW_SubBlock_Spec.md), [LSQv2_LoadQueueReplay](LSQv2_LoadQueueReplay_SubBlock_Spec.md), [LSQv2_PhysicalStoreQueue](LSQv2_PhysicalStoreQueue_SubBlock_Spec.md) (the PSQ free list + the ORB free list — ADR 0043 §2/§5)
 > **gem5 reference:** none (gem5 LSQ has linear scans — this structure set is XiangShan-specific)
 > **Implementation:** `pymtl3/o3/lsq_v2/lq_support_cl.py`
-> **ADRs carried:** none behavior-changing; I5 (call bounds) applies
+> **ADRs carried:** [0043](../superpowers/o3_execute/adr/0043-lsqv2-gather-scatter-cflow-psq-orb-nsq.md) §2/§5 (the PSQ/ORB free lists consume the FreeList primitive; credit arithmetic lives in the parent/PSQ — the boundary is stated in §1.1a); I5 (call bounds) applies
 
-LQSupport is the parts library RAR, RAW and LRQ share: the **FreeList** (decouples physical entry numbers from program order), the **`LqPAddrModule`** hashed partial-PA CAM (the match key store for release/violation matching), and the **`LqMaskModule`** (byte-overlap matching). Without one shared spec the hash and the three match kinds would be re-derived three times. It specifies three reusable components; it is not itself a queue and holds no LSQ semantics beyond the match definitions. **Bit-identical match semantics to XS is the hard requirement** (§5 relaxes only the micro-architecture).
+LQSupport is the parts library RAR, RAW, LRQ, **and the PSQ/ORB free lists (ADR 0043 §2/§5)** share: the **FreeList** (decouples physical entry numbers from program order), the **`LqPAddrModule`** hashed partial-PA CAM (the match key store for release/violation matching), and the **`LqMaskModule`** (byte-overlap matching). Without one shared spec the hash and the three match kinds would be re-derived three times. It specifies three reusable components; it is not itself a queue and holds no LSQ semantics beyond the match definitions. **Bit-identical match semantics to XS is the hard requirement** (§5 relaxes only the micro-architecture).
 
 ## 0. Inherited Frozen Decisions (no re-litigation)
 
 - **D2-R2/R2:** registration-based RAW and FreeList-based RAR — both consume this library; one implementer in Batch R.
-- **I2:** sizes reference Block §2 (`RARSize`, `RAWSize`, `LRQSize`); no local constants.
+- **I2:** sizes reference Block §2 (`RARSize`, `RAWSize`, `LRQSize`, `PSQSize`, `ORBSize`); no local constants.
 - **I5:** ≤ 1 call per interface per cycle; multi-entry via one-hot masks / offset arrays.
 - **I6:** det=1; the CAM is a deterministic scan (no dict-order dependence — iteration is by entry index).
 - **XS §7.6 fidelity:** hash formulas, match kinds, write-delay values and the freed-slot-next-cycle rule are reproduced exactly; only the banked write ports are dropped (§5).
+- **ADR 0043 §2/§5:** the PSQ is free-list managed and the ORB is free-list + linked-list managed per-thread — **both consume this FreeList primitive**. The `PSQCredits` counter arithmetic (init `PSQSize + ORBSize`, `nsLsElem` decrement at admission, STA-time release, drain frees) lives in the **parent** (LSQParentCL §2/§3.1) — the support lib provides only the slot-id allocation primitive for the PSQ's STA-time per-cflow allocation and the ORB's entry management. Boundary stated in §1.1a.
 
 ## 1. Interfaces
 
-### 1.1 FreeList (instantiated by RAR [non-prealloc], RAW [prealloc], LRQ [prealloc])
+### 1.1 FreeList (instantiated by RAR [non-prealloc], RAW [prealloc], LRQ [prealloc], PSQ [STA-time per-cflow allocation], ORB [entry management])
 
 | Method | Kind | Signature | Per-cycle bound |
 |---|---|---|---|
@@ -28,10 +29,13 @@ LQSupport is the parts library RAR, RAW and LRQ share: the **FreeList** (decoupl
 | `free` | CalleeIfcCL | `(one_hot_mask: size bits)` — free entries; freed slots become allocatable **next cycle** (1-cycle free pipeline) | 1/cycle, popcount ≤ free_width |
 | `empty` / `valid_count` | combinational read | `free_slot_cnt == 0` / `size − free_slot_cnt` | any |
 
-- **Alloc width** per consumer: RAR = `LoadPorts`, RAW = `LoadPorts`, LRQ = `LoadPorts` (allocation happens at load s2/s3, one per pipeline pass); **free width** = 4 (XS).
+- **Alloc width** per consumer: RAR = `LoadPorts`, RAW = `LoadPorts`, LRQ = `LoadPorts` (allocation happens at load s2/s3, one per pipeline pass); PSQ = `storeAddrPorts`-derived (STA-time cflow allocation, one per cflow per STA port, W4); **free width** = 4 (XS).
 - **Pre-alloc mode** (`enable_pre_alloc=True` for RAW/LRQ): `can_allocate` is the **registered** form — it reflects last cycle's occupancy, so a prealloc consumer must leave headroom rather than judge fullness exactly (RAR uses the exact combinational form).
+- **`can_allocate` wrap discipline (F-48, normative):** head/tail/count are **monotone extended counters, never wrapped** (the VLQ's own §1 discipline — "monotone extended counters, never wrapped" — is the pattern; RAR/RAW/LRQ/PSQ/ORB all inherit it through this primitive). A bare modular `<` on wrapped pointers is wrong across a wrap; the comparison is on the extended (never-wrapping) count space. *Check:* a wrap-crossing alloc sequence in `test_freelist.py`.
 - **Invariant FL-1 (never double-alloc):** an entry id between `headPtr` and `tailPtr` is handed out at most once per generation; `free` of an already-free id is a hard raise. *Check:* block test asserts ids are unique across alloc/free/wrap sequences.
 - **Invariant FL-2 (freed-slot delay):** a slot freed at cycle N is allocatable at N+1, never N. *Check:* same-cycle free-then-alloc test must fail to see the slot.
+
+**§1.1a The PSQ/ORB boundary (ADR 0043 §2/§5 — scope statement).** The FreeList primitive serves the **PSQ free list** (STA-time per-cflow entry allocation; frees at drain) and the **ORB free list** (per-thread, linked-list managed with age order — §5 of the PSQ spec owns the ORB's smart-management policy; this lib only supplies the slot-id mechanism). The **`PSQCredits` free counter** (init = `PSQSize + ORBSize`, `nsLsElem`-granular) is NOT a FreeList instance — it is the parent's admission counter (LSQParentCL §2 `state_psq_credits`), metering reservations; the FreeList meters actual entry ids at STA. The two never disagree on capacity (`credits ≤ free_list.size` by init; `psLsElem ≤ nsLsElem` by construction) but they answer different questions (may I reserve vs. which slot do I take). **[GAP:** whether the ORB's linked-list age-order insertion is a FreeList-adjacent primitive here or fully inside the PSQ spec is left as stated — ADR 0043 §5 describes the ORB as PSQ-internal ("a smart extension of the PSQ"); the Wave-1 audit placed the ORB's spec home in the PSQ spec §3.6. The support lib's obligation is only the free-list primitive.]
 
 ### 1.2 `LqPAddrModule` (instantiated by RAR and RAW with different key widths)
 
@@ -61,7 +65,7 @@ LQSupport is the parts library RAR, RAW and LRQ share: the **FreeList** (decoupl
 | Variable | Type | Description |
 |---|---|---|
 | `state_free_list[size]` | FF list[int] | idle entry ids; reset `0..size−1` |
-| `state_fl_head` / `state_fl_tail` | FF int | alloc / recycle circular pointers (wrap by `size`; `size` need not be a power of two) |
+| `state_fl_head` / `state_fl_tail` | FF int (monotone extended) | alloc / recycle counters (**never wrapped** — §1.1 F-48 discipline; the VLQ's own pattern; per-uop VLQ allocation and the PSQ/ORB free lists consume the same primitive, so the discipline now covers every queue in the set) |
 | `state_fl_count` | FF int | free slot count |
 | `state_cam_key[consumer][size]` | FF int | committed keys (hashed PA / mask) |
 | `state_cam_pending[(entry_id, key, visible_at)]` | FF list | in-flight delayed writes (the `num_w_delay` model) |
@@ -101,7 +105,9 @@ A `write` at cycle N makes the key visible to the three match queries at cycle `
 
 ### 3.5 FreeList two-phase allocation + 1-cycle free pipeline
 
-Per §1.1: speculative `can_allocate(offset)`/`allocate_slot(offset)` previews, `do_allocate(count)` confirms (head advance at the edge), `free(mask)` recycles through the 1-cycle pipeline (FL-2). Wrap uses modular arithmetic on non-power-of-two sizes.
+Per §1.1: speculative `can_allocate(offset)`/`allocate_slot(offset)` previews, `do_allocate(count)` confirms (head advance at the edge), `free(mask)` recycles through the 1-cycle pipeline (FL-2). Wrap uses **monotone extended counters** (§1.1 wrap discipline, F-48) — never modular pointer arithmetic on wrapped values.
+
+**Out of scope here — the VSQ-id age matrix (ADR 0043 §3):** the pre-computed age matrix over VSQ ids (built at VSQ enqueue, consulted by the forwarding youngest-match) is **the PSQ spec's** (LSQv2_PhysicalStoreQueue §3.3 "youngest-match over a VSQ-id age matrix"; Block §0 `VSQ id (age key)` row; Wave-1 audit's inventory). It is not a support-lib primitive — it keys on VSQ ids (a store-side space this library never sees) and its only consumer is the PSQ forwarding CAM. Cross-referenced here so the shared-infra inventory is complete.
 
 ## 4. Timing
 
@@ -118,9 +124,11 @@ Phase ordering: queries in `@update_once` see committed keys only — a key writ
 
 - **No banked write ports:** the CL CAM is a list scan; `numWBank=8` banking is a hardware floorplanning concern — only the **delay** and **match semantics** are modeled (they are behavioral).
 - `LqVAddrModule` (virtual-address CAM) is **not built** — XS marks it "no users".
-- No age selection here: oldest/youngest-wins lives in the consumers (RAW §3, RAR §3).
+- No age selection here: oldest/youngest-wins lives in the consumers (RAW §3, RAR §3) — and the **VSQ-id age matrix is the PSQ spec's** (§3.5 cross-ref), not a support-lib primitive.
 - No multi-port arbitration: one query of each kind per cycle suffices for the CL consumers (I5).
 - `LqRawDataModule` as a separate generic base is collapsed into the two concrete modules.
+- **The `PSQCredits` counter is not here** (§1.1a): credit arithmetic lives in the parent (LSQParentCL §2); this lib provides the slot-id primitive only. The ORB's linked-list age-order management is the PSQ spec's (§3.6 home, Wave-1 audit).
+- **RAR/RAW keys stay fragment-free:** ADR 0043 §4 rules RAW at line granularity (one payload slot per cflow) — the 24-bit key + mask CAM serve that granularity; the per-fragment payload slots (F-59/F-60) are superseded and no key/mask variant is added for them.
 
 ## 6. Test Obligations (TDD) — `pymtl3/o3-block-tests/LSQv2_LQSupport/`
 
@@ -130,12 +138,13 @@ Phase ordering: queries in `@update_once` see committed keys only — a key writ
 | `test_raw_key_golden.py` | `paddr[27:4]` extraction; line-check decomposition `[23:2]`/`[1:0]` |
 | `test_match_kinds.py` | truth table per kind: kind-1 with/without `whole_line`; kind-2/3 exact-equal + near-miss (1-bit-off key must NOT match) |
 | `test_delayed_write.py` | key written at N not matchable at N (and N < N+delay); matchable at N+delay; same-entry double-write raises |
-| `test_freelist.py` | alloc/free/wrap over 2×size operations; FL-1 uniqueness; FL-2 next-cycle rule; prealloc registered-window lag vs exact mode; `free` of a free id raises |
+| `test_freelist.py` | alloc/free/wrap over 2×size operations; FL-1 uniqueness; FL-2 next-cycle rule; **monotone-extended-counter comparison across a wrap (F-48)**; prealloc registered-window lag vs exact mode; `free` of a free id raises |
+| `test_psq_orb_freelist.py` | **NEW**: a FreeList instance at PSQ size + one at ORB size behave identically to the RAR instance (same primitive, different `size`); STA-time multi-alloc (`storeAddrPorts`-width) + drain frees; the credit counter (parent-side) and the free list never disagree on capacity (assert `credits ≤ free_entries` after every event) |
 
 ## 7. v1 Delta
 
-Entirely new — v1 has no FreeList/CAM library (v1 `violation_check` is a full linear scan over `state_lq`/`state_sq`; v1 SQ forwarding is a combinational read of `state_sq` with no hashed keys). This spec is the shared substrate that makes the registration-based RAW (D2-R2) and FreeList-based RAR possible; it retires nothing by itself (the v1 scans are retired by the RAW/RAR/PSQ specs).
+Entirely new — v1 has no FreeList/CAM library (v1 `violation_check` is a full linear scan over `state_lq`/`state_sq`; v1 SQ forwarding is a combinational read of `state_sq` with no hashed keys). This spec is the shared substrate that makes the registration-based RAW (D2-R2) and FreeList-based RAR possible; it retires nothing by itself (the v1 scans are retired by the RAW/RAR/PSQ specs). **Gate 2 (ADR 0043):** the consumer set grows by the PSQ free list + ORB free list (§1.1a); the wrap discipline is corrected from modular arithmetic to monotone extended counters (F-48).
 
 ## 8. Open Items
 
-None.
+- **[GAP (boundary):** the ORB's linked-list age-order insertion mechanics — FreeList-adjacent primitive here vs. fully internal to the PSQ spec. ADR 0043 §5 describes the ORB as PSQ-internal; the Wave-1 audit homes it in the PSQ spec §3.6. This lib's obligation is only the free-list primitive; if the implementer factors an ORB list primitive out of the PSQ, it moves here without an ADR (Block §3.6 free-interface rule). Flagged, not resolved.]
