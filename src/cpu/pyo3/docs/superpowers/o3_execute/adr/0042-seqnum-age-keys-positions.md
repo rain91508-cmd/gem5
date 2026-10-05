@@ -2,6 +2,8 @@
 
 ## Status: Accepted (implemented and merged 2026-09-26; Design B selector corrected 2026-09-26 — load-side `older_stores_scanned` bit, §B)
 
+> **Extended by [ADR 0043](0043-lsqv2-gather-scatter-cflow-psq-orb-nsq.md) §3/§10 (2026-10-05, LSQv2):** the LSQv2 store side re-keys forwarding age from physical slot positions to a **VSQ-id age matrix** (ADR 0043 §3) and re-keys the ordering frontiers to VSQ-id prefix pointers (§10) — the same "position as age key" principle this ADR established, moved to the VSQ id space under free-list PSQ allocation. This ADR remains the live record for the v1 model.
+
 Plan-set: `docs/superpowers/plans/2026-09-26-plan-set-seqnum-age-key-removal.md`.
 Builds on ADR 0010 (allocation-position keys), ADR 0034 (SRE lazy squash),
 ADR 0041 (SQ barrier placeholder), ADR 0016 (load-on-load violation),

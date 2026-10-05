@@ -9,6 +9,8 @@
 > **Motivation:** remove all functional uses of the fetch seqnum
 > (`seqnum` must be diagnostic-only, per the hardware-design goal).
 
+> **Superseded (partial) by [ADR 0043](0043-lsqv2-gather-scatter-cflow-psq-orb-nsq.md) §10 (2026-10-05, LSQv2 only):** for the LSQv2 architecture, PURE placeholders (FENCE, aq-load anchors) occupy a **VSQ entry only** — no PSQ slot, no free-list credit, never NSQ/ORB (this ADR's "SQ entry + PSQ slot" shape is superseded for pure placeholders under the free-list PSQ). The barrier-placeholder *concept* (born frontier-holding, released at the ROB head, straddling FENCE/aq/rl) is retained and re-expressed via the VSQ-entry `barrier`/`barrier_processed` flags + the visibility frontier's barrier clause. `rl`-stores/aq-AMOs keep real PSQ entries. ADR 0041 remains the live record for the v1 model.
+
 ## Context
 
 FENCE / `.aq` / `.rl` ordering decomposes into four instruction pairs:

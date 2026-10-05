@@ -735,3 +735,47 @@ _Avoid_: an alloc_slot carrying the mask value (dispatch-time — unreadable, Q-
 **Per-uop create_vec_load (E4b under R1-load, ratified)**:
 The ONE create_vec_load for uop k fires when uop k's bitmap is full — not when the whole instruction completes (required by R1-load: the head commits uop k's register while younger siblings still gather). The vector scoreboard ready-bit is per-uop-destination (a consumer of vd+k can issue as soon as uop k's create_vec_load lands). vstart-resume: a re-executed instruction's uops below vstart re-issue create_vec_load with no-access semantics (the spec pins re-write vs skip).
 _Avoid_: whole-instruction writeback (the head would wait for every uop — the exact stall R1-load removes).
+
+**sq_snap is pre-own-reserve (R1 ruling, 2026-10-05)**:
+`sq_snap` = the VSQ allocation frontier at the INSTRUCTION's dispatch position, taken BEFORE the instruction's own SQ/LQ halves reserve. So an AMO's own SQ half lands at `vsq_id >= sq_snap`: the `C_ST` gate (`drain_frontier >= sq_snap`) waits only for strictly-older stores (no cycle), and the forwarding window (`vsq_id < sq_snap`) excludes the pair by construction (the empty-window claim is proven, not asserted). Ordinary loads unchanged (no own reserves); an aq-load anchor excludes its own placeholder likewise.
+_Avoid_: taking sq_snap after the SQ half reserves (re-creates the AMO-DRAIN cycle).
+
+**PSQCredits is owned by the PSQ (R2 ruling)**:
+`free_credits` lives in the PSQ (init PSQSize + ORBSize). The parent READS it combinationally for admission and has no `state_psq_credits` FF. Mutators: parent W1 `reserve_credits(-nsLsElem)`; StoreUnit STA release `(+nsLsElem - psLsElem)`; PSQ drain frees `(+1/entry)`; the cancel increment on the parent's PSQ fan-out row.
+_Avoid_: two counters (parent FF + PSQ FF); "the parent's counter" wording.
+
+**LRQ entries allocate at generation (R3 ruling)**:
+Every load cflow allocates its LRQ slot AT GENERATION. The s3 `enqueue` edge is the REPLAY re-enqueue only (cause/block_ref rewrite, sched_index reuse). The free-list-exhaustion hard raise is a generation-time condition; the hold is `free_count >= k` (k = cflows generating this cycle, <= LoadPorts) with an atomic combined prealloc.
+_Avoid_: s3 allocation; a per-generator free_count poll that can race the same slot.
+
+**VSQ retire vs free/dealloc are two events (R4 ruling)**:
+RETIRE (R1 head walk, executed-gate): fires set_can_wb, advances the retire pointer, feeds stores_to_wb/fence.i — entry stays `allocated`. FREE/DEALLOC (drained AND freed AND ORB-empty): clears `allocated`, advances the dealloc pointer (= state_deq_ptr), feeds vsq_free + the drain frontier. The entry holds its slot and VSQ-id age key from enqueue to fully-drained.
+_Avoid_: clearing `allocated` at retire (aliases the age key while cflows are still resident).
+
+**Gate-2 coined symbols (added 2026-10-05 — the ADR says terms are recorded here).**
+
+**BankAddrW**: per-byte bank-address width of a cflow PSQ entry = `log2(64/VLENB)` bits (2 bits at VLEN=128, 1 at 256, 0 at 512) — which of the bank's line-positions a byte occupies. Block §2.1.
+**BytePresentW**: width of the uniform forwarding key's byte-present bitmap = 64 (one bit per line byte). Replaces the superseded `ByteMaskW`. Block §2.1.
+**VStdEntries**: named Block §2 bound on `vstd[]` = one entry per in-flight vector store uop in delivery; delivery back-pressure = the ReadOperand-path `execute_store_data` call stalls (Q-3-amended/B-9).
+**VecUopEntries**: named Block §2 bound on the VectorLSQ `uops[]` record table (B-10); admission folded into the W1 reservation echo.
+**NSQSize**: named Block §2 bound on the vector store NSQ (ADR 0043 §6) — parked vector store uop-halves.
+**ORBSize**: named Block §2 bound on the over-reserve buffer; `PSQCredits = PSQSize + ORBSize` (ADR 0043 §5).
+**FlowIssueRate**: the pre-ADR pacing knob for per-flow issue; **retired with the flow loops** (cflow generation is gated instead by LRQ-full and the per-uop MDP/ordering gate). Retained as a Block §2.3 gloss only where a legacy cite remains — flagged [g-1] for final disposition.
+
+**Retire vs free (VSQ), PSQCredits ownership, sq_snap pre-own-reserve, LRQ generation allocation**: see the four R1–R4 records above (2026-10-05).
+
+**Visibility hold = RAW registration on the visibility condition (R5 ruling, 2026-10-05)**:
+The load's RAW registration/release key on the visibility condition — an older store neither (PSQ-resident ∧ check-complete) nor drained — via a per-entry VSQ check or the `visibility_frontier` (equivalent). It SUBSUMES the addr-ready condition (an addr-unknown store has no PSQ entry ⇒ outside the PSQ). The store's RAW check fires on **PSQ entry** (STA straight, promotion ORB). On a violation the RAW nuke squashes the load + younger; the load replays from its LRQ entry's stored VA. The row-6b PARK is replaced (no in-place s2 re-query for the visibility case).
+_Avoid_: keying the load's registration only on `st_addr_ready_frontier` (misses ORB-resident stores); the park for the visibility case.
+
+**Store retire requires PSQ-residency + check-complete (R1 AMENDMENT, 2026-10-05)**:
+R1's retire precondition is strengthened: a store retires only when its cflows are PSQ-resident AND its RAW check has completed (both added to `set_can_wb`'s fire condition). An ORB-resident store therefore holds the ROB head until it promotes; a younger load is held by program order. Accepted cost: the ORB's ROB-freeing benefit is reduced (the ORB store holds the ROB, bounded by PSQ drain).
+_Avoid_: retiring a store whose cflows are ORB-resident (re-opens the commit-before-visibility window).
+
+**SEGMENT with nf=0 is a hard-raise (R6 ruling)**:
+`vecMode = SEGMENT ∧ nf = 0` is a contract violation (VectorLSQ §3.1 #1 hard-raise) — Spike shows the encoding field 0 = 1 field = non-segment; segment-ness is derived from nf≠0.
+_Avoid_: treating it as legal-equals-UNIT_STRIDE.
+
+**ORB cflows cannot drain; promotion is the only path (liveness invariant, 2026-10-05)**:
+The ORB has NO D-Cache interface — the drain engine issues `dcache_store_pa_req` for PSQ-resident entries only (PSQ §3.5). An ORB-resident cflow can reach memory ONLY by being promoted into the PSQ. The ORB's **promote-oldest / evict-youngest** policy keeps the PSQ holding the OLDEST in-flight cflows, so the VSQ-program-order drain frontier always advances: the oldest store is PSQ-resident ⇒ retires (R1-amended) ⇒ canWB ⇒ drains ⇒ frees a slot ⇒ promotes the next-oldest ORB cflow — monotone, no deadlock.
+_Avoid_: assuming an ORB cflow can drain in place; an eviction/promotion policy that could leave the oldest in-flight cflow ORB-resident (would stall the drain frontier).
