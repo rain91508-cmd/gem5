@@ -67,6 +67,28 @@ a probe dispatched against a ref with a pinned run in flight would have **cancel
 The block-test job is deliberately not threaded (pytest suites carry their own determinism
 assumptions, and that was not the scope ruled here).
 
+**CI run 37410127787 (`sched_mode=pinned`, tested `gem5_sha=4236ad9921`) both cleared the knob and
+caught a defect I had shipped on partial testing.** 22/22 jobs green; the labels rendered
+(`-p- (machine mode) · pinned`, `-v- shard k/18 · pinned`) and the persist header carried
+`# sched_mode=pinned`, so `pinned` is byte-for-byte the old behavior — now evidenced from CI's own
+artifact instead of from reading my own expressions. But in the published TSV, **173 rows carry
+`order=` and all 173 are `-v-`; every `-p-` row has `perm=` and no order at all.**
+`run_regression_status.sh` had two independent bugs, and my earlier verification exercised only the
+cosim driver so neither showed: it never set `SCHED_ORDER_RECORD=1` (so the worker printed no
+`SCHED_ORDER` line), and *even had it*, `ohash` was read from `$out` on line 124 while `$out` is
+assigned on line 133 — the same class of ordering slip as the literal `\n` above, and equally
+invisible to `bash -n`. Fixed; `-p-` now records in both modes:
+`PYO3_SHARD=1/200 PYO3_BASE_SEED=1791258172 bash run_regression_status.sh 600 30000` →
+`hypervisor-p-2-stage_translation PASS cyc=1367 perm=682171928 order=ba93368ad2f0` (pinned) and
+`cyc=1367 order=c60831ad4aad` (nondet, `perm=` empty).
+
+**That same command is the cross-machine determinism result this whole thread was reaching for.**
+Taking `base_seed=1791258172` from CI's own artifact, a local run reproduced CI's row exactly —
+`cyc=1367 perm=682171928` on a different machine, different Python, same tree: the pinned family
+reproduces across runners, which is the premise the gate stands on. Adjacent data point, one case
+only: the same ELF also gave `cyc=1367` under a *different* perm (`855175440`), so its cycle count is
+perm-insensitive — evidence about which tests are order-sensitive, not a general claim.
+
 Previous entry follows.
 
 ***
