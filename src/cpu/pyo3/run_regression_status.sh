@@ -118,21 +118,23 @@ run_one() {
   else
     permargs=(-u PYMTL3_DETERMINISTIC_SCHED -u PYMTL3_SCHED_PERM_SEED)
   fi
+  # Capture the WHOLE worker stdout (not just the tail): the worker emits the
+  # RESULT line last, preceded by a machine-readable `PERF <k=v,...>` group
+  # line on a halted (PASS/FAIL) run. We reduce it to ONE atomic line per test
+  # below, appending the perf keys as a `perf=` tail token.
+  out=$(env "${permargs[@]}" SCHED_ORDER_RECORD=1 timeout "$TIMEOUT" python3 "$WORKER" "$name" --max-cycles "$cap" 2>&1)
+  rc=$?
+  t1=$(date +%s); el=$((t1-t0))
   # Schedule identity folded into the same token (see run_cosim_all.sh): a PASS
   # row that names its order is what makes a pinned/nondet comparison possible.
+  # Must be read AFTER the run -- this line sat above `out=` for a full CI cycle
+  # and silently recorded no order on any -p- row (#67, run 37410127787).
   local ohash
   ohash=$(printf '%s\n' "$out" | grep -m1 -oE '^SCHED_ORDER hash=[0-9a-f]+')
   ohash=${ohash#SCHED_ORDER hash=}
   ptok=""
   [ -n "$perm" ] && ptok=" perm=$perm"
   [ -n "$ohash" ] && ptok="$ptok order=$ohash"
-  # Capture the WHOLE worker stdout (not just the tail): the worker emits the
-  # RESULT line last, preceded by a machine-readable `PERF <k=v,...>` group
-  # line on a halted (PASS/FAIL) run. We reduce it to ONE atomic line per test
-  # below, appending the perf keys as a `perf=` tail token.
-  out=$(env "${permargs[@]}" timeout "$TIMEOUT" python3 "$WORKER" "$name" --max-cycles "$cap" 2>&1)
-  rc=$?
-  t1=$(date +%s); el=$((t1-t0))
   # Last RESULT / PERF lines (a mid-stream ERROR traceback is on stderr, so the
   # final RESULT is authoritative when present).
   res=$(printf '%s\n' "$out" | grep '^RESULT ' | tail -1)
