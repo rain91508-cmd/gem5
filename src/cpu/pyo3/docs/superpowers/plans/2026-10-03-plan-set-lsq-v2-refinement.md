@@ -1,6 +1,6 @@
 # Plan-set: LSQv2 spec-set refinement (2026-10-03)
 
-> **Status: grill COMPLETE (Q1–Q40, 2026-10-04) + Gate-2 review rulings R1–R4 (2026-10-05); Gate-2 spec edits APPLIED to all 15 `LSQv2_*` specs; Gate-A/B/C review fixes in progress. The binding authority is ADR 0043** (its §12 carries R1–R4); this plan-set's vector sections are historical (superseded by ADR 0043 per its Status line). Original: DRAFT synthesis of three parallel
+> **Status: COMPLETE.** Grill done (Q1–Q40, 2026-10-04); ADR 0043 §12 R1–R4 + §13 R5/R6 + §14 G-1…G-13 carry every ruling; **all Gate-A/B/C review fixes AND the 2026-10-06 closure-review text pass are APPLIED to the 15 `LSQv2_*` specs.** ADR 0043 is the binding authority; this plan-set's vector sections are historical. The closure reviews' open `[g-*]` items are the next-grill agenda.
 > analyzers (A: v1-inherited adjudication; B: multi-flow gather/scatter; C: AMO/ordering).
 > It is the implementers' authoritative input **only after** the grill gate resolves §5.
 > Authority order: existing plan-set R9/R10 > spec-set S3/S4 > Block §2/§3/§5 > sub-block.

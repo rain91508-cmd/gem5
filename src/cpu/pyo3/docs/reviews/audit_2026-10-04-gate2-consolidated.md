@@ -68,6 +68,16 @@ Two reviews (`review_2026-10-05-lsqv2-gate2-cflow-spec-audit.md`, `review_2026-1
 
 **Lane-A correction:** Lane-A (LQSupport/VLQ/RAR/RAW) is **NOT** fully Gate-2-clean — LQSupport (§1.3 `ByteMaskW`, H11) and RAW (`:79`'s "eligibility form is the same test" clause, H12) each need a fix; VLQ and RAR are clean.
 
+## GAP REGISTER — post-2026-10-06 (the true open list)
+
+The rows above are the Gate-2 era list. The five 2026-10-06 closure reviews + the G-1…G-13 grill added IDs; the **true current count is 40 open items / 37 unique g-IDs** (`g-1`…`g-22`, `g-5a`, `g-16`…`g-22`, `g-V1`…`g-V15`, `g-L11`…`g-L15`, `g-P1`…`g-P4`, `g-R5-facts`, `g-dealloc-source`, `S1a`, `g-V4-adjacent`).
+
+**Closed by the 2026-10-06 rulings (do not re-open):** `g-5`, `g-5a`, `g-18` (→ G-2: the 5th frozen extension — `VLENB` beat + bank map, D-Cache width = VLEN); `g-R5-facts`, `g-dealloc-source` (→ G-3: the `retire_ready_frontier` publication pointer); `g-V1` (→ G-11: the load record frees at `execute_vec_load` accept); `g-15` element→cflow map owner (→ G-3's carrier + the STA-computed map); `g-P4` (→ G-7); `g-14`/`g-15`/`g-V2`/`g-V5`/`g-P2`/`g-P3` (answered-by-text, verified by the reviews).
+
+**NEW from the 2026-10-06 passes (register these):** `g-20` (the G-10 `credit_return` composition — **amended at ADR §14 G-10**: outstanding credit, not a raw `Σ nsLsElem`); `g-21` (frontier monotonicity asserted not proven); `g-22` (the RAW fire exactly-once rule across STA→evict→re-promote — ADR §5 legalizes a double fire); `g-L13` (`rar_reg` delete-vs-keep); `g-L14` (the `retranslate` flag's transport); `g-L15` (`mb_index`/`entry_id` beat-carrier width — LoadUnit 10 fields vs Block/VectorLSQ 7); `[M11]` (`storeList` squash-only invalidation vs VSQ-id reuse); the `RawIdxW`/`RarIdxW` Block §2 width-home rows (no local definitions remain, but their home rows are missing); `PAR-19` (the TB test-only probe convention, if a second spec adopts it).
+
+**Still open (genuine ADR-silent, none blocking the scalar Batch-1 path):** `g-1` (`FlowIssueRate` fate), `g-2` (`ORBSize`), `g-3` (`NSQSize`), `g-4` (VLEN tiers), `g-6` (UQ high-side `memoryType`), `g-7` (`bc_free_sq_entries`), `g-9` (vector-LFST CSR name), `g-10` (`barrier_processed` setter), `g-11` (`sc_released` residual), `g-12` (cross-line high-side RAW/forward coverage), `g-13` (R2/R3 trap owner), `g-16` (PSQ/ORB re-translate W-row), `g-17`, `g-19`/`g-19b` (residency notice / mixed hit-Nack), `g-V3`, `g-V4`, `g-V6`…`g-V10`, `g-L11`, `g-L12`, `g-P1`, `S1a`.
+
 ## Verdict (restated)
 
 The Gate-2 *mechanism translation* is faithful and the audit trail is usable — but the record **overstated its own completeness** in the four ways above, and the set has live cross-file contradictions (the review's H/C1 list) that this sweep missed. The consolidated gap list below is the working open list (28 IDs; g-8 never existed).

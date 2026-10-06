@@ -779,3 +779,19 @@ _Avoid_: treating it as legal-equals-UNIT_STRIDE.
 **ORB cflows cannot drain; promotion is the only path (liveness invariant, 2026-10-05)**:
 The ORB has NO D-Cache interface — the drain engine issues `dcache_store_pa_req` for PSQ-resident entries only (PSQ §3.5). An ORB-resident cflow can reach memory ONLY by being promoted into the PSQ. The ORB's **promote-oldest / evict-youngest** policy keeps the PSQ holding the OLDEST in-flight cflows, so the VSQ-program-order drain frontier always advances: the oldest store is PSQ-resident ⇒ retires (R1-amended) ⇒ canWB ⇒ drains ⇒ frees a slot ⇒ promotes the next-oldest ORB cflow — monotone, no deadlock.
 _Avoid_: assuming an ORB cflow can drain in place; an eviction/promotion policy that could leave the oldest in-flight cflow ORB-resident (would stall the drain frontier).
+
+**Closure-review rulings G-1…G-13 (2026-10-06, ADR 0043 §14 — the five closure reviews' architect queue).**
+
+**G-1 third RAW fire site**: PSQ §3.9's fresh epoch-stamped-result handler ALSO fires the RAW slot with the now-valid PA (replacing the pre-TLBI slot, once per (cflow, epoch)); `raw-check-complete` = "the check reached its outcome OR is vacuous" (a `has_exception`/NC store has no address ⇒ trivially complete).
+**G-2 g-5 5th frozen extension**: `StoreToDCacheReq` gains a `VLENB`-wide beat-data field + per-byte bank-address map; the D-Cache read/write data width aligns to `VLEN` (`LoadToDCacheReq` too).
+**G-3 `retire_ready_frontier`**: a fourth VSQ-id prefix pointer in the parent publication table (oldest VSQ entry not all-PSQ-resident ∧ check-complete); the VSQ retire walk reads it and ANDs its own `executed` conjunct.
+**G-4 RAR owns its registration lifetime**: born `None` at `generation_alloc`, written at the s2 `alloc_and_query` response, freed by RAR's own law (`deq_not_block`/squash/revoke); LRQ's `rar_reg` is a back-reference.
+**G-5 I16 sites = match-site-only** (forward CAM + RAW query P1); "RAW registration eligibility" dropped.
+**G-6 nuke = squash + refetch** (both triggers are redirects to the load's own PC); "stored VA replay" is for live-entry LRQ replays only.
+**G-7 `tlb_walk_done` splits**: `C_TM` wake = per-request TLB response matching the entry's `tlb_hint_id`; stale re-arm = the per-tid epoch LEVEL `state_tlb_walk_epoch[tid]` (monotone, bumped at walk-drain; entry latches `stale_epoch`).
+**G-8 `promoted()` folds into visibility**: `C_SMF` wake = `drain ∨ visibility_frontier` (a PSQ-resident store with an un-ready address fails check-complete ⇒ not visible).
+**G-9 ORB data-only entry: no new credit decrement** (draws from the uop's reserved `nsLsElem`; the credit is accounted at STA).
+**G-10 cancel return**: VSQ sums `nsLsElem` and carries it on `redirect_clean` (`(tid, boundary_vsq_id, credit_return)`).
+**G-11 load uop-record frees at `execute_vec_load` accept.**
+**G-12 vector ordering marks ride the Q-5′ dispatch-latched pending table** (not `VecLSQUop`).
+**G-13 cross-line high side = a pipeline half** (high-side Nack retries via `xhold` + the StoreUnit's own `translate_req`); the UnalignQueue holds only the post-success high-side PA.
