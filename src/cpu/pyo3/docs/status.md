@@ -6,6 +6,57 @@
 
 ***
 
+Last updated: 2026-10-07 (**ADR-0050 D5 LANDED — the refusal vocabulary, and §3 of that ADR
+is now closed. Census-only: the dark commit stream is byte-identical to HEAD including `seq`.**
+
+Four rulings taken 2026-10-06/07, all as recommended: three cPred counters per table (placed /
+law-skipped / skid-full), the BTB port leg split from its queue leg, `cpred_train_pair_skew` kept
+should-never-fire **but attributed**, and D5's own sizing sentence superseded by D3's rate law.
+
+Retired names: `l1_update_dropped` (it summed a port collision and a queue refusal — one name
+across two resources, exactly what D5 was written to fix), `l2_update_dropped` (a rename of the
+queue site), `cpred_l1/l2_update_dropped`. New: `btb_l1_fill_port_lost`,
+`btb_dual_install_queue_full`, `cpred_l{1,2}_train_law_skipped`, `cpred_l{1,2}_train_skid_full`.
+Identities the census now asserts: `writes + law_skipped + skid_full == resolve_train − filtered`
+per table, and `refused_L1 == fill_port_lost + dual_queue_full` with
+`refused_L2 == dual_queue_full`.
+
+**Two places measurement disagreed with my own ruling text.** (1) I recommended the law leg as
+"expected non-zero, since `commitWidth = 8` makes two resolves in one cycle ordinary traffic".
+Measured, it is **zero everywhere**: `add` 19/19 events reaching a port placed, `bge` 40/40,
+`median` 1104/1104 — the model emits **at most one resolve per cycle**, so §3.8's one-write law is
+enforced upstream of the port and the claim never bites in a composed run. The leg stays (it is
+the early-warning for a future wide resolve) and is pinned by #45's forced-non-vacuity convention:
+`test_one_train_write_per_table_per_cycle` now asserts `law_skipped == 1 / skid_full == 0 /
+pair_skew == 0` on two same-pass trains, which is the only place it is reachable at all.
+(2) A new `cpred_train_eligible` denominator was added, then **removed**: `resolve_train −
+cpred_train_filtered` is already that quantity, and two names for one number is how a census
+starts lying. What the split actually needed was `resolve_train` exported in `get_perf()` — until
+now a test reached into `_state_resolve_train` because the key never joined the dictionary.
+
+Numbers, all from `tools/diag/transport_census.py` on this tree (deterministic base order):
+dark `add` `reaching=19 (resolve_train=32 − filtered=13) writes=19 law=0 skid=0`,
+`fill_port_lost=0 queue_full=0`; armed `add --l2 1` both tables 19/19; armed `median`
+(`--elf riscv-tests/benchmarks/median.riscv --l2 1 --max-cycles 60000`, `cyc=47951`) both tables
+`1104/1104`, and **`fill_port_lost = 33` against `queue_full = 0`** — the column #56 needs, which
+was invisible while both causes shared one name.
+
+Gates: `BPredUnitV2` **511 passed / 1 xfailed** (the 7 failures the rename produced were restated
+per cause, not deleted); `cl_checker --fv-strict` on `bpred_unit_v2_cl.py` + `gshare_v2_cl.py` +
+`bimodal_v2_cl.py` = **39 errors / 30 warnings, identical before and after**; dark
+`rv64ui-p-add` stream byte-identical to HEAD (857 lines, same md5 raw and normalized) via
+`sa-d5-baseline-pymtl3` running HEAD's file. Docs: ADR-0050 §D5 landed block + status line,
+BPredUnit v2 §7.1's new "refusal vocabulary" row, plan 2A.6/T7d's blocker marked split.
+
+**What this unblocks:** the remaining L2 order — #33 (census vocabulary, now nearly done by
+example), then **T7b** (the `front` registers + §3.9's RETRY leg, the one unimplemented gshare-L2
+function: `bpred_unit_v2_cl.py:1830-1834` still says the L2 response is "STORED, not compared… nor
+retried"), then #56.**
+
+Previous entry follows.
+
+***
+
 Last updated: 2026-10-06 (**#67's nondet shard + schedule-order recording LANDED and PUSHED** — code
 `dfbf6e3dcd`, merge `24e5222858`. That also retires the "Uncommitted" markers on the two 2026-10-05
 entries below: #57's instrument fix is `bd8127488a`, ADR-0050 D3 is `6d338450a7`, both now on
