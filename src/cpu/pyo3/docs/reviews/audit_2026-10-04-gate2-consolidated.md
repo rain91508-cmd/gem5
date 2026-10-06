@@ -76,7 +76,21 @@ The rows above are the Gate-2 era list. The five 2026-10-06 closure reviews + th
 
 **NEW from the 2026-10-06 passes (register these):** `g-20` (the G-10 `credit_return` composition — **amended at ADR §14 G-10**: outstanding credit, not a raw `Σ nsLsElem`); `g-21` (frontier monotonicity asserted not proven); `g-22` (the RAW fire exactly-once rule across STA→evict→re-promote — ADR §5 legalizes a double fire); `g-L13` (`rar_reg` delete-vs-keep); `g-L14` (the `retranslate` flag's transport); `g-L15` (`mb_index`/`entry_id` beat-carrier width — LoadUnit 10 fields vs Block/VectorLSQ 7); `[M11]` (`storeList` squash-only invalidation vs VSQ-id reuse); the `RawIdxW`/`RarIdxW` Block §2 width-home rows (no local definitions remain, but their home rows are missing); `PAR-19` (the TB test-only probe convention, if a second spec adopts it).
 
-**Still open (genuine ADR-silent, none blocking the scalar Batch-1 path):** `g-1` (`FlowIssueRate` fate), `g-2` (`ORBSize`), `g-3` (`NSQSize`), `g-4` (VLEN tiers), ~~`g-6`~~, `g-7` (`bc_free_sq_entries`), `g-9` (vector-LFST CSR name), `g-10` (`barrier_processed` setter), `g-11` (`sc_released` residual), ~~`g-12`~~, `g-13` (R2/R3 trap owner), `g-16` (PSQ/ORB re-translate W-row), `g-17`, `g-19`/`g-19b` (residency notice / mixed hit-Nack), `g-V3`, `g-V4`, `g-V6`…`g-V10`, `g-L11`, `g-L12`, `g-P1`, `S1a`.
+**Still open (genuine ADR-silent, none blocking the scalar Batch-1 path):** **exactly two** — `g-7` (`bc_free_sq_entries`'s published quantity under credit metering: VSQ-free? credits? largest-admissible?) and `g-10` (the `barrier_processed` setter's form on the `nonSpecInstReady` route; ADR §10 names the flag and its companions, never the setter's form). **Both were re-verified as ADR-silent at the 2026-10-06 grill pass and again at ADR §18.**
+
+## GAP REGISTER — SUPERSEDED at the 2026-10-06 grill + §18 (read this, not the list above)
+
+**Everything the list above calls open, except `g-7` and `g-10`, is now closed.** The list above is a Gate-2-era artifact; the authoritative closure record is ADR 0043 §16–§18. Where each went:
+
+- **Closed as SIZING rulings (ADR §17):** `g-1` (`FlowIssueRate = 1` stays, as the generation pacer — the pacing pair with `g-P6`), `g-2` (`ORBSize = PSQSize/4`), `g-3` (`NSQSize = MaxFlowNum`), `g-4` (VLEN tiers), `g-V3` (`VecUopEntries = uopNum_max`), `S1a` (`MaxThreads` parameterized), `g-22` (the four StoreSet sizes → Block §2.2).
+- **Closed as BEHAVIOUR rulings (ADR §17):** `g-11` (`sc_released`/`non_spec_release` FULLY RETIRED), `g-13` (the VSQ head walk owns the R2/R3 drain-then-trap), `g-17` (the ORB two-event data-only free), `g-19`/`g-19b` (the safe per-slot mixed hit/Nack reading ratified), `g-L13` (`rar_reg` DELETED).
+- **Closed as CALL SHAPES (ADR §16/§17):** `g-V4` (`set_store_delivery_done(tid, uop_id)`), `g-V5` (the operand tuple rides the Q-5′ pending table), `g-V6`…`g-V10` (MergeBuffer/V16 family), `g-P4` (`tlb_walk_done` = the epoch level), `g-P9` (the `EEW = 64` domain).
+- **Closed by the new W-rows (ADR §16):** `g-16` (parent `W4a`, the entry-driven re-issue — plus `W4b`, added this pass for the deferred RAW fire that `W4a` was being mis-cited for), `g-P5` (the PSQ → VSQ `uop_drained` row — the transport G-3's settled escape needed), `g-P7` (row 8b, `free_store(tid, vsq_id)`), `g-PE` (`reader_guard` is PSQ-internal), `g-L11` (the FIFTH frontier `data_ready_frontier`), `g-L12`/`g-L14`/`g-L15` (the load-family carriers), `g-P2` (`mark_store_addr_ready`), `g-15` (the element→cflow map builder = the StoreUnit STA), `g-cc-split`, `g-frag1` (the store-side `is_frag1` bit KEPT), `g-18` (the `barrier` widening approved), `g-testplan` (deferred to the batches, stated).
+- **Closed by §15 (already ruled before the grill):** `g-20` (the PSQ computes `credit_return` — R1), `g-V1` (G-11), `g-14`, `g-frag1`, `g-21` (accepted as the frontier-monotonicity obligation), `g-R5-facts`/`g-dealloc-source` (G-3 + `g-P5`).
+- **Closed by ARCHITECT RULING (ADR §18, after the grill):** `g-9` (the vector-LFST CSR = **`slvpredctl.VEC_LFST_ENABLE`, bit 9 of `0x5C2`**, reset 0) and `g-store-pc-carrier` (the PSQ-side fires re-key on `vsq_id`; StoreSetCL resolves `pc`).
+- **Tombstoned:** `g-8` (never existed), `g-6`/`g-12`/`g-5` (closed by construction at ADR §15 R4 — the UnalignQueue deletion).
+
+**Net count: 2 open, both non-blocking.**
 
 ## Verdict (restated)
 

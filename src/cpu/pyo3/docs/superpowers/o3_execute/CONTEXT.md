@@ -791,7 +791,27 @@ _Avoid_: assuming an ORB cflow can drain in place; an eviction/promotion policy 
 **G-7 `tlb_walk_done` splits**: `C_TM` wake = per-request TLB response matching the entry's `tlb_hint_id`; stale re-arm = the per-tid epoch LEVEL `state_tlb_walk_epoch[tid]` (monotone, bumped at walk-drain; entry latches `stale_epoch`).
 **G-8 `promoted()` folds into visibility**: `C_SMF` wake = `drain ∨ visibility_frontier` (a PSQ-resident store with an un-ready address fails check-complete ⇒ not visible).
 **G-9 ORB data-only entry: no new credit decrement** (draws from the uop's reserved `nsLsElem`; the credit is accounted at STA).
-**G-10 cancel return**: VSQ sums `nsLsElem` and carries it on `redirect_clean` (`(tid, boundary_vsq_id, credit_return)`).
+**G-10 cancel return**: ~~VSQ sums `nsLsElem` and carries it on `redirect_clean`~~ **SUPERSEDED by ADR §15 R1: the PSQ computes the whole cancel return** (it knows `nsLsElem` from `write_addr` and `psLsElem` from what it allocated; a not-yet-STA'd uop returns its full `nsLsElem`, a STA'd uop returns `+1` per allocated entry on the normal drain free). `redirect_clean`'s payload stays `(tid, boundary_vsq_id)` — **no `credit_return` field; the VSQ needs no new state** (it has 0 `psLsElem` and no STA-ack input).
 **G-11 load uop-record frees at `execute_vec_load` accept.**
 **G-12 vector ordering marks ride the Q-5′ dispatch-latched pending table** (not `VecLSQUop`).
 **G-13 cross-line high side = a pipeline half** (high-side Nack retries via `xhold` + the StoreUnit's own `translate_req`); the UnalignQueue holds only the post-success high-side PA.
+
+---
+
+### LSQv2 grill pass (ADR 0043 §16–§18, 2026-10-06) — the terms the grill introduced
+
+**`data_ready_frontier` (the FIFTH VSQ-id frontier)**:
+Ruled 2026-10-06 (ADR §16 `g-L11`). A per-thread VSQ-id **prefix pointer**: the oldest VSQ entry **with store bytes** not yet fully `dataValid`. It joins the four G-3 frontiers (`st_addr_ready`, `drain`, `visibility`, `retire_ready`) as a fifth instance of the same pattern. **Producer:** the PSQ's own per-entry `dataValid` fact, folded by the parent (the publication home). **Sole consumer:** the LRQ's `C_FF`, whose wake becomes `is_not_before(data_ready_frontier, block_ref) ∨ sq_empty` — **the `drain` disjunct DROPS**: a load whose covering store's data has not landed should re-forward the moment it lands, not wait for drain.
+_Avoid_: confusing it with `dataValid` (the PSQ entry's own field) or with the **retired** `st_data_ready_vec` (a phantom — it exists in no spec); reading it as a substitute for `drain` (it is not — it is strictly narrower).
+
+**`reader_guard` (PSQ-internal)**:
+Ruled 2026-10-06 (ADR §16 `g-PE`). A per-PSQ/ORB-entry bit meaning "a reader is mid-flight on this entry", which **stalls a swap while any of the nine reader sites is mid-flight** on the target. The whole correctness of ADR §5's **full bidirectional swap (including addr-ready evictions)** rests on it. **The PSQ is the mechanism home** — it sets the bit when a swap targets an entry with a mid-flight reader and clears it when that reader's cycle completes; **no publication** (nothing else acts on the bit, they only read it). Five of the nine readers live in other structures (RAW P0–P3, the LFST walk in StoreSetCL) and had **no notification port at all** before the parent's routing row — they read the PSQ's bit **combinationally**, exactly as they read `free_credits`.
+_Three mechanisms, three churn classes — do not conflate them:_ a translate/D-Cache response is matched to its entry by the **ADR-0022 tag whose `idx` is the VSQ id** (swap-invariant: a swap moves the slot, never the VSQ id); the **epoch** names the generation (re-translate-invariant); the **reader-guard** covers the **same-cycle** swap race.
+
+**`uop_drained(tid, vsq_id)` (the PSQ → VSQ row)**:
+Ruled 2026-10-06 (ADR §16 `g-P5`). An **event edge** (not a combinational read) fired by the PSQ's drain pop — the same event that frees the credit and advances the drain frontier. It is what gives ADR §14 G-3's "a drained entry is SETTLED" escape its **transport**: without it the `retire_ready` frontier could not settle and the ROB-head walk would **wedge** — precisely the F1-A failure G-3 exists to prevent. Monotone, and it matches R4's "FREE is a distinct event" discipline.
+_Avoid_: implementing it as a combinational read of the drained fact (the pre-ruling form); adding a `credit_return` field to a related payload (R1 puts the return in the PSQ).
+
+**The W-row discipline (the verification unit for this spec set)**:
+The ten waves of review before this pass each found the same defect class — a fix pass edits per-file and never re-reads the siblings that cite it, so closure never propagates. **The remedy adopted:** every cross-file ruling has ONE **normative home** that states the mechanism in full; every other file **cites it by name and section** and states only its own half. Cross-file checks are run on the **W-row** (producer → consumer: does the payload agree, does the row exist), not per file. The 2026-10-06 pass ran this check and immediately caught (a) three citations to a **nonexistent `W6` row** (the parent defines only `W6a`/`W6b`) and (b) a stale `rar_reg` payload member in the parent's `W6a` row after LRQ deleted the field.
+_Avoid_: per-file auditing as the completeness test (nine waves proved it insufficient); citing a W-row that the parent's table does not define.

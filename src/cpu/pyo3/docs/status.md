@@ -6,6 +6,34 @@
 
 ***
 
+Last updated: 2026-10-06 (**LSQv2 `[g-*]` GRILL PASS COMPLETE — all 36 open flags closed** —
+9 parallel family agents applied ADR 0043 §16/§17 to the 9 specs that the earlier pass had left
+untouched, then the architect ruled the three remaining items (now **ADR §18**). **Result: exactly
+TWO flags remain open** (`g-7` `bc_free_sq_entries` under credit metering, `g-10` the
+`barrier_processed` setter's form) — both genuinely ADR-silent, neither blocking the scalar Batch-1
+path. **15 specs + 10 fixlogs + ADR §18 + CONTEXT + the gap register reconciled**; every spec verified
+LF-only (CRLF=0) with §0–§9 heading structure unchanged.
+
+**The pass found three defects the per-file waves had missed**, each caught only by cross-file
+checking: (1) **RAW's `vsq_id` re-key was HALF-APPLIED set-wide** — ADR §14 G-1's #1-blocker
+amendment had shipped on the PSQ side and never reached its named consumer (RAW still had the
+`rob_idx` age compare live in three places; now 0); (2) **three citations to a nonexistent `W6`
+row** (the parent defines only `W6a`/`W6b`); (3) the parent's **`W6a` row still listed `rar_reg`**
+as a payload member after LRQ deleted the field. The **W-row cross-file check** is what caught all
+three; it is now the adopted verification unit (see CONTEXT's "W-row discipline" record).
+
+**Architect rulings at ADR §18:** `g-9` — the vector-LFST CSR is **NOT new**: `slvpredctl.VEC_LFST_ENABLE`
+= bit 9 of XS's existing `slvpredctl` (`0x5C2`, supervisor custom R/W, which already carries
+`LVPRED_DISABLE`/`NO_SPEC_LOAD`/`STORESET_WAIT_STORE`/`STORESET_NO_FAST_WAKEUP`/`LVPRED_TIMEOUT`),
+**reset 0**, read by the LSQ as a combinational static config input; `accept_vec_uop` — the
+local-port vs W-row-route **naming convention** ratified (both names kept); `g-store-pc-carrier` —
+the PSQ-side fires **re-key on `vsq_id`**, StoreSetCL resolves `pc` from its own per-`vsq_id`
+`storeList` (the same pattern as G-1's age-key amendment, applied to the training operand).
+
+**Remaining before implementation:** the producer→consumer **payload** check on the new W-rows
+(`W4b`, `W20`, `W19b`), and the **W-row re-review** — now the recommended *and demonstrated* unit.
+Earlier focus lines kept below; superseded claims are struck in place.)
+
 Last updated: 2026-10-06 (**LSQv2 comprehensive review COMPLETE** — report at
 `docs/reviews/lsqv2-comprehensive-review-2026-10-06/`. Five parallel family reviewers +
 a main-agent cross-cutting pass, ~82 raw / ~79 distinct findings: **3 BLOCKER, 17 HIGH,
