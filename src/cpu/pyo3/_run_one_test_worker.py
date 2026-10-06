@@ -80,6 +80,15 @@ def main():
         )
         dut.apply(DefaultPassGroup())
         dut.sim_reset()
+        # #57/#67: record WHICH intra-cycle schedule this run used, so a row from
+        # the nondeterministic shard names its order instead of just failing.
+        try:
+            import os as _os, sys as _sys
+            _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "tools"))
+            from sched_order import maybe_record as _record
+            _record(dut)
+        except Exception:
+            pass  # a diagnostic must never break the run it records
         dut.wire_handlers()
         dut.load_elf(elf)
         for cycle in range(args.max_cycles):
