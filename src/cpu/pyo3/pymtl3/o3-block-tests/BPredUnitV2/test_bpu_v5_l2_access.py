@@ -446,25 +446,33 @@ class TestPortPriority:
         settle(b)
         predict(b, fbase, [])
         b.sim_tick()  # the accept is now aged 1; its finalize is the NEXT pass
-        assert b._state_l1_update_dropped == 0
+        assert b._state_btb_l1_fill_port_lost == 0
+        assert b._state_btb_dual_install_queue_full == 0
         # The resolve is issued BEFORE the tick whose pass finalizes, so the
         # update and the fill are in ONE `up_process`: finalize runs first
         # (§3.9's order), claims L1's write port, and the update loses.
         resolve_only(b, anchor, WBASE + 0x10, target=0x9500, taken=True, ticks=0)
         b.sim_tick()
         # One more edge: `_update_ff` runs FIRST, so what this pass wrote into
-        # `_next_fill_count`/`_next_l1_update_dropped` is only in `_state_*` from
-        # the next tick — the counters and the shared pass are the point, and the
-        # pass they come from is the one above.
+        # `_next_fill_count`/`_next_btb_l1_fill_port_lost` is only in `_state_*`
+        # from the next tick — the counters and the shared pass are the point, and
+        # the pass they come from is the one above.
         b.sim_tick()
         assert b._state_fill_count == 1, (
             "the fill lost the cycle — §3.9 orders fill BEFORE update, and a "
             "dropped fill is not a thing the spec allows"
         )
-        assert b._state_l1_update_dropped == 1, (
+        # ADR-0050 D5: this is the PORT leg by name. §3.9's priority arbitrates
+        # ports, so the column T7d/#56 sweeps must be exactly this one — and the
+        # queue leg stays zero here, proving the two are not the same event.
+        assert b._state_btb_l1_fill_port_lost == 1, (
             "T5 point 5: the update that shared the cycle with a fill was "
             "neither applied nor counted. It must be COUNTED, not asserted: "
             "§3.9 says a dropped update is recovered by the refill path."
+        )
+        assert b._state_btb_dual_install_queue_full == 0, (
+            "no bank port was refused here; charging the queue leg would let a "
+            "priority collision and an under-sized buffer blur into one number"
         )
         b.sim_tick()
         settle(b)
@@ -497,7 +505,7 @@ class TestPortPriority:
             b, anchor, fbase + 0x10, target=0x9600, taken=True, ticks=0
         )
         b.sim_tick()
-        assert b._state_l1_update_dropped == 0, (
+        assert b._state_btb_l1_fill_port_lost == 0, (
             "the same window's update was charged a second port cycle; §3.6 "
             "merges a window into one write"
         )

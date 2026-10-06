@@ -49,7 +49,13 @@ _BPU_FIELDS = (
     "l2_reads",
     "l2_hits",
     "fill_count",
-    "l1_update_dropped",
+    # ADR-0050 D5: the retired `l1_update_dropped` straddled two resources. These
+    # are the two legs, one name per resource: the PORT leg is what §3.9's
+    # `fill -> update` priority arbitrates (the number T7d/#56 sweeps), and the
+    # QUEUE leg is the atomic dual install refused because a bank port was not
+    # rdy() — counted once for the pair, recoverable per §1.6.1.
+    "btb_l1_fill_port_lost",
+    "btb_dual_install_queue_full",
     "l1_subset_violation",
     # T6: cPred-L2. `member_disagreements > 0` is the non-vacuity condition for
     # per-member vetting — at zero the second counter stage is dead weight.
@@ -75,8 +81,22 @@ _BPU_FIELDS = (
     # in the direction the row takes, so a leg is never filtered alone and the pair
     # word above keeps its port-only meaning (2026-10-03 ruling on R2).
     "cpred_train_filtered",
-    "cpred_l1_update_dropped",
-    "cpred_l2_update_dropped",
+    # ADR-0050 D5: `cpred_train_eligible` was proposed as a new denominator and
+    # rejected — `resolve_train - cpred_train_filtered` is already that quantity,
+    # and two names for one number is how a census starts lying. Each table then
+    # accounts three legs that the old single `cpred_lN_update_dropped` merged:
+    #   _train_writes       placed
+    #   _train_law_skipped  refused by §3.8's one-write-per-cycle (a STATISTIC:
+    #                       commitWidth is 8, so two resolves in one cycle is
+    #                       ordinary traffic)
+    #   _train_skid_full    refused by the arrival skid -- a counter has no
+    #                       re-attempt, so this stays should-never-fire
+    # per-table law: writes + law_skipped + skid_full == resolve_train - filtered
+    "resolve_train",
+    "cpred_l1_train_law_skipped",
+    "cpred_l1_train_skid_full",
+    "cpred_l2_train_law_skipped",
+    "cpred_l2_train_skid_full",
     # T7a: §3.9's triple compare by reason.  The law is
     # `retry_total == retry_shape + retry_target <= triple_compared <=
     # finalize_count`, checked below rather than eyeballed.
@@ -454,6 +474,68 @@ def main():
         f"  cpred.train_filtered = {perf.get('cpred_train_filtered')}  "
         f"(events; writes: l1={perf.get('cpred_l1_train_writes')} "
         f"l2={perf.get('cpred_l2_train_writes')})"
+    )
+    # ADR-0050 D5: the three-leg accounting, printed then checked. The law is per
+    # table:
+    #     writes + law_skipped + skid_full == eligible
+    # and its content is that an event cannot be booked as placed in one table and
+    # simply absent from the other's ledger. `law_skipped` measures §3.8's one
+    # write per cycle biting at the port; measured 0 on the densest workload we
+    # have (`median`: 1104 events reaching a port), because the model emits at most
+    # one resolve per cycle — the law is enforced upstream, so this leg is the
+    # early-warning for a future wide resolve, not a routine count. `skid_full` is
+    # the one that matters: a counter has no re-attempt, so an occurrence refused
+    # by the arrival skid is gone, and a non-zero count here is an under-sizing,
+    # not a statistic.
+    reaching = perf["resolve_train"] - perf["cpred_train_filtered"]
+    armed = bool(getattr(bpu, "_cfg_l2_enable", False))
+    for tname, applies in (("l1", True), ("l2", armed)):
+        if not applies:
+            continue
+        w = perf[f"cpred_{tname}_train_writes"]
+        law = perf[f"cpred_{tname}_train_law_skipped"]
+        skid = perf[f"cpred_{tname}_train_skid_full"]
+        print(
+            f"  cpred.{tname}: reaching={reaching} "
+            f"(resolve_train={perf['resolve_train']} - "
+            f"filtered={perf['cpred_train_filtered']}) writes={w} "
+            f"law_skipped={law} skid_full={skid} (legs sum to {w + law + skid})"
+        )
+        assert w + law + skid == reaching, (
+            f"cpred-{tname}: {w} writes + {law} law-skips + {skid} skid-fulls = "
+            f"{w + law + skid} but {reaching} events reached a port — a training "
+            "occurrence is neither placed nor accounted, which is the silent drop "
+            "D5 exists to make impossible"
+        )
+        assert skid == 0, (
+            f"cpred-{tname}: the arrival skid refused {skid} training write(s). A "
+            "counter has no recovery path (ADR-0050 D5 row 3), so these "
+            "occurrences are permanently lost and every downstream accuracy "
+            "number in this run is measured on a predictor that was not trained"
+        )
+    if armed:
+        skew = perf["cpred_train_pair_skew"]
+        assert skew == 0, (
+            f"cpred_train_pair_skew = {skew}: a resolve trained ONE table. The "
+            "legs are attributed at the site (l1 law/skid="
+            f"{perf['cpred_l1_train_law_skipped']}/"
+            f"{perf['cpred_l1_train_skid_full']}, l2 law/skid="
+            f"{perf['cpred_l2_train_law_skipped']}/"
+            f"{perf['cpred_l2_train_skid_full']}), so a non-zero skew is the two "
+            "tables disagreeing about a cycle's write budget — and a silently "
+            "stale L1 makes every L1/L2 compare number in this census an artifact "
+            "of the training rule rather than of prediction"
+        )
+    # The BTB pair, same discipline, one name per resource (D5).
+    print(
+        f"  btb: fill_port_lost={perf.get('btb_l1_fill_port_lost')} "
+        f"(port: §3.9 fill -> update)  "
+        f"dual_install_queue_full={perf.get('btb_dual_install_queue_full')} "
+        "(queue: atomic pair refused, recoverable by §1.6.1 retry)"
+    )
+    assert perf.get("l1_subset_violation", 0) == 0, (
+        "l1_subset_violation fired: L1 carries a record L2 does not, which is the "
+        "one shape from which an L2 eviction cannot recover"
     )
     # ADR-0050 D2: the counter table's OWN port census, read off the tables. Same
     # reason as the BTB banks above — "1R1W per bank" is the array's law, and the

@@ -494,13 +494,19 @@ def test_every_training_event_ends_in_exactly_one_of_three_censuses(cold):
             b, resp.bb_idx, pc, 0x9000, taken=False, mispredict=True
         )
     p = perf(b)
+    # ADR-0050 D5: the drop leg is now TWO legs, so an event has four outcomes.
+    # The law is what makes the split checkable: writes + law_skipped + skid_full
+    # + filtered == resolve_train, i.e. every training event ends in exactly one
+    # census and none is silently lost.
     assert (
         p["cpred_l1_train_writes"]
         + p["cpred_train_filtered"]
-        + p["cpred_l1_update_dropped"]
+        + p["cpred_l1_train_law_skipped"]
+        + p["cpred_l1_train_skid_full"]
         == p["resolve_train"]
     ), (
         f"{p['cpred_l1_train_writes']}w+{p['cpred_train_filtered']}f+"
-        f"{p['cpred_l1_update_dropped']}d != {p['resolve_train']} events: a "
-        "training leg reached none of the three outcomes"
+        f"{p['cpred_l1_train_law_skipped']}law+{p['cpred_l1_train_skid_full']}skid"
+        f" != {p['resolve_train']} events: a "
+        "training leg reached none of the four outcomes"
     )

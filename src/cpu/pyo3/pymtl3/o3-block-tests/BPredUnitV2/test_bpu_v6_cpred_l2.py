@@ -767,8 +767,17 @@ class TestResolveTrainsBothTables:
             "says a collision is a counted drop, not a rollback"
         )
         assert perf["cpred_l2_train_writes"] == 0
-        assert perf["cpred_l2_update_dropped"] == 1, (
+        # ADR-0050 D5: the refusal is attributed to the resource that actually
+        # said no. `rdy() == False` is the SKID (a counter has no re-attempt, so
+        # this is the should-never-fire leg), not §3.8's one-write LAW — pinning
+        # which leg fired is the entire content of the split.
+        assert perf["cpred_l2_train_skid_full"] == 1, (
             "the L2 drop went UNCOUNTED — the silent skew the ruling forbids"
+        )
+        assert perf["cpred_l2_train_law_skipped"] == 0, (
+            "a refused rdy() is the skid leg; charging it to the one-write-per-"
+            "cycle law would make an under-sized buffer look like ordinary "
+            "traffic"
         )
         assert perf["cpred_train_pair_skew"] == 1, (
             "a resolve that reached one table and not the other must be visible"
@@ -783,7 +792,11 @@ class TestResolveTrainsBothTables:
         b.cpred_train_req.rdy = lambda: False
         self._one_resolve(b, taken=True)
         perf = b.get_perf()
-        assert perf["cpred_l1_update_dropped"] == 1
+        assert perf["cpred_l1_train_skid_full"] == 1, (
+            "ADR-0050 D5: the L1 leg's skid refusal must be counted as the skid, "
+            "not folded into a generic drop"
+        )
+        assert perf["cpred_l1_train_law_skipped"] == 0
         assert perf["cpred_l2_train_writes"] == 1
         assert perf["cpred_train_pair_skew"] == 1
 
@@ -821,6 +834,27 @@ class TestResolveTrainsBothTables:
         assert b.cpred_l2._state_counters[l2_index(k2, 0)] == 0, (
             "cPred-L2 took a SECOND train write in one pass: the pair is written "
             "twice per table per cycle, which §7 does not have ports for"
+        )
+        # ADR-0050 D5: this pass is the ONLY place the LAW leg fires. A composed
+        # run emits at most one resolve per cycle (measured: `median`, 1104 events
+        # reaching a port, law_skipped = 0), so without pinning the census here
+        # the counter would be permanently zero and indistinguishable from a dead
+        # instrument — the same forced-non-vacuity discipline #45 established for
+        # the collision count.
+        p = b.get_perf()
+        assert p["cpred_l1_train_law_skipped"] == 1, (
+            "the second train was refused by §3.8's one-write-per-cycle claim and "
+            "was not counted as a law skip"
+        )
+        assert p["cpred_l2_train_law_skipped"] == 1
+        assert p["cpred_l1_train_skid_full"] == 0, (
+            "the claim refused, not rdy(): charging the skid leg would call "
+            "ordinary wide-commit traffic an under-sized buffer"
+        )
+        assert p["cpred_l2_train_skid_full"] == 0
+        assert p["cpred_train_pair_skew"] == 0, (
+            "both legs were refused together, so the pair did not skew — a skew "
+            "here would mean the two tables' claims disagreed about one cycle"
         )
 
     def test_the_l2_table_trains_at_the_shared_image(self):

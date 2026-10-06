@@ -514,11 +514,16 @@ class BPredUnitV2CL(Component):
             # it is exactly why the counter is an instrument and not an assert.
             # The same window is exempt: §3.6 admission rule 1 merges a window's
             # installs into one write, so it is one port cycle, not a collision.
+            # ADR-0050 D5: this is the PORT leg, named for the resource that
+            # refused.  §3.9's priority arbitrates ports and nothing else, so the
+            # sweep of that law (#56) needs a column that moves only when a port
+            # is lost.  L2's port is never asked here, which is why the pair's
+            # identities come out asymmetric by construction rather than by luck.
             if s._l1_fill_claim >= 0:
                 fill_rival = pc - (pc % s._cfg_ft_size)
                 if fill_rival != s._l1_fill_claim:
-                    s._next_l1_update_dropped = (
-                        s._next_l1_update_dropped + 1
+                    s._next_btb_l1_fill_port_lost = (
+                        s._next_btb_l1_fill_port_lost + 1
                     )
                     return
             # The dual install is ATOMIC, and that is what makes `L1 ⊆ L2` hold
@@ -529,19 +534,21 @@ class BPredUnitV2CL(Component):
             # Dropping both merely defers: an unadmitted taken conditional
             # mispredicts on every execution and each mispredict re-enters this
             # corrective (the retry argument already documented above).
+            #
+            # ADR-0050 D5: this is the QUEUE leg, counted ONCE for the refused
+            # pair.  The old vocabulary bumped an L1 counter here and an L2
+            # counter here, which made `l1_update_dropped` the sum of two
+            # different resources while `l2_update_dropped` was a rename of this
+            # one site.  The identities are now arithmetic instead of implied:
+            #   refused_l1 == btb_l1_fill_port_lost + btb_dual_install_queue_full
+            #   refused_l2 == btb_dual_install_queue_full
             if (
                 not s.btb_update_req[l1_bank].rdy()
                 or not s.l2_update_req[l2_bank].rdy()
             ):
-                s._next_l1_update_dropped = s._next_l1_update_dropped + 1
-                # 2A.4' T6 (ruling consequence (a)): the L2 counterpart is a
-                # REAL number, not a mirror.  The dual install is atomic, so the
-                # only site where L2 loses a record is THIS one — and the
-                # fill-claim branch above deliberately does NOT increment it,
-                # because there L2's port was never asked.  A counter that just
-                # repeated `l1_update_dropped` would be the silent version of the
-                # skew the ruling forbids.
-                s._next_l2_update_dropped = s._next_l2_update_dropped + 1
+                s._next_btb_dual_install_queue_full = (
+                    s._next_btb_dual_install_queue_full + 1
+                )
                 return
             s.btb_update_req[l1_bank](req)
             s.l2_update_req[l2_bank](req)
@@ -1034,11 +1041,22 @@ class BPredUnitV2CL(Component):
         #                  bookkeeping.
         #   `l2_hits`    — probes whose response carried members.
         #   `fill_count` — finalize-domain `L1 ← L2` fills (§3.9's last line).
-        #   `l1_update_dropped` — L1 *updates* the port could not take because a
-        #                  FILL claimed it, or because the dual install could not
-        #                  be issued atomically.  COUNTED, never asserted (§3.9:
+        #   `btb_l1_fill_port_lost` — ADR-0050 D5's PORT leg: an L1 *update* that
+        #                  lost §3.9's priority to a FILL claiming the same window
+        #                  port in the same pass.  COUNTED, never asserted (§3.9:
         #                  dropping an update is safe because the refill path
-        #                  recovers it on the next mismatch).
+        #                  recovers it on the next mismatch).  It was
+        #                  `l1_update_dropped`, which also carried the queue leg.
+        #   `btb_dual_install_queue_full` — D5's QUEUE leg: the atomic dual install
+        #                  refused because one array's bank port was not rdy().
+        #                  Counted ONCE for the pair (both legs lose together),
+        #                  recoverable by §1.6.1's retry argument.
+        #                  Identities the census checks:
+        #                    refused_l1 == fill_port_lost + dual_install_queue_full
+        #                    refused_l2 == dual_install_queue_full
+        #                  Retired: `l1_update_dropped` (straddled the two
+        #                  resources) and `l2_update_dropped` (a rename of the
+        #                  queue site).
         #   `l1_subset_violation` — should-never-fire: an L1 record that L2 does
         #                  not carry.  This is point 6 as a NUMBER, not a
         #                  paragraph; `assert_should_never_fire` fails on it.
@@ -1052,12 +1070,14 @@ class BPredUnitV2CL(Component):
         s._state_l2_reads = 0
         s._state_l2_hits = 0
         s._state_fill_count = 0
-        s._state_l1_update_dropped = 0
+        s._state_btb_l1_fill_port_lost = 0
+        s._state_btb_dual_install_queue_full = 0
         s._state_l1_subset_violation = 0
         s._next_l2_reads = 0
         s._next_l2_hits = 0
         s._next_fill_count = 0
-        s._next_l1_update_dropped = 0
+        s._next_btb_l1_fill_port_lost = 0
+        s._next_btb_dual_install_queue_full = 0
         s._next_l1_subset_violation = 0
         # §7.1's "1R1W per array, read-first" becomes a REAL accounting the moment
         # two arrays exist, and §3.9's write priority (older squash → younger
@@ -1094,23 +1114,40 @@ class BPredUnitV2CL(Component):
         #                  to read.
         #   `cpred_l1_train_writes` / `cpred_l2_train_writes` — the RULING
         #                  (2026-09-30): the resolve trains BOTH counter tables.
-        #   `cpred_l1_update_dropped` / `cpred_l2_update_dropped` — the L2
-        #                  counterpart the ruling names: a training write the
-        #                  table's single §7 write port could not take this pass
-        #                  (or that §3.9's priority gave to an elder writer) is
-        #                  DROPPED AND COUNTED, never silent.
+        #   ADR-0050 D5 splits the retired `cpred_lN_update_dropped` into the TWO
+        #   resources that actually refuse a training leg, per table:
+        #   `cpred_lN_train_law_skipped` — §3.8's one-write-per-cycle LAW refused
+        #                  it because the table's claim was already held this pass.
+        #                  Measured 0 on `median`'s 1104 eligible events (and 0 on
+        #                  `add`/`bge`), because the model emits at most one RESOLVE
+        #                  per cycle: the law bites upstream, not at this port. It
+        #                  is a STATISTIC if it ever fires (wide resolve is a legal
+        #                  future), and separating it is what makes the skid leg
+        #                  below mean "under-sizing" rather than "busy".
+        #   `cpred_lN_train_skid_full`  — the arrival SKID was not rdy(). A counter
+        #                  has no re-attempt (D5's row 3), so an occurrence lost
+        #                  here is gone: should-never-fire, asserted in the census.
+        #                  `train_buf_overflow_attempts` is the third and separate
+        #                  refusal — D3's port buffer, an assert inside the engine.
         #   `cpred_train_pair_skew`   — a resolve that reached ONE table and not
-        #                  the other FOR A PORT REASON.  The ruling's rationale is
-        #                  that a silently stale L1 makes L1/L2 disagree for a
-        #                  reason the model introduced, so the skew is not a
-        #                  correctness failure (a counted drop is legal) but it
-        #                  must be VISIBLE, or the retry census T6/T7 exist to read
-        #                  becomes an artifact of the training rule.
-        #                  2A.8c's shadow briefly raised the question of a SECOND
-        #                  reason — the filter reaching one leg only — and the
-        #                  2026-10-03 ruling below closes it by construction: the
-        #                  filter is one shared bit, so this word keeps exactly its
-        #                  original meaning and needs no qualifier.
+        #                  the other.  The ruling's rationale is that a silently
+        #                  stale L1 makes L1/L2 disagree for a reason the model
+        #                  introduced, so the skew must be VISIBLE, or the retry
+        #                  census T6/T7 exist to read becomes an artifact of the
+        #                  training rule.
+        #                  ADR-0050 D5 (2026-10-06) RULED: it stays a
+        #                  should-never-fire AND it is ATTRIBUTED — the losing
+        #                  leg's cause is counted at the same site, so the report
+        #                  says which table refused and whether it was the law or
+        #                  the skid.  It is no longer "port-only": the claim is
+        #                  PER TABLE (R2 made L1 and L2 separate ports, #45), so a
+        #                  law skip on one leg against a place on the other is
+        #                  reachable, and that pairing is exactly what the
+        #                  attribution now distinguishes.
+        #                  2A.8c's shadow briefly raised a SECOND reason — the
+        #                  filter reaching one leg only — and the 2026-10-03
+        #                  ruling closed it by construction: the filter is one
+        #                  shared bit, so a filtered event never skews the pair.
         #   `cpred_train_filtered` — ADR-0050 D6 ENABLED (2A.8d): a training EVENT
         #                  whose write the resolve never issued, because D4's
         #                  predict-time bit said the cell was already saturated in
@@ -1138,21 +1175,21 @@ class BPredUnitV2CL(Component):
         s._state_cpred_l1_train_writes = 0
         s._state_cpred_l2_train_writes = 0
         s._state_cpred_train_filtered = 0
-        s._state_cpred_l1_update_dropped = 0
-        s._state_cpred_l2_update_dropped = 0
+        s._state_cpred_l1_train_law_skipped = 0
+        s._state_cpred_l1_train_skid_full = 0
+        s._state_cpred_l2_train_law_skipped = 0
+        s._state_cpred_l2_train_skid_full = 0
         s._state_cpred_train_pair_skew = 0
-        # The L2 ARRAY's counterpart to `l1_update_dropped` (the ruling's
-        # "an L2 counterpart"), counted only where L2's own port is refused.
-        s._state_l2_update_dropped = 0
-        s._next_l2_update_dropped = 0
         s._next_cpred_l2_reads = 0
         s._next_member_disagreements = 0
         s._next_l2_new_members = 0
         s._next_cpred_l1_train_writes = 0
         s._next_cpred_l2_train_writes = 0
         s._next_cpred_train_filtered = 0
-        s._next_cpred_l1_update_dropped = 0
-        s._next_cpred_l2_update_dropped = 0
+        s._next_cpred_l1_train_law_skipped = 0
+        s._next_cpred_l1_train_skid_full = 0
+        s._next_cpred_l2_train_law_skipped = 0
+        s._next_cpred_l2_train_skid_full = 0
         s._next_cpred_train_pair_skew = 0
         # --- 2A.6 T7a: the §3.9 triple compare, censused BY REASON ------------
         # Plan 2A.7 names `retry_count` **by reason (shape / target)**, and §3.9
@@ -3592,10 +3629,16 @@ class BPredUnitV2CL(Component):
             `ckpt_idx` through the owner's list, so "trains both" cannot mean
             "trains twice at two different histories".
 
-            The pair is not atomic, and that is the ruling's second half: a leg
-            the table's write port cannot take is DROPPED AND COUNTED
-            (`cpred_l1_update_dropped` / `cpred_l2_update_dropped`), and a
-            resolve that reached one table only raises `cpred_train_pair_skew`,
+            The pair is not atomic, and that is the ruling's second half. ADR-0050
+            D5 names the two resources that can refuse a leg, and they are counted
+            apart because they mean different things: `cpred_lN_train_law_skipped`
+            is §3.8's one-write-per-cycle LAW (commitWidth is 8, so this is
+            ordinary traffic and a STATISTIC), and `cpred_lN_train_skid_full` is
+            the arrival SKID refusing — a counter has no re-attempt, so that one
+            stays a should-never-fire. A resolve that reached one table only
+            raises `cpred_train_pair_skew`, so the skew the ruling forbids being
+            SILENT is visible instead — and attributed, because the losing leg's
+            cause is counted at the same site.
             so the skew the ruling forbids being SILENT is visible instead.
             Read-first (§7.1) is what makes the finalize's vetting read and this
             write compatible: the read takes `_state_counters`, this takes
@@ -3648,9 +3691,23 @@ class BPredUnitV2CL(Component):
                 )
             else:
                 placed_l1 = 0
-                s._next_cpred_l1_update_dropped = (
-                    s._next_cpred_l1_update_dropped + 1
-                )
+                # ADR-0050 D5: two different resources refuse here, and the old
+                # single counter made them indistinguishable.  A held claim is
+                # §3.8's one-write-per-cycle LAW: commitWidth is 8, so two
+                # resolves landing in one cycle is ordinary traffic and this leg
+                # is a STATISTIC.  A `train_req` that is not rdy() is the SKID:
+                # a counter has no re-attempt, so that leg stays a
+                # should-never-fire.  The law wins the attribution when both
+                # hold, because the law is the nearer cause and counting the skid
+                # too would double-report one refusal.
+                if s._cpred_l1_train_claim:
+                    s._next_cpred_l1_train_law_skipped = (
+                        s._next_cpred_l1_train_law_skipped + 1
+                    )
+                else:
+                    s._next_cpred_l1_train_skid_full = (
+                        s._next_cpred_l1_train_skid_full + 1
+                    )
             if not s._cfg_l2_enable:
                 # The one-cycle configuration has ONE counter table, so there is
                 # no pair to skew and no second table to train; the censuses above
@@ -3665,12 +3722,21 @@ class BPredUnitV2CL(Component):
                 )
             else:
                 placed_l2 = 0
-                s._next_cpred_l2_update_dropped = (
-                    s._next_cpred_l2_update_dropped + 1
-                )
-            # Both legs were eligible — the merged bit makes that one condition, not
-            # two — so a split here can only be a port, which is the case this word
-            # was built to see.
+                if s._cpred_l2_train_claim:
+                    s._next_cpred_l2_train_law_skipped = (
+                        s._next_cpred_l2_train_law_skipped + 1
+                    )
+                else:
+                    s._next_cpred_l2_train_skid_full = (
+                        s._next_cpred_l2_train_skid_full + 1
+                    )
+            # ADR-0050 D5: this fires on ANY one-sidedness, and the ruling keeps it
+            # a should-never-fire but demands ATTRIBUTION -- the losing leg's cause
+            # is already counted above, so the report names which table refused and
+            # whether it was the law or the skid.  Note the claim is per TABLE (R2
+            # made L1 and L2 separate ports, #45), so a law skip on one leg and a
+            # place on the other is reachable: that pairing is what this counter
+            # will show if the two tables' ports disagree about a cycle's budget.
             if placed_l1 != placed_l2:
                 s._next_cpred_train_pair_skew = (
                     s._next_cpred_train_pair_skew + 1
@@ -4516,15 +4582,16 @@ class BPredUnitV2CL(Component):
             # 2A.4' T5: the L2 access path's accumulators are loaded exactly like
             # the transport's three, because they are the same kind of thing —
             # `_next_*` working copies one pass increments and `up_commit`
-            # commits.  `fill_count`/`l1_update_dropped`/`l1_subset_violation` are
+            # commits.  `fill_count`/`btb_l1_fill_port_lost`/
+            # `btb_dual_install_queue_full`/`l1_subset_violation` are
             # written by the finalize block below; `l2_reads`/`l2_hits` are paid
             # from the callee's pending counts.
             s._next_l2_reads = s._state_l2_reads
             s._next_l2_hits = s._state_l2_hits
             s._next_fill_count = s._state_fill_count
-            s._next_l1_update_dropped = s._state_l1_update_dropped
+            s._next_btb_l1_fill_port_lost = s._state_btb_l1_fill_port_lost
+            s._next_btb_dual_install_queue_full = s._state_btb_dual_install_queue_full
             s._next_l1_subset_violation = s._state_l1_subset_violation
-            s._next_l2_update_dropped = s._state_l2_update_dropped
             # 2A.4' T6: the cPred-L2 censuses are loaded exactly like the T5
             # ones — same kind of thing (`_next_*` working copies this pass
             # increments, committed by `up_commit`).
@@ -4534,8 +4601,10 @@ class BPredUnitV2CL(Component):
             s._next_cpred_l1_train_writes = s._state_cpred_l1_train_writes
             s._next_cpred_train_filtered = s._state_cpred_train_filtered
             s._next_cpred_l2_train_writes = s._state_cpred_l2_train_writes
-            s._next_cpred_l1_update_dropped = s._state_cpred_l1_update_dropped
-            s._next_cpred_l2_update_dropped = s._state_cpred_l2_update_dropped
+            s._next_cpred_l1_train_law_skipped = s._state_cpred_l1_train_law_skipped
+            s._next_cpred_l1_train_skid_full = s._state_cpred_l1_train_skid_full
+            s._next_cpred_l2_train_law_skipped = s._state_cpred_l2_train_law_skipped
+            s._next_cpred_l2_train_skid_full = s._state_cpred_l2_train_skid_full
             s._next_cpred_train_pair_skew = s._state_cpred_train_pair_skew
             # 2A.6 T7a: the same pattern for the triple compare's accumulators.
             s._next_triple_compared = s._state_triple_compared
@@ -5018,12 +5087,14 @@ class BPredUnitV2CL(Component):
                 s._state_l2_reads = 0
                 s._state_l2_hits = 0
                 s._state_fill_count = 0
-                s._state_l1_update_dropped = 0
+                s._state_btb_l1_fill_port_lost = 0
+                s._state_btb_dual_install_queue_full = 0
                 s._state_l1_subset_violation = 0
                 s._next_l2_reads = 0
                 s._next_l2_hits = 0
                 s._next_fill_count = 0
-                s._next_l1_update_dropped = 0
+                s._next_btb_l1_fill_port_lost = 0
+                s._next_btb_dual_install_queue_full = 0
                 s._next_l1_subset_violation = 0
                 s._pending_l2_reads = 0
                 s._pending_l2_hits = 0
@@ -5035,20 +5106,22 @@ class BPredUnitV2CL(Component):
                 s._state_cpred_l1_train_writes = 0
                 s._state_cpred_train_filtered = 0
                 s._state_cpred_l2_train_writes = 0
-                s._state_cpred_l1_update_dropped = 0
-                s._state_cpred_l2_update_dropped = 0
+                s._state_cpred_l1_train_law_skipped = 0
+                s._state_cpred_l1_train_skid_full = 0
+                s._state_cpred_l2_train_law_skipped = 0
+                s._state_cpred_l2_train_skid_full = 0
                 s._state_cpred_train_pair_skew = 0
-                s._state_l2_update_dropped = 0
                 s._next_cpred_l2_reads = 0
                 s._next_member_disagreements = 0
                 s._next_l2_new_members = 0
                 s._next_cpred_l1_train_writes = 0
                 s._next_cpred_train_filtered = 0
                 s._next_cpred_l2_train_writes = 0
-                s._next_cpred_l1_update_dropped = 0
-                s._next_cpred_l2_update_dropped = 0
+                s._next_cpred_l1_train_law_skipped = 0
+                s._next_cpred_l1_train_skid_full = 0
+                s._next_cpred_l2_train_law_skipped = 0
+                s._next_cpred_l2_train_skid_full = 0
                 s._next_cpred_train_pair_skew = 0
-                s._next_l2_update_dropped = 0
                 # 2A.6 T7a: R17 mirror of the triple-compare accumulators.
                 s._state_triple_compared = 0
                 s._state_retry_shape = 0
@@ -5160,9 +5233,9 @@ class BPredUnitV2CL(Component):
                 s._state_l2_reads = s._next_l2_reads
                 s._state_l2_hits = s._next_l2_hits
                 s._state_fill_count = s._next_fill_count
-                s._state_l1_update_dropped = s._next_l1_update_dropped
+                s._state_btb_l1_fill_port_lost = s._next_btb_l1_fill_port_lost
+                s._state_btb_dual_install_queue_full = s._next_btb_dual_install_queue_full
                 s._state_l1_subset_violation = s._next_l1_subset_violation
-                s._state_l2_update_dropped = s._next_l2_update_dropped
                 # 2A.4' T6: committed view of the direction stage's censuses.
                 s._state_cpred_l2_reads = s._next_cpred_l2_reads
                 s._state_member_disagreements = s._next_member_disagreements
@@ -5172,11 +5245,17 @@ class BPredUnitV2CL(Component):
                     s._next_cpred_train_filtered
                 )
                 s._state_cpred_l2_train_writes = s._next_cpred_l2_train_writes
-                s._state_cpred_l1_update_dropped = (
-                    s._next_cpred_l1_update_dropped
+                s._state_cpred_l1_train_law_skipped = (
+                    s._next_cpred_l1_train_law_skipped
                 )
-                s._state_cpred_l2_update_dropped = (
-                    s._next_cpred_l2_update_dropped
+                s._state_cpred_l1_train_skid_full = (
+                    s._next_cpred_l1_train_skid_full
+                )
+                s._state_cpred_l2_train_law_skipped = (
+                    s._next_cpred_l2_train_law_skipped
+                )
+                s._state_cpred_l2_train_skid_full = (
+                    s._next_cpred_l2_train_skid_full
                 )
                 s._state_cpred_train_pair_skew = (
                     s._next_cpred_train_pair_skew
@@ -5674,34 +5753,49 @@ class BPredUnitV2CL(Component):
             # 2A.4' T5: the L2 access path.  `l2_reads`/`l2_hits` are the accept
             # -time probe and its verdicts (§1.8: every accept probes, an L1 hit
             # does not cancel it); `fill_count` is §3.9's `L2_hit and L1_miss`
-            # refill at finalize; `l1_update_dropped` is the counted (never
-            # asserted) loser of §3.9's `fill → update` port priority;
+            # refill at finalize; `btb_l1_fill_port_lost` is the counted (never
+            # asserted) loser of §3.9's `fill -> update` port priority and
+            # `btb_dual_install_queue_full` is the queue leg, counted once for the
+            # atomic pair (ADR-0050 D5 split the old single `l1_update_dropped`
+            # into exactly these two);
             # `l1_subset_violation` is point 6's should-never-fire census.
             "l2_reads": s._state_l2_reads,
             "l2_hits": s._state_l2_hits,
             "fill_count": s._state_fill_count,
-            "l1_update_dropped": s._state_l1_update_dropped,
+            "btb_l1_fill_port_lost": s._state_btb_l1_fill_port_lost,
+            "btb_dual_install_queue_full": s._state_btb_dual_install_queue_full,
             "l1_subset_violation": s._state_l1_subset_violation,
             # 2A.4' T6: the cPred-L2 direction stage.  `cpred_l2_reads` is the
             # plan's `l2_direction_reads` (per-member counter reads issued at
             # finalize); `member_disagreements` is THE non-vacuity number for
             # per-member vetting (§10/S15) and a run that reports 0 on a
             # branch-heavy ELF has a dead stage; `l2_new_members` is the BTB-shape
-            # difference kept apart from it; the four `cpred_*_dropped` /
-            # `_train_writes` numbers and `cpred_train_pair_skew` are the RULING's
-            # "both tables, counted drop"; `l2_update_dropped` is the L2 array's
-            # counterpart to `l1_update_dropped`.  None of them is a
-            # should-never-fire: a counted drop is legal, a silent one is not.
+            # difference kept apart from it; the `cpred_*_train_writes` /
+            # `_train_law_skipped` / `_train_skid_full` numbers and
+            # `cpred_train_pair_skew` are the RULING's "both tables, counted drop"
+            # as ADR-0050 D5 re-split it: the law leg (§3.8 one write per cycle) is
+            # a statistic, the skid leg is a should-never-fire, and the pair word
+            # is attributed by the same sites.  `btb_dual_install_queue_full` is
+            # the BTB queue leg.  Only the skid and the pair word are asserted in
+            # the census: a law-limited drop is legal, a silent one is not.
             "cpred_l2_reads": s._state_cpred_l2_reads,
             "member_disagreements": s._state_member_disagreements,
             "l2_new_members": s._state_l2_new_members,
             "cpred_l1_train_writes": s._state_cpred_l1_train_writes,
             "cpred_l2_train_writes": s._state_cpred_l2_train_writes,
-            "cpred_l1_update_dropped": s._state_cpred_l1_update_dropped,
-            "cpred_l2_update_dropped": s._state_cpred_l2_update_dropped,
+            "cpred_l1_train_law_skipped": s._state_cpred_l1_train_law_skipped,
+            "cpred_l1_train_skid_full": s._state_cpred_l1_train_skid_full,
+            "cpred_l2_train_law_skipped": s._state_cpred_l2_train_law_skipped,
+            "cpred_l2_train_skid_full": s._state_cpred_l2_train_skid_full,
             "cpred_train_pair_skew": s._state_cpred_train_pair_skew,
             "cpred_train_filtered": s._state_cpred_train_filtered,
-            "l2_update_dropped": s._state_l2_update_dropped,
+            # ADR-0050 D5: the DENOMINATOR every training law is written against,
+            # exported so the census can check it instead of a test reaching into
+            # `_state_resolve_train`. The per-table law is
+            #   writes + law_skipped + skid_full == resolve_train - filtered
+            # and `resolve_train - filtered` is exactly the events that reached a
+            # port — no second counter is needed for the same quantity.
+            "resolve_train": s._state_resolve_train,
             # 2A.6 T7a: §3.9's triple compare, censused by reason.  The law is
             # `retry_total == retry_shape + retry_target <= triple_compared <=
             # finalize_count`; `retry_shape`'s own law (a terminal L2 cannot
