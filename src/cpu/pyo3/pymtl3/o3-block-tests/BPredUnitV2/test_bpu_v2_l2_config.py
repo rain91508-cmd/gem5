@@ -295,7 +295,9 @@ class TestL2IsInertUntilLatencyOpens:
         assert d._state_l2_reads == 0
         assert d._state_l2_hits == 0
         assert d._state_fill_count == 0
-        assert d._state_l1_update_dropped == 0
+        # ADR-0050 D5: the retired `l1_update_dropped` is now two resources.
+        assert d._state_btb_l1_fill_port_lost == 0
+        assert d._state_btb_dual_install_queue_full == 0
         assert d._state_l1_subset_violation == 0
         d.assert_should_never_fire()
 

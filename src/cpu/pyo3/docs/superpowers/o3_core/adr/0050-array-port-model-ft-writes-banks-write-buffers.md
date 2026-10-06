@@ -14,8 +14,10 @@ Landed so far: **D1** (BTB indexed banking, one child component per bank) with #
 2026-10-03, **D4 + D6** with the §2A.8d run on 2026-10-03 — the latter as amended by
 **R5**, which replaced D4's per-table bit pair with one row bit before any write was ever
 suppressed, **D2** (cPred banking at both levels) with R9 + R10 on 2026-10-04, and **D3**
-(the per-bank bypass write buffer) with R1 on 2026-10-05. **D5**'s drop vocabulary is the
-remaining item of §3.
+(the per-bank bypass write buffer) with R1 on 2026-10-05, and **D5** (the refusal
+vocabulary) on 2026-10-07 — **§3 is now closed**, and with it the last open decision in this
+ADR's original list. D5's landing is recorded in §5's D5 row below, and it turned out to
+disagree with D5's own text in two places, both found by measurement.
 
 D3's landing differs from its ruling in two recorded ways, both found by measurement
 rather than review: (1) the buffer was extended to the counter array ONLY — the BTB keeps
@@ -659,7 +661,70 @@ rule, not a 2A rule; it must not be gated behind the L2 flag.
 Revisit the value copy only if the bank sweep in D2 shows the read port is the binding
 constraint *and* shadow mode shows the filter is not paying for itself.
 
-### D5 — Drop rules differ by array, and only one of them is safe
+### D5 — LANDED 2026-10-07 (the four rulings, and two places the measurement disagreed with this ADR)
+
+Ruled by the user 2026-10-06/07, all four as recommended:
+
+1. **cPred: three counters, three causes.** Per table, `cpred_lN_train_writes` /
+   `cpred_lN_train_law_skipped` (§3.8's one-write-per-cycle claim already held) /
+   `cpred_lN_train_skid_full` (arrival skid refused), plus D3's
+   `train_buf_overflow_attempts` as the outright refusal. The law leg is a
+   statistic; the skid leg is should-never-fire.
+2. **BTB: port split from queue.** `btb_l1_fill_port_lost` (§3.9's `fill → update`
+   arbitration, L1 only because L2's port was never asked) and
+   `btb_dual_install_queue_full` (the atomic pair refused on a bank's `rdy()`,
+   counted **once**, not once per leg). Retired: `l1_update_dropped` (it summed two
+   resources) and `l2_update_dropped` (it was a rename of the queue site).
+   Identities now checkable: `refused_L1 == fill_port_lost + dual_queue_full`,
+   `refused_L2 == dual_queue_full`.
+3. **`cpred_train_pair_skew` stays should-never-fire, but attributed.** It fires on
+   any one-sidedness and the losing leg's cause is counted at the same site, so a
+   report names which table refused and whether it was the law or the skid.
+4. **The sizing sentence is superseded by D3's rate law.** This ADR wrote that "a
+   depth of one per pending-RMW-latency is the honest number"; D3 ruled 2 (L1) /
+   4 (L2) and measured why — a bank needs **two idle port-cycles per arrival**, so
+   depth is sized so an *advancing* window base drains the queue, and overflow
+   stays an unreachable assert (measured `peak 1` of depth 2/4, `residual 0`).
+   "Sized to never drop" survives as "never *silently* drop".
+
+**Where measurement disagreed with the ruling's own wording.** The recommendation for
+(1) said the law leg is "expected non-zero, since `commitWidth = 8` makes two
+resolves in one cycle ordinary traffic". Measured, it is **zero everywhere**: `add`
+19/19 events reaching a port, `bge` 40/40, `median` 1104/1104 all placed with
+`law_skipped = 0`. The reason is in this ADR's own §3.8 row — the model emits **at
+most one resolve per cycle**, so the claim never bites in a composed run and the law
+is enforced upstream of the port. The leg is therefore an early-warning instrument
+for a future wide resolve, and it is pinned by the forced-non-vacuity convention
+(#45): `test_one_train_write_per_table_per_cycle` now asserts
+`law_skipped == 1 / skid_full == 0 / pair_skew == 0` on two same-pass trains, which
+is the only place the leg is reachable at all.
+
+**A proposed counter that was rejected during landing.** The split needs a
+denominator for `writes + law_skipped + skid_full == ?`. `cpred_train_eligible` was
+added and then removed: `resolve_train − cpred_train_filtered` is already that
+quantity, and a second name for one number is how a census starts lying. What the
+split did need was that `resolve_train` — read out of `_state_resolve_train` by the
+test that used it, because it had never joined `get_perf()` — is now exported, so the
+law is checkable from the public instrument instead of by reaching into state.
+
+**Gate.** Dark `rv64ui-p-add` commit stream byte-identical to HEAD *including* `seq`
+(`tools/run_o3_trace.py` + `sa-d5-baseline-pymtl3` running HEAD's
+`bpred_unit_v2_cl.py`; 857 lines, same md5 normalized and raw). `BPredUnitV2`:
+511 passed / 1 xfailed (the seven failures the rename produced were restated, not
+deleted). `cl_checker --fv-strict` on `bpred_unit_v2_cl.py`, `gshare_v2_cl.py`,
+`bimodal_v2_cl.py`: **39 errors / 30 warnings, identical before and after** — a
+census rename that adds a finding is a rename that changed when a counter is written.
+Laws asserted in `tools/diag/transport_census.py` (per-table conservation, skid 0,
+pair skew 0 armed, `l1_subset_violation` 0) and they pass dark and armed.
+
+**What this unblocks.** #56 sweeps §3.9's write priority, and it now has a column that
+moves *only* when a port is lost: `btb_l1_fill_port_lost = 33` on `median`
+(`--l2 1`, 60000 cycles, `cyc=47951`) against `dual_install_queue_full = 0`. Under the
+retired name both were `l1_update_dropped`, and no sweep of the priority law could
+tell a port effect from a capacity effect.
+
+**The original ruling (2026-10-01), kept for the record — D5: drop rules differ by array,
+and only one of them is safe:**
 
 | Resource | Drop is | Rule |
 |---|---|---|
@@ -679,6 +744,8 @@ the mechanism working, and its ratio against total trains is the number D6 is ju
 refusals while `_l1_fill_claim` implements *port* sharing — one name across two
 resources. §3.9's priority (older squash → younger resteer → **fill → update**)
 arbitrates **ports**, never queues. Two names, one per resource, in §7.1.
+**DONE 2026-10-07** as `btb_l1_fill_port_lost` / `btb_dual_install_queue_full`, with
+the §7.1 "refusal vocabulary" row stating the three resources and the two identities.
 
 ### D6 — No-op training writes are suppressed at the source, **using D4's bit**
 

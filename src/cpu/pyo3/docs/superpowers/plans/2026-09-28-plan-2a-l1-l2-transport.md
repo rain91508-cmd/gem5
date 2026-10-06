@@ -927,6 +927,12 @@ which is what re-sequences this rung:
 3. *queue or port* → **both, under two names** (D5): a queue refuses admission and costs
    latency, a port arbitrates and loses writes. `l1_update_dropped` currently straddles the
    two and must be split before any sweep reads it.
+   **SPLIT 2026-10-07 (ADR-0050 D5 landed)**: `btb_l1_fill_port_lost` and
+   `btb_dual_install_queue_full` on the BTB, `cpred_lN_train_law_skipped` and
+   `cpred_lN_train_skid_full` per counter table, with `writes + law_skipped + skid_full ==
+   resolve_train − filtered` asserted in the census. This removes the last stated blocker
+   for T7d/#56, and the sweep now has a column that moves only with ports — measured
+   `fill_port_lost = 33` against `queue_full = 0` on `median --l2 1`.
 
 **T7d therefore runs after 2A.8b and 2A.8c, not before them.** A priority sweep over
 array-wide single ports would validate the resource set the banking step then replaces, and
