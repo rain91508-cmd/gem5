@@ -85,6 +85,52 @@ a probe dispatched against a ref with a pinned run in flight would have **cancel
 The block-test job is deliberately not threaded (pytest suites carry their own determinism
 assumptions, and that was not the scope ruled here).
 
+**CI run 37410127787 (`sched_mode=pinned`, tested `gem5_sha=4236ad9921`) both cleared the knob and
+caught a defect I had shipped on partial testing.** 22/22 jobs green; the labels rendered
+(`-p- (machine mode) · pinned`, `-v- shard k/18 · pinned`) and the persist header carried
+`# sched_mode=pinned`, so `pinned` is byte-for-byte the old behavior — now evidenced from CI's own
+artifact instead of from reading my own expressions. But in the published TSV, **173 rows carry
+`order=` and all 173 are `-v-`; every `-p-` row has `perm=` and no order at all.**
+`run_regression_status.sh` had two independent bugs, and my earlier verification exercised only the
+cosim driver so neither showed: it never set `SCHED_ORDER_RECORD=1` (so the worker printed no
+`SCHED_ORDER` line), and *even had it*, `ohash` was read from `$out` on line 124 while `$out` is
+assigned on line 133 — the same class of ordering slip as the literal `\n` above, and equally
+invisible to `bash -n`. Fixed; `-p-` now records in both modes:
+`PYO3_SHARD=1/200 PYO3_BASE_SEED=1791258172 bash run_regression_status.sh 600 30000` →
+`hypervisor-p-2-stage_translation PASS cyc=1367 perm=682171928 order=ba93368ad2f0` (pinned) and
+`cyc=1367 order=c60831ad4aad` (nondet, `perm=` empty).
+
+**That same command is the cross-machine determinism result this whole thread was reaching for.**
+Taking `base_seed=1791258172` from CI's own artifact, a local run reproduced CI's row exactly —
+`cyc=1367 perm=682171928` on a different machine, different Python, same tree: the pinned family
+reproduces across runners, which is the premise the gate stands on.
+
+**Two pinned runs, same model, disjoint perms — and the pinned family is NOT perm-invariant.** CI run
+`37452300432` tested `05e8cbfe5b` (`· pinned`, Result PASS: `p-` 204/204, `v-` 173/173 over all 18
+shards, every block suite; no cosim rows — `enable_cosim=false`, so #58 was untouched) and it
+confirmed the `-p-` recording fix from its own artifact: **204/204 `-p-` rows carry `order=`, where
+run `37410127787` had 0/204.** It also set up a comparison nobody designed: the two runs' gem5 trees
+differ by `git diff --name-only 4236ad9921 05e8cbfe5b` = `docs/status.md` + `run_regression_status.sh`
+— **the model is byte-identical** — while their perms are 204-distinct per run with **zero overlap**,
+so every test ran under a different permutation of the same constraint DAG. Joining the downloaded
+artifacts on test name (`gh run download <id> -n pyo3-results-{p,v-N}`):
+
+| suite | cycle differences | shape |
+|---|---|---|
+| `-p-` | **0 of 204** | 408 distinct perms, not one cycle moved |
+| `-v-` | **23 of 173** | \|Δ\| 1–13, mean 5.3, 16 up / 7 down; largest `rv64ui-v-jal` +13, `rv64ui-v-fence_i` +12, `rv64uc-v-rvc` +9 |
+
+**This revises how #57 is phrased.** "Pinned" buys reproducibility *for a given seed* — measured, not
+assumed: `PYO3_BASE_SEED=1791258172` (a seed taken from CI's own artifact) reproduced CI's
+`cyc=1367 perm=682171928` locally on different hardware and a different Python. It does **not** buy
+perm-invariance; the Sv39 suite moves with the permutation by tens of cycles. So the farm's 10-seed
+sweep was not measuring nothing, but its band is ±13, against #57's 583-cycle (24%) swing in the
+nondet family — the two families are separated by roughly 45×, which is the quantitative case both
+for gating on pinned and for why no number of perm seeds could reach the fast family. The
+`-p-`-0-of-204 vs `-v-`-23-of-173 split is itself a lead: whatever tie-break is load-bearing shows up
+under Sv39 (page-table walks, TLB) and not under bare machine mode. That narrows #57's search space;
+it is not an answer, and #57 stays open.
+
 Previous entry follows.
 
 ***
