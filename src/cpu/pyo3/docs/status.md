@@ -6,8 +6,75 @@
 
 ***
 
+Last updated: 2026-10-06 (**#67's nondet shard + schedule-order recording LANDED and PUSHED** — code
+`dfbf6e3dcd`, merge `24e5222858`. That also retires the "Uncommitted" markers on the two 2026-10-05
+entries below: #57's instrument fix is `bd8127488a`, ADR-0050 D3 is `6d338450a7`, both now on
+`origin/pycpu`. The merge brought in the LSQv2 spec-set closure, which is **docs-only** (`git diff
+--name-only dfbf6e3dcd 24e5222858` → nothing but `docs/` and `.workbuddy/`, no `.py`), so no suite was
+re-run against it and none needed re-running.
+
+**A defect in my own previous report, corrected here.** The first draft of `run_cosim_all.sh`'s token
+fold had a literal `\n` where a newline belonged:
+
+```sh
+perm="${perm}${ohash:+ order=$ohash}"\n  # The driver's final RESULT line is authoritative...
+```
+
+`bash -n` passes it, because it is syntactically valid — it is just a *second word* on the assignment.
+Measured with `bash -c 'perm="685295953"; ohash="abc123"; perm="${perm}${ohash:+ order=$ohash}"\n  # c
+echo "[$perm]"'` → `[685295953 order=abc123n]`, and the same with both empty → `[n]`. So the order
+token grew a trailing `n`, and a run that emitted no `SCHED_ORDER` line reported a **non-empty**
+`perm=n` instead of the empty `perm=` that marks the nondet shard. The rows I reported yesterday were
+therefore subtly wrong text; these are the corrected ones.
+
+**Re-verified after the fix** — `PATH=/home/chenpeng/gem5/venv/bin:$PATH COSIM_TESTS="rv64ui-p-add"`:
+
+* 2 × `PYO3_SCHED_MODE=pinned PYO3_BASE_SEED=1791216936` → `perm=685295953 order=e83879ac3526`,
+  **identical twice** — the first direct measurement that the pin actually pins, using the tool that
+  now records it (previously I only knew it from reading pymtl3's source).
+* 3 × `PYO3_SCHED_MODE=nondet` → `order=fa59c1f822a4`, `050edd8fa33b`, `8f3a67c59ee8`, all with
+  `perm=` empty.
+* persist block → `# suite=cosim-p-nondet` / `# sched_mode=nondet`.
+
+All five rows report the same `MISMATCH at commit 38 pc=0x800000e0 field=trap.tval | CL 0x0 | Spike
+0x74445073`, which narrows **#58**: it reproduces under both order families, so it is not an ordering
+artifact and the shard cannot be blamed for it. #57 stays open — the `nondet` mode makes the fast
+family *visible and nameable* in CI, it does not find the missing constraint.
+
+**The third driver, found by asking why the knob was not on the CI page.** CI runs the 173 `*-v-*`
+ELFs through `run_all_vv_80000.sh`, not `run_regression_status.sh` — and that script hard-coded
+`PYMTL3_DETERMINISTIC_SCHED=1`, so it was the one cycle-publishing driver left out of the mode. Adding
+the input alone would have gated `-v-` on the pinned family while *reporting* that both families ran.
+It now has the same law, the same order fold, a banner that names the mode instead of asserting
+`det=1`, and `# sched_mode=` in the persist header. Verified with
+`PYO3_SHARD=1/200 VV_MAX_JOBS=1 bash run_all_vv_80000.sh 600 40000` (selects `rv64ui-v-add`):
+pinned → `cyc=14944 perm=201068570 order=3f0615b90449`; nondet → `cyc=14944 order=1e6ccc91feb6`.
+Committed as `c4d9aec388`.
+
+**CI side (pyo3-ci main `1b4dc3e`)**: `sched_mode` is now a `workflow_dispatch` choice
+(`pinned` default | `nondet`), threaded as env into the `-p-` and `-v-` regression steps and both
+cosim steps. Per the ruling that **the gate only judges when the mode is pinned**, a `nondet` run
+prints the identical counts as `::warning` and exits 0 — verified against a fixture TSV holding one
+FAIL, one PASS and one cosim row: nondet → `1 of 2 functional tests did not pass`, exit 0; pinned →
+`::error`, exit 1. A probe also no longer overwrites the record: the `reports/latest/` checkin and the
+rolling `pyo3-ci-report` publish are skipped when the mode is nondet. `pinned` reproduces the previous
+behavior byte-for-byte, including the existing `p-`/`v-`/`cosim-p`/`cosim-v` suite labels.
+
+Two defects the knob exposed rather than created: the `concurrency` group did not include the mode, so
+a probe dispatched against a ref with a pinned run in flight would have **cancelled** it; and
+`make_ci_report.py`'s header regex accepts only `suite|shard|tests|base_seed|gem5_sha|gem5_ref`, so a
+`# sched_mode=` line is silently dropped — which is why the mode is baked into the suite label instead.
+The block-test job is deliberately not threaded (pytest suites carry their own determinism
+assumptions, and that was not the scope ruled here).
+
+Previous entry follows.
+
+***
+
 Last updated: 2026-10-05 (**#57 root-caused and the instrument fixed: cycle counts were never
-reproducible across processes, and the mechanism is pymtl3's default intra-cycle order. Uncommitted.**
+reproducible across processes, and the mechanism is pymtl3's default intra-cycle order. Instrument fix
+committed as `bd8127488a`, pushed 2026-10-06; the bisect it calls for is now reachable in CI through
+#67's `PYO3_SCHED_MODE=nondet` shard, which names the order it ran under.**
 
 **The mechanism, stated by pymtl3 itself.** `DynamicSchedulePass.schedule_intra_cycle` builds its
 block set `V`, and the default (`else`) branch comments it: *"Non-deterministic (default): rely on
@@ -63,7 +130,8 @@ Previous entry follows.
 ***
 
 Last updated: 2026-10-05 (**ADR-0050 D3 + R1 LANDED — cPred's deferred train is now a queue, not a
-count, and the counter reads answer from it. Uncommitted. The headline is a ratio: R10's 1,174
+count, and the counter reads answer from it. Committed as `6d338450a7`, pushed 2026-10-06. The
+headline is a ratio: R10's 1,174
 "deferred trains" were 1,174 refused port-cycles resolving to 70 retained occurrences, a queue one
 deep, every update landed.**
 
