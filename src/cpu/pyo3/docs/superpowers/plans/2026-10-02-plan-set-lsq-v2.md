@@ -47,7 +47,7 @@ memory support and memory-type plumbing without breaking v1 callers
 
 > **Interface rule:** most v1 interfaces stay frozen; the handful that *must*
 > change for new features (snoop/release, vector access, memoryType) are listed
-> explicitly as **E1–E4** and grilled individually. Nothing else may move.
+> explicitly as **E1–E4** and grilled individually. Nothing else may move. **[SUPERSEDED 2026-10-06: ADR 0043 §14 G-2 approves a FIFTH frozen-port extension E5** — `StoreToDCacheReq` gains a `VLENB`-wide beat + bank-address map and the D-Cache data width becomes `VLEN`; the "E1–E4, nothing else" freeze is lifted to E1–E5.**]**
 > Internal LSQ interfaces (forward_query, violation_push/check, dependents
 > broadcast) are free — they are not part of the contract.
 
