@@ -76,7 +76,7 @@ The rows above are the Gate-2 era list. The five 2026-10-06 closure reviews + th
 
 **NEW from the 2026-10-06 passes (register these):** `g-20` (the G-10 `credit_return` composition — **amended at ADR §14 G-10**: outstanding credit, not a raw `Σ nsLsElem`); `g-21` (frontier monotonicity asserted not proven); `g-22` (the RAW fire exactly-once rule across STA→evict→re-promote — ADR §5 legalizes a double fire); `g-L13` (`rar_reg` delete-vs-keep); `g-L14` (the `retranslate` flag's transport); `g-L15` (`mb_index`/`entry_id` beat-carrier width — LoadUnit 10 fields vs Block/VectorLSQ 7); `[M11]` (`storeList` squash-only invalidation vs VSQ-id reuse); the `RawIdxW`/`RarIdxW` Block §2 width-home rows (no local definitions remain, but their home rows are missing); `PAR-19` (the TB test-only probe convention, if a second spec adopts it).
 
-**Still open (genuine ADR-silent, none blocking the scalar Batch-1 path):** **exactly two** — `g-7` (`bc_free_sq_entries`'s published quantity under credit metering: VSQ-free? credits? largest-admissible?) and `g-10` (the `barrier_processed` setter's form on the `nonSpecInstReady` route; ADR §10 names the flag and its companions, never the setter's form). **Both were re-verified as ADR-silent at the 2026-10-06 grill pass and again at ADR §18.**
+**Still open: NONE.** `g-7` and `g-10` — the last two — were ruled at **ADR §19** (2026-10-06): `g-7` publishes `min(VSQ-free, floor(free_credits / 2))`; `g-10`'s setter is the parent's rob-keyed ROB-head walk. **The grill list is fully closed; the LSQv2 spec set has zero open flags.**
 
 ## GAP REGISTER — SUPERSEDED at the 2026-10-06 grill + §18 (read this, not the list above)
 
@@ -90,7 +90,7 @@ The rows above are the Gate-2 era list. The five 2026-10-06 closure reviews + th
 - **Closed by ARCHITECT RULING (ADR §18, after the grill):** `g-9` (the vector-LFST CSR = **`slvpredctl.VEC_LFST_ENABLE`, bit 9 of `0x5C2`**, reset 0) and `g-store-pc-carrier` (the PSQ-side fires re-key on `vsq_id`; StoreSetCL resolves `pc`).
 - **Tombstoned:** `g-8` (never existed), `g-6`/`g-12`/`g-5` (closed by construction at ADR §15 R4 — the UnalignQueue deletion).
 
-**Net count: 2 open, both non-blocking.**
+**Net count: 0 open.** `g-7` and `g-10` closed at ADR §19.
 
 ## Verdict (restated)
 

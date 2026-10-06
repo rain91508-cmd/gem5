@@ -6,6 +6,31 @@
 
 ***
 
+Last updated: 2026-10-06 (**LSQv2 — ZERO OPEN FLAGS. The grill list is fully closed.** The last two
+flags were ruled at **ADR §19**: `g-7` — `bc_free_sq_entries` publishes **`min(VSQ-free,
+floor(free_credits / 2))`**; `g-10` — the `barrier_processed` setter is the **parent's existing
+rob-keyed ROB-head walk** (the placeholder's carried `rob_idx` is the match key, so no CAM, no map,
+no new state). Applied to the parent/Block/PSQ/VSQ + the ADR. Also fixed while ruling them: **an
+unflagged error — the parent's admission text still said scalar `nsLsElem = 1`** after ADR §15 R4
+doubled it to 2 (the doubling had reached Block §6.4/§6.5 and PSQ §8 but never the parent's §3.1 #1).
+
+**Why `/2` in `g-7`, since it is not obvious:** the gate serves Rename
+(`Rename_Block_Spec.md:334`), which covers scalar *and* vector stores, but the credit cost is
+type-dependent — scalar **exactly 2** (R4's cross-line worst case), vector **up to `MaxFlowNum`**.
+There is therefore no single number that is exact for both. Dividing by the *scalar* cost is exact
+where it matters and merely **loose** for vectors, and the looseness is sound by the **§3.1 #1/#2
+asymmetry**: a credit-short **scalar** store **stalls** (the NSQ is vector-only), a credit-short
+**vector** store **parks in the NSQ**. The count is an early-indication gate only — the authoritative
+admission read is combinationally on the live `free_credits`, never on this latched broadcast.
+
+**State:** 15 specs, all LF-only (CRLF=0), §0–§9 structure unchanged vs HEAD; ADR 0043 now **8
+sections** (§19 added); gap register re-reconciled to **0 open**. **Queued: the W-row re-review**
+(now the *demonstrated* unit — cross-file checking is what caught RAW's half-applied `vsq_id` re-key,
+three citations to a nonexistent `W6` row, and the stale `rar_reg` member) and **Batch-1**.
+Previous entry follows.
+
+***
+
 Last updated: 2026-10-07 (**ADR-0050 D5 LANDED — the refusal vocabulary, and §3 of that ADR
 is now closed. Census-only: the dark commit stream is byte-identical to HEAD including `seq`.**
 
