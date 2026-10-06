@@ -159,7 +159,7 @@ perm_seed() {
   printf '%s\n' $(( (BASE_SEED * 1000003 + crc + ${#n}) % 1000000007 ))
 }
 
-echo "=== rv64*-v-* regression (PYMTL3_SEED=0 PYTHONHASHSEED=0, det=1, perm_base=${BASE_SEED}) ==="
+echo "=== rv64*-v-* regression (PYMTL3_SEED=0 PYTHONHASHSEED=0, sched_mode=${PYO3_SCHED_MODE:-pinned}, perm_base=${BASE_SEED}) ==="
 echo "timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES} (vv=${VV_CYCLES}) jobs=${JOBS}"
 echo "tests: ${#TESTS[@]} shard=${PYO3_SHARD:-<none>}"
 echo ""
@@ -181,27 +181,41 @@ run_one() {
   # Per-test cap override (lrsc precedent): ziccid-v needs 270K under the
   # Site-B pyisa fix (PASS@~261,593). All other tests stay at VV_CYCLES.
   [ "$name" = "rv64uziccid-v-ziccid" ] && cap="$ZICCID_CYCLES"
-  local t0 t1 el out rc cyc res perf ext ptok perm permargs
+  local t0 t1 el out rc cyc res perf ext ptok perm permargs ohash
   t0=$(date +%s)
-  # Per-test schedule-permutation seed (det=1 always). PYO3_SCHED_PERM=0
-  # disables the permutation (det-only). The recorded perm reproduces this
-  # test's schedule via PYMTL3_SCHED_PERM_SEED=<perm>.
+  # Schedule mode (same law as run_regression_status.sh / run_cosim_all.sh, see
+  # #57/#67). `pinned` is the historical behavior: det base order, plus a
+  # per-test permutation seed unless PYO3_SCHED_PERM=0. `nondet` UNSETS both so
+  # pymtl3's set/dict-iteration order -- the one family a permuted-pinned sweep
+  # provably cannot reach -- is what actually runs. Explicit -u because these
+  # vars may be exported by the caller or a parent shard, and a leaked value
+  # would silently make the coverage shard run the pinned schedules.
   perm=""
-  permargs=(PYMTL3_DETERMINISTIC_SCHED=1)
-  if [ "${PYO3_SCHED_PERM:-1}" != "0" ]; then
-    perm="$(perm_seed "$name")"
-    permargs+=("PYMTL3_SCHED_PERM_SEED=$perm")
+  permargs=()
+  if [ "${PYO3_SCHED_MODE:-pinned}" = "pinned" ]; then
+    permargs=(PYMTL3_DETERMINISTIC_SCHED=1)
+    if [ "${PYO3_SCHED_PERM:-1}" != "0" ]; then
+      perm="$(perm_seed "$name")"
+      permargs+=("PYMTL3_SCHED_PERM_SEED=$perm")
+    fi
+  else
+    permargs=(-u PYMTL3_DETERMINISTIC_SCHED -u PYMTL3_SCHED_PERM_SEED)
   fi
-  ptok=""
-  [ -n "$perm" ] && ptok=" perm=$perm"
   # Capture the WHOLE worker stdout (not just the tail): the worker emits the
   # RESULT line last, preceded by a machine-readable `PERF <k=v,...>` group
   # line on a halted (PASS/FAIL) run. We reduce it to ONE atomic line per test
   # below, appending the perf keys as a `perf=` tail token.
-  out=$(env "${permargs[@]}" timeout "$TIMEOUT" python3 "$WORKER" "$name" --max-cycles "$cap" 2>&1)
+  out=$(env "${permargs[@]}" SCHED_ORDER_RECORD=1 timeout "$TIMEOUT" python3 "$WORKER" "$name" --max-cycles "$cap" 2>&1)
   rc=$?
   t1=$(date +%s)
   el=$((t1-t0))
+  # Fold this run's schedule identity into the same token the perm already
+  # occupies, so EVERY row (PASS or FAIL) names the order it ran under.
+  ohash=$(printf '%s\n' "$out" | grep -m1 -oE '^SCHED_ORDER hash=[0-9a-f]+')
+  ohash=${ohash#SCHED_ORDER hash=}
+  ptok=""
+  [ -n "$perm" ] && ptok=" perm=$perm"
+  [ -n "$ohash" ] && ptok="$ptok order=$ohash"
   # Last RESULT / PERF lines (a mid-stream ERROR traceback is on stderr, so the
   # final RESULT is authoritative when present).
   res=$(printf '%s\n' "$out" | grep '^RESULT ' | tail -1)
@@ -227,7 +241,7 @@ run_one() {
 }
 export -f run_one
 export -f perm_seed
-export WORKER ISA_DIR VV_CYCLES ZICCID_CYCLES TIMEOUT PYMTL3_SEED PYTHONHASHSEED BASE_SEED PYO3_SCHED_PERM
+export WORKER ISA_DIR VV_CYCLES ZICCID_CYCLES TIMEOUT PYMTL3_SEED PYTHONHASHSEED BASE_SEED PYO3_SCHED_PERM PYO3_SCHED_MODE
 
 # Fan out with xargs -P (one worker process per test; -n 1 per invocation so a
 # crash in one test cannot take down the batch). No -I{} flag (conflicts with -n).
@@ -269,6 +283,7 @@ if [ -n "${PYO3_RESULTS_FILE:-}" ]; then
   GEM5_REF="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
   mkdir -p "$(dirname "$PYO3_RESULTS_FILE")" && {
     echo "# suite=${PYO3_SUITE_NAME:-v-}"
+    echo "# sched_mode=${PYO3_SCHED_MODE:-pinned}"
     echo "# shard=${PYO3_SHARD:-none}"
     echo "# base_seed=${BASE_SEED}"
     if [ -n "$GEM5_SHA" ]; then
