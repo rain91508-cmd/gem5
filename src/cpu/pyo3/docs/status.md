@@ -57,6 +57,24 @@ Previous entry follows.
 
 ***
 
+Last updated: 2026-10-06 (**LSQv2 post-G-rulings final review COMPLETE** — six panels over
+`edcbfe4d96`+`343ccf84b6`+`f06637c911` at seam granularity, report
+`docs/reviews/review_2026-10-06-lsqv2-post-G-rulings-final-review.md` + per-panel reports in
+`docs/reviews/lsqv2-final-2026-10-06/`). Verdict: **ADR 0043 faithfulness PASS** (all §1–§14 rulings
+incl. G-1…G-13 landed at named sites + siblings; fixlogs honest, 29/29 spot-checks) and the text
+pass closed all three prior blockers (G-1 third fire, G-4 RAR lifetime, ★C1 barrier clause) with 0
+regressions — but **not yet implementation-ready**: 2 new mechanism F1s (F1-A `retire_ready` has no
+settled/drained escape ⇒ retire walk wedges after the first store drain — one-clause text fix;
+F1-B the promotion-fire re-arm law vs the (cflow,epoch) dedup ⇒ eviction re-check vs ORB double-fire
+— **needs one architect ruling**), ~9 C1s (write_addr 1-call vs storeAddrPorts=2; st_addr_ready
+vacuous pre-STA; parent census omits the Q-5′ pending table; RAR §2 missing `lrq_idx`; kill-fate
+ownership; [g-L14] `retranslate` flag; TB atom_w + credit-counter gaps) and the **fourth consecutive
+wave of record-layer residue** (stale twin [g-21] flags denying landed parent rows, CONTEXT:624/:768,
+RAW:168, TB g-5/g-P4 flags, mis-tallied gap register). Fourth wave total lesson unchanged: sweep on
+W-rows/seams, not files. Docs-only round; nothing staged, nothing committed.
+
+---
+
 Last updated: 2026-10-06 (**#67's nondet shard + schedule-order recording LANDED and PUSHED** — code
 `dfbf6e3dcd`, merge `24e5222858`. That also retires the "Uncommitted" markers on the two 2026-10-05
 entries below: #57's instrument fix is `bd8127488a`, ADR-0050 D3 is `6d338450a7`, both now on
@@ -676,6 +694,49 @@ Last updated: 2026-09-26 (**seqnum-removal Phase-4 closeout — grep audit + doc
 
 Last updated: 2026-09-26 (**P7 — squash ranges → allocation positions — MERGED to canonical; gate PASS.** 22 model files; ADR 0010 + ROB Block Spec §3.6.1–3.6.3 updated. Four gate ELFs PASS exit=1 and cycle-identical to pristine HEAD under `PYMTL3_DETERMINISTIC_SCHED=1` (add 2453 / bne 2482 / illegal 4575 / lrsc 19290). `rv64ua-p-lrsc` under `tools/diag/commit_log.py` default env `--max-cycles 20000`: 3/3 `# HALTED cyc=17417 exit=1`, zero asserts (pristine control 2× `cyc=19171`). `rv64mi-p-illegal` normalized architectural commit stream vs pristine: 0-line diff (B1 closed). `cl_checker --fv-strict` from inside the tree: No violations. The stopped-merge **B2 defect** — the walk Phase-2 START had been re-keyed to `_state_ckpt_alloc_no`, emitting ZERO replay beats → `PHYS_REG_INVARIANT DOUBLE-ALLOC` — is fixed: Phase-2 starts at the oldest live entry (canonical semantics), and `_state_ckpt_alloc_no` / `_state_ckpt_alloc_no_slots` are save/restore-maintained diagnostic mirrors only. The audit's new per-site cross-check against the plan-set P7 site-map scope caught exactly this defect class. Committed (`f1bc4e2e2f` model, `c217fa8099` block-test fixture migration).)**
 ## Current Focus
+
+**2026-10-06 — FOURTH-GENERATION LSQv2 REVIEW (post-text-pass, all three commits) — fidelity PASS
+at mechanism level, set NOT consistent: 26 H / ~40 M findings, and the ADR is now the least consistent
+artifact.** Report `docs/reviews/review_2026-10-06-lsqv2-post-textpass-full-set-audit.md` — the first
+review whose object includes `f06637c911` (the G-1…G-13 rulings + the five-wave text pass); HEAD's
+LSQv2 docs are byte-identical to it. Method: 11 read-only panels (5 spec families, Block+Parent ×2,
+record layer ×2, a 14-fact cross-spec coherence matrix, a self-containment/mechanics panel, and a
+W-row+publication seam sweep = the re-review R1 §7 / response §6.4 recommended), then orchestrator
+re-verification of 27 headline claims from the raw text (8 panel claims refuted or re-ranked).
+**Confirmed landed:** all 13 G-rulings have spec homes; 14/14 sampled fixlog claims true (0
+fabricated); the twelve §8 Gate-0 edits incl. Gap-1; prior rows A/B/C/D/F/G/I/J/K/O **fixed**;
+`st_data_ready_vec`/`numLsElem`/`promoted()`/`paddr2`/`vec_inactive` 0 live uses; CR=0, 0 dead links.
+**Where fidelity stopped:** three rulings widened the specs but not the authority — ADR §4 still
+rules the 3-site I16 guard G-5 struck, §13:128 still says the nuked load replays from a stored VA
+that G-6 ordered reworded, §2/§11 still free the uop record at "loop-end" that Block §2.6 strikes;
+plus **six superseded rules live in `CONTEXT.md`** (three-site guard, promotion-only RAW fire,
+VLD-NSQ "anticipated", ORB-as-FIFO, "three frontiers"/pulse, `numLsElem`) and **plan-set-1 §1.4 still
+says E1–E4 "Nothing else may move"** while the specs ship E5 — and plan-set-1 is FIRST in the
+authority order. ADR:3's "consistent end-to-end" and status.md:598's un-annotated "now closed" both
+still stand. **New defect signature (differs from every prior wave): the 2026-10-06 pass widened one
+side of a seam** — G-3/G-4/G-7/G-10/G-12 left 8 consumed-with-no-producer values, incl. the ORB
+`reader_guard` (no setter; the swap's sole correctness pillar), the parent's Q-5′/G-12 pending table
+(declared by nobody, never squash-cleared), `translate_result` (no input row in the census
+`Parent:25` binds to), the LRQ's `uop`/`early_fired`/`block_ref` (written at an edge that carries
+neither), `tlbi_inv` (no LRQ port ⇒ `tlbi_sync_comp` unassertable), and `credit_return`'s
+composition needing `psLsElem`/STA-status the VSQ does not store. **Four gates cannot fire:**
+zero-participation vector load never completes (MB re-evaluates only per arrival) ⇒ head wedge;
+`retire_ready` = visibility-minus-drain while residency needs a live entry ⇒ definition vs advance-rule
+clash; `barrier_processed` producer TBD in 3 files, wired unruled in a 4th, and its non-fire parks
+the retire walk; `storeList` uniqueness vs guaranteed VSQ-id reuse (self-flagged [M11]). **Arithmetic:**
+`SEGMENT` flow-count cites the pre-clamp `uopNum` ⇒ `nsLsElem ≤ MaxFlowNum` hard raise on legal RVV
+(the `LMUL×(nf+1) ≤ 8` rule is in no spec); `write_addr` ≤ MaxFlowNum vs RAW's `MaxFlowNum +
+storeAddrPorts` on the same effect set; `DTLBPorts`=5 vs 7 issuers + re-issues; `set_can_wb` 1/cycle
+vs an 8-uop walk. **Absent deliverables (measured):** 0/15 `block_testplan/LSQv2_*`, 0
+`o3-block-tests/LSQv2_*` (I8 unmet for all 15), and G-11's named `test_uop_record_free.py`.
+**Register:** 42 distinct `[g-*]` ids (not the claimed 37), `g-22`/`g-21` double-booked,
+`g-dealloc-source` closed+open, `g-19c` unregistered, `g-V11…V15` phantom, 9 new unregistered gaps
+listed in report §7. **Next:** amend the authority (ADR/CONTEXT/plan-set-1/0019/0022), grill the
+9-item mechanism queue (report §9), one producer-and-consumer text pass, then re-review. **Do not
+open Batch 1.** Docs-only; nothing in `pymtl3/` or tests touched; cross-read with the parallel
+session's `review_2026-10-06-lsqv2-post-G-rulings-final-review.md` (same object, same seam method,
+2 F1s vs 26 H — they agree on fidelity, differ on severity calibration).
+
 
 **2026-10-06 — CLOSURE-REVIEW TEXT PASS COMPLETE (5 waves: Block + S/L/V/P) — the five reviews' ~30 text fixes + the 13 G-rulings APPLIED to all 15 specs.** Wave 1 Block (solo, vocabulary: `uop_id` record-key vs architectural pair settled; `allValid` defined; I16 match-site-only; `retire_ready`; the 7 false §7 sweeps replaced) → Wave 2 families: **S** (G-1 deferred RAW fire + vacuous carve-out; G-2 the 5th frozen extension [g-5 closed]; G-3 fact production; G-9 credit clauses deleted; G-10 `redirect_clean.credit_return`; G-13 pipeline half; `PSQ:195` check-complete, `PSQ:193` barrier clause, `SU:80/127` split); **L** (G-4 RAR lifetime, G-6 squash+refetch, G-7 split, G-5, G-8, G-11, G-12; `RAW:21` consumer; LoadUnit `uop_idx` 0→8; `entry_id` beat); **V** (stale field_idx/chunk_idx flags struck; MergeBuffer stale-filter → `entry_id`; G-11/G-12; G-2 beat width); **P** (G-3 `retire_ready` row, G-7 split, G-10 payload, W6a `generation_alloc`, `LQSupport:7/:18/:32`, RAR margin, StoreSet `SQSize`→`VSQSize`, TB beat key). **Verification: CRLF=0/CR=0 ×15; the cross-family disputes (LRQ `C_TM`, `PSQ:195`, `PSQ` barrier clause, `rar_reg` "dies with", `RAW:21`) ALL confirmed FIXED.** **S caught a real bug in my G-10 ruling** (a raw `Σ nsLsElem` over-returns `nsLsElem−psLsElem` per STA'd uop) → **ADR §14 G-10 amended** to the conserving outstanding-credit composition. **Record layer done:** consolidated gap register extended (true list **40 open / 37 g-IDs**; `g-5`/`g-5a`/`g-18`/`g-R5-facts`/`g-dealloc-source`/`g-V1`/`g-P4` closed by the rulings; new `g-20`/`g-21`/`g-22`/`g-L13`/`g-L14`/`g-L15`/`[M11]`/`RawIdxW`-`RarIdxW`-home/PAR-19 registered); ADR 0043 + plan-set Status lines brought current. **The set is now consistent end-to-end (the closures' defects fixed at the seams) — but the "closed" claim stays hedged per the reviews: a re-review with the W-row as the unit is the recommended next check, and the ~40 `[g-*]` items are the next-grill agenda.** Nothing committed.
 
