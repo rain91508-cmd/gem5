@@ -6,6 +6,27 @@
 
 ***
 
+Last updated: 2026-10-07 (**LSQv2 full-set review, generation five, landed** —
+`docs/reviews/review_2026-10-07-lsqv2-spec-set-full-review.md`, six panels + first-hand
+verification at `eabc1d9e62`.) **ADR 0043 §1–§19 mechanism fidelity: PASS with named partials**
+(F1-B at 1-of-3 named sites, g-7's PSQ §1.2, g-9's StoreSetCL §5 row, g-L15's route side);
+supersession ledger clean; fixlogs honest; ADR-0050 D5 has no LSQv2 apply-site. **Not
+implementation-ready — 3 F1s:** F1-1 the uop shape (`vecMode/eew/nf/vl/vstart/nsLsElem`) has no
+declared carrier into the Vector-STA/coalesce cflow computes (G-11 frees the record that held it at
+the very accept edge; neither vector execute port nor the Q-5′ table carries it); F1-2 §18's
+`g-store-pc-carrier` resolver is unimplementable (`storeList` has no `pc`; RAW §8 is
+header-CLOSED/body-OPEN); F1-3 (was BP C1-1, two rounds) pre-STA vacuity of
+`cflow-resident`/`raw-check-complete` defeats §13 R5's TLB-miss coverage. **"ZERO OPEN FLAGS" is
+false at HEAD:** `[g-P1]` (LQSupport) and `[g-14]` (VSQ §8) live; `[g-7]`/`[g-10]`/`[g-9]`
+tombstones two-tone; ADR:128 still carries G-6's struck sentence; CONTEXT.md LSQv2 region has ≥8
+stale records. Plus 19 C1s, concentrated in route-side W-row half-applications (W2 `mb_index`/
+`lq_idx`, W6a `lrq_idx` return, W18a `mb_index`, `mark_store_addr_ready`'s ssid legs, PSQ
+`stale_epoch`) and `write_addr`'s 1-call bound vs `storeAddrPorts = 2`. Path to Batch-1 (report §6):
+one architect decision (F1-2), one ruled-shape choice (F1-1), one clause (F1-3), one ~40-item text
+pass, then re-run the flag census + W-row seam matrix.
+
+***
+
 Last updated: 2026-10-06 (**LSQv2 — ZERO OPEN FLAGS. The grill list is fully closed.** The last two
 flags were ruled at **ADR §19**: `g-7` — `bc_free_sq_entries` publishes **`min(VSQ-free,
 floor(free_credits / 2))`**; `g-10` — the `barrier_processed` setter is the **parent's existing
