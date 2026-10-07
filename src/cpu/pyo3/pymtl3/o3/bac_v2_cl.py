@@ -294,6 +294,17 @@ class BACV2(Component):
         # `dec_bpu_btb_miss` mistake in reverse (a real arm with no evidence).
         s._state_ready_hold_cycles = 0
         s._next_ready_hold_cycles = 0
+        # 2A.6 T7b B2b: BAC's half of the retry edge, censused two ways — acted on,
+        # and superseded by a committed-PC reset in the SAME tick (the ruling's "a
+        # squash clears the hold, counted"). A same-pass race mark, not state: it lives
+        # from `_void_transport` to the retry leg below and is re-seeded every tick.
+        # cl_check: allow=R_VAR  (same-pass mark; see `_l1_fill_claim` in the BPU)
+        s._void_tick = [False] * s._cfg_num_threads
+        s._state_retry_consumes = 0
+        s._next_retry_consumes = 0
+        s._state_retry_superseded = 0
+        s._next_retry_superseded = 0
+
         s._next_consumed_record = [None] * s._cfg_num_threads
         s._next_bacStatus = [BACStatusV2.Idle] * s._cfg_num_threads
         s._next_next_resteer_ack = [False] * s._cfg_num_threads
@@ -648,6 +659,15 @@ class BACV2(Component):
             # this file already uses at three sites.
             # cl_check: allow=R26  (child CalleeIfcCL; hist_is_reachable form)
             s.bpu.void_inflight(tid)
+            # 2A.6 T7b B2b: a committed-PC reset is the one event that SUPERSEDES a
+            # retry pulse — it already restored `lookaheadPC` to the new committed
+            # front (line 627) and zeroed `windows_in_flight`, which is strictly more
+            # than the pulse would do. The retry leg below reads this mark; without it
+            # a squash landing in the same tick as a pulse would be judged against the
+            # pre-squash front and fail §3.9's oldest-window identity for a reason that
+            # has nothing to do with the transport.
+            s._void_tick[tid] = True
+
             # `finalized_record` is the BPU's spec-visible read of its own skid,
             # the same plain-method shape as `cur_bb_idx_value`.  Reading the
             # child's COMMITTED view is exactly what makes this a one-cycle
@@ -656,6 +676,46 @@ class BACV2(Component):
             # cl_check: allow=R26  (child accessor; bpred_unit_v2_cl.py:3027)
             s._next_consumed_record[tid] = s.bpu.finalized_record(tid)
             s._next_windows_in_flight[tid] = 0
+
+        def _consume_retry(tid, info):
+            """2A.6 T7b B2b — BAC's half of §3.9's RETRY, per §4.6's `Retry` row:
+
+                BAC restores `lookaheadPC` and discards its younger in-flight window
+                records.  `bacPC`, the FTQ and committed history are untouched —
+                nothing younger than the retry point had finalized.
+
+            The restore TARGET is `bacPC`, not `info.window_base`, and that is the
+            content of §4.6 rule 1 rather than a convenience: BAC's in-flight windows
+            are consecutive FTs from the committed front, so rewinding the speculative
+            front to the committed front is what "back to the retry point" means when
+            the retried window is the OLDEST one. `window_base` is therefore validated
+            and not trusted — it is the cross-check that says the retry named the
+            window BAC thinks is oldest, and if that ever stops holding, §3.9's
+            "retries target the oldest in-flight window only" is the law that broke,
+            which is what the assert below says in those words.
+
+            `windows_in_flight` goes to ZERO rather than decrementing: the BPU's kill
+            set emptied its whole ring in the same breath as it raised this signal, so
+            the count and the ring are the same fact read from two blocks, and leaving
+            a residue would strand §4.6's parity assert (`lookaheadPC != bacPC` with
+            nothing in flight raises).
+            """
+            assert (
+                info.window_base
+                <= s._next_bacPC[tid]
+                < info.window_base + s.cfg_ft_size
+            ), (
+                f"BAC §4.6 / BPU §3.9: a retry named window "
+                f"{info.window_base:#x} (in_flight_id={info.in_flight_id}) but the "
+                f"committed front is at {s._next_bacPC[tid]:#x}, which is not inside "
+                "it — the retried window is not the oldest in flight, so "
+                "`lookahead <- front` is no longer an EXACT restore. §3.9's "
+                "'retries target the oldest in-flight window only' is what makes "
+                "this leg correct; this assert is that sentence failing."
+            )
+            s._next_lookaheadPC[tid] = s._next_bacPC[tid]
+            s._next_windows_in_flight[tid] = 0
+            s._next_retry_consumes = s._next_retry_consumes + 1
 
         def _consume_finalized(tid):
             """2A.4' T2 §4.6: the finalize-consume leg, run BEFORE generation.
@@ -1323,6 +1383,11 @@ class BACV2(Component):
             for tid in range(s._cfg_num_threads):
                 s._next_status_change[tid] = False
                 s._next_activity[tid] = False
+                # 2A.6 T7b B2b: same-tick mark for "this thread took a committed-PC
+                # reset this pass" (`_void_transport` sets it). The retry leg below
+                # reads it, and like every other per-tick local it is seeded here
+                # rather than surviving from the previous tick.
+                s._void_tick[tid] = False
                 status_change = False
 
                 # Seed the outstanding-squash shadow from committed state
@@ -1476,6 +1541,46 @@ class BACV2(Component):
                     sc = _consume_finalized(tid)
                     status_change = status_change or sc
 
+                # P1.6 — the RETRY consume leg (BAC v2 §4.6's `Retry` row, 2A.6 T7b
+                # B2b).  STRICTLY AFTER P1.5 and STRICTLY BEFORE generation, and the
+                # position is not a preference:
+                #  - after the consume, because the record this thread is taking
+                #    delivery of is OLDER than the retried window (§4.6: "nothing
+                #    younger than the retry point had finalized"), and consuming it
+                #    first is what moves `bacPC` onto the retried window's own
+                #    `start_pc`.  Rewinding before that would leave `lookaheadPC`
+                #    BEHIND `bacPC`, which §4.6's own parity assert names as a lost
+                #    or double-consumed window;
+                #  - before generation, because §4.6's phase row says exactly that,
+                #    and a window formed from the un-rewound lookahead is the
+                #    discarded path re-entering the ring.
+                # NOT gated on `Running`, unlike both neighbours: a rewind only moves
+                # speculative state BACKWARDS, so there is no condition under which
+                # honouring it is unsafe, and a pulse dropped because the FTQ happened
+                # to be full would leave `lookaheadPC` ahead of a ring the BPU already
+                # emptied — the one state `_consume_finalized`'s parity assert exists
+                # to catch.
+                # cl_check: allow=R26  (child accessor; the `finalized_record` form
+                # in `_consume_finalized` two legs above — BAC owns the BPU and reads
+                # the child's committed pulse directly rather than re-exporting a
+                # port, which is what keeps §1.8's retry a one-cycle signal instead
+                # of a second wire to keep in sync.)
+                if s._cfg_l2_enable:
+                    rinfo = s.bpu.retry_pending(tid)
+                    if rinfo is not None:
+                        # A squash/reset in THIS tick already did the rewind, with a
+                        # better target (the corrected front). Count it as superseded
+                        # rather than consumed so §1.8's edge stays accountable: the
+                        # census law is `retry_total == retry_consumes +
+                        # retry_superseded`, which says every pulse BAC was given was
+                        # either acted on or explained.
+                        if s._void_tick[tid]:
+                            s._next_retry_superseded = (
+                                s._next_retry_superseded + 1
+                            )
+                        else:
+                            _consume_retry(tid, rinfo)
+
                 # P2: generateFetchTarget — only while Running (§3.3).  A
                 # squash taken at P1/P3a set Squashing, so this test is False
                 # and this cycle's prediction is cancelled by construction.
@@ -1507,6 +1612,11 @@ class BACV2(Component):
                 s._next_windows_in_flight = [0] * s._cfg_num_threads
                 s._state_ready_hold_cycles = 0
                 s._next_ready_hold_cycles = 0
+                # 2A.6 T7b B2b: R17 — the retry-consume census mirrors construct.
+                s._state_retry_consumes = 0
+                s._next_retry_consumes = 0
+                s._state_retry_superseded = 0
+                s._next_retry_superseded = 0
                 s._state_consumed_record = [None] * s._cfg_num_threads
                 s._next_consumed_record = [None] * s._cfg_num_threads
                 s._state_bacStatus = [BACStatusV2.Idle] * s._cfg_num_threads
@@ -1532,6 +1642,9 @@ class BACV2(Component):
                         s._next_windows_in_flight[tid]
                     )
                     s._state_ready_hold_cycles = s._next_ready_hold_cycles
+                    s._state_retry_consumes = s._next_retry_consumes
+                    s._state_retry_superseded = s._next_retry_superseded
+
                     s._state_consumed_record[tid] = s._next_consumed_record[
                         tid
                     ]

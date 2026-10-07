@@ -55,6 +55,13 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 
+from test_bpred_unit_v2_cl import (  # noqa: E402
+    ghr_of,
+    last2byte_key,
+    make_bpu_v2,
+    mk_rec,
+    predict,
+)
 from test_bpu_v2_btb_install import one_member_bb  # noqa: E402
 from test_bpu_v2_resolve_train import (  # noqa: E402
     STRONG_TAKEN,
@@ -75,13 +82,10 @@ from test_bpu_v6_cpred_l2 import (  # noqa: E402
     l2_index,
     settle,
 )
-from test_bpu_v8c_sat_shadow import PC, SLOT, saturate  # noqa: E402
-from test_bpred_unit_v2_cl import (  # noqa: E402
-    ghr_of,
-    last2byte_key,
-    make_bpu_v2,
-    mk_rec,
-    predict,
+from test_bpu_v8c_sat_shadow import (  # noqa: E402
+    PC,
+    SLOT,
+    saturate,
 )
 
 
@@ -106,9 +110,7 @@ def cold(request):
     in both: the filter lives in the BPU, so the two tables must reach the same
     verdict from their own bits.
     """
-    return make_bpu_v2(
-        cpred_type=request.param, ghr_width=8, num_counters=256
-    )
+    return make_bpu_v2(cpred_type=request.param, ghr_width=8, num_counters=256)
 
 
 @pytest.fixture
@@ -149,9 +151,9 @@ def test_a_filtered_leg_writes_nothing_and_claims_no_port(cold):
     assert (
         p1["cpred_l1_train_writes"] == p0["cpred_l1_train_writes"]
     ), "the leg was issued anyway, so the filter is a census and not a saving"
-    assert read(b, key, h0) == STRONG_TAKEN, (
-        "the withheld write would have changed the cell — it must be a no-op"
-    )
+    assert (
+        read(b, key, h0) == STRONG_TAKEN
+    ), "the withheld write would have changed the cell — it must be a no-op"
 
 
 def test_the_table_is_never_addressed_for_a_filtered_leg(cold):
@@ -201,9 +203,9 @@ def test_an_unsaturated_cell_in_the_predicted_direction_still_trains(cold):
     p0 = perf(b)
     resolve_only(b, resp.bb_idx, PC, 0x9000, taken=True)
     p1 = perf(b)
-    assert p1["cpred_train_filtered"] == p0["cpred_train_filtered"], (
-        "a 2 was read as saturated-in-direction: that is the MSB reading R4 refuted"
-    )
+    assert (
+        p1["cpred_train_filtered"] == p0["cpred_train_filtered"]
+    ), "a 2 was read as saturated-in-direction: that is the MSB reading R4 refuted"
     assert p1["cpred_l1_train_writes"] == p0["cpred_l1_train_writes"] + 1
     assert read(b, key, g0) == STRONG_TAKEN
 
@@ -259,35 +261,39 @@ def test_a_stale_bit_costs_one_step_and_the_next_train_pays_it_back(cold):
 
     # 1. an exempt resolve de-saturates the cell the row described.
     resolve_only(b, resp.bb_idx, PC, 0x9000, taken=False, mispredict=True)
-    assert read(b, key, h0) == 2, "precondition: the intervening train moved 3->2"
+    assert (
+        read(b, key, h0) == 2
+    ), "precondition: the intervening train moved 3->2"
     row = b.hist_get_by_index(resp.bb_idx)
-    assert (int(row["sat_bitmap"]) >> SLOT) & 1, (
+    assert (
+        int(row["sat_bitmap"]) >> SLOT
+    ) & 1, (
         "the row's bit must still say saturated for this to be the stale case"
     )
 
     # 2. a correct resolve on the SAME row is filtered against that stale bit.
     p0 = perf(b)
     resolve_only(b, resp.bb_idx, PC, 0x9000, taken=True)
-    assert perf(b)["cpred_train_filtered"] == (
-        p0["cpred_train_filtered"] + 1
-    )
-    assert read(b, key, h0) == 2, (
-        "the stale bit was corrected anyway, so this is not the case under test"
-    )
+    assert perf(b)["cpred_train_filtered"] == (p0["cpred_train_filtered"] + 1)
+    assert (
+        read(b, key, h0) == 2
+    ), "the stale bit was corrected anyway, so this is not the case under test"
 
     # 3. recovery, via a fresh predict that samples 2 and therefore does not skip.
     _rewind_history(b, h0)
     resp2 = one_member_bb(b, WBASE, 0x9000, rec_offset=SLOT)
     row2 = b.hist_get_by_index(resp2.bb_idx)
-    assert (int(row2["sat_bitmap"]) >> SLOT) & 1 == 0, (
+    assert (
+        int(row2["sat_bitmap"]) >> SLOT
+    ) & 1 == 0, (
         "a cell of 2 must not present as saturated in the taken direction (R4)"
     )
     p1 = perf(b)
     resolve_only(b, resp2.bb_idx, PC, 0x9000, taken=True)
     assert perf(b)["cpred_l1_train_writes"] == p1["cpred_l1_train_writes"] + 1
-    assert read(b, key, h0) == STRONG_TAKEN, (
-        "the withheld step was not paid back by the next train"
-    )
+    assert (
+        read(b, key, h0) == STRONG_TAKEN
+    ), "the withheld step was not paid back by the next train"
 
 
 # ---------------------------------------------------------------------------
@@ -323,7 +329,11 @@ def _warm_row(b, l1_value=None, l2_value=None):
         i = l2_index(key, g0)
         b.cpred_l2._state_counters[i] = l2_value
         b.cpred_l2._next_counters[i] = l2_value
-    predict(b, WBASE + 2 * SLOT_TERMINAL, [mk_rec(SLOT_TERMINAL, target=TGT_TERMINAL)])
+    predict(
+        b,
+        WBASE + 2 * SLOT_TERMINAL,
+        [mk_rec(SLOT_TERMINAL, target=TGT_TERMINAL)],
+    )
     settle(b)
     return b._state_cur_bb_idx[0], key, g0
 
@@ -349,17 +359,13 @@ def test_one_table_unsaturated_clears_the_shared_bit(armed):
     `test_opposite_saturation_...` below is the whole point of.
     """
     b = armed
-    row_idx, key, g0 = _warm_row(
-        b, l1_value=STRONG_TAKEN, l2_value=WEAK_TAKEN
-    )
+    row_idx, key, g0 = _warm_row(b, l1_value=STRONG_TAKEN, l2_value=WEAK_TAKEN)
     assert _bit_of(b, row_idx) == 0, (
         "the row's bit is not the conjunction of the two tables — one unsaturated "
         "cell did not clear it, so the merge silently became L1's bit alone"
     )
     p0 = perf(b)
-    resolve_only(
-        b, row_idx, PC_TERMINAL, target=TGT_TERMINAL, taken=True
-    )
+    resolve_only(b, row_idx, PC_TERMINAL, target=TGT_TERMINAL, taken=True)
     p1 = perf(b)
     assert p1["cpred_train_filtered"] == p0["cpred_train_filtered"], (
         "a saturated L1 filtered the shared event while L2 still needed its step — "
@@ -377,49 +383,153 @@ def test_one_table_unsaturated_clears_the_shared_bit(armed):
     )
 
 
-def test_opposite_saturation_in_the_two_tables_clears_the_bit(armed):
-    """THE reason the merged bit is sampled against ONE direction, not each
-    table's own.
+def test_the_mirror_pair_is_also_vetoed_before_it_can_be_filtered(armed):
+    """The other arm of the fork, and the reason one row is not enough.
 
-    L1 at 3 (saturated taken) and L2 at 0 (saturated NOT taken) is the pair that
-    makes an AND of per-table bits come out 1 — and 1 means "withhold both writes".
-    L2's write is then not a delayed step but a lost one that never comes back: the
-    cell can only move if something writes it, and the thing that keeps it from being
-    written is the bit that its own value sets.  A latch, not a lag.
+    `test_opposite_saturations_do_not_stand_...` covers L1=3 / L2=0: L1 sees a
+    terminal, L2 does not, the L2 triple's terminal is `-1`. This is the mirror —
+    **L1=0 / L2=3** — where L1's FT is a fall-through and L2 nominates a terminal at
+    a slot L1 graded not-taken. It travels a different arm of the same compare
+    (`l2_slot != terminal_slot` in the opposite direction), and it is the arm that
+    ADDS a terminal, which is the one §1.8's array rows make interesting: an L2
+    terminal that is a return or an indirect has no L2 target to offer, so it is
+    reported as a shape disagreement and never as a target one.
 
-    This is reachable and it is recorded: `member_disagreements` moves on this very
-    resolve, because the two tables genuinely disagree about the member's direction.
-    So the model would be counting the disagreement and refusing the repair in the
-    same breath.  The direction the row takes is the provisional one (L1's), which is
-    what `not mispredict` equates to the resolved direction, and testing L2's cell
-    against THAT makes the bit 0 here.
+    Why this arm is what makes the D6 claim a law rather than an accident: the
+    filter's bit is only ever consulted for a branch that resolves, and a branch
+    that resolves was on the executed path, so it sits at or before its FT's
+    terminal. For such a member, "saturated in opposite directions" and "the two
+    tables disagree about the direction" are the same statement — `sat_in_dir` is
+    `== 3` / `== 0` while the direction is `>= 2` — so in BOTH arms the pair is a
+    veto before it is a bit. No opposite-saturation pair can therefore be standing
+    in either table when the resolve reads the row.
 
-    Post-T7b the stakes rise on their own: the disagreeing L2 triple becomes a
-    standing retry source for a branch that predicts correctly forever.
+    The repair runs upward here (L1 takes L2's 3), which is worth stating because
+    the direction is not symmetric in effect: a cell installed at 3 makes the next
+    prediction of that branch TAKEN, so the converged FT has a terminal the
+    vetoed one did not.
     """
     b = armed
-    row_idx, key, g0 = _warm_row(
-        b, l1_value=STRONG_TAKEN, l2_value=STRONG_NT
+    row_idx, key, g0 = _warm_row(b, l1_value=STRONG_NT, l2_value=STRONG_TAKEN)
+    p = perf(b)
+    assert (
+        p["member_disagreements"] >= 1
+    ), "the two tables did not disagree, so this is not the mirror case at all"
+    assert p["retry_shape"] == 1, p
+    assert p["retry_target"] == 0, (
+        f"{p} — an L2 terminal L1 did not have was reported as a TARGET "
+        "disagreement; §1.8's array rows say this stage owns no target for a "
+        "member L1 never nominated"
     )
-    assert _bit_of(b, row_idx) == 0, (
-        "the L2 term was sampled against L2's own direction, so opposite "
-        "saturations AND to 1 and the write is withheld forever"
+    assert p["finalize_count"] == 0 and row_idx == -1, (
+        f"a fall-through FT whose L2 triple has a terminal wrote a row "
+        f"(row_idx={row_idx}); the compare must return above the allocation"
     )
-    # The disagreement is a fact of the PREDICT (the vetting loop runs at
-    # finalize), not of the resolve, so it is read here: without it the assertion
-    # above would pass on two tables that agree, which is not the case under test.
-    p0 = perf(b)
-    assert p0["member_disagreements"] >= 1, (
+    assert b.finalized_record(0) is None, (
+        "the skid emitted the vetoed fall-through — BAC would insert an FT the "
+        "L2 stage says has an unexecuted branch in it"
+    )
+    assert p["retry_fill_cpred"] >= 1, p
+    assert read(b, key, g0) == STRONG_TAKEN, (
+        f"L1's cell is {read(b, key, g0)} after the repair, not L2's "
+        f"{STRONG_TAKEN}: the install went the wrong way, so the pair stands and "
+        "the next resolve can filter on it"
+    )
+    # And the convergence claim, in this arm: the re-issued window now agrees.
+    predict(
+        b,
+        WBASE + 2 * SLOT_TERMINAL,
+        [mk_rec(SLOT_TERMINAL, target=TGT_TERMINAL)],
+    )
+    settle(b)
+    p2 = perf(b)
+    assert (
+        p2["retry_total"] == 1
+    ), f"the disagreement returned after the repair: {p2}"
+    assert p2["finalize_count"] == 1, p2
+
+
+def test_both_filter_rows_are_reachable_and_neither_carries_an_opposite_pair(
+    armed,
+):
+    """Non-vacuity for the whole fork, as one measurement.
+
+    The two arms above are easy to write so they pass vacuously (no disagreement
+    at all, or a veto that never reaches the row). This pins that the *reachable*
+    saturation combinations still produce the filter behavior D6 exists for, and
+    that none of them is an opposite pair: L1=3 / L2=3 filters, L1=3 / L2=2 does
+    not, and both finalize normally with a row. If this ever fails, the fork pins
+    are pinning an unreachable state and the pair claim is about a case the model
+    cannot present.
+    """
+    for l1v, l2v, expect_bit in (
+        (STRONG_TAKEN, STRONG_TAKEN, 1),
+        (STRONG_TAKEN, WEAK_TAKEN, 0),
+    ):
+        b = armed
+        row_idx, _key, _g0 = _warm_row(b, l1_value=l1v, l2_value=l2v)
+        p = perf(b)
+        assert p["retry_total"] == 0, (
+            f"L1={l1v} L2={l2v} was vetoed ({p}) — both cells predict TAKEN, so "
+            "the triples agree and this fixture is supposed to reach a row"
+        )
+        assert row_idx >= 0, f"L1={l1v} L2={l2v} wrote no row: {p}"
+        assert _bit_of(b, row_idx) == expect_bit, (
+            f"L1={l1v} L2={l2v} gave bit {_bit_of(b, row_idx)}, expected "
+            f"{expect_bit} — the merged conjunction is not what R5 ruled"
+        )
+
+
+def test_opposite_saturations_do_not_stand_because_the_retry_repairs_them(
+    armed,
+):
+    """RESTATED by 2A.6 T7b B2b — and the restatement is the finding, not a dodge.
+
+    This pin used to read the merged `sat_bitmap` bit off a ROW, because T7a's
+    compare consumed nothing and an L1-saturated-taken / L2-saturated-not-taken
+    pair reached a finalize with the disagreement intact. The pin existed to close a
+    latch: an AND of per-table directions makes bit 1 exactly when the two tables
+    disagree in OPPOSITE saturation, the write is withheld, so the cell that cannot
+    move keeps the bit true forever.
+
+    With §3.9's RETRY live, that state no longer survives long enough to be written
+    into a row. MEASURED on this fixture (`_warm_row(l1_value=3, l2_value=0)`):
+    `retry_shape 1`, `finalize_count 0`, `alloc_total 0` (so there is no row and no
+    bit to read), `member_disagreements 1`, and `retry_fill_cpred 1` — after which
+    L1's cell reads 0, equal to L2's. The pair is REPAIRED, and the D6 filter never
+    sees it. The latch this pin was written to detect is closed by the repair, which
+    is a stronger outcome than clearing the bit: a withheld write used to be the only
+    way the two could ever converge.
+
+    What survives for D6 itself: the merged bit is still the conjunction of two terms
+    tested against ONE direction, pinned above (both tables taken, only saturation
+    differing → bit 0, both writes land) and below (both saturated → bit 1, the event
+    filtered). A standing disagreement about a member's direction is still possible
+    for a member that is NOT the first taken in either table, because then the shape
+    does not change; that case is §3.9's compare's own, and `test_bpu_v6_cpred_l2.py`
+    keeps it under `member_disagreements`.
+    """
+    b = armed
+    row_idx, key, g0 = _warm_row(b, l1_value=STRONG_TAKEN, l2_value=STRONG_NT)
+    p = perf(b)
+    assert p["member_disagreements"] >= 1, (
         "the two tables did not actually disagree about this member, so the pin "
-        "is measuring a case that cannot arise"
+        "is measuring a case that cannot arise — and the retry below would then be "
+        "fired by something else entirely"
     )
-    resolve_only(
-        b, row_idx, PC_TERMINAL, target=TGT_TERMINAL, taken=True
+    assert p["retry_shape"] == 1, p
+    assert p["finalize_count"] == 0 and row_idx == -1, (
+        f"a row was written for a vetoed window: row_idx={row_idx}, "
+        f"{p} — §3.9 puts the compare above the allocation, so this is the "
+        "sat-bit question being asked of a row that should not exist"
     )
-    p1 = perf(b)
-    assert p1["cpred_train_filtered"] == p0["cpred_train_filtered"]
-    assert b.cpred_l2._state_counters[l2_index(key, g0)] == STRONG_NT + 1, (
-        "L2 stayed at 0: the latch this pin exists to close"
+    assert p["retry_fill_cpred"] >= 1, (
+        "the disagreeing pair survived the finalize stage with NOTHING installed: "
+        "this is the latch coming back through the other door"
+    )
+    assert read(b, key, g0) == b.cpred_l2._state_counters[l2_index(key, g0)], (
+        "L1's cell was not repaired toward L2's, so the next predict disagrees "
+        "again and the retry is a loop rather than a repair"
     )
 
 
@@ -430,17 +540,15 @@ def test_both_tables_saturated_is_the_one_filtered_case(armed):
     row_idx, key, g0 = _warm_row(
         b, l1_value=STRONG_TAKEN, l2_value=STRONG_TAKEN
     )
-    assert _bit_of(b, row_idx) == 1, (
-        "precondition: both tables saturated in the direction the row takes"
-    )
+    assert (
+        _bit_of(b, row_idx) == 1
+    ), "precondition: both tables saturated in the direction the row takes"
     p0 = perf(b)
-    resolve_only(
-        b, row_idx, PC_TERMINAL, target=TGT_TERMINAL, taken=True
-    )
+    resolve_only(b, row_idx, PC_TERMINAL, target=TGT_TERMINAL, taken=True)
     p1 = perf(b)
-    assert p1["cpred_train_filtered"] == p0["cpred_train_filtered"] + 1, (
-        "a filter census is counted per leg, so one warm event reads as two saves"
-    )
+    assert (
+        p1["cpred_train_filtered"] == p0["cpred_train_filtered"] + 1
+    ), "a filter census is counted per leg, so one warm event reads as two saves"
     assert p1["cpred_l1_train_writes"] == p0["cpred_l1_train_writes"]
     assert p1["cpred_l2_train_writes"] == p0["cpred_l2_train_writes"]
     assert p1["cpred_train_pair_skew"] == p0["cpred_train_pair_skew"], (
@@ -490,9 +598,7 @@ def test_every_training_event_ends_in_exactly_one_of_three_censuses(cold):
         pc = WBASE + 4 * i
         resp = one_member_bb(b, pc, 0x9000, rec_offset=0)
         resolve_only(b, resp.bb_idx, pc, 0x9000, taken=True)
-        resolve_only(
-            b, resp.bb_idx, pc, 0x9000, taken=False, mispredict=True
-        )
+        resolve_only(b, resp.bb_idx, pc, 0x9000, taken=False, mispredict=True)
     p = perf(b)
     # ADR-0050 D5: the drop leg is now TWO legs, so an event has four outcomes.
     # The law is what makes the split checkable: writes + law_skipped + skid_full

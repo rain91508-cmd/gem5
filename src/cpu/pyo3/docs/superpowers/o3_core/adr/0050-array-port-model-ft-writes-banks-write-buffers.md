@@ -15,7 +15,7 @@ Landed so far: **D1** (BTB indexed banking, one child component per bank) with #
 **R5**, which replaced D4's per-table bit pair with one row bit before any write was ever
 suppressed, **D2** (cPred banking at both levels) with R9 + R10 on 2026-10-04, and **D3**
 (the per-bank bypass write buffer) with R1 on 2026-10-05, and **D5** (the refusal
-vocabulary) on 2026-10-07 — **§3 is now closed**, and with it the last open decision in this
+vocabulary) on 2026-10-07 — ****FOLLOW-UP 2026-10-07 (2A.6 T7b B2b), which D5's vocabulary had to absorb.** The retry §3.9 lands a THIRD writer on the counter arrays: an `L1 ← L2` **fill** per member, ruled a *write and not a read-modify-write*. That is not a training occurrence and must not enter `writes + law_skipped + skid_full == resolve_train − filtered` — a fill has no resolve behind it. It gets its own columns (`cpred_fills`, per-bank `bank_installs`) and its own §3.9-priority collision (`fill_train_collisions`: a bank asked for a fill and a train write in one cycle keeps the fill). The reason it cannot be deferred through D3's buffer is D5's own: a fill that may sit in a queue is a fill that may not land, and "never droppable" is the whole content of the fill line. §3 is now closed**, and with it the last open decision in this
 ADR's original list. D5's landing is recorded in §5's D5 row below, and it turned out to
 disagree with D5's own text in two places, both found by measurement.
 
@@ -1014,6 +1014,41 @@ which is the point of a filter whose every omission is provably a no-op.
    sentence "sampled against the direction the row takes" survives that; the identifier
    `l1_taken` does not. When a retry re-forms a window, the row that resolves is the retried
    row and its bits are re-sampled, so no additional forwarding is needed.
+
+> **Scope of the latch argument, amended 2026-10-08 by 2A.6 T7b B2b.** R5's
+> counterfactual — sample each table against its OWN direction and a member can freeze
+> both tables' writes forever — needs one qualification now that the retry exists, and it
+> needs the qualification rather than the stronger-sounding claim.
+>
+> **A skip can never fire on a pair that exists at the moment the bit is taken.** For a
+> conditional cell, "saturated in direction D" and "predicts D" are the same fact
+> (`taken ⇔ counter ≥ 2`, saturation is `== 3` / `== 0`), so `L1=3 / L2=0` *is* a
+> direction disagreement on that member; and for a member the FT can train, a direction
+> disagreement moves the terminal, which is §3.9's veto. The veto repairs the pair at the
+> same finalize that saw it (the cPred `L1 ← L2` install), so no filterable row ever
+> carries a bit formed from a standing pair. The case the old pin built is therefore
+> destroyed upstream of D6, not by D6.
+>
+> **A pair formed AFTER the snapshot can fire once — and only by repeat or alias.**
+> The bit is taken at finalize and applied at retirement, and a counter moves only at a
+> resolve of **its own key** (`train_req` carries that key and nothing else), so another
+> branch's training cannot reach this cell by accident. The two ways the pair can still
+> form in that gap are: the same branch resolving again from a different row (a repeat,
+> which is what a loop does), or a different PC hashing onto the same cell (an alias —
+> the case R10's bank field and S21's fold exist to bound). Either way the residue is
+> **bounded, not eliminated**: the next finalize grades the tables in opposite
+> directions, vetoes, and repairs. So the honest form of the law is *"a per-table
+> direction reading can latch a member; the merged reading cannot; and a stale snapshot
+> cannot outlive one more finalize."* Both fork arms, and the row-level check that the
+> reachable saturation pairs are not opposite ones, are pinned in
+> `test_bpu_v8d_train_filter.py`; the interleave that forms a pair through the gap is
+> **not** pinned, and this paragraph is argument for its bound.
+>
+> **What did NOT change is why R5 exists.** The merged bit is still a statement about the
+> *event* rather than about two cells, and a model that samples per-table directions still
+> has to be caught: it is now caught by pinning the veto-and-repair outcome (§3.9's retry
+> pins in `test_bpu_v9_retry_leg.py`, `test_bpu_v7_triple_compare.py`), which is where
+> `test_bpu_v8d_train_filter.py`'s opposite-saturation case moved to.
 
 ### R7 — The flush port stays a broadcast; it is NOT componentized. **Ruled 2026-10-04 (#54).**
 

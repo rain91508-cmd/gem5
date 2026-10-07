@@ -372,7 +372,67 @@ def make_bac_v2(
     if ftq_script:
         dut.ftq.script(**ftq_script)
     dut.sim_reset()
+    _arm_scripted_window(dut)
     return dut
+
+
+#: Idle ticks the BTB install path needs before a record is in `committed_window`:
+#: the install lands in the bank's buffer, the bank's pass applies it, and the
+#: following edge publishes it. Measured, not assumed — with fewer the FIRST window
+#: of a pin still sees an empty L2 and §3.9 vetoes it.
+_WINDOW_ARM_TICKS = 3
+
+
+def _arm_scripted_window(dut):
+    """Install the scripted window records into BOTH of the child BPU's BTB arrays.
+
+    WHY A HARNESS FIXTURE HAS TO DO THIS NOW (2A.6 T7b B2b).  §1.1 says the
+    `predict_ft` request carries L1's own window read, so a test that scripted a
+    window while leaving both arrays empty was claiming a payload no array returned.
+    That was invisible while §3.9's compare consumed nothing; it is not invisible
+    now, because the L2 stage answers "no terminal", the triples disagree, and the
+    window is vetoed instead of finalized — which is how three pins about BAC's
+    CONSUME leg started failing on the BPU's VETTING.
+
+    This is the array's OWN install port (`BTBv2CL.banks[…].update_req`, the same
+    call `test_bpu_v7_triple_compare.install` uses), driven twice — once per array —
+    because §3.9's `L1 ⊆ L2` is maintained by allocate-always-in-L2 and a fixture
+    that honors it is a fixture that can finalize. It is NOT the deleted
+    `_install_into_btb` determinism crutch: nothing here forces an outcome the model
+    would otherwise reach by a different route; it removes a state the composed model
+    cannot be in.
+
+    Skipped when the transport is dark: no finalize stage, so no compare, so the
+    one-cycle fixtures are untouched.
+    """
+    from o3.interfaces.bpu_btb_ifc_v2 import BTBUpdateReqV2
+
+    recs = list(getattr(dut.bpu, "window_records", []) or [])
+    if not recs or not getattr(dut.bpu, "_cfg_l2_enable", False):
+        return
+    wbase = getattr(dut, "_cfg_initial_pc", 0) & ~0x1F
+    for rec in recs:
+        pc = wbase + 2 * int(rec.offset)
+        req = BTBUpdateReqV2(
+            valid=True,
+            pc=pc,
+            target=int(rec.target),
+            tid=0,
+            br_type=int(rec.br_type),
+            is_call=bool(rec.is_call),
+            is_return=bool(rec.is_return),
+            is_indirect=bool(rec.is_indirect),
+            is_uncond=bool(rec.is_uncond),
+            inst_size=rec.inst_size,
+        )
+        for array in (dut.bpu.btb, getattr(dut.bpu, "l2", None)):
+            if array is None:
+                continue
+            bank = array.banks[array.bank_of(pc)]
+            if bank.update_req.rdy():
+                bank.update_req(req)
+    for _ in range(_WINDOW_ARM_TICKS):
+        dut.sim_tick()
 
 
 def make_tick_req(**kwargs):
@@ -1384,7 +1444,10 @@ class TestType0AnchorSourcing:
             )
         )
         cycle(dut, make_tick_req())
-        assert bpu.squash_calls[-1].bpu_squash_bb_idx == 2    # bc_drain_stall field deleted (dead-interface sweep).
+        assert (
+            bpu.squash_calls[-1].bpu_squash_bb_idx == 2
+        )  # bc_drain_stall field deleted (dead-interface sweep).
+
 
 class TestBACV2RetryNeverDrop:
     """§1.4 R9: `rdy() == False` means RETRY, never drop (plan §7 test 6.9)."""

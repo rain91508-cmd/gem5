@@ -426,7 +426,7 @@ finalize answers the window it commits. Message shapes:
 | `predict_req` | BAC → BPU | `{window_base, tid}` (= §1.1's request payload) | **Accepted, not answered.** Valid only while `ready` is asserted |
 | **provisional response** | BPU → BAC | `{in_flight_id, window_base, terminal_idx, end_pc, pred_target}` | Advances the lookahead FT PC **only**. Carries **no `bb_idx`, no slot fields** — those require allocation |
 | **finalized record** | BPU → BAC | the `FTQInsertReq` shape: `{bb_idx, start_pc, end_pc, pred_target, is_branch, branch_taken, window_base, slots_valid, slot_size}` | The **only** message that touches `bacPC`, `bacStatus`, the FTQ or committed history |
-| **retry** | BPU → BAC | `{in_flight_id, window_base}` | BAC restores its lookahead FT PC and discards younger in-flight window records |
+| **retry** | BPU → BAC | `{in_flight_id, window_base}` | BAC restores its lookahead FT PC and discards younger in-flight window records. **Delivered as a one-cycle level the consumer reads before generation** (§4.6's phase order), not as a pushed message: BAC constructs this block, so a push would need a caller port on the child wired to a callee on the parent — a new wiring direction for this pair — while `finalized_record` and the rest of the output side are already reads BAC drives from its own tick. The payload is complete, so nothing about the row is lost; per #43's precedent on `ready`, a table row that names an edge is not a mandate for a second surface that can drift. **A committed-PC reset in the same tick supersedes it** — the squash's own restore reaches strictly further (it moves the committed front too) — and the two together are the census law `retry_total == retry_consumed + retry_superseded`, which is what makes a pulse that reached nobody a number rather than a silent gap |
 | `ready` | BPU → BAC | 1 | **`predict_ft`'s guard** — there is no separate signal. Deasserted at the in-flight bound, and transitively when finalize stalls (§3.9); while it is low BAC issues neither the window read nor the predict (a held cycle that still reads the BTB has already taken its MRU promotion) |
 | `btb_window_req` (L1) / L2 probe | BPU internal | same window key, **same cycle** | An L1 hit does **not** cancel the L2 probe: discarding the L2 response would break `L1 ⊆ L2` |
 | `btb_update_req` | resolve / finalize | unchanged shape | **Two triggers, one priority** (§3.9); a lost write is dropped, and only an *update* may be dropped |
@@ -1123,6 +1123,9 @@ finalize(w):                       # w = oldest in-flight window
   if (terminal_idx, end_pc, pred_target)_L2 != (…)_provisional:
         RETRY:  lookahead views ← front; kill w and every younger window
                 (and BAC's younger in-flight window records, §1.8)
+                REPAIR both arrays for this window:
+                    L1 ← L2 window fill            # the §3.9 fill line
+                    L1 ← L2 per-member counter install, at w's carried image
                 re-form w from the L2 results already computed  # no 2nd lookup
         return                     # w re-enters stage 1 at the L2 shape
   allocate  BB row + per-predictor checkpoints FROM w.tag_image
@@ -1138,6 +1141,38 @@ finalize(w):                       # w = oldest in-flight window
   if L2_hit and L1_miss: L1 ← L2 fill        # capacity-driven, INDEPENDENT of the
                                              # retry decision above
 ```
+
+- **A retry that repairs nothing is a re-do, not a retry.** The re-entry is BAC's
+  (`§1.8`'s `retry` row), so the re-formed window comes from a fresh stage-1 read, and
+  the only thing that can make that read answer differently is a repair of the array
+  that was wrong. Both are therefore named: the BTB window fill, and a **cPred `L1 ← L2`
+  install of the members the L2 stage just read**. Measured on `median` at shipped
+  L1/L2 capacity with the counter arrays unbanked, all 495 disagreements are of the
+  second kind — the two arrays hold the identical record set and the two *tables*
+  disagree about a direction (`member_disagreements = 693`, zero whole-window BTB
+  misses) — so the counter install, not the window fill, is what closes the loop there.
+  A disagreement about a record L1 lacks is the first kind, and the window fill closes
+  it. Nothing in this list is a third lookup: the installed values are the L2 stage's
+  own, carried from the read it performed to form its triple.
+- **A counter install is a WRITE, not a read-modify-write.** That is the whole
+  difference between it and a training occurrence (§3.8, R9): it charges the bank's
+  write port and no read port, so it cannot be starved by a prediction and needs no
+  place in a deferral buffer. §3.9's `fill → update` priority is what orders it against
+  a training write claimed on the same bank in the same cycle, and the install is the
+  one that keeps the port.
+- **The install is keyed by the window's own history image, never the live register.**
+  §0's H0-reader rule moved from a train to a fill; it is also why the repair converges
+  rather than merely differing.
+- **`lookahead ← front` is exact, not approximate, and the reason is the same
+  "oldest window" law below**: every elder finalized only because its provisional
+  triple *matched* L2's, so its pushed bits equal its final bits, so the front view
+  already equals the image the retried window captured. Killing that window and every
+  younger one is what makes the restore erase exactly the speculative pushes.
+- **The kill set is one law with two causes.** A squash or resteer voids the in-flight
+  set because the path died; a retry voids it because the shape was vetoed. Both pay
+  the transport's `voided` census, and only a squash also discards an already-emitted
+  finalized record — a retry's elders are all on the committed path (§1.8, and BAC §4.6's
+  "nothing younger than the retry point had finalized"), so the skid entry survives it.
 
 - **The triple subsumes every trigger.** I-B (a predicted-taken conditional *must*
   be the terminal) turns a direction disagreement into a shape change, so no
@@ -1429,6 +1464,7 @@ BPU's pre-call assert makes it unreachable from this block.
 
 ## 7. Design Parameters
 
+| **filter's latch immunity, and its exact scope** (2A.6 T7b B2b, 2026-10-08) | Sampling each table against its **own** direction would let one member freeze both tables' writes forever (a saturated cell cannot move, so the bit that withheld the write stays set) — that is why the bit is a conjunction against **one** direction. For a conditional cell the two ideas collapse into one: "saturated in D" and "predicts D" are the same fact (`taken ⇔ value ≥ 2`, saturation `== 3` / `== 0`), so `L1=3 / L2=0` **is** a direction disagreement, and on a member this FT can train a direction disagreement moves the terminal — which is §3.9's veto, and the veto repairs the pair at the same finalize. **A skip can therefore never fire on a pair that exists when the bit is taken.** The claim stops there and must be read no further. The bit is taken at finalize and applied at retirement, and a counter moves only at a resolve **of its own key**, so a pair can appear in that gap by exactly two routes: the same branch resolving again from another row (a repeat), or a different PC whose `(key ^ fold ^ ghr)` lands on the same cell (an alias — the thing R10's bank field and S21's fold bound). Then the withheld writes land on a state that would not have set the bit. That residue is **bounded, not eliminated**: the next finalize grades the two tables in opposite directions, vetoes, and repairs. The two arms of the fork are pinned in `test_bpu_v8d_train_filter.py`, together with the row-level check that the reachable saturation combinations are not opposite pairs. So: a per-table reading can latch a member; the merged reading cannot; and a stale snapshot cannot outlive one more finalize. |
 | Parameter | Default | Description |
 |---|---|---|
 | `FT_SIZE` | 32 | Window; asserted equal BAC/BTB (single source) |
@@ -1458,6 +1494,7 @@ BPU's pre-call assert makes it unreachable from this block.
 | `cPred_L2_type` | `gshare` | **{gshare, TAGE}**. No single-cycle TAGE configuration exists (GK-2); TAGE arrives with phase 2B |
 | array ports | **per bank, per array, by port class**: counter arrays are `2R1W` (L1) or `1RW` (L2), the BTB is `1R1W`; **read-first** in every class | Write priority and drop rules in §3.9; a lost L1 *update* is recoverable, a lost *fill* is not. The bank that serves a request is selected by the requester from §3.6's set index (§1.6.1), never by a shared guard. **On a counter array a write IS a read-modify-write**, so a training occurrence occupies the bank's READ port as well as its write port: the read a bank must serve in a cycle is `predict reads + trains`, not `predict reads`. Read-first then has real content — it arbitrates a predict read against a *maintenance* read, and what waits is the UPDATE, never the prediction, so banking's cost lands on counter latency and its benefit on predict throughput. This is also why D6's suppression (§6.5) is a port saving and not merely a write saving: the withheld access is the RMW's read |
 | refusal vocabulary | **one name per resource** (ADR-0050 D5) | A write can be refused by exactly three resources, and they do not mean the same thing. **A port** arbitrates same-cycle requesters under §3.9's priority: `btb_l1_fill_port_lost` is an L1 update that lost to a fill, and `cpred_lN_train_law_skipped` is a training write refused because §3.8's one-write-per-cycle claim was already held this pass. **A queue** has no room for the arrival: `btb_dual_install_queue_full` is the atomic dual install refused because one array's bank port was not ready (counted ONCE for the pair — both legs lose together), and `cpred_lN_train_skid_full` is a training arrival the table's skid would not take. **A buffer** refuses outright: `train_buf_overflow` is an assert, never a drop (§7.1's `cpred_train_buf_depth` row). Recovery differs by array, and that difference is D5's entire content — a BTB write lost at either leg is recovered by the refill path or by §1.6.1's retry, while a counter occurrence lost at any leg is permanent, which is why the cPred legs are asserted and the BTB legs are counted. The laws the census checks are therefore per resource, not one drop column: `writes + law_skipped + skid_full == resolve_train − filtered` per table, and `refused_L1 == fill_port_lost + dual_install_queue_full` with `refused_L2 == dual_install_queue_full`. A **filtered** event (§6.5/D6) belongs to none of these: it was never issued, and sharing a name with a refusal would report a saving as a loss |
+| counter fill (`L1 ← L2`, cPred) | a **write, not a read-modify-write** (2A.6 T7b B2b, ruled 2026-10-07) | §3.9's retry repairs the counter table as well as the BTB, and the repair occupies the bank's WRITE port and NO read port — which is the whole difference from a training occurrence (§3.8/R9) and the reason a fill needs no place in the deferral buffer below: a value that may sit in a queue is a §3.9 fill that may not land, and a fill is the one write the spec says may never be lost. It is therefore a THIRD writer on this array with its own name (`cpred_fills` / per-bank `bank_installs`) and its own collision (`fill_train_collisions`, a bank asked for a fill and a train write in one cycle — §3.9's `fill → update` priority, counted at the loser the way `btb_l1_fill_port_lost` is on the BTB). It is deliberately NOT in D5's training identity: `writes + law_skipped + skid_full == resolve_train − filtered` is a statement about resolve-driven occurrences, and a fill has no resolve behind it, so folding it in would make that law depend on an event it says nothing about |
 | `btb_num_banks` (L1) / `btb_l2_num_banks` (L2) | 1 / 1 | `2^n ≤ num_sets`, both levels' counts independent (ADR-0050 R2). A bank owns WHOLE sets — the target pool, the LRU row and the slot claims are set-local, so a bank that split a set would re-couple what banking separates. Throughput claim: one merged window write per bank per cycle, and one buffered MRU promotion per bank per cycle. **The committed stream does not depend on this knob** (verified byte-identical at 1 and 4 banks), while the cycle count does — more banks retire the same instructions in fewer cycles, so this is a performance parameter, not a semantic one |
 | `btb_install_buf_depth` / `btb_fill_buf_depth` | 8 records / 1 window | **Per bank**, and two knobs because the entries have different widths (ADR-0050 R3): an install's entry holds one record and is droppable (§3.9), a fill's holds a whole window and is never droppable, so a fill must never wait on install traffic and the two may not share one buffer |
 | `cpred_train_buf_depth` | **2 (L1) / 4 (L2)**, per bank, both levels | Training writes, one counter cell per entry (ADR-0050 R3). **The deferral law is the PORT CLASS, not the bank count**: a `1RW` bank cannot read and write in one cycle and a train is a read-modify-write (R9), so a train whose bank is predicting is retained here and served later, costing that bank two consecutive port-cycles — the read cycle composes the value, the next served cycle writes it. A `2R1W` bank has a write port of its own and two read ports, so it cannot be starved by a prediction and its buffer is provably empty at any depth (`train_buf_peak == 0` is reported, not assumed) — the depth exists at that level so the claim is measurable. **Buffered updates COMPOSE, they do not overwrite**: N occurrences on one cell apply to the base in arrival order, and the merged value is what §1.6.2's reads return (§1.6.2's merge clause; ADR-0050 R1). A full buffer REFUSES, it never drops — D5 makes a lost counter update unrecoverable, so the model declines the access pattern instead of silently losing training. The refusal names the rate law: a bank needs two idle cycles per arrival, which `num_banks = 2 × window_slots` supplies as idle BANKS and only an advancing window base supplies as idle cycles for a PARTICULAR bank, so a stationary window starves at any bank count |

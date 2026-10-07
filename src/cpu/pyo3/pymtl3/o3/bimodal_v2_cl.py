@@ -34,6 +34,7 @@ from .interfaces.bpu_cpred_ifc_v2 import (
     CPredBatchLookupReq,
     CPredBatchLookupResp,
     CPredChkptAllocReq,
+    CPredFillReqV2,
     CPredSetGhrReq,
     CPredSquashToReqV2,
     CPredTrainReqV2,
@@ -113,9 +114,10 @@ class BimodalV2CL(Component):
         # Depth is per BANK (R3's `cpred_train_buf_depth`), power of two >= 1 — and
         # 1 stays legal because that is the depth the install-visibility gate needs
         # when there is no bypass, so a sweep must be able to sit on it.
-        if cfg_train_buf_depth < 1 or (
-            cfg_train_buf_depth & (cfg_train_buf_depth - 1)
-        ) != 0:
+        if (
+            cfg_train_buf_depth < 1
+            or (cfg_train_buf_depth & (cfg_train_buf_depth - 1)) != 0
+        ):
             raise ValueError(
                 f"cfg_train_buf_depth must be a power of 2 >= 1, got "
                 f"{cfg_train_buf_depth} (ADR-0050 R3: the knob names a bank's "
@@ -209,6 +211,13 @@ class BimodalV2CL(Component):
         s._pending_squash_to_count = 0
         s._pending_set_ghr = [None] * cfg_max_pending_updates
         s._pending_set_ghr_count = 0
+        # 2A.6 T7b B2b: the two RETRY legs, same names and same shapes as
+        # `GshareV2CL` — §1.6.2's frozen surface says the BPU composes either engine
+        # without a per-engine port set. `retry_restore` is a LEVEL it must still
+        # drain (a mark nobody clears is a mark that asserts on the second retry).
+        s._pending_retry_restore = False
+        s._pending_fill_req = [None] * cfg_max_pending_updates
+        s._pending_fill_count = 0
 
         # --- Next-state shadows (written by @update_once, committed by
         #     @update_ff) ---
@@ -265,6 +274,15 @@ class BimodalV2CL(Component):
         s._next_bank_writes = [0] * s._cfg_num_banks
         s._state_bank_writes_landed = [0] * s._cfg_num_banks
         s._next_bank_writes_landed = [0] * s._cfg_num_banks
+        # 2A.6 T7b B2b: the §3.9 fill leg, same three facts as `GshareV2CL`.
+        s._pending_bank_installs = [0] * s._cfg_num_banks
+        s._state_bank_installs = [0] * s._cfg_num_banks
+        s._next_bank_installs = [0] * s._cfg_num_banks
+        s._state_fill_train_collisions = 0
+        s._next_fill_train_collisions = 0
+        s._state_cpred_fills = 0
+        s._next_cpred_fills = 0
+
         s._state_port_read_accesses = 0
         s._state_port_read_collisions = 0
         s._state_port_write_collisions = 0
@@ -308,6 +326,27 @@ class BimodalV2CL(Component):
             a per-engine port set, which is the whole point of a frozen surface.
             """
             pass
+
+        def _retry_restore_req_method():
+            """NO-OP on the history, but it DRAINS (see `up_process`).
+
+            2A.6 T7b B2b: §3.9's `lookahead views <- front` has nothing to restore in
+            an engine whose index has no history term, so the write is empty — the
+            port still exists (§1.6.2's frozen surface) and its pending mark still has
+            to be consumed, which is the half a bare `pass` would get wrong.
+            """
+            pass
+
+        def _fill_req_method(req):
+            """Buffer one §3.9 cell install (`up_process` step 4b applies it)."""
+            slot = s._pending_fill_count
+            assert slot < s._cfg_max_pending_updates, (
+                f"BimodalV2CL: pending fill buffer full "
+                f"(max={s._cfg_max_pending_updates}) — a §3.9 fill is never "
+                "droppable, so this is a sizing bug, not backpressure"
+            )
+            s._pending_fill_req[slot] = req
+            s._pending_fill_count = slot + 1
 
         def _train_rdy():
             """R20: the guard names the pending array it protects."""
@@ -429,14 +468,14 @@ class BimodalV2CL(Component):
             for i in range(s._cfg_bl_max):
                 if i < req.count:
                     idx = s._counter_index(req.keys[i])
-                    s._pending_batch_reads[
-                        s._bank_of_index(idx)
-                    ] = s._pending_batch_reads[s._bank_of_index(idx)] + 1
+                    s._pending_batch_reads[s._bank_of_index(idx)] = (
+                        s._pending_batch_reads[s._bank_of_index(idx)] + 1
+                    )
                     counter = s._buf_lookup(idx)
                     if s._buf_hit(idx, counter):
-                        s._pending_batch_hits[
-                            s._bank_of_index(idx)
-                        ] = s._pending_batch_hits[s._bank_of_index(idx)] + 1
+                        s._pending_batch_hits[s._bank_of_index(idx)] = (
+                            s._pending_batch_hits[s._bank_of_index(idx)] + 1
+                        )
                     taken = counter >= 2
                     if taken:
                         mask |= 1 << i
@@ -472,6 +511,17 @@ class BimodalV2CL(Component):
             rdy=_squash_to_rdy,
             Type=CPredSquashToReqV2,
         )
+        # 2A.6 T7b B2b: the two RETRY legs, same names as `GshareV2CL`.
+        s.retry_restore_req = CalleeIfcCL(
+            method=_retry_restore_req_method,
+            rdy=lambda: True,
+            Type=None,
+        )
+        s.fill_req = CalleeIfcCL(
+            method=_fill_req_method,
+            rdy=lambda: s._pending_fill_count < len(s._pending_fill_req),
+            Type=CPredFillReqV2,
+        )
         # ANB entry-alloc path (§3.1 entry): allocate a checkpoint whose
         # stored H0 image is the LIVE GHR read at this cycle (§0 I1).  The
         # stored `ghr` IS the value passed (§1.6.2 `{ghr} -> idx`); bimodal
@@ -491,6 +541,7 @@ class BimodalV2CL(Component):
             rdy=lambda: True,
             Type=None,
         )
+
         # `ghr` is accepted and IGNORED: bimodal's index is the PC key alone.
         # The argument is kept so the query keeps gshare's signature (§1.6.2
         # "same names and signatures") and a debug caller is portable.
@@ -550,7 +601,9 @@ class BimodalV2CL(Component):
             method=_window_at_method, rdy=lambda: True, Type=None
         )
         s.checkpoint_empty_req = CalleeIfcCL(
-            method=lambda tid: s.chkpt_is_empty(tid), rdy=lambda: True, Type=None
+            method=lambda tid: s.chkpt_is_empty(tid),
+            rdy=lambda: True,
+            Type=None,
         )
         s.checkpoint_head_req = CalleeIfcCL(
             method=lambda tid: s.chkpt_head(tid), rdy=lambda: True, Type=None
@@ -606,9 +659,18 @@ class BimodalV2CL(Component):
             s._next_train_buf_peak = s._state_train_buf_peak
             s._next_bypass_hits = s._state_bypass_hits
             for b in range(s._cfg_num_banks):
-                s._next_bank_writes_landed[b] = (
-                    s._state_bank_writes_landed[b]
-                )
+                s._next_bank_writes_landed[b] = s._state_bank_writes_landed[b]
+                s._next_bank_installs[b] = s._state_bank_installs[b]
+            s._next_fill_train_collisions = s._state_fill_train_collisions
+            s._next_cpred_fills = s._state_cpred_fills
+
+            # 2A.6 T7b B2b: the retry's history leg. Bimodal has no history-driven
+            # index, so the restore installs nothing — but it MUST drain the mark,
+            # or the level stays set and the second retry of the run hits the
+            # callee's own assert. A no-op that does not consume its input is a
+            # deadlock dressed as a port.
+            if s._pending_retry_restore:
+                s._pending_retry_restore = False
 
             # set_ghr (corrective §3.4-3).  The port carries no tid (§1.6.2),
             # so the write is implicit-tid — see `_cfg_tid_implicit`.
@@ -624,6 +686,15 @@ class BimodalV2CL(Component):
             # cycle. On a 2R1W bank nothing can be starved and it applies as before.
             s._train_arbitrate()
             s._pending_train_count = 0
+
+            # 2A.6 T7b B2b: §3.9's fill, AFTER the arbitration so a bank asked for
+            # both keeps the fill and loses the update (`fill -> update`). Bimodal
+            # ignores `req.ghr` for the same reason it ignores the history everywhere
+            # else: the index has no history term to install at.
+            for i in range(s._cfg_max_pending_updates):
+                if i < s._pending_fill_count:
+                    s._do_fill(s._pending_fill_req[i])
+            s._pending_fill_count = 0
 
             # squash_to: dispatched into the StorageManager (already buffered
             # in Layer 1); nothing to do on the counter table or the register.
@@ -670,7 +741,11 @@ class BimodalV2CL(Component):
                         served = s._cfg_read_ports
                     else:
                         served = ops
-                    over = ops - s._cfg_read_ports if ops > s._cfg_read_ports else 0
+                    over = (
+                        ops - s._cfg_read_ports
+                        if ops > s._cfg_read_ports
+                        else 0
+                    )
                 if wr > 1:
                     s._next_port_write_collisions = (
                         s._next_port_write_collisions + wr - 1
@@ -683,9 +758,7 @@ class BimodalV2CL(Component):
                         s._next_port_read_collisions + over
                     )
                 if pdrd > 0 and wr > 0:
-                    s._next_port_rw_conflicts = (
-                        s._next_port_rw_conflicts + 1
-                    )
+                    s._next_port_rw_conflicts = s._next_port_rw_conflicts + 1
                 s._next_bank_reads[b] = s._next_bank_reads[b] + rd
                 s._next_bank_writes[b] = s._next_bank_writes[b] + wr
                 s._next_port_rmw_reads = s._next_port_rmw_reads + rmw
@@ -699,9 +772,8 @@ class BimodalV2CL(Component):
                     and s._cfg_write_shares_port
                     and ops > s._cfg_read_ports
                 ):
-                    s._next_port_train_defers = (
-                        s._next_port_train_defers
-                        + (ops - s._cfg_read_ports)
+                    s._next_port_train_defers = s._next_port_train_defers + (
+                        ops - s._cfg_read_ports
                     )
                 s._next_bank_writes_landed[b] = (
                     s._next_bank_writes_landed[b]
@@ -722,6 +794,17 @@ class BimodalV2CL(Component):
                 s._pending_rmw_reads[b] = 0
                 s._pending_window_reads[b] = 0
                 s._pending_bank_writes[b] = 0
+                # 2A.6 T7b B2b: the fill leg of the census (see `GshareV2CL` for the
+                # law; the two engines report the same facts or §7.1's port rule is
+                # two rules).
+                inst = s._pending_bank_installs[b]
+                if inst > 0 and wr > 0:
+                    s._next_fill_train_collisions = (
+                        s._next_fill_train_collisions + 1
+                    )
+                s._next_bank_installs[b] = s._next_bank_installs[b] + inst
+                s._next_cpred_fills = s._next_cpred_fills + inst
+                s._pending_bank_installs[b] = 0
 
         s.up_process = up_process
 
@@ -733,6 +816,8 @@ class BimodalV2CL(Component):
             M(s.train_req) < U(up_process),
             M(s.set_ghr_req) < U(up_process),
             M(s.squash_to_req) < U(up_process),
+            M(s.retry_restore_req) < U(up_process),
+            M(s.fill_req) < U(up_process),
         )
 
         # ------------------------------------------------------------------
@@ -757,6 +842,9 @@ class BimodalV2CL(Component):
                 s._pending_squash_to_count = 0
                 s._pending_set_ghr = [None] * cfg_max_pending_updates
                 s._pending_set_ghr_count = 0
+                s._pending_retry_restore = False
+                s._pending_fill_req = [None] * cfg_max_pending_updates
+                s._pending_fill_count = 0
                 # R17: the reset arm restates `construct` exactly, census
                 # included — a port census that survives a reset reports a run
                 # that never happened.
@@ -771,6 +859,14 @@ class BimodalV2CL(Component):
                 s._pending_window_hits = [0] * s._cfg_num_banks
                 s._state_bank_writes_landed = [0] * s._cfg_num_banks
                 s._next_bank_writes_landed = [0] * s._cfg_num_banks
+                s._pending_bank_installs = [0] * s._cfg_num_banks
+                s._state_bank_installs = [0] * s._cfg_num_banks
+                s._next_bank_installs = [0] * s._cfg_num_banks
+                s._state_fill_train_collisions = 0
+                s._next_fill_train_collisions = 0
+                s._state_cpred_fills = 0
+                s._next_cpred_fills = 0
+
                 # D3: a reset EMPTIES the queue. A train still in flight at the flush
                 # point belongs to path space the reset has discarded, and letting its
                 # write reach the table afterwards is the same class of defect as a
@@ -832,6 +928,9 @@ class BimodalV2CL(Component):
                     s._state_bank_writes_landed[b] = (
                         s._next_bank_writes_landed[b]
                     )
+                    s._state_bank_installs[b] = s._next_bank_installs[b]
+                s._state_fill_train_collisions = s._next_fill_train_collisions
+                s._state_cpred_fills = s._next_cpred_fills
                 for e in range(s._cfg_train_buf_entries):
                     s._state_train_valid[e] = s._next_train_valid[e]
                     s._state_train_idx[e] = s._next_train_idx[e]
@@ -1079,9 +1178,7 @@ class BimodalV2CL(Component):
             port_busy[b] = True
         for b in range(s._cfg_num_banks):
             if before[b] > 0 and s._buf_count(b) >= before[b]:
-                s._next_train_buf_requeued = (
-                    s._next_train_buf_requeued + 1
-                )
+                s._next_train_buf_requeued = s._next_train_buf_requeued + 1
 
         for i in range(s._cfg_max_pending_updates):
             if i >= s._pending_train_count:
@@ -1099,9 +1196,7 @@ class BimodalV2CL(Component):
             s._pending_bank_writes[bank] = s._pending_bank_writes[bank] + 1
             if port_busy[bank]:
                 s._buf_enqueue(bank, idx, taken, 0, 0)
-                s._next_train_buf_enqueued = (
-                    s._next_train_buf_enqueued + 1
-                )
+                s._next_train_buf_enqueued = s._next_train_buf_enqueued + 1
             else:
                 base = s._buf_base(bank, s._buf_count(bank), idx)
                 s._buf_enqueue(
@@ -1119,6 +1214,20 @@ class BimodalV2CL(Component):
         s._next_train_buf_residual = residual
         if peak > s._next_train_buf_peak:
             s._next_train_buf_peak = peak
+
+    def _do_fill(s, req):
+        """2A.6 T7b B2b: install ONE cell (see `GshareV2CL._do_fill` for the law).
+
+        A fill is a write, not a read-modify-write, so it charges no RMW read and
+        needs no place in D3's buffer. `req.ghr` is accepted and unused: bimodal's
+        index is the PC alone (§1.6.2), which is the same reason its
+        `update_hist_req` is a no-op — the frozen surface carries the field for the
+        engine that needs it.
+        """
+        idx = s._counter_index(req.key)
+        bank = s._bank_of_index(idx)
+        s._pending_bank_installs[bank] = s._pending_bank_installs[bank] + 1
+        s._next_counters[idx] = req.value
 
     def _do_train(s, req):
         """Apply one training occurrence to the counter shadow.
@@ -1238,6 +1347,11 @@ class BimodalV2CL(Component):
             # them cannot be shown to defer nothing.
             "port_writes_landed": landed,
             "bank_writes_landed": list(s._state_bank_writes_landed),
+            # 2A.6 T7b B2b: the §3.9 fill leg — the SAME three keys as
+            # `GshareV2CL.get_perf`, or §7.1's port law reads as one rule per engine.
+            "bank_installs": list(s._state_bank_installs),
+            "cpred_fills": s._state_cpred_fills,
+            "fill_train_collisions": s._state_fill_train_collisions,
             "train_buf_depth": s._cfg_train_buf_depth,
             "train_buf_enqueued": s._state_train_buf_enqueued,
             "train_buf_requeued": s._state_train_buf_requeued,

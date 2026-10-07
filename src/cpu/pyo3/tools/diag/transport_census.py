@@ -104,6 +104,24 @@ _BPU_FIELDS = (
     "retry_shape",
     "retry_target",
     "retry_total",
+    # 2A.6 T7b B2b: the retry's CONSEQUENCES, which is what turns `retry_total` from a
+    # count of disagreements into a count of repairs.  Three laws, checked below:
+    #   voided_count == void_squash + void_retry   (the kill set has two causes and a
+    #                                              window is discarded by one of them)
+    #   retry_total  <= void_retry                 (every retry kills its window at
+    #                                              least, so a retry with no void under
+    #                                              it is a veto that changed nothing)
+    #   bac.retry_consumes == retry_total          (the pulse is one cycle wide and BAC
+    #                                              reads it unconditionally, so these
+    #                                              two are the same number or a retry
+    #                                              was dropped on the floor)
+    # `retry_fill_cpred >= retry_total` is the convergence argument in evidence form: a
+    # retry that installed nothing re-derives the same provisional triple one cycle
+    # later, and `median` at shipped capacity does this 495 times if the leg is missing.
+    "void_squash",
+    "void_retry",
+    "retry_fill_btb",
+    "retry_fill_cpred",
     # T7c: §6.1's FinalizeStall, and the level it is read from.  With the armed
     # `hist_full` reject retired, `predict_refused` says only "at the bound"; the
     # pools-short case now shows up HERE, so a run with `finalize_stall_cycles
@@ -119,6 +137,14 @@ _BAC_FIELDS = (
     # BAC actually held on it -- which is exactly how a dead arm can look alive,
     # so the model counts it.
     "ready_hold_cycles",
+    # 2A.6 T7b B2b: BAC's half of the retry edge (§4.6's `Retry` row).  Compared
+    # against the BPU's `retry_total` above, so a pulse that never reached the
+    # consumer is a number and not a silent gap.  `retry_superseded` is the other
+    # term: a squash or committed-PC reset in the SAME tick already restored the
+    # lookahead to a better front, so the pulse is not acted on but it is not lost
+    # either — `retry_total == retry_consumes + retry_superseded`.
+    "retry_consumes",
+    "retry_superseded",
 )
 
 
@@ -140,7 +166,10 @@ def _set_ctor_default(fn, name, value):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument(
-        "test", nargs="?", default=None, help="riscv-tests name, e.g. rv64ui-p-add"
+        "test",
+        nargs="?",
+        default=None,
+        help="riscv-tests name, e.g. rv64ui-p-add",
     )
     ap.add_argument(
         "--elf",
@@ -386,7 +415,8 @@ def main():
         print(
             "SCHEDHASH",
             hashlib.md5("|".join(_names).encode()).hexdigest()[:12],
-            "nblk=", len(_names),
+            "nblk=",
+            len(_names),
         )
         with open(os.environ["DUMP_SCHED"], "w") as f:
             f.write("\n".join(_names))
@@ -542,8 +572,10 @@ def main():
     # requester's `cpred_l2_reads` counts requests issued, not banks addressed.
     # `reads == accesses + collisions` is asserted here rather than eyeballed: a
     # sweep row that does not reconcile is an instrument failure, not a result.
-    for label, tab in (("cpred", bpu.cpred),
-                       ("cpred_l2", getattr(bpu, "cpred_l2", None))):
+    for label, tab in (
+        ("cpred", bpu.cpred),
+        ("cpred_l2", getattr(bpu, "cpred_l2", None)),
+    ):
         if tab is None:
             continue
         pp = tab.get_perf()
@@ -556,9 +588,7 @@ def main():
         #     traffic too:        ops (= reads + writes) == served + over.
         # Asserting the first form on the second class is the bug this run caught.
         demand = (
-            pp["port_reads"]
-            if pp["port_class"] == "2R1W"
-            else pp["port_ops"]
+            pp["port_reads"] if pp["port_class"] == "2R1W" else pp["port_ops"]
         )
         assert demand == (
             pp["port_read_accesses"] + pp["port_read_collisions"]
@@ -739,10 +769,37 @@ def main():
         shape = val(bpu, "_state_retry_shape") or 0
         tgt = val(bpu, "_state_retry_target") or 0
         tot = val(bpu, "_state_retry_total") or 0
-        # T7a's own law, checked here rather than eyeballed off the printout:
-        # every finalize compares exactly one triple, and the two reasons are
-        # exhaustive.
-        compared_ok = cmp_n == fin_n and tot == shape + tgt and tot <= cmp_n
+        # T7a's own law, amended by B2b: a finalize compares one triple and either
+        # emits or retries, so `triple_compared == finalize_count + retry_total`.
+        # Reading the old form (`== finalize_count`) after the retry went live would
+        # have called every retry a lost finalize.
+        compared_ok = (
+            cmp_n == fin_n + tot and tot == shape + tgt and tot <= cmp_n
+        )
+        # 2A.6 T7b B2b: the retry's consequences. None-safe for the same reason
+        # the compare above is — an older tree has no such census and the
+        # `MISSING ATTRIBUTES` line reports that honestly rather than crashing.
+        vsq = val(bpu, "_state_void_squash")
+        vrt = val(bpu, "_state_void_retry")
+        rfb = val(bpu, "_state_retry_fill_btb")
+        RFC = val(bpu, "_state_retry_fill_cpred")
+        rcv = val(bac, "_state_retry_consumes")
+        rsp = val(bac, "_state_retry_superseded")
+        retry_ok = True
+        if None not in (vsq, vrt):
+            # The kill set's two causes sum to the old column, and every retry kills
+            # at least the window it vetoes.
+            retry_ok = void_n == vsq + vrt and vrt >= tot
+        if None not in (rcv, rsp):
+            # Every pulse the BPU raised reached BAC, acted on or explained by a
+            # same-tick committed-PC reset. A pulse in neither column is a retry that
+            # no consumer ever saw.
+            retry_ok = retry_ok and (rcv + rsp == tot)
+        if RFC is not None:
+            # A retry that repaired nothing is a re-do: it re-enters stage 1, reads
+            # the same cells and reaches the same disagreement. `>=` not `==` because
+            # one retry installs up to k members.
+            retry_ok = retry_ok and (RFC >= tot)
         hard = prov == 0 and peak <= bpu._cfg_inflight_bound and not missing
         print(
             f"VERDICT(l2-on): exercised={acc > 0} accept==finalize+voided"
@@ -750,10 +807,17 @@ def main():
             f"provisional_alloc==0={prov == 0} peak({peak})<=bound("
             f"{bpu._cfg_inflight_bound})="
             f"{peak <= bpu._cfg_inflight_bound} alloc_total={alloc} "
-            f"triple_compared==finalize={cmp_n == fin_n} "
+            f"triple_compared({cmp_n})==finalize({fin_n})+retry({tot})"
+            f"={cmp_n == fin_n + tot} "
             f"retry({tot})==shape({shape})+target({tgt})="
-            f"{tot == shape + tgt} -> "
-            f"{'PASS' if conserved and compared_ok and hard else 'FAIL'}"
+            f"{tot == shape + tgt} "
+            f"void({void_n})==squash({vsq})+retry({vrt})"
+            f"={void_n == (vsq or 0) + (vrt or 0)} "
+            f"retry_consumed({rcv})+superseded({rsp})==raised({tot})"
+            f"={(rcv + rsp) == tot if None not in (rcv, rsp) else True} "
+            f"fills(btb={rfb} cpred={RFC})>=retry({tot})"
+            f"={RFC >= tot if RFC is not None else True} -> "
+            f"{'PASS' if conserved and compared_ok and retry_ok and hard else 'FAIL'}"
         )
         # T7c's own non-vacuity line, kept apart from the safety verdict for the
         # same reason the DEPTH CHECK is: a port or a stall that never happens is

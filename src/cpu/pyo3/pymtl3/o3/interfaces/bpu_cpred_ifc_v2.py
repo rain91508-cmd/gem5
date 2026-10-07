@@ -121,7 +121,9 @@ def bank_field(
     when a window reads `k` members and fatal when it reads all 16.
     """
     if num_banks & (num_banks - 1) or num_banks < 1:
-        raise ValueError(f"num_banks must be a power of two >= 1, got {num_banks}")
+        raise ValueError(
+            f"num_banks must be a power of two >= 1, got {num_banks}"
+        )
     if inst_shift < 2:
         raise ValueError(
             f"inst_shift={inst_shift}: the group index must be the slot index "
@@ -140,7 +142,9 @@ def bank_field(
         return (group ^ ((slot & 1) * top)) & (num_banks - 1)
     if field == "grey":
         return (slot ^ group) & (num_banks - 1)
-    raise ValueError(f"unknown bank field {field!r}: expected 'fold' or 'grey'")
+    raise ValueError(
+        f"unknown bank field {field!r}: expected 'fold' or 'grey'"
+    )
 
 
 def counter_step(value: int, taken: bool) -> int:
@@ -304,6 +308,60 @@ class CPredTrainReqV2:
             key=d.get("key", 0),
             taken=d.get("taken", False),
             ckpt_idx=d.get("ckpt_idx", 0),
+        )
+
+
+@dataclass
+class CPredFillReqV2:
+    """BPredUnit v2 §3.9 `L1 <- L2 fill`, cPred leg (2A.6 T7b B2b, ruled 2026-10-07).
+
+    ONE cell, installed with a value the L2 stage already read.  This is the request
+    that makes a §3.9 RETRY productive, and it is why the retry arm could not be built
+    on the BTB fill alone: MEASURED, every composed retry at shipped L1/L2 capacity is a
+    DIRECTION disagreement — the two arrays hold the identical record set and only the
+    counters differ (`median --l2 2 --cpred-banks 1 --cpred-l2-banks 1`: 495 retries,
+    0 of them a whole-window BTB miss, `member_disagreements = 693`).  A retry that only
+    rewound BAC and re-read L1 would form the same provisional triple forever.
+
+    `key`   — the same `_last2byte_key` the accept leg indexes with, so the cell this
+              installs IS the cell the re-issued predict reads.
+    `value` — cPred-L2's counter value, from the window read `_vet_l2_members` already
+              performed.  Carried, never re-read: §3.9's "no 2nd lookup".
+    `ghr`   — the window's OWN carried `tag_image`, not the live register.  The index
+              rule is `(key >> shift) ^ fold ^ ghr`, so installing at the wrong image
+              would repair a cell no prediction ever reads.  This is the H0 reader rule
+              (§0) applied to a fill rather than to a train, and it is what makes the
+              repair converge: after §3.9's `lookahead <- front` the register holds
+              exactly this image again, because the retried window is the OLDEST one in
+              flight and killing it plus every younger window leaves nothing to advance
+              either view before the re-issue.
+
+    A fill is a WRITE, not a read-modify-write (ruled 2026-10-07): it charges the bank's
+    write port and NO read port, which is what distinguishes it from a train (§3.8) and
+    is why §3.9's `fill -> update` priority is expressible at all — a fill that had to
+    read would be an RMW competing on the read side too.  It is also why the install
+    needs no place in D3's train buffer: on L1's 2R1W class nothing defers, and on the
+    class that does defer a deferrable install would be a §3.9 fill that may not land,
+    which is the one thing the fill line says may never happen.
+    """
+
+    key: int = 0
+    value: int = 0
+    ghr: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "key": _u64(self.key),
+            "value": int(self.value),
+            "ghr": _u64(self.ghr),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "CPredFillReqV2":
+        return cls(
+            key=d.get("key", 0),
+            value=d.get("value", 0),
+            ghr=d.get("ghr", 0),
         )
 
 

@@ -28,6 +28,7 @@ from test_bpu_v2_transport_t1 import (  # noqa: E402
     SECOND,
     WBASE,
     accept,
+    accept_armed,
     build,
     one_member,
     settle,
@@ -61,9 +62,10 @@ class TestBucketAssignment:
         """The non-vacuity pin #38 needs. `multimember_ft` has been reported as
         dead since the day it was written, and the only claim that fixes that is
         "here is a window that makes it move" — which is exactly the k>=2 case
-        §6.5's branch-dense anchor names and no ISA test in this tree produces."""
+        §6.5's branch-dense anchor names and no ISA test in this tree produces.
+        """
         dut = build()
-        accept(dut, WBASE, taken_member())
+        accept_armed(dut, WBASE, taken_member())
         settle(dut)
         _no_missing_buckets(dut)
         perf = dut.get_perf()
@@ -74,14 +76,16 @@ class TestBucketAssignment:
             "same site, so this is a second writer, not a rounding difference"
         )
 
-    def test_a_one_member_window_lands_in_bucket_1_and_is_not_multimember(self):
+    def test_a_one_member_window_lands_in_bucket_1_and_is_not_multimember(
+        self,
+    ):
         dut = build()
         accept(dut, WBASE, one_member())
         settle(dut)
         h = hist(dut)
-        assert h[1] == 1 and h[0] == 0 and h[2] == 0, (
-            f"a single-member window must occupy exactly bucket 1: {h}"
-        )
+        assert (
+            h[1] == 1 and h[0] == 0 and h[2] == 0
+        ), f"a single-member window must occupy exactly bucket 1: {h}"
 
     def test_a_branch_less_window_lands_in_bucket_0(self):
         """Bucket 0 is not "unknown" — it is the branch-less window, and it is the
@@ -92,19 +96,21 @@ class TestBucketAssignment:
         accept(dut, WBASE, [])
         settle(dut)
         h = hist(dut)
-        assert h[0] == 1 and sum(h[1:]) == 0, (
-            f"a window with no records is bucket 0, not an empty pass: {h}"
-        )
+        assert (
+            h[0] == 1 and sum(h[1:]) == 0
+        ), f"a window with no records is bucket 0, not an empty pass: {h}"
 
-    def test_the_same_window_histograms_identically_with_the_transport_dark(self):
+    def test_the_same_window_histograms_identically_with_the_transport_dark(
+        self,
+    ):
         """§1.5's pulses are configuration-agnostic, and 2A.8a reports both
         configurations, so a dark run must produce the same bucket for the same
         window. If it did not, the L2-on numbers would be describing the
         transport rather than the code."""
         armed = build()
         dark = build(cfg_l2_enable=False)
-        accept(armed, WBASE, taken_member())
-        accept(dark, WBASE, taken_member())
+        accept_armed(armed, WBASE, taken_member())
+        accept_armed(dark, WBASE, taken_member())
         settle(armed)
         settle(dark)
         assert hist(armed)[2] == 1, hist(armed)
@@ -127,7 +133,7 @@ class TestIdentities:
         """Four windows: branch-less, one member, two members, one member."""
         plan = ([], one_member(), taken_member(), one_member())
         for i, recs in enumerate(plan):
-            accept(dut, WBASE + SECOND * 0 + 0x20 * i, recs)
+            accept_armed(dut, WBASE + SECOND * 0 + 0x20 * i, recs)
             settle(dut)
 
     def test_the_buckets_sum_to_the_predicted_ft_census(self):
@@ -148,7 +154,9 @@ class TestIdentities:
             f"{perf['multimember_ft']}"
         )
 
-    def test_the_distribution_this_pin_describes_is_one_two_one_in_buckets(self):
+    def test_the_distribution_this_pin_describes_is_one_two_one_in_buckets(
+        self,
+    ):
         """Reading the mixed run off the buckets, not off the test names: k=0
         once, k=1 twice, k=2 once. Cheap, and it is the only pin here that fails
         if a window is counted twice (the accumulate-across-ticks case the

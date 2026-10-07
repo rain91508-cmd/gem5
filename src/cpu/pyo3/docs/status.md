@@ -6,6 +6,44 @@
 
 ***
 
+Last updated: 2026-10-07 (**2A.6 T7b B2b LANDED — §3.9's RETRY line is real, and it
+needed a repair path the array model did not have.** The compare had been censusing disagreements
+that changed nothing; B2b makes one kill its window, restore `lookahead ← front`, void w + younger,
+and hand BAC the §1.8 `retry` signal. **What the measurement forced:** at shipped L1/L2 capacity with
+the counter arrays unbanked, `median`'s 495 disagreements are **all direction disagreements**
+(`l1count == l2count`, identical slot sets, `member_disagreements = 693`, whole-window BTB misses 0),
+so a retry that only rewound and re-read would loop forever — the ruling was a **cPred `L1 ← L2`
+fill**, a *write and not an RMW* (charges the bank's write port, no read port, therefore no place in
+D3's buffer: a fill that may queue is a fill that may not land), keyed by the window's own
+`tag_image`. §3.9's fill line is now drawn INSIDE the retry as well as at the capacity miss, and
+ADR-0050 gains the third-writer note + `fill_train_collisions` under its §3.9 `fill → update`
+priority. **Evidence, each with its command** (`tools/diag/transport_census.py`): direction bed
+`--l2 2 --cpred-banks 1 --cpred-l2-banks 1 --btb-banks 1 --btb-l2-banks 1` → **cyc=47300 exit=1**,
+`retry 269 == shape 269`, `voided 3233 == squash 2695 + retry 538`, `consumed 267 + superseded 2 ==
+269`, `fills btb 269 / cpred 717`, `triple_compared 28682 == finalize 28413 + retry 269` — all
+PASS; capacity bed `--l2 2 --l1-sets 1 --l1-ways 1` → **halts at 54585 exit=1 where the inert tree
+never finished inside 60000**, `retry 8068`, all laws PASS. Dark `rv64ui-p-add` **byte-identical**
+(857 lines, md5 `9d457df2…`, CYCLES=2456 both sides, vs a HEAD-file copy under `run_o3_trace.py
+--seed 1`); armed `commit_log.py --test {add,bge,sw} --l2 1` **identical** to pre-B2b (236/142/240
+lines) because shipped-geometry `retry_total == 0`. Suites one-session-per-directory: **BPredUnitV2
+519 passed / 1 xfailed, BACV2 109, FrontEnd 19, FTQ 168, Commit 70**; `cl_checker --fv-strict` on
+the four touched models 41 errors / 30 warnings vs the 40/30 baseline — the +1 is `R26` on
+`s.bpu.retry_pending`, the same unwaived read-of-child form `bac_v2_cl.py:1436` already carries.
+**Ten pins were restated per cause, not deleted** (T1×2, v7×3, v7c×1, v8a×3, v8d×1): with the retry
+live, a standalone fixture that scripts `predict_ft` records neither array holds now gets its window
+*vetoed*, and the fix was to arm L1 **and** L2 through the arrays' own install ports (`arm_records` /
+`predict_armed` in the shared fixture module; `_arm_scripted_window` in BAC's harness — the deleted
+`_install_into_btb` determinism crutch was NOT revived; that helper installs through the same port
+v7's `install()` uses and then idles the ticks the install buffer needs). v8d's opposite-saturation
+pin is the honest loss: that pair can no longer reach a row, because the retry *repairs* L1 toward
+L2 — measured, `retry_fill_cpred 1` and L1's cell reads 0. **And a correction to the record: #40's
+`retry_total = 42` no longer reproduces** — shipped-geometry `median --l2 2` reads **0 pinned and 0
+unpinned** (identical schedules, cyc 48023, compares 26296), so the 42 was a pre-R10-banking
+property; retries at shipped capacity are bank-count-sensitive. B2b's beds are therefore the two
+named above, stated as beds and not as shipped behavior.
+
+***
+
 Last updated: 2026-10-07 (**#33 CLOSED — `accept_count` now means ONE unit in both
 configurations, and the dark run is finally a valid control for the armed one.**
 

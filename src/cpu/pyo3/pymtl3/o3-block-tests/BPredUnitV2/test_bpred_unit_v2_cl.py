@@ -122,6 +122,88 @@ def predict(dut, start_pc, records, tid=0):
     return dut.predict_ft(ft_req(start_pc, records, tid))
 
 
+def install(array, pc, target, inst_size=1, br_type=BranchType.DirectCond):
+    """One record into ONE array, through that array's own install port.
+
+    #52: the install port belongs to the bank that owns `pc`; at the block-test
+    geometry that is one bank, so this is the port every seeded array answered on
+    before banks existed.
+    """
+    from o3.interfaces.bpu_btb_ifc_v2 import BTBUpdateReqV2
+
+    req = BTBUpdateReqV2(
+        valid=True,
+        pc=pc,
+        target=target,
+        tid=0,
+        br_type=int(br_type),
+        is_call=br_type in (BranchType.CallDirect, BranchType.CallIndirect),
+        is_return=br_type == BranchType.Return,
+        is_indirect=br_type
+        in (BranchType.IndirectCond, BranchType.IndirectUncond),
+        is_uncond=br_type
+        not in (BranchType.DirectCond, BranchType.IndirectCond),
+        inst_size=inst_size,
+    )
+    bank = array.banks[array.bank_of(pc)]
+    assert bank.update_req.rdy(), "the install buffer of the seeded array"
+    bank.update_req(req)
+
+
+def arm_records(dut, records, wbase, tid=0):
+    """Put a window's records in BOTH arrays, then return them.
+
+    WHY A FIXTURE HAS TO DO THIS NOW (2A.6 T7b B2b).  Before the retry, a test
+    could hand `predict_ft` a record list without installing anything anywhere:
+    the L1 side was the request payload and the L2 probe's answer was compared to
+    NOTHING, so an L2 that held no record L1 "held" was invisible. §3.9's RETRY
+    consumes that comparison, so the same fixture now produces a window that
+    disagrees with an L2 it never populated, retries, and finalizes nothing --
+    and the state it invented (`L1 ⊆ L2` with an L1 record L2 does not carry) is
+    exactly the one §3.9 says allocate-always-in-L2 makes unreachable. Arming
+    both arrays is not decoration: it is the invariant, asserted by construction
+    at the only place a standalone test can assert it.
+    """
+    for rec in records:
+        pc = wbase + MIN_INST_SIZE * int(rec.offset)
+        install(
+            dut.btb,
+            pc,
+            int(rec.target),
+            inst_size=int(rec.inst_size),
+            br_type=BranchType(int(rec.br_type)),
+        )
+        # With the transport dark there is no second array to keep in step (§7.1's
+        # `L2Enable=false` leaves the one-cycle specification unchanged), so L2 is
+        # armed only when the configuration built one.
+        if getattr(dut, "l2", None) is not None:
+            install(
+                dut.l2,
+                pc,
+                int(rec.target),
+                inst_size=int(rec.inst_size),
+                br_type=BranchType(int(rec.br_type)),
+            )
+    return records
+
+
+def predict_armed(dut, start_pc, records, tid=0):
+    """`predict()` for a window that must survive §3.9's compare.
+
+    Arms both arrays, SETTLES two ticks, then issues. The settle is not padding:
+    an install lands in the array's `_next_*` during one pass and is published to
+    `_state_*` at the following edge, and the L2 probe reads committed state — so
+    a `predict_ft` issued in the same tick as its own arming would probe an array
+    it had not yet filled and the window would (correctly) retry. Two ticks is
+    the same wait `arm_window()` in `test_bpu_v7_triple_compare.py` performs.
+    """
+    wbase = start_pc & ~(FT_SIZE - 1)
+    arm_records(dut, records, wbase, tid=tid)
+    for _ in range(2):
+        dut.sim_tick()
+    return dut.predict_ft(ft_req(start_pc, records, tid))
+
+
 def row_of(dut, bb_idx):
     """The BB row entry at `bb_idx` (the SM's `get_by_index`)."""
     return dut.hist_get_by_index(bb_idx)

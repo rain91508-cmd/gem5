@@ -80,8 +80,8 @@ are committed-pending in the working tree).
   #40     a composed L1/L2 disagreement       ── MET at shipped geometry:
                 median.riscv armed default, retry_total 42 three runs running,
                 every law PASS.  See the T7b precondition note.
-  #42     armed-lrsc bimodality               ← STILL BLOCKS T7b
-  T7b     front registers + the RETRY leg     ← unblocked on evidence, gated on #42
+  #42     armed-lrsc bimodality               <- no longer a T7b gate (see the T7b section)
+  T7b     front registers + the RETRY leg     <- LANDED 2026-10-07 (B1 447a9a8c2a / B2a 5aaa2e94e8 / B2b)
   2A.8b   D1 BTB banking, per-bank buffers + MRU slots, L1 window-wide fill
   2A.8c   D4 sat bit in SHADOW + D2/D3/D5 banks, buffers, drop vocabulary
   T7d     write-law sweep over the new ports  ← ADR-0050 closed its 3 blocking questions
@@ -2013,3 +2013,98 @@ headline is that **1,174 refused port-cycles resolved to 70 retained occurrences
 with every update landed and nothing stranded** — the contention R10 measured was never a backlog.
 `bypass_hits = 20` is the reason the gate (next item, #66) is a re-baseline rather than a
 confirmation: merged values reached predictions, and those feed R5's conjunction and D4's filter.
+
+---
+
+#### T7b — the `front` registers and the §3.9 RETRY leg — **LANDED 2026-10-07, in three parts**
+
+**B1** (`447a9a8c2a`) added the FRONT history view (`_state_ghr_front` + `advance_front_req`);
+**B2a** (`5aaa2e94e8`) advanced it at §3.9's allocate→advance position with the sequence stage 1
+pushed, carried in the record. Both were inert — nothing read the front. **B2b** is the half that
+reads it.
+
+**The ruling, taken from measurement rather than preference (2026-10-07).** §3.9's RETRY block reads
+`lookahead views ← front; kill w and every younger window; re-form w from the L2 results already
+computed`, and its trailing comment says `w re-enters stage 1 at the L2 shape`. Those sentences have
+two readings, and the difference between them is a hang or a repair:
+
+- *rewind-only* — kill, restore, tell BAC, fire the (BTB) fill, and let the re-entered stage 1
+  re-read L1. Productive **only** where the disagreement is an L1 capacity miss the fill repairs.
+- *adopt-L2* — the re-entered stage 1 must see L2's answer, which means something has to write L1.
+
+Measured, `median` at **shipped L1/L2 capacity** with the counter arrays unbanked produces 495
+disagreements and **every one is a direction disagreement** — `l1count == l2count`, identical slot
+sets, `member_disagreements = 693`, whole-window BTB misses **0**. Rewind-only therefore livelocks on
+the entire composed population of the class that actually occurs. The ruling: **widen §3.9's fill to
+cPred — `L1 ← L2` per member — as a plain write, not a read-modify-write** (the user's correction:
+*"the fill l1 is not a RMW, it's just write for the branches in the FT window"*). That wording is
+load-bearing twice over: it is why a fill charges no read port, and why it needs no place in D3's
+train buffer — a fill that may queue is a §3.9 fill that may not land.
+
+**What landed.** `_do_finalize`'s compare returns before the allocation: nothing allocated, nothing
+emitted, no ANB/`cur_bb_idx` effect. `_do_retry` then (1) fills the BTB window **and** installs L2's
+cells into cPred-L1 keyed by the window's own `tag_image`, (2) issues `retry_restore_req`
+(`lookahead ← front`), (3) empties the ring and pays `void_retry`, (4) raises §1.8's one-cycle
+pulse. **The front advance moved below the compare** — B2a had deliberately left it above with a note
+naming this seam. BAC consumes the pulse before generation (`_consume_retry`): `lookaheadPC ← bacPC`,
+`windows_in_flight ← 0`, and **supersedes** it when a committed-PC reset ran the same tick
+(`retry_total == retry_consumes + retry_superseded`). The `L1 ⊆ L2` sample moved onto **both**
+finalize exits, because the retry is precisely the exit where an unrepairable disagreement must
+name itself instead of looping.
+
+**Census.** New: `void_squash` / `void_retry` (a REFINEMENT of `voided_count`, which keeps its
+meaning so the transport law is unchanged), `retry_fill_btb` / `retry_fill_cpred`, per-engine
+`cpred_fills` / `bank_installs` / `fill_train_collisions`, BAC's `retry_consumes` /
+`retry_superseded`. Amended law in `transport_census`: `triple_compared == finalize_count +
+retry_total` — T7a's `== finalize_count` held only because nothing could be vetoed.
+
+**The beds, with their commands.**
+
+```
+tools/diag/transport_census.py --elf riscv-tests/benchmarks/median.riscv --l2 2 \
+    --cpred-banks 1 --cpred-l2-banks 1 --btb-banks 1 --btb-l2-banks 1 --max-cycles 60000
+  cyc=47300 exit=1  retry 269 (= shape 269)  voided 3233 = squash 2695 + retry 538
+  consumed 267 + superseded 2 == 269   fills btb 269 / cpred 717   triple_compared 28682
+  == finalize 28413 + retry 269   VERDICT PASS
+
+tools/diag/transport_census.py --elf riscv-tests/benchmarks/median.riscv --l2 2 \
+    --l1-sets 1 --l1-ways 1 --max-cycles 60000
+  cyc=54585 exit=1  retry 8068  voided 18760 = 2624 + 16136
+  consumed 7854 + superseded 214 == 8068  VERDICT PASS
+  (the same command on the inert tree never finished inside 60000 cycles)
+```
+
+**Gate.** Dark `rv64ui-p-add` **byte-identical** (857 lines, md5 `9d457df239fef1a551a953a94292d335`,
+CYCLES=2456) against `sa-b2b-head-pymtl3` running HEAD's file under
+`run_o3_trace.py --no-ifc-trace --no-line-trace --seed 1`. Armed `commit_log.py --test
+-{rv64ui-p-add,rv64ui-p-bge,rv64ui-p-sw} --l2 1` **identical** to pre-B2b (236/142/240 lines), which
+is expected rather than a null: shipped-geometry `median` reads `retry_total = 0`, so nothing on the
+gate ELFs should move. Suites, one session per directory: **BPredUnitV2 519 passed / 1 xfailed**,
+BACV2 109, FrontEnd 19, FTQ 168, Commit 70. `cl_checker --fv-strict` on the four touched models:
+41 errors / 30 warnings against a 40/30 pre-B2b baseline — the +1 is `R26` on
+`s.bpu.retry_pending`, the same read-of-the-child form `bac_v2_cl.py:1436` already carries unwaived.
+
+**Corrected by this package — #40.** "#40 CLOSED: median at default geometry gives
+`retry_total=42`, stable across 3 processes" **no longer reproduces**: `median --l2 2` reads **0**,
+pinned *and* unpinned (identical schedules — cyc 48023, `triple_compared` 26296 — so this is not
+#42's basin effect). The 42 predated R10's default bank counts, and retries at shipped capacity turn
+out to be **bank-count-sensitive**: same capacities, `--*-banks 1` → 495; shipped 16/32 → 0. The
+reachability argument survives (the class exists at shipped *capacities*, just not under the shipped
+*hash*); the retry's evidence is now explicitly the two named beds plus constructed block tests, and
+no composed cycle claim may cite 42.
+
+**Ten pins restated per cause, not deleted.** T1×2, v8a×3 and v8d×1 failed because a standalone
+fixture hands `predict_ft` records **neither array holds** — harmless while the compare consumed
+nothing, fatal once a disagreement acts. The fix arms L1 **and** L2 through the arrays' own install
+ports (`arm_records` / `predict_armed` in the shared fixture module; `_arm_scripted_window` plus the
+idle ticks the install buffer needs in BAC's harness) and deliberately does **not** revive the
+`_install_into_btb` determinism crutch upstream deleted. v7×3 and v7c×1 asserted the retired "the
+compare consumes nothing" law and now assert the veto, the kill, the repair, and the convergence
+(`test_a_reissued_window_after_the_repair_finalizes` is the loop-vs-repair pin). v8d's
+opposite-saturation pin is the honest loss: that pair can no longer reach a row, because the retry
+repairs L1 toward L2 — measured `retry_fill_cpred = 1`, L1's cell then reads L2's value — which
+closes the D6 latch by a stronger route than clearing the bit.
+
+**Not built, deliberately.** The `retry_target` arm still has no composed evidence anywhere (item 3
+above stands unchanged); it is pinned by construction only. And there is no counter-side eviction or
+back-fill story: an installed L1 cell is thereafter trained by ordinary resolve traffic.

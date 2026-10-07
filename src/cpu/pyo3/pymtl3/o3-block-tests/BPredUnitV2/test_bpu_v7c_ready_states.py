@@ -33,7 +33,10 @@ sys.path.insert(0, os.path.dirname(__file__))
 from o3.interfaces.bpu_btb_ifc_v2 import BTBUpdateReqV2  # noqa: E402
 from o3.interfaces.types import BranchType  # noqa: E402
 from pymtl3 import DefaultPassGroup  # noqa: E402
-from test_bpred_unit_v2_cl import mk_rec, predict  # noqa: E402
+from test_bpred_unit_v2_cl import (  # noqa: E402
+    mk_rec,
+    predict,
+)
 
 WBASE = 0x1000
 SLOT = 6
@@ -157,7 +160,8 @@ class TestReadyPort:
     def test_the_transport_dark_always_answers_ready(self):
         """§5.5's one-cycle backpressure is a REFUSE on the response, not a
         deasserted level; with the transport dark `ready` is not a thing the
-        front end is allowed to stall on, so it answers True unconditionally."""
+        front end is allowed to stall on, so it answers True unconditionally.
+        """
         b = build(cfg_l2_enable=False)
         for _i in range(4):
             assert b.predict_ft.rdy() is True
@@ -173,7 +177,9 @@ class TestReadyPort:
         assert b.predict_ft.rdy() is True
         drive(b)
         # Accepted, one window outstanding, still below the bound.
-        assert b._next_inflight_occupancy[0] + b._pending_inflight_count[0] == 1
+        assert (
+            b._next_inflight_occupancy[0] + b._pending_inflight_count[0] == 1
+        )
         assert b.predict_ft.rdy() is True
         drive(b)
         assert b.predict_ft.rdy() is False, (
@@ -191,7 +197,21 @@ class TestReadyPort:
         assert b.predict_ft.rdy() is False
         settle(b, extra=2)
         assert b.predict_ft.rdy() is True
-        assert b.get_perf()["finalize_count"] >= 2
+        perf = b.get_perf()
+        # RESTATED by 2A.6 T7b B2b: this used to require `finalize_count >= 2`, i.e.
+        # that a full ring always DRAINS into the emit path. The pin's subject is
+        # `ready` returning, and what B2b added is a second way for the ring to
+        # drain — a retried window is killed, so the bound closes again without an
+        # emit. Requiring two finalizes would have made `ready` look dependent on the
+        # emit path, which is exactly the transitive claim §1.8's `ready` row makes.
+        # What has to hold instead is the transport's own accounting: every accepted
+        # window ended as a finalize, a void, or residue in the ring.
+        assert perf["accept_count"] == (
+            perf["finalize_count"]
+            + perf["voided_count"]
+            + b._state_inflight_occupancy[0]
+        ), perf
+        assert perf["finalize_count"] + perf["voided_count"] == 2, perf
 
     def test_a_caller_that_ignores_ready_raises_instead_of_being_declined(
         self,
@@ -215,11 +235,13 @@ class TestReadyPort:
             assert drive(b).accepted is True
         assert b.predict_ft.rdy() is False
         allocs0 = b._next_alloc_total
-        with pytest.raises(RuntimeError, match="while `predict_ft.rdy\\(\\)` is False"):
+        with pytest.raises(
+            RuntimeError, match="while `predict_ft.rdy\\(\\)` is False"
+        ):
             drive(b)
-        assert b._pending_inflight_count[0] == bound, (
-            "the violating call left the ring exactly as it found it"
-        )
+        assert (
+            b._pending_inflight_count[0] == bound
+        ), "the violating call left the ring exactly as it found it"
         assert b._next_alloc_total == allocs0, "and spent no allocation"
 
     def test_ready_is_not_a_second_bound(self):
@@ -263,9 +285,9 @@ class TestArmedHistFullRejectRetired:
         Pools short => the window enters the ring and finalize holds."""
         b = build()
         arm(b)
-        assert self._fill_pools(b), (
-            "the hist pool never filled, so this pin measured nothing"
-        )
+        assert self._fill_pools(
+            b
+        ), "the hist pool never filled, so this pin measured nothing"
         assert b.hist_is_full()
         perf0 = b.get_perf()
         resp = drive(b)
@@ -276,7 +298,9 @@ class TestArmedHistFullRejectRetired:
         assert resp.valid is True
         settle(b, extra=3)
         perf1 = b.get_perf()
-        assert perf1["predict_refused_cycles"] == perf0["predict_refused_cycles"], (
+        assert (
+            perf1["predict_refused_cycles"] == perf0["predict_refused_cycles"]
+        ), (
             "an armed accept refused on pools-short, which is exactly the leg "
             f"§3.9 retires ({perf0['predict_refused_cycles']} -> "
             f"{perf1['predict_refused_cycles']})"
@@ -330,7 +354,8 @@ class TestStatusNames:
         """`Busy` is §6.1's "an accepted window is still in flight" — read off
         the COMMITTED occupancy, so it becomes visible one edge after the accept
         and disappears once the ring drains.  Nothing here is a new register: the
-        name is derived, which is why it cannot drift from the state it names."""
+        name is derived, which is why it cannot drift from the state it names.
+        """
         b = build()
         arm(b)
         seen = set()
@@ -344,7 +369,9 @@ class TestStatusNames:
             perf = b.get_perf()
             busy = perf["in_flight_occupancy"] > 0
             stalled = perf["finalize_stalled"] == 1
-            expect = "FinalizeStall" if stalled else ("Busy" if busy else "Ready")
+            expect = (
+                "FinalizeStall" if stalled else ("Busy" if busy else "Ready")
+            )
             assert perf["bpu_status"] == expect, perf
             seen.add(perf["bpu_status"])
             settle(b, extra=0)
@@ -409,13 +436,14 @@ class TestBacHoldsOnReady:
             "BAC issued a predict while `ready` was low — the port is advisory "
             "decoration, not a gate"
         )
-        assert len(dut._harness_bpu.window_calls) == n_w0, (
-            "the held cycle still read the BTB (and buffered its MRU promotion)"
-        )
+        assert (
+            len(dut._harness_bpu.window_calls) == n_w0
+        ), "the held cycle still read the BTB (and buffered its MRU promotion)"
         assert dut._state_ready_hold_cycles >= 1, (
             "the hold was taken but not counted, so no composed run can be read "
             "against the port"
         )
+
     def test_a_held_cycle_issues_no_window_read_and_no_predict(self):
         """§1.8's `predict_req` row: "Valid only while `ready` is asserted".
         The hold sits BEFORE the window read on purpose — `BTBv2CL._window_req`
@@ -434,7 +462,12 @@ class TestBacHoldsOnReady:
         )
         sys.path.insert(0, bac_dir)
         from o3.bac_v2_cl import BACStatusV2
-        from test_bac_v2_cl import cycle, make_bac_v2, make_stubs, make_tick_req
+        from test_bac_v2_cl import (
+            cycle,
+            make_bac_v2,
+            make_stubs,
+            make_tick_req,
+        )
 
         bpu_h, ftq_h = make_stubs()
         dut = make_bac_v2(
@@ -461,9 +494,9 @@ class TestBacHoldsOnReady:
         hold0 = dut._state_ready_hold_cycles
         hold_next = dut._next_ready_hold_cycles
         cycle(dut, make_tick_req())
-        assert bpu_h.window_calls == [], (
-            "the held cycle still read the BTB (and buffered its MRU promotion)"
-        )
+        assert (
+            bpu_h.window_calls == []
+        ), "the held cycle still read the BTB (and buffered its MRU promotion)"
         assert bpu_h.predict_calls == [], (
             "BAC issued a predict while `ready` was low — the port is advisory "
             "decoration, not a gate"
@@ -488,7 +521,12 @@ class TestBacHoldsOnReady:
         )
         sys.path.insert(0, bac_dir)
         from o3.bac_v2_cl import BACStatusV2
-        from test_bac_v2_cl import cycle, make_bac_v2, make_stubs, make_tick_req
+        from test_bac_v2_cl import (
+            cycle,
+            make_bac_v2,
+            make_stubs,
+            make_tick_req,
+        )
 
         bpu_h, ftq_h = make_stubs()
         dut = make_bac_v2(bpu=bpu_h, ftq=ftq_h)

@@ -175,6 +175,8 @@ results already computed — no second predictor lookup. The re-formed FT may ha
 **different shape** (a leading member re-graded taken becomes the terminal and
 shrinks the FT to `[start, that branch)`).
 
+**AMENDED 2026-10-07 (2A.6 T7b B2b) — "re-form from the L2 results already computed" names a REPAIR, not a re-read.** Measured at shipped L1/L2 capacity (unbanked counter arrays), every one of `median`'s 495 composed disagreements is a *direction* one: the two BTBs hold the identical record set and the two counter tables disagree, `member_disagreements = 693`, zero whole-window capacity misses. A retry that only rewound BAC and re-read L1 therefore re-derives the same provisional triple forever. So the re-form is: fill the BTB window AND install the L2 stage's counter cells into L1 at the window's own history image — a write, not an RMW — after which the re-entered stage 1 reads the vetoed direction and agrees. The in-order law is what makes the install land on the cell that will be consulted: the retried window is the oldest, so `lookahead ← front` restores precisely the image it captured.
+
 The triple subsumes the three triggers ADR-0021 listed separately, because
 **I-B** (a predicted-taken conditional must be the terminal) makes a direction
 disagreement *become* a shape change: a member flipping NT→taken is the new

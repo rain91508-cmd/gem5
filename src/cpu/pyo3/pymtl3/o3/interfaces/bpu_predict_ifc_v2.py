@@ -269,3 +269,42 @@ class BPUFinalizedRecord:
             slot_size=d.get("slot_size", 0),
         )
 
+
+@dataclass
+class BPURetryReqV2:
+    """BPU v2 §1.8 / ADR-0049 §6: the RETRY signal, `BPU -> BAC`.
+
+    `{in_flight_id, window_base}` — the payload is exactly §1.8's row and no wider.
+    It is the LAST edge of 2A.6 T7b to get a port: §3.9's `RETRY` line names BAC's half
+    ("and BAC's younger in-flight window records, §1.8") and BAC §4.6 states what it
+    does with it ("BAC restores `lookaheadPC` and discards its younger in-flight window
+    records. `bacPC`, the FTQ and committed history are untouched"), but until now the
+    message existed only in those two tables.
+
+    Why `window_base` travels even though it is derivable: BAC restores its lookahead PC
+    to its OWN committed front (`bacPC`), and §3.9's "retries target the oldest in-flight
+    window only" is exactly what makes `start_pc` of that window equal to `bacPC` — a pin
+    asserts it, because `_consume_finalized` already requires every finalized record's
+    `start_pc` to equal `bacPC`. So `window_base` is not an argument, it is the identity
+    the restore is checked against: a retry whose window base does not match the
+    committed front means the ordering law broke, and the receiver can say so.
+    """
+
+    tid: int = 0
+    in_flight_id: int = -1
+    window_base: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "tid": _u8(self.tid),
+            "in_flight_id": self.in_flight_id,
+            "window_base": _u64(self.window_base),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "BPURetryReqV2":
+        return cls(
+            tid=d.get("tid", 0),
+            in_flight_id=d.get("in_flight_id", -1),
+            window_base=d.get("window_base", 0),
+        )

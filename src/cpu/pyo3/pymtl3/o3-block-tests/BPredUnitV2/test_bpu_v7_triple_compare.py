@@ -51,7 +51,10 @@ from o3.interfaces.bpu_cpred_ifc_v2 import (  # noqa: E402
 )
 from o3.interfaces.types import BranchType  # noqa: E402
 from pymtl3 import DefaultPassGroup  # noqa: E402
-from test_bpred_unit_v2_cl import mk_rec, predict  # noqa: E402
+from test_bpred_unit_v2_cl import (  # noqa: E402
+    mk_rec,
+    predict,
+)
 
 WBASE = 0x1000
 #: The window T6 established and T7a consumes: an INTERIOR member at slot 4 that
@@ -213,10 +216,14 @@ def drive(dut, records=None, start_pc=None):
     payload and the FT begins at `start_pc` (§1.1).  Both default to the two-
     member window from slot 4, which is the shape every pin in this file uses
     unless it says otherwise."""
-    recs = records if records is not None else [
-        mk_rec(SLOT_INTERIOR, target=TGT_INTERIOR),
-        mk_rec(SLOT_TERMINAL, target=TGT_TERMINAL),
-    ]
+    recs = (
+        records
+        if records is not None
+        else [
+            mk_rec(SLOT_INTERIOR, target=TGT_INTERIOR),
+            mk_rec(SLOT_TERMINAL, target=TGT_TERMINAL),
+        ]
+    )
     return predict(
         dut,
         WBASE + 2 * SLOT_INTERIOR if start_pc is None else start_pc,
@@ -269,22 +276,43 @@ class TestCensusLaw:
         )
         assert perf["retry_total"] <= perf["triple_compared"]
 
-    def test_every_finalized_window_is_compared_exactly_once(self):
-        """The denominator law over several windows: `triple_compared ==
-        finalize_count` while nothing is voided.  Too few means some window shape
-        skips the compare; too many means it runs off something other than a
-        finalize."""
+    def test_every_compared_window_either_finalizes_or_retries(self):
+        """The denominator law over several windows, RESTATED by 2A.6 T7b B2b.
+
+        T7a could pin `triple_compared == finalize_count` because its compare
+        consumed nothing: every compared window went on to finalize. B2b gives the
+        comparison its RETRY line, so the denominator is now
+        `finalize_count + retry_total` — and a window counted in NEITHER term is a
+        compare that lost its result, which is the only thing this law can catch.
+        """
         b = build()
         arm_window(b)
         for _i in range(3):
             drive(b)
             settle(b)
         perf = perf_of(b)
-        assert perf["finalize_count"] == 3, perf
-        assert perf["triple_compared"] == perf["finalize_count"], (
-            f"compared {perf['triple_compared']} of "
-            f"{perf['finalize_count']} finalizes"
+        # MEASURED, three drives on this fixture: 2 finalize, 1 retries. The
+        # retried one is the SECOND drive — the first window pushed bits into the
+        # lookahead, so the batch read consults cells the arming never warmed, and
+        # the two tables then disagree about a direction. B2b then installs L2's
+        # cells into L1 (`retry_fill_cpred == 2`) and the third drive agrees. So
+        # this pin's own fixture now demonstrates the repair leg, which is a better
+        # claim than "three identical windows all finalize" — but it also means the
+        # count is not the law, and the sum below is.
+        assert perf["accept_count"] == 3, perf
+        assert (
+            perf["finalize_count"] >= 1
+        ), "nothing finalized, so the sum below is being proved by a zero"
+        assert perf["triple_compared"] == (
+            perf["finalize_count"] + perf["retry_total"]
+        ), (
+            f"compared {perf['triple_compared']} against "
+            f"{perf['finalize_count']} finalize + {perf['retry_total']} retry"
+            " — a compare that neither emitted nor retried"
         )
+        assert perf["voided_count"] == (
+            perf["void_squash"] + perf["void_retry"]
+        ), perf
 
 
 # ======================================================================
@@ -411,9 +439,9 @@ class TestCompareReadsTheFtsRange:
             "compare is reading the whole window where the FT is only its "
             f"forward part; {perf}"
         )
-        assert perf["l2_new_members"] == 0, (
-            "the behind-start record was counted as a new member of this FT"
-        )
+        assert (
+            perf["l2_new_members"] == 0
+        ), "the behind-start record was counted as a new member of this FT"
         assert perf["retry_total"] == 0, perf
 
     def test_the_l2_triple_applies_step_4bs_demote_too(self):
@@ -499,15 +527,18 @@ class TestTargetReason:
             br_type=BranchType.Return,
         )
         settle(b, extra=1)
-        drive(b, records=[
-            mk_rec(SLOT_INTERIOR, target=TGT_INTERIOR),
-            mk_rec(
-                SLOT_TERMINAL,
-                target=TGT_TERMINAL,
-                br_type=BranchType.Return,
-                is_return=True,
-            ),
-        ])
+        drive(
+            b,
+            records=[
+                mk_rec(SLOT_INTERIOR, target=TGT_INTERIOR),
+                mk_rec(
+                    SLOT_TERMINAL,
+                    target=TGT_TERMINAL,
+                    br_type=BranchType.Return,
+                    is_return=True,
+                ),
+            ],
+        )
         settle(b)
         perf = perf_of(b)
         assert perf["retry_target"] == 0, (
@@ -522,13 +553,21 @@ class TestTargetReason:
 
 
 class TestCompareConsumesNothing:
-    def test_the_emitted_record_still_carries_the_provisional_triple(self):
-        """The stop line of the package: a window whose L2 triple disagrees is
-        emitted with the PROVISIONAL triple, because RETRY is T7b."""
+    """Renamed in intent by 2A.6 T7b B2b, kept as one class so T7a's coverage
+    stays legible: the two pins that asserted "the compare consumes NOTHING"
+    asserted a law B2b was written to RETIRE, and they now pin its replacement
+    cause-for-cause rather than being deleted. `test_the_transport_dark_...`
+    below is unchanged: with `L2Enable=false` there is still no finalize stage
+    and so still no compare at all.
+    """
+
+    def test_an_agreeing_window_emits_the_provisional_triple_bit_for_bit(self):
+        """T7a's stop line, restated to what survives B2b: the emit NEVER corrects
+        a triple. A disagreeing window is no longer emitted with a stale triple —
+        it is not emitted at all (the next pin) — so an emitted record is still
+        exactly the one stage 1 carried."""
         b = build()
-        k_int, _k_term = arm_window(b)
-        seed_l2(b, k_int, STRONG_TAKEN)
-        settle(b, extra=0)
+        arm_window(b)
         resp = drive(b)
         settle(b, extra=2)
         assert resp.terminal_idx == 1, resp
@@ -537,14 +576,23 @@ class TestCompareConsumesNothing:
         assert rec.terminal_idx == resp.terminal_idx
         assert rec.end_pc == resp.end_pc
         assert rec.pred_target == resp.pred_target, (
-            "the finalized record was corrected by the L2 answer — that is the "
-            "retry leg, which T7a does not have"
+            "the finalized record was corrected by the L2 answer — finalize "
+            "re-derives nothing (§3.9); a disagreement must show up as NO "
+            "record, not as a rewritten one"
         )
-        assert perf_of(b)["retry_shape"] == 1
+        assert perf_of(b)["retry_shape"] == 0
 
-    def test_a_shape_retry_still_emits_and_drops_the_window(self):
-        """Nothing was killed: the census moved, the window finalized, and the
-        transport's own conservation is untouched."""
+    def test_a_shape_retry_emits_nothing_and_kills_the_window(self):
+        """§3.9's RETRY line in one pin: the disagreeing window allocates nothing,
+        emits nothing, leaves no record in the skid, and pays a void — and the
+        disagreement is REPAIRED rather than merely counted, which is the whole
+        difference between this and T7a's census.
+
+        The repair is what makes this a convergence claim and not a loop claim:
+        `retry_fill_cpred >= 1` says L2's cell was installed into L1, so the
+        re-entered stage 1 reads the vetoed direction and agrees. Measured on the
+        unbanked-shipped `median` bed, that is what turned 495 repeated
+        disagreements into 269 that each finished."""
         b = build()
         k_int, _k_term = arm_window(b)
         seed_l2(b, k_int, STRONG_TAKEN)
@@ -552,9 +600,39 @@ class TestCompareConsumesNothing:
         drive(b)
         settle(b)
         perf = perf_of(b)
-        assert perf["finalize_count"] == 1, perf
-        assert perf["voided_count"] == 0, perf
+        assert perf["retry_shape"] == 1, perf
+        assert perf["finalize_count"] == 0, (
+            "a vetoed window finalized — §3.9 puts the compare ABOVE the "
+            "allocation and the emit, so this is the retry failing to return"
+        )
+        assert b.finalized_record(0) is None, (
+            "the skid holds a record for a window §3.9 killed; BAC would insert "
+            "a path the L2 stage vetoed"
+        )
+        assert (
+            perf["voided_count"] >= 1 and perf["void_retry"] >= 1
+        ), f"the kill set ran without paying its census: {perf}"
+        assert perf["voided_count"] == (
+            perf["void_squash"] + perf["void_retry"]
+        ), (
+            "`voided_count` is the sum of the two causes and nothing else: a "
+            "kill that lands in only one of the three columns makes the "
+            "transport law `accept == finalize + voided + live` unfalsifiable"
+        )
         assert perf["provisional_alloc"] == 0, perf
+        assert perf["retry_fill_cpred"] >= 1, (
+            "the retry repaired NOTHING on the counter table, so the re-entered "
+            "stage 1 reads the same cells and retries forever — measured, this "
+            "is the leg that fires at shipped capacity"
+        )
+        assert perf["retry_fill_btb"] >= 1, (
+            "§3.9's fill is independent of the retry decision, and a retry that "
+            "skips it re-probes an array that still lacks the record"
+        )
+        pulse = b.retry_pending(0)
+        assert pulse is not None and pulse.window_base == (
+            WBASE
+        ), f"§1.8's retry payload did not name this window: {pulse}"
 
     def test_the_transport_dark_increments_none_of_it(self):
         """With `L2Enable=false` there is no finalize stage, so no compare.  The
@@ -572,9 +650,9 @@ class TestCompareConsumesNothing:
         settle(b)
         perf = perf_of(b)
         assert all(perf[k] == 0 for k in REASONS), perf
-        assert perf["predicted_ft"] > 0, (
-            "the dark run predicted nothing, so the zeros above prove nothing"
-        )
+        assert (
+            perf["predicted_ft"] > 0
+        ), "the dark run predicted nothing, so the zeros above prove nothing"
 
 
 # ======================================================================

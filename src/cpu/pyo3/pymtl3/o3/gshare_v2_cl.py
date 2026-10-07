@@ -51,15 +51,16 @@ Layer discipline (CL 5-layer pattern)
 from pymtl3 import *
 
 from .interfaces.bpu_cpred_ifc_v2 import (
-    bank_field,
-    counter_step,
     CPredBatchLookupReq,
     CPredBatchLookupResp,
     CPredChkptAllocReq,
+    CPredFillReqV2,
     CPredSetGhrReq,
     CPredSquashToReqV2,
     CPredTrainReqV2,
     CPredUpdateHistReqV2,
+    bank_field,
+    counter_step,
     sat_in_dir,
     slot_fold_for,
 )
@@ -205,9 +206,10 @@ class GshareV2CL(Component):
         # value (it is what the install-visibility gate needs without a bypass), so
         # it is not rejected — R1's point is that depth >1 only becomes affordable
         # BECAUSE of the bypass, and a sweep has to be able to sit at 1.
-        if cfg_train_buf_depth < 1 or (
-            cfg_train_buf_depth & (cfg_train_buf_depth - 1)
-        ) != 0:
+        if (
+            cfg_train_buf_depth < 1
+            or (cfg_train_buf_depth & (cfg_train_buf_depth - 1)) != 0
+        ):
             raise ValueError(
                 f"cfg_train_buf_depth must be a power of 2 >= 1, got "
                 f"{cfg_train_buf_depth} (ADR-0050 R3: the knob names a bank's "
@@ -356,6 +358,14 @@ class GshareV2CL(Component):
         s._pending_set_ghr_count = 0
         s._pending_squash_to_req = [None] * cfg_max_pending_updates
         s._pending_squash_to_count = 0
+        # 2A.6 T7b B2b — the two RETRY legs. `retry_restore` is a single LEVEL
+        # because it is one event per cycle at most (3.9 retries the OLDEST window
+        # only, and a second retry cannot be issued before the first has been
+        # consumed) and an array would invite two of them in one cycle. `fill`
+        # is an array because a window has k members and each is one cell.
+        s._pending_retry_restore = False
+        s._pending_fill_req = [None] * cfg_max_pending_updates
+        s._pending_fill_count = 0
 
         # --- Committed state ---
         s._state_counters = [0] * cfg_num_counters
@@ -452,6 +462,20 @@ class GshareV2CL(Component):
         s._next_bank_writes = [0] * cfg_num_banks
         s._state_bank_writes_landed = [0] * cfg_num_banks
         s._next_bank_writes_landed = [0] * cfg_num_banks
+        # 2A.6 T7b B2b: a FILL is a THIRD writer on this array and it is not a train,
+        # so it gets its own column and its own collision name. `bank_installs` counts
+        # cells installed by §3.9's retry repair; `fill_train_collisions` counts the
+        # cycles where a bank was asked for a fill AND for a train write — §3.9's
+        # `fill -> update` priority, named at the bank that lost, exactly the way
+        # `btb_l1_fill_port_lost` names it on the BTB. It is counted, not asserted:
+        # one write port per bank, so a collision costs the update, permanently (D5).
+        s._pending_bank_installs = [0] * cfg_num_banks
+        s._state_bank_installs = [0] * cfg_num_banks
+        s._next_bank_installs = [0] * cfg_num_banks
+        s._state_fill_train_collisions = 0
+        s._next_fill_train_collisions = 0
+        s._state_cpred_fills = 0
+        s._next_cpred_fills = 0
         s._state_port_read_accesses = 0
         s._state_port_read_collisions = 0
         s._state_port_write_collisions = 0
@@ -706,7 +730,43 @@ class GshareV2CL(Component):
             if s.chkpt is not None and 0 <= req.ckpt_idx < s.chkpt_depth():
                 s.chkpt_squash_to(s._cfg_tid_implicit, req.ckpt_idx)
 
+        def _retry_restore_req_method():
+            """2A.6 T7b B2b — §3.9's `lookahead views <- front`, one LEVEL.
+
+            The caller is the BPU's RETRY line, never a test and never the engine
+            deciding for itself: the front view is only meaningful to the block that
+            knows which window is finalizing.  It is a LEVEL rather than a counted
+            array because 3.9 retries the OLDEST in-flight window only, so at most one
+            restore can be issued per cycle, and a second one would be a statement that
+            two windows of one thread finalized in one cycle — which is the transport
+            law `up_process` already enforces.  Asserting here is what makes that a
+            failure rather than a silently-coalesced pair.
+            """
+            assert not s._pending_retry_restore, (
+                "GshareV2CL §3.9: a second retry_restore arrived in the cycle before "
+                "the first was drained. finalize is one window per thread per cycle "
+                "and a retry restores the OLDEST one, so two restores in one cycle "
+                "means the transport's own ordering broke."
+            )
+            s._pending_retry_restore = True
+
+        def _fill_req_method(req):
+            """2A.6 T7b B2b — §3.9's `L1 <- L2 fill` on the counter array.
+
+            Buffers one cell install; `up_process` step 4b applies it after the
+            arbitration so the fill wins the write port over a same-cycle train.
+            """
+            slot = s._pending_fill_count
+            assert slot < s._cfg_max_pending_updates, (
+                f"GshareV2CL: pending fill buffer full "
+                f"(max={s._cfg_max_pending_updates}) — a §3.9 fill is never "
+                "droppable, so this is a sizing bug, not backpressure"
+            )
+            s._pending_fill_req[slot] = req
+            s._pending_fill_count = slot + 1
+
         # --- The frozen §1.6.2 port surface ---
+
         # R20 waived: the pending vector this writes is a per-bank ACCUMULATOR,
         # not a bounded queue — one slot per bank, `+= 1` per arrival, drained and
         # zeroed by `up_process` every cycle.  There is no capacity to overflow and
@@ -714,11 +774,14 @@ class GshareV2CL(Component):
         # same reasoning as the BTB banks' `window_req` waiver (#52).
         # cl_check: allow=R20
         s.batch_lookup_req = CalleeIfcCL(
-            method=_batch_lookup_method, rdy=lambda: True, Type=CPredBatchLookupReq
+            method=_batch_lookup_method,
+            rdy=lambda: True,
+            Type=CPredBatchLookupReq,
         )
         s.update_hist_req = CalleeIfcCL(
             method=_update_hist_req_method,
-            rdy=lambda: s._pending_update_hist_count < len(s._pending_update_hist),
+            rdy=lambda: s._pending_update_hist_count
+            < len(s._pending_update_hist),
             Type=CPredUpdateHistReqV2,
         )
         s.advance_front_req = CalleeIfcCL(
@@ -744,8 +807,23 @@ class GshareV2CL(Component):
         )
         s.squash_to_req = CalleeIfcCL(
             method=_squash_to_req_method,
-            rdy=lambda: s._pending_squash_to_count < len(s._pending_squash_to_req),
+            rdy=lambda: s._pending_squash_to_count
+            < len(s._pending_squash_to_req),
             Type=CPredSquashToReqV2,
+        )
+        # 2A.6 T7b B2b: the two RETRY legs. Both are new surfaces, and §1.6.2's
+        # freeze note is the same one T7b's B1 already crossed for
+        # `advance_front_req` — the multi-cycle configuration post-dates the table,
+        # and a port that names the edge is better than a mode flag on an old one.
+        s.retry_restore_req = CalleeIfcCL(
+            method=_retry_restore_req_method,
+            rdy=lambda: not s._pending_retry_restore,
+            Type=None,
+        )
+        s.fill_req = CalleeIfcCL(
+            method=_fill_req_method,
+            rdy=lambda: s._pending_fill_count < len(s._pending_fill_req),
+            Type=CPredFillReqV2,
         )
         # ANB entry-alloc path (§3.1 entry): the stored image IS the value
         # passed — the LIVE register read at this cycle, H0 of the new BB (I1).
@@ -784,10 +862,14 @@ class GshareV2CL(Component):
         # there is no list HERE to ask about (2A.4' T6).
         if cfg_chkpt_reader is None:
             s.checkpoint_empty_req = CalleeIfcCL(
-                method=lambda tid: s.chkpt_is_empty(tid), rdy=lambda: True, Type=None
+                method=lambda tid: s.chkpt_is_empty(tid),
+                rdy=lambda: True,
+                Type=None,
             )
             s.checkpoint_head_req = CalleeIfcCL(
-                method=lambda tid: s.chkpt_head(tid), rdy=lambda: True, Type=None
+                method=lambda tid: s.chkpt_head(tid),
+                rdy=lambda: True,
+                Type=None,
             )
 
         # ------------------------------------------------------------------
@@ -817,9 +899,10 @@ class GshareV2CL(Component):
             for b in range(s._cfg_num_banks):
                 s._next_bank_reads[b] = s._state_bank_reads[b]
                 s._next_bank_writes[b] = s._state_bank_writes[b]
-                s._next_bank_writes_landed[b] = (
-                    s._state_bank_writes_landed[b]
-                )
+                s._next_bank_writes_landed[b] = s._state_bank_writes_landed[b]
+                s._next_bank_installs[b] = s._state_bank_installs[b]
+            s._next_fill_train_collisions = s._state_fill_train_collisions
+            s._next_cpred_fills = s._state_cpred_fills
             s._next_port_read_accesses = s._state_port_read_accesses
             s._next_port_read_collisions = s._state_port_read_collisions
             s._next_port_write_collisions = s._state_port_write_collisions
@@ -864,6 +947,18 @@ class GshareV2CL(Component):
                     s._do_advance_front(s._pending_advance_front[i])
             s._pending_advance_front_count = 0
 
+            # 1c. retry_restore: 3.9's `lookahead views <- front`. It sits BELOW the
+            #     lookahead's own drain (step 1) on purpose: a retry kills the window
+            #     that pushed those bits THIS cycle along with every younger one, so the
+            #     restore has to be the last writer of the cycle to be a RESTORE rather
+            #     than a rewind. It sits ABOVE set_ghr (step 2) for the opposite reason:
+            #     a corrective is commit-domain truth and outranks a speculative undo,
+            #     and both views are moved there so the two agree again.
+            if s._pending_retry_restore:
+                s._pending_retry_restore = False
+                for tid in range(s._cfg_num_threads):
+                    s._next_ghr[tid] = s._state_ghr_front[tid]
+
             # 2. set_ghr: the corrective's absolute re-advanced image (§3.4-3).
             for i in range(s._cfg_max_pending_updates):
                 if i < s._pending_set_ghr_count:
@@ -894,6 +989,19 @@ class GshareV2CL(Component):
             #    the occurrence applies as it always did.
             s._train_arbitrate()
             s._pending_train_count = 0
+
+            # 4b. fill: 3.9's `L1 <- L2` repair on the counter array, issued by a
+            #       RETRY. AFTER the arbitration, which is the whole content of 3.9's
+            #       `fill -> update` priority on this array: a bank asked for both in
+            #       one cycle keeps the fill and loses the update, and the loss is
+            #       counted (`fill_train_collisions`) rather than hidden, because D5
+            #       says a counter occurrence lost at any leg is permanent. It is also
+            #       why a fill does not enter D3's train buffer at all — a value that
+            #       may sit in a queue is a 3.9 fill that may not land.
+            for i in range(s._cfg_max_pending_updates):
+                if i < s._pending_fill_count:
+                    s._do_fill(s._pending_fill_req[i])
+            s._pending_fill_count = 0
 
             # 5. ADR-0050 D2: fold THIS cycle's port arrivals into the census.
             #    LAST, because step 4 is what buffers the writes; and the pending
@@ -940,8 +1048,14 @@ class GshareV2CL(Component):
                     wcoll = wr - 1 if wr > 1 else 0
                 else:
                     ops = rd
-                    served = s._cfg_read_ports if ops >= s._cfg_read_ports else ops
-                    over = ops - s._cfg_read_ports if ops > s._cfg_read_ports else 0
+                    served = (
+                        s._cfg_read_ports if ops >= s._cfg_read_ports else ops
+                    )
+                    over = (
+                        ops - s._cfg_read_ports
+                        if ops > s._cfg_read_ports
+                        else 0
+                    )
                     wcoll = wr - 1 if wr > 1 else 0
                 s._next_port_read_accesses = (
                     s._next_port_read_accesses + served
@@ -949,21 +1063,23 @@ class GshareV2CL(Component):
                 s._next_port_read_collisions = (
                     s._next_port_read_collisions + over
                 )
-                if wr > 0 and s._cfg_write_shares_port and ops > s._cfg_read_ports:
+                if (
+                    wr > 0
+                    and s._cfg_write_shares_port
+                    and ops > s._cfg_read_ports
+                ):
                     # Read-first on a shared port: the predict is served and the
                     # TRAIN is what waits. This is D3's buffer becoming reachable,
                     # counted rather than assumed.
-                    s._next_port_train_defers = (
-                        s._next_port_train_defers + (ops - s._cfg_read_ports)
+                    s._next_port_train_defers = s._next_port_train_defers + (
+                        ops - s._cfg_read_ports
                     )
                 if wcoll:
                     s._next_port_write_collisions = (
                         s._next_port_write_collisions + wcoll
                     )
                 if pdrd > 0 and wr > 0:
-                    s._next_port_rw_conflicts = (
-                        s._next_port_rw_conflicts + 1
-                    )
+                    s._next_port_rw_conflicts = s._next_port_rw_conflicts + 1
                 s._next_bank_reads[b] = s._next_bank_reads[b] + rd
                 s._next_bank_writes[b] = s._next_bank_writes[b] + wr
                 s._next_port_rmw_reads = s._next_port_rmw_reads + rmw
@@ -973,6 +1089,17 @@ class GshareV2CL(Component):
                 s._pending_rmw_reads[b] = 0
                 s._pending_window_reads[b] = 0
                 s._pending_bank_writes[b] = 0
+                # 2A.6 T7b B2b: the fill leg of the census. A fill is not a train, so
+                # it never enters `bank_writes` / the D3 buffer columns, and the only
+                # §3.9 fact it shares with a train is that both want the write port.
+                inst = s._pending_bank_installs[b]
+                if inst > 0 and wr > 0:
+                    s._next_fill_train_collisions = (
+                        s._next_fill_train_collisions + 1
+                    )
+                s._next_bank_installs[b] = s._next_bank_installs[b] + inst
+                s._next_cpred_fills = s._next_cpred_fills + inst
+                s._pending_bank_installs[b] = 0
                 s._next_bank_writes_landed[b] = (
                     s._next_bank_writes_landed[b]
                     + s._pending_bank_writes_landed[b]
@@ -1000,10 +1127,21 @@ class GshareV2CL(Component):
         # constraint's.
         s.add_constraints(
             M(s.update_hist_req) < U(up_process),
+            M(s.advance_front_req) < U(up_process),
+            M(s.retry_restore_req) < U(up_process),
+            M(s.fill_req) < U(up_process),
             M(s.train_req) < U(up_process),
             M(s.set_ghr_req) < U(up_process),
             M(s.squash_to_req) < U(up_process),
         )
+
+        # 2A.6 T7b B2b: the two retry legs are called from inside the BPU's
+        # `up_process` (its `_do_finalize`), not from a test harness, so the edge that
+        # matters is the one the BPU already declares — `U(bpu.up_process) <
+        # U(cpred.up_process)`. Stated here too because a callee whose buffered write
+        # can be drained before it is written is #42's defect class, and an
+        # `advance_front_req` constraint was MISSING when B1 landed the port: with the
+        # transport dark nothing ever called it, so nothing could show the gap.
 
         # ------------------------------------------------------------------
         # @update_ff — state commit (Layer 5)
@@ -1038,6 +1176,10 @@ class GshareV2CL(Component):
                 s._pending_set_ghr_count = 0
                 s._pending_squash_to_req = [None] * cfg_max_pending_updates
                 s._pending_squash_to_count = 0
+                # 2A.6 T7b B2b: R17 — the two retry legs' buffers mirror construct.
+                s._pending_retry_restore = False
+                s._pending_fill_req = [None] * cfg_max_pending_updates
+                s._pending_fill_count = 0
                 # R17: the reset arm mirrors `construct` exactly, census included
                 # — a port census that survives a reset would report a run that
                 # never happened.
@@ -1052,6 +1194,13 @@ class GshareV2CL(Component):
                 s._pending_window_hits = [0] * cfg_num_banks
                 s._state_bank_writes_landed = [0] * cfg_num_banks
                 s._next_bank_writes_landed = [0] * cfg_num_banks
+                s._pending_bank_installs = [0] * cfg_num_banks
+                s._state_bank_installs = [0] * cfg_num_banks
+                s._next_bank_installs = [0] * cfg_num_banks
+                s._state_fill_train_collisions = 0
+                s._next_fill_train_collisions = 0
+                s._state_cpred_fills = 0
+                s._next_cpred_fills = 0
                 s._state_bank_reads = [0] * cfg_num_banks
                 s._state_bank_writes = [0] * cfg_num_banks
                 s._next_bank_reads = [0] * cfg_num_banks
@@ -1112,6 +1261,9 @@ class GshareV2CL(Component):
                     s._state_bank_writes_landed[b] = (
                         s._next_bank_writes_landed[b]
                     )
+                    s._state_bank_installs[b] = s._next_bank_installs[b]
+                s._state_fill_train_collisions = s._next_fill_train_collisions
+                s._state_cpred_fills = s._next_cpred_fills
                 s._state_port_read_accesses = s._next_port_read_accesses
                 s._state_port_read_collisions = s._next_port_read_collisions
                 s._state_port_write_collisions = s._next_port_write_collisions
@@ -1498,9 +1650,7 @@ class GshareV2CL(Component):
             # cycle of latency on the counter, which is the quantity R10's sweep
             # could not express while the defers column was only demand.
             if before[b] > 0 and s._buf_count(b) >= before[b]:
-                s._next_train_buf_requeued = (
-                    s._next_train_buf_requeued + 1
-                )
+                s._next_train_buf_requeued = s._next_train_buf_requeued + 1
 
         for i in range(s._cfg_max_pending_updates):
             if i >= s._pending_train_count:
@@ -1521,9 +1671,7 @@ class GshareV2CL(Component):
             s._pending_bank_writes[bank] = s._pending_bank_writes[bank] + 1
             if port_busy[bank]:
                 s._buf_enqueue(bank, idx, taken, 0, 0)
-                s._next_train_buf_enqueued = (
-                    s._next_train_buf_enqueued + 1
-                )
+                s._next_train_buf_enqueued = s._next_train_buf_enqueued + 1
             else:
                 # The bank is free: this cycle is the RMW's read. Compose over the
                 # committed cell plus everything older in the queue, park the entry
@@ -1583,6 +1731,17 @@ class GshareV2CL(Component):
             # left to a reader who has to know two columns used to be one.
             "bank_writes_landed": list(s._state_bank_writes_landed),
             "port_writes_landed": landed,
+            # 2A.6 T7b B2b: the §3.9 fill leg. `bank_installs` is a per-bank vector of
+            # cells REWRITTEN by a retry (never a train), `cpred_fills` its total, and
+            # `fill_train_collisions` counts the banks that were asked for a fill and a
+            # train write in the same cycle — §3.9's `fill -> update` priority, named at
+            # the loser the way `btb_l1_fill_port_lost` names it on the BTB. It is NOT
+            # in D5's train identity: a fill has no resolve behind it, so folding it into
+            # `writes + law_skipped + skid_full == resolve_train - filtered` would make
+            # that sum depend on an event it says nothing about.
+            "bank_installs": list(s._state_bank_installs),
+            "cpred_fills": s._state_cpred_fills,
+            "fill_train_collisions": s._state_fill_train_collisions,
             "port_rmw_reads": s._state_port_rmw_reads,
             "port_ops": s._state_port_ops,
             "port_train_defers": s._state_port_train_defers,
@@ -1633,7 +1792,9 @@ class GshareV2CL(Component):
         `bimodal_v2_cl.py` uses, and the v1 information content (`{valid, ghr}`
         without v1's redundant `tid`).
         """
-        return s.chkpt_alloc_sm(s._cfg_tid_implicit, (True, ghr & s._cfg_ghr_mask))
+        return s.chkpt_alloc_sm(
+            s._cfg_tid_implicit, (True, ghr & s._cfg_ghr_mask)
+        )
 
     def _chkpt_ghr_at(s, tid, idx):
         """Stored H0 image at `idx`, or None when the slot is not live.
@@ -1653,7 +1814,8 @@ class GshareV2CL(Component):
     def _do_update_hist(s, req):
         """One speculative GHR push: `_next_ghr = (_next_ghr << 1) | bit`."""
         s._next_ghr[s._cfg_tid_implicit] = (
-            (s._next_ghr[s._cfg_tid_implicit] << 1) | (1 if req.taken_bit else 0)
+            (s._next_ghr[s._cfg_tid_implicit] << 1)
+            | (1 if req.taken_bit else 0)
         ) & s._cfg_ghr_mask
 
     def _do_advance_front(s, req):
@@ -1668,6 +1830,28 @@ class GshareV2CL(Component):
             (s._next_ghr_front[s._cfg_tid_implicit] << 1)
             | (1 if req.taken_bit else 0)
         ) & s._cfg_ghr_mask
+
+    def _do_fill(s, req):
+        """2A.6 T7b B2b: install ONE cell from cPred-L2's value.
+
+        A fill is a WRITE, not a read-modify-write (ruled 2026-10-07), which is the
+        whole difference from `_do_train`: no RMW read is charged, no step is computed,
+        and no place in D3's buffer is needed. The value is the L2 stage's own cell,
+        carried by the requester from the window read it had already performed, so this
+        is §3.9's "no 2nd lookup" honoured rather than a new access pattern.
+
+        The index is computed from `req.ghr` — the retried window's carried `tag_image`
+        — and never from the live register. That is the H0-reader rule (§0) moved from a
+        train to a fill, and it is load-bearing twice over: it is the same expression the
+        accept leg uses, so the repaired cell is the cell the re-issued predict will read;
+        and after §3.9's `lookahead <- front` the live register holds that very image
+        again, so a fill at the live register would happen to agree — which is exactly the
+        kind of coincidence that stops holding the day the restore moves a cycle.
+        """
+        idx = s._counter_index(req.key, req.ghr)
+        bank = s._bank_of_index(idx)
+        s._pending_bank_installs[bank] = s._pending_bank_installs[bank] + 1
+        s._next_counters[idx] = req.value
 
     def _do_train(s, req, slot):
         """Apply one training occurrence to the counter shadow.

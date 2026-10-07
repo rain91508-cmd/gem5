@@ -28,8 +28,8 @@ sys.path.insert(0, os.path.dirname(__file__))
 from o3.bpred_unit_v2_cl import NO_CKPT  # noqa: E402
 from o3.interfaces.bpu_predict_ifc_v2 import (  # noqa: E402
     NO_BB_IDX,
-    BPUPredictFTResp,
     BPUFinalizedRecord,
+    BPUPredictFTResp,
     BPUProvisionalResp,
 )
 from o3.interfaces.ftq_ctrl_ifc import FTQInsertReq  # noqa: E402
@@ -39,6 +39,7 @@ from test_bpred_unit_v2_cl import (  # noqa: E402
     ckpt_count,
     ft_req,
     mk_rec,
+    predict_armed,
     rows,
 )
 
@@ -68,8 +69,27 @@ def build(**over):
 
 
 def accept(dut, start_pc, records, tid=0):
-    """One `predict_ft` call exactly as BAC issues it (§1.1/§1.8)."""
+    """One `predict_ft` call exactly as BAC issues it (§1.1/§1.8).
+
+    2A.6 T7b B2b turned this into the DELIBERATELY-UNARMED form: it hands the BPU
+    a record list and installs nothing, so the L2 probe answers with an empty
+    window. That is fine for a pin about the ACCEPT leg (which is most of them
+    here) and wrong for a pin that then expects a FINALIZE — with the retry live,
+    an L2 that holds no record for a window L1 nominates a terminal in is a shape
+    disagreement, and a disagreement now kills the window. Use `accept_armed`.
+    """
     return dut.predict_ft(ft_req(start_pc, records, tid))
+
+
+def accept_armed(dut, start_pc, records, tid=0):
+    """`accept()` with the window's records installed in BOTH arrays first.
+
+    §3.9's `L1 ⊆ L2` is what makes a finalize reachable at all: a standalone
+    fixture that seeds only the request payload invents the state
+    allocate-always-in-L2 declares unreachable, and after B2b inventing it has a
+    consequence (the window retries) rather than being invisible.
+    """
+    return predict_armed(dut, start_pc, records, tid=tid)
 
 
 def one_member(offset=0, target=0x9000):
@@ -189,20 +209,17 @@ class TestT1AcceptAllocatesNothing:
             "§1.8: a provisional response carries NO row index.  The sentinel "
             "is the absence; the row is created by finalize."
         )
-        assert "bb_idx" not in (
-            "in_flight_id",
-            "window_base",
-            "terminal_idx",
-            "end_pc",
-            "pred_target",
-        ) and set(
-            [
-                f.name
-                for f in dataclasses.fields(BPUProvisionalResp)
-                if f.name
-                not in ("valid", "accepted", "hist_full", "bb_idx")
-            ]
-        ) == {
+        # `bb_idx` is excluded by the comprehension's own filter, so the claim that
+        # used to sit to the left of this (`"bb_idx" not in ("in_flight_id", ...)`)
+        # was a membership test on a literal tuple -- constant True, and about nothing.
+        # It is gone rather than restated: `prov_fields == {...}` below already says
+        # `bb_idx` is not among the provisional fields.
+        prov_fields = {
+            f.name
+            for f in dataclasses.fields(BPUProvisionalResp)
+            if f.name not in ("valid", "accepted", "hist_full", "bb_idx")
+        }
+        assert prov_fields == {
             "in_flight_id",
             "window_base",
             "terminal_idx",
@@ -292,8 +309,10 @@ class TestT1FinalizeAllocatesOnce:
 
     def test_the_emitted_triple_is_the_records_own_one_bit_for_bit(self):
         dut = build()
-        resp = accept(dut, WBASE, taken_member())
-        assert resp.terminal_idx == 1, "the always-taken member is the terminal"
+        resp = accept_armed(dut, WBASE, taken_member())
+        assert (
+            resp.terminal_idx == 1
+        ), "the always-taken member is the terminal"
         carried = dict(accepted_window(dut))
         settle(dut)
         rec = dut.finalized_record(0)
@@ -307,15 +326,19 @@ class TestT1FinalizeAllocatesOnce:
             carried["pred_target"],
         ), (
             "finalize RE-DERIVES nothing: §3.9's emit line forwards the "
-            "record's provisional triple unchanged (the compare that would "
-            "overwrite it is T3's retry, not T1's)"
+            "record's provisional triple unchanged. B2b did not weaken this — "
+            "the retry it added does not OVERWRITE the triple either, it "
+            "declines to emit at all, so an emitted record is still exactly "
+            "the one stage 1 carried (the window is armed in both arrays "
+            "here for that reason: an L2 that never held this branch would "
+            "now veto it instead of agreeing)"
         )
         assert rec.pred_target == 0x9000
         assert rec.branch_taken is True and rec.is_branch is True
 
     def test_the_finalized_record_is_ftqinsertreq_shaped(self):
         dut = build()
-        accept(dut, WBASE, taken_member(cond_offset=0, term_offset=4))
+        accept_armed(dut, WBASE, taken_member(cond_offset=0, term_offset=4))
         settle(dut)
         rec = dut.finalized_record(0)
         need = {
@@ -381,7 +404,9 @@ class TestT1BoundAndOrder:
             "any-tid reduction, so the two cannot disagree about a cycle"
         )
         before_alloc = pending_allocs(dut)
-        with pytest.raises(RuntimeError, match="while `predict_ft.rdy\\(\\)` is False"):
+        with pytest.raises(
+            RuntimeError, match="while `predict_ft.rdy\\(\\)` is False"
+        ):
             accept(dut, SECOND, one_member())
         assert accepted_window(dut)["window_base"] == WBASE, (
             "the outstanding record was NOT overwritten — at this bound the "
@@ -394,9 +419,10 @@ class TestT1BoundAndOrder:
         assert dut._pending_accept[0] == 1, "one accept mark, not two"
         settle(dut)
         perf = dut.get_perf()
-        assert (perf["accept_count"], perf["finalize_count"]) == (1, 1), (
-            "the violating accept is neither an accept nor a finalize"
-        )
+        assert (perf["accept_count"], perf["finalize_count"]) == (
+            1,
+            1,
+        ), "the violating accept is neither an accept nor a finalize"
         assert perf["predict_refused_cycles"] == 0, (
             "armed, NOTHING pulses `predict_refused` any more: §3.9 retired the "
             "predict reject and the bound became a raise, so that census is a "
@@ -439,9 +465,9 @@ class TestT1BoundAndOrder:
         # to consume, so the census cannot move.
         idle = dut.get_perf()["finalize_count"]
         settle(dut, ticks=3)
-        assert dut.get_perf()["finalize_count"] == idle, (
-            "at most one record per cycle, and zero records with zero windows"
-        )
+        assert (
+            dut.get_perf()["finalize_count"] == idle
+        ), "at most one record per cycle, and zero records with zero windows"
 
 
 class TestT1CensusIsSeverable:
@@ -460,9 +486,9 @@ class TestT1CensusIsSeverable:
         dut.alloc_entry_pair(0, 0, "accept")
         assert dut._pending_provisional_alloc[0] == 1
         settle(dut)
-        assert dut.get_perf()["provisional_alloc"] == 1, (
-            "the census is counted and stays counted; it is not a dead wire"
-        )
+        assert (
+            dut.get_perf()["provisional_alloc"] == 1
+        ), "the census is counted and stays counted; it is not a dead wire"
 
     def test_count_equality_ties_accept_to_finalize_to_allocation(self):
         """2A.4' T3b RULING 2 restates the criterion this pin asserts: the
@@ -484,13 +510,13 @@ class TestT1CensusIsSeverable:
                 f"window {i}: a window was voided with no kill set raised — the "
                 "void census has a site this run never reaches"
             )
-            assert perf["accept_count"] == (
-                perf["finalize_count"] + perf["voided_count"]
-            ) == i + 1, f"window {i}: the transport census law broke"
             assert (
-                perf["finalize_count"]
-                == perf["alloc_total"]
+                perf["accept_count"]
+                == (perf["finalize_count"] + perf["voided_count"])
                 == i + 1
+            ), f"window {i}: the transport census law broke"
+            assert (
+                perf["finalize_count"] == perf["alloc_total"] == i + 1
             ), f"window {i}: finalize and allocation censuses diverged"
             assert perf["provisional_alloc"] == 0
         assert rows(dut) == 4 and ckpt_count(dut) == 4
@@ -528,6 +554,6 @@ class TestT1ControlIsTheSynchronousPath:
         dut = build(cfg_l2_enable=False)
         assert dut.predict_ft.rdy() is True
         accept(dut, WBASE, one_member())
-        assert dut.predict_ft.rdy() is False, (
-            "unchanged §1.1 protocol guard: one call per FT per cycle"
-        )
+        assert (
+            dut.predict_ft.rdy() is False
+        ), "unchanged §1.1 protocol guard: one call per FT per cycle"
