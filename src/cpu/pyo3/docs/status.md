@@ -25,6 +25,60 @@ stale records. Plus 19 C1s, concentrated in route-side W-row half-applications (
 one architect decision (F1-2), one ruled-shape choice (F1-1), one clause (F1-3), one ~40-item text
 pass, then re-run the flag census + W-row seam matrix.
 
+**Two independent panels reviewed the same HEAD (`eabc1d9e62`) in parallel — this entry and the one
+below are the two verdicts. Their ID spaces do not correspond (`BLK-n`, and the finding counts, differ);
+read them as cross-confirmation, not as one register. Points both reached independently: the swapped
+`is_before` operands, the pre-STA `nsLsElem` credit return, the half-applied scalar `nsLsElem` figure, and
+that "ZERO OPEN FLAGS" is false at HEAD.**
+
+***
+
+Last updated: 2026-10-07 (**LSQv2 post-§19 REVIEW RAN — the set is faithful on mechanism, NOT yet
+buildable: 5 BLOCKERs, ~30 HIGHs.** Report `docs/reviews/lsqv2-post-grill-2026-10-06/20_CONSOLIDATED_REVIEW_PANEL_B.md`
+(panel of 10 per-family/cross-cut reviewers + a 13-claim verification auditor `11_VERIFICATION.md`).
+
+**Confirmed good:** ADR 0043's ruled numbers all located; CRLF=0 ×15; §0–§9 structure unchanged; no live
+bare-`W6` cite; `rar_reg` gone from parent `W6a`; the ORB residency seam and the shared key spaces
+(`uop_id`, `sq_phys_idx`, `sq_snap`) are uniform; all 28 parent W-rows have both sides.
+
+**The dominant defect is an application pattern, not a missing ruling:** §14 G-2 / §15 R4 / §16
+g-1,g-P6,g-L13,g-L15 / §18 g-9 / §19 g-7,g-10 landed in each file's §8 closure register but **not in the
+normative section the ADR names as their home** — 21 live "still open" presentations across 7 files, so
+ADR 0043's "ALL SECTIONS APPLIED; ZERO OPEN FLAGS" is false. Supersession residue sits one level down
+(the §0 role sentence / interface census row): `rar_reg` at `LRQ:9/:28`, the deleted UnalignQueue still
+arguing at `StoreUnit:218`, `Block:80`'s struck "RAW nuke + replay", `CONTEXT.md:707–712/:797` still
+describing it as live, `PSQ:52/:203` "four frontiers".
+
+**Five BLOCKERs (main-agent verified verbatim):** **B1** `Block:57`'s `is_before` has its operands
+swapped — the set's self-declared ONLY definition of ~71 uses, inverted vs its own prose and ADR
+0042:82, so every frontier gate clears a window early [2-panel]. **B2** `LoadUnit:72`/`Block:279`: the
+read port gained G-2's VLEN width but never the store side's `bank_map`, so a cflow read is
+unformable while every `[g-5] CLOSED` tombstone rests on the write half. **B3** the pre-STA-squash
+`nsLsElem` return has no transport (`reserve_credits` carries no `vsq_id`; `sta_nsLsElem` is written
+only by `write_addr`) — G-10's leak survives and §6's "zero net drift" cannot pass [2-panel].
+**B4** `VSQ:103/:48` vs `:171`: the free step fires only on the `uop_drained`/last-pop edge, yet a
+zero-cflow placeholder's free is merely *asserted* — `allocated` sticks, `vsq_free` never returns.
+**B5** §18's g-9 reached only the StoreSetCL tombstone; `:25` still orders "the grill did not rule it …
+do not invent a name, address or default", and the ruled `VEC_LFST_ENABLE` interface row has no home.
+
+**Record layer:** 4 of 7 in-spec "grep = 0 / verified" attestations are falsified (two are unachievable
+— the token occurs only inside the attesting sentence); §19's admitted `nsLsElem` fix is itself
+half-applied (`parent:175` still says 1 credit; `CONTEXT.md:624/:712` agree). The `W4a`/`W4b` site-3
+attribution conflict **originates in ADR §17's own text** and needs ADR reconciliation before any sweep.
+
+**NOTE — a second review panel ran concurrently in the same folder** (six-family scheme;
+`02_store.md`, `03a/03b/04/05a/06a/06b`, `00_MAINAGENT_FINDINGS.md` `MA-*`,
+`00_CONSOLIDATED_REVIEW.md` `STG-*`/`XC-*`). Its main agent cross-read our reports and adopted some
+(`MA-12 = BLK-17`); it independently reached our B1 (`MA-11`), B3 (`STG-3`) and the `nsLsElem` twin
+(`MA-13`), and adds an ADR-internal residue (its `MA-14`: §13 R5 still carries wording §14 G-6 struck).
+**Do not merge the two ID spaces** — `BLK-n` means different things in each.
+
+**Queued:** Pass-1 = B1–B4 (2 need architect rulings: the read-port extension, the credit-return owner;
+plus the `W4a`/`W4b` ADR reconciliation) → Pass-2 the 21-site body-vs-§8 sweep → Pass-3 the eleven
+unhoused carriers → Pass-4 the record layer. **Recommended unit of work stays the cross-file seam, not
+the file.** Docs-only: the review modified no spec, ADR, `CONTEXT.md` or code. **Batch-1 remains
+gated on Pass-1.** Previous entry follows.
+
 ***
 
 Last updated: 2026-10-06 (**LSQv2 — ZERO OPEN FLAGS. The grill list is fully closed.** The last two
