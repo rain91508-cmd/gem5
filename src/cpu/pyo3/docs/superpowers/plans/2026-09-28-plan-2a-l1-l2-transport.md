@@ -553,6 +553,33 @@ same pass-through from `o3_control`/frontend, which is part of this package.
   `commit_log.py` `IndexError` on `rv64mi-p-csr` that fires in **both**
   configurations, so that crash was tool damage, not transport damage — the armed
   run passes csr on the pytest path.
+  **#33 CLOSED 2026-10-07.** The dark marks moved off the ANB allocation to a
+  single post-refusal site (exactly where the armed L2 probe sits), so both
+  configurations count **accepted predicts**: `accept == finalize` is now a law
+  between two marks rather than one site writing two names. The magnitude the old
+  site hid: `rv64ui-p-add` marked **66** against **1028** accepted, because only a
+  BB's *entry* allocates and every continuation window inside a live BB was
+  invisible; and `_pending_accept[tid] = 1` was a flag, so two allocations in one
+  cycle collapsed into one. Dark now 1028 vs armed 1057 on the same ELF — the 29
+  gap is real geometry (refusals/stalls differ between the paths), not a unit
+  mismatch, which is the first thing this makes comparable.
+  Correction to the filed diagnosis: the missed case is a **non-entry
+  continuation**, not a branch-less FT — a branch-less *entry* allocates like any
+  other. The pin is cut accordingly (`test_dark_accept_counts_every_accepted_predict`:
+  accept 3 / finalize 3 / alloc 2). Behaviourally inert, as the task predicted:
+  dark streams byte-identical to HEAD on `add` and `bge` (same cycles, same `seq`).
+  The census's L2-off VERDICT no longer carries a "#33 open" caveat; it asserts the
+  dark invariants (ring never holds a window, nothing voided, no triple compared)
+  with the accept/finalize pair stated in the new unit.
+  **Follow-on the fix itself exposed:** `accept_multift` — the witness for a cycle
+  accepting more predicts than `maxFTPerCycle`, a value §7.1 calls ASSERTED — had
+  never joined `get_perf()` and was never printed. With dark now marking per
+  accepted predict instead of setting a flag, that guard became live in dark too, and
+  an unprintable guard is #33's own defect class in a new place. It is exported,
+  printed and asserted 0 in both configurations: measured dark `add` 1028/1028,
+  armed 1057/1057, dark `median` 26745/26745 (`refused_cycles=2071`), all at
+  `maxFTPerCycle=1` with `accept_multift=0` — so the assert is live but
+  **unexercised** at this geometry, which is recorded rather than smoothed over.
 - **Verified:** BPredUnitV2 306+1xf, BACV2 110, FTQ 168, Fetch 208, Decode 115,
   FrontEnd 16; L2-off gate 3 passed and `add`/`bge` retire logs 0-line diffs vs
   the pre-T1 tree.

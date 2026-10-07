@@ -6,6 +6,60 @@
 
 ***
 
+Last updated: 2026-10-07 (**#33 CLOSED — `accept_count` now means ONE unit in both
+configurations, and the dark run is finally a valid control for the armed one.**
+
+The one-cycle path marked accept/finalize at the **ANB allocation** and as a *flag*
+(`_pending_accept[tid] = 1`), so `accept_count` counted "cycles in which a row was allocated";
+armed it counted "windows pushed into the ring". One name, two units. The magnitude the old site
+hid is not a rounding error: `rv64ui-p-add` marked **66** against **1028** accepted predicts,
+because only a BB's *entry* allocates and every continuation window inside a live BB was invisible
+to the census — and two allocations in one cycle collapsed into one. The marks move to a single
+**post-refusal site**, exactly where the armed L2 probe sits, so both configurations count
+accepted predicts. Dark 1028 vs armed 1057 on the same ELF now differ for a real reason
+(refusal/stall geometry), not because the columns mean different things — which is the first
+precondition of 2A.7's armed acceptance gate.
+
+**My own filed diagnosis was wrong and is corrected here.** The task said the missed case was a
+*branch-less* FT (`count == 0`). Measured on a fresh dark DUT: a branch-less **entry** allocates
+like any other window (accept 1 → alloc 1, then a branch-less second window that opens a new BB →
+accept 2 → alloc 2). The windows that were truly invisible are **non-entry continuations** — the
+third predict in the live BB gave accept 3 with alloc still 2. The pin is cut against the truth
+(`test_bpu_v2_l2_config.py::test_dark_accept_counts_every_accepted_predict`: accept 3 / finalize 3 /
+alloc 2), and its first version failed twice before I found this — RED here was the model telling
+me my note was wrong, not the fix being wrong.
+
+Behaviourally inert, as expected of a counter move, and gated rather than assumed: dark streams
+**byte-identical to HEAD** on `rv64ui-p-add` (857 lines, same md5 raw and normalized; re-checked
+after the export below) and on `rv64ui-p-bge` (`CYCLES=2729` both sides, `cmp` clean), each against
+a `sa-*-pymtl3` copy running HEAD's `bpred_unit_v2_cl.py`. Suites, one session per directory:
+BPredUnitV2 **512 passed / 1 xfailed** (was 511 — the new pin), BACV2 109, FTQ 168, Commit 70,
+FrontEnd 19. `cl_checker --fv-strict` over the three model files: **39 errors / 30 warnings,
+unchanged** — the new mark writes `_pending_*` from the callee, which is what R19 permits, and
+`_pending_accept` already had a second writer, so R14a's count does not move.
+
+**One guard this change made live, and the instrument could not see it.** The over-bound witness
+`accept_multift` (§7.1 states `maxFTPerCycle` as an *asserted* value) was never in `get_perf()` and
+never printed by the census — a guard no instrument can read, which is the same failure class #33
+is about, so it ships with the fix: now exported, printed, and asserted 0 in both configurations.
+Measured with it: dark `add` accept 1028 / finalize 1028, armed `add` 1057 / 1057, dark `median`
+**26745 / 26745** with `refused_cycles=2071` — all with `maxFTPerCycle=1` and `accept_multift=0`, so
+the assert is live but *unexercised* at this configuration; it would only bite at `maxFTPerCycle > 1`,
+which is the honest reading of "the bound was tested" — it was not, and saying so is the point.
+
+Also amended in place: `test_bpu_v2_transport_t1.py`'s docstring claimed
+`accept == finalize + voided == alloc_total` — that equality holds **by construction** in that
+helper (every window there is an entry), not as a law; and `transport_census.py`'s L2-off VERDICT
+drops its "NOTE task #33" caveat and asserts the dark invariants with the pair stated in the new
+unit.
+
+**Next in the gshare-L2 order:** T7b (**#70**) — the last unimplemented L2 function — then #56,
+which D5 already unblocked.
+
+Previous entry follows.
+
+***
+
 Last updated: 2026-10-07 (**ADR-0050 D5 LANDED — the refusal vocabulary, and §3 of that ADR
 is now closed. Census-only: the dark commit stream is byte-identical to HEAD including `seq`.**
 
