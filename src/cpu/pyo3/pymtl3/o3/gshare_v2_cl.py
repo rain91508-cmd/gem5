@@ -347,6 +347,8 @@ class GshareV2CL(Component):
         # --- Per-type pending buffers (R14a: one writer per type) ---
         s._pending_update_hist = [None] * cfg_max_pending_updates
         s._pending_update_hist_count = 0
+        s._pending_advance_front = [None] * cfg_max_pending_updates
+        s._pending_advance_front_count = 0
         s._pending_train_req = [None] * cfg_max_pending_updates
         s._pending_train_ghr = [None] * cfg_max_pending_updates
         s._pending_train_count = 0
@@ -358,10 +360,21 @@ class GshareV2CL(Component):
         # --- Committed state ---
         s._state_counters = [0] * cfg_num_counters
         s._state_ghr = [0] * cfg_num_threads
+        # ADR-0049 5 / 2A.6 T7b: the TWO history views. `_state_ghr` is the
+        # LOOKAHEAD view -- the speculative front edge, which is what `curr_ghr`
+        # answers, what every accept-time H0 capture reads and what 1.8's I1 check
+        # compares against. `_state_ghr_front` is the FRONT view: advanced only by
+        # a FINALIZE, with the FINAL direction bits (3.9's `advance front GHR`),
+        # so it is the value a retry restores the lookahead FROM. Before this
+        # package there was one register and the accept advanced it -- which is why
+        # 3.9's RETRY line had nothing to restore from, and why the census could
+        # report `retry_total` without any consequence.
+        s._state_ghr_front = [0] * cfg_num_threads
         # --- Next-state shadows (written by @update_once, committed by
         #     @update_ff) ---
         s._next_counters = [0] * cfg_num_counters
         s._next_ghr = [0] * cfg_num_threads
+        s._next_ghr_front = [0] * cfg_num_threads
 
         # --- ADR-0050 D2: the per-bank PORT census --------------------------
         # §7.1 declares this table "1R1W **per bank**", and the law is about the
@@ -592,6 +605,24 @@ class GshareV2CL(Component):
             s._pending_update_hist[slot] = req
             s._pending_update_hist_count = slot + 1
 
+        def _advance_front_req_method(req):
+            """Buffer one FRONT push (3.9's `advance front GHR`).
+
+            Same payload type as `update_hist_req` (`CPredUpdateHistReqV2`: a tid
+            and one bit), because the two views differ in WHEN they advance and who
+            advances them, not in what an advance is. A SEPARATE port rather than a
+            mode flag on `update_hist_req`: 1.8's table names the stage of every
+            edge, and a flag would hide which cycle a bit belongs to -- and R14a
+            gives one pending buffer one writer.
+            """
+            slot = s._pending_advance_front_count
+            assert slot < s._cfg_max_pending_updates, (
+                f"GshareV2CL: pending advance_front buffer full "
+                f"(max={s._cfg_max_pending_updates})"
+            )
+            s._pending_advance_front[slot] = req
+            s._pending_advance_front_count = slot + 1
+
         def _train_req_method(req):
             """Buffer one training occurrence; release the ckpt combinational.
 
@@ -690,6 +721,12 @@ class GshareV2CL(Component):
             rdy=lambda: s._pending_update_hist_count < len(s._pending_update_hist),
             Type=CPredUpdateHistReqV2,
         )
+        s.advance_front_req = CalleeIfcCL(
+            method=_advance_front_req_method,
+            rdy=lambda: s._pending_advance_front_count
+            < len(s._pending_advance_front),
+            Type=CPredUpdateHistReqV2,
+        )
         s.train_req = CalleeIfcCL(
             method=_train_req_method,
             # R20: the guard names BOTH arrays the method writes — the request
@@ -773,6 +810,7 @@ class GshareV2CL(Component):
                 s._next_counters[i] = s._state_counters[i]
             for tid in range(s._cfg_num_threads):
                 s._next_ghr[tid] = s._state_ghr[tid]
+                s._next_ghr_front[tid] = s._state_ghr_front[tid]
             # ADR-0050 D2: the port census follows the same shadow discipline as
             # the counters, so a cycle that never reaches step 5 cannot lose a
             # count and `up_gshare` stays a plain commit.
@@ -816,6 +854,16 @@ class GshareV2CL(Component):
                     s._do_update_hist(s._pending_update_hist[i])
             s._pending_update_hist_count = 0
 
+            # 1b. advance_front: 3.9's finalize-time push of the FINAL direction
+            #     bits, in issue order, one bit each. A separate walk from the
+            #     lookahead's on purpose -- the two views advance in different
+            #     cycles, and folding them into one loop would make that
+            #     unrepresentable.
+            for i in range(s._cfg_max_pending_updates):
+                if i < s._pending_advance_front_count:
+                    s._do_advance_front(s._pending_advance_front[i])
+            s._pending_advance_front_count = 0
+
             # 2. set_ghr: the corrective's absolute re-advanced image (§3.4-3).
             for i in range(s._cfg_max_pending_updates):
                 if i < s._pending_set_ghr_count:
@@ -823,6 +871,13 @@ class GshareV2CL(Component):
                     # (§3.4-2) can overflow the register width, and the state
                     # invariant is that both images are always masked.
                     s._next_ghr[s._cfg_tid_implicit] = (
+                        s._pending_set_ghr[i].g & s._cfg_ghr_mask
+                    )
+                    # The corrective is a COMMIT-domain event, so the front view
+                    # moves too and the lookahead follows it: after this cycle the
+                    # two views agree again, which is what makes a later 3.9
+                    # retry-restore a no-op rather than a rewind.
+                    s._next_ghr_front[s._cfg_tid_implicit] = (
                         s._pending_set_ghr[i].g & s._cfg_ghr_mask
                     )
             s._pending_set_ghr_count = 0
@@ -970,8 +1025,12 @@ class GshareV2CL(Component):
                 # `_state_ghr` (v1 does this at `gshare_cl.py:548`).
                 s._state_ghr = [0] * cfg_num_threads
                 s._next_ghr = [0] * cfg_num_threads
+                s._state_ghr_front = [0] * cfg_num_threads
+                s._next_ghr_front = [0] * cfg_num_threads
                 s._pending_update_hist = [None] * cfg_max_pending_updates
                 s._pending_update_hist_count = 0
+                s._pending_advance_front = [None] * cfg_max_pending_updates
+                s._pending_advance_front_count = 0
                 s._pending_train_req = [None] * cfg_max_pending_updates
                 s._pending_train_ghr = [None] * cfg_max_pending_updates
                 s._pending_train_count = 0
@@ -1046,6 +1105,7 @@ class GshareV2CL(Component):
                     s._state_counters[i] = s._next_counters[i]
                 for tid in range(s._cfg_num_threads):
                     s._state_ghr[tid] = s._next_ghr[tid]
+                    s._state_ghr_front[tid] = s._next_ghr_front[tid]
                 for b in range(s._cfg_num_banks):
                     s._state_bank_reads[b] = s._next_bank_reads[b]
                     s._state_bank_writes[b] = s._next_bank_writes[b]
@@ -1594,6 +1654,19 @@ class GshareV2CL(Component):
         """One speculative GHR push: `_next_ghr = (_next_ghr << 1) | bit`."""
         s._next_ghr[s._cfg_tid_implicit] = (
             (s._next_ghr[s._cfg_tid_implicit] << 1) | (1 if req.taken_bit else 0)
+        ) & s._cfg_ghr_mask
+
+    def _do_advance_front(s, req):
+        """One FRONT push: `_next_ghr_front = (_next_ghr_front << 1) | bit`.
+
+        The bit is a FINAL direction (a finalized window's own), not a speculative
+        prediction -- that distinction is the whole content of the two views, and
+        it is why this is a separate port and register rather than a second call
+        to `_do_update_hist`.
+        """
+        s._next_ghr_front[s._cfg_tid_implicit] = (
+            (s._next_ghr_front[s._cfg_tid_implicit] << 1)
+            | (1 if req.taken_bit else 0)
         ) & s._cfg_ghr_mask
 
     def _do_train(s, req, slot):
