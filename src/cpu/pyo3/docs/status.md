@@ -6,6 +6,57 @@
 
 ***
 
+Last updated: 2026-10-08 (**T7d's write-law sweep (#56) started by reading the code and found the law it
+was meant to sweep was not implemented.** Three claims in the record did not survive contact with the
+tree. (1) §3.9's priority chain names four writers on one shared port, but `older squash` and
+`younger resteer` are **history-StorageManager** writes that never address an array — the BPU's own
+fill comment has said so since T5 while the spec and ADR-0049 §9 printed the four as one arbitration;
+only `fill → update` is a port question, and it is a different one per array. (2) The BTB leg is a real
+arbitration (the claim is held, the update returns early, `btb_l1_fill_port_lost` counts it, pinned in v5);
+**the cPred leg was not.** B2b ran the fill pass *after* `_train_arbitrate()`, so a fill and a train naming
+the same cell left the fill's write last and the training step simply gone — no assert, no loss column,
+and `fill_train_collisions` counting the pair as though a priority had run, on an array where D5 says a lost
+occurrence is permanent. (3) `train_buf_peak == 0` on L1 was a code path, not a measurement: `2R1W` returned
+early because a prediction cannot starve a write with its own port, which was true and was not the only thing
+that can starve it now that a retry repairs this array too. **Ruled by the user, both:** same cell **composes**
+(the fill is the base, the step folds onto it, one value through the fill's own write cycle, neither writer
+lost) and the deferral law is restated **per writer** — a `2R1W` bank defers nothing to a prediction and
+everything to a fill. Landed in both engines as ONE arbitration body (the two used to differ by an early
+`return`), with a same-pass fill ledger in the `_l1_fill_claim` idiom, `_buf_base` folding onto the working
+cell, and a fill that lands on an already-queued cell demoting that entry so the repair is not undone by an
+occurrence queued before it. **The census caught a law that had to be narrowed:** R1's non-vacuity check read
+"anything parked must have been read through the queue", sound only while shared-port starvation was the sole
+way to park; a fill-parked `2R1W` entry is a one-cycle handover and the bed measured `enqueued=3,
+bypass_hits=0` — a correct model failing a check that had encoded "only the shared class parks". It now
+fires on the deferral it was written for and reports the other. Evidence, `tools/diag/transport_census.py
+--elf median.riscv --max-cycles 60000`: 1-bank bed 717 cells / 3 collisions / **composed 0, deferred 3** /
+peak 0→1 / cycles 47300 unmoved; shipped-bank bed 22,398 cells / 46 collisions / **composed 10, deferred 36**
+/ cycles 54585 unmoved. **The first bed's zero nearly became a write-up of a law with no composed evidence;
+the second bed produced ten.** No mechanism is claimed for the difference — 3 collisions is not a sample in
+which 0 is informative. `fill_burst_peak` (cells one retry asks of one bank in one cycle) reads **3 at 1 bank
+and 1 at 16**: ADR-0050 D1/R3 settled that question for the BTB fill by ruling one window-wide write per bank
+and it was never asked here, where a repair is one request per member — reported as open, not given an
+invented law. **The control was run, not remembered:** the HEAD-pinned tree
+(`git show HEAD:…/transport_census.py` against `PYO3_PYMTL3_COPY=sa-t7d-base-pymtl3`) ran the
+same shipped-bank bed and the two outputs differ on **two lines** — L1's `train_buf`
+(`enqueued 0 → 36`, `peak 0 → 1`) and the new `fill` row. `accept 46295`, `finalize 27534`,
+`voided 18760`, `retry 8068`, `fills 22398`, `alloc 9459`, `cyc 54585` byte-identical.
+**And this package broke its own census, which the suite did not see:** an edit replaced the
+census fold's closing statement — the drain of `_pending_bank_installs[bank]` — rather than
+keeping it, so one install re-counted every cycle after it (a probe read `cpred_fills = 3`
+for a single install). the whole suite passed over it because every pin asserts on cells, ports and queue
+depths, and `cpred_fills == sum(bank_installs)` cannot catch it since both sides inflate
+together. Fixed, and pinned by `test_one_install_is_reported_once_however_long_the_run_continues`
+(hold the input constant, vary time), verified non-vacuous by reintroducing the leak in a
+scratch copy: it fails on bimodal, "1 once the install was visible and 6 five cycles later".
+Gate: dark `rv64ui-p-add` byte-identical (md5 `9d457df2…`, CYCLES=2456) and armed
+`commit_log.py --test {add,bge,sw} --l2 1` identical, both expected because `retry_total == 0` on those ELFs
+so the fill leg never runs; suites BPredUnitV2 **535 passed / 1 xfailed** (14 new pins, both engines), BACV2
+109, FTQ 168, Commit 70, FrontEnd 19; `cl_checker --fv-strict` on the four touched models **39 errors / 30
+warnings / 50 waivers**, the four added waivers being the two same-pass ledger declarations per engine.
+
+***
+
 Last updated: 2026-10-08 (**The three half-built BAC→BPU port pairs are paired; checker
 41 → 39.** B2b's own record counted its `+1` as the price of `s.bpu.retry_pending`. It was not a
 price — it was the same error three times. `void_inflight`, `notify_ftq_full` and

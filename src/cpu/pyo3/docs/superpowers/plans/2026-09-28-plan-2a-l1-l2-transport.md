@@ -2150,3 +2150,114 @@ was doing double duty as an argument for having no port at all. It now argues th
 the one fact that decides it: the composition edge `U(bac.up_tick) < U(bpu.up_process)`, so
 a level the BPU raises is readable ahead of BAC's generation next cycle, while a push lands
 after it.
+
+#### T7d — the write-LAW sweep (#56) — **first half landed 2026-10-08; it found the law was not implemented**
+
+**What the task assumed and what the tree said.** #56 was filed as "sweep §3.9's write
+priority (`older squash → younger resteer → fill → update`) over the per-bank ports". Two
+things had changed under it since it was written: D3 gave cPred a train buffer, and B2b
+gave it a second writer — the retry's `L1 ← L2` counter fill. Reading the code first,
+three claims in the record did not survive:
+
+1. **Four names, two resources.** A squash and a resteer write the **history
+   StorageManager**, never an array; the BPU already said so in its own fill comment
+   (`bpred_unit_v2_cl.py:2850`, "the squash/resteer terms above `fill` are hist-SM writes
+   and never contend for this array") while §3.9 and ADR-0049 §9 both printed the four as
+   one port chain. So the sweep's subject was not a four-way arbitration; only
+   `fill → update` is an array-port question, and it is a different question on each array.
+2. **The BTB leg was real and already pinned** (`_l1_fill_claim` returns early, dropping
+   the update and counting `btb_l1_fill_port_lost`; v5's pins force it). **The cPred leg
+   was not an arbitration at all.** B2b ran the fill pass *after* `_train_arbitrate()`, so
+   on a same-cell pair the fill's plain write overwrote the train's step — the step was
+   lost, silently, and `fill_train_collisions` counted the pair as though a priority had
+   run. On a different-cell pair nothing was lost and the same column still bumped. One
+   number, two meanings, and the meaning it reported was the one that had not happened.
+3. **`train_buf_peak == 0` on L1 was a code path, not a measurement.** D3 ruling 1 returned
+   early for the `2R1W` class, so L1 could not park anything — which was argued as
+   "nothing can starve a write with its own port". True against a *prediction*. A fill also
+   wants that one write port, and it may never wait.
+
+**Rulings taken (2026-10-08), both by the user.** *Same cell, same cycle:* **compose** —
+the fill is the base, the step folds onto it, one value through the fill's own write cycle,
+neither writer lost. *Deferral law restated:* **a 2R1W bank defers nothing to a prediction
+and everything to a fill**; a 1RW bank defers to both, unchanged.
+
+**Landed.** The fill pass moved above `_train_arbitrate()` and records the cells it wrote in
+a same-pass ledger (the `_l1_fill_claim` idiom, R_VAR waived, and for the same reason: a
+register would describe last cycle's fills). The two engines now share **one** arbitration
+body, differing only in whether a prediction can take the cycle; a `2R1W` deferral costs one
+port cycle, not D3.2's two, because its read port is free. A fill landing on a cell with an
+occurrence **already queued** demotes that entry from phase 1 to phase 0, because a stored
+composed value would otherwise land later and undo the repair using an event queued before
+it — the case the beds never produce and the pins must. `_buf_base` folds onto
+`_next_counters`, not `_state_counters`, for the same reason. The collision column split
+into `fill_train_composed` / `fill_train_deferred` with `collisions == composed + deferred`
+asserted in the census.
+
+**One existing law had to be narrowed, and the census is what caught it.** R1's
+non-vacuity check read "if anything parked, some read must have answered from the queue",
+which was sound only while a shared-port starvation was the sole way to park one: such an
+occurrence waits several cycles *while the predictor is reading that bank*. A fill-parked
+`2R1W` entry is a one-cycle handover, and the bed measured `enqueued = 3, bypass_hits = 0`
+— a correct model failing a check that had quietly encoded "only the shared class ever
+parks". The check now fires on the deferral it was written for and **reports** the parked
+case instead. Recorded in ADR-0050 D3.1's amendment, because a weakened assertion with no
+trace is how a census starts lying.
+
+**Measurements, each with its command.** `tools/diag/transport_census.py --elf
+riscv-tests/benchmarks/median.riscv --max-cycles 60000`, two geometries:
+
+| bed | L1 banks | cells | collisions | composed | deferred | `train_buf_peak` | cycles |
+|---|---|---|---|---|---|---|---|
+| `--l2 2 --cpred-banks 1 --cpred-l2-banks 1 --btb-banks 1 --btb-l2-banks 1` | 1 | 717 | 3 | 0 | 3 | 0 → **1** | 47300 (unmoved) |
+| `--l2 2 --l1-sets 1 --l1-ways 1` | 16 | 22,398 | 46 | **10** | 36 | 0 → **1** | 54585 (unmoved) |
+
+`fill_burst_peak` — cells one retry asks of one bank in one cycle — reads **3** at 1 bank and
+**1** at 16. That is the fourth question, and it is **not** settled by this package: ADR-0050
+D1/R3 ruled the BTB fill to be one window-wide write per bank so the question dissolved
+there, and a cPred repair is one request per member, so two fills of one bank in one cycle
+are two writes on one write port and the model lets both land. At the shipped bank count the
+number is 1, so nothing is misrepresented today; the case is reachable only by shrinking the
+count. It is reported as an open item rather than given a law invented at the last minute.
+
+**Gate.** Dark `rv64ui-p-add --seed 1`: **byte-identical** (md5 `9d457df239fef1a551a953a94292d335`,
+CYCLES=2456) — correct, since the transport is dark there and no fill is ever issued. Armed
+`commit_log.py --test {add,bge,sw} --l2 1`: **identical** to the B2b baselines, also expected:
+`retry_total == 0` on those ELFs, so the fill leg never runs. Suites, one session per
+directory: **BPredUnitV2 535 passed / 1 xfailed** (14 new pins over both engines), BACV2 109,
+FTQ 168, Commit 70, FrontEnd 19. `cl_checker --fv-strict` on the four touched models:
+**39 errors / 30 warnings, 50 waivers** — the error and warning counts are unchanged from the
+committed baseline and the four added waivers are exactly the two same-pass ledger
+declarations per engine. **The before/after is a line diff, not a recollection.** The HEAD-pinned tree ran the same
+bed with the same tool (`git show HEAD:…/transport_census.py` against
+`PYO3_PYMTL3_COPY=sa-t7d-base-pymtl3`, `median --l2 2 --l1-sets 1 --l1-ways 1 --max-cycles
+60000`) and the two outputs differ on **two lines**: L1's `train_buf` row
+(`enqueued 0 → 36`, `peak 0 → 1`) and the new `fill` row. `accept 46295`, `finalize 27534`,
+`voided 18760`, `retry 8068`, `consumed 7854 + superseded 214`, `cpred fills 22398`,
+`alloc 9459` and `cyc 54585` are byte-identical. So the sweep's deliverable is a claim with
+its control beside it: the law changed what the array *does* with a fill-train meeting, and
+in this program at this seed nothing downstream noticed.
+
+**What the package broke in its own census, and how it was found.** The install accumulator
+`_pending_bank_installs[bank]` is drained by the last consumer, which is the census fold —
+and the fold's closing statement was that drain. One of my own edits replaced that line
+instead of keeping it, so a single §3.9 install re-counted itself on every subsequent cycle
+(the probe read `cpred_fills = 3` for one install over four ticks). The suite did not catch
+it: 533 pins assert on cells, ports, queue depths and the two engines' agreement, and every
+one of those stayed correct. `cpred_fills == sum(bank_installs)` cannot catch it either,
+because both sides inflate together — which is the general lesson, and the reason the
+`fill_burst_peak` column needed its own drain pin. `test_one_install_is_reported_once_however_long_the_run_continues`
+holds the input constant and varies time; verified non-vacuous by reintroducing the leak in
+a scratch copy, where it fails on bimodal with "1 once the install was visible and 6 five
+cycles later" and passes on gshare.
+
+**The beds were measured before the commit hook reformatted the engines, and that is
+worth stating rather than smoothing over** (#57: a cycle number is valid only against a
+byte-stable source file). Black re-wrapped three files; `ast.dump` of the staged
+pre-format content equals `ast.dump` of the working content for all three, so the two bed
+rows above describe the code that landed. The suite, the checker, the dark stream and the
+three armed streams were all re-run after the reformat and are the numbers quoted here.
+
+**No stream re-baseline was needed, and that is a property of these
+two programs at this seed, not of the law**: ten cells were composed differently from the way
+B2b would have written them and no prediction observed it.

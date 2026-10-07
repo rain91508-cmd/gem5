@@ -282,6 +282,38 @@ class BimodalV2CL(Component):
         s._next_fill_train_collisions = 0
         s._state_cpred_fills = 0
         s._next_cpred_fills = 0
+        # The fill's own third column, and the one the other two cannot
+        # answer: `cpred_fills` counts CELLS and `fill_train_collisions`
+        # counts BANK-CYCLES, so neither reports how many cells one retry
+        # asked of ONE bank in ONE cycle. That is the question ADR-0050
+        # D1/R3 settled for the BTB fill ("one window-wide write per bank,
+        # so a fill is never wider than a buffer") and B2b did not ask for
+        # this array, where a retry issues one request per member.
+        # A RUNNING MAX, so it reads 0 on a tree that never bursts.
+        s._state_fill_burst_peak = 0
+        s._next_fill_burst_peak = 0
+        # 2A.6 T7d rulings 1 and 2: the fill's SAME-PASS LEDGER. The arbitration
+        # has to know which cells this pass already wrote, because ruling 1 turns
+        # "same cell" into a COMPOSE and ruling 2 turns "same bank, different
+        # cell" into a DEFERRAL -- and no count of either writer can tell those two
+        # apart afterwards. Like `_l1_fill_claim` in `bpred_unit_v2_cl.py:1098`
+        # this is deliberately not `_pending_`/`_next_`/`_state_`: cleared at the
+        # top of `up_process`, written by the fill leg, read by the arbitration,
+        # all inside one pass. A register would name LAST cycle's fills, which is
+        # not the cycle the `fill -> update` law is about.
+        s._ledger_idx = [0] * (
+            cfg_num_banks * cfg_max_pending_updates
+        )  # cl_check: allow=R_VAR
+        s._ledger_n = [0] * cfg_num_banks  # cl_check: allow=R_VAR
+        # The collision, finally counted at the OUTCOME. D5's whole argument is one
+        # name per resource, and `fill_train_collisions` had been carrying a
+        # bank-cycle count for what are two different fates for an occurrence: it
+        # merged into the fill's write, or it waited. The sum stays under the old
+        # name so the identity `collisions == composed + deferred` is checkable.
+        s._state_fill_train_composed = 0
+        s._next_fill_train_composed = 0
+        s._state_fill_train_deferred = 0
+        s._next_fill_train_deferred = 0
 
         s._state_port_read_accesses = 0
         s._state_port_read_collisions = 0
@@ -338,7 +370,13 @@ class BimodalV2CL(Component):
             pass
 
         def _fill_req_method(req):
-            """Buffer one §3.9 cell install (`up_process` step 4b applies it)."""
+            """Buffer one §3.9 cell install.
+
+            `up_process`'s fill leg applies it BEFORE the arbitration, so a
+            same-cell pair composes onto this value rather than being overwritten
+            by it (2A.6 T7d ruling 1). This engine's index has no history term, so
+            `req.ghr` is ignored here — as it is everywhere else in this class.
+            """
             slot = s._pending_fill_count
             assert slot < s._cfg_max_pending_updates, (
                 f"BimodalV2CL: pending fill buffer full "
@@ -629,6 +667,13 @@ class BimodalV2CL(Component):
             """
             for i in range(s._cfg_num_entries):
                 s._next_counters[i] = s._state_counters[i]
+            # 2A.6 T7d: the fill ledger is a SAME-PASS fact, so it is emptied
+            # here rather than carried — the fill leg refills it before the
+            # arbitration reads it, and a pass that issued no fill must not
+            # see the previous pass's cells. `_ledger_idx` needs no clearing:
+            # every read of it is bounded by `_ledger_n[bank]`.
+            for b in range(s._cfg_num_banks):
+                s._ledger_n[b] = 0
             for tid in range(s._cfg_num_threads):
                 s._next_ghr[tid] = s._state_ghr[tid]
             for b in range(s._cfg_num_banks):
@@ -663,6 +708,9 @@ class BimodalV2CL(Component):
                 s._next_bank_installs[b] = s._state_bank_installs[b]
             s._next_fill_train_collisions = s._state_fill_train_collisions
             s._next_cpred_fills = s._state_cpred_fills
+            s._next_fill_burst_peak = s._state_fill_burst_peak
+            s._next_fill_train_composed = s._state_fill_train_composed
+            s._next_fill_train_deferred = s._state_fill_train_deferred
 
             # 2A.6 T7b B2b: the retry's history leg. Bimodal has no history-driven
             # index, so the restore installs nothing — but it MUST drain the mark,
@@ -679,22 +727,20 @@ class BimodalV2CL(Component):
                     s._next_ghr[s._cfg_tid_implicit] = s._pending_set_ghr[i].g
             s._pending_set_ghr_count = 0
 
-            # train (counter table; routing by cfg_cpred_train_mode, §3.3/D4).
-            # ADR-0050 D3: this is the ARBITRATION, not the write — on a shared port
-            # a train whose bank is serving a prediction does not touch the cell, it
-            # goes into that bank's buffer and is served later, read cycle then write
-            # cycle. On a 2R1W bank nothing can be starved and it applies as before.
-            s._train_arbitrate()
-            s._pending_train_count = 0
-
-            # 2A.6 T7b B2b: §3.9's fill, AFTER the arbitration so a bank asked for
-            # both keeps the fill and loses the update (`fill -> update`). Bimodal
-            # ignores `req.ghr` for the same reason it ignores the history everywhere
-            # else: the index has no history term to install at.
+            # 2A.6 T7d: §3.9's fill, BEFORE the arbitration. Bimodal ignores
+            # `req.ghr` for the same reason it ignores the history everywhere else:
+            # the index has no history term to install at.
             for i in range(s._cfg_max_pending_updates):
                 if i < s._pending_fill_count:
                     s._do_fill(s._pending_fill_req[i])
             s._pending_fill_count = 0
+
+            # train (counter table; routing by cfg_cpred_train_mode, §3.3/D4).
+            # ADR-0050 D3: this is the ARBITRATION, not the write. 2A.6 T7d moved
+            # the fill leg above it: below, `fill -> update` was only a count, and
+            # the later statement overwrote the earlier one.
+            s._train_arbitrate()
+            s._pending_train_count = 0
 
             # squash_to: dispatched into the StorageManager (already buffered
             # in Layer 1); nothing to do on the counter table or the register.
@@ -798,13 +844,23 @@ class BimodalV2CL(Component):
                 # law; the two engines report the same facts or §7.1's port rule is
                 # two rules).
                 inst = s._pending_bank_installs[b]
-                if inst > 0 and wr > 0:
-                    s._next_fill_train_collisions = (
-                        s._next_fill_train_collisions + 1
-                    )
                 s._next_bank_installs[b] = s._next_bank_installs[b] + inst
                 s._next_cpred_fills = s._next_cpred_fills + inst
+                if inst > s._next_fill_burst_peak:
+                    s._next_fill_burst_peak = inst
+                # The accumulator's last consumer is THIS fold. My first version of
+                # the T7d census edit replaced this line instead of keeping it, which
+                # left `cpred_fills` re-counting one install every cycle thereafter —
+                # caught by a four-tick probe, not by the suite.
                 s._pending_bank_installs[b] = 0
+
+            # T7d: the collision is counted at the OCCURRENCE now. B2b charged it at
+            # the bank-cycle, which could not tell ruling 1's compose from ruling
+            # 2's deferral — and the two are different fates for the same training
+            # event, which is exactly what D5 says a name must not blur.
+            s._next_fill_train_collisions = (
+                s._next_fill_train_composed + s._next_fill_train_deferred
+            )
 
         s.up_process = up_process
 
@@ -866,6 +922,12 @@ class BimodalV2CL(Component):
                 s._next_fill_train_collisions = 0
                 s._state_cpred_fills = 0
                 s._next_cpred_fills = 0
+                s._state_fill_burst_peak = 0
+                s._next_fill_burst_peak = 0
+                s._state_fill_train_composed = 0
+                s._next_fill_train_composed = 0
+                s._state_fill_train_deferred = 0
+                s._next_fill_train_deferred = 0
 
                 # D3: a reset EMPTIES the queue. A train still in flight at the flush
                 # point belongs to path space the reset has discarded, and letting its
@@ -931,6 +993,9 @@ class BimodalV2CL(Component):
                     s._state_bank_installs[b] = s._next_bank_installs[b]
                 s._state_fill_train_collisions = s._next_fill_train_collisions
                 s._state_cpred_fills = s._next_cpred_fills
+                s._state_fill_burst_peak = s._next_fill_burst_peak
+                s._state_fill_train_composed = s._next_fill_train_composed
+                s._state_fill_train_deferred = s._next_fill_train_deferred
                 for e in range(s._cfg_train_buf_entries):
                     s._state_train_valid[e] = s._next_train_valid[e]
                     s._state_train_idx[e] = s._next_train_idx[e]
@@ -1028,7 +1093,14 @@ class BimodalV2CL(Component):
         of 0 folds to 1 while a net-and-clamp gives 0, and the lost update has no
         recovery path (D5).
         """
-        value = s._state_counters[idx]
+        # T7d: the fold's base is the WORKING cell, not the committed one. The §3.9
+        # fill leg writes `_next_counters` in the same pass as this fold, and a base
+        # read from `_state_counters` would step over a repair that had already
+        # landed — a lost update, which on a counter is permanent (D5). With no fill
+        # in the pass the two are identical: the only other writers of the working
+        # copy are a served queue head and an applied train, and both leave the bank
+        # busy, so this line cannot see them out of order.
+        value = s._next_counters[idx]
         for j in range(s._cfg_train_buf_depth):
             if j >= upto:
                 break
@@ -1133,43 +1205,114 @@ class BimodalV2CL(Component):
         """True when the merged answer differs from the committed cell."""
         return value != s._state_counters[idx]
 
-    def _train_arbitrate(s):
-        """D3: what a training occurrence costs its bank this cycle.
+    def _fill_wrote_cell(s, bank, idx):
+        """T7d's test: did a fill in THIS pass write exactly this cell?
 
-        2R1W: a write owns its port and the RMW read has two, so nothing can be
-        starved by a prediction and the occurrence applies in the cycle it arrives —
-        the queue stays provably empty (`train_buf_peak == 0`).
-        1RW: one port, and an RMW needs it twice in two consecutive cycles;
-        read-first gives the cycle to the prediction, and the occurrence that lost
-        does NOT touch `_next_counters`. Service is head-first, then this cycle's
-        arrivals, so composition stays a fold in enqueue order.
+        A bounded scan of the bank's own ledger, so its cost is `cells installed
+        in this bank this cycle` — the quantity the census reports as
+        `fill_burst_peak` (measured 1 at shipped bank counts, 3 on the starved
+        bed, which is why it is measured and not assumed). A cell maps to exactly
+        one bank, so the caller passes the bank it already routed to.
         """
-        if not s._cfg_write_shares_port:
-            for i in range(s._cfg_max_pending_updates):
-                if i < s._pending_train_count:
-                    s._do_train(s._pending_train_req[i])
-            return
+        for j in range(s._cfg_max_pending_updates):
+            if j >= s._ledger_n[bank]:
+                break
+            if s._ledger_idx[bank * s._cfg_max_pending_updates + j] == idx:
+                return True
+        return False
 
+    def _train_arbitrate(s):
+        """D3 + 2A.6 T7d: what a training occurrence costs its bank, this cycle.
+
+        ONE body for both port classes, because T7d ruling 2 removed the only thing
+        that made them two. They used to differ by an early `return`: `2R1W` applied
+        every occurrence in the cycle it arrived, on the argument that a write with a
+        port of its own cannot be starved — true while a TRAIN was the array's only
+        writer. §3.9's retry FILL is a second writer, it wants that same single write
+        port, and it may never wait. So the deferral law is stated per WRITER:
+
+          * a PREDICTION withholds a train from a `1RW` bank and never from a `2R1W`
+            one (D3 ruling 1, unchanged; `train_buf_peak == 0` on a 2R1W array is
+            still reported, it is just no longer guaranteed by the code path);
+          * a FILL withholds a train from BOTH, because no port class here has a
+            second write port to hand over (T7d ruling 2).
+
+        A FILL AND A TRAIN ON THE SAME CELL ARE NOT A COLLISION AT ALL (T7d ruling
+        1): the fill is the base and the step folds onto it, so the pair leaves ONE
+        value through the write cycle the fill was going to take anyway, and neither
+        writer is lost. That is why the fill leg moved ABOVE this arbitration instead
+        of staying below it: below, `fill -> update` was a count and the later
+        statement overwrote the earlier one — D5's permanent loss wearing a priority
+        law's clothes.
+
+        Service order inside a cycle is queue-head-first, THEN this cycle's arrivals,
+        so an older occurrence is never overtaken by a newer one — which is what lets
+        the fold in `_buf_base` be a fold in enqueue order.
+        """
         port_busy = [False] * s._cfg_num_banks
         before = [0] * s._cfg_num_banks
         for b in range(s._cfg_num_banks):
             before[b] = s._buf_count(b)
-            if s._predict_demand(b) > 0:
+            fill_here = s._ledger_n[b] > 0
+            if s._cfg_write_shares_port and s._predict_demand(b) > 0:
+                # Read-first: the prediction has the cycle and nothing else happens
+                # on this bank.
+                assert not fill_here, (
+                    "BimodalV2CL: bank "
+                    + str(b)
+                    + " was asked for a prediction read and a §3.9 fill in one "
+                    "cycle on a shared port. Read-first says the read wins; 'a fill "
+                    "is never droppable' says the write lands; one port cannot obey "
+                    "both. Unreachable in every configuration this model composes "
+                    "today — the BPU installs into L1, whose class is 2R1W — so this "
+                    "names the assumption instead of letting a geometry break it in "
+                    "silence."
+                )
                 port_busy[b] = True
                 continue
             e = s._buf_slot(b, 0)
             if not s._next_train_valid[e]:
                 continue
+            head_idx = s._next_train_idx[e]
+            if fill_here and s._fill_wrote_cell(b, head_idx):
+                # Ruling 1, at the head of the queue: the head IS one step and the
+                # fill is its new base. Left to wait it would land next cycle from a
+                # base that no longer exists, undoing the repair with an occurrence
+                # that was queued before it.
+                s._next_counters[head_idx] = counter_step(
+                    s._next_counters[head_idx],
+                    s._next_train_taken[e] == 1,
+                )
+                s._pending_bank_writes_landed[b] = (
+                    s._pending_bank_writes_landed[b] + 1
+                )
+                s._next_train_buf_drained = s._next_train_buf_drained + 1
+                s._next_fill_train_composed = s._next_fill_train_composed + 1
+                s._buf_pop_head(b)
+                continue
+            if fill_here:
+                # Ruling 2: the fill holds the write port and this head wants it for
+                # a different cell, so the head waits. `train_buf_requeued` already
+                # prices the waiting cycle; this counts the ask.
+                s._next_fill_train_deferred = s._next_fill_train_deferred + 1
+                port_busy[b] = True
+                continue
             if s._next_train_phase[e] == 0:
-                base = s._buf_base(b, 0, s._next_train_idx[e])
+                # The head owes its read. Serve it, compose, leave it at phase 1.
+                # A `2R1W` bank reaches this only through `_do_fill`'s demotion: that
+                # class enqueues already-composed (its read port is free), so a
+                # phase-0 entry there is one whose base a fill replaced from under it.
+                base = s._buf_base(b, 0, head_idx)
                 s._next_train_value[e] = counter_step(
                     base, s._next_train_taken[e] == 1
                 )
                 s._next_train_phase[e] = 1
                 port_busy[b] = True
                 continue
-            idx = s._next_train_idx[e]
-            s._next_counters[idx] = s._next_train_value[e]
+            # The head owes its write. This is the ONLY line in the engine that lets
+            # a queued train reach the array, so `bank_writes_landed` means "writes
+            # that landed" by construction rather than by restatement.
+            s._next_counters[head_idx] = s._next_train_value[e]
             s._pending_bank_writes_landed[b] = (
                 s._pending_bank_writes_landed[b] + 1
             )
@@ -1177,6 +1320,8 @@ class BimodalV2CL(Component):
             s._buf_pop_head(b)
             port_busy[b] = True
         for b in range(s._cfg_num_banks):
+            # A queued occurrence that survived this cycle without advancing is a
+            # cycle of latency on the counter.
             if before[b] > 0 and s._buf_count(b) >= before[b]:
                 s._next_train_buf_requeued = s._next_train_buf_requeued + 1
 
@@ -1190,19 +1335,57 @@ class BimodalV2CL(Component):
             bank = s._bank_of_index(idx)
             taken = 1 if req.taken else 0
             # Demand is charged whether or not the port serves it: `port_reads`
-            # counts it and `port_train_defers` is computed from it. What the queue
-            # changes is the landing, not the ask.
+            # counts it and `port_train_defers` is computed from it, so charging
+            # only landings would zero the column D3 exists to explain. The queue
+            # changes the landing, not the ask.
             s._pending_rmw_reads[bank] = s._pending_rmw_reads[bank] + 1
             s._pending_bank_writes[bank] = s._pending_bank_writes[bank] + 1
-            if port_busy[bank]:
-                s._buf_enqueue(bank, idx, taken, 0, 0)
+            if s._fill_wrote_cell(bank, idx):
+                # Ruling 1: one value, one write cycle — the fill's own. The base is
+                # `_next_counters[idx]`, which the fill leg above already wrote.
+                s._next_counters[idx] = counter_step(
+                    s._next_counters[idx], taken == 1
+                )
+                s._pending_bank_writes_landed[bank] = (
+                    s._pending_bank_writes_landed[bank] + 1
+                )
+                s._next_fill_train_composed = s._next_fill_train_composed + 1
+                continue
+            if port_busy[bank] or s._ledger_n[bank] > 0:
+                # Either the class withholds the cycle from a prediction, or a fill
+                # holds its write port. The occurrence waits, and waiting is not
+                # losing: this is the leg where D5's "a lost counter occurrence is
+                # permanent" is discharged by a queue instead of by a count.
+                if s._ledger_n[bank] > 0:
+                    s._next_fill_train_deferred = (
+                        s._next_fill_train_deferred + 1
+                    )
+                if s._cfg_write_shares_port:
+                    # It still owes BOTH cycles, so park it unread.
+                    s._buf_enqueue(bank, idx, taken, 0, 0)
+                else:
+                    # The read port is free, so do the read now and leave only the
+                    # write waiting: a 2R1W deferral costs one cycle, not two.
+                    base = s._buf_base(bank, s._buf_count(bank), idx)
+                    s._buf_enqueue(
+                        bank, idx, taken, 1, counter_step(base, taken == 1)
+                    )
                 s._next_train_buf_enqueued = s._next_train_buf_enqueued + 1
-            else:
+                continue
+            if s._cfg_write_shares_port:
+                # The bank is free: this cycle is the RMW's READ. Compose over the
+                # cell plus everything older in the queue, park the entry at phase
+                # 1, and let the next served cycle write it.
                 base = s._buf_base(bank, s._buf_count(bank), idx)
                 s._buf_enqueue(
                     bank, idx, taken, 1, counter_step(base, taken == 1)
                 )
                 port_busy[bank] = True
+                continue
+            # 2R1W with its write port free: the occurrence applies in full in the
+            # cycle it arrives, exactly as before D3. `_do_train` charges the landing
+            # and nothing else, because the two demand lines above already did.
+            s._do_train(req)
 
         peak = 0
         residual = 0
@@ -1227,7 +1410,36 @@ class BimodalV2CL(Component):
         idx = s._counter_index(req.key)
         bank = s._bank_of_index(idx)
         s._pending_bank_installs[bank] = s._pending_bank_installs[bank] + 1
+        # T7d: record the cell BEFORE writing it, so the arbitration that runs
+        # after this leg can tell a train that COMPOSES onto this value from
+        # one that must WAIT for the port it takes. The bound is the fill
+        # leg's own capacity; a retry naming the same cell twice writes two
+        # entries, which is harmless because the lookup asks "was this cell
+        # written", never "how many times".
+        n = s._ledger_n[bank]
+        assert n < s._cfg_max_pending_updates, (
+            f"BimodalV2CL: bank {bank} fill ledger full at {n} \u2014 the "
+            "fill leg cannot have issued more cells than its own pending "
+            "bound, so this is an accounting bug, not backpressure"
+        )
+        s._ledger_idx[bank * s._cfg_max_pending_updates + n] = idx
+        s._ledger_n[bank] = n + 1
         s._next_counters[idx] = req.value
+        # T7d ruling 1, for the occurrences ALREADY in the queue. A phase-1 entry
+        # carries a value its own read composed from the cell as it was then; this
+        # fill has just replaced that cell, so the stored value is stale and
+        # writing it later would undo the repair with an occurrence queued before
+        # it. Demoting to phase 0 makes the serve re-read the base through
+        # `_buf_base`, which starts at the filled cell — the step survives and
+        # folds onto the right value. Phase-0 entries need nothing: never composed.
+        for j in range(s._cfg_train_buf_depth):
+            e = s._buf_slot(bank, j)
+            if (
+                s._next_train_valid[e]
+                and s._next_train_idx[e] == idx
+                and s._next_train_phase[e] == 1
+            ):
+                s._next_train_phase[e] = 0
 
     def _do_train(s, req):
         """Apply one training occurrence to the counter shadow.
@@ -1246,13 +1458,9 @@ class BimodalV2CL(Component):
         """
         idx = s._counter_index(req.key)
         bank = s._bank_of_index(idx)
-        s._pending_rmw_reads[bank] = s._pending_rmw_reads[bank] + 1
-        s._pending_bank_writes[bank] = s._pending_bank_writes[bank] + 1
-        # This path is the 2R1W class, reached only when nothing can withhold the
-        # cycle, so the write it performs IS a landing. `_train_arbitrate`'s
-        # shared-port branch charges the same column when a queued head finally
-        # writes; those are the only two writers, which is what makes
-        # `port_writes - port_writes_landed` exactly the backlog in either class.
+        # T7d: the DEMAND lines moved to `_train_arbitrate`'s arrival loop, which
+        # charges them before it decides what the port does. What stays here is the
+        # landing, so `port_writes - port_writes_landed` is still the backlog.
         s._pending_bank_writes_landed[bank] = (
             s._pending_bank_writes_landed[bank] + 1
         )
@@ -1351,6 +1559,9 @@ class BimodalV2CL(Component):
             # `GshareV2CL.get_perf`, or §7.1's port law reads as one rule per engine.
             "bank_installs": list(s._state_bank_installs),
             "cpred_fills": s._state_cpred_fills,
+            "fill_burst_peak": s._state_fill_burst_peak,
+            "fill_train_composed": s._state_fill_train_composed,
+            "fill_train_deferred": s._state_fill_train_deferred,
             "fill_train_collisions": s._state_fill_train_collisions,
             "train_buf_depth": s._cfg_train_buf_depth,
             "train_buf_enqueued": s._state_train_buf_enqueued,

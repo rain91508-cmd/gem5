@@ -134,6 +134,7 @@ def settle(dut, ticks=2):
     for _ in range(ticks):
         dut.sim_tick()
 
+
 # The D3 pins below run on BOTH engines. D3's laws are per port class, and after
 # #61 the two engines implement the queue independently, so an engine-local pin
 # would let the second one drift silently — the same reason `counter_step` and
@@ -219,7 +220,9 @@ def test_both_engines_report_identical_traffic_for_identical_access(maker):
     dut = maker()
     batch(dut, window_keys(4))
     settle(dut)
-    dut.train_req(CPredTrainReqV2(key=window_keys(1)[0], taken=True, ckpt_idx=0))
+    dut.train_req(
+        CPredTrainReqV2(key=window_keys(1)[0], taken=True, ckpt_idx=0)
+    )
     settle(dut)
     perf = dut.get_perf()
     assert perf["port_reads"] == 5, perf
@@ -235,7 +238,9 @@ def test_a_train_with_no_predict_in_the_cycle_still_asks_for_a_read(maker):
     regression that dropped it again would still pass every other assertion here.
     """
     dut = maker()
-    dut.train_req(CPredTrainReqV2(key=window_keys(1)[0], taken=True, ckpt_idx=0))
+    dut.train_req(
+        CPredTrainReqV2(key=window_keys(1)[0], taken=True, ckpt_idx=0)
+    )
     settle(dut)
     perf = dut.get_perf()
     assert perf["port_reads"] == 1, perf
@@ -273,7 +278,9 @@ def test_a_predict_and_a_train_on_one_bank_are_two_reads_not_one_of_each():
     settle(shared)
     perf = shared.get_perf()
     assert perf["port_reads"] == 2, perf
-    assert perf["port_ops"] == 3, perf  # read + RMW-read + write, all on one port
+    assert (
+        perf["port_ops"] == 3
+    ), perf  # read + RMW-read + write, all on one port
     assert perf["port_read_collisions"] == 2, perf
     assert perf["port_train_defers"] == 2, (
         "a 1RW bank had three ops and one port, and nothing recorded that the "
@@ -304,16 +311,17 @@ def test_a_window_read_is_charged_whole_not_by_the_members_the_btb_named():
     )
     settle(dut)
     perf = dut.get_perf()
-    assert perf["port_reads"] == 16, (
-        "a window was charged per member: " + str(perf["bank_reads"])
+    assert perf["port_reads"] == 16, "a window was charged per member: " + str(
+        perf["bank_reads"]
     )
     assert sum(perf["bank_reads"]) == 16, perf
     # 16 slots over 16 banks with the fold field: at most one bank double-books,
     # and two read ports serve that, so a 2R1W L1 serves the whole window in one
     # cycle. This is the claim that makes 16 the L1 count rather than 32.
-    assert perf["port_read_collisions"] == 0, (
-        "the ruled L1 geometry does not fit its own port class: "
-        + str(perf["bank_reads"])
+    assert (
+        perf["port_read_collisions"] == 0
+    ), "the ruled L1 geometry does not fit its own port class: " + str(
+        perf["bank_reads"]
     )
     # The same request with no window declared charges the members only — the
     # member-counted access R6/R8/R9 measured, kept reachable so old numbers stay
@@ -408,8 +416,10 @@ def test_four_byte_members_reach_every_bank():
     perf = dut.get_perf()
     assert perf["port_reads"] == 8, perf
     assert perf["port_read_collisions"] == 0, perf["bank_reads"]
-    assert set(perf["bank_reads"]) == {1}, (
-        "a bank was reached twice while another sat idle: " + str(perf["bank_reads"])
+    assert set(perf["bank_reads"]) == {
+        1
+    }, "a bank was reached twice while another sat idle: " + str(
+        perf["bank_reads"]
     )
 
 
@@ -430,11 +440,13 @@ def test_the_two_slots_of_one_group_reach_different_banks():
     for i in range(4):
         pair = window_keys(2 * i + 2)[2 * i : 2 * i + 2]
         assert (pair[0] >> 2) == (pair[1] >> 2), "precondition: one group"
-        assert dut._counter_index(pair[0], 0) != dut._counter_index(pair[1], 0), (
-            "the fold is not separating the pair, so this would be the S21 alias"
-        )
+        assert dut._counter_index(pair[0], 0) != dut._counter_index(
+            pair[1], 0
+        ), "the fold is not separating the pair, so this would be the S21 alias"
         b0, b1 = fold_banks(pair, 8)
-        assert b0 != b1, f"co-located pair {pair[0]:#x}/{pair[1]:#x} in bank {b0}"
+        assert (
+            b0 != b1
+        ), f"co-located pair {pair[0]:#x}/{pair[1]:#x} in bank {b0}"
     batch(dut, window_keys(2))
     settle(dut)
     perf = dut.get_perf()
@@ -454,18 +466,23 @@ def test_the_bank_field_wraps_without_idling_a_bank():
     """
     keys = group_keys(8)
     lap = fold_banks(keys, 4)
-    assert lap[:4] == lap[4:], f"the field does not repeat with the group period: {lap}"
-    assert sorted(set(lap)) == [0, 1, 2, 3], (
-        "the wrap strands a bank instead of double-booking one: " + str(lap)
-    )
+    assert (
+        lap[:4] == lap[4:]
+    ), f"the field does not repeat with the group period: {lap}"
+    assert sorted(set(lap)) == [
+        0,
+        1,
+        2,
+        3,
+    ], "the wrap strands a bank instead of double-booking one: " + str(lap)
     dut = make_gshare(num_counters=64, num_banks=4, port_class="1RW")
     batch(dut, keys)
     settle(dut)
     perf = dut.get_perf()
     assert perf["port_read_accesses"] == 4, perf
-    assert perf["port_read_collisions"] == 4, (
-        "the wrap is not where the field wraps: " + str(perf["bank_reads"])
-    )
+    assert (
+        perf["port_read_collisions"] == 4
+    ), "the wrap is not where the field wraps: " + str(perf["bank_reads"])
     wide = make_gshare(num_counters=64, num_banks=4, port_class="2R1W")
     batch(wide, keys)
     settle(wide)
@@ -515,7 +532,9 @@ def test_reads_equal_accesses_plus_collisions_over_a_mixed_run():
     for _ in range(3):
         batch(dut, window_keys(5))
         dut.counter_at(window_keys(1)[0], 0)
-        dut.train_req(CPredTrainReqV2(key=window_keys(2)[1], taken=True, ckpt_idx=0))
+        dut.train_req(
+            CPredTrainReqV2(key=window_keys(2)[1], taken=True, ckpt_idx=0)
+        )
         settle(dut)
     perf = dut.get_perf()
     assert perf["port_reads"] == (
@@ -575,7 +594,9 @@ def test_two_trains_on_one_bank_in_one_cycle_are_counted_not_hidden():
         "a 16-slot window over 4 banks has no same-bank pair, which means the field "
         f"is doing something nobody ruled: {banks}"
     )
-    assert dut._bank_of_index(dut._counter_index(pair[0], 0)) == dut._bank_of_index(
+    assert dut._bank_of_index(
+        dut._counter_index(pair[0], 0)
+    ) == dut._bank_of_index(
         dut._counter_index(pair[1], 0)
     ), "the re-derived field and the model's own index disagree about this pair"
     dut.train_req(CPredTrainReqV2(key=pair[0], taken=True, ckpt_idx=0))
@@ -606,7 +627,9 @@ def test_two_trains_on_one_bank_in_one_cycle_are_counted_not_hidden():
     shared.train_req(CPredTrainReqV2(key=pair[1], taken=True, ckpt_idx=0))
     settle(shared)
     perf = shared.get_perf()
-    assert perf["port_ops"] == 4, perf  # 2 RMW reads + 2 writes, one port per bank
+    assert (
+        perf["port_ops"] == 4
+    ), perf  # 2 RMW reads + 2 writes, one port per bank
     assert perf["port_read_collisions"] == 3, perf
     assert perf["port_train_defers"] == 3, (
         "a 1RW bank was asked for 4 ops and served 1, and nothing recorded the 3 "
@@ -615,7 +638,9 @@ def test_two_trains_on_one_bank_in_one_cycle_are_counted_not_hidden():
 
 
 @pytest.mark.parametrize("engine", ENGINES)
-def test_a_read_and_a_write_on_the_same_bank_in_one_cycle_is_the_read_first_case(engine):
+def test_a_read_and_a_write_on_the_same_bank_in_one_cycle_is_the_read_first_case(
+    engine,
+):
     """§7.1's read-first law names an interaction, so it needs a witness WITH TEETH.
 
     This pin used to count `port_rw_conflicts` on a 2R1W bank, where the law cannot
@@ -832,8 +857,10 @@ def test_the_fold_field_is_conflict_free_for_a_window_at_the_ruled_count():
             f"a 16-slot window double-booked a bank at 32 banks (slots {base}..): "
             + str(banks)
         )
-        assert len(set(banks)) == WINDOW_SLOTS, (
-            "the window did not occupy exactly 16 of the 32 banks: " + str(banks)
+        assert (
+            len(set(banks)) == WINDOW_SLOTS
+        ), "the window did not occupy exactly 16 of the 32 banks: " + str(
+            banks
         )
 
 
@@ -876,8 +903,12 @@ def test_a_window_read_fits_two_read_ports_at_16_banks():
     for base in range(0, 512):
         keys = [WBASE + 2 * (base + i) for i in range(WINDOW_SLOTS)]
         peak = max(peak, _worst_bank_load(fold_banks(keys, 16)))
-    assert peak == 2, f"L1's 2 read ports are exactly enough only if the peak is 2: {peak}"
-    reachable = {fold_banks([WBASE + 2 * (base + 1)], 16)[0] for base in range(64)}
+    assert (
+        peak == 2
+    ), f"L1's 2 read ports are exactly enough only if the peak is 2: {peak}"
+    reachable = {
+        fold_banks([WBASE + 2 * (base + 1)], 16)[0] for base in range(64)
+    }
     assert len(reachable) == 16, (
         "four-byte-aligned traffic reaches only "
         f"{len(reachable)} of 16 banks — the defect that made R6 reject the plain "
@@ -909,7 +940,9 @@ def test_both_engines_service_the_same_demand_under_the_same_port_class(maker):
     dut = maker()
     batch(dut, window_keys(4))
     settle(dut)
-    dut.train_req(CPredTrainReqV2(key=window_keys(1)[0], taken=True, ckpt_idx=0))
+    dut.train_req(
+        CPredTrainReqV2(key=window_keys(1)[0], taken=True, ckpt_idx=0)
+    )
     settle(dut)
     perf = dut.get_perf()
     assert perf["port_class"] == "2R1W", perf
@@ -955,10 +988,10 @@ def test_bimodal_bank_field_at_one_bank_reduces_to_todays_index():
             group ^= fold
         expect = group % 64
         idx = dut._counter_index(key)
-        assert idx == expect, (f"key {key:#x}: {idx} != {expect}")
-        assert dut._bank_of_index(idx) == 0, (
-            "an unbanked table answered a non-zero bank: the mask stopped being 0"
-        )
+        assert idx == expect, f"key {key:#x}: {idx} != {expect}"
+        assert (
+            dut._bank_of_index(idx) == 0
+        ), "an unbanked table answered a non-zero bank: the mask stopped being 0"
 
 
 def test_bimodal_and_gshare_put_the_same_key_in_the_same_bank():
@@ -977,9 +1010,9 @@ def test_bimodal_and_gshare_put_the_same_key_in_the_same_bank():
     for i in range(256):
         key = WBASE + 2 * i
         want = bank_field(key, 4)
-        assert g._bank_of_index(g._counter_index(key, 0)) == want, (
-            f"gshare key {key:#x}: bank != the contract's field"
-        )
+        assert (
+            g._bank_of_index(g._counter_index(key, 0)) == want
+        ), f"gshare key {key:#x}: bank != the contract's field"
         assert b._bank_of_index(b._counter_index(key)) == want, (
             f"bimodal key {key:#x}: bank != the contract's field — the engine is "
             "reporting banking it does not perform, which is the reason the BPU "
@@ -1020,9 +1053,6 @@ def test_bimodal_refuses_a_geometry_it_cannot_partition():
 def shared_port_bank(engine):
     """ONE bank, 1RW: every predict occupies the only port the bank has."""
     return build(engine)
-
-
-
 
 
 def test_both_engines_share_the_d3_key_vocabulary():
@@ -1108,9 +1138,9 @@ def test_a_queued_train_lands_two_cycles_after_its_bank_frees_up(engine):
     )
     settle(dut, ticks=1)
     perf = dut.get_perf()
-    assert dut._state_counters[idx] == 1, (
-        f"the queued train never landed: cell is {dut._state_counters[idx]}"
-    )
+    assert (
+        dut._state_counters[idx] == 1
+    ), f"the queued train never landed: cell is {dut._state_counters[idx]}"
     assert perf["port_writes_landed"] == 1, perf
     assert perf["train_buf_drained"] == 1, perf
     assert perf["train_buf_residual"] == 0, perf
@@ -1169,7 +1199,9 @@ def test_a_queued_pair_that_nets_to_zero_still_moves_the_cell(engine):
 
 
 @pytest.mark.parametrize("engine", ENGINES)
-def test_a_queued_train_is_visible_to_the_next_read_while_the_cell_is_stale(engine):
+def test_a_queued_train_is_visible_to_the_next_read_while_the_cell_is_stale(
+    engine,
+):
     """R1's bypass, with the ARRAY and the ANSWER disagreeing on purpose.
 
     The merge is the whole reason a buffer deeper than one cycle is allowed at all
@@ -1217,7 +1249,9 @@ def test_a_queued_train_is_visible_to_the_next_read_while_the_cell_is_stale(engi
 
 
 @pytest.mark.parametrize("engine", ENGINES)
-def test_the_bypass_reads_the_committed_queue_and_not_this_passes_working_copy(engine):
+def test_the_bypass_reads_the_committed_queue_and_not_this_passes_working_copy(
+    engine,
+):
     """L5, pinned directly: which VIEW the merge reads.
 
     A predict read is a CALLEE in the combinational phase, and the CL schedule gives
@@ -1241,9 +1275,9 @@ def test_the_bypass_reads_the_committed_queue_and_not_this_passes_working_copy(e
     dut._state_train_taken[0] = 1
     dut._state_train_phase[0] = 0
     assert dut._state_counters[idx] == 0
-    assert dut.counter_at(key, 0) == 1, (
-        "the committed queue was ignored: the merge is dead code"
-    )
+    assert (
+        dut.counter_at(key, 0) == 1
+    ), "the committed queue was ignored: the merge is dead code"
 
     # (b) Same occurrence in the working copy ONLY must NOT be visible.
     dut2 = build(engine)
@@ -1260,7 +1294,9 @@ def test_the_bypass_reads_the_committed_queue_and_not_this_passes_working_copy(e
 
 
 @pytest.mark.parametrize("engine", ENGINES)
-def test_a_batch_answer_and_its_saturation_bit_come_from_the_merged_value(engine):
+def test_a_batch_answer_and_its_saturation_bit_come_from_the_merged_value(
+    engine,
+):
     """R1's bypass reaches the DECISIONS, not only the direction — which is risk #3.
 
     D4's `sat_mask` is what ADR-0050 D6's suppression filter reads at the resolve, so
@@ -1310,9 +1346,9 @@ def test_a_batch_answer_and_its_saturation_bit_come_from_the_merged_value(engine
         "the next resolve against a counter the predictor has already been shown as "
         "moved — the two halves of one read must come from one value"
     )
-    assert dut._state_counters[idx] == 0, (
-        "reading the queue wrote the array: the bypass is a merge, not a drain"
-    )
+    assert (
+        dut._state_counters[idx] == 0
+    ), "reading the queue wrote the array: the bypass is a merge, not a drain"
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -1367,7 +1403,9 @@ def test_a_2r1w_bank_never_defers_and_shows_its_peak_at_zero(engine):
 
 
 @pytest.mark.parametrize("engine", ENGINES)
-def test_the_buffer_drains_when_the_window_moves_at_the_shipped_geometry(engine):
+def test_the_buffer_drains_when_the_window_moves_at_the_shipped_geometry(
+    engine,
+):
     """Conservation at the geometry §7.1 actually ships: every asked write lands.
 
     Three failures look identical from outside — a dropped update, a queue that
@@ -1437,13 +1475,290 @@ def test_a_stationary_window_starves_its_banks_at_any_bank_count(engine):
         if tb in {bank_field(cand + 2 * j, 32) for j in range(16)}:
             wbase = cand
             break
-    assert wbase is not None, "no 16-slot window covers the target bank — geometry changed"
+    assert (
+        wbase is not None
+    ), "no 16-slot window covers the target bank — geometry changed"
     assert tb in {bank_field(wbase + 2 * j, 32) for j in range(16)}, wbase
 
     with pytest.raises(AssertionError, match="train buffer is full"):
         for _ in range(6):
             batch(dut, window_keys(16, wbase))
-            dut.train_req(
-                CPredTrainReqV2(key=target, taken=True, ckpt_idx=0)
-            )
+            dut.train_req(CPredTrainReqV2(key=target, taken=True, ckpt_idx=0))
             settle(dut, ticks=1)
+
+
+# ---------------------------------------------------------------------------
+# 2A.6 T7d — the THIRD writer: §3.9's retry fill and a train on the same port.
+# ---------------------------------------------------------------------------
+
+
+def _fill(dut, key, value, ghr=0):
+    from o3.interfaces.bpu_cpred_ifc_v2 import CPredFillReqV2
+
+    dut.fill_req(CPredFillReqV2(key=key, value=value, ghr=ghr))
+
+
+def _train(dut, key, taken=True):
+    dut.train_req(CPredTrainReqV2(key=key, taken=taken, ckpt_idx=0))
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_fill_and_a_train_on_the_same_cell_compose_into_one_write(engine):
+    """T7d ruling 1: the fill is the base and the step folds onto it.
+
+    B2b applied the fill AFTER the arbitration, so on a shared cell the two writers
+    were decided by STATEMENT ORDER: the train wrote its step and the fill rewrote
+    the cell with L2's value. The value that survived was the one written last, and
+    `fill_train_collisions` counted the pair as if a priority had run.
+
+    The cell here is set up so the two readings give different numbers. Committed 0,
+    a fill of 1 and a taken step: compose leaves 2, overwrite leaves 1. There is no
+    third answer — a cell that read 0 would mean the train never arrived and a cell
+    that read 3 would mean the fill never did.
+    """
+    dut = build(engine, num_banks=1, port_class="2R1W", entries=64)
+    key = window_keys(1)[0]
+    idx = idx_of(dut, key)
+    assert dut._state_counters[idx] == 0, idx
+    _fill(dut, key, 1)
+    _train(dut, key, taken=True)
+    # Two ticks, not the file's default one: `up_process` writes the working copy and
+    # `up_gshare` publishes it at the NEXT edge, so a one-tick read is looking at the
+    # cell as it stood before either writer ran. The D3 pins above have the same
+    # shape for the same reason.
+    settle(dut, ticks=2)
+    perf = dut.get_perf()
+    assert dut._state_counters[idx] == 2, (
+        f"cell reads {dut._state_counters[idx]}: 1 would be B2b's overwrite (the "
+        "fill rewrote the cell after the train stepped it, and the step was lost), "
+        "0 would mean the train never arrived, 3 would mean the fill never did. 2 "
+        "is the fold — L2's value as the base, one taken step on top"
+    )
+    assert perf["cpred_fills"] == 1, perf
+    assert perf["fill_train_composed"] == 1, perf
+    assert perf["fill_train_deferred"] == 0, (
+        f"a same-cell pair was treated as a port collision ({perf}): ruling 1 says "
+        "the two writers leave ONE value through the fill's own write cycle, so "
+        "nothing waits and nothing is lost"
+    )
+    assert perf["train_buf_enqueued"] == 0, perf
+    assert perf["port_writes_landed"] == perf["port_writes"], perf
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_train_that_only_shares_a_bank_with_a_fill_waits_for_the_port(
+    engine,
+):
+    """T7d ruling 2 restates D3 ruling 1: a 2R1W bank defers to a FILL, never to a
+    prediction.
+
+    `2R1W` has one write port, and until B2b a training occurrence was the only
+    writer that wanted it, so "nothing can be starved" and "there is nothing to
+    starve it" were the same sentence. §3.9's retry repair is the second writer. Two
+    cells of one bank, one fill and one train: the fill lands in the cycle it was
+    issued (it may never wait — a fill that may queue is a fill that may not land),
+    and the occurrence that waits is the UPDATE, which is D3's whole law with the
+    predict term replaced by the repair term.
+    """
+    dut = build(engine, num_banks=1, port_class="2R1W", entries=64)
+    kfill, ktrain = window_keys(2)
+    if idx_of(dut, kfill) == idx_of(dut, ktrain):
+        pytest.skip("the two keys alias to one cell at this geometry")
+    ifield, itrain = idx_of(dut, kfill), idx_of(dut, ktrain)
+    _fill(dut, kfill, 3)
+    _train(dut, ktrain, taken=True)
+    settle(dut, ticks=2)
+    perf = dut.get_perf()
+    assert dut._state_counters[ifield] == 3, (
+        "the fill waited for the train — §3.9 says a fill is the one write on this "
+        "array that may never be delayed or lost"
+    )
+    assert perf["train_buf_enqueued"] == 1 and perf["train_buf_peak"] >= 1, (
+        f"{perf}: a 2R1W bank that parks nothing is a bank that gave its write port "
+        "to two writers in one cycle, which is the defect ruling 2 exists to close"
+    )
+    assert perf["fill_train_deferred"] == 1, perf
+    assert perf["fill_train_composed"] == 0, perf
+    # Waiting is not losing: the queue is what makes D5's "a lost counter occurrence
+    # is permanent" not apply here.
+    settle(dut, ticks=6)
+    perf = dut.get_perf()
+    assert dut._state_counters[itrain] == 1, perf
+    assert perf["train_buf_residual"] == 0, (
+        f"{perf['train_buf_residual']} occurrence(s) still queued at the end of a "
+        "run with no further traffic: a queue that cannot drain is a deadlock"
+    )
+    assert (
+        perf["port_writes"]
+        == perf["port_writes_landed"] + perf["train_buf_residual"]
+    ), perf
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_the_collision_column_is_the_sum_of_its_two_fates(engine):
+    """D5's one-name rule applied to the fill leg: a bank-cycle count cannot be
+    called a priority law, because the two outcomes are different for the occurrence.
+
+    B2b's `fill_train_collisions` bumped once per bank-cycle in which a fill and a
+    train were both asked. Composed pairs and deferred pairs were the same number,
+    and the deferred ones are the ones that cost latency — so the column could read
+    46 and say nothing about whether the model had honored `fill -> update` or
+    simply written last. It is now the sum of the two outcome columns, and the
+    census asserts the sum, which is the difference between a count and a check.
+    """
+    dut = build(engine, num_banks=1, port_class="2R1W", entries=64)
+    ka, kb, kc = window_keys(3)
+    # One compose and one deferral, in two separate cycles, on one bank.
+    _fill(dut, ka, 1)
+    _train(dut, ka, taken=True)
+    settle(dut, ticks=2)
+    _fill(dut, kb, 3)
+    _train(dut, kc, taken=True)
+    settle(dut, ticks=8)
+    perf = dut.get_perf()
+    assert perf["fill_train_composed"] >= 1, perf
+    assert perf["fill_train_deferred"] >= 1, perf
+    assert perf["fill_train_collisions"] == (
+        perf["fill_train_composed"] + perf["fill_train_deferred"]
+    ), (
+        f"{perf}: the aggregate is not the sum of its parts, so one of the three "
+        "is counting something the other two do not name"
+    )
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_fill_that_lands_on_a_queued_train_composes_rather_than_clobbers(
+    engine,
+):
+    """Ruling 1's other half: the occurrence does not have to arrive after the fill
+    to compose with it — it may already be in the queue.
+
+    A phase-1 entry carries a value its own read composed from the cell AS IT WAS
+    THEN. When a §3.9 fill replaces that cell, the stored value is stale, and the
+    write that lands later would undo the repair using an occurrence that was queued
+    BEFORE it — a lost update in the direction that matters most, because the thing
+    being undone is the repair the retry exists to make. `_do_fill` demotes the
+    entry to phase 0, so the serve re-reads the base and the step survives.
+
+    The numbers separate the three readings: fill 0 onto a queued taken step from a
+    base of 0 gives 1 when composed, 0 when the stale value wins (no read of the
+    repair) and 2 would mean two steps were applied.
+    """
+    dut = build(engine, num_banks=1, port_class="1RW", entries=64, depth=4)
+    key = window_keys(1)[0]
+    idx = idx_of(dut, key)
+    batch(dut, [key])
+    _train(dut, key, taken=True)
+    settle(dut, ticks=2)
+    assert dut.get_perf()["train_buf_enqueued"] == 1, dut.get_perf()
+    _fill(dut, key, 0)
+    settle(dut, ticks=6)
+    perf = dut.get_perf()
+    assert dut._state_counters[idx] == 1, (
+        f"cell reads {dut._state_counters[idx]}: 0 is the stale composed value "
+        "landing on top of the repair, 1 is the fold — the fill's 0 with the queued "
+        "taken step on top. This is the case where the occurrence was already "
+        "waiting, so the fill cannot simply be ordered before it"
+    )
+    assert perf["train_buf_residual"] == 0, perf
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_a_shared_port_refuses_a_fill_and_a_predict_read_in_one_cycle(engine):
+    """The limit ruling 2 does not remove, named rather than discovered later.
+
+    "Read-first in every class" (§7.1) and "a fill is never droppable" (B2b) are both
+    absolute, and on ONE port they cannot both hold. The composed model never reaches
+    it — the BPU installs into L1, whose class is 2R1W — so this pin is a refusal to
+    represent the case, in the same spirit as the starvation pin above: an assert that
+    fires is better than a column a reader has to remember to check.
+    """
+    dut = build(engine, num_banks=1, port_class="1RW", entries=64, depth=4)
+    key = window_keys(1)[0]
+    batch(dut, [key])
+    _fill(dut, key, 2)
+    with pytest.raises(AssertionError, match="cannot obey both"):
+        settle(dut, ticks=2)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_the_fill_leg_reports_the_burst_the_port_law_has_no_answer_for(engine):
+    """One retry, one bank, several cells: measured, not assumed.
+
+    ADR-0050 D1/R3 settled exactly this question for the BTB fill by ruling it ONE
+    window-wide write per bank, so a fill could never be "wider than" a buffer whose
+    entries are whole windows. cPred's repair was ruled per MEMBER (B2b), and a
+    member is a cell, so several members of one retried window can name the same
+    bank in the same cycle — and the bank has one write port.
+
+    Measured, both beds, same command modulo the bank knobs:
+      `median --l2 2 --cpred-banks 1 --cpred-l2-banks 1` (1 bank):  `burst_peak = 3`
+      `median --l2 2 --l1-sets 1 --l1-ways 1`          (16 banks): `burst_peak = 1`
+    so at the shipped hash no retry ever asks one bank for two cells, and the law has
+    nothing to decide — while at one bank it asks for three. THIS PIN DOES NOT SETTLE
+    THAT CASE; it pins that the number exists and is reported, so the question is
+    asked with a measurement in hand instead of by inspection. `cpred_fills ==
+    sum(bank_installs)` is the accounting half of the same duty.
+    """
+    dut = build(engine, num_banks=1, port_class="2R1W", entries=64)
+    keys = window_keys(3)
+    if len({idx_of(dut, k) for k in keys}) != 3:
+        pytest.skip("the three keys do not name three distinct cells here")
+    for k in keys:
+        _fill(dut, k, 1)
+    settle(dut, ticks=2)
+    perf = dut.get_perf()
+    assert perf["cpred_fills"] == 3, perf
+    assert perf["fill_burst_peak"] == 3, (
+        f"{perf['fill_burst_peak']}: three cells of one bank in one cycle is the "
+        "burst the port law is silent about, and the column exists precisely to "
+        "report it — a reading of 1 here means the ledger is not being charged"
+    )
+    assert sum(perf["bank_installs"]) == perf["cpred_fills"], perf
+    assert perf["port_writes"] == 0, (
+        "a fill appeared in the TRAIN's write census; D5 keeps it out of "
+        "`writes + law_skipped + skid_full == resolve_train - filtered` because a "
+        "fill has no resolve behind it"
+    )
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_one_install_is_reported_once_however_long_the_run_continues(engine):
+    """A census accumulator is only a count if somebody empties it.
+
+    This pin exists because the T7d change BROKE exactly this and the suite did not
+    notice: the census fold's last statement is the line that clears
+    `_pending_bank_installs[bank]`, and an edit that replaced that line instead of
+    keeping it left one §3.9 install re-counted on every subsequent cycle — a four-tick
+    probe read `cpred_fills = 3` for a single install. Every other pin in this file
+    passes, because they assert on cells, ports and queue depths, all of which stayed
+    right; only the fill's own census was quietly inflating, and the two engines
+    disagreed about it while the composed configuration runs gshare alone.
+
+    `cpred_fills == sum(bank_installs)` cannot catch this (both inflate together), so
+    the check is the one an accumulator evades: hold the input constant and make time
+    the variable.
+    """
+    dut = build(engine, num_banks=1, port_class="2R1W", entries=64)
+    key = window_keys(1)[0]
+    _fill(dut, key, 2)
+    # Two ticks to SEE the install (the pass writes the working copy and the next edge
+    # publishes it), then five more to prove nothing is still being counted. The first
+    # version of this pin read after one tick and asserted 1, which failed on a correct
+    # model: the census column had not reached `_state_*` yet.
+    settle(dut, ticks=2)
+    seen = dut.get_perf()["cpred_fills"]
+    for _ in range(5):
+        settle(dut, ticks=1)
+    perf = dut.get_perf()
+    assert seen == perf["cpred_fills"] == 1, (
+        f"{seen} once the install was visible and {perf['cpred_fills']} five cycles "
+        "later: the fill accumulator is being re-summed every cycle instead of being "
+        "drained by the census fold that reads it"
+    )
+    assert perf["bank_installs"] == [1], perf
+    assert perf["fill_burst_peak"] == 1, (
+        f"burst peak {perf['fill_burst_peak']} from ONE install: the peak is a "
+        "running max over cycles, so an accumulator that never drains makes it grow "
+        "with the length of the run rather than with the width of a retry"
+    )

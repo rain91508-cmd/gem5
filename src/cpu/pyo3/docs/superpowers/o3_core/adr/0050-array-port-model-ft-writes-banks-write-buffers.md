@@ -15,7 +15,7 @@ Landed so far: **D1** (BTB indexed banking, one child component per bank) with #
 **R5**, which replaced D4's per-table bit pair with one row bit before any write was ever
 suppressed, **D2** (cPred banking at both levels) with R9 + R10 on 2026-10-04, and **D3**
 (the per-bank bypass write buffer) with R1 on 2026-10-05, and **D5** (the refusal
-vocabulary) on 2026-10-07 — ****FOLLOW-UP 2026-10-07 (2A.6 T7b B2b), which D5's vocabulary had to absorb.** The retry §3.9 lands a THIRD writer on the counter arrays: an `L1 ← L2` **fill** per member, ruled a *write and not a read-modify-write*. That is not a training occurrence and must not enter `writes + law_skipped + skid_full == resolve_train − filtered` — a fill has no resolve behind it. It gets its own columns (`cpred_fills`, per-bank `bank_installs`) and its own §3.9-priority collision (`fill_train_collisions`: a bank asked for a fill and a train write in one cycle keeps the fill). The reason it cannot be deferred through D3's buffer is D5's own: a fill that may sit in a queue is a fill that may not land, and "never droppable" is the whole content of the fill line. §3 is now closed**, and with it the last open decision in this
+vocabulary) on 2026-10-07 — ****FOLLOW-UP 2026-10-07 (2A.6 T7b B2b), which D5's vocabulary had to absorb.** The retry §3.9 lands a THIRD writer on the counter arrays: an `L1 ← L2` **fill** per member, ruled a *write and not a read-modify-write*. That is not a training occurrence and must not enter `writes + law_skipped + skid_full == resolve_train − filtered` — a fill has no resolve behind it. It gets its own columns (`cpred_fills`, per-bank `bank_installs`) and its own §3.9-priority collision (`fill_train_collisions`: a bank asked for a fill and a train write in one cycle keeps the fill). **Amended 2026-10-08 by D3.5 and D3.1's amendment: that parenthetical was a claim about a priority the code did not implement.** "Keeps the fill" is what the *statement order* achieved on a same-cell pair — the fill overwrote the train's step, which is a loss and not a priority — and on a different-cell pair it achieved nothing at all, since both writes landed on a bank with one write port. The collision is now split into `fill_train_composed` and `fill_train_deferred` with `collisions == composed + deferred` asserted in the census, the fill leg runs BEFORE the arbitration, and L1's buffer is reachable. The reason it cannot be deferred through D3's buffer is D5's own and survives unchanged: a fill that may sit in a queue is a fill that may not land, and "never droppable" is the whole content of the fill line. §3 is now closed**, and with it the last open decision in this
 ADR's original list. D5's landing is recorded in §5's D5 row below, and it turned out to
 disagree with D5's own text in two places, both found by measurement.
 
@@ -1326,6 +1326,35 @@ because it would have invalidated every R9/R10 sweep row for no measured gain, a
 starvation it models is a *throughput* effect that the shipped 16-bank count already
 absorbs (L1: 180,656 reads, 0 collisions).
 
+**AMENDED 2026-10-08 (2A.6 T7d ruling 2) — "1RW only" was true of the writer that existed
+when it was ruled.** D3.1 said a `2R1W` bank cannot be starved, and it cannot by a
+*prediction*. But `cpred` gained a second writer between the ruling and this note: §3.9's
+retry **fill** (ADR-0049 §7 as amended by 2A.6 T7b B2b) installs L2's cell into L1, and a
+`2R1W` bank has **one** write port. Two writers, one write port, and the fill may never
+wait — so what waits is the update. The law is now stated **per writer**: a `2R1W` bank
+defers nothing to a prediction and everything to a fill; a `1RW` bank defers to both.
+The rejection half of D3.1 stands unchanged for the predict case (the R9/R10 sweep rows
+are not invalidated, and the shipped geometry still shows 0 read collisions), and the
+"provably empty" sentence is what actually fell: **L1's buffer is reachable, so
+`train_buf_peak == 0` on L1 is a measurement of a run without retry repairs, not a
+property of the class.** Measured on the direction bed (`median --l2 2 --cpred-banks 1
+--cpred-l2-banks 1 --btb-banks 1 --btb-l2-banks 1 --max-cycles 60000`, `tools/
+diag/transport_census.py`): 3 occurrences parked in L1's buffer, `peak` 0 → 1, all 3
+drained, residual 0, and **zero cycles moved** — the deferral cost 3 counter cycles and
+no prediction observed it. The cost is ONE cycle on this class, not D3.2's two, because
+the read port is free: a fill-deferred occurrence composes on the cycle it is refused and
+hands over its write on the next, which is the same asymmetry R10 already used to
+distinguish the classes.
+**One census law had to be narrowed, not deleted.** R1's non-vacuity check read "if
+anything parked, some read must have answered from the queue", which was sound while only
+a shared-port starvation could park anything — a predict-starved occurrence waits several
+cycles and the predictor is reading that bank during exactly those. A fill-parked `2R1W`
+entry is a one-cycle handover, and the bed measured `enqueued = 3, bypass_hits = 0`. The
+check now fires on the deferral it was written for (`port_train_defers > 0`) and *reports*
+the fill-parked case instead of asserting it. That is a narrowing with a reason, and the
+reason is this amendment: a law about a queue's visibility cannot also be a law about how
+many writers the array has, or the second writer makes the check fail on a correct model.
+
 **D3.2 — a queued train costs TWO consecutive port-cycles. Ruled.**
 The read cycle composes the value and flips the entry `needs_read → needs_write`; the next
 served cycle writes it. The alternative — charge both when the entry is enqueued — is the
@@ -1347,6 +1376,33 @@ asserted in prose.
 **D3.4 — `cpred_train_buf_depth` = 2 (L1) / 4 (L2).** Depth >1 is affordable only because
 R1's bypass preserves install-visibility; with a bypass a queued cell is visible at any
 age, so depth stops being a correctness parameter and becomes a latency one.
+
+**D3.5 — a fill and a train on ONE cell are one write, not a collision. Ruled 2026-10-08
+(2A.6 T7d ruling 1).** When §3.9's repair and a resolve's occurrence name the same cell in
+the same cycle, the fill is the base and the step folds onto it: one value leaves through
+the write cycle the fill was going to take anyway, and neither writer is lost. The
+alternative was to keep B2b's arrangement — the fill leg running after the arbitration, so
+the later statement won and the training step vanished. That is not a priority, it is an
+overwrite wearing one, and on a counter an occurrence lost has no recovery path (D5), so
+the loss is precisely what the fill was there to prevent: the repair would be undone by the
+traffic that made the repair necessary. The rule reaches the queue too. A phase-1 entry
+carries a value its own read composed from the cell **as it was then**; if a fill replaces
+that cell while the entry waits, the stored value is stale and the write that lands later
+would undo the repair using an occurrence queued *before* it. `_do_fill` therefore demotes
+a same-cell phase-1 entry to phase 0, so the serve re-reads the base through `_buf_base`
+and the step survives on top of the repair.
+**Evidence, and the order the two beds were read in matters.** The first bed run (1 bank)
+showed `composed = 0 / deferred = 3` and was about to be written up as a construction-only
+law; the second bed (shipped 16 L1 banks, `median --l2 2 --l1-sets 1 --l1-ways 1
+--max-cycles 60000`) showed `collisions = 46` split **composed 10 / deferred 36**. So the
+fold is live in composed runs. **No mechanism is claimed for the difference between the two
+rows** — 3 collisions is not a sample in which 0 is informative, and the two beds differ in
+retry count by 30× (269 vs 8,068) as well as in bank count, so the only safe statement is
+that the 1-bank bed's zero meant nothing and the 16-bank bed's ten meant the law runs. Both
+beds moved **zero cycles**, so no composed cell changed a prediction that mattered in these
+two runs — which is a measurement of one program at one seed, not a general claim of
+invisibility. Pinned in `test_cpred_v2_bank_ports.py` for both engines, including the
+queue-rebase case neither bed produces.
 
 ### What the landing reversed
 

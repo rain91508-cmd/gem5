@@ -232,7 +232,17 @@ terminal from the vetted bits.
 
 **Read/write budget (S11):** **1R1W per array**, read-first. Write priority,
 highest first: **older squash override → younger resteer override → L1 refill →
-L1 update**. A lost port write is **dropped**, and dropping an *update* is
+L1 update**. **AMENDED 2026-10-08 (2A.6 T7d): the four names are not four contenders
+for one port.** The first two are history-StorageManager writes; a squash or a resteer
+trains the path history and never addresses a BTB or counter cell, so they cannot meet
+the last two at an array port at all. Only **refill → update** is an array-port
+arbitration, and only that pair is instrumented (`btb_l1_fill_port_lost` on the BTB,
+`fill_train_composed` / `fill_train_deferred` on cPred, ADR-0050 D3.5). The chain stays
+in this order because the *ordering* of the four is still the law for the resource each
+one owns — an older squash does outrank a younger resteer in the history buffer — but a
+reader must not conclude from this row that an array port has four requesters. It was
+that reading which made #56 a sweep over a contention that cannot occur.
+A lost port write is **dropped**, and dropping an *update* is
 acceptable precisely because the refill path can recover it later; this is
 distinct from the squash-slot *merge* rule in BAC §3.2, which coalesces rather
 than drops — keep the two mechanisms separate in the block specs.

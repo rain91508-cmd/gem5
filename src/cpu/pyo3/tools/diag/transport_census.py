@@ -630,6 +630,43 @@ def main():
             f"overflow={pp['train_buf_overflow']} "
             f"bypass_hits={pp['bypass_hits']}"
         )
+        # 2A.6 T7d: the FILL leg, printed apart for the same reason the queue's
+        # columns are — it answers a different question, and the two numbers that
+        # already exist cannot answer it. `cells` is what a retry installed,
+        # `bank_max` is the busiest single bank over the whole run, and
+        # `burst_peak` is the one B2b left unasked: how many cells ONE retry asked
+        # of ONE bank in ONE cycle. ADR-0050 D1/R3 settled that question for the BTB
+        # fill by ruling it ONE window-wide write per bank; a cPred retry issues one
+        # request per member, so if this reads > 1 the same question is live here and
+        # the answer cannot be borrowed.
+        assert pp["cpred_fills"] == sum(pp["bank_installs"]), (
+            f"{label}: {pp['cpred_fills']} cells reported but the per-bank vector "
+            f"sums to {sum(pp['bank_installs'])} — the fill is counted twice or "
+            "not at the bank it wrote"
+        )
+        # T7d ruling 2: the deferral law is per WRITER, so a 2R1W bank parks an
+        # occurrence too when a §3.9 fill took its write port.
+        print(
+            f"    fill: cells={pp['cpred_fills']} "
+            f"bank_max={max(pp['bank_installs'])} "
+            f"burst_peak={pp['fill_burst_peak']} "
+            f"collisions={pp['fill_train_collisions']} "
+            f"(composed={pp['fill_train_composed']} "
+            f"deferred={pp['fill_train_deferred']})"
+        )
+        # The aggregate is only an aggregate if the parts add up. B2b charged
+        # `fill_train_collisions` at the bank-cycle, which could not distinguish the
+        # two fates an occurrence can have against a fill, so the identity below is
+        # the check that the vocabulary now means what §7.1 says it means.
+        assert pp["fill_train_collisions"] == (
+            pp["fill_train_composed"] + pp["fill_train_deferred"]
+        ), (
+            f"{label}: {pp['fill_train_collisions']} collisions reported as "
+            f"{pp['fill_train_composed']} composed + "
+            f"{pp['fill_train_deferred']} deferred = "
+            f"{pp['fill_train_composed'] + pp['fill_train_deferred']} — the "
+            "aggregate and its outcomes are counting different events"
+        )
         # Conservation. Every write asked for either landed or is still queued, so
         # the two columns and the residual close. This is the assertion that
         # separates the three failures that look identical from the outside: a
@@ -659,12 +696,30 @@ def main():
         )
         # R1's bypass is load-bearing, not decorative: a run that deferred trains
         # and never merged one into a read has a queue nothing can see.
-        if pp["train_buf_enqueued"] > 0:
+        # 2A.6 T7d narrowed this to the deferral it was written about. The license
+        # for depth > 1 is the SHARED-PORT case: an occurrence waits there because a
+        # prediction holds the only port, it can wait several cycles, and the
+        # predictor is reading that bank during exactly those cycles — so a zero here
+        # means the bypass really is unreachable. A FILL-parked occurrence on a 2R1W
+        # bank is a different mechanism: the step is composed on the cycle it is
+        # refused and handed over on the next, so the window a read could land in is
+        # one cycle wide and the measured run (L1 at `--cpred-banks 1`: enqueued 3,
+        # bypass_hits 0) is a short park, not an invisible one. Report it, do not
+        # assert it: an assert here would be a claim that every cell an update waited
+        # on was also a cell somebody predicted on.
+        if pp["train_buf_enqueued"] > 0 and pp["port_train_defers"] > 0:
             assert pp["bypass_hits"] > 0, (
                 f"{label}: {pp['train_buf_enqueued']} occurrence(s) were parked "
-                "and no read ever answered from the queue — R1's bypass is "
-                "unreachable, so depth > 1 is unlicensed and every one of those "
-                "parked updates was invisible to the predictor"
+                "behind a prediction and no read ever answered from the queue — "
+                "R1's bypass is unreachable, so depth > 1 is unlicensed and every "
+                "one of those parked updates was invisible to the predictor"
+            )
+        if pp["train_buf_enqueued"] > 0 and pp["port_train_defers"] == 0:
+            print(
+                f"    bypass on a fill-parked park: enqueued="
+                f"{pp['train_buf_enqueued']} hits={pp['bypass_hits']} — reported, "
+                "not asserted (a 2R1W handover is one cycle wide; see the note "
+                "above the shared-port assert)"
             )
         print(f"    bank_reads = {pp['bank_reads']}")
     for label, arr in (("btb", bpu.btb), ("btb.l2", getattr(bpu, "l2", None))):
