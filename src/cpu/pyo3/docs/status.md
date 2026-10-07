@@ -6,7 +6,68 @@
 
 ***
 
-Last updated: 2026-10-07 (**LSQv2 full-set review, generation five, landed** —
+Last updated: 2026-10-07 (**LSQv2 §20 GRILL — 10 rulings taken; recorded at ADR §20 + the in-place corrections.** No ruling re-opens a settled mechanism.)
+
+**The six MECH items (all verified verbatim prefixed by the last entry):** **M1** `cflow-resident`/`raw_check_complete` are empty-set universals ⇒ vacuously TRUE pre-STA ⇒ `visibility` passed an untranslated store and a younger load completed on stale memory unrecoverably — **RULED: an explicit `sta_done` conjunct** (PSQ sets it at `write_addr`; both facts false until set; the `has_exception`/NC carve-out applies AT/after STA, not before). **M2** the pre-STA cancel credit return had no key and **ADR §15 R1 itself assumed one** — **RULED: `reserve_credits` keyed by `vsq_id`**. **M3** zero-cflow placeholders never fire the free edge — **RULED: a second trigger (the retire edge for an entry with no cflow list); `uop_drained` is NOT overloaded** (it is `retire_ready`'s settling event). **M4** the uop shape had no carrier into either cflow compute and G-11 frees the record holding it — **RULED: shape fields on the two vector execute ports** (`g-18` precedent). **M5** a cross-line store's two translations share one tag (`idx` = the VSQ id) and `translate_result` echoes no vaddr — **RULED: reuse the dead store-side `is_frag1` as the low/high line index** (mirrors the load side's existing use; zero width change). **M6** `write_addr` bound "1 call" vs `storeAddrPorts = 2` — **RULED: per-cflow calls** (`storeAddrPorts` is the STA pipeline width; `FlowIssueRate = 1`/pipeline), with the credit release on the first call. **Two authority reconciliations:** `W4a` = the DTLB re-issue only, **`W4b` owns both PSQ RAW fires** (the conflict originated in §17's own sentence); **`ORBSize`** — §17's `PSQSize/4` is the size, §2.3's independence is the rationale, and "absorb one uop" is **performance, not liveness** (fails at the minimal config; the liveness bound is `PSQCredits ≥ MaxFlowNum`).
+
+**Two user corrections changed rulings:** M5 is a cross-**line** problem, not cross-page (a cflow never crosses a 4 K page — lines are 64 B-aligned — but a two-line access needs two translations either way); M6's `storeAddrPorts` is the **STA issue/pipeline** width, which is what settled the rate law in favour of per-cflow calls.
+
+**A fourth instance of the review class, found while ruling M6:** `PSQ:122` claimed "G-2's ruling lists g-5a among the flags it closes, so chunking is out, the single wide call is the interface" — but **§14 G-2 rules only the BEAT WIDTH** and says nothing about `write_addr`'s granularity. A flag-closure read as a mechanism ruling, deciding this question in the opposite direction from the ruling taken. Recorded as an explicit supersession (`PSQ:122`, `PSQ:315`, `StoreUnit:292`).
+
+**Also corrected in the ADR itself (Pass-1):** §13 R5's G-6-ordered reword (still pending since §14); §15 R1's key assumption; §17 `g-frag1`'s store-side bit role; §4/§7/§11/§14 G-13's three live `UnalignQueue` descriptions (the specs were clean — **the authority was wrong**); §19's "flag list is EMPTY" heading; the `G-n`/`g-n` case collisions; and the Status line, which claimed "ALL SECTIONS APPLIED … ZERO OPEN FLAGS" — **now honest** (open items exist; the authoritative list is the response doc §4–§5). The `Qnnn` labels are declared **non-normative historical markers** (six appear in no file).
+
+**Queued:** Pass-2 (apply the six MECH items to the 15 specs, each with its seam consumers in the same edit) → Pass-3 (the ~21-site register sweep) → Pass-4 (record layer) → Pass-5 (compliance). **The unit is the per-ruling checklist, per §20's process ruling.** Batch-1's Lane-A has no MECH item against it. Nothing committed.
+Previous entry follows. Response doc:
+`docs/reviews/response_2026-10-07-lsqv2-six-review-adjudication.md` (the six reviews are R1 panel-B
+`20_CONSOLIDATED_REVIEW_PANEL_B.md`, R2 `00_CONSOLIDATED_REVIEW.md`, R3 `review_2026-10-07-lsqv2-spec-comprehensive.md`,
+R4 `review_2026-10-07-lsqv2-spec-set-full-review.md`, R5 `review_2026-10-07-lsqv2-spec-adr0043-post-grill-fidelity-coherence.md`,
+R6 `review_2026-10-06-lsqv2-spec-latest-fidelity-coherence.md` — **all six on the same HEAD `eabc1d9e62`**).
+
+**Verdict: all six honest, none fabricated; the findings are valid and converge.** I re-derived 18 headline
+claims first-hand (response §2). Mechanism layer survives — six independent passes, **zero mechanism
+reversals**. What fails is **propagation** (ruling → owning file) and **register reconciliation** (§8/§0/§7
+vs the body).
+
+**Deduped classes:** **MECH 6** (architect queue Q-A…Q-F) · **SEAM ~12** · **REGISTER ~21 sites** ·
+**RECORD ~10** · **COMPLY ~64 + 7 unbounded walks.**
+
+**Six MECH items — all verified verbatim, four need rulings:** **Q-A/M1** `PSQ:152/:153`'s
+`cflow-resident`/`raw_check_complete` are **empty-set universals** ⇒ vacuously TRUE pre-STA ⇒ `visibility`
+passes an addr-unknown store ⇒ **a younger load completes on stale memory with no repair** (correctness
+hole; one clause, three homes). **Q-B/M2** `PSQ:39` `reserve_credits` carries no `vsq_id` and
+`sta_nsLsElem` is written only by `write_addr` ⇒ the pre-STA cancel return has no key — **ADR §15 R1 itself
+shares this defect**. **Q-C/M3** `VSQ:171`'s free fires on the last-pop edge, `VSQ:171 #4` asserts a
+placeholder's free — nothing fires it. **Q-D/M4** the uop shape (`vecMode/eew/nf/vl/vstart/nsLsElem`) has no
+carrier into either cflow compute, and G-11 frees the record holding it at the accept that needs it.
+**Q-E/M5** `StoreUnit:116` requires two `translate_req`s with **distinct `idx`** while `idx` = the VSQ id
+(one entry) — and the same bullet says both "collects both at s1" and "two translates across cycles".
+**Q-F/M6** `write_addr` bound "1 call" vs `storeAddrPorts = 2`.
+
+**Half-applied, no ruling needed:** the load-side beat (E5/G-2 — `Block:279`/`LoadUnit:72` lack `bank_map`;
+`PSQ:60` already says "widens symmetrically"); `storeList` has no `pc` (`StoreSetCL:67`); `execute_vec_load`
+8-vs-10 fields (`VectorLSQ:47` vs `Block:355`); `g-9`'s missing interface row (`StoreSetCL:149` self-contradicts
+in one bullet); `rar_reg` live at `LRQ:9/:28`; `parent:175` still at 1 credit; `RAR:19` `rob_idx` vs `RAR:71` `lq_idx`;
+`RAW:16`'s `whole_line` polarity inverted vs `LQSupport:99`; `Block:166` `ORBSize` "independent of PSQSize" vs "= PSQSize/4".
+
+**Adjudicated disagreements (response §3):** **D1** the `is_before` formula IS inverted (R1/R2/R6 right; R4
+cites the row as a clarity *positive*, which is not a contradiction) — **fix the operands, and give `is_after`
+a formula** (used in RAR/LRQ/StoreSetCL, defined nowhere). **D2** `PSQ:203`'s "four frontiers" is **EDITORIAL**
+(R1's dismissal is textually right; R3/R6's risk reading stands). **D4** the load-side beat is a **BLOCKER**
+but **not a new decision** — G-2 already rules it.
+
+**§7 delivery recommendation (the one that matters): not a seventh per-file pass.** The `§8-register-vs-body`
+class was diagnosed in wave-2; wave-3's remedy was another per-file pass; the class **recurred at 21 sites**.
+Adopt **per-ruling checklists** — each ADR ruling carries a "must appear in" file list — plus two mechanical
+gates before any further "closed" claim: a **live-open-flag census** (semantic-status staleness under a
+surviving flag-id, not identifier spellings) and the **W-row seam matrix** (R4: it caught 6 of 12 route/carrier
+C1s). **Delete the numeric `grep = 0` attestations** (4 of 7 false, 2 unachievable) rather than re-certify.
+
+**Plan:** Pass-1 the ADR (its own §13 R5 reword, 3 `UnalignQueue` tombstones, the `W4a`/`W4b` sentence, the
+`ORBSize` §2.3-vs-§17 conflict, honest Status line, G-n/g-n case collisions, Q1–Q40 enumerability) → Pass-2
+the 6 MECH items **with their SEAM consumers in the same edit** → Pass-3 the REGISTER sweep → Pass-4 the
+record layer → Pass-5 compliance. **Batch-1's Lane-A has no MECH item against it and may start in parallel.**
+Docs-only: nothing committed; the working tree holds the response doc + the two review folders.
+Previous entry follows. —
 `docs/reviews/review_2026-10-07-lsqv2-spec-set-full-review.md`, six panels + first-hand
 verification at `eabc1d9e62`.) **ADR 0043 §1–§19 mechanism fidelity: PASS with named partials**
 (F1-B at 1-of-3 named sites, g-7's PSQ §1.2, g-9's StoreSetCL §5 row, g-L15's route side);
