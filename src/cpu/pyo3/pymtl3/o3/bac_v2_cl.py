@@ -333,6 +333,16 @@ class BACV2(Component):
         # the bb_idx of the FTQ entry covering the resteer branch's PC.
         s.ftq_bb_idx_covering = CallerIfcCL(Type=None)
         s.bpu_drain_complete = CallerIfcCL(Type=None)
+        # 2A.6 follow-up (checker R26): the three BPU edges BAC used to reach
+        # straight through the child object. They were never a convention -- the
+        # rungs above ARE this file's rule, and the comment that justified the direct
+        # calls cited `hist_is_reachable` — which is a CallerIfcCL the BPU forwards to
+        # its own StorageManager (bpred_unit_v2_cl.py:1467), not a BPU callee port at
+        # all, so citing it as precedent for calling a callee directly argued the
+        # opposite of what it was cited for.
+        s.bpu_void_inflight = CallerIfcCL(Type=None)
+        s.bpu_notify_ftq_full = CallerIfcCL(Type=None)
+        s.bpu_retry_pending = CallerIfcCL(Type=None)
 
         s.btb_window_req //= s.bpu.btb_window_req
         s.predict_ft //= s.bpu.predict_ft
@@ -341,6 +351,9 @@ class BACV2(Component):
         # ADR-0048: by-name child connection, same pattern as the four above.
         s.resolve_req //= s.bpu.resolve_req
         s.bpu_drain_complete //= s.bpu.drain_complete_req
+        s.bpu_void_inflight //= s.bpu.void_inflight
+        s.bpu_notify_ftq_full //= s.bpu.notify_ftq_full
+        s.bpu_retry_pending //= s.bpu.retry_pending
         s.ftq_insert //= s.ftq.bac_to_ftq
         s.ftq_squash //= s.ftq.squash
         s.ftq_reset_state //= s.ftq.reset_state
@@ -651,14 +664,16 @@ class BACV2(Component):
             void the front is the redirect PC and nothing is in flight, so the
             §4.6 weak check re-arms from a clean state.
 
-            The retry leg (the other §3.9 trigger) and the L2-vs-provisional
-            triple compare are T3, not this.
+            2A.6 T7b B2b note: §3.9's OTHER kill trigger, a retry veto, does NOT
+            come through here. It empties the ring and rewinds the lookahead to the
+            committed front itself, but it deliberately leaves `_next_finalized`
+            alone -- a veto's elders are all on the committed path.
             """
-            # BAC owns the BPU, so it calls the child's port directly and never
-            # re-exports it as its own — the `s.bpu.hist_is_reachable(...)` form
-            # this file already uses at three sites.
-            # cl_check: allow=R26  (child CalleeIfcCL; hist_is_reachable form)
-            s.bpu.void_inflight(tid)
+            # A message, so it crosses a connected port pair like the rungs
+            # declared above: `s.bpu_void_inflight` is BAC's caller end of the
+            # BPU's `void_inflight` CalleeIfcCL. (It was a direct child call under
+            # a waiver that cited a port of a shape that does not exist.)
+            s.bpu_void_inflight(tid)
             # 2A.6 T7b B2b: a committed-PC reset is the one event that SUPERSEDES a
             # retry pulse — it already restored `lookaheadPC` to the new committed
             # front (line 627) and zeroed `windows_in_flight`, which is strictly more
@@ -1429,11 +1444,8 @@ class BACV2(Component):
                 # Gated on the transport: with L2 dark this call does not
                 # happen, the BPU's finalize stage does not exist, and the
                 # one-cycle gate stays byte-identical.
-                # cl_check: allow=R26  (child CalleeIfcCL; the `void_inflight`
-                # form two sites below — BAC owns the BPU and calls its port
-                # directly rather than re-exporting it.)
                 if s._cfg_l2_enable:
-                    s.bpu.notify_ftq_full(tid, s.ftq_is_full(tid))
+                    s.bpu_notify_ftq_full(tid, s.ftq_is_full(tid))
 
                 # P8 of §3.2: Squashing -> Running (auto).  Evaluated BEFORE
                 # P0's buffer consume so a buffered resteer can override it,
@@ -1560,13 +1572,15 @@ class BACV2(Component):
                 # to be full would leave `lookaheadPC` ahead of a ring the BPU already
                 # emptied — the one state `_consume_finalized`'s parity assert exists
                 # to catch.
-                # cl_check: allow=R26  (child accessor; the `finalized_record` form
-                # in `_consume_finalized` two legs above — BAC owns the BPU and reads
-                # the child's committed pulse directly rather than re-exporting a
-                # port, which is what keeps §1.8's retry a one-cycle signal instead
-                # of a second wire to keep in sync.)
                 if s._cfg_l2_enable:
-                    rinfo = s.bpu.retry_pending(tid)
+                    # §1.8's retry edge has a payload type and a one-cycle
+                    # lifecycle, so it is a message and crosses a pair. What makes it
+                    # unlike `resolve_req` is only who initiates: BAC READS it at
+                    # the top of its own tick, before generation (§4.6), because the
+                    # composition edge puts `bpu.up_process` after this block — a push
+                    # would arrive one cycle late and could not rewind the front
+                    # before this cycle's window was issued.
+                    rinfo = s.bpu_retry_pending(tid)
                     if rinfo is not None:
                         # A squash/reset in THIS tick already did the rewind, with a
                         # better target (the corrected front). Count it as superseded

@@ -2108,3 +2108,45 @@ closes the D6 latch by a stronger route than clearing the bit.
 **Not built, deliberately.** The `retry_target` arm still has no composed evidence anywhere (item 3
 above stands unchanged); it is pinned by construction only. And there is no counter-side eviction or
 back-fill story: an installed L1 cell is thereafter trained by ordinary resolve traffic.
+
+#### Follow-up (2026-10-08) — the three half-built port pairs, and the checker number above
+
+The `+1` this section records as *accepted* was not a cost of the retry leg. It was
+`R26` on `s.bpu.retry_pending`, and looking at the other two sites the same way showed
+that **three** BAC→BPU edges had been wired as a callee port with no caller end —
+`void_inflight`, `notify_ftq_full` and `retry_pending` — each justified by a comment citing
+`s.bpu.hist_is_reachable(...)`. That citation is false: `hist_is_reachable` is a
+**CallerIfcCL the BPU forwards to its own StorageManager** (`bpred_unit_v2_cl.py:1467`), so it
+is BAC reaching through a *port*, which argues the opposite of what all three sites used it
+for. The file's real rule was already the six `//= s.bpu.…` rungs. Two of the three
+`allow=R26` comments did not suppress their finding (the checker counted `notify_ftq_full` and
+`retry_pending` as errors; only `void_inflight`'s one-line form worked), which is why removing
+all three moved 41 to 39 and not 41 to 38.
+
+Fixed as one commit, all three sites, because they are one error. The rule is now
+normative in BPU §1.8 and amended into ADR-0049 §6: **a row of the message table that has
+a payload type and a lifecycle of its own crosses a connected pair, even when the initiator
+reads and even when the target is its own child.** `retry_pending` is the case that forces
+the "reads" clause; `finalized_record` stays a plain method because its payload is data the
+consumer already accounts for — a ruling about that specific read, not a general
+"reads are exempt" test.
+
+**Gate (the same command as above, on the same four models): 39 errors / 30 warnings, 46
+waivers.** Both surviving `R26`s are parent→child array calls in `bpred_unit_v2_cl.py:2903`
+and `:2908`, untouched by this package. Rungs add schedule-graph nodes, so behaviour was
+re-gated rather than assumed: dark `rv64ui-p-add` **byte-identical** (md5
+`9d457df239fef1a551a953a94292d335`, CYCLES=2456); armed `commit_log.py --test
+{rv64ui-p-add,rv64ui-p-bge,rv64ui-p-sw} --l2 1` **identical** to the B2b baselines; the
+direction bed `transport_census.py --elf median.riscv --l2 2 --*-banks 1 --max-cycles
+60000` **byte-for-byte identical** to `/tmp/t7b_unbanked_final.txt` (cyc=47300, retry 269 =
+consumed 267 + superseded 2, `voided 3233 = squash 2695 + retry 538`, fills btb 269 / cpred
+717, VERDICT PASS); suites BPredUnitV2 521 passed / 1 xfailed, BACV2 109, FTQ 168, Commit
+70, FrontEnd 19. The census being identical is the strongest of these: it re-runs the retry
+leg itself, so a permutation introduced by a new M-node would have moved a column.
+
+**Wording retired with the waiver it justified.** §1.8's retry row had argued the pull from
+"BAC constructs this block, so a push would need a caller port on the child" — true, but it
+was doing double duty as an argument for having no port at all. It now argues the pull from
+the one fact that decides it: the composition edge `U(bac.up_tick) < U(bpu.up_process)`, so
+a level the BPU raises is readable ahead of BAC's generation next cycle, while a push lands
+after it.

@@ -6,6 +6,35 @@
 
 ***
 
+Last updated: 2026-10-08 (**The three half-built BAC→BPU port pairs are paired; checker
+41 → 39.** B2b's own record counted its `+1` as the price of `s.bpu.retry_pending`. It was not a
+price — it was the same error three times. `void_inflight`, `notify_ftq_full` and
+`retry_pending` all declared a `CalleeIfcCL` on the BPU and were called straight through the child
+object with no caller rung, each excused by a comment citing `s.bpu.hist_is_reachable(...)`, which
+is a **CallerIfcCL the BPU forwards to its own StorageManager** (`bpred_unit_v2_cl.py:1467`) and so
+argues the opposite of what all three sites used it for. BAC's rule was already the six
+`//= s.bpu.…` rungs. **The law, now normative in BPU §1.8 and amended into ADR-0049 §6:** a row
+of the message table that has its own payload type and lifecycle crosses a connected pair — even
+when the initiator reads, even when the target is its own child. `retry_pending` is the case that
+forces the first clause; `finalized_record` stays a plain method because its payload is data the
+consumer already accounts for, which is a ruling about that read and not a "reads are exempt" test.
+Two of the three `allow=R26` comments never suppressed their finding, which is why removing all
+three moved 41→39 and not 41→38. **Rungs add schedule-graph nodes, so behavior was re-gated and
+not assumed:** dark `rv64ui-p-add` byte-identical (md5 `9d457df2…`, CYCLES=2456); armed
+`commit_log.py --test {add,bge,sw} --l2 1` identical; and the direction bed
+`transport_census.py --elf median.riscv --l2 2 --cpred-banks 1 --cpred-l2-banks 1 --btb-banks 1
+--btb-l2-banks 1 --max-cycles 60000` **byte-for-byte identical** to the B2b census (cyc=47300,
+retry 269 = consumed 267 + superseded 2, voided 3233 = squash 2695 + retry 538, fills 269/717,
+VERDICT PASS) — the strongest of the three, because it re-runs the retry leg itself, so a
+permutation from a new M-node would have moved a column. Suites: BPredUnitV2 **521 passed / 1
+xfailed**, BACV2 109, FTQ 168, Commit 70, FrontEnd 19. §1.8's retry row also lost its old
+justification ("BAC constructs this block, so a push would need a caller port on the child"), which
+was true but was doing double duty as an argument for having no port at all; the pull now rests on
+the one fact that decides it, the composition edge `U(bac.up_tick) < U(bpu.up_process)`. The entry
+below still reads 41/30 because that was true of its own commit.
+
+***
+
 Last updated: 2026-10-07 (**2A.6 T7b B2b LANDED — §3.9's RETRY line is real, and it
 needed a repair path the array model did not have.** The compare had been censusing disagreements
 that changed nothing; B2b makes one kill its window, restore `lookahead ← front`, void w + younger,

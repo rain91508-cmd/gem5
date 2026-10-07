@@ -419,14 +419,33 @@ BAC validates the anchor (§6) → BPU.
 ### 1.8 Multi-cycle (L1/L2) configuration — interface deltas (ADR-0049)
 
 The same block, one stage later: stage 1 answers the window it was asked about,
-finalize answers the window it commits. Message shapes:
+finalize answers the window it commits.
+
+**How each row below is allowed to cross the boundary (2A.6 follow-up, 2026-10-08).**
+A row in this table that has a message type of its own crosses through a connected port
+pair — a `CallerIfcCL` on the initiator wired `//=` to the `CalleeIfcCL` on the target —
+**even when the target is the initiator's own child, and even when the initiator reads
+rather than writes.** `retry` is the case that makes the second clause necessary: BAC
+pulls it, but the row has a payload type and its own lifecycle law (supersede), so it is
+a message and it gets a pair. A **read of committed state whose payload is data the
+consumer already knows how to account for** may instead be a plain method on the owning
+block, taken under a stated waiver — that is `finalized_record` and the row-anchor
+queries, and it is a ruling, not a consequence of the first sentence, so do not read it
+as a test you can apply to a new row. The distinction is not cosmetic: the pair is what
+makes the edge enumerable from the interface files, and a half-built one (a callee port
+called straight through the child object) reads as an internal method to anyone wiring or
+auditing this block. The `retry` edge and the two `BAC → BPU` control calls
+(`void_inflight`, `notify_ftq_full`) were shipped in that half-built form; they are
+paired now.
+
+Message shapes:
 
 | Message | Direction | Payload | Law |
 |---|---|---|---|
 | `predict_req` | BAC → BPU | `{window_base, tid}` (= §1.1's request payload) | **Accepted, not answered.** Valid only while `ready` is asserted |
 | **provisional response** | BPU → BAC | `{in_flight_id, window_base, terminal_idx, end_pc, pred_target}` | Advances the lookahead FT PC **only**. Carries **no `bb_idx`, no slot fields** — those require allocation |
 | **finalized record** | BPU → BAC | the `FTQInsertReq` shape: `{bb_idx, start_pc, end_pc, pred_target, is_branch, branch_taken, window_base, slots_valid, slot_size}` | The **only** message that touches `bacPC`, `bacStatus`, the FTQ or committed history |
-| **retry** | BPU → BAC | `{in_flight_id, window_base}` | BAC restores its lookahead FT PC and discards younger in-flight window records. **Delivered as a one-cycle level the consumer reads before generation** (§4.6's phase order), not as a pushed message: BAC constructs this block, so a push would need a caller port on the child wired to a callee on the parent — a new wiring direction for this pair — while `finalized_record` and the rest of the output side are already reads BAC drives from its own tick. The payload is complete, so nothing about the row is lost; per #43's precedent on `ready`, a table row that names an edge is not a mandate for a second surface that can drift. **A committed-PC reset in the same tick supersedes it** — the squash's own restore reaches strictly further (it moves the committed front too) — and the two together are the census law `retry_total == retry_consumed + retry_superseded`, which is what makes a pulse that reached nobody a number rather than a silent gap |
+| **retry** | BPU → BAC | `{in_flight_id, window_base}` | BAC restores its lookahead FT PC and discards younger in-flight window records. **Crosses a connected port pair** — BAC's `bpu_retry_pending` caller rung wired to this block's `retry_pending` callee. **PULLED, not pushed**: the composition edge `U(bac.up_tick) < U(bpu.up_process)` (BAC's single `add_constraints`) fixes the order, so a level the BPU raises during its own pass is readable by BAC *ahead of generation* in the next cycle — exactly where §3.9's rewind belongs. A push would instead land after BAC's tick and could not rewind the front before that cycle's window was issued; it would also be the pair's one caller-on-the-child direction. `finalized_record` is read for the same phase-order reason but stays a plain method under the paragraph above, because its payload is data the consumer already accounts for; this row's payload and one-cycle lifecycle are its own, which is what makes it a message with a port rather than an accessor. **A committed-PC reset in the same tick supersedes it** — the squash's own restore reaches strictly further (it moves the committed front too) — and the two together are the census law `retry_total == retry_consumed + retry_superseded`, which is what makes a pulse that reached nobody a number rather than a silent gap |
 | `ready` | BPU → BAC | 1 | **`predict_ft`'s guard** — there is no separate signal. Deasserted at the in-flight bound, and transitively when finalize stalls (§3.9); while it is low BAC issues neither the window read nor the predict (a held cycle that still reads the BTB has already taken its MRU promotion) |
 | `btb_window_req` (L1) / L2 probe | BPU internal | same window key, **same cycle** | An L1 hit does **not** cancel the L2 probe: discarding the L2 response would break `L1 ⊆ L2` |
 | `btb_update_req` | resolve / finalize | unchanged shape | **Two triggers, one priority** (§3.9); a lost write is dropped, and only an *update* may be dropped |

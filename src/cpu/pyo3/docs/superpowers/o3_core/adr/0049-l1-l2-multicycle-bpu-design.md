@@ -166,6 +166,18 @@ that difference *is* the design, and it is why stage 1 cannot be a same-tick
 callee return: BAC derives `next_pc` from `pred_target` and `end_pc` from the
 window records, so it cannot advance at all without a provisional result.
 
+**AMENDED 2026-10-08 (2A.6 follow-up): a row above with its own payload type is an edge,
+and an edge is a port pair.** Calling a child's port straight through the child object
+makes the message invisible from the interface files, which is the only place a reader
+auditing §6's contract can look; three rows shipped that way (`void_inflight`,
+`notify_ftq_full`, `retry_pending`) and are now wired `//=` like the rest. What decides
+pair-or-not is **whether the call carries the contract**, not whether it mutates and not
+who speaks first: `retry_pending` *returns* a value, but §6 gives it a payload and a
+one-cycle lifecycle, so it is a row and it gets a pair. The exception is a read whose
+payload is data the consumer already accounts for on its own (`finalized_record`, the
+row-anchor queries), which stays a plain method under a stated waiver — that is a ruling
+about those two, not a test to apply to a new row.
+
 ## 7. Finalize predicate and retry
 
 **Finalize iff the L2-vetted triple equals the provisional triple:**
