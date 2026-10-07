@@ -297,6 +297,18 @@ class BimodalV2CL(Component):
             """
             pass
 
+        def _advance_front_req_method(req):
+            """NO-OP, for the same reason `_update_hist_req_method` is one.
+
+            2A.6 T7b: ADR-0049 5 gives bimodal a FRONT history view only if it has
+            a history to advance, and 1.6.2's frozen surface says the port exists
+            and accepts. Bimodal's `_state_ghr` is the H0 image a checkpoint
+            snapshots, not an index input, so there is nothing for a front advance
+            to feed -- but the BPU must be able to compose either engine without
+            a per-engine port set, which is the whole point of a frozen surface.
+            """
+            pass
+
         def _train_rdy():
             """R20: the guard names the pending array it protects."""
             return (
@@ -441,6 +453,11 @@ class BimodalV2CL(Component):
         )
         s.update_hist_req = CalleeIfcCL(
             method=_update_hist_req_method,
+            rdy=lambda: True,
+            Type=CPredUpdateHistReqV2,
+        )
+        s.advance_front_req = CalleeIfcCL(
+            method=_advance_front_req_method,
             rdy=lambda: True,
             Type=CPredUpdateHistReqV2,
         )

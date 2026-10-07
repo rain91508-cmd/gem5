@@ -1449,6 +1449,10 @@ class BPredUnitV2CL(Component):
         s.cpred_batch_lookup_req //= s.cpred.batch_lookup_req
         s.cpred_update_hist_req = CallerIfcCL(Type=None)
         s.cpred_update_hist_req //= s.cpred.update_hist_req
+        # 2A.6 T7b: the FRONT advance. Separate edge and separate pending buffer:
+        # 1.8 names the stage of every port, and R14a gives one buffer one writer.
+        s.cpred_advance_front_req = CallerIfcCL(Type=None)
+        s.cpred_advance_front_req //= s.cpred.advance_front_req
         s.cpred_train_req = CallerIfcCL(Type=None)
         s.cpred_train_req //= s.cpred.train_req
         s.cpred_set_ghr_req = CallerIfcCL(Type=None)
@@ -2394,6 +2398,11 @@ class BPredUnitV2CL(Component):
                             'in_flight_id': tid,
                             'window_base': req.window_base,
                             'tag_image': h0_image,
+                            # 2A.6 T7b: a branch-less window pushes nothing, so the
+                            # carried sequence is EMPTY -- 0 bits, not an absent
+                            # field, so finalize's walk needs no special case.
+                            'ghr_seq': 0,
+                            'ghr_n': 0,
                             'terminal_idx': -1,
                             # 2A.6 T7a: no terminal, so no slot (§3.9's compare
                             # reads this, not `terminal_idx`, because the L2's
@@ -2570,12 +2579,25 @@ class BPredUnitV2CL(Component):
             # --- step 5: k ordered pushes (I3) --------------------------
             # Only conds push (§0 GHR policy); the FT is truncated at its
             # terminal, so records after it are dead.
+            #
+            # 2A.6 T7b: the sequence is also ACCUMULATED here (bit `n` = the n-th
+            # push, program order) and carried in the in-flight record, because
+            # §3.9's `advance front GHR ... with the FINAL direction bits` fires at
+            # FINALIZE, and re-deriving it there would be a second read of arrays
+            # stage 1 already looked at -- what §3.9's "no 2nd lookup" forbids. With
+            # the transport DARK there is no separate finalize cycle (accept IS
+            # finalize), so the front advances in the same breath.
+            ghr_seq = 0
+            ghr_n = 0
             for i in range(s._cfg_ft_max_branches):
                 if i < count and (terminal_idx < 0 or i <= terminal_idx):
                     if _is_cond_class(classes[i]):
-                        s.cpred_update_hist_req(
-                            _make_hist_req(bool((taken_mask >> i) & 1))
-                        )
+                        bit = bool((taken_mask >> i) & 1)
+                        s.cpred_update_hist_req(_make_hist_req(bit))
+                        if not l2:
+                            s.cpred_advance_front_req(_make_hist_req(bit))
+                        ghr_seq = (ghr_seq << 1) | (1 if bit else 0)
+                        ghr_n = ghr_n + 1
 
             # --- step 6: the BB member bitmap (R7/R11) ------------------
             # FULL-VECTOR OVERWRITE, never an OR-merge: `bit_i = 1` iff some
@@ -2612,6 +2634,12 @@ class BPredUnitV2CL(Component):
                         'in_flight_id': tid,
                         'window_base': req.window_base,
                         'tag_image': h0_image,
+                        # 2A.6 T7b: the program-order sequence stage 1 pushed into
+                        # the LOOKAHEAD view, carried so finalize can push the same
+                        # bits into the FRONT view without reading either array
+                        # again.
+                        'ghr_seq': ghr_seq,
+                        'ghr_n': ghr_n,
                         # ---- the provisional triple (§1.8) + count ----
                         'terminal_idx': terminal_idx,
                         # 2A.6 T7a: the slot-keyed restatement §3.9's compare
@@ -3173,6 +3201,23 @@ class BPredUnitV2CL(Component):
             # elder had not spent it yet), each allocated a row, and finalize
             # rewound `cur_bb_idx` onto a row the hist list no longer held.
             arm_anb = w['count'] > 0
+
+            # --- 2A.6 T7b: `advance front GHR with the FINAL direction bits` ---
+            # After the allocation (§3.1's verdict on this cycle) and before the
+            # emit, matching §3.9's order: allocate, advance, absorb, emit, drop.
+            # The bits are the sequence stage 1 pushed into the lookahead, which
+            # is CORRECT rather than a shortcut only while a disagreement cannot
+            # kill a window: once §3.9's RETRY line is live, a killed window must
+            # NOT advance the front with its provisional shape and this walk moves
+            # below that decision. Left as a comment rather than a TODO because it
+            # is the seam the next commit crosses.
+            for i in range(s._cfg_ft_max_branches):
+                if i < w['ghr_n']:
+                    s.cpred_advance_front_req(
+                        _make_hist_req(
+                            bool((w['ghr_seq'] >> (w['ghr_n'] - 1 - i)) & 1)
+                        )
+                    )
             row_idx = s._next_cur_bb_idx[tid]
             allocated = 0
             i1_violation = 0
