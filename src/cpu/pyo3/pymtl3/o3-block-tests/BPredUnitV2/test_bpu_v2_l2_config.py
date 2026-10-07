@@ -324,3 +324,70 @@ class TestL2IsInertUntilLatencyOpens:
         assert (
             [list(bank._state_lru) for bank in b.l2.banks] == before
         ), "a MISS probe promoted a way: the L2 read is not the pure read §1.2 says"
+
+
+def test_dark_accept_counts_every_accepted_predict():
+    """2A.6 #33: `accept_count` means ONE unit in both configurations.
+
+    The one-cycle path used to mark accept/finalize at the ANB ALLOCATION, and as a
+    FLAG (`_pending_accept[tid] = 1`, not a count), so it counted "cycles in which
+    a row was allocated" while armed it counted "windows pushed into the ring" —
+    one name, two units, so the dark run could not be the like-for-like control for
+    the armed run that 2A.7's acceptance section needs. The magnitude is not
+    subtle: `rv64ui-p-add` marked 66 while 1028 predicts were accepted, because a
+    BB spans many FTs and only its ENTRY allocates — every continuation window was
+    invisible to the census.
+
+    Pinned as the smallest sequence that contains one: two entry windows (each
+    allocates) and one CONTINUATION window inside the live BB (allocates nothing,
+    is still accepted), giving `accept == finalize == 3` against `alloc_total == 2`.
+    `accept == finalize` stays the one-cycle configuration's own law — accept and
+    finalize ARE the same call with no transport — but it is now two counters that
+    agree, not one site writing both.
+
+    The census is paid by `up_process` into `_next_*` and committed by `up_commit`,
+    so `get_perf()` (`_state_*`) needs the file's own two-edge settle.
+    """
+    d = build()
+    assert not d._cfg_l2_enable
+    settle = lambda: [d.sim_tick() for _ in range(2)]
+
+    # 1. BB entry, member-bearing: accepted AND allocated.
+    r1 = predict(d, WBASE, [mk_rec(0, target=0x9000)])
+    settle()
+    p1 = d.get_perf()
+    assert (r1.valid, p1["accept_count"], p1["alloc_total"]) == (True, 1, 1)
+
+    # 2. A second window that opens a fresh BB: also accepted AND allocated.
+    r2 = predict(d, WBASE + 0x20, [])
+    settle()
+    p2 = d.get_perf()
+    assert (r2.valid, p2["accept_count"], p2["alloc_total"]) == (True, 2, 2), (
+        "the two entry windows should each have moved both censuses — without this "
+        "the third step could not show a continuation being missed"
+    )
+
+    # 3. THE MISSED CASE: a continuation inside the live BB. Accepted, emits a
+    # prediction, allocates nothing.
+    r3 = predict(d, WBASE + 0x40, [mk_rec(0, target=0x9100)])
+    settle()
+    p3 = d.get_perf()
+    assert r3.valid and p3["alloc_total"] == 2, (
+        f"step 3 was supposed to allocate nothing (alloc_total={p3['alloc_total']}); "
+        "if every window allocates in this geometry the pin has no non-entry case "
+        "to demonstrate and must be re-cut, not quietly passed"
+    )
+    assert p3["accept_count"] == 3, (
+        f"accept_count={p3['accept_count']}: an accepted continuation is not being "
+        "counted — that is #33's defect still live (the mark is at the allocation, "
+        "not at the acceptance)"
+    )
+    assert (p3["accept_count"], p3["finalize_count"]) == (3, 3), (
+        "both legs must move together: in the one-cycle configuration accept and "
+        "finalize are the same call, so a mismatch is a marking-site bug"
+    )
+    assert p3["accept_count"] != p3["alloc_total"], (
+        "if accept == alloc_total here the census is still counting allocations "
+        "under another name"
+    )
+    d.assert_should_never_fire()

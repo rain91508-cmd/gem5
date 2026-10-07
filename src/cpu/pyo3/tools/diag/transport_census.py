@@ -697,6 +697,23 @@ def main():
 
     acc = val(bpu, "_state_accept_count")
     fin_n = val(bpu, "_state_finalize_count")
+    # 2A.6 #33: the over-bound witness, now that dark marks one accept per
+    # accepted predict (it used to write a flag, which cannot exceed the bound).
+    # §7.1 states `maxFTPerCycle` as an ASSERTED value, so a run that leans on it
+    # is an instrument failure, not a result: report it in both configurations.
+    multift = val(bpu, "_state_accept_multift")
+    print(
+        f"  accept_count = {acc}  finalize_count = {fin_n}  "
+        f"(unit: accepted predicts; maxFTPerCycle="
+        f"{getattr(bpu, '_cfg_max_ft_per_cycle', '-')})  "
+        f"accept_multift = {multift}"
+    )
+    assert multift == 0, (
+        f"{multift} cycle(s) accepted more predicts than maxFTPerCycle — the "
+        "in-flight bound arithmetic was leaning on S18 instead of proving itself, "
+        "and every accept-derived column in this census is measured on a run the "
+        "model was not supposed to be able to produce"
+    )
     void_n = val(bpu, "_state_voided_count")
     live = val(bpu, "_state_inflight_occupancy")
     prov = val(bpu, "_state_provisional_alloc")
@@ -767,10 +784,20 @@ def main():
             f"{peak == bpu._cfg_inflight_bound}"
         )
     else:
-        # In the one-cycle configuration accept and finalize are the SAME call,
-        # so both move (add: 66 each) — task #33's census-meaning defect. What
-        # makes a run "dark" is that nothing is ever outstanding or killed: the
-        # ring never holds a window and the kill set never fires.
+        # 2A.6 #33 CLOSED: `accept_count` and `finalize_count` are now marked at
+        # ONE post-refusal site per accepted predict here, and per accepted window
+        # under the transport — the SAME unit, so the dark run is a like-for-like
+        # control for the armed one (add: 1028 dark vs 1057 armed, both "accepted
+        # predicts"). Before this the dark pair was marked at the ANB allocation as
+        # a FLAG, which counted "cycles with >= 1 allocation" (66 on add), missed a
+        # branch-less accepted predict entirely, and collapsed two allocations in
+        # one cycle into one. `accept == finalize` is then a real law of the
+        # one-cycle configuration rather than an artifact of two counters sharing
+        # one site: accept and finalize ARE the same call when there is no
+        # transport. What else makes a run "dark" is that nothing is ever
+        # outstanding or killed: the ring never holds a window, the kill set never
+        # fires, and the triple is never compared because there is no separate
+        # finalize to compare at.
         dark = (
             void_n == 0
             and live == 0
@@ -782,13 +809,10 @@ def main():
         )
         print(
             "VERDICT(l2-off): the transport must be dark — voided==0, live==0, "
-            f"peak==0, accept==finalize, refused_cycles={refused_cycles}, "
-            f"no triple compared (got {void_n}, "
-            f"{live}, {peak}, {acc}=={fin_n}, "
-            f"{val(bpu, '_state_triple_compared')}) -> "
-            f"{'PASS' if dark else 'FAIL'}. NOTE task #33: "
-            "accept_count counts ROWS here and WINDOWS when armed, so this is "
-            "not yet a like-for-like control for the armed run."
+            f"peak==0, accept==finalize ({acc}=={fin_n}, same unit as armed), "
+            f"refused_cycles={refused_cycles}, no triple compared "
+            f"({val(bpu, '_state_triple_compared')}) -> "
+            f"{'PASS' if dark else 'FAIL'}"
         )
 
 

@@ -80,6 +80,16 @@ def one_member(offset=0, target=0x9000):
     makes every following window a fresh entry and lets the pins below read
     `accept_count == finalize_count + voided_count == alloc_total` (T3b ruling
     2; no kill is raised here, so the `voided` term is zero).
+
+    2A.6 #33, stated so the equality is not mistaken for a law: it holds HERE
+    because this helper makes every window an ENTRY, and an entry both is accepted
+    and allocates. It is not a general identity — a CONTINUATION window inside a
+    live BB is accepted and allocates nothing, which is exactly the case the
+    one-cycle configuration used to leave out of `accept_count` entirely (66 marks
+    against 1028 accepted predicts on `rv64ui-p-add`). The real laws are
+    `accept == finalize + voided` (transport accounting) and, in the one-cycle
+    configuration, `accept == finalize` because the two are the same call. The
+    continuation case is pinned in `test_bpu_v2_l2_config.py`.
     """
     return [mk_rec(offset, target=target)]
 

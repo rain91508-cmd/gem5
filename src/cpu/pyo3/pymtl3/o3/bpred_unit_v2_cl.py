@@ -2284,21 +2284,21 @@ class BPredUnitV2CL(Component):
                     alloc_row = _row_at(row_idx)
                     alloc_row["ckpt_idx"] = ckpt_idx
                     allocated = 1
-                    # 2A.2 step 1: mark the window that was accepted and
-                    # finalized in this call, and the censuses that prove the
-                    # two stages stay 1:1 once the transport separates them.
                     # 2A.4' T3a: with the transport DARK this slot is a CENSUS
                     # MARK only — there is no finalize stage to promote it and
                     # no bound to count it against (`_cfg_inflight_bound` is 1
                     # here), so it is written directly into slot 0 and
                     # `up_process` drops it, exactly as before the ring existed.
+                    # 2A.6 #33: `accept_count` / `finalize_count` are NOT marked
+                    # here any more — they moved to the single post-refusal site
+                    # above, which is what makes the dark unit equal the armed one
+                    # and covers a branch-less accepted predict. The ring slot
+                    # stays, because it is this allocation's own record.
                     s._pending_inflight[tid][0] = {
                         'in_flight_id': tid,
                         'window_base': req.window_base,
                         'tag_image': h0_image,
                     }
-                    s._pending_accept[tid] = 1
-                    s._pending_finalize[tid] = 1
                 # 2A.4' T3b RULING 1: with the transport ARMED this entry block
                 # contributes the side-effect-free refusal and NOTHING else.  The
                 # allocation, the row index and ANB are §3.1's verdict on the
@@ -2356,6 +2356,24 @@ class BPredUnitV2CL(Component):
             l2_resp = None
             if l2:
                 l2_resp = _l2_probe(req)
+
+            # 2A.6 #33: in the ONE-CYCLE configuration this is the single site
+            # that marks an accepted predict, and it sits exactly where the L2
+            # probe sits for the armed one — after every refusal early-out, before
+            # any window work. It used to be marked at the ANB allocation below,
+            # which made `accept_count` mean "cycles in which a row was allocated"
+            # here (`_pending_accept[tid] = 1`, a flag, not a count) while armed it
+            # meant "windows pushed into the ring" — one name, two units. The
+            # magnitude on `rv64ui-p-add`: 66 marked against 1028 accepted, because
+            # only a BB's ENTRY allocates and every CONTINUATION window inside a
+            # live BB was invisible; and two allocations in one cycle collapsed into
+            # one. Both legs move together because in the one-cycle path accept and
+            # finalize are the same cycle (§1.8), which is what `accept == finalize`
+            # in the census is really testing — now as agreement between two marks,
+            # not as one site writing both names.
+            if not l2:
+                s._pending_accept[tid] = s._pending_accept[tid] + 1
+                s._pending_finalize[tid] = s._pending_finalize[tid] + 1
 
             if count == 0:
                 # §3.1 note: a branch-less FT returns `cur_bb_idx`, writes no
@@ -5747,6 +5765,14 @@ class BPredUnitV2CL(Component):
             # including the one-cycle configuration, whose allocation at accept
             # is normative and therefore NOT counted — see `_alloc_pair`).
             "accept_count": s._state_accept_count,
+            # 2A.6 #33: the over-bound witness. Before the marks moved to one
+            # site per accepted predict, the dark path wrote `_pending_accept` as a
+            # FLAG, so it could not exceed `maxFTPerCycle` and the counter was
+            # armed-only in practice. It is now live in BOTH configurations and it
+            # was not in `get_perf()` at all — a guard no instrument can read is
+            # the same failure #33 is about, so it ships with the fix rather than
+            # after it.
+            "accept_multift": s._state_accept_multift,
             "finalize_count": s._state_finalize_count,
             "voided_count": s._state_voided_count,
             "provisional_alloc": s._state_provisional_alloc,
