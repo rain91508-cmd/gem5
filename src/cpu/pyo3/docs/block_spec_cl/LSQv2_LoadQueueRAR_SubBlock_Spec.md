@@ -1,7 +1,7 @@
 # LSQv2_LoadQueueRAR (RAR) — keep the older load, flush after it — SubBlock_Spec
 
 > **Parent spec:** [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md) §2 (sizes), §3.2 (E1), §5 (memoryType slices)
-> **Wiring parent:** [LSQv2_LSQParentCL_SubBlock_Spec.md](LSQv2_LSQParentCL_SubBlock_Spec.md) §1.2 rows W3/W8/W9/W13
+> **Wiring parent:** [LSQv2_LSQParentCL_SubBlock_Spec.md](LSQv2_LSQParentCL_SubBlock_Spec.md) §1.2b rows W3/W8/W9/W13
 > **Support library:** [LSQv2_LQSupport_SubBlock_Spec.md](LSQv2_LQSupport_SubBlock_Spec.md) (FreeList non-prealloc, 16-bit hash, match kinds, `num_w_delay=1`)
 > **Behavioral reference:** XS `LoadQueueRAR.scala` (XS spec §7.2)
 > **gem5 reference:** none (gem5 has no RAR — v1 had no RAR either; this is XiangShan's structure)

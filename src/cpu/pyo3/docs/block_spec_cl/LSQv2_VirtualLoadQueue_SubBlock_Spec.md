@@ -1,7 +1,7 @@
 # LSQv2_VirtualLoadQueue (VLQ) — the load program-order ledger — SubBlock_Spec
 
 > **Parent spec:** [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md) §2 (sizes), §3 (call discipline), §4 (sub-block map)
-> **Wiring parent:** [LSQv2_LSQParentCL_SubBlock_Spec.md](LSQv2_LSQParentCL_SubBlock_Spec.md) §1.2 rows W1/W5/W12/W13/W17
+> **Wiring parent:** [LSQv2_LSQParentCL_SubBlock_Spec.md](LSQv2_LSQParentCL_SubBlock_Spec.md) §1.2b rows W1/W5/W12/W13/W17
 > **Behavioral reference:** XS `VirtualLoadQueue.scala` (XS spec §7.1)
 > **gem5 reference:** none (gem5 LQ is a linear array with commit-pop; the completion-driven ledger is XiangShan-specific)
 > **Implementation:** `pymtl3/o3/lsq_v2/virtual_load_queue_cl.py`

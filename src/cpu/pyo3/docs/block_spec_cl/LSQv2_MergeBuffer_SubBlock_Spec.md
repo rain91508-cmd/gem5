@@ -1,7 +1,7 @@
 # LSQv2_MergeBuffer — the vector gather stage (V7/V15/V16) — SubBlock_Spec
 
 > **Parent spec:** [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md) §0 (merge-buffer slot), §2 (`MergeBufferSize`, `MaxFlowNum`, `BytePresentW`, `BankAddrW`), §3.5(b) (`vldout` channel, Q40), §3.6 (`vec_exec_context` — parent-fired, M17; `mb_free_count`), §6.4 (vector walk #2–#4)
-> **Wiring parent:** [LSQv2_LSQParentCL_SubBlock_Spec.md](LSQv2_LSQParentCL_SubBlock_Spec.md) §1.2 rows **W2a** (`vec_exec_context`)/W5/W13
+> **Wiring parent:** [LSQv2_LSQParentCL_SubBlock_Spec.md](LSQv2_LSQParentCL_SubBlock_Spec.md) §1.2b rows **W2a** (`vec_exec_context`)/W5/W13
 > **Consumes:** VectorLSQ (`alloc_slot` — the `mb_index` join), the **parent's W2a row** (`vec_exec_context` — Block §3.6; **not** VectorLSQ, M17), Vector-LDU s3 (cflow return beats / cflow return faults — each carrying the **slot's `entry_id`** as the stale-arrival key, below), squash fan-out (W13)
 > **Produces:** `create_vec_load` (E4b, ONE per load uop — fired when THAT uop's bitmap fills, Q40), VLQ uop-granular completion mark (W5)
 > **Behavioral reference:** XS `VlMergeBuffer` + the Mgu merge stage (XS spec §5.4 vector slice) — the per-element bitmap is the load-bearing structure (plan-set §1: "the main reason the merge buffer is a real structure rather than a counter")

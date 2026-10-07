@@ -798,7 +798,7 @@ _Avoid_: assuming an ORB cflow can drain in place; an eviction/promotion policy 
 
 ---
 
-### LSQv2 grill pass (ADR 0043 §16–§18, 2026-10-06) — the terms the grill introduced
+### LSQv2 grill pass (ADR 0043 §16–§19, 2026-10-06) — the terms the grill introduced
 
 **`data_ready_frontier` (the FIFTH VSQ-id frontier)**:
 Ruled 2026-10-06 (ADR §16 `g-L11`). A per-thread VSQ-id **prefix pointer**: the oldest VSQ entry **with store bytes** not yet fully `dataValid`. It joins the four G-3 frontiers (`st_addr_ready`, `drain`, `visibility`, `retire_ready`) as a fifth instance of the same pattern. **Producer:** the PSQ's own per-entry `dataValid` fact, folded by the parent (the publication home). **Sole consumer:** the LRQ's `C_FF`, whose wake becomes `is_not_before(data_ready_frontier, block_ref) ∨ sq_empty` — **the `drain` disjunct DROPS**: a load whose covering store's data has not landed should re-forward the moment it lands, not wait for drain.

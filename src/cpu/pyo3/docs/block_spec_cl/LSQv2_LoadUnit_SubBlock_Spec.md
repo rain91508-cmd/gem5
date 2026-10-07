@@ -1,7 +1,7 @@
 # LSQv2_LoadUnit — the s0–s3 load pipeline + Vector-LDU cflow coalescing — SubBlock_Spec
 
 > **Parent spec:** [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md) §2 (ports/sizes), §3.3–§3.4 (E2/E3 memoryType), §5 (memoryType authority), §3.5 (vector uop), §3.6 (publication table / internal interfaces)
-> **Wiring parent:** [LSQv2_LSQParentCL_SubBlock_Spec.md](LSQv2_LSQParentCL_SubBlock_Spec.md) §1.2 rows W2/W3/W5/W6b/W8/W11/W16
+> **Wiring parent:** [LSQv2_LSQParentCL_SubBlock_Spec.md](LSQv2_LSQParentCL_SubBlock_Spec.md) §1.2b rows W2/W3/W5/W6b/W8/W11/W16
 > **Consumes:** VLQ (`mark_committed`), RAR (`alloc_and_query`/`revoke`), RAW (`register`/`revoke`), LRQ (`enqueue`/`reissue_out` — the cflow's home), PSQ (`forward_query` + the parent-published VSQ-id frontiers), StoreSet (dependency mark, dispatch-time), MergeBuffer (cflow return-beat scatter sink)
 > **Behavioral reference:** XS `NewLoadUnit.scala` (XS spec §5.1–§5.4, §8.3)
 > **v1 reference:** `LQCoreCL_SubBlock_Spec.md` §3.3 (the execution path this replaces)

@@ -1,7 +1,7 @@
 # LSQv2_VirtualStoreQueue (VSQ) — the store order ledger + barrier placeholders — SubBlock_Spec
 
 > **Parent spec:** [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md) §0 (concepts/invariants), §2 (sizes/credits), §3 (call discipline), §6.4a/§6.5 (the walks)
-> **Wiring parent:** [LSQv2_LSQParentCL_SubBlock_Spec.md](LSQv2_LSQParentCL_SubBlock_Spec.md) §1.2 rows W1/W12/W13/W17
+> **Wiring parent:** [LSQv2_LSQParentCL_SubBlock_Spec.md](LSQv2_LSQParentCL_SubBlock_Spec.md) **§1.2b** rows W1/W12/W13/W17
 > **Body:** [LSQv2_PhysicalStoreQueue_SubBlock_Spec.md](LSQv2_PhysicalStoreQueue_SubBlock_Spec.md) (the cflow entries; `set_can_wb`; `redirect_clean`; the ORB)
 > **Behavioral reference:** XS `VirtualStoreQueue.scala` (XS spec §7.7)
 > **gem5 reference:** none (gem5 has a single SQ; the virtual/physical split is XiangShan's)
