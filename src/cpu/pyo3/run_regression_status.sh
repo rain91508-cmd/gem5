@@ -48,6 +48,15 @@ VV_CYCLES=60000       # rv64uzfp/-v- style long loops (used if any appear)
 export PYMTL3_SEED=0
 export PYTHONHASHSEED=0
 
+# 2A.7: the L2 transport knob. UNSET means the one-cycle configuration, which is
+# exactly what this runner has always produced, so CI's dark job is untouched. Set it
+# to a predict latency and every worker builds `cfg_l2_enable` -- the only way the
+# §3.9 retry leg, the L1<-L2 fills and the T7d write law are reachable by a real
+# program at all. A row that cannot name its configuration is how 204 PASS came to be
+# read as a gate on code that never ran; the `l2=` token on each RESULT line is the
+# fix for that, and this header is the second half of it.
+L2FLAG="${PYO3_L2:-}"
+
 # Per-run base seed for the schedule-permutation seed: CI injects
 # PYO3_BASE_SEED=${{ github.run_id }}; local runs vary by wall-clock so
 # consecutive local runs explore different schedules. PYO3_SCHED_PERM=0
@@ -122,7 +131,7 @@ run_one() {
   # RESULT line last, preceded by a machine-readable `PERF <k=v,...>` group
   # line on a halted (PASS/FAIL) run. We reduce it to ONE atomic line per test
   # below, appending the perf keys as a `perf=` tail token.
-  out=$(env "${permargs[@]}" SCHED_ORDER_RECORD=1 timeout "$TIMEOUT" python3 "$WORKER" "$name" --max-cycles "$cap" 2>&1)
+  out=$(env "${permargs[@]}" SCHED_ORDER_RECORD=1 timeout "$TIMEOUT" python3 "$WORKER" "$name" --max-cycles "$cap" ${L2FLAG:+--l2 "$L2FLAG"} 2>&1)
   rc=$?
   t1=$(date +%s); el=$((t1-t0))
   # Schedule identity folded into the same token (see run_cosim_all.sh): a PASS
@@ -139,6 +148,11 @@ run_one() {
   # final RESULT is authoritative when present).
   res=$(printf '%s\n' "$out" | grep '^RESULT ' | tail -1)
   perf=$(printf '%s\n' "$out" | grep '^PERF ' | tail -1)
+  # 2A.7: the worker prints `EXC <type>: <msg>` to stderr before its ERROR
+  # RESULT line. The row used to carry only the RESULT, so an ERROR named no
+  # cause -- and an ERROR set that cannot be read is unattributable, which is
+  # exactly the dead end the first armed -p- run hit (16 ERRORs, no text).
+  exc=$(printf '%s\n' "$out" | grep '^EXC ' | tail -1)
   ext=""
   if [ -n "$perf" ]; then ext=" perf=${perf#PERF }"; fi
   cyc=$(printf '%s\n' "$res" | grep -oE "cycles=[0-9]+" | cut -d= -f2)
@@ -149,7 +163,7 @@ run_one() {
   elif printf '%s\n' "$res" | grep -q "status=TIMEOUT"; then
     printf "%-30s TIMEOUT (%ds)%s\n" "$name" "$el" "$ptok"
   elif printf '%s\n' "$res" | grep -q "status=ERROR"; then
-    printf "%-30s ERROR (%ds): %s%s\n" "$name" "$el" "$res" "$ptok"
+    printf "%-30s ERROR (%ds): %s%s %s\n" "$name" "$el" "$res" "$ptok" "$exc"
   elif [ -n "$res" ]; then
     printf "%-30s FAIL (%ds): %s%s%s\n" "$name" "$el" "$res" "$ptok" "$ext"
   else
@@ -160,11 +174,11 @@ run_one() {
 export -f run_one
 export -f perm_seed
 export WORKER ISA_DIR MAX_CYCLES TIMEOUT FENCE_I_CYCLES MA_DATA_CYCLES \
-       LRSC_CYCLES VV_CYCLES PYMTL3_SEED PYTHONHASHSEED PYO3_PYMTL3_COPY \
+       LRSC_CYCLES VV_CYCLES PYMTL3_SEED PYTHONHASHSEED PYO3_PYMTL3_COPY L2FLAG \
        BASE_SEED PYO3_SCHED_PERM PYO3_SCHED_MODE
 
 echo "=== FULL STATUS.MD REGRESSION (canonical, PYMTL3_SEED=0 PYTHONHASHSEED=0, PYO3_PYMTL3_COPY=${PYO3_PYMTL3_COPY:-<unset/canonical>}) ==="
-echo "tests=$((${#TESTS[@]}+0)) timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES} jobs=${JOBS} shard=${PYO3_SHARD:-<none>} perm_base=${BASE_SEED} det=1"
+echo "tests=$((${#TESTS[@]}+0)) timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES} jobs=${JOBS} shard=${PYO3_SHARD:-<none>} perm_base=${BASE_SEED} det=1 l2=${L2FLAG:-<off: one-cycle config>}"
 echo ""
 
 TMP_RESULTS="$(mktemp "$PYO3/.regression_results.XXXXXX")"
@@ -207,6 +221,7 @@ persist_results() {
   {
     echo "# suite=${PYO3_SUITE_NAME:-p-}"
     echo "# sched_mode=${PYO3_SCHED_MODE:-pinned}"
+    echo "# l2=${L2FLAG:-0}"
     echo "# shard=${PYO3_SHARD:-none}"
     echo "# base_seed=${BASE_SEED}"
     if [ -n "$GEM5_SHA" ]; then

@@ -72,6 +72,96 @@ REGISTRY = {
         "owner": "bpred_unit_v2_cl",
         "desc": "should-never-fire: a commit named a BB row not reachable from the hist head",
     },
+    "accept_count": {
+        "label": "FTs accepted (armed)",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "§1.5/#33: accepted predict_ft calls counted at the ONE post-refusal site, so dark and armed mean the same unit",
+    },
+    "finalize_count": {
+        "label": "FTs finalized",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "§3.9: records the finalize stage emitted; accept == finalize + voided + live is the transport law",
+    },
+    "triple_compared": {
+        "label": "3.9 triples compared",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "ADR-0049 §7: finalize decisions taken, == finalize_count + retry_total (T7b: a veto also compares)",
+    },
+    "retry_total": {
+        "label": "§3.9 retries raised",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "T7b B2b: vetoes that reached the RETRY arm. ZERO on every -p- ELF means the armed regression never exercised the retry leg, and this row is what says so",
+    },
+    "retry_shape": {
+        "label": "retries: shape reason",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "§3.9's first retry arm: the L2-vetted triple's terminal/end_pc differs from stage 1's",
+    },
+    "retry_target": {
+        "label": "retries: target reason",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "§3.9's second retry arm: same shape, differing pred_target (iPred/RAS). Pinned by construction only — no composed evidence yet",
+    },
+    "fill_count": {
+        "label": "BTB L1<-L2 fills",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "§3.9's capacity-driven fill, fired independently of the retry decision (ADR-0049 §9)",
+    },
+    "retry_fill_btb": {
+        "label": "fills issued by a retry (BTB)",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "T7b B2b: the re-form half of the repair, one window-wide write per bank (ADR-0050 D1/R3)",
+    },
+    "retry_fill_cpred": {
+        "label": "cPred cells installed by retry",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "T7b B2b ruling: the counter leg of the repair, a WRITE and not an RMW; T7d composes it with a same-cell train instead of overwriting",
+    },
+    "btb_l1_fill_port_lost": {
+        "label": "L1 update lost to a fill",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "ADR-0050 D5's PORT leg on the BTB — §3.9's fill -> update, counted at the loser; recoverable, which is why it is counted not asserted",
+    },
+    "btb_dual_install_queue_full": {
+        "label": "atomic dual install refused",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "ADR-0050 D5's QUEUE leg, counted ONCE for the pair; L1 subset-of-L2 holds because neither leg lands alone",
+    },
+    "provisional_alloc": {
+        "label": "provisional allocations (want 0)",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "ADR-0049 §5: allocation happens at finalize only, so any non-zero value is a rollback the model does not have",
+    },
+    "l1_subset_violation": {
+        "label": "L1-subset-L2 viol (want 0)",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "ADR-0049 §9/S19: sampled on BOTH finalize exits since T7b, which is the exit where an unrepairable disagreement has to name itself",
+    },
+    "member_disagreements": {
+        "label": "member direction mismatches",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "T7a's census by reason: the quantity that became load-bearing when T7b made a direction mismatch a VETO rather than a report",
+    },
+    "resolve_train": {
+        "label": "training events at the resolve",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "ADR-0048: the resolve is the only training event; D5's identity is built on this count",
+    },
+    "cpred_train_filtered": {
+        "label": "trains withheld by D6",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "ADR-0050 D6: a saving, never a refusal — it shares no name with any of the three refusal legs",
+    },
+    "finalize_stalled": {
+        "label": "finalize stalls (FTQ/pools)",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "§3.9/§6.1 FinalizeStall: the level, with finalize_stall_cycles as the duration",
+    },
+    "predict_refused": {
+        "label": "predicts refused at the bound",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "§1.8 ready: the bound is reached, so stage 1 holds; distinct from finalize_stalled by which stage is waiting",
+    },
     "fetch_resteer_to_bac": {
         "label": "fetch resteers to BAC",
         "owner": "fetch_cl",

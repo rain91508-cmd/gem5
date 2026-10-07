@@ -48,7 +48,24 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("test")
     ap.add_argument("--max-cycles", type=int, default=20000)
+    ap.add_argument(
+        "--l2",
+        type=int,
+        default=None,
+        help="build the core with cfg_l2_enable and this predict_latency (>= 1); "
+        "omit for the one-cycle configuration. 2A.7: without this the WHOLE -p- "
+        "regression runs in the configuration where §3.9's retry leg, the L1<-L2 "
+        "fills and the T7d write law cannot execute -- 204 PASS there says nothing "
+        "about them.",
+    )
     args = ap.parse_args()
+
+    l2_over = {}
+    if args.l2 is not None:
+        if args.l2 < 1:
+            print(f"RESULT {args.test} status=ERROR bad --l2={args.l2}")
+            return
+        l2_over = {"cfg_l2_enable": True, "cfg_predict_latency": args.l2}
 
     seed = os.environ.get("PYMTL3_SEED", "42")
     hashseed = os.environ.get("PYTHONHASHSEED", "<unset>")
@@ -77,15 +94,24 @@ def main():
             tlb_latency=0,
             max_cycles=args.max_cycles,
             cfg_initial_pc=entry,
+            **l2_over,
         )
         dut.apply(DefaultPassGroup())
         dut.sim_reset()
         # #57/#67: record WHICH intra-cycle schedule this run used, so a row from
         # the nondeterministic shard names its order instead of just failing.
         try:
-            import os as _os, sys as _sys
-            _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "tools"))
+            import os as _os
+            import sys as _sys
+
+            _sys.path.insert(
+                0,
+                _os.path.join(
+                    _os.path.dirname(_os.path.abspath(__file__)), "tools"
+                ),
+            )
             from sched_order import maybe_record as _record
+
             _record(dut)
         except Exception:
             pass  # a diagnostic must never break the run it records
@@ -117,7 +143,12 @@ def main():
     print(
         f"RESULT {os.path.basename(elf)} seed={seed} hashseed={hashseed} "
         f"det={det or '0'} perm={perm or '0'} exit={exit_code} "
-        f"cycles={cycles} status={status}"
+        f"cycles={cycles} status={status} "
+        # 2A.7: a row must name the configuration it passed in. Without this token a
+        # PASS says nothing about §3.9's retry leg, the L1<-L2 fills or the T7d write
+        # law, because the dark configuration cannot reach any of them -- and nothing
+        # downstream could tell the two apart.
+        f"l2={args.l2 if args.l2 is not None else 0}"
     )
 
     # Machine-readable perf-counter group line, emitted only on a halted

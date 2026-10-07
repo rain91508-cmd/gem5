@@ -2261,3 +2261,64 @@ three armed streams were all re-run after the reformat and are the numbers quote
 **No stream re-baseline was needed, and that is a property of these
 two programs at this seed, not of the law**: ten cells were composed differently from the way
 B2b would have written them and no prediction observed it.
+
+### 2A.7 — Acceptance and instruments: **the armed `-p-` gate exists now, and it is not green (2026-10-08)**
+
+The gate list asked for a composed riscv-tests `-p-` run and an instrument set
+(`retry_count` by reason, `fill_count`, `in_flight_max`, `zero_provisional_alloc`,
+`i1_violation`). Two things were missing in practice, and both were found by looking rather
+than by running:
+
+1. **Nothing could arm the regression.** `_run_one_test_worker.py` constructed the testbench with
+   no `cfg_l2_enable`, so `run_regression_status.sh` — the thing CI runs over all 204 `-p-` ELFs —
+   could only ever produce the one-cycle configuration. Every `-p-` PASS in the history of this
+   project is therefore a statement about a configuration in which §3.9's retry, both `L1 ← L2`
+   fills and the T7d write law do not exist. Added `--l2 N` to the worker, `PYO3_L2` to the runner
+   (unset ⇒ byte-identical to today, so CI's job is untouched), and an `l2=` token on each RESULT
+   line, because a row that cannot name its configuration is how 204 PASS got read as a gate on
+   code that never ran.
+2. **The instruments existed on the block and nowhere else.** All of §2A.7's list except
+   `in_flight_max` was already produced by `BPredUnitV2CL.get_perf()`; none of it was in
+   `o3/perf_counters.py`, so no regression row carried it. Registered 18 rows + their TB sources —
+   reporting only, no new model state. `in_flight_max` is the ONE named instrument with no
+   producer: `in_flight_occupancy` is a level at halt, not a peak, and the peak currently exists
+   only as something `transport_census.py` samples from outside. Not invented here.
+
+**Result, `PYO3_BASE_SEED=20261008`, jobs=16, cap 20000 cycles/test.**
+
+| config | PASS | FAIL | ERROR | TIMEOUT |
+|---|---|---|---|---|
+| dark (`PYO3_L2` unset) | 204 | 0 | 0 | 0 |
+| armed (`PYO3_L2=2`) | 203 | 0 | 0 | 1 |
+
+Both rows are complete runs of the tree being committed (`^PASS:` summary lines, identical
+`PYO3_BASE_SEED`). The armed run's `0 ERROR` is the second half of the process lesson below: the
+first armed run's 16 ERRORs vanished on a stable tree, which confirms the mid-flight-edit cause
+instead of leaving it as an inference.
+
+The dark row is the standing gate and it is unchanged by T7b+T7d. The armed row's single failure,
+`rv64uziccid-p-ziccid`, is a **retry livelock** (#75): `retry_total 16729`, all of it
+`retry_shape`, `retry_target 0`, `retry_fill_btb 16729 against `retry_fill_cpred 7`,
+`member_disagreements 0`, and `accept_count 38126` versus `finalize_count 4024` at 40000 cycles —
+accepted, vetoed on shape, filled, re-entered, vetoed. **Why this program and not the other 203: it
+is the only one in the set with `multimember_ft > 0` (441), the population #38 recorded as absent
+from every toy ELF and the only population a shape veto needs.** B2b's repair was ruled on the
+measurement that composed disagreements are all direction disagreements, taken on `median` at two
+starved geometries; the counter fill converges on that class and loops on the class that was never
+in the sample. The armed gate's first job — telling us which of 2A.6's laws has composed evidence
+and which has none — is done, and the answer for the retry arm was "none until now, and now one
+that fails".
+
+The same census run also fires `l1_subset_violation` (#76), which **reproduces on the pre-B2b
+control tree** where the program halts normally (`cyc 7694 exit=1`), so it is older and independent;
+it is currently hidden behind #75 because the livelocked run never reaches the check.
+
+**Two self-inflicted process failures, recorded because both were caught by the harness and not by
+the suite.** (a) An armed run reported 16 ERRORs that reproduced nowhere else — same test, same
+`perm`, serial and concurrent. Cause: I edited `perf_counters.py` and the testbench's source table
+*while that run was in flight*, so workers starting in the gap imported a registry whose names had no
+sources; the rows were unattributable because the runner's ERROR branch printed `RESULT` and dropped
+the worker's `EXC` line. Fixed. (b) The re-run then died with a syntax error at a line that parses
+cleanly: bash reads a script lazily, so editing a running `.sh` resumes it at a stale byte offset.
+Both are the same class as the T7d census-accumulator leak — an edit that replaces a line instead of
+adding one. **Standing rule for the next gate: no source edits while a regression is in flight.**

@@ -6,6 +6,57 @@
 
 ***
 
+Last updated: 2026-10-08 (**2A.7's armed `-p-` gate ran for the first time and is NOT green — and the
+one program it fails on is the only one with real multi-member windows.** Standing rule: the `-v-`
+farm owns the wide regression; the `-p-` set is run locally. It had never been run with the L2
+transport on, because nothing could arm it: `_run_one_test_worker.py` hard-built the one-cycle
+configuration. Added `--l2 N` to the worker, `PYO3_L2` to `run_regression_status.sh`, and an `l2=`
+token on every RESULT line so a row names its own configuration — an armed PASS and "the retry arm
+never ran" were previously the same string. Also registered the 18 instruments §2A.7 already names
+(`accept_count`, `finalize_count`, `triple_compared`, `retry_total`/`retry_shape`/`retry_target`,
+`fill_count`, `retry_fill_btb`/`retry_fill_cpred`, the two D5 refusal legs, `provisional_alloc`,
+`l1_subset_violation`, `member_disagreements`, `resolve_train`, `cpred_train_filtered`,
+`finalize_stalled`, `predict_refused`) — all read through the BPU's existing `get_perf()`, so this
+is reporting, not new state.
+
+**Dark `PYO3_L2` unset: 204 PASS / 0 FAIL / 0 ERROR / 0 TIMEOUT** (`PYO3_BASE_SEED=20261008`,
+jobs=16, per-test `max_cycles=20000`) — the shipped configuration is unchanged by T7b+T7d.
+**Armed `PYO3_L2=2`, same seed: 203 PASS, 0 FAIL, 0 ERROR, 1 TIMEOUT =
+`rv64uziccid-p-ziccid`.** Both rows are complete runs of the tree being committed, and the armed
+run's zero ERRORs confirm the mid-flight-edit diagnosis below rather than leaving it inferred. That row is
+not a slow program, it is a livelock (#75): at 40000 cycles `accept_count 38126` against
+`finalize_count 4024`, `retry_total 16729` of which **every one is `retry_shape`**
+(`retry_target 0`), `retry_fill_btb 16729`, `void_retry 33458`, and **`member_disagreements 0`,
+`retry_fill_cpred 7`**. So the window is accepted, vetoed on shape, filled into the BTB, re-entered,
+and vetoed again — about four retries per finalize, forever.
+
+**This is the assumption B2b was ruled on, failing at its edge case.** B2b justified repairing the
+counter table by measuring that every composed disagreement is a direction one — on `median`, at two
+starved geometries. ziccid is the first program in the set with `multimember_ft > 0` (441 in the dark
+run; #38 recorded that no toy ELF forms a k>=2 window), and its disagreement is a SHAPE one that the
+BTB fill does not remove, so the repair converges on the class it was measured on and loops on the
+class that was never in the sample. The same run also fires the census's `l1_subset_violation` assert
+(#76), which reproduces on the **pre-B2b control tree** where the program still halts normally
+(`halted=True cyc=7694 exit=1`) — so that is a second, older, independent armed defect, currently
+masked by #75 because the run never reaches its end.
+
+**Two process lessons, both mine, both recorded rather than smoothed.** (1) A first run of the armed
+regression reported 16 ERRORs that reproduced in NO other context — same test, same
+`perm`/`PYMTL3_SEED`/`PYTHONHASHSEED`, serial and 16-way concurrent, all PASS. The cause was that I
+edited `perf_counters.py` and the testbench's source table while the run was in flight: workers
+starting inside that window imported a registry whose names had no
+sources — a re-run on a stable tree gave 0 ERRORs, which is what turns that from a guess into a
+measurement. The rows were
+unattributable because the runner's ERROR branch printed the RESULT line and dropped the worker's
+`EXC` line — fixed, ERROR rows now carry their cause. (2) Run 2 then died before its summary with
+`syntax error near unexpected token ')'` at a line that parses cleanly: bash reads a script lazily, so
+editing a `.sh` that is running resumes it at a byte offset in the new file. Both are the same mistake
+as the T7d census leak — an edit that replaces a line rather than adding one, caught by the harness
+rather than by the suite. **Corollary for the next gate run: no source edits while a regression is
+in flight.**
+
+***
+
 Last updated: 2026-10-08 (**T7d's write-law sweep (#56) started by reading the code and found the law it
 was meant to sweep was not implemented.** Three claims in the record did not survive contact with the
 tree. (1) §3.9's priority chain names four writers on one shared port, but `older squash` and

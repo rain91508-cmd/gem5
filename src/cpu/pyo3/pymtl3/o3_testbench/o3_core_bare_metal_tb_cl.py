@@ -115,8 +115,8 @@ class O3CoreBareMetalTbCL(Component):
         s._tlb_resp_fifo = []  # list of [DTLBToLSQResp, countdown]
 
         from o3.interfaces.lsq_dtlb_ifc import (
-            LSQToDTLBReq,
             DTLBToLSQResp,
+            LSQToDTLBReq,
         )
         from o3.interfaces.types import FaultInfo
 
@@ -198,9 +198,7 @@ class O3CoreBareMetalTbCL(Component):
                             resp.dtlb_resp_miss,
                         )
                     else:
-                        s._tlb_resp_fifo.append(
-                            [resp, s._cfg_tlb_latency]
-                        )
+                        s._tlb_resp_fifo.append([resp, s._cfg_tlb_latency])
                     fired += 1
                 else:
                     held.append(req)
@@ -1409,6 +1407,78 @@ class O3CoreBareMetalTbCL(Component):
             "core.frontend.bac.bpu",
             "get_perf[assertion_a_violation]",
         ),
+        "accept_count": (
+            "core.frontend.bac.bpu",
+            "get_perf[accept_count]",
+        ),
+        "finalize_count": (
+            "core.frontend.bac.bpu",
+            "get_perf[finalize_count]",
+        ),
+        "triple_compared": (
+            "core.frontend.bac.bpu",
+            "get_perf[triple_compared]",
+        ),
+        "retry_total": (
+            "core.frontend.bac.bpu",
+            "get_perf[retry_total]",
+        ),
+        "retry_shape": (
+            "core.frontend.bac.bpu",
+            "get_perf[retry_shape]",
+        ),
+        "retry_target": (
+            "core.frontend.bac.bpu",
+            "get_perf[retry_target]",
+        ),
+        "fill_count": (
+            "core.frontend.bac.bpu",
+            "get_perf[fill_count]",
+        ),
+        "retry_fill_btb": (
+            "core.frontend.bac.bpu",
+            "get_perf[retry_fill_btb]",
+        ),
+        "retry_fill_cpred": (
+            "core.frontend.bac.bpu",
+            "get_perf[retry_fill_cpred]",
+        ),
+        "btb_l1_fill_port_lost": (
+            "core.frontend.bac.bpu",
+            "get_perf[btb_l1_fill_port_lost]",
+        ),
+        "btb_dual_install_queue_full": (
+            "core.frontend.bac.bpu",
+            "get_perf[btb_dual_install_queue_full]",
+        ),
+        "provisional_alloc": (
+            "core.frontend.bac.bpu",
+            "get_perf[provisional_alloc]",
+        ),
+        "l1_subset_violation": (
+            "core.frontend.bac.bpu",
+            "get_perf[l1_subset_violation]",
+        ),
+        "member_disagreements": (
+            "core.frontend.bac.bpu",
+            "get_perf[member_disagreements]",
+        ),
+        "resolve_train": (
+            "core.frontend.bac.bpu",
+            "get_perf[resolve_train]",
+        ),
+        "cpred_train_filtered": (
+            "core.frontend.bac.bpu",
+            "get_perf[cpred_train_filtered]",
+        ),
+        "finalize_stalled": (
+            "core.frontend.bac.bpu",
+            "get_perf[finalize_stalled]",
+        ),
+        "predict_refused": (
+            "core.frontend.bac.bpu",
+            "get_perf[predict_refused]",
+        ),
         "fetch_resteer_to_bac": (
             "core.frontend.fetch",
             "_state_perf_resteer_to_bac",
@@ -1484,7 +1554,6 @@ def run_elf(
     # `!=` + assertion A on `is_reachable`), so there is nothing to fall back
     # to and no v1 frontend left to fall back with.
     # ------------------------------------------------------------------
-
     # Read ELF entry point BEFORE constructing the pipeline so we can pass
     # cfg_initial_pc to O3CoreCL.  All sub-components (BAC, Fetch, Commit)
     # reset their PC to this value during sim_reset().
