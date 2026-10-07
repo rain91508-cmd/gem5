@@ -6,7 +6,49 @@
 
 ***
 
-Last updated: 2026-10-07 (**LSQv2 §20 GRILL — 10 rulings taken; recorded at ADR §20 + the in-place corrections.** No ruling re-opens a settled mechanism.)
+Last updated: 2026-10-07 (**LSQv2 — THE FIVE-PASS DELIVERY IS COMPLETE.** All committed:
+`fc69d93e7c` Pass-1 (ADR §20) · `4df5fa3018` Pass-2 (the six MECH rulings) · `f745c2b718`
+Pass-3 (register sweep + the B1 predicate fix) · `e8cf02c66b` Pass-4+5 (record layer + compliance).
+
+**The headline: the `is_before` predicate was INVERTED**, at `Block:58` (restated `RAW:23`) — the
+set's ONLY definition of ~71 uses, so **every frontier gate was wrong in a uniform direction**.
+Fixed to `0 < ((b − a) mod 2N) < N` and verified three ways (it now agrees with ADR 0042:82's own
+instantiation, with `is_before(a,a) = false`, and with both direction cases). `is_after` — used in
+RAR/LRQ/StoreSetCL, defined nowhere — is now defined as `is_before(b,a)`.
+
+**Two gates, both clean.** **Gate 1 (live-open-flag census): EMPTY** — no ruled flag is presented
+open anywhere in the 15 specs. This is the gate all five prior waves would have failed (they held
+~21 live "STILL OPEN" presentations for flags §14–§19 had ruled). **Gate 2 (W-row seam matrix):
+clean** (the lone `W6` is a labelled SPLIT note). 15/15 LF-only; 0 malformed tables; 15/15
+`§0–§9` skeletons verified correct.
+
+**Six MECH rulings landed in every named home** (per-ruling cross-file checklist green): M1 `sta_done`
+(the pre-STA vacuity hole — a pre-STA store now HOLDS `visibility` and `retire_ready`) · M2
+`reserve_credits` keyed by `vsq_id` (**ADR §15 R1 itself had assumed a key that never existed**) ·
+M3 the VSQ free's second trigger (128 FENCEs no longer wedge dispatch) · M4 the uop shape on the
+vector execute ports · M5 the dead `is_frag1` bit as the cross-line line index · M6 per-cflow
+`write_addr`. Plus the two half-applied rulings the reviews caught (the load-side beat's E5 half;
+the parent's `1-credit` residue §19 claimed fixed).
+
+**Newly-closed mechanisms:** `g-store-pc-carrier` needed only a one-field addition (`storeList.pc`) —
+§18 had already ruled the resolver, so no grill was owed; the `whole_line` polarity (RAW had it
+inverted vs LQSupport — a CBO would have missed its nuke); RAR §0's age key (`rob_idx`→`lq_idx`);
+`g-P1` (the one flag with no closure record anywhere) closed as a factoring statement.
+
+**Record layer:** CONTEXT.md's 8 stale records all corrected (none had been); the two superseded
+review folders marked `SUPERSEDED.md`; ~130 edit-wave sites removed set-wide (incl. RAW:22's change
+history written *into* a §0 frozen-decision bullet, and parent §7's wave-organised section);
+6 false numeric self-attestations deleted (2 of them UNACHIEVABLE — the token occurring only inside
+the sentence claiming its absence); 5 unbounded walks bounded; VectorLSQ gained its missing Timing
+section (the set's only template violation).
+
+**Four items registered, not invented away — one needs a ruling:** `mdp_wakeup`'s `sq_idxs` (parent
+W14 + LRQ) vs `vsq_ids` (StoreSetCL) — one field, two names, both consumers spelling `sq_idxs`.
+Also: `VecDispatchPorts`' rename (no ADR section rules it); ADR §19's `test_backward_bus_sq.py`
+does not exist; the plan-set Status line says COMPLETE but omits §15–§20.
+
+**Next: a fresh review of the delivered state** (the same six-review shape), then Batch-1. Nothing pushed.
+Previous entry follows.; recorded at ADR §20 + the in-place corrections.** No ruling re-opens a settled mechanism.)
 
 **The six MECH items (all verified verbatim prefixed by the last entry):** **M1** `cflow-resident`/`raw_check_complete` are empty-set universals ⇒ vacuously TRUE pre-STA ⇒ `visibility` passed an untranslated store and a younger load completed on stale memory unrecoverably — **RULED: an explicit `sta_done` conjunct** (PSQ sets it at `write_addr`; both facts false until set; the `has_exception`/NC carve-out applies AT/after STA, not before). **M2** the pre-STA cancel credit return had no key and **ADR §15 R1 itself assumed one** — **RULED: `reserve_credits` keyed by `vsq_id`**. **M3** zero-cflow placeholders never fire the free edge — **RULED: a second trigger (the retire edge for an entry with no cflow list); `uop_drained` is NOT overloaded** (it is `retire_ready`'s settling event). **M4** the uop shape had no carrier into either cflow compute and G-11 frees the record holding it — **RULED: shape fields on the two vector execute ports** (`g-18` precedent). **M5** a cross-line store's two translations share one tag (`idx` = the VSQ id) and `translate_result` echoes no vaddr — **RULED: reuse the dead store-side `is_frag1` as the low/high line index** (mirrors the load side's existing use; zero width change). **M6** `write_addr` bound "1 call" vs `storeAddrPorts = 2` — **RULED: per-cflow calls** (`storeAddrPorts` is the STA pipeline width; `FlowIssueRate = 1`/pipeline), with the credit release on the first call. **Two authority reconciliations:** `W4a` = the DTLB re-issue only, **`W4b` owns both PSQ RAW fires** (the conflict originated in §17's own sentence); **`ORBSize`** — §17's `PSQSize/4` is the size, §2.3's independence is the rationale, and "absorb one uop" is **performance, not liveness** (fails at the minimal config; the liveness bound is `PSQCredits ≥ MaxFlowNum`).
 
