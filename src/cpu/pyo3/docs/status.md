@@ -6,6 +6,57 @@
 
 ***
 
+Last updated: 2026-10-08 (**R11's residual case was an argument, so it was falsified — and it held
+only because of a capacity condition nobody had written down.** After R11 landed, one unrepaired
+shape remained nominally possible: L2 replacing a whole window L1 still holds. ADR-0049 §2 had said
+`L1 ⊆ L2` is maintained by allocate-always-in-L2 **"not by eviction"**; the user asked whether
+forcing equal way counts would close it, and the honest answer was that this had never been tested.
+So it was tested, in the direction the argument forbids: **L1 8 ways / L2 4 ways**, `BTB_SUBSET_DEBUG=1
+transport_census.py rv64uziccid-p-ziccid --l2 2 --max-cycles 20000` → **19,713 samples, every one
+`L2 win_count=0`** (not the record-level kind R11 removed — the whole window gone from L2 while L1
+keeps 3 records of `0x80002000`, the `bgez/j/j` PASSFAIL macro), **6,551 retries, all `retry_shape`,
+with `retry_fill_btb = 0` and `retry_fill_cpred = 0`**: §3.9's refill runs only when L2's answer is
+non-empty, so a repair that can only ADD has nothing to do, and the run does not halt. **The §2
+sentence is amended: the invariant is a capacity property as well as a write-law one, and its two
+conditions are (a) L2's index refines L1's and (b) `ways(L2) >= ways(L1)`** — which is now a
+construction law: `BPredUnitV2CL` raises on the inverted ratio (verified raising, same bed, one line of
+output naming both counts), and the falsification bed survives as
+`test_l2_with_fewer_ways_than_l1_is_rejected`.
+
+**L2's shipped way count moved 8 → 4, onto that boundary, because the extra ways measured as pure
+cost.** `transport_census.py … --l2-ways {4,8}` (a flag added for this question; `--l1-ways` could not
+ask it because it only ever starved one side): median is **48023 cycles at both**, with 0 retries and 0
+pool-pressure evictions at both; dhrystone's counters are identical at both; only ziccid differs —
+**at 8: 7950 cycles, 121 way-hit evictions, 18 retries; at 4: 7935, 0, 0.** L2 keeps 4× L1's window
+capacity through its sets, which is what a refill authority needs; associativity was buying nothing and
+was putting L2's set pool under the pressure that produced the 121 events in the first place.
+
+**Gate, both configurations, one command each (`PATH=<venv> PYO3_BASE_SEED=20261008
+run_regression_status.sh`, jobs=16, cap 20000; `/tmp/pminus_dark_R11b.log`,
+`/tmp/pminus_armed_R11b.log`): dark 204 PASS / 0 / 0 / 0 and armed 204 PASS / 0 / 0 / 0**, and the
+row-level comparison against the 8-way tree is the interesting part: **all 204 dark rows identical**
+(L2 is not even constructed there, so the guard cannot fire), and in the armed set **exactly one row
+moves** (ziccid 7950 → 7935) while the other 203 hold their cycles. Across all 204 armed rows
+`retry_total` is now **0** and `l1_subset_violation` is **0** — the 18 retries that R11 left behind were
+pool pressure too, and removing the pressure removed them. Suites: **BPredUnitV2 540 passed + 1 xfailed
+(65.8s), BACV2 109, FTQ 168, Commit 70, FrontEnd 19, Testbench 115 + 1 xfailed (8:25)**.
+`cl_checker --fv-strict` on the BTB/BPU trio: **39 errors / 3 warnings / 28 waivers — unchanged from
+R11**, so the new raise and the new default add nothing.
+
+**One tooling repair, and it is #76's lesson applied to the harness.** The census's
+`l1_subset_violation` assert sat ABOVE the whole report, so a run that violated it aborted before
+printing `retry_total`, the accept/finalize pair or the per-array cost columns — which is exactly the
+evidence the failure needs to be diagnosable. The assert moved to the end of `main()`; without that,
+bed C would have told me only that it failed.
+
+**Two of my own edits were splices, caught by reading back rather than by a test.** The status entry
+for R11 consumed the next entry's headline line, and the ADR-0050 rewrite consumed the
+rejected-alternative paragraph it was supposed to keep. Both are the recorded trap — an edit that
+replaces text instead of adding to it — and both were found by re-reading the seam, which is the only
+defense that has ever worked here.
+
+***
+
 Last updated: 2026-10-08 (**#75 and #76 were one defect, and the count could not see it because the
 count was not allowed to name a record.** §3.6 rule 2 says a way hit writes one cell and leaves its
 siblings untouched. The admission path carried an exception the spec never granted: on a way hit

@@ -197,6 +197,19 @@ def main():
         "this is a one-sided capacity pressure, not a ratio change)",
     )
     ap.add_argument(
+        "--l2-ways",
+        type=int,
+        default=None,
+        help="set L2's BTB ways to N (L1 keeps its own `cfg_btb_ways`).  This is "
+        "the knob the R11 residual case needs: whether `L1 ⊆ L2` is protected by "
+        "geometry is a question about the RATIO of the two way counts, and "
+        "`--l1-ways` alone cannot ask it.  NOTE: R11 made `ways(L2) >= "
+        "ways(L1)` a CONSTRUCTION law (it raises), so the inverting beds that "
+        "produced that finding (`--l1-ways 8 --l2-ways 4`) are now refused here "
+        "rather than livelocking — pin the raise in "
+        "test_bpu_v2_l2_config.py to re-measure it.",
+    )
+    ap.add_argument(
         "--btb-banks",
         type=int,
         default=None,
@@ -338,7 +351,11 @@ def main():
             f"L2={args.cpred_l2_train_buf or 'default'}"
         )
 
-    if args.l1_sets is not None or args.l1_ways is not None:
+    if (
+        args.l1_sets is not None
+        or args.l1_ways is not None
+        or args.l2_ways is not None
+    ):
         from o3.bpred_unit_v2_cl import BPredUnitV2CL
 
         if args.l1_sets is not None:
@@ -349,13 +366,21 @@ def main():
             _set_ctor_default(
                 BPredUnitV2CL.construct, "cfg_btb_ways", args.l1_ways
             )
+        if args.l2_ways is not None:
+            _set_ctor_default(
+                BPredUnitV2CL.construct, "cfg_l2_ways", args.l2_ways
+            )
         # L2's SETS are `multiplier x L1`, so `--l1-sets` shrinks both and keeps
         # their RATIO; its WAYS are a separate knob, so `--l1-ways` starves L1
-        # alone.  What either one buys is the pair the compare can actually see:
-        # a window L1 has evicted and L2 still holds.
+        # alone and `--l2-ways` moves the RATIO itself.  The ratio is the whole
+        # question behind R11's residual case: `L1 ⊆ L2` is protected by geometry
+        # only while L1's set is a superset of L2's AND holds no more ways than
+        # L2 does, and only a bed that inverts the way counts can say whether
+        # that protection is load-bearing or a story told about it.
         print(
-            f"[census] L1 starved to sets={args.l1_sets or 'default'} "
-            f"ways={args.l1_ways or 'default'}"
+            f"[census] BTB geometry: sets L1={args.l1_sets or 'default'} "
+            f"ways L1={args.l1_ways or 'default'} "
+            f"ways L2={args.l2_ways or 'default'}"
         )
 
     elf = (
@@ -562,10 +587,6 @@ def main():
         f"(port: §3.9 fill -> update)  "
         f"dual_install_queue_full={perf.get('btb_dual_install_queue_full')} "
         "(queue: atomic pair refused, recoverable by §1.6.1 retry)"
-    )
-    assert perf.get("l1_subset_violation", 0) == 0, (
-        "l1_subset_violation fired: L1 carries a record L2 does not, which is the "
-        "one shape from which an L2 eviction cannot recover"
     )
     # ADR-0050 D2: the counter table's OWN port census, read off the tables. Same
     # reason as the BTB banks above — "1R1W per bank" is the array's law, and the
@@ -938,6 +959,20 @@ def main():
             f"({val(bpu, '_state_triple_compared')}) -> "
             f"{'PASS' if dark else 'FAIL'}"
         )
+
+    # A should-never-fire assert must not be the reason a run says NOTHING.  This
+    # one sat above the whole report, so a bed that violated it — an L2 with fewer
+    # ways than L1, say — aborted before `retry_total`, `accept_count` or the
+    # per-array cost columns printed, which is exactly the evidence the failure
+    # needs to be diagnosable.  Report first, then fail the gate.
+    assert perf.get("l1_subset_violation", 0) == 0, (
+        "l1_subset_violation fired: L1 carries a record L2 does not.  L2 is the "
+        "authority (§3.9), and the retry's fill leg runs ONLY when L2's window is "
+        "non-empty, so there is no repair for this shape and the veto re-forms on "
+        "every finalize of that window.  ADR-0050 R11 removed the write-law route "
+        "in; the geometry condition `ways(L1) <= ways(L2)` is what keeps the "
+        "whole-window route out."
+    )
 
 
 if __name__ == "__main__":

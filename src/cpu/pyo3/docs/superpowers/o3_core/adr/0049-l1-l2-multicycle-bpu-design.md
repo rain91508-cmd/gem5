@@ -49,15 +49,26 @@
 | Element | Behavior |
 |---|---|
 | **L1 BTB** | The ADR-0047 window-organized array, unchanged in organization. **1-cycle**: answers in the cycle it is asked, which is what preserves 1 FT/cycle. **Update-if-present** — training never allocates in L1. Grows only by the capacity-driven fill (§9). |
-| **L2 BTB** | The **same** window structure, `L2Entries = 16 × L1Entries`, `L2Ways = 8` (both configurable). **Pipelined**: accepts one request per cycle, returns **in-order** responses `predict_latency` cycles later. Allocates on the outcome-driven write (evict-to-admit). **Authoritative** (§9). |
+| **L2 BTB** | The **same** window structure, `L2Entries = 16 × L1Entries`, `L2Ways >= L1Ways` (both configurable; **shipped equal at 4** — ADR-0050 R11 makes the ratio a construction law, not a tuning choice). **Pipelined**: accepts one request per cycle, returns **in-order** responses `predict_latency` cycles later. Allocates on the outcome-driven write (evict-to-admit). **Authoritative** (§9). |
 | **cPred-L1** | gshare **or** bimodal (both compose and both are tested). Index carries the 2-byte slot fold (§10). Answers in the L1 cycle. |
 | **cPred-L2** | Selectable **{gshare, TAGE}** (2A ships gshare, 2B adds TAGE). Batch-vets **every** BTB-resident member of the window (§10). |
 | **Parallel probe** | L1 and L2 are probed in the **same cycle with the same window key**; an L1 hit does **not** cancel the L2 probe — the L2 response is still consumed at finalize, and discarding it would break `L1 ⊆ L2`. |
 | **Flush** | `btb_flush` clears **both** arrays. Clearing only L1 would let stale L2 entries re-install on the next probe. |
 
 **Alignment invariant (`L1 ⊆ L2`)** is maintained by the *allocate-always-in-L2*
-half of §9's write law, not by eviction: L1 eviction therefore never loses a
-branch, and L1 staleness is bounded by one fill rather than by an eviction.
+half of §9's write law AND by capacity — **amended 2026-10-08, because the sentence
+below was written as if only the first half mattered, and ADR-0050 R11 measured the
+second.** Two conditions make it hold: the *write* half (one event installs into both
+arrays atomically, and a way hit never destroys the window it is writing — R11), and
+the *capacity* half (`L2`'s set index refines `L1`'s **and** `L2Ways >= L1Ways`),
+because L1 with more ways than its refill authority can simply retain what L2 has
+already replaced. That is not a slow configuration: at `L1 8 / L2 4` on
+`rv64uziccid-p-ziccid --l2 2` all 19,713 sampled violations were `L2 win_count=0` —
+whole windows L2 had evicted and L1 still carried — and since §9's refill runs only
+when L2's answer is non-empty, 6,551 shape retries performed **zero** fills and the
+run did not halt. The ratio is therefore a construction law now, not a tuning choice.
+What the write law still buys on its own: L1 eviction never loses a branch, and L1
+staleness is bounded by one fill rather than by an eviction.
 
 ## 3. Time domains and the lookahead views
 
@@ -353,7 +364,7 @@ filled L1 entry.
 | `predict_latency` | 2 | L2 response latency; **also** the in-flight bound and the skid depth (§8 unified bound). L2 latency is generic — nothing may assume 2. |
 | L1 latency | **1** | Fixed: L1 answers in the cycle it is asked. |
 | `maxFTPerCycle` | **1** | FTs generated per cycle; the frontend asserts it, so the bound is `predict_latency × 1`. |
-| `L2Entries` / `L2Ways` | 16 × `L1Entries` / 8 | L2 capacity and associativity. |
+| `L2Entries` / `L2Ways` | 16 × `L1Entries` / **4, = `L1Ways`** | L2 capacity and associativity. `L2Ways >= L1Ways` is enforced at construction (ADR-0050 R11); the shipped point sits on that boundary because extra ways measured as cost, not benefit. |
 | `W_L1` | 10 | cPred-L1 (gshare) direction-history width. |
 | cPred-L1 counters | 1024 | Small gshare table, indexed per §10. |
 | `numTables` / lengths | TAGE typical | Phase 2B; configurable (S13). |
@@ -393,8 +404,13 @@ pipelined read port; retries in dense loops bounded by restart rate.
 **Open (carried in plan §3, to close before 2A is written):**
 1. A dense window's member count vs the bank count — does the small arbiter
    extend the in-flight bound of §8 or fit inside `predict_latency`?
-2. **L2 eviction/replacement policy.** §2's `L1 ⊆ L2` and §9's "L2 is
-   authoritative" together price a policy the design does not yet name.
+2. **L2 eviction/replacement policy.** ANSWERED IN PART 2026-10-08 (ADR-0050 R11):
+   the policy is now named (LRU victim; a way hit never evicts the window it is
+   writing) and the invariant's capacity condition (`L2Ways >= L1Ways` with a
+   refining index) is a construction law. STILL OPEN: no mechanism can REMOVE an
+   L1 record L2 lacks, so if any future path produces the orphan shape the refill
+   has no answer for it — the tripwire is `l1_subset_violation`, and the rejected
+   alternative (a refill that replaces L1's whole window) is recorded in R11.
 3. Provisional taken-returns/indirects: RAS/iPred at stage 1 or stall (interacts
    with the 1 FT/2c cost above).
 

@@ -1349,21 +1349,34 @@ through `get_perf`: routing an array's pool fact through the requester buys a cr
 (R26) and no new observability, and the two per-array cost columns already set the precedent.
 Evicting whole OTHER windows is accepted as ordinary capacity behavior.
 
-**What that acceptance leaves open, stated rather than buried.** One unrepaired shape survives this
-fix: L2 destroying a *whole window* that L1 still holds, because the two arrays run replacement
-independently. The retry path already documents the consequence (L2 empty + L1 non-empty → nothing
-to install → the veto re-forms), so `l1_subset_violation` stays a should-never-fire tripwire for it
-instead of being softened. The capacity argument for why it should not fire — L2's index
-(`win % 256`) partitions strictly finer than L1's (`win % 16`), so a window evicted from L2's 8 ways
-was almost certainly evicted from L1's 4 first — is an argument, not a measurement, and it is the
-counter's job to catch that.
+**What that acceptance leaves, and it is now measured rather than argued.** This ruling accepted
+evicting whole OTHER ways, which leaves exactly one unrepaired shape: L2 replacing a window L1 still
+holds. The claim that geometry prevents it — L2's index refines L1's (`win % 256` inside `win % 16`)
+**and** L2 has at least L1's ways — was written here as an argument. It has now been falsified in the
+direction the argument forbids, which is what turns a story into a condition: at `L1 8 ways / L2 4
+ways` on `rv64uziccid-p-ziccid --l2 2`, all **19,713** subset samples read `L2 win_count=0` —
+whole-window absence, not the record-level kind R11 removed — and because §3.9's fill leg runs only
+when L2's answer is non-empty, **6,551 shape retries performed zero fills of either array**
+(`retry_fill_btb = 0`, `retry_fill_cpred = 0`) and the run did not halt inside 20,000 cycles.
 
-**The alternative that was available and not taken:** make the §3.9 fill a window *replacement*
-(clear the L1 cells L2 does not carry), which repairs any disagreement in one retry and would have
-ended #75 without touching admission. Rejected for now because it converts the invariant into a
-rate, leaves the arrays diverging and re-converging on every pool-pressure event, and the write law
-above removes the mechanism instead of mopping it up. It stays the answer if the tripwire above
-ever fires from a different cause.
+**The invariant's protection is therefore a construction law, and the shipped geometry moved to the
+boundary it names.** `BPredUnitV2CL` now raises unless `cfg_l2_ways >= cfg_btb_ways`, and the default
+L2 way count went 8 → **4, equal to L1**, because the extra ways measured as pure cost: median
+(48023 cycles) and every dhrystone counter are identical at 4 and at 8, while ziccid at 8 pays 121
+pool-pressure evictions and 18 retries and at 4 pays neither (7935 cycles, 0 evictions, 0 retries).
+L2 keeps 4x L1's window capacity through its SETS, which is what a refill authority needs; the ratio
+guard is the boundary it must not cross. Note what this does to the falsification itself: the bed that
+produced the evidence is now refused at construction, and the pin
+`test_l2_with_fewer_ways_than_l1_is_rejected` is what re-measures it as a named failure.
+
+**The alternative that stays rejected, and what it is the answer to.** Making the §3.9 fill a window
+*replacement* (write L2's window over L1's and clear the cells L2 does not carry) would repair any
+disagreement in one retry, including ones no law here prevents. It was considered and rejected twice:
+it converts the invariant into a rate, and it lets the arrays keep diverging and re-converging on
+every pressure event, whereas the write law and the ratio condition remove the mechanisms instead of
+mopping them up. If `l1_subset_violation` ever fires from a cause other than these two, replacement is
+the answer to reach for, and it is recorded here so the next reader does not have to re-derive it.
+
 
 ## 6. D3 + R1 landed as ruled (2026-10-05), and the four decisions it needed
 

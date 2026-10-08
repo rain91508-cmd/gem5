@@ -211,7 +211,14 @@ class BPredUnitV2CL(Component):
         cfg_l2_enable=False,
         cfg_predict_latency=2,
         cfg_l2_sets_multiplier=16,
-        cfg_l2_ways=8,
+        # ADR-0050 R11: the law is `cfg_l2_ways >= cfg_btb_ways`, and the shipped
+        # point sits ON that boundary rather than above it — measured, L2's extra
+        # ways bought nothing (median 48023 cycles and dhrystone's counters are
+        # identical at 4 and at 8) while they did put the set's target pool under
+        # pressure (121 way-hit evictions and 18 retries on ziccid at 8, both 0 at
+        # 4).  L2 stays 4x L1's window capacity through its sets, which is what
+        # §3.9's refill actually needs.
+        cfg_l2_ways=4,
         cfg_cpred_l2_type="gshare",
         cfg_cpred_l2_num_counters=8192,
         cfg_cpred_l2_ghr_width=20,
@@ -279,6 +286,30 @@ class BPredUnitV2CL(Component):
             raise ValueError(
                 "BPredUnitV2CL §7.1: cfg_predict_latency must be >= 1 when "
                 f"cfg_l2_enable is set (got {cfg_predict_latency})"
+            )
+        # ADR-0050 R11 (2026-10-08). `L1 ⊆ L2` is a CAPACITY property, not a
+        # write-law property: §3.9 gives L2 the authority precisely because L1 is
+        # supposed to hold nothing L2 does not, and the refill can only ADD.  Two
+        # conditions make that true, and only the second is a knob.
+        #   (a) L2's set index refines L1's (`cfg_l2_sets_multiplier >= 1`), so
+        #       every window colliding in an L2 set also collides in one L1 set;
+        #   (b) L2 has at least L1's ways, so L1 can never RETAIN a window that L2
+        #       has already replaced.
+        # Violating (b) is not a slow configuration, it is the unrepaired shape:
+        # measured at L1 8 / L2 4 on rv64uziccid-p-ziccid --l2 2, 19,713 subset
+        # samples were all `L2 win_count=0` — whole windows L2 had thrown out and
+        # L1 still carried — and because the retry's fill leg runs only when L2's
+        # answer is non-empty, 6,551 shape retries performed ZERO fills of either
+        # array (`retry_fill_btb = 0`, `retry_fill_cpred = 0`) and the run did not
+        # halt in 20,000 cycles.  Raising here turns that livelock into a named
+        # failure at construction.
+        if cfg_l2_enable and cfg_l2_ways < cfg_btb_ways:
+            raise ValueError(
+                f"BPredUnitV2CL §7.1/ADR-0050 R11: cfg_l2_ways must be >= "
+                f"cfg_btb_ways so that L1 ⊆ L2 holds by capacity — L2 is the "
+                f"authority §3.9 refills from, and its refill can only ADD a "
+                f"record, never remove one L1 kept (got L1 {cfg_btb_ways} ways / "
+                f"L2 {cfg_l2_ways} ways)"
             )
         # 2A.4' T3a: the `cfg_predict_latency > 1` raise is DROPPED.  It existed
         # because the accept skid held ONE record per tid while the bound is

@@ -23,7 +23,10 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from o3.interfaces.bpu_btb_ifc_v2 import BTBWindowReq  # noqa: E402
 from pymtl3 import DefaultPassGroup  # noqa: E402
-from test_bpred_unit_v2_cl import mk_rec, predict  # noqa: E402
+from test_bpred_unit_v2_cl import (  # noqa: E402
+    mk_rec,
+    predict,
+)
 from test_bpu_v2_btb_install import correct  # noqa: E402
 
 WBASE = 0x1000
@@ -102,13 +105,30 @@ class TestL2ConfigurationSurface:
         )
 
     def test_enabling_builds_the_l2_geometry(self):
-        """`L2Entries = 16 × L1Entries`, `L2Ways = 8`, same window structure."""
+        """`L2Sets = 16 × L1Sets`, `L2Ways >= L1Ways`, same window structure.
+
+        RESTATED 2026-10-08 under ADR-0050 R11, which moved the value this test
+        used to read literally: `L2Ways = 8` became 4.  Not taste.  `L1 ⊆ L2` is
+        what makes L2 the refill authority (§3.9) and it is a CAPACITY property, so
+        `ways(L2) >= ways(L1)` became a construction law, and the shipped point sat
+        down ON that boundary because the extra ways measured as pure cost: median
+        (48023 cycles) and dhrystone's counters are identical at 4 and at 8, while
+        ziccid at 8 pays 121 pool-pressure evictions and 18 retries and pays neither
+        at 4.  L2 keeps its role through its SETS — 4x L1's window capacity.
+        """
         b = build(cfg_l2_enable=True)
         assert getattr(b, "l2", None) is not None
-        assert b.l2._cfg_num_sets == b.btb._cfg_num_sets * 16, (
-            "L2 sets must be the multiplier times L1's (§7.1 `L2SetsMultiplier`)"
+        assert (
+            b.l2._cfg_num_sets == b.btb._cfg_num_sets * 16
+        ), "L2 sets must be the multiplier times L1's (§7.1 `L2SetsMultiplier`)"
+        assert b.l2._cfg_ways >= b.btb._cfg_ways, (
+            "R11: with fewer ways than L1, L2 can replace a window L1 still "
+            "carries — the one shape §3.9's add-only refill cannot repair"
         )
-        assert b.l2._cfg_ways == 8
+        assert b.l2._cfg_ways == 4, (
+            "the shipped point sits ON the R11 boundary; the measurement is in the "
+            "docstring, not in this number's inertia"
+        )
         assert (
             b.l2._cfg_ft_size == b.btb._cfg_ft_size
         ), "L2 is the SAME window organization, not a second array design"
@@ -122,9 +142,9 @@ class TestL2ConfigurationSurface:
             "cPred-L2 is the same frozen cPred_v2 port surface at a different "
             "geometry, not a second predictor design"
         )
-        assert b.cpred_l2._cfg_num_counters > b.cpred._cfg_num_counters, (
-            "the L2 counter table is the larger geometry the plan names"
-        )
+        assert (
+            b.cpred_l2._cfg_num_counters > b.cpred._cfg_num_counters
+        ), "the L2 counter table is the larger geometry the plan names"
         assert b.cpred_l2._cfg_num_banks >= 2, (
             "ADR-0049 §10: the bank bit comes from the PC's 2-byte slot field, "
             "which needs at least two banks to exist at all"
@@ -142,9 +162,9 @@ class TestL2ConfigurationSurface:
         again and `params.py` carries the same value."""
         b = build(cfg_l2_enable=True)
         assert b._cfg_predict_latency == 2
-        assert b._cfg_inflight_bound == 2, (
-            "bound == latency x maxFTPerCycle (S18), and the ring is that deep"
-        )
+        assert (
+            b._cfg_inflight_bound == 2
+        ), "bound == latency x maxFTPerCycle (S18), and the ring is that deep"
         assert len(b._state_inflight[0]) == b._cfg_inflight_bound, (
             "the ring is SIZED FROM the bound at construct time — there is no "
             "literal depth anywhere for the two to disagree"
@@ -174,8 +194,38 @@ class TestL2ConfigurationSurface:
         assert len(b._next_inflight[0]) == 3
 
     def test_a_zero_latency_with_l2_enabled_is_rejected(self):
-        with pytest.raises(ValueError, match="cfg_predict_latency must be >= 1"):
+        with pytest.raises(
+            ValueError, match="cfg_predict_latency must be >= 1"
+        ):
             build(cfg_l2_enable=True, cfg_predict_latency=0)
+
+    def test_l2_with_fewer_ways_than_l1_is_rejected(self):
+        """ADR-0050 R11: the two arrays' way RATIO is a construction law, not a
+        performance knob, because `L1 ⊆ L2` is what makes L2 the refill authority.
+
+        Measured while it was still only a comment, at L1 8 / L2 4 on
+        `rv64uziccid-p-ziccid --l2 2`: 19,713 subset samples, EVERY one
+        `L2 win_count=0` (L2 had replaced the whole window L1 still carried),
+        6,551 shape retries that performed ZERO fills of either array
+        (`retry_fill_btb = 0`, `retry_fill_cpred = 0` — the fill leg runs only when
+        L2's answer is non-empty), and no halt inside 20,000 cycles.  This raise is
+        that same configuration saying its name instead of spinning.
+        """
+        with pytest.raises(
+            ValueError, match="cfg_l2_ways must be >= cfg_btb_ways"
+        ):
+            build(cfg_l2_enable=True, cfg_btb_ways=8, cfg_l2_ways=4)
+
+    def test_the_way_ratio_guard_is_inert_when_l2_is_dark(self):
+        """Non-vacuity in the other direction, and the same shape as the latency
+        guard's: the law relates TWO arrays, so with no L2 array constructed it
+        must not reject an L1 geometry that has nothing to be compared to."""
+        b = build(cfg_l2_enable=False, cfg_btb_ways=8, cfg_l2_ways=4)
+        assert b._cfg_l2_enable is False
+        assert b.btb._cfg_ways == 8, (
+            "the guard must not have quietly clamped the L1 geometry it rejected "
+            "in the armed case"
+        )
 
     def test_latency_below_one_without_l2_is_not_rejected(self):
         """The guard is about the in-flight bound, so it must not fire when no
@@ -215,9 +265,9 @@ class TestL2IsInertUntilLatencyOpens:
             "allocates nothing, so no row exists to name"
         )
         fin = on.finalized_record(0)
-        assert fin is not None and fin.bb_idx >= 0, (
-            "the finalized record is the first place a row index appears"
-        )
+        assert (
+            fin is not None and fin.bb_idx >= 0
+        ), "the finalized record is the first place a row index appears"
 
     def test_nothing_ever_reaches_the_l2_array(self):
         """2A.1's inertness pin, AMENDED IN PLACE by 2A.4' T5 — the claim is now
@@ -318,12 +368,12 @@ class TestL2IsInertUntilLatencyOpens:
         # rows actually live.
         before = [list(bank._state_lru) for bank in b.l2.banks]
         one_predict(b)
-        assert b._state_l2_reads == 1, (
-            "the probe fired — this is no longer a pin of an absent L2 read"
-        )
         assert (
-            [list(bank._state_lru) for bank in b.l2.banks] == before
-        ), "a MISS probe promoted a way: the L2 read is not the pure read §1.2 says"
+            b._state_l2_reads == 1
+        ), "the probe fired — this is no longer a pin of an absent L2 read"
+        assert [
+            list(bank._state_lru) for bank in b.l2.banks
+        ] == before, "a MISS probe promoted a way: the L2 read is not the pure read §1.2 says"
 
 
 def test_dark_accept_counts_every_accepted_predict():

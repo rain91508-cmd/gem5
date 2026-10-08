@@ -2354,3 +2354,28 @@ holds, which is the one shape §3.9 cannot refill. The capacity argument that it
 argument, not a measurement, so `l1_subset_violation` stays the tripwire; the rejected alternative —
 making the fill a window REPLACEMENT — is recorded in R11 as the answer if that tripwire ever fires
 from a different cause.
+
+### 2A.7d — R11's residual case falsified: the way ratio is a construction law, and L2 ships at 4
+
+The user asked whether forcing `L2Ways = L1Ways` would close the one shape R11 left open (L2 replacing
+a whole window L1 still holds). The claim that geometry already prevented it was in ADR-0049 §2 as the
+sentence "`L1 ⊆ L2` is maintained by allocate-always-in-L2, **not by eviction**" — untested, so it was
+tested in the direction it forbids, at `L1 8 / L2 4`: 19,713 subset samples **all** `L2 win_count=0`,
+6,551 shape retries performing **zero** fills of either array (`retry_fill_btb = 0`,
+`retry_fill_cpred = 0`), no halt in 20,000 cycles. The refill can only ADD, so this shape has no
+repair; the §2 sentence is amended to name both conditions (refining index **and**
+`ways(L2) >= ways(L1)`), and `BPredUnitV2CL` now raises on the inverted ratio.
+
+Shipped geometry: `cfg_l2_ways` 8 → **4**, i.e. ON that boundary, because the extra ways measured as
+cost and never as benefit — median 48023 cycles and all of dhrystone's counters identical at 4 and at 8;
+ziccid at 8 pays 121 pool-pressure evictions and 18 retries, at 4 it pays neither (7935 cycles). L2 keeps
+4x L1's window capacity through its sets, which is what a refill authority needs.
+
+Gate on the shipped change: dark 204 PASS with all 204 rows identical to the 8-way tree (L2 is not
+constructed in dark, so the guard cannot fire there); armed 204 PASS with **exactly one** row moving
+(ziccid 7950 → 7935) and `retry_total = 0` plus `l1_subset_violation = 0` across **all 204 armed rows**
+— R11's 18 residual retries were pool pressure too. BPredUnitV2 540+1xf, BACV2 109, FTQ 168, Commit 70,
+FrontEnd 19, Testbench 115+1xf; `cl_checker --fv-strict` unchanged at 39/3 with 28 waivers. Tooling: the
+census gained `--l2-ways` (the ratio question was unaskable before it) and its
+`l1_subset_violation` assert moved below the report, because a gate that aborts before printing
+`retry_total` hides the evidence its own failure needs.
