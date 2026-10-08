@@ -1,8 +1,8 @@
 # Plan-Set — LSQ v2 Proposal (XiangShan V3 baseline, v1-interface compatible)
 
 **Date:** 2026-10-02
-**Status:** GRILL RESOLVED rounds 1–5 (2026-10-02). Round 3 was a **full audit**;
-rounds 4–5 close the vector/allocation forks.
+**Status:** GRILL RESOLVED rounds 1–10 (2026-10-02 → 2026-10-03; history R1–R10, §7). Round 3 was a **full audit**;
+rounds 4–5 close the vector/allocation forks. **SUPERSEDED by ADR 0043 (§1–§20) wherever they conflict — this document is a historical record, not current authority.**
 - **R1:** D1 = complete from-scratch rebuild (XiangShan sub-queue architecture);
   D2 = issued successful SC may forward; D3 = StoreSet strict mode; D4 = no
   Sbuffer *in the LSQ*.
@@ -47,7 +47,7 @@ memory support and memory-type plumbing without breaking v1 callers
 
 > **Interface rule:** most v1 interfaces stay frozen; the handful that *must*
 > change for new features (snoop/release, vector access, memoryType) are listed
-> explicitly as **E1–E4** and grilled individually. Nothing else may move. **[SUPERSEDED 2026-10-06: ADR 0043 §14 G-2 approves a FIFTH frozen-port extension E5** — `StoreToDCacheReq` gains a `VLENB`-wide beat + bank-address map and the D-Cache data width becomes `VLEN`; the "E1–E4, nothing else" freeze is lifted to E1–E5.**]**
+> explicitly as **E1–E4** and grilled individually. Nothing else may move. **[SUPERSEDED 2026-10-06: ADR 0043 §14 G-2 approves a FIFTH frozen-port extension E5** — `StoreToDCacheReq` gains a `VLENB`-wide beat + bank-address map and the D-Cache data width becomes `VLEN`; the "E1–E4, nothing else" freeze is lifted to E1–E5. **SUPERSEDED (ADR 0043 §16–§17, §20 M4):** later approvals widen it further — `g-18` (barrier field on the frozen `execute_store_addr`), `g-frag1` (`is_frag1` retention), and §20 M4 (6 shape fields on the two vector execute ports) — so the E1–E4 enumeration below is incomplete.**]**
 > Internal LSQ interfaces (forward_query, violation_push/check, dependents
 > broadcast) are free — they are not part of the contract.
 
@@ -308,8 +308,8 @@ Consequences written into the plan:
 | VirtualLoadQueue (VLQ) | **120** | strict FIFO; a vector uop reserves `numLsElem` consecutive entries |
 | LoadQueueRAR | **96** | FreeList, hashed partial-PA CAM |
 | LoadQueueRAW | **56** | FreeList, registration-based |
-| LoadQueueReplay (LRQ) | **= VLQ (120)** | follows invariant (d), LRQ capacity == VLQ capacity |
-| VirtualStoreQueue (VSQ) | **128** (virtual entries) | `reqNum` physical slots per entry |
+| LoadQueueReplay (LRQ) | ~~**= VLQ (120)**~~ independent | ~~follows invariant (d), LRQ capacity == VLQ capacity~~ **SUPERSEDED (ADR 0043 §6a):** `LRQSize` is an independent Block §2 throughput parameter — the LRQ==VLQ tie is superseded |
+| VirtualStoreQueue (VSQ) | **128** (virtual entries) | ~~`reqNum` physical slots per entry~~ **SUPERSEDED (ADR 0043 §2/§7a):** free-list `nsLsElem`/`psLsElem` credits — no per-entry `reqNum` slot array |
 | PhysicalStoreQueue (PSQ) | **64** (physical slots) | data + ctrl entries |
 | Merge buffer | **1 slot per in-flight vector uop** (V7) | holds `maxFlowNum` flow records |
 
@@ -319,7 +319,7 @@ Rationale for copying XiangShan rather than sizing down: comparability with the 
 
 | Feature | In v2? | Consequence |
 |---|---|---|
-| Element **mask** (`vma`) | **yes** | per-flow `vecActive`/mask must be carried on the LQ entry and in `vecReplay`; masked-off flows still occupy entries but issue no access |
+| Element **mask** (`vma`) | **yes** | per-flow `vecActive`/mask must be carried on the LQ entry and in `vecReplay`; ~~masked-off flows still occupy entries but issue no access~~ **SUPERSEDED (ADR 0043 §2):** masked-off/skipped flows allocate nothing — the entry simply does not exist |
 | **Tail** policy (`vta` — undisturbed/agnostic) | **yes** | the merge buffer must distinguish written bytes from preserved old bytes before the whole-register write |
 | **`vstart`** | **yes** | flows before `vstart` are skipped; needs `elemIdx` ≥ `vstart` gating and the XiangShan `elemIdxMapVdIdx`-style mapping |
 | **Full first-fault** (unit-stride fault-only-first) | **yes** (V16) | the merge buffer must support **partial success**: elements up to the faulting one are committed, `vl` is truncated, and the uop reports the trap — i.e. the buffer needs a per-element valid bitmap, not just a completion counter |
@@ -391,7 +391,7 @@ regression is the riscv bare-metal suite (§4), which is behaviour-level.
 `bc_contribution` (`bc_free_lq_entries`/`bc_free_sq_entries`/
 `bc_iew_has_stores_to_wb`), status outputs.
 
-**Approved extensions (each needs an ADR):**
+**Approved extensions (~~each needs an ADR~~):** **SUPERSEDED (ADR 0043 §14 G-2, §16–§17, §20 M4):** the approvals live in ADR 0043, not in per-extension ADRs — E1–E3 have none, and this E1–E4 table omits E5, `g-18`, `g-frag1` and §20 M4's 6-field port widening.
 
 | ID | Extension | Driver | Shape |
 |---|---|---|---|
@@ -433,9 +433,13 @@ LSQParentCL v2  (clean-room, pymtl3/o3/lsq_v2/)
 │                                 mbIndex, elemIdxInsideVd, vecActive, mask);
 │                                 oldest-first; re-issue into the load pipeline
 ├── VirtualStoreQueue (VSQ)     — store order ledger; pure post-commit retire
-│                                 walk; `reqNum` = numLsElem physical slots per
+│                                 walk; ~~`reqNum` = numLsElem physical slots per
 │                                 virtual entry (vector + barrier placeholders
-│                                 ADR 0041); walk-all flush recovery
+│                                 ADR 0041)~~ [SUPERSEDED (ADR 0043 §2/§7a):
+│                                 free-list nsLsElem/psLsElem credits — no
+│                                 per-entry slot array; barrier placeholders are
+│                                 VSQ-only with no PSQ slot (ADR 0043 §10)];
+│                                 walk-all flush recovery
 ├── PhysicalStoreQueue (PSQ)    — data+ctrl entries; `memoryType` recorded at
 │                                 STA; forwarding (incl. issued successful SC);
 │                                 write engine drains DIRECT to
@@ -465,7 +469,7 @@ LSQParentCL v2  (clean-room, pymtl3/o3/lsq_v2/)
 | LoadQueueRAW | yes | yes | registration-based |
 | LoadQueueReplay | yes | yes | `vecReplay` fields (elemIdx, mbIndex, …) |
 | LoadQueueUncache | **no** | **no** | **OUT of v2 (R9)**: no Uncache buffer; NC/MMIO use the normal pipeline (L1 probe skipped per memoryType) + LRQ replay; no MMIO ROB-head ordering (TB-served memory) |
-| VirtualStoreQueue / PSQ | yes | yes | `reqNum` slots per entry (vector + placeholders) |
+| VirtualStoreQueue / PSQ | yes | yes | ~~`reqNum` slots per entry (vector + placeholders)~~ **SUPERSEDED (ADR 0043 §2/§7a, §10):** free-list `nsLsElem`/`psLsElem` credits; placeholders are VSQ-only |
 | Merge buffer | — | yes | flow-gathering before whole-register writeback |
 
 Upstream (not LSQ files, but required): **decode** splits instructions into VLEN-sized
@@ -498,7 +502,7 @@ LRQ cooldown/special-mode, CBO FSM (ADR 0018 stays), **O3↔PL2 wiring** (deferr
    `VLoadPorts` / `VStoreAddrPorts` / `VStoreDataPorts` (default 1 each), counted in
    VLEN-sized uops per cycle; flows inside a uop default to 1/cycle and are tunable**;
    vector uop, shared by load and store**;
-   (d) LRQ == VLQ capacity invariant (LRQ = 120, follows from V13);
+   (d) ~~LRQ == VLQ capacity invariant (LRQ = 120, follows from V13)~~ **SUPERSEDED (ADR 0043 §6a):** `LRQSize` is an independent Block §2 throughput parameter — the LRQ==VLQ tie is superseded;
    (e) queue sizes — **RESOLVED (V13): XiangShan values adopted verbatim**; also
    require a scaled-down config in the parity suite so wins are not just size;
    (f) E1–E4 exact signatures (incl. the decode/rename → LSQ uop contract);
@@ -509,7 +513,7 @@ LRQ cooldown/special-mode, CBO FSM (ADR 0018 stays), **O3↔PL2 wiring** (deferr
 2. **Batch L** — VLQ + LRQ + load pipeline: replay = LRQ re-issue; TLBI re-homed.
 3. **Batch S** — VSQ + PSQ + write engine: STA/STD write paths, `memoryType` at
    STA, forwarding incl. issued-SC, pure post-commit retire walk, multi-slot for
-   barrier placeholders (ADR 0041) and vector `reqNum`.
+   barrier placeholders (ADR 0041) and ~~vector `reqNum`~~ **SUPERSEDED (ADR 0043 §2/§7a):** free-list `nsLsElem`/`psLsElem` credits — no `reqNum` slot array.
 4. **Batch R** — LoadQueueRAW **+ LoadQueueRAR** (one implementer; they share
    `LqPAddrModule`/FreeList per spec §7.6): RAW nuke payload `rob_idx`/`sre_id`
    per ADR 0042 anchor law; RAR `released` marking off the E1 port with the
@@ -546,10 +550,12 @@ Per project rule: **local targeted tests only; full regression → remote farm.*
   near-0, cycles strictly down (V2-F1/F2/F4); `rv64ui-p-sw/sh/sb/sd`.
 - **Vector (new):** no vector riscv test runs today; one test file per
   addressing mode — **unit-stride** (aligned whole-chunk 128-bit + unaligned
-  per-element), **strided**, **indexed**, **segment (nf)** — plus range-allocation
+  per-element), **strided**, **indexed**, **segment (nf)** — plus ~~range-allocation
   tests (a uop reserving `numLsElem` entries; redirect cancelling the whole
-  range), merge tests (flows out of order → one whole-register writeback),
-  **mask tests** (masked-off flows occupy entries but issue no access),
+  range)~~ **SUPERSEDED (ADR 0043 §6a):** the per-flow range reservation and its
+  whole-range cancel are retired (VLQ is per-uop, LRQ is per-cflow), so
+  **do not execute these two tests as written**; merge tests (flows out of order → one whole-register writeback),
+  **mask tests** (~~masked-off flows occupy entries but issue no access~~ **SUPERSEDED (ADR 0043 §2):** masked-off/skipped flows allocate nothing — assert that no entry is created),
   **tail/`vta` tests** (preserved vs written bytes), **`vstart` tests**,
   and **first-fault tests** (partial success: elements before the fault committed,
   `vl` truncated, trap reported).
@@ -578,11 +584,11 @@ Per project rule: **local targeted tests only; full regression → remote farm.*
 - **New sub-block specs:** VLQ, **LoadQueueRAR**, LoadQueueRAW, LRQ, VSQ, PSQ,
   VectorLSQ. **Retire:** `LQCoreCL_SubBlock_Spec.md`,
   `SQStoreCL_SubBlock_Spec.md` at cutover.
-- **New ADRs required:**
+- **New ADRs required:** **SUPERSEDED (ADR 0043 §14 G-2, §16–§17, §20 M4):** ADR 0043 now exists as the ruling record; where an item below concerns a frozen-port extension the approval was made there, not in a per-extension ADR — §14 G-2 adds E5, §16/§17 add `g-18` (barrier widening) and `g-frag1` (bit retention), §20 M4 adds the 6-field vector-execute-port widening.
   - **LSQ v2 from-scratch TDD rebuild; hard cutover, no v1 fallback.**
-  - **Vector LSQ allocation: one LSQ entry per flow** (`numLsElem = flowNum`),
+  - ~~**Vector LSQ allocation: one LSQ entry per flow** (`numLsElem = flowNum`),
     including the definition of "flow", max-flow derivation from VLEN, and
-    range-cancel semantics on redirect (deviation note: XiangShan *ships* 1).
+    range-cancel semantics on redirect (deviation note: XiangShan *ships* 1).~~ **SUPERSEDED (ADR 0043 §1/§2/§6a):** ADR 0043 exists and replaces the per-flow/range model with cflows, a per-uop VLQ and a free-list PSQ — range-cancel is retired.
   - **Merge buffer** — what it is, ownership, sizing.
   - **memoryType: DTLB response field + PMA/PBMT classifier + propagation +
     L1-probe skip for uncached/device** (E2/E3).

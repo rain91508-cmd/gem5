@@ -864,3 +864,66 @@ _Avoid_: citing "absorb one uop" as the sizing justification at the scaled tier.
 **The per-ruling delivery unit (ADR §20's process ruling)**:
 A ruling is delivered as a **per-ruling checklist** — each ruling names the files it must appear in — not as a per-file wave. Evidence: the "§8 register says OPEN while the file's own body says RULED" class was **diagnosed in wave 2**, remedied in wave 3 by another per-file pass, and **recurred at ~21 sites one generation later**. A per-file wave guarantees only that every file was read by someone. Two mechanical gates precede any further "closed" claim: **(i)** a **live-open-flag census** keyed on *semantic status under a surviving flag-id* — not on struck-identifier spellings, which is why every prior sweep missed this class; **(ii)** the **W-row seam matrix** (producer → consumer: does the payload agree, does the row exist), the unit that has caught every cross-file defect in this set. The in-spec `grep = 0 / verified` attestations are **deleted, not re-certified** — 4 of 7 were false and 2 were unachievable (the token's only occurrence sitting inside the sentence asserting its absence).
 _Avoid_: auditing per file; certifying cleanliness with in-spec greps; claiming "closed" from a body-only read.
+
+### LSQv2 five-review grill (ADR 0043 §20, 2026-10-08) — the terms this round introduced
+
+**`psLsElem_latched` (ADR §20 G-1, the partial-allocation cancel)**:
+A cancel landing after only `k < psLsElem` `write_addr` calls stranded `psLsElem − k` credits, because M6(a) released the whole delta at the first call ("no counter, no partial-release rule") while §15 R1's return was binary. The PSQ now latches `psLsElem` at the allocation-beginning call, and the cancel returns `+1` per freed entry **plus `psLsElem_latched − k`** — a third branch in §15 R1's taxonomy. Indivisibility of the run is explicitly *not* assumed.
+_Avoid_: treating the allocation run and a redirect as non-interleaving; `PSQ §4`'s intra-pass order puts `redirect_clean` at step 1 and `write_addr` at step 4.
+
+**`drained` carries `sta_done` (ADR §20 G-2)**:
+`PSQ §3.8` claimed "all four" facts carried M1's conjunct while the `drain` bullet did not; `drained = (link list empty ∧ ORB-empty)` therefore reads TRUE for a pre-STA store, so `visibility`'s `¬drained` escape fired and passed the entry the same bullet asserted it held. `drained` is now `sta_done ∧ (link empty ∧ ORB-empty)`, **carved out for a zero-cflow placeholder** — without that carve-out the fix wedges `drain` at every FENCE, recreating the `retire_ready` hole.
+_Avoid_: adding a vacuity fix to one frontier without checking the other three; the placeholder carve-out is mandatory, not stylistic.
+
+**`sta_done` clears at the ADMISSION edge (ADR §20 G-3)**:
+104 occurrences, one setter (`write_addr`), one clear (the cancel path only), while both sibling records state "cleared at the uop's free/dealloc" and `nsLsElem_resv` is additionally re-latched at admission. A recycled VSQ id was therefore born `sta_done = 1`, reopening M1 on the second and every later occupant of every id. Clearing at FREE/DEALLOC was rejected: it depends on three paths reaching it, one of which (the placeholder) never had the bit set.
+_Avoid_: assuming a per-uop record resets because its neighbours do — check each record's own clear clause.
+
+**The `(rob_idx, uop_idx)` squash key (ADR §20 G-4)**:
+Under D-1=B siblings share `rob_idx`, so the load side's `rob_idx`-keyed cancel over-killed surviving siblings — the defect class the *store* side already named (`StoreUnit`: "a `rob_idx`-only filter would kill or spare the wrong sibling"). The boundary and every fan-out row are re-keyed on the pair, including `state_redirect_rob_idx` (the committed-redirect FF the kill filters read). `VLQ`'s `boundary_pos` stays position-keyed **on purpose**: it is the pair expanded into that queue's key.
+_Avoid_: naming orders 1 and 5 of a 14-row table as the whole job — the first pass missed orders 4, 7c, 3b and 3c.
+
+**The LSQ→IQ interface (ADR §20 G-5)**:
+§20 parked `entry_id`/`mb_index`/`dest_vec_reg` on the IQ entry, but `IQ_Block_Spec` declared none of them, no LSQ→IQ write edge existed, and the addressing ids appeared only on the *scalar* ports — so the ruling's premise was false for the surface it targeted. Now declared: the dispatch echo writes the three fields into the IQ entry, and the **vector** execute ports gain `iq_local_id`/`cluster_id`. The sizing argument ("the IQ's depth is the bound") is discharged **only once both exist**.
+_Avoid_: re-homing the fields onto an in-LSQ record — that resurrects the per-uop parameter `VecUopEntries` was deleted for.
+
+**The DTLBProbeCL E2 addendum (ADR §20 G-6)**:
+Named four times as owner of the 3-valued `cmd`, E2, `tlb_hint_id` and `DTLBPorts = 7`, gated on by two plan generations, and never written — so `C_TM`'s wake compared an id against a field no spec declared and every TLB-missed load cflow blocked forever. Now authored, **scope-locked** to what the six consumers actually use.
+_Avoid_: treating an obligation routed outside the 15 files as "registered" — two of the four had no owner anywhere.
+
+**`tlb_hint` and the store TLB transaction table (ADR §20 G-11 / G-11a)**:
+`tag = [is_sq][is_frag1][idx]` cannot identify one cflow of a multi-cflow uop (`idx` is per-uop, `is_frag1` is one bit), and a slot id is not swap-stable — `g-PE` closed that hole once already. `tlb_hint` is now a real field on both `translate_req` and `translate_result`: **load side `:= lrq_idx`** (LRQ entries never move — no table needed); **store side a transaction table** mapping `txn id → the entry's CURRENT PSQ/ORB location`, **updated on swap**, size `2^n` (`n` typical 3 or 4), **full ⇒ schedule a retry**, held until the response lands — G-16 supersedes the earlier *freed on kill* form. Both paths allocate at issue; the PA lives in the s1 latch and reaches the entry inside the `write_addr` payload.
+_Avoid_: putting a slot id on the response — a swap mid-translate orphans it, and the reader-guard's nine sites do not include a pending translate.
+
+**The zero-participation STORE uop (ADR §20 G-12)**:
+`vl = 0` or `vstart ≥ vl` (legal RVV) generates zero cflows: no `write_addr` ⇒ `sta_done` never sets ⇒ `drain`/`visibility` pin; the dispatched `nsLsElem` is never released ⇒ credit leak; nothing sets `executed` ⇒ never retires. §15 R2 ruled **only the load analogue**. StoreUnit's coalesce stage now fires `set_executed` with no cflows and **that edge releases the full reservation**; the frontiers read "with store bytes" as `psLsElem > 0`.
+_Avoid_: treating it like a placeholder — that makes the *dispatch-time* credit model mask-aware, contradicting I15's static `nsLsElem`.
+
+**`vl`/`vstart` are instruction-level (ADR §20 G-13)**:
+Identical for every sibling uop, on the record **and** on the execute port; the uop's slice comes from `uop_idx`, which already rides the port. Obligatory consequence: **every** restatement of `Participation = [vstart, min(vl, vl_eff)) ∩ mask` must intersect the uop's element range `[uop_idx·(VLEN/EEW), (uop_idx+1)·(VLEN/EEW))`. The citation "ADR §20: never a per-uop value" **does not exist** in ADR 0043 and was deleted — M4 rules only that the shape rides the ports, never its granularity.
+_Avoid_: citing an ADR section you have not read; a fabricated attribution in the vocabulary-authority block is a defect, not a style issue.
+
+**`state_free_mask` / `free_width` is a DRAIN RATE (ADR §20 G-14)**:
+`free_width = 4` against a `squash_cancel` that returns ≤ `LRQSize` (120) in one pass, with no stated drain and no resume point. XS's `FreeList` answers it: frees are accepted into a pending mask at full width and drained at `freeWidth` per cycle, with `require(size % freeWidth == 0)` — so **4 is a rate, not a cap**, and that `require` now constrains `LRQSize`. `FL-2`'s "allocatable next cycle" is per drained slot, not per burst.
+_Avoid_: inventing a mechanism when two candidates exist and neither is specified — stop, cite the reference implementation, and route it.
+
+
+**`create_vec_load.squashed` covers both skips (ADR §20 G-15)**:
+"Complete, but the value must not reach the PhysRegFile." **(G-15a NARROWED it:** `squashed` carries the **below-`vstart` case only** — the redirect-squash case already has `WriteBack.isSquashed`, set by `ic_squash`, so covering both would give one condition two carriers.) It was first taken to carry two cases that are opposite in reason and identical in effect — a **redirect-squash** (the uop is *dead*: an older fault/mispredict redirected past it) and a **below-`vstart` re-issue** (the uop is *alive and has nothing to write*: it re-reports completion to advance the ROB/scoreboard but never re-read the elements). WriteBack previously declined to pick a carrier field; `g-V6`'s pin is now closed by an existing field rather than a new one.
+_Avoid_: inferring the skip from `fault_info`/`vl_new` — both are None in the skip case *and* in a normal completion that must write.
+
+**A TLB transaction's identity outlives the kill (ADR §20 G-16)**:
+The store transaction slot and the load's `lrq_idx` are **held until the response they issued has landed and been matched-and-dropped** — never recycled on kill alone. Out-of-order responses were never the hazard (a transaction id routes regardless of order, and an `epoch` stamped on the request still reports "asked in era N" whenever it returns); **reuse-after-kill** is, because `epoch` does not bump on slot reuse. Slots drain on the DTLB's own answer, which always comes, so the full-retry rule cannot wedge.
+_Avoid_: freeing an identity on kill while a response for it is still in flight — a late response then aliases a recycled slot.
+
+**The age key is an `(n+2)`-bit serial number, and a stale target is never compared (ADR §20 G-18)**:
+Entry id `n` bits + **`e = 2`** high bits incrementing on allocation wrap → modulo-`2^m`, `m = n + 2`; ages compare by **sign of the subtraction** (`MSB((a − b) mod 2^m) == 1`), safe distance `2n = 256`. One bit would already cover a pure FIFO — `e = 2` because **a reference outlives its slot** here. **The part no width rescues:** a stale id can sit beyond `2^(m−1)` and the sign test then silently inverts, so **a reference is never compared unless its target is live** — a stale target *resolves* the dependency (prediction fails, wait releases, registration releases) instead of being compared. The half-ring assumption is an artifact of packing the key to one wrap bit; the model form was already a plain monotone int. **(G-18a):** the hard assert is **re-based from `< VSQSize/2` to `< VSQSize`**, derived from the liveness gate's live window — the old form was *arithmetically* consistent with the widened key (`64 < 256`) but **consistency is not validity**, and asserting against `2^(m−1)` itself was rejected because hardware tolerance can never fail and so checks nothing. The standalone generation tag was **rejected**: a tag alone still compares a stale target, only across a wider key.
+_Avoid_: assuming "no live reference spans half the ring" — the two residual classes (cancelled-but-surviving references; predicted stores that may never allocate) violate it by construction.
+
+**The transaction table's edge and its home (ADR §20 G-19)**:
+`G-11` homed the store TLB transaction table at PSQ §2 and the issue side at StoreUnit §3.1 but **named no transport** — no existing PSQ callee reaches s0, so StoreUnit could not allocate a slot. The prior pass *recorded* that gap rather than inventing a route. **Ruled:** the table **stays in the PSQ** — the ORB is not a separate owner (`state_psq` already contains `orb[j]`, and §3.6's swap lives in the same structure) — and StoreUnit reaches it via **a new PSQ callee on the `write_addr` (W4) pattern**; the match-and-drop free and the swap-relocate stay PSQ-internal, so exactly one edge is created.
+_Avoid_: putting the table in the parent (a relocate edge on every swap) or in the StoreUnit (neither array lives there); and note the **rejected-but-live alternative** — no table at all, a monotone issue counter carried on each holder, which would make swap-safety structural and let `G-16`'s hold rule fall away — re-raise it if the callee proves awkward.
+
+**The delivery unit, restated (this round's own lesson)**:
+A ruling's `Homes:` clause must name **consumers**, not sections, and must be checked **row by row** inside each named section. Four of this round's own `Homes:` clauses were wrong on first drafting — a section cited where the text lives elsewhere, an order subset out of a 14-row table, a formula restatement list that stopped at the cflow-former and left a dangling citation at its own source.
+_Avoid_: routing a fix by ruling name; enumerate the readers first and verify from the consumer side after.

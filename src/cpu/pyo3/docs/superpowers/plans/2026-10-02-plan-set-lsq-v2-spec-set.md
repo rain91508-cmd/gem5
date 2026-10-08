@@ -5,12 +5,12 @@
 architecture, decisions V1–V16 and batches 0–8 live there; **this document only plans  
 the specification files** and does not re-litigate any decision.  
 **Trigger:** user request "plan all new specs needed; the spec need to have `LSQv2_` prefix".  
-**Status:** PLANNED (S3) — **15 specs, no deferred items**. Consolidation rulings (user,  
+**Status:** AUTHORED (S4) — **15 specs, no deferred items**, all 15 written. **SUPERSEDED by ADR 0043 (§1–§20) wherever they conflict.** Consolidation rulings (user,  
 2026-10-02): the top-level spec is **`LSQv2_Block_Spec.md`**; the **config and interface  
 contract are folded into it** (§2/§3, incl. the E4a vector uop hand-off); **memoryType is a  
 functionality** of the block spec (§5) plus slices in the consuming sub-block specs — **no  
 standalone classifier spec**; **there is no `LSQv2_LoadQueueUncache_SubBlock_Spec.md`** — the  
-Uncache queue is out of v2 entirely. Authoring not started (Q9 = HOLD); order in §4;  
+Uncache queue is out of v2 entirely. ~~Authoring not started (Q9 = HOLD)~~ **Authoring complete: 15/15 (S4, plan-set R10 2026-10-03)**; order in §4;  
 remaining open items in §7.
 
 ---
@@ -28,7 +28,7 @@ remaining open items in §7.
 | Cross-references | by **file + section** (`LSQv2_VirtualLoadQueue_SubBlock_Spec.md §3.2`), never by line number (line refs rot; see the 2026-09-28 audit)                                                                                                                                                                   |
 | Numbers          | every capacity/width/latency constant must be **referenced** to `LSQv2_Block_Spec.md §2`; a spec may not invent a local constant                                                                                                                                                                         |
 | Hygiene          | CRLF = 0 on every new file; det=1 for every test referenced by a spec                                                                                                                                                                                                                                    |
-| Authority order  | plan-set R9 > this spec-set > `LSQv2_Block_Spec.md §2/§3/§5` > individual sub-block spec. A spec may **not** silently contradict the plan-set; deviations go to the plan-set §7 first.                                                                                                                   |
+| Authority order  | **ADR 0043 (`docs/superpowers/o3_execute/adr/0043-lsqv2-gather-scatter-cflow-psq-orb-nsq.md` §1–§20) >** plan-set R9 > this spec-set > `LSQv2_Block_Spec.md §2/§3/§5` > individual sub-block spec. **SUPERSEDED (ADR 0043 §1–§20): these plan-sets are historical and are superseded by ADR 0043 wherever they conflict with it.** A spec may **not** silently contradict ADR 0043; deviations go to ADR 0043 first, then the plan-set §7.                                                                                                                   |
 
 ---
 
