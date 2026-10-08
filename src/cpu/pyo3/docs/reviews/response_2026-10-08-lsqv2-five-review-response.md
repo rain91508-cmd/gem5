@@ -415,7 +415,7 @@ file that reads or emits its inputs, listed or not, with an explicit verdict per
 |---|---|---|
 | 1 | **V1 B-9 — `DTLBPorts = 7` overcharges** (7 vs a legal 8) | **INVALID.** `Block:212`'s own note says the load side's contribution is `LoadPorts` — *"the scalar load instances, one of which also serves the vector cflow path"* — and a stale re-issue re-enters an instance at s0, so it is not an 8th requester. **V2 independently refuted the same sub-claim** and added that `VStoreAddrPorts` = 1/cycle covers a `MaxFlowNum`-cflow uop. Two reviews disagree; both the text and V2 side against V1 |
 | 2 | **V2 B-4 sub-claim 4 — `ORBSize = 4 < MaxFlowNum = 16` ⇒ no PSQ residency** | **INVALID.** `Block:233`'s `PSQCredits = PSQSize + ORBSize ≥ MaxFlowNum` gives **20 ≥ 16**, and the arithmetic bears it out: with the uop's own reservation still outstanding at its first `write_addr`, free slots ≥ 16 and PSQ free ≥ 12. Only the *already-struck* "ORB absorbs one uop" performance claim fails |
-| 3 | **V3 M-11 — `RAW:118` says the guard and age keys use `rob_idx`** | **INVALID — wrong anchor.** `RAW:118` is about `nuke_out`'s payload and the parent's class-pending arbiter. The age-key rule is at `RAW:197` and is **correctly** stated (*"the age operand — `vsq_id`, not `rob_idx`"*). **This is the second review to attribute content to `RAW:118` that the line does not carry** — V2 caught the first as a fabricated quote. Cross-reviewer convergence is not evidence |
+| 3 | **V3 `M-11` + V2 `RAW-1` — "it remains in `store_addr_writeback`, where the guard and age keys use it"** | **VALID — and my earlier verdict here was WRONG (corrected 2026-10-08).** The sentence **is live** at `RAW:120` (both reviews cited `:118` — line drift, not fabrication), and it is **false against `RAW:22`/`:110`**, which state *"the age operand is `vsq_id`, NOT `rob_idx`"*. I checked `:118`, found `nuke_out`, and concluded the claim was invalid — **the anchor was wrong, the claim was right.** I also endorsed V2's "fabricated quote" framing, which V2 §9.1 then used to argue *"convergence between reviewers is not evidence"* — that argument rests on an artifact of the same line drift. **Both reviews found one real defect; neither had the right line.** |
 | 4 | **V3 B-1's drain half — `PSQ:29` is a blocker** | **REFUTED as stated.** ADR §20 M5 says *"drain path unaffected"* and `PSQ:29/:184` are drain-scoped with an explicit `paddr`. The real residue is the unruled question in §4.1 → **GRILL-9** |
 | 5 | **V2's two store-cluster majors** — CBO `allValid` never drains; SEGMENT encoding | **Accepted as refuted by V2's own verifiers.** `SU:145` is the marker-write producer; and a cflow is bounded by one byte per bank = `VLENB` positions, which holds *including* SEGMENT (RVV has no sub-byte EEW) |
 | 6 | V1 §5.1 *"three of four not registered as debt"* | **PARTIAL** — E1 and E3 are registered; **E4 (`create_vec_load`) is the one that is genuinely nowhere** |
@@ -442,10 +442,12 @@ the plan-set record layer · `g-8`'s missing tombstone · **and all seven blocke
 
 Nine decisions were taken as **architect rulings, not text edits**; `G-10` (BLK-7) closed the first
 grill, and three more surfaced **during delivery** — `G-11`/`G-11a` (how a returning `translate_result`
-finds its cflow) and `G-12` (a zero-participation *store* uop has no rule at all). **All nineteen are
-recorded in ADR 0043 §20** as `G-1`…`G-19` (`G-7`/`G-8` share one bullet, so 18 bullets), each with a
-**grep-able `Homes:` clause** — applying §4.5's fix to this round as it lands (the ADR's `Homes:` count
-goes **9 → 28**). Two were **amended after the first pass**: `G-15a` narrowed `squashed` to one case once
+finds its cflow) and `G-12` (a zero-participation *store* uop has no rule at all). **All twenty-one are
+recorded in ADR 0043 §20** as `G-1`…`G-21` (`G-7`/`G-8` share one bullet; `G-11a`/`G-15a`/`G-18a` amend
+earlier ones), each with a **grep-able `Homes:` clause** — applying §4.5's fix to this round as it lands
+(the ADR's `Homes:` count goes **9 → 100**, and `§12`–`§19` went from **0 of 53 bullets to 53**). Three
+rulings — `G-11`, `G-10`, `G-12` — were **ruled and never applied** and were found only by adversarial
+checking; a fourth (`G-19`) existed only as an unspecified edge. Two were **amended after the first pass**: `G-15a` narrowed `squashed` to one case once
 evidence showed `WriteBack` already had the other carrier, and `G-18a` re-based the ring-distance assert
 once it was clear the old form survived the ruling that rejected it.
 
@@ -462,11 +464,15 @@ once it was clear the old form survived the ruling that rejected it.
 | **G-10** | **BLK-7** — the stale re-arm | **Re-arm on the mark**, matching the store side. `state_tlb_walk_epoch[tid]` is retained **only as a generation tag** carried on the re-issue — its G-7 carrier role — and the epoch compare leaves the wake condition entirely. |
 | **G-11** (+**G-11a**) | attribution of a returning `translate_result` | **`tlb_hint` becomes a real field** on both `translate_req` and `translate_result`. Load: `:= lrq_idx` (stable — LRQ entries never move; no table). Store: a **store TLB transaction table**, `txn id → the entry's CURRENT PSQ/ORB location`, **updated on swap**, size **2^n** (`n` a parameter, typical 3 or 4), **full ⇒ schedule a retry**, and (G-16) **held until its response lands** — *not* freed on kill. **Both paths allocate at issue** (G-11a); the PA lives in the s1 latch and reaches the entry inside the `write_addr` payload. |
 | **G-12** | zero-participation **store** uop | **Mirror §15 R2**: StoreUnit's coalesce stage fires `set_executed` with no cflows and no `write_addr`, and **that edge releases the full `nsLsElem` reservation**; the three frontiers read *"with store bytes"* as `psLsElem > 0`. |
+| **G-13** | `vl`/`vstart` granularity | **instruction-level on both** the record and the execute port; the uop's slice comes from `uop_idx`. Obligation: **every** restatement of the participation formula gains `[uop_idx·(VLEN/EEW), (uop_idx+1)·(VLEN/EEW))`. The citation *"ADR §20: never a per-uop value"* **does not exist** and was deleted. |
+| **G-14** | the LRQ `free` burst bound | `free_width` is a **drain rate over a pending-free mask**, not an accept cap (XS `FreeList`: frees land in `state_free_mask` at full width, drain at `free_width`/cycle). Carries `LRQSize % free_width = 0` as a new constraint on Block §2. |
 | **G-15** (+**G-15a**) | who carries the write-skip | `create_vec_load.squashed` = *complete, but the value must not reach the RF* — **narrowed to the below-`vstart` case**: the redirect-squash case already has `WriteBack.isSquashed` (set by `ic_squash`), so covering both would give one condition two carriers. |
 | **G-16** | identity vs kill | the store transaction slot and the load's `lrq_idx` are **held until their response lands** — never recycled on kill. Out-of-order was never the hazard; **reuse-after-kill** was, and `epoch` does not bump on reuse. |
 | **G-17** | `ls_insts[]` depth | its own parameter, `LsInstEntries`, default **`ceil((VectorLsIqSize + NSQSize)/2)`** — which **creates `VectorLsIqSize`**, a constant the set did not have and which the LSQ must require of the IQ. |
 | **G-18** (+**G-18a**) | the ring-distance bound | age key = **`(n+2)`-bit serial number**, compare by sign of subtraction (safe distance `2^(m−1)`), **plus the liveness gate**: a stale target *resolves* the dependency instead of being compared. Assert re-based **`< VSQSize/2` → `< VSQSize`** from the live window. |
 | **G-19** | the transaction table's edge | the table **stays in the PSQ** (it already owns `orb[j]` and the swap) and StoreUnit reaches it by **a new PSQ callee on the `write_addr` pattern** — `G-11` had homed both ends and named no transport. |
+| **G-20** | who stamps `epoch` | stamped on `translate_req` by the requester, **echoed unchanged** by the DTLB; the TB responder converted from *assign* to *echo*, with `stamp_epoch` kept as a per-request override. |
+| **G-21** | may FREE lead RETIRE? | **No.** Drain is gated on `canWB` (its only setter is the retire walk), M3's placeholder is *coincident* with retire, a cancel advances neither pointer — so FREE follows RETIRE for every class, and `G-12`'s zero-participation store **retires vacuously** rather than becoming the withdrawn example's replacement. |
 
 ### G-9's clarification — *"can the line index share a field with `paddr`?"*
 
@@ -519,4 +525,4 @@ Order:
 6. **Register** the seven blockers and the four unregistered external items in `status.md`.
 7. **Fix the instrument** — §4.5's third gate — before any further round.
 
-*Response + the nineteen §20 rulings it produced (two amended) and the fix waves that applied them.*
+*Response + the twenty-one §20 rulings it produced (three amended) and the fix waves that applied them.*
