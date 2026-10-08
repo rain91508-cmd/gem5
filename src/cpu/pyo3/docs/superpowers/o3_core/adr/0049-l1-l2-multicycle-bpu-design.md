@@ -274,6 +274,18 @@ never causes a mispredict either.
 for structural reasons (capacity, ways, eviction). The divergence is realigned by
 the **retry/fill loop**, not by a second write path — which is why an L1 write
 that loses a port cycle is a latency problem, never a correctness one.
+**AMENDED 2026-10-08 (2A.7e): the loop realigns a divergence only when L2 has an
+answer to realign FROM.** An L2 window that is *empty* carries nothing the refill
+can install, so treating "no answer" as a negative answer made every such window an
+unrepairable shape veto — measured at `L1 8 / L2 4` ways: 6,551 retries, **zero**
+fills performed, no halt. The authority law is therefore conditional in exactly one
+place, and it is a condition on L2 having answered, not on which array is bigger:
+**where L2 carries no record for the window it ABSTAINS, and finalize adopts the
+record's own triple.** Where L2 answers, it wins, as before, and the refill repairs
+L1. `L1 ⊆ L2` is not relaxed by this: a window L1 holds and L2 lacks is still the
+violation ADR-0050 R11's write and capacity laws forbid, and
+`l1_subset_violation` still samples it and still must read 0. What changes is that
+the violation now costs a prediction instead of the run.
 
 **Collision shape is structural, never same-PC:** a fill means L1 *lacks* the
 record; an update means L1 *holds* it with wrong contents.

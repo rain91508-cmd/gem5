@@ -101,6 +101,7 @@ _BPU_FIELDS = (
     # `retry_total == retry_shape + retry_target <= triple_compared <=
     # finalize_count`, checked below rather than eyeballed.
     "triple_compared",
+    "l2_abstain_fallback",
     "retry_shape",
     "retry_target",
     "retry_total",
@@ -850,12 +851,17 @@ def main():
         shape = val(bpu, "_state_retry_shape") or 0
         tgt = val(bpu, "_state_retry_target") or 0
         tot = val(bpu, "_state_retry_total") or 0
-        # T7a's own law, amended by B2b: a finalize compares one triple and either
-        # emits or retries, so `triple_compared == finalize_count + retry_total`.
-        # Reading the old form (`== finalize_count`) after the retry went live would
-        # have called every retry a lost finalize.
+        # T7a's own law, amended by B2b, amended again by 2A.7e: a finalize that
+        # COMPARIES either emits or retries, and a finalize that does not compare
+        # (L2 abstained) emits. So
+        #   `triple_compared + l2_abstain_fallback == finalize_count + retry_total`.
+        # Reading B2b's form after the abstention arm went live would call every
+        # abstained window a lost finalize; reading the pre-B2b form would have called
+        # every retry one. None-safe: a control tree without the abstain census simply
+        # abstains zero.
+        ab_n = val(bpu, "_state_l2_abstain_fallback") or 0
         compared_ok = (
-            cmp_n == fin_n + tot and tot == shape + tgt and tot <= cmp_n
+            cmp_n + ab_n == fin_n + tot and tot == shape + tgt and tot <= cmp_n
         )
         # 2A.6 T7b B2b: the retry's consequences. None-safe for the same reason
         # the compare above is — an older tree has no such census and the
@@ -888,7 +894,8 @@ def main():
             f"provisional_alloc==0={prov == 0} peak({peak})<=bound("
             f"{bpu._cfg_inflight_bound})="
             f"{peak <= bpu._cfg_inflight_bound} alloc_total={alloc} "
-            f"triple_compared({cmp_n})==finalize({fin_n})+retry({tot})"
+            f"triple_compared({cmp_n})+abstain({ab_n})"
+            f"==finalize({fin_n})+retry({tot})"
             f"={cmp_n == fin_n + tot} "
             f"retry({tot})==shape({shape})+target({tgt})="
             f"{tot == shape + tgt} "

@@ -1369,13 +1369,16 @@ guard is the boundary it must not cross. Note what this does to the falsificatio
 produced the evidence is now refused at construction, and the pin
 `test_l2_with_fewer_ways_than_l1_is_rejected` is what re-measures it as a named failure.
 
-**The alternative that stays rejected, and what it is the answer to.** Making the §3.9 fill a window
-*replacement* (write L2's window over L1's and clear the cells L2 does not carry) would repair any
-disagreement in one retry, including ones no law here prevents. It was considered and rejected twice:
-it converts the invariant into a rate, and it lets the arrays keep diverging and re-converging on
-every pressure event, whereas the write law and the ratio condition remove the mechanisms instead of
-mopping them up. If `l1_subset_violation` ever fires from a cause other than these two, replacement is
-the answer to reach for, and it is recorded here so the next reader does not have to re-derive it.
+**The two alternatives, and what each became.** (a) *Make the fill a window REPLACEMENT* (write L2's
+window over L1's and clear the cells L2 does not carry) was considered and rejected: it converts the
+invariant into a rate and lets the arrays diverge and re-converge on every pressure event, whereas the
+write law and the ratio condition remove the mechanisms instead of mopping them up. (b) *Let an L2 with
+no answer abstain* — adopted later the same day as **2A.7e**, and it is NOT the same thing: it does not
+repair the divergence, it declines to treat an absence as an answer, so the compare (and therefore the
+veto) never starts. Between them the unrepaired shape is now survivable in the decision while still
+being *forbidden* by the laws: `l1_subset_violation` stays 0 and keeps its should-never-fire meaning,
+and `l2_abstain_fallback` counts how often the model would have needed (b). If the tripwire ever fires
+from a cause outside R11's two, (a) is still the answer to reach for.
 
 
 ## 6. D3 + R1 landed as ruled (2026-10-05), and the four decisions it needed

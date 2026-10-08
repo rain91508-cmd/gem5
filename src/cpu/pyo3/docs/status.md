@@ -6,6 +6,57 @@
 
 ***
 
+Last updated: 2026-10-08 (**2A.7e: an L2 that carries nothing now ABSTAINS instead of answering
+"fall-through" — and counting that honestly revealed that 79% of the finalize compares were two nothings
+agreeing.**). Ruled by the user in answer to "can the L1-hit / L2-miss case be made to halt?": L2 hit
+keeps today's law (L2 decides, refill repairs L1); L2 miss no longer enters the compare. Finalize adopts
+the triple the record already carries, emits it, raises no retry, and counts the arm in the new census
+`l2_abstain_fallback`. The reason the old arm was not merely slow is that §3.9's refill is gated on a
+NON-EMPTY L2 answer, so a veto raised against an empty one can never be cleared by anything in the model
+— measured at `L1 8 / L2 4` ways: 6,551 shape retries, `retry_fill_btb = 0`, `retry_fill_cpred = 0`, no
+halt. Progress is now structural rather than a property of the arrays: the emit is a decision, the branch
+it skips resolves, and a resolve installs atomically into BOTH arrays, so L2 regains the window.
+
+**The ruling does not relax `L1 ⊆ L2`, and the record says so in both places it could have been
+softened.** A window L1 holds and L2 lacks is still the violation R11's write and capacity laws forbid;
+`l1_subset_violation` still samples at both finalize exits and still must read 0. What changed is the
+cost of that state: a prediction, not the run. ADR-0050 R11's alternatives paragraph distinguishes the
+two moves now — *replacement* of L1's window by the fill would REPAIR the divergence (rejected, still the
+answer to a new cause); *abstention* declines to treat an absence as an answer (adopted).
+
+**Two documents were quietly load-bearing on the old wording, and both had to be re-derived rather than
+edited.** §3.9 justified `lookahead ← front` as exact because "every elder finalized ONLY because its
+provisional triple matched L2's" — with an abstention arm the premise widens, and the argument survives
+only because both arms emit the triple the record carries (finalize re-derives nothing of the shape); had
+the abstention arm substituted L2's no-terminal triple, the restore would erase too much. ADR-0049 §9's
+"the divergence is realigned by the retry/fill loop" is conditional on L2 having an answer to realign
+FROM. Both amended to say what they now mean.
+
+**What the new column showed, which nobody set out to measure:** on `rv64uziccid-p-ziccid --l2 2` the
+abstention covers **3,792 of 4,786 finalizes (79%)**, because most windows miss BOTH arrays — so the
+compare's denominator was largely a record of trivially-agreeing nothings, and every armed row in the
+regression has a non-zero abstention count (204/204). The identity is restated accordingly:
+`triple_compared + l2_abstain_fallback == finalize_count + retry_total` (was `triple_compared ==
+finalize_count + retry_total`). Second time in this package that naming an arm honestly exposed a census
+measuring its own convention — the first was #76's count that could not name a record.
+
+**Gate, one command each (`PATH=<venv> PYO3_BASE_SEED=20261008 run_regression_status.sh`, jobs=16, cap
+20000; `/tmp/pminus_dark_R11c.log`, `/tmp/pminus_armed_R11c.log`): dark 204 PASS / 0 / 0 / 0 and armed
+204 PASS / 0 / 0 / 0 — and the armed set is ROW-FOR-ROW IDENTICAL to the tree before this change** (all
+204 rows match by name and cycle), which is the expected result for a law governing a state the shipped
+geometry cannot reach: `l1_subset_violation = 0` and `retry_total = 0` on every armed row, before and
+after. Behavior-neutral, instrument-richer. Suites: **BPredUnitV2 541 passed + 1 xfailed (63.5s), BACV2
+109, FTQ 168, Commit 70, FrontEnd 19, Testbench 115 + 1 xfailed (8:13)**; `cl_checker --fv-strict` on the
+BTB/BPU trio **39 errors / 3 warnings / 28 waivers — unchanged**.
+
+**One pin was RESTATED, not relaxed.** `test_mutation_blinding_the_l2_probe_blinds_the_compare` asserted
+the old law (an empty L2 answer is a shape veto). The same mutation is now split into two pins that keep
+its teeth: empty-window must EMIT (`finalize_count == 1`, `retry_total == 0`, `l2_abstain_fallback == 1`,
+identity checked inline), and a short-but-non-empty L2 answer must still VETO (`retry_shape == 1`,
+`finalize_count == 0`) — the second is what stops the first from being a softening.
+
+***
+
 Last updated: 2026-10-08 (**R11's residual case was an argument, so it was falsified — and it held
 only because of a capacity condition nobody had written down.** After R11 landed, one unrepaired
 shape remained nominally possible: L2 replacing a whole window L1 still holds. ADR-0049 §2 had said

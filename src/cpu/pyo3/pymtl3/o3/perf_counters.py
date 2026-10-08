@@ -137,6 +137,11 @@ REGISTRY = {
         "owner": "bpred_unit_v2_cl",
         "desc": "ADR-0049 §9/S19: sampled on BOTH finalize exits since T7b, which is the exit where an unrepairable disagreement has to name itself",
     },
+    "l2_abstain_fallback": {
+        "label": "L2 abstain fallbacks",
+        "owner": "bpred_unit_v2_cl",
+        "desc": "2A.7e: finalizes where L2 carried NO answer for the window, so §3.9's authority abstained and stage 1's own triple was adopted. Zero at any legal geometry; non-zero says a window L1 holds is missing from L2 — the state ADR-0050 R11's laws forbid, now survivable instead of a hang",
+    },
     "member_disagreements": {
         "label": "member direction mismatches",
         "owner": "bpred_unit_v2_cl",

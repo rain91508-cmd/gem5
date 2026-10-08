@@ -661,19 +661,27 @@ class TestCompareConsumesNothing:
 
 
 class TestCompareHasTeeth:
-    def test_mutation_blinding_the_l2_probe_blinds_the_compare(self):
-        """Delete the probe's ANSWER and the L2 triple collapses to the
-        member-less one — a shape difference against any provisional terminal,
-        while `cpred_l2_reads` goes to zero besides.  Stated as a mutation so
-        `retry_shape` is known to depend on the L2 stage rather than on the
-        geometry of the seeded window."""
+    def test_blinding_the_l2_probe_to_an_empty_window_abstains_and_emits(self):
+        """2A.7e RESTATES this file's mutation pin. The mutation is the same — the
+        L2 probe comes back with no records — the LAW is not.
+
+        Before 2A.7e an empty L2 window was the no-terminal triple, so any
+        provisional terminal was a shape disagreement and the window vetoed forever:
+        measured at L1 8 / L2 4 ways, 6,551 shape retries that performed ZERO fills
+        of either array, no halt. An L2 that carries nothing for a window now
+        ABSTAINS: stage 1's own triple is adopted, no compare runs, and the window
+        FINALIZES. That is the halting property, and it is pinned here by asserting
+        the emit rather than the veto.
+
+        The mutation still has teeth: `cpred_l2_reads` is 0 and the compare count is
+        0, so a model that quietly consulted L1's counters for the L2 triple would
+        report a comparison it never made.
+        """
         b = build()
         arm_window(b)
-        # #52: the probe leg is one port PER L2 bank, so the mutation blinds
-        # every leg — whichever one the window routes through must read empty.
         real = list(b.l2_window_req_caller)
 
-        def make_neutered(fn):
+        def make_empty(fn):
             def neutered(req):
                 resp = fn(req)
                 resp.count = 0
@@ -681,16 +689,68 @@ class TestCompareHasTeeth:
 
             return neutered
 
-        b.l2_window_req_caller = [make_neutered(fn) for fn in real]
+        b.l2_window_req_caller = [make_empty(fn) for fn in real]
         drive(b)
         settle(b)
         perf = perf_of(b)
         assert perf["cpred_l2_reads"] == 0, perf
-        assert perf["retry_shape"] == 1, (
-            "the probe was blinded and the compare still found no difference — "
-            "it is not reading the L2 window answer"
+        assert perf["triple_compared"] == 0, (
+            "an abstaining L2 still reached the compare — the arm that decides "
+            "abstention is not the arm that compares"
         )
-        assert perf["retry_target"] == 0, perf
+        assert (
+            perf["l2_abstain_fallback"] == 1
+        ), "the L2 miss was not counted as an abstention"
+        assert perf["retry_total"] == 0, (
+            "an empty L2 answer vetoed again: the pre-2A.7e law is back, and with "
+            "it the unreparable-shape livelock"
+        )
+        assert (
+            perf["finalize_count"] == 1
+        ), "the window neither emitted nor retried — it vanished"
+        assert (
+            perf["triple_compared"] + perf["l2_abstain_fallback"]
+            == perf["finalize_count"] + perf["retry_total"]
+        ), perf
+
+    def test_blinding_the_l2_probe_to_a_shorter_answer_still_vetoes(self):
+        """Non-vacuity for the pin above, and the reason it is not a softening: the
+        compare still consumes L2's window answer whenever L2 ANSWERS.
+
+        Same mutation site, one notch different: L2 keeps its first member (the
+        interior one, seeded not-taken) and drops the terminal. That is a member-set
+        difference, not an abstention, so the shape veto must still fire and the
+        window must still NOT finalize.
+        """
+        b = build()
+        arm_window(b)
+        real = list(b.l2_window_req_caller)
+
+        def make_short(fn):
+            def neutered(req):
+                resp = fn(req)
+                if resp.count > 1:
+                    resp.count = 1
+                return resp
+
+            return neutered
+
+        b.l2_window_req_caller = [make_short(fn) for fn in real]
+        drive(b)
+        settle(b)
+        perf = perf_of(b)
+        assert (
+            perf["l2_abstain_fallback"] == 0
+        ), "a one-member L2 answer is an answer, not an abstention"
+        assert perf["triple_compared"] == 1, perf
+        assert perf["retry_shape"] == 1, (
+            "L2 answered with a different member set and the compare found no "
+            "difference — it is not reading the L2 window answer"
+        )
+        assert perf["finalize_count"] == 0, (
+            "a veto must spend nothing (2A.6 T7b B2b's order: the compare sits "
+            "above the entry verdict)"
+        )
 
     def test_every_conditional_member_is_read_and_nothing_else_is(self):
         """The other direction of the tautology trap: with BOTH tables seeded

@@ -1459,6 +1459,10 @@ class O3CoreBareMetalTbCL(Component):
             "core.frontend.bac.bpu",
             "get_perf[l1_subset_violation]",
         ),
+        "l2_abstain_fallback": (
+            "core.frontend.bac.bpu",
+            "get_perf[l2_abstain_fallback]",
+        ),
         "member_disagreements": (
             "core.frontend.bac.bpu",
             "get_perf[member_disagreements]",

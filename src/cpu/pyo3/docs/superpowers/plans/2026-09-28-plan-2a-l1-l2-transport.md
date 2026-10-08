@@ -2379,3 +2379,44 @@ FrontEnd 19, Testbench 115+1xf; `cl_checker --fv-strict` unchanged at 39/3 with 
 census gained `--l2-ways` (the ratio question was unaskable before it) and its
 `l1_subset_violation` assert moved below the report, because a gate that aborts before printing
 `retry_total` hides the evidence its own failure needs.
+
+### 2A.7e — an empty L2 window ABSTAINS; it no longer answers "fall-through"
+
+Ruled by the user 2026-10-08, in answer to "is there a way to make the L1-hit / L2-miss case halt?":
+L2 hit keeps today's law (L2 decides, and the refill repairs L1); **L2 miss becomes an abstention** —
+finalize adopts the record's own (stage-1) triple, runs no compare, raises no retry, and counts the arm
+in a new census, `l2_abstain_fallback`.
+
+Why the old arm was not merely slow but unrepairable: §3.9's refill is gated on a non-empty L2 answer, so
+a veto raised against an empty L2 could never be cleared by anything in the model. Measured at
+`L1 8 / L2 4` ways: 6,551 shape retries, `retry_fill_btb = 0`, `retry_fill_cpred = 0`, no halt. Under
+2A.7e progress is structural: the emit IS a decision, the skipped branch resolves, and a resolve
+installs atomically into BOTH arrays, so L2 regains the window.
+
+**What it does NOT do: relax `L1 ⊆ L2`.** A window L1 holds and L2 lacks is still the violation
+ADR-0050 R11's write and capacity laws forbid; `l1_subset_violation` still samples at both finalize
+exits and still must read 0. The abstention makes the state survivable, which is a robustness property,
+and keeps the tripwire's meaning intact. The rejected alternative recorded in R11 — making the fill a
+window *replacement* — is a different move (it repairs the divergence rather than declining to treat an
+absence as an answer) and remains the answer if the tripwire fires from a new cause.
+
+**Two documents had a hidden dependency on the old wording.** §3.9 justified `lookahead ← front` as
+exact because "every elder finalized only because its provisional triple matched L2's" — with an
+abstention arm the premise widens, and the argument survives only because BOTH arms emit the triple the
+record carries (finalize re-derives nothing of the shape). ADR-0049 §9's "the divergence is realigned by
+the retry/fill loop" is likewise conditional on L2 having an answer to realign FROM. Both amended.
+
+**The measurement this arm produced, which no one asked for:** on `rv64uziccid-p-ziccid --l2 2` the
+abstention covers **3,792 of 4,786 finalizes** — 79% — because most windows miss BOTH arrays, so their
+old "match" was two nothings agreeing. Behavior is unchanged (`accept 5524`, `finalize 4786`, `cyc=7935`,
+`retry_total 0` before and after), but the compare's denominator was mostly noise, and the law is now
+`triple_compared + l2_abstain_fallback == finalize_count + retry_total` (was
+`triple_compared == finalize_count + retry_total`). This is the second time in this package that
+counting an arm honestly revealed a census that had been measuring its own convention rather than a
+disagreement (the first being #76's inability to name a record).
+
+Restated pin: `test_mutation_blinding_the_l2_probe_blinds_the_compare` asserted the OLD law (an empty L2
+answer is a shape veto). It is split into two, both keeping the mutation's teeth: the empty-window
+mutation now must **emit** (`finalize_count == 1`, `retry_total == 0`, `l2_abstain_fallback == 1`,
+identity asserted inline), and a short-but-non-empty L2 answer must still **veto**
+(`retry_shape == 1`, `finalize_count == 0`). 17 passed in that file.

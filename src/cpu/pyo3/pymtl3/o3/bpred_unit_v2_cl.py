@@ -1235,10 +1235,13 @@ class BPredUnitV2CL(Component):
         #                  The denominator: `retry_total <= triple_compared <=
         #                  finalize_count`, pinned because a compare that silently
         #                  stopped running would otherwise look like accuracy.
-        #   `retry_shape`  — the terminal SLOT or `end_pc` differs.  A new L2
-        #                  member below the provisional terminal, an L1 member L2
-        #                  does not carry, and a terminal whose target L2 does not
-        #                  own (return/indirect) all land here.
+        #   `retry_shape`  — the terminal SLOT or `end_pc` differs, and BOTH stages
+        #                  answered.  A new L2 member below the provisional
+        #                  terminal and a terminal whose target L2 does not own
+        #                  (return/indirect) land here.  It no longer includes "an
+        #                  L1 member L2 does not carry": an EMPTY L2 window is an
+        #                  ABSTENTION (2A.7e), counted in `l2_abstain_fallback`,
+        #                  and it never reaches the compare.
         #   `retry_target` — SAME terminal slot, L2-owned target differs: the one
         #                  non-shape difference §3.9 admits.
         #   `retry_total`  — `retry_shape + retry_target`, exactly (the two reasons
@@ -1254,6 +1257,13 @@ class BPredUnitV2CL(Component):
         s._next_retry_shape = 0
         s._next_retry_target = 0
         s._next_retry_total = 0
+        # 2A.7e (2026-10-08): finalize decisions taken WITHOUT a compare, because L2
+        # carried no answer for the window. §3.9's authority is an ANSWER, and an
+        # empty L2 window is an abstention, so the record's own (stage-1) triple is
+        # adopted. The compare identity reads this arm as
+        # `triple_compared + l2_abstain_fallback == finalize_count + retry_total`.
+        s._state_l2_abstain_fallback = 0
+        s._next_l2_abstain_fallback = 0
         # --- 2A.6 T7c: §6.1's named states, and the finalize stall ----------
         #     (`ready` is not a port: it is `predict_ft.rdy()`.  R20 waived by the
         #     user 2026-10-01 so the bound has one surface instead of two.)
@@ -3051,10 +3061,14 @@ class BPredUnitV2CL(Component):
             inst_vals = [0] * s._cfg_ft_max_branches
             inst_n = 0
             if l2w is None or l2w.count == 0:
-                # L2 missed the window outright.  Its triple is then the
-                # no-terminal one — the same shape §3.1 gives a member-less FT —
-                # and any provisional terminal is a SHAPE disagreement.  No
-                # member was read, so no member is saturated.
+                # L2 missed the window outright, so it ABSTAINS (2A.7e): the triple
+                # returned here is the no-terminal one — the same shape §3.1 gives a
+                # member-less FT — but finalize does NOT compare it against stage 1
+                # and does not veto on it; it adopts the record's own terminal and
+                # counts the arm in `l2_abstain_fallback`.  No member was read, so no
+                # member is saturated, and the D6 AND contributes nothing — which is
+                # exactly what R5's "a window L2 does not hold can never be filtered"
+                # already said about this case.
                 return (
                     -1,
                     wbase + FT_SIZE,
@@ -3499,23 +3513,49 @@ class BPredUnitV2CL(Component):
             # reason this sits ABOVE the entry verdict: §3.9 puts the compare first in
             # `finalize(w)` precisely so a disagreement spends nothing — no row, no
             # checkpoint, no front advance, no emit, no register effect.
-            s._next_triple_compared = s._next_triple_compared + 1
-            retry_shape = (
-                l2_slot != w["terminal_slot"] or l2_end != w["end_pc"]
-            )
-            retry_target = (
-                (not retry_shape) and l2_owned and l2_tgt != w["pred_target"]
-            )
-            if retry_shape:
-                s._next_retry_shape = s._next_retry_shape + 1
-                s._next_retry_total = s._next_retry_total + 1
-            elif retry_target:
-                s._next_retry_target = s._next_retry_target + 1
-                s._next_retry_total = s._next_retry_total + 1
-            if retry_shape or retry_target:
-                return _do_retry(
-                    tid, w, occ, l2_inst_keys, l2_inst_vals, l2_inst_n
+            #
+            # 2A.7e RULING (2026-10-08): the compare needs TWO answers, so an L2 that
+            # carries nothing for this window ABSTAINS rather than answering
+            # "fall-through". Finalize then adopts the triple the record already
+            # carries — which is what it emits in every non-veto case anyway (§3.9's
+            # "finalize re-derives NOTHING of the window's shape") — and no retry is
+            # raised. The old arm made an abstention a permanent shape veto, and
+            # because §3.9's refill runs only on a non-empty L2 answer, nothing in the
+            # model could ever clear it: measured at L1 8 / L2 4 ways, 6,551 shape
+            # retries performed ZERO fills and the run did not halt. Progress is now
+            # structural, not a property of the arrays: the committed path is a
+            # decision, the branch it skips resolves, and the resolve's install is
+            # atomic into BOTH arrays, so L2 regains the window. `l1_subset_violation`
+            # stays a should-never-fire census — it detects the write/capacity laws
+            # being violated (ADR-0050 R11), which is now merely survivable instead of
+            # fatal.
+            if w["l2_resp"] is None or w["l2_resp"].count == 0:
+                s._next_l2_abstain_fallback = s._next_l2_abstain_fallback + 1
+            else:
+                s._next_triple_compared = s._next_triple_compared + 1
+                retry_shape = (
+                    l2_slot != w["terminal_slot"] or l2_end != w["end_pc"]
                 )
+                retry_target = (
+                    (not retry_shape)
+                    and l2_owned
+                    and l2_tgt != w["pred_target"]
+                )
+                if retry_shape:
+                    s._next_retry_shape = s._next_retry_shape + 1
+                    s._next_retry_total = s._next_retry_total + 1
+                elif retry_target:
+                    s._next_retry_target = s._next_retry_target + 1
+                    s._next_retry_total = s._next_retry_total + 1
+                if retry_shape or retry_target:
+                    return _do_retry(
+                        tid,
+                        w,
+                        occ,
+                        l2_inst_keys,
+                        l2_inst_vals,
+                        l2_inst_n,
+                    )
             # --- 2A.4' T3b RULING 1: §3.1's entry verdict lives HERE ----------
             # ANB and `cur_bb_idx` are read on the shadow this pass loaded from
             # `_state_*` at the top of `up_process` — the view the PREVIOUS
@@ -5027,6 +5067,7 @@ class BPredUnitV2CL(Component):
             s._next_retry_shape = s._state_retry_shape
             s._next_retry_target = s._state_retry_target
             s._next_retry_total = s._state_retry_total
+            s._next_l2_abstain_fallback = s._state_l2_abstain_fallback
             # 2A.6 T7c: §6.1's stall level, re-derived every pass from THIS
             # pass's `_do_finalize` (the load below only matters for a tid whose
             # finalize never runs, where it must not carry a stale 1 forward).
@@ -5587,6 +5628,8 @@ class BPredUnitV2CL(Component):
                 s._next_retry_shape = 0
                 s._next_retry_target = 0
                 s._next_retry_total = 0
+                s._state_l2_abstain_fallback = 0
+                s._next_l2_abstain_fallback = 0
                 # cl_check: allow=R_VAR
                 s._cpred_l1_train_claim = False
                 # cl_check: allow=R_VAR
@@ -5744,6 +5787,7 @@ class BPredUnitV2CL(Component):
                 s._state_retry_shape = s._next_retry_shape
                 s._state_retry_target = s._next_retry_target
                 s._state_retry_total = s._next_retry_total
+                s._state_l2_abstain_fallback = s._next_l2_abstain_fallback
                 # 2A.6 T7c: the stall census commits with the rest.
                 s._state_finalize_stall_cycles = s._next_finalize_stall_cycles
                 s._state_rel_commit = s._next_rel_commit
@@ -6290,14 +6334,18 @@ class BPredUnitV2CL(Component):
             # port — no second counter is needed for the same quantity.
             "resolve_train": s._state_resolve_train,
             # 2A.6 T7a: §3.9's triple compare, censused by reason.  The law is
-            # `retry_total == retry_shape + retry_target <= triple_compared <=
-            # finalize_count`; `retry_shape`'s own law (a terminal L2 cannot
+            # `retry_total == retry_shape + retry_target`, and since 2A.7e the
+            # compare identity is `triple_compared + l2_abstain_fallback ==
+            # finalize_count + retry_total` — a window L2 abstained on emits without
+            # being compared, and a veto compares without emitting. `retry_shape`'s
+            # own law (a terminal L2 cannot
             # answer the target of, and a member-set difference, both land there)
             # is in `_vet_l2_members`.  T7a counts them and NOTHING consumes them
             # — the RETRY is T7b.
             "triple_compared": s._state_triple_compared,
             "retry_shape": s._state_retry_shape,
             "retry_target": s._state_retry_target,
+            "l2_abstain_fallback": s._state_l2_abstain_fallback,
             "retry_total": s._state_retry_total,
             # 2A.6 T7c: §6.1's named states.  `finalize_stalled` is THIS cycle's
             # level (a run reads it as "the head window is due and cannot
