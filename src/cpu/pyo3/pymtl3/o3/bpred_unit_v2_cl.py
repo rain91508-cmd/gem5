@@ -2899,14 +2899,72 @@ class BPredUnitV2CL(Component):
             one direction that can never be repaired: this returns a count that
             `assert_should_never_fire` fails the run on, and
             `assert_l1_subset_of_l2()` re-checks over a whole PC span at settle.
+
+            #76: the COUNT cannot be the whole instrument, because three different
+            defects wear it.  `agrees_committed` answers False when L2 holds no way
+            for this window, when it holds the way but no record at this slot, and
+            when it holds a record that differs in target or class — and only the
+            last of the three is what a fill can repair.  `BTB_SUBSET_DEBUG` dumps
+            both arrays' committed window for the offending record so the run names
+            which one it hit; nothing here is a writer.
             """
             l1w = s.btb.committed_window(wbase)
+            dbg = bool(os.environ.get("BTB_SUBSET_DEBUG"))
+            l2w = None
             n = 0
             for k in range(s._cfg_ft_max_branches):
                 if k < l1w.count:
-                    inst = _make_fill_req(0, wbase, l1w.records[k])
+                    rec = l1w.records[k]
+                    inst = _make_fill_req(0, wbase, rec)
                     if not s.l2.agrees_committed(inst):
                         n = n + 1
+                        if dbg:
+                            if l2w is None:
+                                # A pure read of committed state, waived as §1.8's
+                                # rule for that case allows: `committed_window` is
+                                # read-only and perturbs no MRU/replacement state,
+                                # and the diagnostic needs L2's WHOLE window to tell
+                                # "L2 has no way" from "L2 has the way, not this
+                                # slot" from "L2 has the slot and it differs" —
+                                # which is the classification that found #76.
+                                l2w = s.l2.committed_window(
+                                    wbase
+                                )  # cl_check: allow=R26
+                            peer = None
+                            # R_FV02: a `range()` bound must be a compile-time
+                            # constant, so this walks the array's own maximum and
+                            # stops at the response's count — the same form the
+                            # loop above uses for L1.
+                            for j in range(s._cfg_ft_max_branches):
+                                if j >= l2w.count:
+                                    break
+                                if l2w.records[j].offset == rec.offset:
+                                    peer = l2w.records[j]
+                                    break
+                            print(
+                                f"[BTB_SUBSET] w=0x{wbase:x} slot={k} "
+                                f"L1 pc=0x{wbase + MIN_INST_SIZE * rec.offset:x} "
+                                f"off={rec.offset} tgt=0x{int(rec.target):x} "
+                                f"bt={rec.br_type} call={int(rec.is_call)} "
+                                f"ret={int(rec.is_return)} "
+                                f"ind={int(rec.is_indirect)} "
+                                f"unc={int(rec.is_uncond)} "
+                                f"sz={rec.inst_size} || L2 win_count={l2w.count} "
+                                + (
+                                    "no_way_at_L2_or_slot_absent"
+                                    if peer is None
+                                    else (
+                                        f"L2 slot tgt=0x{int(peer.target):x} "
+                                        f"bt={peer.br_type} "
+                                        f"call={int(peer.is_call)} "
+                                        f"ret={int(peer.is_return)} "
+                                        f"ind={int(peer.is_indirect)} "
+                                        f"unc={int(peer.is_uncond)} "
+                                        f"sz={peer.inst_size}"
+                                    )
+                                ),
+                                flush=True,
+                            )
             return n
 
         def _vet_l2_members(tid, w):

@@ -35,16 +35,18 @@ is reproducible through the new structure rather than beside it.
 
 from pymtl3 import *
 
-from .btb_bank_v2_cl import BTB_V2_MIN_INST_SIZE
-from .btb_bank_v2_cl import BTB_V2_TYPE_CALL
-from .btb_bank_v2_cl import BTB_V2_TYPE_COND
-from .btb_bank_v2_cl import BTB_V2_TYPE_DIRECT
-from .btb_bank_v2_cl import BTB_V2_TYPE_INDIRECT
-from .btb_bank_v2_cl import BTB_V2_TYPE_RETURN
-from .btb_bank_v2_cl import BTBBankV2CL
-from .btb_bank_v2_cl import BTBInstallV2
-from .btb_bank_v2_cl import BTBWayV2
-from .btb_bank_v2_cl import BTBWindowRecord
+from .btb_bank_v2_cl import (
+    BTB_V2_MIN_INST_SIZE,
+    BTB_V2_TYPE_CALL,
+    BTB_V2_TYPE_COND,
+    BTB_V2_TYPE_DIRECT,
+    BTB_V2_TYPE_INDIRECT,
+    BTB_V2_TYPE_RETURN,
+    BTBBankV2CL,
+    BTBInstallV2,
+    BTBWayV2,
+    BTBWindowRecord,
+)
 
 __all__ = [
     "BTB_V2_MIN_INST_SIZE",
@@ -93,15 +95,15 @@ class BTBv2CL(Component):
         # D1).  The geometry of a window (FT_SIZE, slots) is asserted by the bank
         # that holds it.
         # ------------------------------------------------------------------
-        assert cfg_num_banks > 0 and (
-            cfg_num_banks & (cfg_num_banks - 1)
-        ) == 0, (
+        assert (
+            cfg_num_banks > 0 and (cfg_num_banks & (cfg_num_banks - 1)) == 0
+        ), (
             f"BTBv2CL: cfg_num_banks={cfg_num_banks} must be a power of 2 "
             "(the bank field is the low bits of the set index)"
         )
-        assert cfg_num_sets > 0 and (
-            cfg_num_sets & (cfg_num_sets - 1)
-        ) == 0, f"BTBv2CL: cfg_num_sets={cfg_num_sets} is not a power of 2"
+        assert (
+            cfg_num_sets > 0 and (cfg_num_sets & (cfg_num_sets - 1)) == 0
+        ), f"BTBv2CL: cfg_num_sets={cfg_num_sets} is not a power of 2"
         assert cfg_num_banks <= cfg_num_sets, (
             f"BTBv2CL: cfg_num_banks={cfg_num_banks} exceeds cfg_num_sets="
             f"{cfg_num_sets}; every bank must own at least one whole set"
@@ -295,6 +297,18 @@ class BTBv2CL(Component):
                 n = n + s.banks[b]._state_fill_port_defer_cycles
             return n
 
+        def _total_way_hit_evictions():
+            """#76 ruling: way-hit writes that took pool slots from OTHER ways.
+
+            The cost side of the law — every event is a window destroyed to keep a
+            different window alive.  Zero means the branch never fired; it is not
+            evidence the branch is unreachable, which is why the bank asserts.
+            """
+            n = 0
+            for b in range(s._cfg_num_banks):
+                n = n + s.banks[b]._state_way_hit_evictions
+            return n
+
         # Bind the construct-local helpers on `s`: PyMTL3 resolves every
         # `s.<name>` written inside a block or method to a component attribute,
         # so a closure-local helper is invisible to the AST passes otherwise.
@@ -308,6 +322,7 @@ class BTBv2CL(Component):
         s.agrees_committed = _agrees_committed
         s.total_port_defer_cycles = _total_port_defer_cycles
         s.total_fill_port_defer_cycles = _total_fill_port_defer_cycles
+        s.total_way_hit_evictions = _total_way_hit_evictions
 
     def num_banks(s):
         """The bank count — the size of every per-bank port array a caller needs."""

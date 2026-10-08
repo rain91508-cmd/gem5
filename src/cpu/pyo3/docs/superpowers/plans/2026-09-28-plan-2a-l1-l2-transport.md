@@ -2322,3 +2322,35 @@ the worker's `EXC` line. Fixed. (b) The re-run then died with a syntax error at 
 cleanly: bash reads a script lazily, so editing a running `.sh` resumes it at a stale byte offset.
 Both are the same class as the T7d census-accumulator leak — an edit that replaces a line instead of
 adding one. **Standing rule for the next gate: no source edits while a regression is in flight.**
+
+### 2A.7b — the armed gate's one failure closed a §3.6 hole (#75 + #76 → ADR-0050 R11)
+
+The armed `-p-` row was not a slow program and not two defects. §3.6 rule 2 says a **way hit** writes
+its own cell and leaves its siblings untouched; the admission path carried an exception that destroyed
+the way being written when the set's pool was full, rebuilt the window from the pending group alone,
+and counted nothing. L2 (8 ways per set on a pool one window deep) hit that branch 59 times on
+`rv64uziccid-p-ziccid --l2 2`; L1 (4 ways) hit it zero times — so the two arrays, fed by ONE atomic
+install precisely so they could not diverge, diverged at admission instead. §3.9's refill merges, so it
+cannot remove the records L1 kept: `retry_total 16729`, every one `retry_shape`, forever.
+
+**Ruled (2026-10-08, after two clarifying rounds):** a way hit takes pool slots from OTHER ways,
+LRU→MRU, never from its own window; the write lands in the same way with its records intact. The
+refuse-if-that-fails branch was considered and dropped as unreachable by arithmetic (a window's own
+slot-holders plus `needed` are bounded by its `cfg_slots` cells, which IS the usable pool), so it is an
+assert. Whole-window eviction of OTHER ways is accepted as capacity behavior, and the fill leg follows
+the same law. A way MISS keeps `_choose_victim_next` unchanged.
+
+**Gate after the ruling:** dark 204 PASS and **armed 204 PASS** — the first green armed run, with
+`l1_subset_violation = 0` on every armed row and one row still retrying (ziccid, 18). Dark is inert at
+row level (all 204 rows match the pre-change run by name and cycle, and the seven-ELF streams are
+byte-identical at unchanged cycles against the `sa-r11-base-pymtl3` control); armed moves
+ziccid TIMEOUT → `cyc=7950` and costs cycles on lrsc (17267→18206), fcmp (2204→2234), uzfh-fcmp,
+fence_i and illegal. Suites: BPredUnitV2 538+1xf, BACV2 109, FTQ 168, Commit 70, FrontEnd 19,
+Testbench 115+1xf; `cl_checker --fv-strict` 39/3 with one added *stated* waiver (§1.8's pure read).
+Three new pins were watched RED against the pre-R11 bank.
+
+**Left open on purpose:** independent whole-window eviction means L2 can still destroy a window L1
+holds, which is the one shape §3.9 cannot refill. The capacity argument that it should not happen is an
+argument, not a measurement, so `l1_subset_violation` stays the tripwire; the rejected alternative —
+making the fill a window REPLACEMENT — is recorded in R11 as the answer if that tripwire ever fires
+from a different cause.

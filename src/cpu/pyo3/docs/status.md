@@ -6,8 +6,84 @@
 
 ***
 
+Last updated: 2026-10-08 (**#75 and #76 were one defect, and the count could not see it because the
+count was not allowed to name a record.** §3.6 rule 2 says a way hit writes one cell and leaves its
+siblings untouched. The admission path carried an exception the spec never granted: on a way hit
+whose SET was out of pool slots, it destroyed the way it was writing, re-derived `needed` against the
+empty way, and rebuilt the window from the pending group alone — so installing one branch deleted
+that window's other branches. The pool is one window deep per set (`cfg_slots + 1`) while a set hosts
+`ways` windows, so L2 (8 ways) reaches `free = 0` constantly and L1 (4 ways) did not once: **59 way
+-destroy events, every one in `sets=256 ways=8`, zero in `sets=16 ways=4`**
+(`BTB_REBUILD_DEBUG=1 tools/diag/transport_census.py rv64uziccid-p-ziccid --l2 2 --max-cycles 20000`).
+Installs are atomic at the PORT so the arrays cannot diverge — but admission is per array, and that
+was the only door left, and it was silent. **ADR-0050 R11.**
+
+**The instrument found the mechanism, not the assert.** #76 had been a number (`l1_subset_violation`)
+that fails a run and says nothing else, and the census's own message guessed at an L2 eviction. Only
+after making the counter name the offending record — which of the three shapes `agrees_committed` can
+refuse for — did it become obvious: 13,508 samples over 9 windows, 13,495 of them one window
+(`0x80008000` = `bgez@+4`, `j→loop2@+8`, `j→+0xc` in the dump), and **every violated window had an
+earlier destroy of that same window; no violated window lacked one.** The destroyed ways' records
+held real slots (`lost=off=2:slot=16,off=4:slot=10`), so the self-eviction was reclaiming slots the
+window was about to need anyway: one record gained, two lost.
+
+**Why #75 was the same bug.** §3.9 makes L2 the authority and refills L1 from it, and the refill is a
+MERGE (`_apply_fills` writes the fill's cells into the existing way) — it can add what L1 lacks and
+cannot remove what L2 discarded. A shape disagreement produced by this branch is therefore unreparable
+by construction, and every finalize of that window re-raised the veto: `retry_total 16729`, every one
+`retry_shape`, `retry_fill_btb 16729`, `member_disagreements 0`.
+
+**Ruled (the user, 2026-10-08, after two clarifying rounds):** a way hit takes its slots from OTHER
+ways, LRU→MRU, and never from the window it is writing; the write lands in the same way with its
+records intact. The "refuse if even that fails" branch is unreachable by arithmetic — a window's own
+slot-holders plus `needed` are bounded by its `cfg_slots` cells, which IS the usable pool — so it is
+an assert, not a counted drop. Evicting whole OTHER windows is accepted as ordinary capacity
+behavior, and the fill leg follows the same law (its copy of the branch destroyed the way and then
+wrote the whole window anyway, so its only effect was the loss). A way MISS keeps today's
+`_choose_victim_next` untouched.
+
+**Gate, both configurations, one command each (`PATH=<venv> PYO3_BASE_SEED=20261008
+run_regression_status.sh`, jobs=16 default = nproc, cap 20000; `/tmp/pminus_dark_R11.log`,
+`/tmp/pminus_armed_R11.log`):** dark **204 PASS / 0 / 0 / 0** and armed (`PYO3_L2=2`) **204 PASS / 0
+FAIL / 0 ERROR / 0 TIMEOUT** — the first green armed `-p-` run in the project's history. `l1_subset_
+violation` is **0 on every one of the 204 armed rows** and exactly one row still retries
+(ziccid, 18). Dark is not merely green but **inert**: all 204 dark rows match the pre-change run by
+name AND cycle, and the seven-ELF stream comparison (`run_o3_trace.py --seed 1`, control tree
+`sa-r11-base-pymtl3` vs this one) is byte-identical on all seven at unchanged cycles
+(add 2456, bge 2729, bne 2485, lw 1734, sw 2395, rvc 1669, lrsc 18205). **The armed config is where
+it moves:** ziccid TIMEOUT → PASS `cyc=7950`, and lrsc 17267→18206, fcmp 2204→2234 (ud/uf), uzfh-fcmp
+1556→1568, fence_i 1960→1964, illegal 4554→4556; the other 197 armed rows unchanged. So the rule is
+invisible when there is no L2 array to exhaust and costs cycles when there is — which is a capacity
+consequence of the ruling, not a mystery: the arrays now keep records they used to drop.
+
+Suites on this tree, one pytest session per directory: **BPredUnitV2 538 passed + 1 xfailed (90.7s),
+BACV2 109, FTQ 168, Commit 70, FrontEnd 19, Testbench 115 + 1 xfailed (9:05)**. Three new pins in
+`test_btb_v2_cl.py` §L1.14 — the way-hit law, the same law on the FILL leg, and the counter's
+reset — each **watched RED against the pre-R11 bank** in `sa-r11-oldlaw-pymtl3` (`B has 1 records,
+expected 8 siblings + 1 new`, `count 1` on the fill). `cl_checker --fv-strict` on
+`btb_bank_v2_cl.py + btb_v2_cl.py + bpred_unit_v2_cl.py`: **39 errors / 3 warnings, same as the HEAD
+control measured on the same day, with 28 waivers instead of 27** — the one added waiver is the
+diagnostic's pure read of L2's committed window, waived under §1.8's own rule for that case. It is
+also why the cost column stayed ARRAY-level: routing `way_hit_evictions` through `get_perf` bought
+two R26 cross-component calls and no observability, so it reads the way
+`install_port_defer_cycles`/`fill_port_defer_cycles` already do.
+
+**What the ruling leaves open, kept open rather than smoothed.** Whole-window eviction still runs
+independently per array, so one unrepaired shape survives: L2 destroying a window L1 holds (L2 empty +
+L1 not → nothing to install → the veto re-forms, as the retry comment has said since T7b). The capacity
+argument that it should not happen — L2's `win % 256` partitions strictly finer than L1's
+`win % 16`, so a window evicted from L2's 8 ways was almost certainly already evicted from L1's 4 — is
+an argument, not a measurement, and `l1_subset_violation` stays the should-never-fire tripwire whose
+job is to catch that. The rejected alternative (make the §3.9 fill a window REPLACEMENT, so any
+disagreement converges in one retry) is recorded in R11 as the answer if the tripwire ever fires from
+a different cause.
+
+***
+
 Last updated: 2026-10-08 (**2A.7's armed `-p-` gate ran for the first time and is NOT green — and the
-one program it fails on is the only one with real multi-member windows.** Standing rule: the `-v-`
+one program it fails on is the only one with real multi-member windows.** SUPERSEDED by the entry
+above: R11 closed that failure and the armed set now runs 204/204; this entry is kept for its two
+process lessons, which are not superseded. Standing rule: the `-v-`
 farm owns the wide regression; the `-p-` set is run locally. It had never been run with the L2
 transport on, because nothing could arm it: `_run_one_test_worker.py` hard-built the one-cycle
 configuration. Added `--l2 N` to the worker, `PYO3_L2` to `run_regression_status.sh`, and an `l2=`

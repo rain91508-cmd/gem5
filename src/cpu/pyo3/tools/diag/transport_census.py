@@ -733,6 +733,11 @@ def main():
             f"  {label}.cfg_num_banks = {arr._cfg_num_banks}  "
             f"install_port_defer_cycles = {arr.total_port_defer_cycles()}  "
             f"fill_port_defer_cycles = {arr.total_fill_port_defer_cycles()}  "
+            # #76 ruling: the cost of "a way hit never destroys its own window" is
+            # the window it destroyed INSTEAD.  This is the column that says the new
+            # branch is exercised, so the subset assert above is a measurement and
+            # not an empty set.
+            f"way_hit_evictions = {arr.total_way_hit_evictions()}  "
             f"per_bank_install_defers = "
             f"{[bank._state_port_defer_cycles for bank in arr.banks]}"
         )

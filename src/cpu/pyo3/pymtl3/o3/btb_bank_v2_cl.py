@@ -393,6 +393,14 @@ class BTBBankV2CL(Component):
         s._next_port_defer_cycles = 0
         s._state_fill_port_defer_cycles = 0
         s._next_fill_port_defer_cycles = 0
+        # #76 ruling: the way a write is going into is never the victim of that
+        # write.  Under pool pressure a WAY HIT now takes its slots from OTHER
+        # ways, and this counts how often it had to.  It is the successor to a
+        # branch that destroyed the window being written and rebuilt it from the
+        # pending group alone — a loss that had no name, which is why it surfaced
+        # as #76 (`L1 ⊄ L2`) instead of as a number.
+        s._state_way_hit_evictions = 0
+        s._next_way_hit_evictions = 0
 
         # ------------------------------------------------------------------
         # Layer 1 — the callee ports.
@@ -592,6 +600,7 @@ class BTBBankV2CL(Component):
             s._next_lru = s._state_lru
             s._next_port_defer_cycles = s._state_port_defer_cycles
             s._next_fill_port_defer_cycles = s._state_fill_port_defer_cycles
+            s._next_way_hit_evictions = s._state_way_hit_evictions
             # `flush` = clear all ways (§3.6).  The body is written out here
             # rather than factored into a helper: a helper call that assigns
             # whole state arrays proved not to take effect from inside a block
@@ -649,7 +658,9 @@ class BTBBankV2CL(Component):
         @update_ff
         def up_commit():
             if s.reset:
-                s._state_ways = [_make_way()] * (s._cfg_bank_sets * s._cfg_ways)
+                s._state_ways = [_make_way()] * (
+                    s._cfg_bank_sets * s._cfg_ways
+                )
                 s._state_records = [_make_rec()] * (
                     s._cfg_bank_sets * s._cfg_ways * s._cfg_slots
                 )
@@ -692,6 +703,8 @@ class BTBBankV2CL(Component):
                 s._next_port_defer_cycles = 0
                 s._state_fill_port_defer_cycles = 0
                 s._next_fill_port_defer_cycles = 0
+                s._state_way_hit_evictions = 0
+                s._next_way_hit_evictions = 0
                 return
 
             # One whole-array copy per state array: a single assignment per
@@ -701,9 +714,8 @@ class BTBBankV2CL(Component):
             s._state_targets = list(s._next_targets)
             s._state_lru = s._next_lru
             s._state_port_defer_cycles = s._next_port_defer_cycles
-            s._state_fill_port_defer_cycles = (
-                s._next_fill_port_defer_cycles
-            )
+            s._state_fill_port_defer_cycles = s._next_fill_port_defer_cycles
+            s._state_way_hit_evictions = s._next_way_hit_evictions
 
         s.up_commit = up_commit
 
@@ -1211,6 +1223,88 @@ class BTBBankV2CL(Component):
                         way = w
             return way
 
+        def _evict_other_ways_next(set_idx, keep_way, needed):
+            """#76 ruling: take pool slots from OTHER ways, never from `keep_way`.
+
+            A way hit — an install or a fill going into a way that already carries
+            this window's tag — must not destroy the window it is writing.  §3.6
+            rule 2 said "siblings untouched" and the admission path contradicted
+            it: under pool pressure the code evicted the way being written and
+            rebuilt it from the pending group alone, so installing one branch
+            deleted the window's other branches.  That is the mechanism behind
+            #76, and through §3.9's merge-only fill behind #75's retry livelock:
+            L2 (8 ways on a 16-slot pool) reached `free = 0` and lost records, L1
+            (4 ways) kept them, and the two arrays — fed by ONE atomic install for
+            exactly this reason — disagreed about a window's shape with no repair
+            that could remove it.
+
+            Unreachability of the assert is arithmetic, not hope: `needed` counts
+            the group's slot-requiring records that do NOT already hold a slot in
+            `keep_way`, so the way's own slot-holders plus `needed` are bounded by
+            the window's `cfg_slots` cells, which is exactly the usable pool.
+            Evicting every OTHER way therefore always suffices.
+
+            The eviction still destroys whole windows, which the ruling accepts as
+            ordinary capacity behavior — but a whole-window loss in L2 while L1
+            keeps the window is the one shape §3.9 cannot refill (L2 empty, L1 not:
+            `bpred_unit_v2_cl.py`'s retry comment names it), so
+            `l1_subset_violation` stays a should-never-fire tripwire for it.
+            """
+            free = _free_slot_count(set_idx)
+            for k in range(s._cfg_ways):
+                if free >= needed:
+                    break
+                victim = s._next_lru[set_idx][s._cfg_ways - 1 - k]
+                if victim == keep_way:
+                    continue
+                import os as _os_pe
+
+                if _os_pe.environ.get("BTB_POOL_EVICT_DEBUG"):
+                    # R24: no dynamic allocation even inside a diagnostic — the
+                    # list is pre-allocated to the way's cell count and indexed.
+                    lost = [""] * s._cfg_slots
+                    n_lost = 0
+                    base_lost = (set_idx * s._cfg_ways + victim) * s._cfg_slots
+                    for off in range(s._cfg_slots):
+                        rec = s._next_records[base_lost + off]
+                        if rec.valid and rec.is_valid:
+                            lost[n_lost] = f"off={off}:slot={rec.slot}"
+                            n_lost = n_lost + 1
+                    lost_text = ""
+                    for k_lost in range(s._cfg_slots):
+                        if k_lost >= n_lost:
+                            break
+                        if k_lost > 0:
+                            lost_text = lost_text + ","
+                        lost_text = lost_text + lost[k_lost]
+                    if n_lost == 0:
+                        lost_text = "-"
+                    print(
+                        "[BTB_POOL_EVICT] victim_way=%d keep=%d set=%d "
+                        "sets=%d ways=%d needed=%d free=%d lost=%s"
+                        % (
+                            victim,
+                            keep_way,
+                            set_idx,
+                            s._cfg_num_sets_global,
+                            s._cfg_ways,
+                            needed,
+                            free,
+                            lost_text,
+                        ),
+                        flush=True,
+                    )
+                s._evict_way_next(set_idx, victim)
+                free = _free_slot_count(set_idx)
+            assert free >= needed, (
+                "BTBBankV2CL: a way hit could not be admitted even after evicting "
+                f"every other way of set {set_idx} (needed={needed}, "
+                f"free={free}, keep={keep_way}) — the §3.6 bound "
+                "`own slot-holders + needed <= cfg_slots` was violated, which "
+                "means a window holds more slot-consuming records than it has "
+                "cells"
+            )
+
         def _mark_way_live(set_idx, way, tag):
             """Validate (or re-tag) a way of the `_next_` shadow.
 
@@ -1340,7 +1434,9 @@ class BTBBankV2CL(Component):
             needed = 0
             for j in range(s._cfg_fill_pending):
                 if s._pending_fills[j].valid:
-                    needed = needed + _cell_need(set_idx, way, s._pending_fills[j])
+                    needed = needed + _cell_need(
+                        set_idx, way, s._pending_fills[j]
+                    )
             # The same no-op rule as an install: a fill whose records all already
             # live in a matching way writes nothing, so it neither claims the port
             # nor promotes the way.  `L1 <- L2` fires on an L1 MISS, so today this
@@ -1360,18 +1456,17 @@ class BTBBankV2CL(Component):
             if taken[bank]:
                 return True
             taken[bank] = True
-            if way < 0 or _free_slot_count(set_idx) < needed:
-                if way >= 0:
-                    s._evict_way_next(set_idx, way)
-                    way = -1
-                    needed = 0
-                    for j in range(s._cfg_fill_pending):
-                        if not s._pending_fills[j].valid:
-                            continue
-                        needed = needed + _cell_need(
-                            set_idx, -1, s._pending_fills[j]
-                        )
+            # The same way-hit law as an install (#76 ruling): a fill into a way
+            # that already carries this window must not destroy the window it is
+            # writing.  It never did any good here either — the old code freed the
+            # way's slots, then re-derived `needed` against the now-empty way and
+            # wrote the whole window anyway, so the only observable effect was the
+            # loss of records this fill does not carry.
+            if way < 0:
                 way = _choose_victim_next(set_idx, needed)
+            elif _free_slot_count(set_idx) < needed:
+                _evict_other_ways_next(set_idx, way, needed)
+                s._next_way_hit_evictions = s._next_way_hit_evictions + 1
             _mark_way_live(set_idx, way, tag)
             for j in range(s._cfg_fill_pending):
                 if not s._pending_fills[j].valid:
@@ -1431,17 +1526,20 @@ class BTBBankV2CL(Component):
                     continue
                 taken[bank] = True
 
-                # (4) else victim = first invalid way; else LRU -> MRU
-                # accumulate evictions until free_slots >= needed.  A group that
-                # hits a way whose siblings fill the pool is itself the dense
-                # sibling set to rebuild, so that way is destroyed and re-created
-                # from the group.
-                if way < 0 or _free_slot_count(set_idx) < needed:
-                    if way >= 0:
-                        s._evict_way_next(set_idx, way)
-                        way = -1
-                        needed = _group_need(set_idx, tag, -1)
+                # (4) way MISS -> victim = first invalid way, else LRU -> MRU,
+                # accumulating evictions until free_slots >= needed.  A WAY HIT
+                # takes its slots from OTHER ways (#76 ruling 2026-10-08): the
+                # window being written is never the victim of its own write, so
+                # rule 2's "siblings untouched" is absolute.  `needed` is not
+                # recomputed after the eviction, because the way's own
+                # slot-holders are no longer being freed — the old code destroyed
+                # them first and then re-derived `needed` against an empty way,
+                # which is what turned one install into a window amputation.
+                if way < 0:
                     way = _choose_victim_next(set_idx, needed)
+                elif _free_slot_count(set_idx) < needed:
+                    _evict_other_ways_next(set_idx, way, needed)
+                    s._next_way_hit_evictions = s._next_way_hit_evictions + 1
                 _mark_way_live(set_idx, way, tag)
 
                 # One merged window write: every member of the group lands in
@@ -1473,6 +1571,7 @@ class BTBBankV2CL(Component):
                 )
             if _apply_installs(taken):
                 s._next_port_defer_cycles = s._next_port_defer_cycles + 1
+
         def _find_way_state(ways_src, set_idx, tag):
             """Way of a set whose tag matches in `ways_src`, or -1.
 
@@ -1555,6 +1654,7 @@ class BTBBankV2CL(Component):
         s._write_cell = _write_cell
         s._evict_way_next = _evict_way_next
         s._choose_victim_next = _choose_victim_next
+        s._evict_other_ways_next = _evict_other_ways_next
         s._mark_way_live = _mark_way_live
         s._mru_update_next = _mru_update_next
         s._apply_write_pass = _apply_write_pass

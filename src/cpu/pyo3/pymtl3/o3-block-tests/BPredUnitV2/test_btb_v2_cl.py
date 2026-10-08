@@ -45,7 +45,9 @@ from o3.btb_bank_v2_cl import BTBBankV2CL
 from o3.interfaces.bpu_btb_ifc_v2 import (
     BTBFlushReq,
     BTBUpdateReqV2,
+    BTBWindowRecord,
     BTBWindowReq,
+    BTBWindowResp,
 )
 from o3.interfaces.types import BranchType
 from pymtl3 import DefaultPassGroup
@@ -149,6 +151,30 @@ def install_many(dut, base, members):
 def read(dut, pc, tid=0):
     """One `window_req` — the aligned window of `pc` (§1.2)."""
     return dut.window_req(BTBWindowReq(start_pc=pc, tid=tid))
+
+
+def fill_window(dut, wbase, offsets, target0=0x9000):
+    """One whole-window `fill_req` — §3.9's refill, R3's entry shape.
+
+    `fill_req.rdy()` reserves the WHOLE window, so a caller that cannot fit it is
+    a caller bug and this assert says so before the port does.
+    """
+    recs = [
+        BTBWindowRecord(
+            valid=True,
+            offset=off,
+            target=target0 + 0x10 * off,
+            br_type=int(BranchType.DirectUncond),
+            inst_size=1,
+        )
+        for off in offsets
+    ]
+    assert (
+        dut.fill_req.rdy()
+    ), "the fill buffer holds one window (R3); it is free"
+    dut.fill_req(
+        BTBWindowResp(window_base=wbase, records=recs, count=len(recs))
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1094,13 +1120,23 @@ def test_an_identical_reinstall_leaves_the_record_undisturbed():
     """
     btb = make_btb(cfg_num_sets=1)
     base = 0x6200
-    install(btb, base + 2 * 5, target=0xCCCC, br_type=int(BranchType.DirectCond))
+    install(
+        btb, base + 2 * 5, target=0xCCCC, br_type=int(BranchType.DirectCond)
+    )
     settle(btb)
     before = _cell_of(read(btb, base), 5)
-    snapshot = (before.offset, before.target, before.br_type, before.inst_size,
-                before.slot, before.is_valid)
+    snapshot = (
+        before.offset,
+        before.target,
+        before.br_type,
+        before.inst_size,
+        before.slot,
+        before.is_valid,
+    )
 
-    install(btb, base + 2 * 5, target=0xCCCC, br_type=int(BranchType.DirectCond))
+    install(
+        btb, base + 2 * 5, target=0xCCCC, br_type=int(BranchType.DirectCond)
+    )
     settle(btb)
     after = _cell_of(read(btb, base), 5)
     assert (
@@ -1124,8 +1160,15 @@ def test_an_identical_reinstall_leaves_the_record_undisturbed():
         ("is_uncond", True),
         ("inst_size", 0),
     ],
-    ids=["target", "br_type", "is_call", "is_return", "is_indirect",
-         "is_uncond", "inst_size"],
+    ids=[
+        "target",
+        "br_type",
+        "is_call",
+        "is_return",
+        "is_indirect",
+        "is_uncond",
+        "inst_size",
+    ],
 )
 def test_a_difference_in_any_compared_field_always_writes(field, value):
     """Every field `_record_agrees` reads must be able to force a write ALONE.
@@ -1176,15 +1219,21 @@ def test_a_target_repair_keeps_the_slot_it_already_held():
     """
     btb = make_btb(cfg_num_sets=1)
     base = 0x6600
-    install(btb, base + 2 * 7, target=0x1111, br_type=int(BranchType.DirectCond))
+    install(
+        btb, base + 2 * 7, target=0x1111, br_type=int(BranchType.DirectCond)
+    )
     settle(btb)
     old_slot = _cell_of(read(btb, base), 7).slot
     assert old_slot > 0, "precondition: the record holds a pool slot"
 
-    install(btb, base + 2 * 7, target=0x2222, br_type=int(BranchType.DirectCond))
+    install(
+        btb, base + 2 * 7, target=0x2222, br_type=int(BranchType.DirectCond)
+    )
     settle(btb)
     rec = _cell_of(read(btb, base), 7)
-    assert rec.slot == old_slot, "the repair must reuse the slot, not claim one"
+    assert (
+        rec.slot == old_slot
+    ), "the repair must reuse the slot, not claim one"
     assert rec.target == 0x2222
 
 
@@ -1237,9 +1286,138 @@ def test_a_disagreeing_reinstall_still_promotes_its_way():
     install(btb, c, target=0xC000)
     settle(btb)
 
-    assert read(btb, a).records[0].target == 0xA111, (
-        "the repair itself must land"
+    assert (
+        read(btb, a).records[0].target == 0xA111
+    ), "the repair itself must land"
+    assert (
+        read(btb, b).records == []
+    ), "a repairing install must promote its way exactly as any install does"
+
+
+# ---------------------------------------------------------------------------
+# L1.14 — THE WRITTEN WINDOW IS NEVER ITS OWN VICTIM (ADR-0050 R11, #76/#75,
+# ruled 2026-10-08).
+#
+# §3.6 sizes the target pool per SET at one window's worth while a set hosts
+# `ways` windows, so ways compete for one window's slots.  Admission used to
+# resolve that competition on a WAY HIT by destroying the very way it was
+# writing, re-deriving `needed` against the empty way and rebuilding it from the
+# pending group alone: installing one branch deleted that window's other
+# branches.  Rule 2's "siblings untouched" had an exception in the code that the
+# spec never granted it.
+#
+# The reason this is a law and not a tidiness fix: L1 and L2 are fed by ONE
+# atomic install precisely so they cannot diverge, but admission runs inside each
+# array.  L2 (8 ways per set on the same 16-slot pool) reached free == 0 and lost
+# records while L1 (4 ways) kept them, so the arrays disagreed about a live
+# window's shape (#76: 13,508 samples on `rv64uziccid-p-ziccid --l2 2`, every
+# violated window preceded by a destroy of that same window, 59 destroys and all
+# of them in L2).  §3.9's refill MERGES L2's records into L1's way and cannot
+# remove what L1 kept, so the veto re-formed forever (#75: retry_total 16729,
+# every one retry_shape).
+# ---------------------------------------------------------------------------
+
+
+def test_a_way_hit_under_pool_pressure_keeps_its_windows_other_records():
+    """§3.6 rule 2, absolutely: the window being written never pays for its slot.
+
+    Fixture: a 2-way set, pool 16 slots.  Windows A and B each hold 8
+    slot-consuming records, so the pool is exactly full and both windows are
+    live.  Installing a NINTH record into B is a way hit with `free == 0`.
+    Before R11, B's way was destroyed and rebuilt from that one record — B came
+    back with a count of 1 and A was untouched.  Under R11 the slots come from
+    A, which is the LRU way, and B grows to nine.
+
+    The first assert is the law; the second says the survivors kept their
+    targets, not just their count; the third is non-vacuity — if nobody was
+    evicted, the fixture never applied pressure and this test proves nothing.
+    """
+    btb = make_btb(cfg_num_sets=1, cfg_ways=2)
+    a, b = 0x000, 0x020
+    install_many(btb, a, [(off, {"target": 0xA000 + off}) for off in range(8)])
+    install_many(btb, b, [(off, {"target": 0xB000 + off}) for off in range(8)])
+
+    assert read(btb, a).count == 8
+    assert read(btb, b).count == 8
+    assert btb._free_slot_count(0) == 0, (
+        "the fixture must really exhaust the pool, or the branch under test "
+        "never runs"
     )
-    assert read(btb, b).records == [], (
-        "a repairing install must promote its way exactly as any install does"
+
+    install(btb, b + 2 * 8, target=0xBEEF)
+    settle(btb)
+
+    rb = read(btb, b)
+    assert rb.count == 9, (
+        "a way hit destroyed the window it was writing: the pre-R11 branch is "
+        f"back — B has {rb.count} records, expected 8 siblings + 1 new"
     )
+    assert sorted(r.target for r in rb.records) == sorted(
+        [0xB000 + off for off in range(8)] + [0xBEEF]
+    ), "B's records survived but their pooled targets did not"
+    assert read(btb, a).count == 0, (
+        "nothing paid for B's ninth record — 17 slot consumers cannot live in a "
+        "16-slot pool, so an intact B requires a destroyed A"
+    )
+
+
+def test_a_fill_into_a_live_way_follows_the_same_way_hit_law():
+    """R11 is a law about WAY HITS, not about installs — §3.9's refill obeys it.
+
+    `_apply_fills` carried its own copy of the pre-R11 branch (destroy the way,
+    re-derive `needed` against the now-empty way, then write the whole window
+    anyway), and the re-derivation made the destroy pointless: the only
+    observable effect was the loss of the records this fill does not carry.  A
+    window-wide write must not lose what it does not write.
+    """
+    btb = make_btb(cfg_num_sets=1, cfg_ways=2)
+    a, b = 0x000, 0x020
+    install_many(btb, a, [(off, {"target": 0xA000 + off}) for off in range(8)])
+    install_many(btb, b, [(off, {"target": 0xB000 + off}) for off in range(8)])
+    assert btb._free_slot_count(0) == 0
+
+    fill_window(btb, b, [8])
+    settle(btb)
+
+    rb = read(btb, b)
+    assert rb.count == 9, (
+        "the fill destroyed the window it was refilling: a refill may add what "
+        f"L2 carries, it may not subtract what the way already had (count "
+        f"{rb.count})"
+    )
+    assert read(btb, a).count == 0, (
+        "the fill's slots came from nowhere — the pool was full, so some other "
+        "window died for it"
+    )
+
+
+def test_the_way_hit_eviction_counter_counts_events_and_clears_on_reset():
+    """The new census name: one way-hit write that had to take slots = 1 event.
+
+    Per ADR-0050 D5 the number is named for the resource that moved (the pool),
+    and it is the COST side of R11 — every event says a window died so that a
+    different window could keep its records.  A zero is therefore not evidence
+    the branch is unreachable, which is why the bank asserts instead of dropping;
+    this pin is what makes the non-zero case visible.
+    """
+    btb = make_btb(cfg_num_sets=1, cfg_ways=2)
+    a, b = 0x000, 0x020
+    install_many(btb, a, [(off, {"target": 0xA000 + off}) for off in range(8)])
+    install_many(btb, b, [(off, {"target": 0xB000 + off}) for off in range(8)])
+    assert btb._state_way_hit_evictions == 0, (
+        "no pressure has been applied yet — a non-zero start means the counter "
+        "is accumulating something other than way-hit evictions"
+    )
+
+    install(btb, b + 2 * 8, target=0xBEEF)
+    settle(btb)
+    assert (
+        btb._state_way_hit_evictions == 1
+    ), "the way hit that took slots from another window did not report itself"
+
+    # R17: reset clears BOTH copies, or the counter survives a reset as a lie
+    # about the run that follows it.
+    btb.sim_reset()
+    assert (
+        btb._state_way_hit_evictions == 0 and btb._next_way_hit_evictions == 0
+    ), "the new census name is missing from the reset arm"

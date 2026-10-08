@@ -1307,6 +1307,64 @@ Four things this settles that the unpinned table could not:
   D6-suppressed train costs neither), so the correction moves the demand curve by ~4% and changes
   no conclusion — which is why R8 stands.
 
+### R11 — A way hit never evicts the window it is writing; the pool's cost lands on the victim. **Ruled 2026-10-08, on #76/#75.**
+
+§3.6 sizes the target pool per SET at one window's worth (`cfg_slots + 1`, 16 usable) while a set
+hosts `ways` windows. That asymmetry is documented and intended. What was not intended is where the
+slots came from: on a **way hit** whose group needed a slot with the pool full, admission destroyed
+the way being written, re-derived `needed` against the empty way, and rebuilt the window from the
+pending group alone — so installing one branch deleted that window's other branches. Rule 2's
+"siblings untouched" had an exception in the code that the spec did not grant it.
+
+The measurement that found it, both commands on `rv64uziccid-p-ziccid --l2 2 --max-cycles 20000`:
+
+- Before: 13508 `l1_subset_violation` samples over 9 windows, 13495 of them one window
+  (`0x80008000`: `bgez@+4`, `j→loop2@+8`, `j→+0xc`), and **59 way-destroy events, every one in L2**
+  (`sets=256 ways=8`), zero in L1 (`sets=16 ways=4`). All 9 violated windows had an earlier destroy
+  of *that same window*; no violated window lacked one. The destroyed ways' records held real slots
+  (`lost=off=2:slot=16,off=4:slot=10`), so the self-eviction was reclaiming slots the window was
+  about to need anyway — one record gained, two lost.
+- After: `l1_subset_violation` **0**, `halted=True cyc=7950 exit=1` (it had not halted inside
+  20000), `retry_total 18` where it had been 16729, all identities in the census VERDICT still
+  PASS, and the new cost column reads `way_hit_evictions = 121` on the L2 array (313 victim ways
+  destroyed across those 121 events, counted from the same fixture with `BTB_POOL_EVICT_DEBUG=1`)
+  against **0** on L1's.  Both runs — with and without the diagnostic on — halt at the same 7950
+  cycles, so the print is not itself part of the measurement.
+
+**Why this is one defect and not two.** #75's livelock is #76 wearing a different hat. The arrays
+are fed by ONE atomic install precisely so they cannot diverge; admission was the only remaining
+place they could, and it was silent. §3.9 then makes L2 the authority and refills L1 from it — and
+the refill is a MERGE (`_apply_fills` writes the fill's cells into the existing way), so it can add
+what L1 lacks and cannot remove what L2 discarded. A shape disagreement produced by this branch is
+therefore unreparable by construction, and every finalize of that window re-raised the veto:
+`retry_shape 16729`, `retry_fill_btb 16729`, `member_disagreements 0`.
+
+**The ruling.** A way hit does not evict its own window and does not re-derive `needed`: it takes
+pool slots from OTHER ways, LRU→MRU, and writes into the same way with its records intact. The
+refuse-if-that-fails branch was considered and is unreachable — a window's own slot-holders plus
+`needed` are bounded by its `cfg_slots` cells, which is exactly the usable pool — so it is an
+assert, not a counted drop, and `way_hit_evictions` (read off the array, like the two port-defer
+columns that were already there) measures how often the path runs.  It deliberately does NOT go
+through `get_perf`: routing an array's pool fact through the requester buys a cross-component call
+(R26) and no new observability, and the two per-array cost columns already set the precedent.
+Evicting whole OTHER windows is accepted as ordinary capacity behavior.
+
+**What that acceptance leaves open, stated rather than buried.** One unrepaired shape survives this
+fix: L2 destroying a *whole window* that L1 still holds, because the two arrays run replacement
+independently. The retry path already documents the consequence (L2 empty + L1 non-empty → nothing
+to install → the veto re-forms), so `l1_subset_violation` stays a should-never-fire tripwire for it
+instead of being softened. The capacity argument for why it should not fire — L2's index
+(`win % 256`) partitions strictly finer than L1's (`win % 16`), so a window evicted from L2's 8 ways
+was almost certainly evicted from L1's 4 first — is an argument, not a measurement, and it is the
+counter's job to catch that.
+
+**The alternative that was available and not taken:** make the §3.9 fill a window *replacement*
+(clear the L1 cells L2 does not carry), which repairs any disagreement in one retry and would have
+ended #75 without touching admission. Rejected for now because it converts the invariant into a
+rate, leaves the arrays diverging and re-converging on every pool-pressure event, and the write law
+above removes the mechanism instead of mopping it up. It stays the answer if the tripwire above
+ever fires from a different cause.
+
 ## 6. D3 + R1 landed as ruled (2026-10-05), and the four decisions it needed
 
 D3 and R1 were written as a decision and a yes/no. Landing them required four rulings the
