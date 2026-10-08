@@ -152,6 +152,10 @@ def parse_rulings(text: str) -> list[dict]:
 
 def identifiers(body: str) -> list[str]:
     """Backticked tokens that could be a cross-file dependent."""
+# A filename is a REFERENCE, never a rule identifier. Listing a spec in a
+# `Homes:` clause as "NOT a dependent: X" must not turn X into an identifier
+# and flag every file that mentions it — that cascade happened live.
+    SPEC_STEMS = {p.stem for p in SPECS.glob("*.md")}
     ids: list[str] = []
     for tok in re.findall(r"`([^`\n]+)`", body):
         tok = tok.strip()
@@ -159,6 +163,8 @@ def identifiers(body: str) -> list[str]:
             continue
         if "§" in tok or "/" in tok or tok.startswith("["):
             continue                      # `PSQ §3.1a`, `load/store`, `[g-*]`
+        if any(tok == s or tok in s or s in tok for s in SPEC_STEMS):
+            continue          # a spec filename, not an identifier
         if tok in ids:
             continue
         # a payload signature is a shape, not an identifier — take its head word
