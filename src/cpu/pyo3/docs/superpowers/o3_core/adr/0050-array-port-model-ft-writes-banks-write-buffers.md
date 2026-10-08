@@ -1349,25 +1349,25 @@ through `get_perf`: routing an array's pool fact through the requester buys a cr
 (R26) and no new observability, and the two per-array cost columns already set the precedent.
 Evicting whole OTHER windows is accepted as ordinary capacity behavior.
 
-**What that acceptance leaves, and it is now measured rather than argued.** This ruling accepted
-evicting whole OTHER ways, which leaves exactly one unrepaired shape: L2 replacing a window L1 still
-holds. The claim that geometry prevents it — L2's index refines L1's (`win % 256` inside `win % 16`)
-**and** L2 has at least L1's ways — was written here as an argument. It has now been falsified in the
-direction the argument forbids, which is what turns a story into a condition: at `L1 8 ways / L2 4
-ways` on `rv64uziccid-p-ziccid --l2 2`, all **19,713** subset samples read `L2 win_count=0` —
-whole-window absence, not the record-level kind R11 removed — and because §3.9's fill leg runs only
-when L2's answer is non-empty, **6,551 shape retries performed zero fills of either array**
-(`retry_fill_btb = 0`, `retry_fill_cpred = 0`) and the run did not halt inside 20,000 cycles.
+**What that acceptance leaves, and it is now CLOSED rather than left open (ruled 2026-10-08).** This
+ruling accepted evicting whole OTHER ways, which leaves one state nominally possible: L2 replacing a
+window L1 still holds, the one shape a merge-only refill cannot repair. Three things now stand between
+that state and a failure, and together they are why no removal path is being built:
 
-**The invariant's protection is therefore a construction law, and the shipped geometry moved to the
-boundary it names.** `BPredUnitV2CL` now raises unless `cfg_l2_ways >= cfg_btb_ways`, and the default
-L2 way count went 8 → **4, equal to L1**, because the extra ways measured as pure cost: median
-(48023 cycles) and every dhrystone counter are identical at 4 and at 8, while ziccid at 8 pays 121
-pool-pressure evictions and 18 retries and at 4 pays neither (7935 cycles, 0 evictions, 0 retries).
-L2 keeps 4x L1's window capacity through its SETS, which is what a refill authority needs; the ratio
-guard is the boundary it must not cross. Note what this does to the falsification itself: the bed that
-produced the evidence is now refused at construction, and the pin
-`test_l2_with_fewer_ways_than_l1_is_rejected` is what re-measures it as a named failure.
+  * **unreachable** — R11's write law removed the mechanism that made the arrays diverge cell-by-cell,
+    and the capacity condition ruled afterwards (plan 2A.7d; ADR-0049 §2's geometry sentence and §9's
+    authority amendment) makes `ways(L2) < ways(L1)` a construction error, closing the whole-window
+    route. Measured both ways: at the shipped geometry `l1_subset_violation` is 0 on all 204 armed
+    `-p-` rows; at the inverted geometry it fired 19,713 times, all `L2 win_count=0`.
+  * **survivable** — 2A.7e: an L2 with no record ABSTAINS instead of answering "fall-through", so an
+    orphan can no longer produce an unrepairable veto and a hang.
+  * **self-healing** — an orphan branch's next resolve installs atomically into BOTH arrays, so L2
+    regains the record; if the branch never resolves, the record is never read.
+
+`l1_subset_violation` stays a should-never-fire census — it now detects a LAW being violated, which is
+a stronger statement than "an unrecoverable state existing". The only legitimate remover of a live
+record is the flush port (#55), and it removes from both arrays at once, because its reason is that the
+code changed under the predictor, not that the tables fell out of step.
 
 **The two alternatives, and what each became.** (a) *Make the fill a window REPLACEMENT* (write L2's
 window over L1's and clear the cells L2 does not carry) was considered and rejected: it converts the
@@ -1380,6 +1380,41 @@ being *forbidden* by the laws: `l1_subset_violation` stays 0 and keeps its shoul
 and `l2_abstain_fallback` counts how often the model would have needed (b). If the tripwire ever fires
 from a cause outside R11's two, (a) is still the answer to reach for.
 
+
+### R12 — A repair is port-legal exactly where the bank field is injective over its members. **Ruled 2026-10-08 (#56's cPred burst axis).**
+
+§3.9's cPred repair issues **one request per member** through one array-wide port
+(`cpred_fill_l1_req //= cpred.fill_req`), and `_do_fill` writes **one cell** — so N members that name the
+same bank in one cycle are N writes through that bank's single write port. That is what
+`fill_burst_peak` counts: 3 on the 1-bank bed, 1 at the shipped 16 banks. The question in #56 was whether
+to arbitrate it.
+
+**Ruled: no arbitration, and no code change — a stated condition plus the instrument that reads it.** The
+condition is NOT a bank count. It is R10's own property: `bank = (group ^ ((slot & 1) << (b-1))) & (N-1)`,
+so a repair is port-legal exactly where that field is **injective over the slots the repair names**, and a
+burst is the direct measurement of a failure of injectivity. R10 already proved the two cases that matter:
+at `N = 32` (L2) no two slots of a 16-slot window alias at ANY alignment; at `N = 16` (L1) the low `b-1`
+bits carry 8 consecutive groups, so an ALIGNED window is injective and a straddling one (9 groups) can
+alias. So the shipped L1 reads 1 because the windows measured happened to be aligned-and-distinct, not
+because 16 is magic, and the number to watch is the column, not a constant.
+
+**What was rejected, and why — recorded because the first draft of this ruling had it wrong.** The
+proposal put to the user was "coalesce the repair per bank", extending D1/R3's one-window-wide-write-per-bank
+law to cPred. It does not transfer: **the BTB's fill writes one ROW** (a way's 16 cells share a row), so
+"one window-wide write per bank" is one physical write. A cPred repair's same-bank members are **different
+rows of that bank** (they differ in the group bits, which is what makes them different counters), so
+coalescing would model two rows written through one write port — the exact thing `2R1W`/`1RW` per bank
+exists to forbid — and would additionally rename `cpred_fills` from cells to bank-writes, silently
+retiring R9's one-write-per-cell accounting. The wide-write reading was offered as the honest form of that
+option and rejected on the same grounds: it stops the port model being a claim about a single-port SRAM.
+Serializing per bank at the source was also rejected: it either extends the in-flight bound with a term
+that is not `predict_latency` (against §8's "latency, bound and skid depth are one configuration") or lets
+a kill void an undelivered fill (against D5: a cell a table lacks is invisible to it forever).
+
+**Consequences.** §7.1's `cpred_num_banks` row states the condition and points at the column; the BTB's
+`fill_burst`-free status is untouched (its fill is row-wide by ruling, so the question cannot arise there);
+no measurement in this ADR changes, because nothing in the model changed. A future sweep below 16 banks now
+has a sentence saying what its burst column means rather than a reader inferring a missing arbitration.
 
 ## 6. D3 + R1 landed as ruled (2026-10-05), and the four decisions it needed
 

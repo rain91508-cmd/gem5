@@ -416,13 +416,15 @@ pipelined read port; retries in dense loops bounded by restart rate.
 **Open (carried in plan §3, to close before 2A is written):**
 1. A dense window's member count vs the bank count — does the small arbiter
    extend the in-flight bound of §8 or fit inside `predict_latency`?
-2. **L2 eviction/replacement policy.** ANSWERED IN PART 2026-10-08 (ADR-0050 R11):
-   the policy is now named (LRU victim; a way hit never evicts the window it is
-   writing) and the invariant's capacity condition (`L2Ways >= L1Ways` with a
-   refining index) is a construction law. STILL OPEN: no mechanism can REMOVE an
-   L1 record L2 lacks, so if any future path produces the orphan shape the refill
-   has no answer for it — the tripwire is `l1_subset_violation`, and the rejected
-   alternative (a refill that replaces L1's whole window) is recorded in R11.
+2. **L2 eviction/replacement policy.** CLOSED 2026-10-08 (ADR-0050 R11 + the
+   way-ratio law in §2/§9, plan 2A.7d, abstention arm 2A.7e). The policy is named
+   (LRU victim; a way hit never evicts the window it is writing; `ways(L2) >=
+   ways(L1)` is enforced at construction). The residual "L1 holds what L2
+   replaced" is unreachable by those laws, survivable by abstention, and
+   self-healing on the orphan's next resolve, so NO removal mechanism is built:
+   `l1_subset_violation` remains the should-never-fire tripwire for a law break,
+   and the flush port is the only legitimate remover — removing from BOTH arrays,
+   because its reason is code changing under the predictor (#55).
 3. Provisional taken-returns/indirects: RAS/iPred at stage 1 or stall (interacts
    with the 1 FT/2c cost above).
 

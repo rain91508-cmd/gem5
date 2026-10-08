@@ -896,7 +896,11 @@ def main():
             f"{peak <= bpu._cfg_inflight_bound} alloc_total={alloc} "
             f"triple_compared({cmp_n})+abstain({ab_n})"
             f"==finalize({fin_n})+retry({tot})"
-            f"={cmp_n == fin_n + tot} "
+            # Print the SAME predicate the verdict is scored on. This line used to
+            # carry the pre-2A.7e expression while `compared_ok` carried the new one,
+            # so a passing run printed `...=False -> PASS`: the label and the gate
+            # disagreed, and the printed False was the lie, not the gate.
+            f"={compared_ok} "
             f"retry({tot})==shape({shape})+target({tgt})="
             f"{tot == shape + tgt} "
             f"void({void_n})==squash({vsq})+retry({vrt})"

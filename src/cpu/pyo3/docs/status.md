@@ -6,6 +6,56 @@
 
 ***
 
+Last updated: 2026-10-08 (**grilling the two rulings #56 and §14.2 left open produced one new law, one
+closure, and a third correction to my own work.**). Docs + a tool line; no model behavior changed.
+
+**(1) The cPred fill burst is a legality condition, not an arbitration — ADR-0050 R12.** §3.9's cPred
+repair issues one request per member and `_do_fill` writes one cell, so N members naming one bank in one
+cycle are N writes on that bank's single write port (`fill_burst_peak`: 3 at 1 bank, 1 at shipped 16).
+The proposal I put up — coalesce per bank, extending D1/R3's one-window-wide-write-per-bank — **does not
+transfer, and the reason is a row**: the BTB's fill writes one ROW (a way's 16 cells), so "one
+window-wide write per bank" is one physical write; a cPred repair's same-bank members differ in their
+GROUP bits, i.e. they are different rows, so merging them would model two rows through one port, exactly
+what `2R1W`/`1RW` exists to forbid, and would silently rename `cpred_fills` from cells to bank-writes.
+Ruled instead: the condition is R10's own — **a repair is port-legal where the bank field is injective
+over the slots it names** (`bank = (group ^ (slot_parity << b-1)) & (N-1)`; injective over a 16-slot
+window at 32 banks at any alignment, at 16 banks only for an aligned window since a straddling one spans
+9 groups), and `fill_burst_peak` is the column that reports which obtained. Rejected with the coalesce:
+per-bank source serialization (it either extends the in-flight bound with a non-`predict_latency` term or
+lets a kill void an undelivered fill, against D5).
+**My own first framing was wrong twice over and is recorded so**: I had written "the bank field IS the
+slot field", which R10's fold contradicts on inspection, and I quoted the shipped `burst = 1` as
+construction when at 16 banks it is construction only for aligned windows.
+
+**(2) The orphan-removal question is CLOSED, not deferred.** "Can the model ever not repair an L1 record
+L2 lacks?" is answered by three facts stacked since yesterday: **unreachable** (R11's write law + the
+way-ratio construction law — measured both ways: 0 violations on all 204 armed rows, 19,713 with
+`L2 win_count=0` at the inverted geometry), **survivable** (2A.7e's abstention), **self-healing** (the
+orphan's next resolve installs into both arrays; if it never resolves, nothing reads it). So no removal
+path is built, `l1_subset_violation` stays should-never-fire — it now detects a law break, which is a
+stronger claim than an unrecoverable state — and the only legitimate remover is the flush port (#55),
+which clears BOTH arrays because its reason is code changing under the predictor. ADR-0049 §14.2 marked
+closed on that argument.
+
+**(3) The census's own printed identity line was lying, and a run caught it.** `transport_census.py`'s
+VERDICT prints the compare identity, and when I restated that identity for 2A.7e I updated the LABELS and
+the scored predicate but not the printed boolean, so a passing run emitted
+`triple_compared(8307)+abstain(26863)==finalize(35170)+retry(0)=False ... -> PASS` — the gate was right
+(`compared_ok` carried the new form), the text was not. Fixed to print `compared_ok` and verified:
+`rv64ui-p-add --l2 2` now reads `triple_compared(36)+abstain(1005)==finalize(1041)+retry(0)=True -> PASS`.
+Worth noticing in that line: on `add`, 1,005 of 1,041 finalizes never reached a compare at all.
+
+**(4) An acceptance number in the plan does not reproduce, and I am logging it rather than quoting it.**
+The plan records `dhrystone` armed at default geometry halting at **35,313 cycles with 0 retries**; today
+it does not halt inside 60,000 at either latency (`--l2 2`: `halted=False cyc=60000`; `--l2 1`: same, with
+`38871=38871+0+0`, zero retries, zero voids — the transport is clean, the program is just long or slower).
+The dark control run is the discriminator between "armed costs cycles" and "the record is stale", and it is
+filed as a task with its two commands rather than resolved by argument. This is also the sharpest remaining
+hole in the L2-gshare acceptance story: `dhrystone` and `median` are the only window-dense programs anyone
+has measured, and neither is in the `-p-` set the gate runs.
+
+***
+
 Last updated: 2026-10-08 (**2A.7e: an L2 that carries nothing now ABSTAINS instead of answering
 "fall-through" — and counting that honestly revealed that 79% of the finalize compares were two nothings
 agreeing.**). Ruled by the user in answer to "can the L1-hit / L2-miss case be made to halt?": L2 hit
