@@ -2420,3 +2420,31 @@ answer is a shape veto). It is split into two, both keeping the mutation's teeth
 mutation now must **emit** (`finalize_count == 1`, `retry_total == 0`, `l2_abstain_fallback == 1`,
 identity asserted inline), and a short-but-non-empty L2 answer must still **veto**
 (`retry_shape == 1`, `finalize_count == 0`). 17 passed in that file.
+
+### 2A.7f — the armed gate has no window coverage, and a benchmark leg fixes it (#81 falls out immediately)
+
+Ruled 2026-10-08 after measuring what the armed `-p-` gate actually exercises: across all 204 rows,
+193,952 predicted FTs contain **520 multi-member windows (0.27%)**, and **3 programs** have any at all.
+Every law this stage ruled in its last three packages is about a state only a multi-member window can
+produce — R11's way-hit loss, the `ways(L2) >= ways(L1)` capacity law, 2A.7e's abstention — so a green
+gate over single-member windows was a weaker claim than it looked.
+
+`tools/diag/bench_gate.sh` adds the missing leg: `median / dhrystone / memcpy / mt-memcpy`, armed, per
+program requiring **halt + exit 1 + the census's own `VERDICT PASS` + the census process exiting 0**
+(the laws are asserts inside `transport_census.py`; the script is a harness, deliberately not a second
+copy of them), and reporting `multimember_ft`, the k histogram, `retry_total` and
+`l1_subset_violation`. `retry_total` is reported, not budgeted; a retry is legal, an unrepairable one is
+not, and the halt is what distinguishes them.
+
+**What it found on its first two programs.** `median` PASSES and carries **10,289 k>=2 windows of 26,296
+(39.1%)** — `k histogram {0: 15598, 1: 409, 2: 2030, 3: 8259}` — i.e. ~20x the multi-member traffic of
+the entire 204-program gate in one run, at `cyc=48023 exit=1 retry=0 subset=0`. `memcpy` then crashed:
+`IndexError` in `_vet_l2_members` selecting from R10's window-wide read (`bpred_unit_v2_cl.py:3165`),
+**reproduced on the pre-R11 control tree**, so it is older than this week's work and is filed as #81
+with the arithmetic and the negative-index hazard spelled out. That exchange — one PASS that proves the
+coverage and one crash the `-p-` set cannot reach — is the argument for the leg in two programs.
+
+**Also answered: the plan's `dhrystone` armed figure is stale.** It does not halt inside 60,000 cycles
+in EITHER configuration (`--l2 2`, `--l2 1`, and dark, where `accept == finalize == 37682`), so the
+recorded 35,313 is not an armed-versus-dark cost and the leg is given a 400,000 cap to produce a real
+number (#80).

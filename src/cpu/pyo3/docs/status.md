@@ -6,6 +6,34 @@
 
 ***
 
+Last updated: 2026-10-08 (**the armed gate was green on traffic that cannot reach the laws it was
+gating, and the new leg found a pre-existing crash in its first two programs.**). Measured from the
+armed `-p-` rows: 193,952 predicted FTs contain **520 multi-member windows (0.27%)**, in **3 of 204**
+programs. R11's way-hit loss, the `ways(L2) >= ways(L1)` capacity law and 2A.7e's abstention are all
+about states only a multi-member window can produce, so that gate proved less than it appeared to.
+
+**`tools/diag/bench_gate.sh`** adds `median / dhrystone / memcpy / mt-memcpy`, armed, each requiring
+**halt + exit 1 + the census's own VERDICT PASS + a zero process exit** — the laws stay asserts inside
+`transport_census.py` and the script is only a harness, because duplicating them is exactly how the
+census's printed identity came to lie today (fixed in `c588ffab82`). `retry_total` is reported, not
+budgeted: a retry is legal, an unrepairable one is not, and the halt is what tells them apart.
+
+- **`median` PASSes and carries the coverage**: `k histogram {0: 15598, 1: 409, 2: 2030, 3: 8259}` =
+  **10,289 windows with k>=2 of 26,296 (39.1%)**, ~20x the whole 204-program gate's multi-member traffic
+  in one run, at `cyc=48023 exit=1`, `retry_total 0`, `l1_subset_violation 0`.
+- **`memcpy` crashed**, and the crash is **older than this week**: `IndexError` in `_vet_l2_members`
+  selecting from R10's window-wide read (`bpred_unit_v2_cl.py:3165`) reproduces identically on the
+  pre-R11 control tree, inside 20,000 cycles. Filed as **#81**, with the mechanism (a 4-byte branch in a
+  window's last 2-byte slot puts its last-2-byte key at `slot_pos = 16`, outside a 16-slot read) and the
+  warning that the mirror-image arithmetic at a *negative* index would not raise and would read the wrong
+  counter silently. It is a ruling question first — does a straddling branch belong to the window at all.
+- **`dhrystone`**: the plan's "armed default halts at 35,313" does not reproduce — it fails to halt
+  inside 60,000 in *either* configuration (dark gives `accept == finalize == 37682`), so it is a stale
+  figure, not an armed cost. The leg gives it 400,000 cycles to produce a real one (#80; that run and
+  `mt-memcpy` were still in flight at commit time, so this leg is scored 1 PASS / 1 defect / 2 pending).
+
+***
+
 Last updated: 2026-10-08 (**grilling the two rulings #56 and §14.2 left open produced one new law, one
 closure, and a third correction to my own work.**). Docs + a tool line; no model behavior changed.
 
