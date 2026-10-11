@@ -7,7 +7,7 @@
 > **Sibling specs (shared):** [Scoreboard_Block_Spec.md](Scoreboard_Block_Spec.md), [PhysRegFile_Block_Spec.md](PhysRegFile_Block_Spec.md)
 > **gem5 reference:** `src/cpu/o3/iew.hh`, `src/cpu/o3/iew.cc` (dispatch path: `sortInsts`, `dispatchInsts`, `checkSignalsAndUpdate`, `skidInsert`, `skidBuffer`, `dispatchStatus`); ADR 0007
 
-Dispatch is the **control-plane** sub-block of IEW responsible for the Dispatch pipeline stage. It receives renamed instructions from Rename, routes them to the IQ and/or LSQ based on instruction type, manages the per-thread skid buffer that absorbs Rename inputs when dispatch stalls, and owns the 5-state per-thread dispatch FSM. Per ADR 0007, IEW is split into a control plane (Dispatch + IQ + IEW Control) and datapath siblings (ReadOperand, FUPool, LSQ, WriteBack). Dispatch owns **no datapath**: it performs no FU allocation, no execute, no writeback. It DOES own the skid buffer, the dispatch routing logic, the `iq_insert_*` / `lsq_insert_*` producer signals, and the dispatch-occupancy backward-bus signals (`iew_block`, `iew_unblock`, `bc_dispatched*`).
+Dispatch is the **control-plane** sub-block of IEW responsible for the Dispatch pipeline stage. It receives renamed instructions from Rename, routes them to the IQ and/or LSQ based on instruction type, manages the per-thread skid buffer that absorbs Rename inputs when dispatch stalls, and owns the 5-state per-thread dispatch FSM. Per ADR 0007, IEW is split into a control plane (Dispatch + IQ + IEW Control) and datapath siblings (ReadOperand, FUPool, LSQ, WriteBack). Dispatch owns **no datapath**: it performs no FU allocation, no execute, no writeback. It DOES own the skid buffer, the dispatch routing logic, the `iq_insert_*` / `lsq_insert_*` producer signals, the dispatch-cycle computation of the `{cluster_id, iq_local_id}` IQ-entry addressing pair from the returning `iq_dispatch` (ADR 0033, integrated by ADR 0043 §20 G-39 — §1.2, §2.4), and the dispatch-occupancy backward-bus signals (`iew_block`, `iew_unblock`, `bc_dispatched*`).
 
 ---
 
@@ -36,11 +36,14 @@ Dispatch is the **producer**; the IQ is the consumer (see [IQ_Block_Spec.md](IQ_
 | `iq_insert_src_ready[MaxWidth][MaxSrcRegs]` | MaxWidth × MaxSrcRegs | Dispatch → IQ | Per-slot per-source initial readiness (from `DynInst.readySrcIdx[]`). Drives IQ shadow scoreboard init at insert (IQ §3.1 `iqii_src_ready`). |
 | `iq_insert_qualifier[MaxWidth]` | 2 each | Dispatch → IQ | `00` = normal, `01` = non-speculative, `10` = barrier |
 | `iq_insert_size` | log2(MaxWidth+1) | Dispatch → IQ | Number of valid insert slots |
-| `iq_insert_full` | 1 | IQ → Dispatch | IQ full (insert rejected — gates atomicity check) |
-| `iq_insert_ack[MaxWidth]` | MaxWidth | IQ → Dispatch | Per-slot insert acknowledged |
+| ~~`iq_insert_full`~~ | ~~1~~ | ~~IQ → Dispatch~~ | ~~IQ full (insert rejected — gates atomicity check)~~ **STRUCK (ADR 0033, integrated by ADR 0043 §20 G-39).** The fire-and-forget aggregate full flag is superseded by the batched `iq_dispatch.rdy()` guard — true iff the cluster has at least `len(reqs)` free slots **counting pending inserts** (ruling note below); the atomicity check-before-insert (§3.1) reads that guard. |
+| ~~`iq_insert_ack[MaxWidth]`~~ | ~~MaxWidth~~ | ~~IQ → Dispatch~~ | ~~Per-slot insert acknowledged~~ **STRUCK (ADR 0033, integrated by G-39).** Acceptance without identity is superseded by the **return-value row** below — the slot is no longer chosen inside the IQ's `@update_ff` commit, unseen by the caller. |
+| `iq_insert_idx[MaxWidth]` | log2(ClusterIQSize) each | IQ → Dispatch | **Return value of the batched `iq_dispatch` (ADR 0033; integrated by ADR 0043 §20 G-39).** Per accepted slot, the IQ-entry **local index** allocated for the insert (combinational free-slot scan in index order, no state mutation; entries marked `valid=True` in the IQ's `@update_ff`). Dispatch computes the global ID `cluster_base + local_index` — and thereby the addressing pair `{cluster_id, iq_local_id}` — from it in the same cycle (§2.4), and puts the pair on the LSQ insert payloads (§1.3). |
 | `iq_free_entries` | log2(IQSize+1) | IQ → Dispatch | Available IQ entries (consumed for the atomicity check; the backward-bus broadcast `bc_free_iq_entries` is aggregated by IEW Control — see §1.5) |
 
-> **Signal-level view of `CalleeIfcCL` methods (H4 alignment):** The signal table above is a signal-level view of the `CalleeIfcCL` methods defined in IQ §3.1 (`insert`, `insertNonSpec`, `insertBarrier`, `recordProducer`). `iq_insert_full` is an aggregate full flag derived from the per-slot `rdy()` guards, used for the atomicity check-before-insert (§3.1). Per-slot acceptance is reflected on `iq_insert_ack[MaxWidth]` (= `insert.rdy()` per slot, IQ §3.1). The check-before-insert guarantees all inserts pass `rdy()` before any call is made, so per-slot NACKs do not occur in normal operation (matching gem5 `iew.cc:942-974` check-before-insert).
+> **Signal-level view of `CalleeIfcCL` methods (H4 alignment):** The signal table above is a signal-level view of the `CalleeIfcCL` methods defined in IQ §3.1 (`insert`, `insertNonSpec`, `insertBarrier`, `recordProducer`). ~~`iq_insert_full` is an aggregate full flag derived from the per-slot `rdy()` guards, used for the atomicity check-before-insert (§3.1). Per-slot acceptance is reflected on `iq_insert_ack[MaxWidth]` (= `insert.rdy()` per slot, IQ §3.1).~~ **STRUCK (ADR 0033, integrated by ADR 0043 §20 G-39):** the atomicity check-before-insert (§3.1) now reads the batched `iq_dispatch.rdy()` guard, and acceptance is the **return value** `iq_insert_idx[MaxWidth]` — the entry's local index (ruling note below). The check-before-insert guarantees all inserts pass `rdy()` before any call is made, so per-slot NACKs do not occur in normal operation (matching gem5 `iew.cc:942-974` check-before-insert).
+
+> **Returning `iq_dispatch` — Dispatch is the producer of `{cluster_id, iq_local_id}` (ADR 0033; integrated by ADR 0043 §20 G-39; the consumer-side statement of the same ruling is [IQ_Block_Spec.md](IQ_Block_Spec.md) §4.6 — this spec's producer half must match it exactly).** The fire-and-forget insert shape ~~(the slot chosen *inside* the IQ's `@update_ff` commit, the caller never learning it)~~ is **superseded**: the IQ's per-cluster dispatch-insert interface **returns the local index on insert**, and **Dispatch computes the global ID** `cluster_base + local_index` — hence the addressing pair `(cluster_id, iq_local_id)` — from that return, **and puts the pair on the LSQ's `insert_load`/`insert_store`** (§1.3), where the LSQ stores it on the uop record so the dispatch echo (`iq_dispatch_echo`, W1 — LSQv2 Block §3.1/§3.5(d), IQ §4.6) has a source on the record it addresses. Concretely, per ADR 0033: `iq_dispatch(reqs: List[IQDispatchReq]) -> List[int]` is a **batched** call — **one per non-empty cluster per cycle** (Dispatch groups its dispatch-width instructions by target cluster); the method body combinationally scans the cluster's free slots in index order and returns up to `len(reqs)` distinct local indices with **no state mutation** (entries marked `valid=True` in the IQ's `@update_ff`, the returned indices stored in the IQ's `pending_inserts` paired with their reqs); `rdy()` is true iff the cluster has at least `len(reqs)` free slots counting pending inserts, else Dispatch blocks and retries the same batch next cycle; and for each returned `local_index` Dispatch computes the global id `cluster_base + local_index` in the same `@update_once` — the pair is held on the dispatch-cycle scratch of §2.4 — and proceeds to producer dedup + `setProducer` on each dest (ADR 0033 §2). The pair then rides the insert ports (§1.3), the LSQ stores it on the uop record, and the echo addresses the entry with it. **Rejected alternative (ADR 0043 §20 G-39):** re-homing the fields on an in-LSQ record — it resurrects the per-uop parameter `VecUopEntries` was deleted for (G-5 already said so).
 
 ### 1.3 Dispatch → LSQ: `lsq_insert_*` (Combinational, dispatch cycle)
 
@@ -49,9 +52,9 @@ Dispatch is the **producer**; the LSQ is the consumer (see [LSQ_Block_Spec.md](L
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
 | `lsq_insert_load_valid` | 1 | Dispatch → LSQ | Insert load into LQ |
-| `lsq_insert_load_inst` | DynInstWidth | Dispatch → LSQ | Load instruction to insert |
+| `lsq_insert_load_inst` | DynInstWidth + `{cluster_id, iq_local_id}` | Dispatch → LSQ | Load instruction to insert, **carrying the IQ-entry addressing pair `{cluster_id, iq_local_id}`** — computed by Dispatch from the `iq_dispatch` return value in the same cycle (§1.2, §2.4; ADR 0043 §20 G-39). The LSQ stores the pair on the uop record so the dispatch echo (`iq_dispatch_echo`, W1 — LSQv2 Block §3.1/§3.5(d)) has a source — the same pair the scalar and vector execute ports already carry at issue. |
 | `lsq_insert_store_valid` | 1 | Dispatch → LSQ | Insert store into SQ |
-| `lsq_insert_store_inst` | DynInstWidth | Dispatch → LSQ | Store instruction to insert |
+| `lsq_insert_store_inst` | DynInstWidth + `{cluster_id, iq_local_id}` | Dispatch → LSQ | Store instruction to insert, **carrying `{cluster_id, iq_local_id}`** — same producer, same cycle (§1.2, §2.4; ADR 0043 §20 G-39), same LSQ-stores-it-on-the-uop-record contract. |
 | `lsq_insert_is_atomic` | 1 | Dispatch → LSQ | Atomic marker |
 | `lsq_insert_is_store_cond` | 1 | Dispatch → LSQ | Store-conditional marker |
 | `lsq_insert_full` | 1 | LSQ → Dispatch | LSQ full (combined; gates atomicity check) |
@@ -61,7 +64,7 @@ Dispatch is the **producer**; the LSQ is the consumer (see [LSQ_Block_Spec.md](L
 
 > **Signal-level view of `CalleeIfcCL` methods (H4 alignment):** The signal table above is a signal-level view of the `CalleeIfcCL` methods defined in LSQ §1.1 (`insert_load` / `insert_store`). `lsq_insert_full` is an aggregate full flag derived from the `rdy()` guards (`state_lq_count[tid] < LQSize` / `state_sq_count[tid] < SQSize`, LSQ §1.1). The check-before-insert guarantees all inserts pass `rdy()` before any call is made, so per-slot NACKs do not occur in normal operation (matching gem5 `iew.cc:942-974` check-before-insert).
 
-> **`dispatch_slot` (Design C, plan-set 2026-09-26, ADR 0042):** every `insert_load`/`insert_store` call carries `dispatch_slot=view_idx`, the dispatch loop's within-bundle index (0 = oldest in the batch). The LSQ uses it to decide same-cycle load/store age by a plain `<` (the retired same-cycle seqnum compare survives only as a raising checker). Alongside it, Dispatch passes `alloc_no=head_alloc_no` (P7 position key) and `rob_idx`. All four insert call sites pass `view_idx`.
+> **`dispatch_slot` (Design C, plan-set 2026-09-26, ADR 0042):** every `insert_load`/`insert_store` call carries `dispatch_slot=view_idx`, the dispatch loop's within-bundle index (0 = oldest in the batch). The LSQ uses it to decide same-cycle load/store age by a plain `<` (the retired same-cycle seqnum compare survives only as a raising checker). Alongside it, Dispatch passes `alloc_no=head_alloc_no` (P7 position key) and `rob_idx`. All four insert call sites pass `view_idx`. **Since ADR 0043 §20 G-39 the same calls also carry `{cluster_id, iq_local_id}`** (the `lsq_insert_load_inst`/`lsq_insert_store_inst` rows above) — the addressing key of the W1 dispatch echo, computed by Dispatch from the `iq_dispatch` return (§1.2).
 
 > **CL-baseline bandwidth limitation (M1):** The LSQ accepts one load and one store per cycle per thread (single `pending_ins_load` / `pending_ins_store` slot, LSQ §1.1). gem5 allows up to `dispatchWidth` loads/stores per cycle (`iew.cc:1015, 995, 1026`). For workloads with multiple same-type memory ops in one rename group, Dispatch will serialize them across cycles via skid buffering. To recover full gem5 bandwidth, the LSQ pending-insert slots should be widened to `MaxWidth` (recommended future change to the LSQ spec); Dispatch's interface and FSM already support this via the check-before-insert + skid mechanism. **This one-load-one-store-per-cycle bound is exactly what makes `dispatch_slot` sufficient as the same-cycle age key:** at most one load and one store can be pending for a thread in a cycle, so a plain slot compare orders that single pair (it generalizes if the pending slots are later widened, since `view_idx` orders the whole bundle).
 
@@ -137,6 +140,16 @@ Per-thread circular FIFO that bridges the Rename→IEW pipeline register latency
 
 > **Child-block internals** (IQ dependency graph, LSQ LQ/SQ) are specified in their own block specs. Dispatch does not re-specify them.
 
+### 2.4 IQ Allocation Scratch (dispatch-cycle, ADR 0043 §20 G-39)
+
+NOT `@update_ff` state — combinational within the dispatch cycle (`@update_once`), produced from the batched `iq_dispatch` return value (§1.2) and consumed by `setProducer` and by the LSQ insert payloads (§1.3, §3.1) in the same cycle. It is the scratch on which Dispatch **computes and holds** the global ID / addressing pair; the durable copy lives on the LSQ's uop record, not in Dispatch.
+
+| Variable | Type | Description |
+|----------|------|-------------|
+| `alloc_cluster[MaxWidth]` | log2(NumClusters) each | Per-slot target cluster of the IQ insert (the `cluster_id` half of the pair — `route_to_cluster(inst.opClass)`, IQ §5.1). |
+| `alloc_local_id[MaxWidth]` | log2(ClusterIQSize) each | Per-slot IQ-entry **local index** returned by the target cluster's batched `iq_dispatch` call (§1.2's `iq_insert_idx[MaxWidth]`). |
+| `iq_entry_pair[MaxWidth]` | `{cluster_id, iq_local_id}` | The addressing pair Dispatch holds for each inserted instruction this cycle: `cluster_id = alloc_cluster[slot]`, `iq_local_id = alloc_local_id[slot]`. Equivalently the returned `local_index` folded with `cluster_base` into the global ID `cluster_base + local_index` (ADR 0033) and back — the two spellings are the same value, one name for the Scoreboard producer bookkeeping (`setProducer`), one for the entry address. Consumed by the `lsq_insert_load_inst`/`lsq_insert_store_inst` payloads (§1.3) so the LSQ can store it on the uop record; cleared by the next dispatch cycle — Dispatch does not retain it. |
+
 ---
 
 ## 3. Functionalities
@@ -145,7 +158,7 @@ Per-thread circular FIFO that bridges the Rename→IEW pipeline register latency
 
 Routes each renamed instruction to IQ and/or LSQ based on its type. The first matching row determines routing; an instruction matches exactly one row. Extracted from IEW §3.1.
 
-**Atomicity (check-before-insert):** for instructions requiring both IQ and LSQ insertion (loads, stores, atomics), both must succeed in the same cycle or neither proceeds. The check is `!iq_insert_full && !lsq_insert_full` (for the relevant queue(s) — load → LQ, store/atomic → SQ). The per-queue full flags are derived from the free-entry counts: `lsq_lq_full = (lsq_free_lq_entries == 0)`, `lsq_sq_full = (lsq_free_sq_entries == 0)`. On failure, Dispatch blocks the thread and pushes the instruction into the skid buffer.
+**Atomicity (check-before-insert):** for instructions requiring both IQ and LSQ insertion (loads, stores, atomics), both must succeed in the same cycle or neither proceeds. The check is ~~`!iq_insert_full && !lsq_insert_full`~~ `iq_dispatch.rdy() && !lsq_insert_full` (for the relevant queue(s) — load → LQ, store/atomic → SQ): the IQ half is the **batched** `iq_dispatch.rdy()` guard — true iff the cluster has at least `len(reqs)` free slots **counting pending inserts** (§1.2's ruling note; ADR 0033, integrated by ADR 0043 §20 G-39) — the fire-and-forget `iq_insert_full` flag being struck; the LSQ half is unchanged. The per-queue full flags are derived from the free-entry counts: `lsq_lq_full = (lsq_free_lq_entries == 0)`, `lsq_sq_full = (lsq_free_sq_entries == 0)`. On failure, Dispatch blocks the thread and pushes the instruction into the skid buffer (and, on the IQ side, retries the **same batch** next cycle — §1.2).
 
 | Instruction Type | IQ Insertion | LSQ Insertion | IQ Qualifier | `setCanCommit` at dispatch |
 |------------------|--------------|---------------|--------------|----------------------------|
@@ -182,28 +195,46 @@ dispatchOne(inst, tid) -> Status:
     # Atomicity pre-check (check-before-insert). On failure, return STALLED;
     # the caller (§3.2) is responsible for block(tid): skid push + FSM transition
     # + iew_block assertion + iew_unblock deassertion (matching gem5 iew.cc:522-538).
+    # OLD: `if need_iq and iq_insert_full: return STALLED` — the fire-and-forget full
+    # flag is STRUCK (ADR 0033, integrated by ADR 0043 §20 G-39, §1.2).
     need_iq  = True
     need_lsq = inst.IsLoad or inst.IsStore or inst.IsAtomic or inst.IsStoreConditional
-    if need_iq  and iq_insert_full:  return STALLED
+    if need_iq  and not iq_dispatch.rdy():  return STALLED   # batched guard: free slots counting pending inserts (§1.2); the batch is retried unchanged next cycle
     if need_lsq and (inst.IsLoad  and lsq_lq_full or
                      (inst.IsStore or inst.IsAtomic or inst.IsStoreConditional) and lsq_sq_full):
         return STALLED
 
-    # Route to LSQ (if memory)
-    if inst.IsLoad:
-        lsq_insert_load_valid = 1;  lsq_insert_load_inst = inst
-    elif inst.IsStore or inst.IsAtomic or inst.IsStoreConditional:
-        lsq_insert_store_valid = 1; lsq_insert_store_inst = inst
-        lsq_insert_is_atomic      = inst.IsAtomic
-        lsq_insert_is_store_cond  = inst.IsStoreConditional
-
-    # Route to IQ with qualifier
+    # IQ allocation FIRST (ADR 0033 returning `iq_dispatch`, integrated by G-39): the
+    # (batched — one call per non-empty cluster per cycle, shown per-slot here for
+    # readability) insert RETURNS the entry's local index. Dispatch computes the global
+    # id / the (cluster_id, iq_local_id) pair in the same @update_once and HOLDS it on
+    # the §2.4 scratch — the fire-and-forget shape (slot chosen inside the IQ's
+    # @update_ff commit, caller never learning it) is superseded (§1.2). The pair must
+    # be in hand BEFORE the LSQ route below, since it rides the insert payload.
     if inst.IsBarrier:
         iq_insert_qualifier = 0b10        # barrier
     elif inst.IsAtomic or inst.IsStoreConditional or inst.IsNonSpeculative:
         iq_insert_qualifier = 0b01        # non-speculative
     else:
         iq_insert_qualifier = 0b00        # normal
+    local_index = iq_dispatch.insert(inst, iq_insert_qualifier)  # -> int: the IQ-entry LOCAL INDEX (return value, §1.2)
+    iq_entry_pair[slot] = {cluster_id: route_to_cluster(inst.opClass),
+                           iq_local_id: local_index}             # §2.4; global id = cluster_base + local_index (same cycle, for setProducer)
+
+    # Route to LSQ (if memory) — the inst payload carries {cluster_id, iq_local_id}
+    # (§1.3, G-39): the LSQ stores the pair on the uop record so the dispatch echo
+    # (iq_dispatch_echo, W1) has a source.
+    if inst.IsLoad:
+        lsq_insert_load_valid = 1;  lsq_insert_load_inst = inst
+        lsq_insert_load_inst.{cluster_id, iq_local_id} = iq_entry_pair[slot]
+    elif inst.IsStore or inst.IsAtomic or inst.IsStoreConditional:
+        lsq_insert_store_valid = 1; lsq_insert_store_inst = inst
+        lsq_insert_store_inst.{cluster_id, iq_local_id} = iq_entry_pair[slot]
+        lsq_insert_is_atomic      = inst.IsAtomic
+        lsq_insert_is_store_cond  = inst.IsStoreConditional
+
+    # Signal-level view of the IQ insert (§1.2); the allocation itself is the
+    # returning batched call above (ADR 0043 §20 G-39).
     iq_insert_valid = 1;  iq_insert_inst = inst
     iq_insert_src_ready[slot] = inst.readySrcIdx[]   # H1: explicit per-source readiness for IQ shadow scoreboard init (IQ §3.1, §3.10)
 
@@ -389,9 +420,10 @@ Cycle N (tick):
 |----------|--------|----------|
 | Forward pipeline register (input) | Registered (`renameToIEWDelay`) | `ri_valid`, `ri_insts`, `ri_size` |
 | Self-generated control (output) | Combinational | `iew_block`, `iew_unblock`, `bc_dispatched`, `bc_dispatched_to_lq`, `bc_dispatched_to_sq` |
-| Dispatch outputs (to IQ/LSQ) | Combinational (dispatch cycle) | `iq_insert_*`, `lsq_insert_*` |
+| Dispatch outputs (to IQ/LSQ) | Combinational (dispatch cycle) | `iq_insert_*`, `lsq_insert_*` (incl. the `{cluster_id, iq_local_id}` pair on the `lsq_insert_load_inst`/`lsq_insert_store_inst` payloads — §1.3, ADR 0043 §20 G-39) |
+| IQ allocation return (input, from IQ) | Combinational (dispatch cycle) | `iq_insert_idx[MaxWidth]` — the batched `iq_dispatch` local-index return; Dispatch computes and holds `(cluster_id, iq_local_id)` from it in the same cycle (§1.2, §2.4, ADR 0043 §20 G-39) |
 | Backward bus Commit→IEW (input) | Registered (`commitToIEWDelay`) | `bc_iew_squash`, `bc_iew_rob_squashing` |
-| Free-entry status (input, from IQ/LSQ) | Combinational | `iq_free_entries`, `lsq_free_lq_entries`, `lsq_free_sq_entries` |
+| Free-entry status (input, from IQ/LSQ) | Combinational | `iq_dispatch.rdy()` (batched, counting pending inserts — §1.2; ADR 0043 §20 G-39) / `iq_free_entries`, `lsq_free_lq_entries`, `lsq_free_sq_entries` |
 | IEW Control broadcast (input) | Combinational (control-plane) | `ic_squash`, `ic_drain` |
 
 ### 4.4 One-Shot / Sticky Notes
@@ -412,9 +444,10 @@ Cycle N (tick):
 Rename (rename_to_iew) → Dispatch
     ↓ sortInsts() demux by tid → insts[tid]
     ↓ per-instruction type routing (§3.1)
-    ├─→ IQ.insert (iq_insert_*, qualifier 00/01/10)
-    └─→ LSQ.insertLoad / insertStore (lsq_insert_*)
-    ↓ on IQ/LSQ full or BW exceeded → skidBuffer.push, iew_block to Rename
+    ├─→ IQ.iq_dispatch (batched per cluster; qualifier 00/01/10) — RETURNS local_index (§1.2, ADR 0043 §20 G-39)
+    │       ↓ same cycle: global id = cluster_base + local_index → (cluster_id, iq_local_id) held on §2.4 scratch
+    └─→ LSQ.insertLoad / insertStore (lsq_insert_* + {cluster_id, iq_local_id} on the inst payload — §1.3)
+    ↓ on IQ/LSQ full (batched rdy() fails / pending-insert shortfall) or BW exceeded → skidBuffer.push, iew_block to Rename
     ↓ on skid drain (Unblocking)      → iew_unblock to Rename
     ↓ bc_dispatched / bc_dispatched_to_lq / bc_dispatched_to_sq → Rename (accounting)
 ```
@@ -545,7 +578,7 @@ assert(numThreads     <= MaxThreads)
 | Skid buffer (push / pop / squash walk) | State (`@update_ff`) — committed at clock edge; the `@update_once` block buffers push/pop decisions into per-thread `pending_*` wires consumed by `@update_ff`. Squash is a multi-cycle pop-and-count walk at `SquashWidth` entries/cycle (M2, §3.3) — NOT a single-cycle bulk clear. |
 | `dispatchStatus[tid]` | State (`@update_ff`) — FSM transitions committed at clock edge. The `block(tid, insts_to_skid)` helper (§3.2) centralizes the Blocked transition + M4 `iew_block` guard + H2 `iew_unblock` deassert + skid push. |
 | `iew_block` / `iew_unblock` / `bc_dispatched*` | Combinational (`@update_once`) — self-generated control, point-to-point to Rename. `iew_block` guarded by M4 (only on Running/Idle → Blocked); `iew_unblock` explicitly deasserted by `block(tid)` (H2). |
-| `iq_insert_*` / `lsq_insert_*` | Combinational (`@update_once`) — `CallerIfcCL` calls to IQ/LSQ in the dispatch cycle. `iq_insert_src_ready[slot]` wired from `inst.readySrcIdx[]` (H1). |
+| `iq_insert_*` / `lsq_insert_*` | Combinational (`@update_once`) — `CallerIfcCL` calls to IQ/LSQ in the dispatch cycle. `iq_insert_src_ready[slot]` wired from `inst.readySrcIdx[]` (H1). **The IQ call is the returning batched `iq_dispatch` (ADR 0033, integrated by ADR 0043 §20 G-39) — its return (the entry's local index) and the `(cluster_id, iq_local_id)` pair Dispatch computes from it (§2.4) are same-cycle combinational values, not state; the pair is carried on the LSQ inst payloads (§1.3).** |
 | `iq_free_entries` / `lsq_free_lq_entries` / `lsq_free_sq_entries` (consumed) | Combinational read from IQ/LSQ — used for the atomicity check-before-insert |
 | `bc_iew_squash` / `bc_iew_rob_squashing` (consumed) | Registered backward-bus inputs — read in `checkSignalsAndUpdate()` (`@update_once`). `bc_iew_squash` directly drives the skid walk + `Squashing` entry (NOT `ic_squash` — see §1.5 note). |
 | `ic_squash` / `ic_drain` (consumed from IEW Control) | Combinational control-plane inputs — read in `checkSignalsAndUpdate()` (`@update_once`). `ic_squash` is for sub-block synchronization awareness only; it does NOT drive Dispatch's skid clear. |

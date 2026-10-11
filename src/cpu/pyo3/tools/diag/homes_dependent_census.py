@@ -78,7 +78,16 @@ STOP = re.compile(
     r"^(§|G-\d|M\d|R\d|C-\d|I\d|W\d|g-|BLK|F-\d|H\d|V\d|Q\d|\d|v\d|[-–—]|"
     r"ADR|XS|TLB|FIQ|PAR|MC-|Homes|Closed|RULED|AMENDED|Rejected)"
 )
-MIN_LEN = 4          # drop `vl`, `tid`, `n`, `e` — too generic to be a dependent
+
+# A ruling COINS names — column heads, clause names, test-file spellings. Writing
+# one inside a ruling must not make every file that carries that column a dependent;
+# that is the filename-as-identifier cascade in a new costume. These are schema
+# tokens, not identifiers of a mechanism.
+SCHEMA_TOKENS = {
+    "Written by", "Set / cleared by", "asserts:", "Homes:", "NOT dependents",
+    "Reset", "Meaning", "Port", "Payload", "Semantics", "Field",
+}
+MIN_LEN = 4  # SCHEMA_CHECK_POST applies after the head-word split          # drop `vl`, `tid`, `n`, `e` — too generic to be a dependent
 MAX_IDS = 60         # a ruling with more than this is over-specified; report, don't drown
 
 # `Homes:` names MECHANISM homes. These files carry §7 TEST obligations instead — a ruling
@@ -150,6 +159,24 @@ def parse_rulings(text: str) -> list[dict]:
     return rulings
 
 
+# A ruling's delivery CHECKLIST (`Homes:`, `NOT dependents`, `asserts:`) is not
+# mechanism. Reading identifiers out of it makes the checklist read itself:
+# naming a file's reason for being *not* a dependent turns that reason's
+# identifiers into ruling identifiers, which flags more files, whose reasons
+# name more identifiers -- an unbounded self-referential cascade. Identifiers
+# come from the ruling BODY only.
+CHECKLIST_MARKERS = ("Homes:", "NOT dependents", "asserts:")
+
+
+def ruling_body_only(body: str) -> str:
+    cut = len(body)
+    for m in CHECKLIST_MARKERS:
+        i = body.find(m)
+        if i != -1:
+            cut = min(cut, i)
+    return body[:cut]
+
+
 def identifiers(body: str) -> list[str]:
     """Backticked tokens that could be a cross-file dependent."""
 # A filename is a REFERENCE, never a rule identifier. Listing a spec in a
@@ -157,9 +184,9 @@ def identifiers(body: str) -> list[str]:
 # and flag every file that mentions it — that cascade happened live.
     SPEC_STEMS = {p.stem for p in SPECS.glob("*.md")}
     ids: list[str] = []
-    for tok in re.findall(r"`([^`\n]+)`", body):
+    for tok in re.findall(r"`([^`\n]+)`", ruling_body_only(body)):
         tok = tok.strip()
-        if len(tok) < MIN_LEN or STOP.match(tok):
+        if len(tok) < MIN_LEN or STOP.match(tok) or tok in SCHEMA_TOKENS:
             continue
         if "§" in tok or "/" in tok or tok.startswith("["):
             continue                      # `PSQ §3.1a`, `load/store`, `[g-*]`
@@ -170,7 +197,10 @@ def identifiers(body: str) -> list[str]:
         # a payload signature is a shape, not an identifier — take its head word
         if "(" in tok:
             tok = tok.split("(", 1)[0].strip()
-            if len(tok) < MIN_LEN or STOP.match(tok) or tok in ids:
+            # SCHEMA_CHECK_POST: a ruling may coin `Written by (single writer)` or
+            # `asserts: (co-occurrence predicates)`; the head word alone is still a
+            # schema token, and checking only the unsplit form let it through.
+            if len(tok) < MIN_LEN or STOP.match(tok) or tok in SCHEMA_TOKENS or tok in ids:
                 continue
         ids.append(tok)
     return ids[:MAX_IDS]

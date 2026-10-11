@@ -1,0 +1,404 @@
+{
+ "dangling": [
+  [
+   223,
+   "S20",
+   "20 M1",
+   "PSQ",
+   "3.1a",
+   "HISTORICAL(struck)"
+  ],
+  [
+   259,
+   "S20",
+   "20 G-5",
+   "Block",
+   "1.2",
+   "no heading"
+  ]
+ ],
+ "empty": [
+  [
+   134,
+   "S12-19",
+   "- **R5 \u2014 the I18 visibility hold, unifie",
+   "LRQ",
+   "1.2",
+   [
+    "sta_done",
+    "visibility_frontier"
+   ]
+  ],
+  [
+   134,
+   "S12-19",
+   "- **R5 \u2014 the I18 visibility hold, unifie",
+   "PSQ",
+   "3.6",
+   [
+    "sta_done",
+    "visibility_frontier"
+   ]
+  ],
+  [
+   136,
+   "S12-19",
+   "- **The row-6b park is REPLACED** \u2014 no i",
+   "LoadUnit",
+   "3.5",
+   [
+    "flushAfter",
+    "rob_idx",
+    "rob_idx + sre_id + pc",
+    "sre_id"
+   ]
+  ],
+  [
+   137,
+   "S12-19",
+   "- **Accepted cost (recorded per the ruli",
+   "Block",
+   "0",
+   []
+  ],
+  [
+   137,
+   "S12-19",
+   "- **Accepted cost (recorded per the ruli",
+   "PSQ",
+   "3.6",
+   []
+  ],
+  [
+   137,
+   "S12-19",
+   "- **Accepted cost (recorded per the ruli",
+   "VSQ",
+   "0",
+   []
+  ],
+  [
+   149,
+   "S12-19",
+   "- **G-3 \u2014 the retire-fact carrier.** **R",
+   "Block",
+   "2.6",
+   [
+    "executed",
+    "retire_ready_frontier"
+   ]
+  ],
+  [
+   151,
+   "S12-19",
+   "- **G-5 \u2014 the I16 site set.** **RULED:**",
+   "Block",
+   "0",
+   []
+  ],
+  [
+   151,
+   "S12-19",
+   "- **G-5 \u2014 the I16 site set.** **RULED:**",
+   "LoadUnit",
+   "0",
+   []
+  ],
+  [
+   151,
+   "S12-19",
+   "- **G-5 \u2014 the I16 site set.** **RULED:**",
+   "PSQ",
+   "3.3",
+   []
+  ],
+  [
+   151,
+   "S12-19",
+   "- **G-5 \u2014 the I16 site set.** **RULED:**",
+   "RAW",
+   "0",
+   []
+  ],
+  [
+   151,
+   "S12-19",
+   "- **G-5 \u2014 the I16 site set.** **RULED:**",
+   "RAW",
+   "3.3",
+   []
+  ],
+  [
+   151,
+   "S12-19",
+   "- **G-5 \u2014 the I16 site set.** **RULED:**",
+   "Parent",
+   "1.2b",
+   []
+  ],
+  [
+   152,
+   "S12-19",
+   "- **G-6 \u2014 the nuke-replay address source",
+   "LoadUnit",
+   "3.5",
+   [
+    "flushAfter",
+    "lrq_idx",
+    "rob_idx",
+    "rob_idx+sre_id+pc",
+    "sre_id"
+   ]
+  ],
+  [
+   162,
+   "S12-19",
+   "- **F1-B / [g-22] \u2014 the RAW fire's exact",
+   "PSQ",
+   "3.6",
+   []
+  ],
+  [
+   162,
+   "S12-19",
+   "- **F1-B / [g-22] \u2014 the RAW fire's exact",
+   "PSQ",
+   "3.9",
+   []
+  ],
+  [
+   162,
+   "S12-19",
+   "- **F1-B / [g-22] \u2014 the RAW fire's exact",
+   "StoreUnit",
+   "3.2",
+   []
+  ],
+  [
+   162,
+   "S12-19",
+   "- **F1-B / [g-22] \u2014 the RAW fire's exact",
+   "RAW",
+   "3.3",
+   []
+  ],
+  [
+   174,
+   "S12-19",
+   "- **R5 \u2014 G-11's free-at-accept is scoped",
+   "VectorLSQ",
+   "2",
+   [
+    "uops[]"
+   ]
+  ],
+  [
+   192,
+   "S12-19",
+   "- **Sizing (g-2, g-3, g-4, g-V3, S1a):**",
+   "Parent",
+   "2",
+   [
+    "MaxFlowNum",
+    "MaxThreads",
+    "MinimalLsqV2Config",
+    "NSQSize = MaxFlowNum",
+    "ORBSize = 4 < MaxFlowNum = 16",
+    "PSQCredits = PSQSize + ORBSize \u2265 MaxFlowNum",
+    "VecUopEntries = uopNum_max",
+    "ls_insts"
+   ]
+  ],
+  [
+   209,
+   "S12-19",
+   "- **`g-store-pc-carrier` \u2014 the two PSQ-s",
+   "PSQ",
+   "3.6",
+   [
+    "alloc_store",
+    "g-store-pc-carrier",
+    "nuke_out",
+    "rob_idx",
+    "storeList",
+    "store_pc",
+    "store_rob_idx",
+    "vsq_id"
+   ]
+  ],
+  [
+   227,
+   "S20",
+   "20 M5",
+   "Block",
+   "2.1",
+   [
+    "DTLBPorts = 7",
+    "ReqTagW",
+    "g-cc-split",
+    "g-frag1",
+    "is_frag1",
+    "is_frag1 = 0",
+    "is_frag1 = 1",
+    "l1_data"
+   ]
+  ],
+  [
+   247,
+   "S20",
+   "20 (idless)",
+   "Block",
+   "3",
+   []
+  ],
+  [
+   247,
+   "S20",
+   "20 (idless)",
+   "Parent",
+   "1.2b",
+   []
+  ],
+  [
+   247,
+   "S20",
+   "20 (idless)",
+   "VectorLSQ",
+   "1",
+   []
+  ],
+  [
+   261,
+   "S20",
+   "20 G-7 / G-8",
+   "LoadUnit",
+   "1.1",
+   [
+    "CONTEXT.md",
+    "WriteBack_Block_Spec",
+    "create_vec_load",
+    "lsq_execute_resp_result",
+    "lsq_execute_resp_result : RegDataWidth",
+    "rf_write",
+    "status.md"
+   ]
+  ],
+  [
+   261,
+   "S20",
+   "20 G-7 / G-8",
+   "StoreUnit",
+   "1.1",
+   [
+    "CONTEXT.md",
+    "WriteBack_Block_Spec",
+    "create_vec_load",
+    "lsq_execute_resp_result",
+    "lsq_execute_resp_result : RegDataWidth",
+    "rf_write",
+    "status.md"
+   ]
+  ],
+  [
+   261,
+   "S20",
+   "20 G-7 / G-8",
+   "VectorLSQ",
+   "1.1",
+   [
+    "CONTEXT.md",
+    "WriteBack_Block_Spec",
+    "create_vec_load",
+    "lsq_execute_resp_result",
+    "lsq_execute_resp_result : RegDataWidth",
+    "rf_write",
+    "status.md"
+   ]
+  ],
+  [
+   268,
+   "S20",
+   "20 G-13",
+   "TestbenchInjection",
+   "5",
+   [
+    "TestbenchInjection",
+    "execute_vec_load",
+    "execute_vec_store",
+    "ls_insts",
+    "ls_insts[rob_idx]",
+    "nsLsElem",
+    "per-uop value",
+    "pre-slice"
+   ]
+  ],
+  [
+   272,
+   "S20",
+   "20 G-17",
+   "VectorLSQ",
+   "1.2",
+   [
+    "16 = MaxFlowNum",
+    "FloatIQSize",
+    "IQ_Block_Spec",
+    "IntIQSize",
+    "LsInstEntries",
+    "NSQSize",
+    "VLQSize + VSQSize",
+    "VectorLsIqSize"
+   ]
+  ],
+  [
+   279,
+   "S20",
+   "20 G-18",
+   "VSQ",
+   "3.4",
+   [
+    "ADR:248",
+    "VSQSize = 128",
+    "a is older than b \u21d4 MSB",
+    "allocated",
+    "block_ref",
+    "e = 1",
+    "e = 2",
+    "log2"
+   ]
+  ],
+  [
+   279,
+   "S20",
+   "20 G-18",
+   "DTLBProbeCL",
+   "1",
+   [
+    "ADR:248",
+    "VSQSize = 128",
+    "a is older than b \u21d4 MSB",
+    "allocated",
+    "block_ref",
+    "e = 1",
+    "e = 2",
+    "log2"
+   ]
+  ],
+  [
+   285,
+   "S20",
+   "20 G-21",
+   "VectorLSQ",
+   "3.1",
+   [
+    "allocated",
+    "allocated \u2227 canWB \u2227",
+    "canWB",
+    "enq_alloc",
+    "entries[i].allocated",
+    "has_exception",
+    "link list empty",
+    "psLsElem > 0"
+   ]
+  ]
+ ]
+}

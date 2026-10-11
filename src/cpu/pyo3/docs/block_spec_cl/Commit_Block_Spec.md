@@ -38,7 +38,7 @@ Carries only squash/redirect information. Instruction completion is written dire
 | `ic_squash_seqnum[MaxThreads]` | SeqNumWidth | Squash boundary seqNum; **checker/diagnostic only** (§3.7) — it never decides the squash and must agree with the SRE cancel test. |
 | `ic_squash_rob_idx[MaxThreads]` | ROBIdxWidth | ROB slot of the instruction the squash is anchored at. Authoritative for the **memory-violation** path (`ic_mispredict_inst` empty); on the mispredict path the anchor comes from `ic_mispredict_inst[0].ic_misp_rob_idx` (ADR 0010). |
 | `ic_squash_sre_id[MaxThreads]` | SREIdWidth | SRE id of the requesting instruction, plumbed LSQ → IEW on the memory-violation path (the branch path carries it on `ic_mispredict_inst[0].ic_misp_sre_id`). Sentinel `-1` = not supplied; a missing id is a **hard error** at Commit's guard (SRE id 0 is a legal epoch). |
-| `ic_include_squash_inst[MaxThreads]` | MaxThreads | If true, include the squashing instruction in the squash |
+| `ic_include_squash_inst[MaxThreads]` | MaxThreads | If true, include the squashing instruction in the squash — the **range comparison selector**: `≥` (boundary dies) vs `>` (boundary survives), applied to the squash range the emission carries (ADR 0043 §20 G-38) |
 | `ic_branch_taken[MaxThreads]` | MaxThreads | Actual branch direction (mispredict only) |
 
 ### 1.2 Commit ↔ ROB (Combinational)
@@ -73,7 +73,7 @@ Carries only squash/redirect information. Instruction completion is written dire
 | `rob_squash_done[MaxThreads]` | MaxThreads | ROB → Commit | ROB squash walk complete |
 | `rob_entries_changed[MaxThreads]` | MaxThreads | ROB → Commit | One-cycle pulse when `count[tid]` changes (insert or retire); drives `bc_used_rob` |
 | `rob_youngest_seqnum[MaxThreads]` | SeqNumWidth × MaxThreads | ROB → Commit | Per-thread youngest valid seqNum (ADR 0001: ROB owns `youngest_seqnum`). **Checker/diagnostic only** since the SRE cancel test became the functional age guard (§3.7): Commit computes the retired seqnum verdict solely to raise on disagreement with the SRE verdict. |
-| `rob_sre_query()` | — | ROB → Commit | Combinational CalleeIfcCL read of the per-thread SRE list: `[{state, boundary, boundary_pos}]` per SRE (plus `alloc_count`, `tail_ptr`, `max_entries`). Always ready. Commit indexes **that one SRE** (`sre_id`, a 4:1 lookup — explicitly NOT a scan/CAM) to evaluate its IEW-squash cancel test (§3.7). This is the query's **second** consumer; the IQ's issue-time squash shadow was the first (ADR 0034 §6). |
+| `rob_sre_query()` | — | ROB → Commit | Combinational CalleeIfcCL read of the per-thread SRE list: `[{state, boundary, boundary_pos}]` per SRE (plus `alloc_count`, `tail_ptr`, `max_entries`) — `boundary_pos` is the SRE's **ROB-slot range** bound in position coordinates (the squash kills a range, ADR 0043 §20 G-38). Always ready. Commit indexes **that one SRE** (`sre_id`, a 4:1 lookup — explicitly NOT a scan/CAM) to evaluate its IEW-squash cancel test (§3.7). This is the query's **second** consumer; the IQ's issue-time squash shadow was the first (ADR 0034 §6). |
 
 ### 1.3 Commit ↔ RenameMap (Combinational)
 
@@ -133,7 +133,7 @@ During squash recovery Rename walks the ROB and pushes squashed instructions' ne
 | `bc_rename_squash[MaxThreads]` | MaxThreads | Squash signal |
 | `bc_rename_commit_seqnum[MaxThreads]` | SeqNumWidth | Last committed seqNum (valid when `bc_rename_squash` is deasserted) |
 | `bc_rename_squash_seqnum[MaxThreads]` | SeqNumWidth | Squash boundary seqNum (valid when `bc_rename_squash` is asserted) |
-| `bc_rename_squash_tail_pos[MaxThreads]` | PositionWidth | Alloc position of the ROB tail **at squash time** (`alloc_count - 1`), driven at every squash origin (trap / `squashAfter` / IEW corrective). The walk kills `(boundary_pos, tail_pos]`; IEW forwards this as the pre-squash upper bound of the `ic_squash` fan-out so FUPool/WB mark the full pre-squash in-flight population regardless of IQ residency (ADR-0048 Amendment 2026-09-29). `-1` = no bound. |
+| `bc_rename_squash_tail_pos[MaxThreads]` | PositionWidth | Alloc position of the ROB tail **at squash time** (`alloc_count - 1`), driven at every squash origin (trap / `squashAfter` / IEW corrective). The walk kills the position **range** `(boundary_pos, tail_pos]`; IEW forwards this as the pre-squash upper bound of the `ic_squash` fan-out so FUPool/WB mark the full pre-squash in-flight population regardless of IQ residency (ADR-0048 Amendment 2026-09-29). `-1` = no bound. |
 | `bc_rename_rob_squashing[MaxThreads]` | MaxThreads | ROB is actively squashing |
 | `bc_free_rob_entries[MaxThreads]` | log2(ROBSize+1) | Available ROB entries |
 | `bc_rob_empty[MaxThreads]` | MaxThreads | Single-cycle pulse: four-way conjunction (§3.9) |
@@ -146,6 +146,8 @@ During squash recovery Rename walks the ROB and pushes squashed instructions' ne
 | `bc_iew_squash[MaxThreads]` | MaxThreads | Squash signal. Drives the IQ to latch `bc_squash_boundary[tid]` for lazy squash (issue-time detection); the IQ does NOT walk instList on squash. |
 | `bc_iew_rob_squashing[MaxThreads]` | MaxThreads | ROB is actively squashing |
 | `bc_squash_boundary[MaxThreads]` | SeqNumWidth | Per-thread squash boundary seqNum sent to the IQ on any squash (branch mispredict, fault, trap). Control signal only — the IQ stores it and uses it for issue-time squash detection (lazy squash, no walk). Replaces any "IQ squash walk" behavior. |
+| `squash_vsq_snap[MaxThreads]` | `VSQIdW` = `IdxW(VSQSize) + 2` | **Squash-range emission (ADR 0043 §20 G-38):** the boundary ROB entry's dispatch-time **VSQ allocation frontier** `vsq_snap` (ROB §2.2) — read off the anchored slot at squash emission (`rob_entry(anchor).vsq_snap`, §3.7 — the ROB's arbitrary-index read, declared at ROB §1.6/§1.7) and driven out **alongside the boundary slot the squash names**, in the same emission branch as `bc_squash[tid]` (§3.7). Source: the ROB entry, not Commit state (§2.1's note). Valid on the emission cycle. It is the **VSQ-id range bound** the LSQ fan-out consumes directly (LSQParentCL §3.2 orders 2/3/7b/8 — `cancel_after`/`redirect_clean`/NSQ park/StoreSet), with `ic_include_squash_inst` selecting `≥` (boundary dies) vs `>` (boundary survives). No ~~`(rob_idx, uop_idx)`~~ pair and no `uop_idx` rides the squash path. |
+| `squash_lq_snap[MaxThreads]` | `LQIdW` = `IdxW(VLQSize) + 2` | **Squash-range emission (ADR 0043 §20 G-38; width per G-33):** the boundary ROB entry's dispatch-time **LQ allocation frontier** `lq_snap` (ROB §2.2) — read and driven exactly as `squash_vsq_snap` (§3.7; ROB §1.6/§1.7), same emission-cycle validity. It is the **LQ-position range bound** the LSQ fan-out consumes directly (LSQParentCL §3.2 orders 1/5 — the VLQ `boundary_pos` carry and the LRQ `squash_cancel` range), same `ic_include_squash_inst` `≥`/`>` selection. |
 | `bc_non_spec_seqnum[MaxThreads]` | SeqNumWidth | Release non-speculative instruction for issue. Carries the `scheduleNonSpec_seqnum` semantics — the ONLY Commit→IQ signal for non-speculative scheduling. The IQ uses it to look up `nonSpecInsts[seqnum]` and mark the entry ready to issue. |
 | `bc_strictly_ordered[MaxThreads]` | MaxThreads | Strictly-ordered instruction commit |
 | `bc_strictly_ordered_load[MaxThreads]` | StrictOrderedLoadWidth | Strictly-ordered load replay info |
@@ -206,6 +208,8 @@ During squash recovery Rename walks the ROB and pushes squashed instructions' ne
 | `fip_fifo[tid]` | FIFO | `freeingInProgress` buffer of physical registers |
 
 > **`youngestSeqNum` is NOT Commit state** (ADR 0001): ROB owns `rob_youngest_seqnum[MaxThreads]`; Commit consumes it as a ROB→Commit input (§1.2). Since the IEW-squash guard was re-keyed onto the SRE cancel test (§3.7), Commit uses it **only** as a raising checker against the SRE verdict — it never gates a squash.
+>
+> **The squash-range fields `vsq_snap`/`lq_snap` are ROB-entry fields, not Commit state (ADR 0043 §20 G-38).** The squash boundary is a **ROB slot**: each ROB entry stores the dispatch-time frontiers **`vsq_snap`** (the VSQ allocation frontier at dispatch) and **`lq_snap`** (the LQ allocation frontier) — two fields, not an array (the entry format is ROB §2's to declare). Commit reads them off the boundary entry at squash emission and drives them out **alongside `ic_squash_rob_idx`** (§3.7), with `ic_include_squash_inst` selecting the range comparison `≥` (boundary dies) vs `>` (boundary survives). The downstream fan-out (LSQParentCL §3.2) consumes the range directly — no ~~`(rob_idx, uop_idx)`~~ pair, no `uop_idx` anywhere on the squash path, no pair→key expansion.
 >
 > **`changedROBNumEntries` is NOT Commit state**: `bc_used_rob` is sourced directly from `rob_entries_changed` (ROB input).
 >
@@ -383,7 +387,8 @@ sre_id = ic_mispredict_inst[0].ic_misp_sre_id if ic_mispredict_inst else ic_squa
 assert sre_id >= 0                         # missing id is a HARD ERROR (no seqnum fall-back)
 req_pos = pos(requesting instruction)      # its own unoffset allocation position (ADR 0010)
 sre     = rob_sre_query()[tid]["sres"][sre_id]
-guard_reject = (sre["state"] == SQUASHING) and (req_pos > sre["boundary_pos"])
+guard_reject = (sre["state"] == SQUASHING) and (req_pos > sre["boundary_pos"])  # the SRE range bound, position (rob_idx) domain
+# req_pos / sre["boundary_pos"] are ROB-slot position coordinates — the same range domain the squash emission below carries (ADR 0043 §20 G-38).
 
 if ic_squash[tid] && commitStatus[tid] != TrapPending && !guard_reject:
     # boundary anchor: mispredict path = payload rob_idx (ic_misp_rob_idx,
@@ -391,6 +396,13 @@ if ic_squash[tid] && commitStatus[tid] != TrapPending && !guard_reject:
     squashed_inst = boundary seqNum (diagnostic mirror of the slot below)
     rob_squash_req = 1; rob_squash_rob_idx = anchor
     rob_squash_boundary_prev = ic_include_squash_inst[tid]
+    # G-38: the emission carries the boundary ROB entry's dispatch-time
+    # frontiers alongside ic_squash_rob_idx — two fields, not an array:
+    squash_vsq_snap = rob_entry(anchor).vsq_snap
+    squash_lq_snap  = rob_entry(anchor).lq_snap
+    # ic_include_squash_inst selects the range comparison:
+    #   true  -> >= (boundary dies)
+    #   false -> >  (boundary survives)
     bc_commit_pc[tid] = ic_next_pc[tid]
     bc_squash_inst[tid] = rob_find_inst(tid, squashed_inst)   # set for every IEW squash
     if ic_mispredict_inst[tid] valid:
@@ -404,6 +416,8 @@ if ic_squash[tid] && commitStatus[tid] != TrapPending && !guard_reject:
 ```
 
 > **SRE cancel test supersedes the seqnum age guard (plan-set 2026-09-26, Design A′, ADR 0042).** The retired guard `ic_squash_seqnum[tid] <= rob_youngest_seqnum[tid]` is now a **checker only**: Commit computes that seqnum verdict on every request and **raises** if it disagrees with the SRE verdict (`rob_youngest_seqnum` never gates a squash). The load-bearing reason the SRE form is faithful is that the SRE and the mispredict-report path agree by the time the report reaches Commit: `rob_squash` writes the SQUASHING transition in the ROB's tick-N `@update_ff`, so the SRE is authoritative from N+1, and IEW's single `pending_mispredict` slot guarantees two reports are ≥1 tick apart (zero margin, asserted). `sre_id` rides the same path `rob_idx`/`alloc_no` already take (ADR 0010); on the memory-violation path it is plumbed LSQ → IEW → `ic_squash_sre_id`. A request whose position is at or below the SRE's `boundary_pos` is NOT rejected, which is what lets a legitimate post-redirect report through (the mispredicting branch keeps its own boundary, `include=False`). See ADR 0042 for the soundness argument and the ADR 0034 §6 consumer note.
+
+> **The squash boundary is a ROB slot; the emission carries a range (ADR 0043 §20 G-38).** `ic_squash_rob_idx` names the boundary slot, and the emission carries the boundary ROB entry's dispatch-time frontiers **`vsq_snap`/`lq_snap`** (§2's note) **alongside it** — `ic_include_squash_inst` selects **`≥` (boundary dies) vs `>` (boundary survives)**. The downstream LSQ fan-out (LSQParentCL §3.2) consumes the range directly in each queue's key space; no ~~`(rob_idx, uop_idx)`~~ pair and no `uop_idx` rides the squash path (the pair form is struck with G-4's surviving-siblings squash key).
 
 `trapSquash` calls `squashAll(tid)`, which uses `lastCommitedSeqNum[tid]` if the ROB is empty, otherwise `rob_head_seqnum - 1`. It does **not** drive `bc_squash_inst`. `trapSquash` does **not** clear `fip_fifo[tid]` — the FIP FIFO is carried across superseding squashes (§3.10, M-C 2026-09-07). There is deliberately **no** point-in-time check at this site (a ring carried across a squash is legitimate, not a leak); the conservation asserts live at the real discard sites in §3.10 instead.
 
@@ -431,8 +445,9 @@ The drop/raise classification is:
    corrective must let its resolve through (that is the training path).
 2. **Stale-wrong-path drop (2026-09-29 amendment).** On a `rob_peek` miss,
    compute the resolve's branch position (unoffset allocation position, the SRE
-   `boundary_pos` domain) and the thread's active/most-recent squash boundary —
-   the minimum `boundary_pos` over the thread's SQUASHING SREs via
+   `boundary_pos` domain — the squash **range**'s position coordinates, ADR 0043
+   §20 G-38) and the thread's active/most-recent squash boundary —
+   the minimum `boundary_pos` (the range's lower bound) over the thread's SQUASHING SREs via
    `rob_sre_query` (superseding squashes lower SRE boundaries monotonically,
    ADR 0034 §3.2; an SRE stays SQUASHING until its epoch drains, which covers a
    walk that has finished but not drained). If the resolve's position is
