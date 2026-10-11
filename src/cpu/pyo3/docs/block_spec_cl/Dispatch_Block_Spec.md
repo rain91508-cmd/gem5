@@ -3,7 +3,7 @@
 > **Parent spec:** [IEW_Block_Spec.md](IEW_Block_Spec.md)
 > **Top spec:** [O3_Execution_Spec.md](O3_Execution_Spec.md)
 > **Sibling specs (control plane):** [IQ_Block_Spec.md](IQ_Block_Spec.md), [IEWControl_Block_Spec.md](IEWControl_Block_Spec.md)
-> **Sibling specs (datapath):** [ReadOperand_Block_Spec.md](ReadOperand_Block_Spec.md), [FUPool_Block_Spec.md](FUPool_Block_Spec.md), [LSQ_Block_Spec.md](LSQ_Block_Spec.md), [WriteBack_Block_Spec.md](WriteBack_Block_Spec.md)
+> **Sibling specs (datapath):** [ReadOperand_Block_Spec.md](ReadOperand_Block_Spec.md), [FUPool_Block_Spec.md](FUPool_Block_Spec.md), [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md), [WriteBack_Block_Spec.md](WriteBack_Block_Spec.md)
 > **Sibling specs (shared):** [Scoreboard_Block_Spec.md](Scoreboard_Block_Spec.md), [PhysRegFile_Block_Spec.md](PhysRegFile_Block_Spec.md)
 > **gem5 reference:** `src/cpu/o3/iew.hh`, `src/cpu/o3/iew.cc` (dispatch path: `sortInsts`, `dispatchInsts`, `checkSignalsAndUpdate`, `skidInsert`, `skidBuffer`, `dispatchStatus`); ADR 0007
 
@@ -47,7 +47,7 @@ Dispatch is the **producer**; the IQ is the consumer (see [IQ_Block_Spec.md](IQ_
 
 ### 1.3 Dispatch → LSQ: `lsq_insert_*` (Combinational, dispatch cycle)
 
-Dispatch is the **producer**; the LSQ is the consumer (see [LSQ_Block_Spec.md](LSQ_Block_Spec.md) §3). Extracted from IEW §1.10 (insert portion only — execute/commit/writeback signals belong to LSQ/WriteBack).
+Dispatch is the **producer**; the LSQ is the consumer (see [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md) §3.1 — the frozen insert ports). Extracted from IEW §1.10 (insert portion only — execute/commit/writeback signals belong to LSQ/WriteBack).
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|

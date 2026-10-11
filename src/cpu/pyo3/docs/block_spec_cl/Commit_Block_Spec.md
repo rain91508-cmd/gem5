@@ -335,7 +335,7 @@ else:
 > the canonical non-spec release semantics and **removes** the 2026-08-29
 > `non_spec_store_at_wb_head` "SC at WB head" release-barrier mechanism (deleted from the
 > model). The SC's SQ `canWB` is RELEASE-ONLY — set by the resulting
-> `nonSpecInstReady`→`non_spec_release`, never by `commit_stores` (LSQ_Block_Spec §1.13/§3.5).
+> `nonSpecInstReady`→`non_spec_release`, never by `commit_stores` ([LSQv2_LSQParentCL_SubBlock_Spec.md](LSQv2_LSQParentCL_SubBlock_Spec.md) §3.3 / [LSQv2_VirtualStoreQueue_SubBlock_Spec.md](LSQv2_VirtualStoreQueue_SubBlock_Spec.md) §3.2 — the R1-amended retire walk; v1 §1.13/§3.5 retired at the cutover).
 > The `iew_has_stores_to_wb` signal is retained for the fault/trap and interrupt gates
 > (§3.6) and the all-empty drain guard.
 

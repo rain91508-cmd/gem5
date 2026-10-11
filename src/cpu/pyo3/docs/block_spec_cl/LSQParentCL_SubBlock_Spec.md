@@ -1,6 +1,7 @@
 # LSQParentCL — Top-Level LSQ Wiring Sub-Block Spec
 
-> **Parent spec:** [LSQ_Block_Spec.md](LSQ_Block_Spec.md) (§1, §3, §6)
+> **SUPERSEDED (ADR 0043, LSQv2 cutover; was: the top-level LSQ wiring sub-block spec).** The live parent is [LSQv2_LSQParentCL_SubBlock_Spec.md](LSQv2_LSQParentCL_SubBlock_Spec.md) (the W1–W21 wiring table, the ordered squash fan-out, the recovery FSM). This file is retained as historical record only — do not implement from it. (DTLBProbeCL is the one v1 sub-block **kept + amended**; SQStoreCL/LQCoreCL/this file are replaced by the LSQv2 sub-block set.)
+> **Parent spec (superseded):** [LSQ_Block_Spec.md](LSQ_Block_Spec.md) (§1, §3, §6) — itself stamped SUPERSEDED; the live parent is [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md)
 > **ADRs:** [ADR 0015 — VIPT speculative L1 load](../superpowers/o3_execute/adr/0015-vipt-speculative-l1-load.md), [ADR 0013 — TLBI controller](../superpowers/o3_execute/adr/0013-full-tlbi-controller.md), [ADR 0021 — LSQ gap resolution: TLBI, snoop ReExec, split](../superpowers/o3_execute/adr/0021-lsq-gap-resolution-tlbi-snoop-split.md), [ADR 0024 — LSQ gap report resolution decisions](../superpowers/o3_execute/adr/0024-lsq-gap-report-resolution-decisions.md)
 > **CONTEXT.md:** [Physical-address dependency checking](../superpowers/o3_execute/CONTEXT.md), [VIPT speculative L1 load](../superpowers/o3_execute/CONTEXT.md), [LSQ 3-component decomposition](../superpowers/o3_execute/CONTEXT.md), [LSQ Round 10 — gap report resolution](../superpowers/o3_execute/CONTEXT.md) <!-- ADR 0024 -->
 

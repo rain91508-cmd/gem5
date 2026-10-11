@@ -1,6 +1,8 @@
 # LQCoreCL — Load Queue + Violation Detector + Forwarding Trigger Sub-Block Spec
 
-> **Parent spec:** [LSQ\_Block\_Spec.md](LSQ_Block_Spec.md) (§2.1, §2.5, §3.3, §3.7)  
+> **SUPERSEDED (ADR 0043, LSQv2 cutover; was: the LQ-side LSQ sub-block spec).** Split into the LSQv2 load-side set per [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md) §4/§8 ("split into VLQ / RAW / LRQ / LoadUnit (+ LQSupport)"): [LSQv2_VirtualLoadQueue_SubBlock_Spec.md](LSQv2_VirtualLoadQueue_SubBlock_Spec.md) (VLQ), [LSQv2_LoadQueueRAW_SubBlock_Spec.md](LSQv2_LoadQueueRAW_SubBlock_Spec.md) (RAW), [LSQv2_LoadQueueReplay_SubBlock_Spec.md](LSQv2_LoadQueueReplay_SubBlock_Spec.md) (LRQ), [LSQv2_LoadUnit_SubBlock_Spec.md](LSQv2_LoadUnit_SubBlock_Spec.md) (+ [LSQv2_LQSupport_SubBlock_Spec.md](LSQv2_LQSupport_SubBlock_Spec.md)). This file is retained as historical record only — do not implement from it. Authority: [ADR 0043](../superpowers/o3_execute/adr/0043-lsqv2-gather-scatter-cflow-psq-orb-nsq.md).
+
+> **Parent spec:** [LSQ\_Block\_Spec.md](LSQ_Block_Spec.md) (§2.1, §2.5, §3.3, §3.7) — **superseded parent**; the live parent is [LSQv2_Block_Spec.md](LSQv2_Block_Spec.md)  
 > **CONTEXT.md:** [Physical-address dependency checking](../superpowers/o3_execute/CONTEXT.md)
 
 The LQCoreCL is a sub-block of the LSQ responsible for load queue management, memory-ordering violation detection (called by SQStoreCL at store execute time), forwarding trigger (calls SQStoreCL for store-to-load forwarding), D-Cache response handling, and execute response to WriteBack. It owns LQ entries and the sticky violation state.

@@ -206,6 +206,34 @@ def lines_of(files: list[Path], listed: set[str]) -> list[tuple[str, str]]:
     return out
 
 
+def struck_spans(line: str) -> list[tuple[int, int]]:
+    """Half-open [start, end) character spans covered by ~~...~~ pairs."""
+    return [(m.start(), m.end()) for m in re.finditer(r"~~(.*?)~~", line)]
+
+
+def has_live(line: str, token: str) -> bool:
+    """True iff `token` occurs on the line OUTSIDE every ~~struck~~ span.
+
+    The line-granularity rule this replaces ("any line containing ~~ anywhere
+    is not-live") had a measured blind spot: one giant markdown row with a
+    struck mention early on masked an unstruck sentence later in the SAME row
+    asserting exactly the deleted form — Parent's `redirect_clean` payload
+    line passed `!boundary_vsq_id` that way while live text on the line still
+    declared the old payload.
+    """
+    tok = token.lower()
+    low = line.lower()
+    spans = struck_spans(line)
+    start = 0
+    while True:
+        i = low.find(tok, start)
+        if i < 0:
+            return False
+        if not any(s <= i < e for s, e in spans):
+            return True
+        start = i + 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -258,14 +286,13 @@ def main() -> int:
                                "evidence": bad[:3]})
                 continue
             if pr["kind"] == "absent":
-                # `!A` means "no LIVE line names A" -- not "A appears nowhere".
-                # A field the ruling DELETED legitimately survives as `~~A~~` in
-                # a supersession note, and a struck row is the set's own way of
-                # saying so. Reading `!A` as total absence made Gate 4 report
-                # FAIL for exactly the rulings that had deleted the field
-                # correctly, i.e. it could not tell "deleted" from "still live".
-                tok = pr["token"].lower()
-                live = [f for f, ln in rows if tok in ln.lower() and "~~" not in ln]
+                # `!A` means "no LIVE occurrence of A" -- not "A appears
+                # nowhere". A field the ruling DELETED legitimately survives as
+                # `~~A~~` in a supersession note. Liveness is per-OCCURRENCE
+                # (inside ~~...~~ spans), not per line: a struck mention early
+                # in a long table row must not mask an unstruck assertion of
+                # the deleted form later in the same row.
+                live = [f for f, ln in rows if has_live(ln, pr["token"])]
                 ok = not live
                 if not ok:
                     failures += 1
@@ -274,10 +301,10 @@ def main() -> int:
                                "evidence": live[:3]})
                 continue
             if pr["kind"] == "co-absent":
-                tok, others = pr["token"].lower(), [o.lower() for o in pr["others"]]
+                others = pr["others"]
                 live = [f for f, ln in rows
-                        if tok in ln.lower() and any(o in ln.lower() for o in others)
-                        and "~~" not in ln]
+                        if has_live(ln, pr["token"])
+                        and any(has_live(ln, o) for o in others)]
                 ok = not live
                 if not ok:
                     failures += 1
@@ -293,20 +320,22 @@ def main() -> int:
             # actually catches M4 -- no line names both `execute_vec_load` and
             # `field_idx`, because the load row lacks it -- and it does not fire
             # on the store row that legitimately has the field.
-            ant = pr["if"].lower()
-            need = [n.lower() for n in pr["then"]]
-            lrows = [(f, ln.lower()) for f, ln in rows]
-            if pr["kind"] == "all":
-                hits = [f for f, ln in lrows if ant in ln and all(i in ln for i in need)]
-            else:
-                hits = [f for f, ln in lrows if ant in ln and any(i in ln for i in need)]
+            # EXISTENTIAL co-occurrence on LIVE (unstruck) text, not universal,
+            # and not counting struck spans: a supersession note that quotes
+            # the old antecedent-and-consequent pair is a record of the OLD
+            # form, not evidence the NEW form is applied.
+            ant, need = pr["if"], pr["then"]
+            hits = [f for f, ln in rows
+                    if has_live(ln, ant)
+                    and (all(has_live(ln, n) for n in need) if pr["kind"] == "all"
+                         else any(has_live(ln, n) for n in need))]
             ok = bool(hits)
             if not ok:
                 failures += 1
             checks.append({"status": "ok" if ok else "FAIL",
                            "predicate": pr.get("raw", "")[:160],
                            "co_occurs_in": sorted(set(hits))[:4] if ok else [],
-                           "absent_from": sorted({f for f, ln in lrows if ant in ln})[:4],
+                           "absent_from": sorted({f for f, ln in rows if ant in ln})[:4],
                            "needs": need})
         report.append({"ruling": r["id"], "homes_files": len(listed),
                        "status": "ok" if all(c["status"] == "ok" for c in checks) else "FAIL",
