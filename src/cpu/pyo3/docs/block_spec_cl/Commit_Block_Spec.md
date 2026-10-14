@@ -152,7 +152,7 @@ During squash recovery Rename walks the ROB and pushes squashed instructions' ne
 | `bc_strictly_ordered[MaxThreads]` | MaxThreads | Strictly-ordered instruction commit |
 | `bc_strictly_ordered_load[MaxThreads]` | StrictOrderedLoadWidth | Strictly-ordered load replay info |
 | `bc_serialize_after_active[MaxThreads]` | MaxThreads | `SerializeAfter` instruction is at ROB head. Detection window exists between IQ dispatch and ROB-head arrival; cross-reference the `rob_insert_is_serialize_after[InsertWidth]` mitigation signal defined in the Rename/IQ specs. (CONTEXT.md Known Gap #10: never asserted in impl.) |
-| `nc_head_auth[MaxThreads]` | MaxThreads | **NC head-authorization (ADR 0043 §20 G-44).** True when the ROB head is an NC (`¬isCacheable`) **load whose pass is waiting to issue** — the head-publication term that authorizes the NC load's single access: the LoadUnit consumes it as its `head-authorization` input (LoadUnit §1.3, read for the NC pass's issue hold at §3.1 #3) and it gates **only** `¬isCacheable` passes — cacheable loads are unaffected, and it is not a `C_SO`/`C_ST` ordering verdict. Asserted from the same ROB-head read §3.2 step 3 / §3.5 already publish from, in the `bc_non_spec_seqnum`/`bc_serialize_after_active` head-publication form (§1.6's existing surface — **one term; no combinational LoadUnit→Commit read and no second head-comparison mechanism is added**). Effect: an NC/MMIO load holds until it is the ROB head — nothing older outstanding — then issues EXACTLY ONE access, completes and retires; interrupts drain around a completed access (R2's drain-then-trap already orders this way), and a pre-head squash re-executes it harmlessly (the pass never issued). |
+| ~~`nc_head_auth[MaxThreads]`~~ | — | **STRUCK as a Commit output (ADR 0043 §20 G-44 — the local-derivation ruling):** Commit drives no head-authorization term — the struck row's transport never existed (LoadUnit expected it "via parent", the parent has no mesh/publication row for it, and Block §3.1 has no port). **The one clause that replaces it: the head-authorization is a LOCAL DERIVATION at the consumer** — the NC pass derives it from the already-published head signal, the **parent status publication table's `rob_head` row** (a `rob_idx`; Block §3.6 / LSQParentCL §3.4 — the same published head the LoadUnit's `C_SO` gate already reads), **AND** its own **`¬isCacheable(memory_type)`** (E2's field) — no new port, no new FF, no combinational LoadUnit→Commit read and no second head-comparison mechanism; and **no "pass waiting to issue" clause exists on this side** (Commit cannot observe LoadUnit's issue state — that clause is deleted with the row). G-44's effect is unchanged: an NC/MMIO load holds until it is the ROB head — nothing older outstanding — then issues EXACTLY ONE access, completes and retires; interrupts drain around a completed access (R2's drain-then-trap already orders this way), and a pre-head squash re-executes it harmlessly (the pass never issued). |
 
 #### To Decode (Frontend)
 
@@ -179,10 +179,10 @@ During squash recovery Rename walks the ROB and pushes squashed instructions' ne
 
 | Signal | Width | Direction | Description |
 |--------|-------|-----------|-------------|
-| `int_controller_pending[MaxThreads]` | MaxThreads | Interrupt controller has a pending interrupt |
-| `int_controller_get[MaxThreads]` | FaultWidth | Pending interrupt fault object |
-| `int_controller_clear[MaxThreads]` | MaxThreads | Acknowledge/clear pending interrupt |
-| `int_process[MaxThreads]` | MaxThreads | Commit → CPU: take the pending interrupt |
+| `int_controller_pending[MaxThreads]` | MaxThreads | CPU → Commit | Interrupt controller has a pending interrupt |
+| `int_controller_get[MaxThreads]` | FaultWidth | CPU → Commit | Pending interrupt fault object |
+| `int_controller_clear[MaxThreads]` | MaxThreads | CPU → Commit | Acknowledge/clear pending interrupt |
+| `int_process[MaxThreads]` | MaxThreads | Commit → CPU | Take the pending interrupt |
 
 ---
 
@@ -212,7 +212,7 @@ During squash recovery Rename walks the ROB and pushes squashed instructions' ne
 >
 > **The squash-range fields `vsq_snap`/`lq_snap` are ROB-entry fields, not Commit state (ADR 0043 §20 G-38).** The squash boundary is a **ROB slot**: each ROB entry stores the dispatch-time frontiers **`vsq_snap`** (the VSQ allocation frontier at dispatch) and **`lq_snap`** (the LQ allocation frontier) — two fields, not an array (the entry format is ROB §2's to declare). Commit reads them off the boundary entry at squash emission and drives them out **alongside `ic_squash_rob_idx`** (§3.7), with `ic_include_squash_inst` selecting the range comparison `≥` (boundary dies) vs `>` (boundary survives). The downstream fan-out (LSQParentCL §3.2) consumes the range directly — no ~~`(rob_idx, uop_idx)`~~ pair, no `uop_idx` anywhere on the squash path, no pair→key expansion.
 >
-> **`nc_head_auth[tid]` is NOT Commit state (ADR 0043 §20 G-44).** It is a combinational product of the ROB-head read Commit already performs (§3.2 step 3 / §3.5's head publication) — no new FF and no new interface: the head-authorization output rides §1.6's existing To-IEW/IQ surface in the `bc_non_spec_seqnum`/`bc_serialize_after_active` head-publication form, feeding the NC load's issue hold (LoadUnit §1.3/§3.1 #3). It asserts only for an NC head whose pass is waiting; cacheable passes never read it.
+> ~~**`nc_head_auth[tid]` is NOT Commit state (ADR 0043 §20 G-44).** It is a combinational product of the ROB-head read Commit already performs (§3.2 step 3 / §3.5's head publication) — no new FF and no new interface: the head-authorization output rides §1.6's existing To-IEW/IQ surface in the `bc_non_spec_seqnum`/`bc_serialize_after_active` head-publication form, feeding the NC load's issue hold (LoadUnit §1.3/§3.1 #3). It asserts only for an NC head whose pass is waiting; cacheable passes never read it.~~ **STRUCK with the §1.6 output row (ADR 0043 §20 G-44, local-derivation ruling): there is no `nc_head_auth` term — Commit state or output — left to annotate; the single clause is §1.6's struck row: the NC head-authorization is a LOCAL DERIVATION at the consumer, from the parent status publication table's `rob_head` row (Block §3.6 / LSQParentCL §3.4) AND the pass's own `¬isCacheable(memory_type)` (§3.2 step 3 / §3.5's head read is the head publication it consumes).**
 >
 > **`changedROBNumEntries` is NOT Commit state**: `bc_used_rob` is sourced directly from `rob_entries_changed` (ROB input).
 >
@@ -284,6 +284,8 @@ Up to `commitWidth` instructions are attempted for the selected thread. Each ite
 9. If `commitHead` returns false, **break** the loop.
 
 > **`rob_retire_ack` semantics (m2):** `rob_retire_ack` means "request processed" (always 1 when `rob_retire_req` is asserted), not "at least one instruction retired." Use `rob_retire_count_actual` for the latter.
+
+> **The existing head publication is what the NC hold consumes (ADR 0043 §20 G-44):** step 3's ROB-head read — §3.5's head publication, the same read — is the head term the NC pass reads at the consumer as the parent status publication table's `rob_head` row (a `rob_idx`; Block §3.6 / LSQParentCL §3.4) ANDed there with its own `¬isCacheable(memory_type)`, and Commit publishes no `nc_head_auth` output for it (§1.6's struck row — no new port, no new FF).
 
 ### 3.3 `commitHead()` Return Cases
 

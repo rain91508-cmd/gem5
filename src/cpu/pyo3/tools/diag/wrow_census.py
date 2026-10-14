@@ -131,8 +131,13 @@ def idents(text: str, skip: frozenset[str] | set[str] = frozenset()) -> set[str]
     out: set[str] = set()
     for tok in BACKTICK_RE.findall(live(text)):
         tok = tok.strip()
-        if "§" in tok or tok.startswith("[") or "." in tok or "/" in tok:
-            continue                      # `PSQ §1.1`, `[g-*]`, `test_*.py`, `load/store`
+        # Strip section references IN PLACE rather than dropping the whole span:
+        # a callee may declare its payload in one backtick span that also names
+        # a section (`(tid, vsq_id) §3.3`), and dropping the span forced the
+        # callee set to ∅ — W4b's FAIL was this artifact, not a seam.
+        tok = re.sub(r"§[0-9A-Za-z.,\s]*", " ", tok).strip()
+        if not tok or tok.startswith("[") or "." in tok or "/" in tok:
+            continue                      # `[g-*]`, `test_*.py`, `load/store`
         head = tok.split("(", 1)[0].strip()
         words = IDENT_RE.findall(tok)
         for w in words:
