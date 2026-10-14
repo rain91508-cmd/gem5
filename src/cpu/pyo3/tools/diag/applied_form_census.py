@@ -152,6 +152,7 @@ def parse_asserts(clause: str) -> list[dict]:
     """Canonical `asserts:` grammar -> structured predicates.
 
         `A` => `B`       some line in the listed homes names both
+        `A`@File => `B`  some line IN File specifically names both (G-47)
         `A` => `B|C`     some line names A and (B or C)
         !`A`             no LIVE (unstruck) line in the listed homes names A
         !`A` => `B`      no LIVE line names both A and B (co-absence)
@@ -183,13 +184,14 @@ def parse_asserts(clause: str) -> list[dict]:
         if m:
             preds.append({"kind": "absent", "token": m.group(1), "raw": part})
             continue
-        m = re.fullmatch(r"`([^`]+)`\s*=>\s*(.+)", part)
+        m = re.fullmatch(r"`([^`]+)`(?:@([A-Za-z0-9_]+))?\s*=>\s*(.+)", part)
         if m:
-            ant, cons = m.group(1), m.group(2)
+            ant, home, cons = m.group(1), m.group(2), m.group(3)
             alts = [c.strip().strip("`") for c in cons.split("|")]
             alts = [a for a in alts if a]
             if alts:
-                preds.append({"kind": "any", "if": ant, "then": alts, "raw": part})
+                preds.append({"kind": "any", "if": ant, "then": alts,
+                              "home": home, "raw": part})
                 continue
         preds.append({"kind": "UNPARSEABLE", "raw": part})
     return preds
@@ -324,8 +326,26 @@ def main() -> int:
             # and not counting struck spans: a supersession note that quotes
             # the old antecedent-and-consequent pair is a record of the OLD
             # form, not evidence the NEW form is applied.
+            #
+            # `A@File => B` scopes the co-occurrence to File specifically
+            # (G-47) -- the hole-(i) fix: existential-over-union let one good
+            # line in Block satisfy a predicate while a sibling home kept stale
+            # text (the measured G-30 failure mode). File matches on the spec
+            # stem, case-insensitive substring, like listed_files().
             ant, need = pr["if"], pr["then"]
-            hits = [f for f, ln in rows
+            home = pr.get("home")
+            srows = rows
+            if home:
+                h = home.lower()
+                srows = [(f, ln) for f, ln in rows
+                         if h in f.lower().rsplit(".md", 1)[0].lower()]
+                if not srows:
+                    unparseable += 1
+                    checks.append({"status": "UNPARSEABLE",
+                                   "raw": pr.get("raw", "")[:160] +
+                                          f" [home {home!r} matched no spec file]"})
+                    continue
+            hits = [f for f, ln in srows
                     if has_live(ln, ant)
                     and (all(has_live(ln, n) for n in need) if pr["kind"] == "all"
                          else any(has_live(ln, n) for n in need))]
