@@ -37,6 +37,22 @@ Two resolution extras, both driven by what the table itself states:
     when the W-row's prose spells the method differently (W12 `commit_stores`
     → VSQ `retire_walk`; W16 `tlbi_inv`/`mark_stale`).
 
+Three ruled resolutions, all driven by markers / homes the specs state:
+
+  * `[non-port]` — a W-row (or, for W13, a §3.2 order row) whose Edge or
+    Payload cell contains the literal `[non-port]` is RESOLVED (counts as
+    OK, no payload comparison). A scoped marker — `[non-port] (... <Alias>
+    half only ...)` — resolves only the named half's callee (W18b's
+    StoreUnit half); every other half still compares normally.
+  * Block §3.1 fallback — a row whose callee has no matching child
+    Port/Payload row (W8, W11, W18a) falls back to comparing the W-row's
+    payload set against Block §3.1's Signature-column row for the named
+    method/port. The comparison is still SET EQUALITY — a mismatch still
+    FAILs. No new exemption, no loosening.
+  * `[external]` — a row so marked (W10) resolves against Block §3.1's
+    out-port row for the named port (`dcache_store_pa_req`): payload sets
+    compared with set equality as above. A mismatch still FAILs.
+
 Normalisation (symmetric on both sides, documented because it decides what
 "the set" means):
   * struck spans (`~~...~~`) are history, not payload — removed first;
@@ -72,6 +88,8 @@ REPO = Path(__file__).resolve().parents[5]                              # .../ge
 DOCS = REPO / "src" / "cpu" / "pyo3" / "docs"
 SPECS = DOCS / "block_spec_cl"
 PARENT = SPECS / "LSQv2_LSQParentCL_SubBlock_Spec.md"
+BLOCK = SPECS / "LSQv2_Block_Spec.md"
+BLOCK_STEM = "Block §3.1"          # synthetic callee stem for Block §3.1 fallback pairs
 
 # Same alias map as Gates 3-4 (applied_form_census.py / homes_dependent_census.py):
 # an Edge cell says "PSQ", the stem is "LSQv2_PhysicalStoreQueue".
@@ -271,6 +289,97 @@ def port_rows(spec_text: str) -> list[dict]:
     return out
 
 
+def block31_rows(block_text: str) -> list[dict]:
+    """Block §3.1 rows: one entry per port named in the Port column.
+
+    The Signature (condensed) column IS the comparable home — a W-row whose
+    callee has no child Port/Payload row compares against it with the same
+    set equality as a child port row. A Port cell naming several ports
+    (`dcache_load_resp / dcache_store_resp / dcache_va_probe_resp`) yields one
+    entry per port, each carrying the whole Signature cell; the per-method
+    segment (below) splits it when the named method is a signature head
+    (`LoadDCacheResp`, `StoreDCacheResp`) rather than a port name.
+    """
+    out: list[dict] = []
+    body = section_lines(block_text, "3.1")
+    if body is None:
+        return out
+    for header, rows in parse_tables(body):
+        if not header or re.sub(r"[*_]", "", header[0]).strip().lower() != "port":
+            continue
+        sig_idx = next((n for n, h in enumerate(header)
+                        if re.search(r"signature", re.sub(r"[*_]", "", h), re.I)), None)
+        if sig_idx is None:
+            continue
+        for cells in rows:
+            if not cells or not cells[0] or sig_idx >= len(cells):
+                continue
+            names = BACKTICK_RE.findall(live(cells[0]))
+            ports = []
+            for nm in names:
+                head = nm.split("(", 1)[0].strip()
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", head) and head not in ports:
+                    ports.append(head)
+            if not ports:
+                continue                      # "Status reads" — no port name
+            sig = cells[sig_idx]
+            for port in ports:
+                out.append({"port": port, "payload": sig,
+                            "sig_heads": signature_heads(sig)})
+    return out
+
+
+def block_payload_for(brow: dict, method: str) -> str:
+    """The Signature text a `method` compares against: the per-head segment
+    when the method is a signature head (`LoadDCacheResp`), the whole cell
+    when it is a port name (`violation_signal`, `insert_load`) — the
+    Signature cell never restates the port name, so there is no segment
+    to take."""
+    if method in brow["sig_heads"]:
+        return segment_for(brow["payload"], brow["sig_heads"]).get(method, brow["payload"])
+    return brow["payload"]
+
+
+def block_candidates(payload: str, block_index: dict) -> list[str]:
+    """Method/port names the payload mentions, in payload order, that exist
+    in Block §3.1 (as a Port-column name or a Signature head)."""
+    out: list[str] = []
+    for tok in BACKTICK_RE.findall(live(payload)):
+        tok = tok.strip()
+        if "§" in tok or tok.startswith("["):
+            continue
+        head = tok.split("(", 1)[0].strip()
+        if (re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", head)
+                and head in block_index and head not in out):
+            out.append(head)
+    return out
+
+
+def nonport_scope(edge: str, payload: str) -> tuple[str, str | None]:
+    """The `[non-port]` marker on a W-row: ("all", None) for a whole-row
+    marker, ("scoped", <alias>) for `[non-port] (... <Alias> half only ...)`,
+    ("none", None) when the row carries no marker. Struck markers are
+    history — only LIVE text counts."""
+    text = live(edge) + "\n" + live(payload)
+    if "[non-port]" not in text:
+        return ("none", None)
+    m = re.search(r"([A-Za-z][A-Za-z0-9_]*)\s+half only", text)
+    if m:
+        return ("scoped", m.group(1))
+    return ("all", None)
+
+
+def compare_payloads(parent_text: str, callee_text: str, method: str,
+                     skip: set[str]) -> tuple[bool, list[str], list[str]]:
+    """Set-equality comparison shared by the Block §3.1 paths: the parent
+    segment's LIVE backticked identifier set against the callee text's."""
+    p_set = idents(parent_text, skip)
+    c_set = idents(callee_text, skip)
+    only_p = sorted(p_set - c_set)
+    only_c = sorted(c_set - p_set)
+    return (not only_p and not only_c, only_p, only_c)
+
+
 # --------------------------------------------------------------------------
 # the parent §1.2b W-row table
 # --------------------------------------------------------------------------
@@ -379,7 +488,7 @@ def payload_mentions(payload: str) -> set[str]:
 # --------------------------------------------------------------------------
 
 def check_row(row: dict, index: dict[str, list[dict]], spec_cache: dict[str, str],
-              all_port_names: set[str]) -> dict:
+              all_port_names: set[str], block_index: dict[str, list[dict]] | None = None) -> dict:
     num = row["num"]
     payload = row["payload"]
     edge = row["edge"]
@@ -387,6 +496,7 @@ def check_row(row: dict, index: dict[str, list[dict]], spec_cache: dict[str, str
         "row": num, "producer": row["producer"], "edge": edge[:120],
         "status": "UNRESOLVED", "comparisons": [], "unresolved": [], "notes": [],
     }
+    block_index = block_index or {}
 
     def add_unresolved(msg: str) -> None:
         if msg not in result["unresolved"]:
@@ -410,6 +520,49 @@ def check_row(row: dict, index: dict[str, list[dict]], spec_cache: dict[str, str
         return check_reference_rows(row, ref.group(1), index, spec_cache, all_port_names,
                                     result)
 
+    # (2b) `[external]` — resolve against Block §3.1's out-port row for the
+    # named port (W10 `dcache_store_pa_req`): set equality, a mismatch FAILs.
+    if "[external]" in live(payload) or "[external]" in live(edge):
+        for method in block_candidates(payload, block_index):
+            brows = [b for b in block_index[method] if b["port"] == method]
+            if not brows:
+                continue                      # a Signature head, not a port
+            skip = all_port_names | {method}
+            ok, only_p, only_c = compare_payloads(
+                payload, block_payload_for(brows[0], method), method, skip)
+            result["comparisons"].append({
+                "method": method, "callee": BLOCK_STEM, "via": "external", "ok": ok,
+                "only_in_parent": only_p, "only_in_callee": only_c,
+            })
+        if result["comparisons"]:
+            if any(not c["ok"] for c in result["comparisons"]):
+                result["status"] = "MISMATCH"
+            else:
+                result["status"] = "OK"
+            return result
+        result["unresolved"].append(
+            "marked [external] but no Block §3.1 port is named in the payload")
+        result["status"] = "UNRESOLVED"
+        return result
+
+    # (2c) `[non-port]` — whole-row marker resolves the row outright; a
+    # scoped marker (`<Alias> half only`) resolves only that half's callee,
+    # every other half still compares normally below.
+    scope, scoped_alias = nonport_scope(edge, payload)
+    scoped_stem: str | None = None
+    if scope == "all":
+        result["comparisons"].append({
+            "method": "[non-port]", "callee": "—", "via": "non-port", "ok": True,
+            "only_in_parent": [], "only_in_callee": [],
+        })
+        result["status"] = "OK"
+        return result
+    if scope == "scoped" and scoped_alias is not None:
+        for alias, stem in ALIASES:
+            if alias.lower() == scoped_alias.lower():
+                scoped_stem = stem
+                break
+
     def ports_of(stem: str) -> list[dict]:
         return index.get(stem, [])
 
@@ -431,7 +584,14 @@ def check_row(row: dict, index: dict[str, list[dict]], spec_cache: dict[str, str
         return not re.search(r"(?<![A-Za-z0-9])W\d+[a-z]?(?![A-Za-z0-9])", cell)
 
     pairs: list[tuple[str, str, str, str]] = []      # (method, stem, how, payload-cell)
+    block_rows_by_method: dict[str, dict] = {}
+    block_methods_added: set[str] = set()
     for s in stems:
+        if scoped_stem is not None and s == scoped_stem:
+            # W18b's StoreUnit half: the marker resolves this half as
+            # non-port; the other halves still compare normally below.
+            pairs.append(("[non-port]", s, "non-port", payload))
+            continue
         rows = ports_of(s)
         matched_here = []
         for pr in rows:
@@ -448,6 +608,18 @@ def check_row(row: dict, index: dict[str, list[dict]], spec_cache: dict[str, str
             for pr in rev:
                 pairs.append((pr["port"], s, "caller-citation", payload))
             if not rev:
+                # Block §3.1 fallback — the callee has no matching child
+                # Port/Payload row, but the payload names a Block §3.1
+                # method/port (W8/W11/W18a): compare against the
+                # Signature-column row, set equality, a mismatch FAILs.
+                for method in block_candidates(payload, block_index):
+                    if method in block_methods_added:
+                        continue
+                    block_methods_added.add(method)
+                    block_rows_by_method[method] = block_index[method][0]
+                    pairs.append((method, BLOCK_STEM, "block-§3.1", payload))
+                if block_methods_added:
+                    continue
                 named = [h for h in heads if h in all_port_names]
                 if named and any(h in spec_cache.get(s, "") for h in named):
                     result["notes"].append(
@@ -474,7 +646,9 @@ def check_row(row: dict, index: dict[str, list[dict]], spec_cache: dict[str, str
 
     # (4) compare.
     methods_present = []
-    for m, _, _, _ in pairs:
+    for m, _, how, _ in pairs:
+        if how == "non-port":
+            continue                      # no payload to segment for a marker
         if m not in methods_present:
             methods_present.append(m)
     segs = segment_for(payload, methods_present)
@@ -483,6 +657,22 @@ def check_row(row: dict, index: dict[str, list[dict]], spec_cache: dict[str, str
         if (method, stem) in seen:
             continue
         seen.add((method, stem))
+        skip = all_port_names | {method}
+        if how == "non-port":
+            result["comparisons"].append({
+                "method": "[non-port]", "callee": stem, "via": how, "ok": True,
+                "only_in_parent": [], "only_in_callee": [],
+            })
+            continue
+        if stem == BLOCK_STEM:
+            brow = block_rows_by_method[method]
+            ok, only_p, only_c = compare_payloads(
+                segs.get(method, payload), block_payload_for(brow, method), method, skip)
+            result["comparisons"].append({
+                "method": method, "callee": stem, "via": how, "ok": ok,
+                "only_in_parent": only_p, "only_in_callee": only_c,
+            })
+            continue
         pr = next(pr for pr in index[stem] if pr["port"] == method)
         skip = all_port_names | {method}
         parent_set = idents(segs.get(method, payload), skip)
@@ -544,6 +734,16 @@ def check_reference_rows(row: dict, section: str, index, spec_cache,
         stems = [s for s in alias_stems(child_cell) if s != "LSQv2_LSQParentCL"]
         sub = {"sub": f"{num} order {order}", "child": re.sub(r"[*_]", "", child_cell)[:40],
                "status": "UNRESOLVED", "comparisons": [], "unresolved": []}
+        if "[non-port]" in live(action):
+            # A §3.2 order row marked [non-port] (3b/3c/7b/7c) is RESOLVED
+            # — no port seam to compare, even when the child names no spec.
+            sub["comparisons"].append({
+                "method": "[non-port]", "callee": sub["child"], "ok": True,
+                "only_in_parent": [], "only_in_callee": [],
+            })
+            sub["status"] = "OK"
+            result["comparisons"].append(sub)
+            continue
         if not stems:
             name = unmatched_names(child_cell) or [re.sub(r"[*_]", "", child_cell)[:30]]
             sub["unresolved"].append(
@@ -647,11 +847,19 @@ def main() -> int:
         print(f"ERROR: no CalleeIfcCL port tables found under {SPECS}", file=sys.stderr)
         return 2
 
+    # Block §3.1's Signature column, indexed by Port-column name and by
+    # Signature head — the fallback home for W-rows whose callee has no
+    # matching child Port/Payload row, and the home for [external] rows.
+    block_index: dict[str, list[dict]] = {}
+    for brow in block31_rows(read(BLOCK)):
+        for key in {brow["port"]} | set(brow["sig_heads"]):
+            block_index.setdefault(key, []).append(brow)
+
     report = []
     for row in wrows:
         if args.row and args.row.lower() not in row["num"].lower():
             continue
-        report.append(check_row(row, index, spec_cache, all_port_names))
+        report.append(check_row(row, index, spec_cache, all_port_names, block_index))
 
     n_cmp = sum(len(r["comparisons"]) for r in report)
     ok_rows = [r for r in report if r["status"] == "OK"]

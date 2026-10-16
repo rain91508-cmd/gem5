@@ -65,6 +65,12 @@ Carries load/store/AMO/SC execution results from the LSQ. Loads are async (D-Cac
 | `create_vec_load.data` | `VLEN` | **The `VLEN`-wide gathered value** (Block §3.5(b): "`data` is `VLEN` bits"). **This is the `rf_write_data[VecReg][p]` of §1.5** — the value WriteBack commits at N+1. Its assembly (mask / `vta` / `vstart` against `old_vd`) is the MergeBuffer's (MergeBuffer §3.2); **PhysRegFile write mechanics stay here** (MergeBuffer §5, out of scope there) |
 | `create_vec_load.vl_new` | element index (`None` on normal completion) | V16 first-fault truncation echo, fired by the **truncating uop only** (ADR §17 `g-V9`; Block §3.5(b)). **Transport only on this edge** — the `vl` CSR write and the trap's `vstart` are the parent/commit rules' (MergeBuffer §3.5 #4 and §6a #6a); WriteBack carries `vl_new` through the pending-WB entry and performs no `vl` write from it |
 
+**CalleeIfcCL port row (Gate 2 census)** — the `create_vec_load` variant of this bundle:
+
+| Port | Caller | Payload |
+|---|---|---|
+| `create_vec_load` | MergeBuffer via the parent (W15) | `(seqnum, tid, dest_vec_reg, data, squashed, fault_info, vl_new)` — the vector variant of the lsq_execute_resp bundle (rows above); ONE per load uop, fired when that uop's bitmap fills |
+
 > This interface was previously LSQ→IEW. Per ADR 0007, it now routes LSQ→WriteBack. The LSQ still owns violation detection (`lsq_store_violation` → IEW Control) and retry (`load_retry`/`load_block` → IQ) — those are control paths, not result datapaths, and are not consumed by WriteBack.
 
 ### 1.3 ReadOperand → WriteBack: `ro_inst_issued` (CalleeIfcCL, combinational)

@@ -150,7 +150,7 @@ Previous entry follows.; recorded at ADR §20 + the in-place corrections.** No r
 
 **A fourth instance of the review class, found while ruling M6:** `PSQ:122` claimed "G-2's ruling lists g-5a among the flags it closes, so chunking is out, the single wide call is the interface" — but **§14 G-2 rules only the BEAT WIDTH** and says nothing about `write_addr`'s granularity. A flag-closure read as a mechanism ruling, deciding this question in the opposite direction from the ruling taken. Recorded as an explicit supersession (`PSQ:122`, `PSQ:315`, `StoreUnit:292`).
 
-**Also corrected in the ADR itself (Pass-1):** §13 R5's G-6-ordered reword (still pending since §14); §15 R1's key assumption; §17 `g-frag1`'s store-side bit role; §4/§7/§11/§14 G-13's three live `UnalignQueue` descriptions (the specs were clean — **the authority was wrong**); §19's "flag list is EMPTY" heading; the `G-n`/`g-n` case collisions; and the Status line, which claimed "ALL SECTIONS APPLIED … ZERO OPEN FLAGS" — **now honest** (open items exist; the authoritative list is the response doc §4–§5). The `Qnnn` labels are declared **non-normative historical markers** (six appear in no file).
+**Also corrected in the ADR itself (Pass-1):** §13 R5's G-6-ordered reword (still pending since §14); §15 R1's key assumption; §17 `g-frag1`'s store-side bit role; §4/§7/§11/§14 G-13's three live `UnalignQueue` descriptions (the specs were clean — **the authority was wrong**); §19's "flag list is EMPTY" heading; the `G-n`/`g-n` case collisions; and the Status line, which claimed "ALL SECTIONS APPLIED … ZERO OPEN FLAGS (Gate-1 census only; not a closure claim)" — **now honest** (open items exist; the authoritative list is the response doc §4–§5). The `Qnnn` labels are declared **non-normative historical markers** (six appear in no file).
 
 **Queued:** Pass-2 (apply the six MECH items to the 15 specs, each with its seam consumers in the same edit) → Pass-3 (the ~21-site register sweep) → Pass-4 (record layer) → Pass-5 (compliance). **The unit is the per-ruling checklist, per §20's process ruling.** Batch-1's Lane-A has no MECH item against it. Nothing committed.
 Previous entry follows. Response doc:
@@ -213,7 +213,7 @@ declared carrier into the Vector-STA/coalesce cflow computes (G-11 frees the rec
 the very accept edge; neither vector execute port nor the Q-5′ table carries it); F1-2 §18's
 `g-store-pc-carrier` resolver is unimplementable (`storeList` has no `pc`; RAW §8 is
 header-CLOSED/body-OPEN); F1-3 (was BP C1-1, two rounds) pre-STA vacuity of
-`cflow-resident`/`raw-check-complete` defeats §13 R5's TLB-miss coverage. **"ZERO OPEN FLAGS" is
+`cflow-resident`/`raw-check-complete` defeats §13 R5's TLB-miss coverage. **"ZERO OPEN FLAGS (Gate-1 census only; not a closure claim)" is
 false at HEAD:** `[g-P1]` (LQSupport) and `[g-14]` (VSQ §8) live; `[g-7]`/`[g-10]`/`[g-9]`
 tombstones two-tone; ADR:128 still carries G-6's struck sentence; CONTEXT.md LSQv2 region has ≥8
 stale records. Plus 19 C1s, concentrated in route-side W-row half-applications (W2 `mb_index`/
@@ -226,7 +226,7 @@ pass, then re-run the flag census + W-row seam matrix.
 below are the two verdicts. Their ID spaces do not correspond (`BLK-n`, and the finding counts, differ);
 read them as cross-confirmation, not as one register. Points both reached independently: the swapped
 `is_before` operands, the pre-STA `nsLsElem` credit return, the half-applied scalar `nsLsElem` figure, and
-that "ZERO OPEN FLAGS" is false at HEAD.**
+that "ZERO OPEN FLAGS (Gate-1 census only; not a closure claim)" is false at HEAD.**
 
 ***
 
@@ -241,7 +241,7 @@ bare-`W6` cite; `rar_reg` gone from parent `W6a`; the ORB residency seam and the
 **The dominant defect is an application pattern, not a missing ruling:** §14 G-2 / §15 R4 / §16
 g-1,g-P6,g-L13,g-L15 / §18 g-9 / §19 g-7,g-10 landed in each file's §8 closure register but **not in the
 normative section the ADR names as their home** — 21 live "still open" presentations across 7 files, so
-ADR 0043's "ALL SECTIONS APPLIED; ZERO OPEN FLAGS" is false. Supersession residue sits one level down
+ADR 0043's "ALL SECTIONS APPLIED; ZERO OPEN FLAGS (Gate-1 census only; not a closure claim)" is false. Supersession residue sits one level down
 (the §0 role sentence / interface census row): `rar_reg` at `LRQ:9/:28`, the deleted UnalignQueue still
 arguing at `StoreUnit:218`, `Block:80`'s struck "RAW nuke + replay", `CONTEXT.md:707–712/:797` still
 describing it as live, `PSQ:52/:203` "four frontiers".
@@ -278,7 +278,7 @@ gated on Pass-1.** Previous entry follows.
 
 ***
 
-Last updated: 2026-10-06 (**LSQv2 — ZERO OPEN FLAGS. The grill list is fully closed.** The last two
+Last updated: 2026-10-06 (**[HISTORICAL — see five-review consolidation grill G-11: the slogan holds only as a Gate-1 census, not a closure claim; the "fully closed" reading was falsified by later reviews]** LSQv2 — ZERO OPEN FLAGS (Gate-1 census only; not a closure claim). The grill list is fully closed.** The last two
 flags were ruled at **ADR §19**: `g-7` — `bc_free_sq_entries` publishes **`min(VSQ-free,
 floor(free_credits / 2))`**; `g-10` — the `barrier_processed` setter is the **parent's existing
 rob-keyed ROB-head walk** (the placeholder's carried `rob_idx` is the match key, so no CAM, no map,
