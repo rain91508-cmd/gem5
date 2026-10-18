@@ -17,6 +17,10 @@ WriteBack owns **Phase C only** — Phase A (operand read) is in ReadOperand, Ph
 
 ---
 
+## 0. Variant
+
+Variant: LSQv2 variant declared at Block §0 (Variant statement); this file's §0/§§ structure and §9.2 follow that declaration.
+
 ## 1. Interfaces and Signals
 
 WriteBack is a **datapath block** with both callee inputs (completions/signals from FUPool, LSQ, ReadOperand, IEW Control) and caller outputs (writes to PhysRegFile, Scoreboard, ROB; wake signal to IQ; status to IEW Control). Following the CL 5-layer pattern: `CalleeIfcCL` input methods buffer into `pending_*` (Layer 1); `@update_once` (Layers 2–4) performs the in-flight CAM, Phase C canonical ordering, and external `CallerIfcCL` calls; `@update_ff` (Layer 5) advances the pending WB queue pointers, commits in-flight table state, and clears `pending_*`. `@update_ff` runs before `@update_once`; no interface calls are permitted inside `@update_ff`.
@@ -60,7 +64,7 @@ Carries load/store/AMO/SC execution results from the LSQ. Loads are async (D-Cac
 | `lsq_execute_resp_is_async` | 1 | 1 = async completion (load D-Cache response / SC failure `WritebackEvent`); 0 = combinational (store/AMO execute) |
 
 | `lsq_execute_resp_is_vec` | 1 | **Variant tag: 1 = this response carries a `create_vec_load` (E4b) rather than a scalar `create_load`/store/AMO/SC result** — the same kind of variant tag as `lsq_execute_resp_is_sc` above, on the same tagged bundle (Block §3.1's `LSQExecuteRespBundle` row: `create_load(...)`, store/AMO/SC variants, **+ `create_vec_load(...)` per E4b**) |
-| `create_vec_load` | — (a call, not a bus) | **The `vldout` writeback channel's vector variant (Block §3.5(b); ADR 0043 §20 G-8).** Payload `create_vec_load(seqnum, tid, dest_vec_reg, data, squashed=False, fault_info=None, vl_new=None)`, delivered on this `lsq_execute_resp` bundle from the MergeBuffer through the parent's **W15** row (LSQParentCL §1.2b). **ONE per load uop**, fired when **that uop's** bitmap fills — not the whole instruction's (ADR 0043 §11 Q40: a consumer of `vd+k` issues as soon as uop k's write lands). `seqnum`/`tid` ride the bundle's own `lsq_execute_resp_seqnum` row above; `squashed` is **this block's §3.4 write-skip carrier** (Block §3.5(b) defines the field: *the uop completes — `fu_real_complete` and `sb_setReg` fire — `rf_write` does not*) and is **NOT** §3.3's `isSquashed` filter; `fault_info` **is** the bundle's `lsq_execute_resp_fault` above — one fault datum, not a second. **Per-cycle bound: ≤ `VLoadPorts` fires/cycle** (MergeBuffer §3.2 #6's fire-port arbitration over the `complete_pending` slots; `VLoadPorts` is LSQv2 Block §2.15's shared vector-dispatch budget). `fu_real_complete` and the **per-uop-destination** vector-scoreboard ready-bit set fire in the same cycle (ADR 0033 §10 shape); **the PhysRegFile value write is the part that stays with WriteBack, at N+1** (Block §3.5(b) — realised at §1.5/§3.4 below) |
+| `create_vec_load` | — (a call, not a bus) | **The `vldout` writeback channel's vector variant (Block §3.5(b); ADR 0043 §20 G-8).** Payload `create_vec_load(seqnum, tid, dest_vec_reg, data, squashed=False, fault_info=None, vl_new=None)`, delivered on this `lsq_execute_resp` bundle from the MergeBuffer through the parent's **W15** row (LSQParentCL §1.2b). **ONE per load uop**, fired when **that uop's** bitmap fills — not the whole instruction's (ADR 0043 §11 Q40: a consumer of `vd+k` issues as soon as uop k's write lands). `seqnum`/`tid` ride the bundle's own `lsq_execute_resp_seqnum` row above; `squashed` is **this block's §3.4 write-skip carrier** (Block §3.5(b) defines the field: *the uop completes — `fu_real_complete` and `sb_setReg` fire — `rf_write` does not*) and is **NOT** §3.3's `isSquashed` filter; `fault_info` **is** the bundle's `lsq_execute_resp_fault` above — one fault datum, not a second. **Per-cycle bound: ≤ `VLoadPorts` fires/cycle** (MergeBuffer §3.2 #6's fire-port arbitration over the `complete_pending` slots; `VLoadPorts` is LSQv2 Block §2.3's shared vector-dispatch budget). `fu_real_complete` and the **per-uop-destination** vector-scoreboard ready-bit set fire in the same cycle (ADR 0033 §10 shape); **the PhysRegFile value write is the part that stays with WriteBack, at N+1** (Block §3.5(b) — realised at §1.5/§3.4 below) |
 | `create_vec_load.dest_vec_reg` | PhysRegIdWidth | **The uop's ONE destination vector physical register** (B-5: one uop writes exactly one `VLEN` register — `reg_offset` is retired by construction). **This, and not the in-flight entry's `dest_phys_reg`, is the `rf_write_phys_reg[VecReg][p]` of §1.5.** The in-flight entry is per *instruction* (keyed `seqnum`; under D-1=B the sibling uops of one instruction share a `rob_idx`), while `dest_vec_reg` is per *uop* (`vd+k`), so it can only arrive on this completion payload |
 | `create_vec_load.data` | `VLEN` | **The `VLEN`-wide gathered value** (Block §3.5(b): "`data` is `VLEN` bits"). **This is the `rf_write_data[VecReg][p]` of §1.5** — the value WriteBack commits at N+1. Its assembly (mask / `vta` / `vstart` against `old_vd`) is the MergeBuffer's (MergeBuffer §3.2); **PhysRegFile write mechanics stay here** (MergeBuffer §5, out of scope there) |
 | `create_vec_load.vl_new` | element index (`None` on normal completion) | V16 first-fault truncation echo, fired by the **truncating uop only** (ADR §17 `g-V9`; Block §3.5(b)). **Transport only on this edge** — the `vl` CSR write and the trap's `vstart` are the parent/commit rules' (MergeBuffer §3.5 #4 and §6a #6a); WriteBack carries `vl_new` through the pending-WB entry and performs no `vl` write from it |
@@ -502,7 +506,7 @@ writebackInsts():
     # @update_ff: deallocate in-flight table entry for each completed inst
 ```
 
-> The ordering is non-semantic in CL (all buffer to `pending_*` on the consumer side and commit at `@update_ff`), but the ordering is preserved for the wakeup-select critical path: `wakeDependents` and `setReg` must precede `scheduleReadyInsts` in the IQ (which follows in the same `@update_once` phase). See ADR 0001. Same-cycle wakeup (when `IQ_WAKE_SELECT_CYCLES = 1`) is via Scoreboard readiness-bypass, NOT PhysRegFile value-bypass.
+> The ordering is non-semantic in CL (all buffer to `pending_*` on the consumer side and commit at `@update_ff`), but the ordering is preserved for the wakeup-select critical path: `wakeDependents` and `setReg` must precede `scheduleReadyInsts` in the IQ (which follows in the same `@update_once` phase). See ADR 0001. Wakeup→select is pipelined (`WAKE_LEAD = ISS_LAT + 1 = 3`, signal-fire → operand-read; ADR §20 G-58 (ISS_LAT merge) as amended by G-61) — there is no same-cycle wakeup-select mode. The Scoreboard readiness-bypass still applies, NOT PhysRegFile value-bypass.
 >
 > **H3 fix (always-advance writeback filter):** The previous spec retained `!isExecuted` entries at the queue head, stalling younger completions (head-of-line blocking). The corrected behavior matches gem5's `writebackInsts()` (`iew.cc:1387,1398,1405`): the loop ALWAYS advances (`inst_num++`), `ppToCommit->notify` is unconditional, and only `wakeDependents`/`setReg` are gated by `isExecuted && !isSquashed && !fault`. Younger completions are NOT blocked. Squashed entries still assert `wb_wake_seqnum_valid` so the IQ can decrement `wbOutstanding` (decision C / IQ C3).
 >
@@ -764,12 +768,12 @@ Cycle N+D+L      (Complete):  FUPool fu_complete (L = opLatency) OR LSQ execute_
                               → ro_inst_executed to WriteBack (filter gate)
 
 Cycle N+D+L+1    (Writeback): Phase C: wakeDependents → setReg → rf_write → wb_rob_update
-                              (if IQ_WAKE_SELECT_CYCLES = 1: woken dependents selectable same cycle)
+                              (woken dependents selectable at N+D+L+2: pipelined wakeup→select, `WAKE_LEAD = ISS_LAT + 1 = 3` — ADR §20 G-61)
 
-Cycle N+D+L+2    (Schedule):  woken dependents eligible next cycle
+Cycle N+D+L+2    (Schedule):  woken dependents selected (issued) this cycle; ReadOperand at N+D+L+4
 ```
 
-> With `IQ_WAKE_SELECT_CYCLES = 1` (default), `wakeDependents` and `setReg` in cycle N+D+L+1 flip readiness bits combinationally; the IQ selector sees them in the same cycle. The extra hop FUPool→WriteBack→IQ (ADR 0009) is invisible: WriteBack signals IQ via `wb_wake_seqnum` in the same `@update_once` phase.
+> `wakeDependents` and `setReg` in cycle N+D+L+1 flip readiness bits combinationally; the IQ selector sees them in the next cycle (N+D+L+2), selects the woken dependents that cycle, and the woken dependents reach ReadOperand at N+D+L+4 (`WAKE_LEAD = ISS_LAT + 1 = 3`, signal-fire → operand-read; ADR §20 G-58 (ISS_LAT merge) as amended by G-61). The extra hop FUPool→WriteBack→IQ (ADR 0009) is invisible: WriteBack signals IQ via `wb_wake_seqnum` in the same `@update_once` phase.
 
 ### 4.3 Writeback Filter Timing
 
@@ -790,7 +794,7 @@ Cycle N+D     (Execute):   LSQ execute_load → D-Cache timing req sent
 Cycle N+D+L   (D-cache):   recvTimingResp → LSQ execute_resp (is_async=1) → WriteBack
 Cycle N+D+L+1 (WB push):   WriteBack pushes to pending WB queue, sets ro_inst_executed
 Cycle N+D+L+2 (Phase C):   wakeDependents → setReg → rf_write → wb_rob_update
-Cycle N+D+L+3 (Schedule):  woken dependents selectable (same cycle if IQ_WAKE_SELECT_CYCLES = 1)
+Cycle N+D+L+3 (Schedule):  woken dependents selectable
 
 Where: D = issueToExecuteDelay + RF_READ_LATENCY, L = DCACHE_HIT_CYCLES (hit) or variable (miss)
 ```
@@ -853,7 +857,7 @@ WriteBack.writebackInsts() — canonical Phase C ordering (ADR 0001):
     └─→ CSR File.write           (wb_csr_write_*, ADR 0002) [CSR write — if CSR op + csr_write_valid]
     │
     ▼
-IQ.scheduleReadyInsts (woken dependents eligible next cycle, or same cycle if IQ_WAKE_SELECT_CYCLES = 1)
+IQ.scheduleReadyInsts (woken dependents eligible next cycle; pipelined wakeup→select, `WAKE_LEAD = ISS_LAT + 1 = 3` — ADR §20 G-61)
 ```
 
 ### 5.2 LSQ → WriteBack Async Load Flow
@@ -972,10 +976,10 @@ IEW Control ──ic_squash + ic_squash_seqnum──→ WriteBack
 | `CSRNumWidth` | 12 (RISC-V) | CSR number width (ADR 0002 — drives `wb_csr_write_num`, §1.10; sourced from `inst.csr_num` decode-scope field) |
 | `WritePorts[class]` | `min(WritebackWidth, Σ IssueWidth_c)` per ADR 0010 | Per-class PhysRegFile write port count (drives `rf_write` interface dimensioning, §1.5) |
 | `VLEN` | — (ISA/config vector register width, LSQv2 Block §2) | Vector register width in **bits** — sizes `create_vec_load.data` (§1.2) and therefore `rf_write_data[VecReg]` (§1.5) |
-| `VLoadPorts` | 1 (LSQv2 Block §2.15) | **Referenced: the vector sink's per-cycle bound.** ≤ `VLoadPorts` `create_vec_load` fire per cycle (MergeBuffer §3.2 #6's fire-port arbitration), each consuming one pending-WB slot and one `WritePorts[VecReg]` slot at N+1 — see §6.1 |
+| `VLoadPorts` | 1 (LSQv2 Block §2.3) | **Referenced: the vector sink's per-cycle bound.** ≤ `VLoadPorts` `create_vec_load` fire per cycle (MergeBuffer §3.2 #6's fire-port arbitration), each consuming one pending-WB slot and one `WritePorts[VecReg]` slot at N+1 — see §6.1 |
 | `issueToExecuteDelay` | 1 | Pipeline register delay Issue→Execute (referenced for Phase B→C timing) |
 | `RF_READ_LATENCY` | 0 | PhysRegFile read latency (referenced for timing; WriteBack does not read, only writes) |
-| `IQ_WAKE_SELECT_CYCLES` | 1 | Wakeup+select: 1 (combined) or 2 (pipelined) — affects same-cycle `wakeDependents` visibility |
+| `ISS_LAT` | 2 | Wakeup-signal-fire → consumer-operand-read latency (merged; supersedes `IQ_WAKE_SELECT_CYCLES` — ADR §20 G-58 (ISS_LAT merge)). `WAKE_LEAD = ISS_LAT + 1 = 3` (the `+1` is the NACK-guard cycle — ADR §20 G-61, amending G-58). Scope: block_spec_cl only; block_spec_gem5 retains `IQ_WAKE_SELECT_CYCLES` untouched |
 
 ### 6.1 Validation Constraints
 

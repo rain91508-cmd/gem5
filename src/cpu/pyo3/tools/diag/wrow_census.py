@@ -102,7 +102,7 @@ ALIASES: list[tuple[str, str]] = [
     ("StoreSetCL", "LSQv2_StoreSetCL"), ("LQSupport", "LSQv2_LQSupport"),
     ("LoadUnit", "LSQv2_LoadUnit"), ("StoreUnit", "LSQv2_StoreUnit"),
     ("DTLBProbeCL", "DTLBProbeCL"), ("WriteBack", "WriteBack"),
-    ("ReadOperand", "ReadOperand"), ("IQ ", "IQ_Block"), ("IQ_Block", "IQ_Block"),
+    ("ReadOperand", "ReadOperand"), ("IQ ", "IQ_Block"), ("IQ", "IQ_Block"), ("IQ_Block", "IQ_Block"),
     ("Block", "LSQv2_Block"), ("PSQ", "LSQv2_PhysicalStoreQueue"),
     ("VSQ", "LSQv2_VirtualStoreQueue"), ("VLQ", "LSQv2_VirtualLoadQueue"),
     ("LRQ", "LSQv2_LoadQueueReplay"), ("RAW", "LSQv2_LoadQueueRAW"),

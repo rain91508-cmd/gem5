@@ -344,6 +344,10 @@ Variant A:
 7. Interface numbering may use letter suffixes heavily (1.1a, 3.1a) for
    variants of a port added by a later ADR — keep the original subsection
    intact and add the delta as a suffixed sibling.
+8. **§6 Test Obligations / §8 Open Items:** Variant B specs carry a §6 Test
+   Obligations (TDD) section and a §8 Open Items section, with §7 (v1 Delta)
+   between them — the §5/§6 Data-Flows/FSM sections of Variant A are dropped,
+   so these numbers are the Variant B section numbers, not Variant A's.
 
 # Appendix B — Convention reference (delete when instantiating)
 

@@ -13,6 +13,12 @@ ReadOperand is the **Phase A owner** of the O3 execution datapath. It receives i
 
 ---
 
+## 0. Variant
+
+Variant: LSQv2 variant declared at Block §0 (Variant statement); this file's §0/§§ structure and §9.2 follow that declaration.
+
+---
+
 ## 1. Interfaces and Signals
 
 ReadOperand is a **datapath block** with five producer/consumer interfaces plus one control input from IEW Control. It consumes `fromIQ[]` (the registered output of the IQ-owned `iq_to_exec` pipeline register, per ADR 0011) and makes `CallerIfcCL` calls into PhysRegFile (read); it produces valid/data wires toward FUPool, LSQ, and WriteBack. Per ADR 0011, the `iq_to_exec` pipeline register (depth `issueToExecuteDelay`) is owned and advanced by the IQ, not ReadOperand.
@@ -294,7 +300,7 @@ phaseA_read():
 
 > Incompatible categories (CSR, SYSTEM_*, LSU_ATOMIC, LSU_LR_SC, ZCMP_*, PSEUDO_OP, SYSTEM_VSETVL, VEC_* — see [O3_Execution_Spec.md](O3_Execution_Spec.md) §4.2) now flow through the **same phased path** per ADR 0012. All FU operations use pure `compute(operands)` — there is no `monolithic` flag and no `inst.execute(xc)` fallback on the `fu_operand` interface. ReadOperand reads their operands (+ CSR value(s) for CSR/VSETVL/SYSTEM_PRIV via the CSR read port, §1.7), packages them into the appropriate typed dataclass, and hands them to FUPool which dispatches to `compute()` for all categories. Per [pyisa ADR 0002](../changes/pyisa_Execute_Adaptation/adr/0002-pyisa-scope-boundary.md), `compute()` produces only source-operand-dependent values: CSR write results (`new_csr_val`) are returned in the Result dataclass (WriteBack writes them at Phase C); memory side effects (AMO, LR/SC) are handled by the LSQ (Phase B2); operand-dependent faults (illegal SRET from U-mode, misaligned EA, div-by-zero) are detected by `compute()` returning `fault_detect`/`fault_type`, while unconditional traps (ECALL/MRET/SRET/WFI) come from `op_class` read by Commit from the object (pyisa ADR 0002 refines ADR 0012).
 
-> **Readiness invariant (M2):** the IQ guarantees `src_ready[s] == 1` for all `s` of every issued instruction (IQ §3.4 Select pre-condition). ReadOperand does **not** check `readySrcIdx[]` and unconditionally reads all `MaxSrcRegs` source operands for every issued slot. `readySrcIdx[]` is therefore not carried in the `fromIQ_inst[]` payload. If a mis-speculated issue occurs (e.g., a wakeup race), ReadOperand reads whatever value is in PhysRegFile — the result is later squashed via §3.6.
+> **Readiness invariant (M2):** the IQ guarantees `src_ready[s] == 1` for all `s` of every issued instruction (IQ §3.4 Select pre-condition). ReadOperand does **not** check `readySrcIdx[]` and unconditionally reads all `MaxSrcRegs` source operands for every issued slot. `readySrcIdx[]` is therefore not carried in the `fromIQ_inst[]` payload. If a mis-speculated issue occurs (e.g., a wakeup race), ReadOperand reads whatever value is in PhysRegFile — the result is later squashed via §3.6. **NACK gate (ADR §20 G-61):** a NACK arriving in the read cycle suppresses the read — the IQ drops the NACKed consumer at ReadOperand (IQ §6.1a); such a consumer never reaches this block's unconditional read.
 
 ### 3.2 Pre-Execution Fault Short-Circuit (fault → skip FUPool → forward to WriteBack)
 

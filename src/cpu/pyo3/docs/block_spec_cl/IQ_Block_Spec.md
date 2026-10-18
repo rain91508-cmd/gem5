@@ -629,6 +629,12 @@ addToProducers(c, iq_idx, inst):
 
 Producer-completion wakeups (from WriteBack via `wb_wake_seqnum`, ADR 0009) are buffered via the `wakeDependents` CalleeIfcCL (Layer 1) into `pending_wake[]`. MDU wakeups via `mdu_wakeup` CalleeIfcCL into `pending_mdu_wake[]`. Both are applied in `@update_ff` (Layer 5). The shared seqnum CAM (§4.8) routes each wakeup to the correct cluster.
 
+**LSQ/FU completion unpack (F6-4):** the IQ receives one `fu_real_complete` call/cycle carrying vec[W] of {valid, cluster_id, iq_local_id} (W = `iq_completion_port_width`, parameter, value TBD); the IQ unpacks the vector into per-producer mask broadcasts — one broadcast per valid pair, no ORing of pairs into a single broadcast.
+
+| Port | Caller | Payload | Rate | Semantics |
+|---|---|---|---|---|
+| `fu_real_complete` | LRQ (Parent W23) | `fu_real_complete(tid, vec[W]: [(valid, cluster_id, iq_local_id)])` — one call/cycle; the IQ unpacks the vector into per-producer mask broadcasts — one broadcast per valid pair, no ORing | 1 call/cycle | LSQ/FU completion intake (ADR 0033 + ADR §20 G-52): each valid pair wakes its producer's consumers. |
+
 ```
 # Layer 5: @update_ff applies pending wakeups to state_*
 def up_apply_wakeups():
@@ -999,7 +1005,13 @@ The IQ uses a **registered-select model** (HW-friendly, recommended). The C++ ge
 
 > **ADR 0009 extra-hop invisibility:** the FUPool→WriteBack→IQ routing adds one logical hop vs gem5's FUPool→IQ direct, but it is invisible at cycle level: WriteBack processes completion and signals IQ via `wb_wake_seqnum` in the same `@update_once` phase (see [WriteBack_Block_Spec.md](WriteBack_Block_Spec.md) §1.7, §6.3). The IQ's `wakeDependents` callee buffers into `pending_wake[]` (Layer 1) regardless of whether the producer was completed via FUPool→WriteBack or LSQ→WriteBack.
 
-> **Design alternative (same-cycle wakeup-select, `IQ_WAKE_SELECT_CYCLES = 1`):** The `wakeDependents` callee method could *combinationally* update `state_*` (using `@update_once` instead of buffering to `pending_*`), and select runs in the same `@update_once` phase under `M(wakeDependents) < U(up_select_issue)` constraints. This matches the gem5 C++ tick but is **not** HW-friendly (CAM match + 5-way age arbiter + FU alloc in one cycle). The registered-select model above is the **recommended** default for RTL-friendliness; the same-cycle model may be selected via the `IQ_WAKE_SELECT_CYCLES` parameter for area/timing exploration.
+> **Removed alternative (same-cycle wakeup-select):** The `wakeDependents` callee method could *combinationally* update `state_*` (using `@update_once` instead of buffering to `pending_*`), and select could run in the same `@update_once` phase under `M(wakeDependents) < U(up_select_issue)` constraints. This matches the gem5 C++ tick but is **not** HW-friendly (CAM match + 5-way age arbiter + FU alloc in one cycle). It was formerly selectable via the `IQ_WAKE_SELECT_CYCLES` parameter; that parameter and the same-cycle model are **removed** per ADR §20 G-58 (ISS_LAT merge) (block_spec_cl only; block_spec_gem5 retains it untouched). The registered-select model above is now the **only** model (`WAKE_LEAD = ISS_LAT + 1 = 3`, signal-fire → operand-read; the `+1` is the NACK-guard cycle — ADR §20 G-61, amending G-58).
+
+### 6.1a NACK-gated ReadOperand (ADR §20 G-61)
+
+On the early (speculative-wakeup) path, a consumer's ReadOperand lands at `early + ISS_LAT + 1` (ADR 0033 :367 form, settled by G-61 over the :311 form), so `WAKE_LEAD = ISS_LAT + 1 = 3` (signal-fire → operand-read), where the `+1` is the NACK-guard cycle. `fu_nack` is an **input to the ReadOperand gate**: it fires at the producer's miss (LoadUnit s3) and arrives at the IQ/ReadOperand in the consumer's read cycle (LoadUnit §3.8), where it gates the read **combinationally** — the NACK suppresses the read before the consumer consumes the stale operand.
+
+A consumer whose early is NACKed in its read cycle **does not read** its operands and **does not proceed** to FU/LSQ — it is dropped at ReadOperand and reset to not-issued (ADR 0033 §12), so it never reaches FU/LSQ and never sends its own ack. Its IQ entry **stays** (pinned until the producer re-acks or real-completes, ADR 0033 §14), its `pending_src_count` is **restored** to its pre-ack value (the NACK increments it back, undoing the early-ack's decrement), and its bit in `acked_mask` is **cleared**. It re-issues when `pending_src_count` reaches 0 and `issued == False` (ADR 0033 §13). The `+1` is the early path's cost (G-61); no NACK can follow a real-complete, so the gate has nothing to gate on that path.
 
 ### 6.2 Per-Cycle Phase Ordering (registered-select model)
 
@@ -1287,7 +1299,7 @@ The IQ is **drained** when: **all clusters'** `state_dependGraph[c]` all-empty A
 | `MaxThreads` | Arch-defined | Max SMT threads |
 | `IQ_DEP_GRAPH_CONSUMER_POOL_SIZE` | `ClusterIQSize × MaxSrcRegs` | Per-cluster consumer pool entries; smaller pool triggers broadcast-wakeup fallback on overflow |
 | `IQ_MAX_WAKEUP_FANOUT` | `IssueWidth` | Max consumers woken per dest reg per cycle (per cluster); excess deferred via `wakeup_pending` + `state_deferredWakePregs[c]` |
-| `IQ_WAKE_SELECT_CYCLES` | `2` (registered-select, recommended) | `1` = same-cycle wakeup+select (HW-unfriendly CAM+5-way arbiter in one cycle); `2` = registered-select (this spec's default) |
+| `ISS_LAT` | `2` | Wakeup-signal-fire → consumer-operand-read latency (merged; supersedes `IQ_WAKE_SELECT_CYCLES` — ADR §20 G-58 (ISS_LAT merge)). `WAKE_LEAD = ISS_LAT + 1 = 3` (the `+1` is the NACK-guard cycle — ADR §20 G-61, amending G-58). Scope: block_spec_cl only; block_spec_gem5 retains `IQ_WAKE_SELECT_CYCLES` untouched |
 | `IQ_SELECT_ARCHITECTURE` | `CrossQueue5Way` | `CrossQueue5Way` (5-way age compare across clusters, ADR 0008); within a cluster, `Iterative` (mask + re-evaluate) for small op-class counts, `SortingNetwork` for larger, OR `AgeMatrix` (N×N age matrix, pyisa ADR 0002 — replaces seqnum-based intra-cluster age compare) |
 | `IQ_CAM_PARTITION` | `Monolithic` | `Monolithic` / `PartitionedByRegClass` / `PartitionedByIQBank` (per-cluster dep graph CAMs) |
 | `IQ_BROADCAST_WAKEUP_SCAN_CYCLES` | `1` | 1 = combinational parallel compare per cluster (recommended for `ClusterIQSize ≤ 64`); >1 = multi-cycle sequential scan |

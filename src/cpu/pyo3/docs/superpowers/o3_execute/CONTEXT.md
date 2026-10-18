@@ -784,6 +784,8 @@ _Avoid_: auditing per file; certifying cleanliness with in-spec greps; claiming 
 
 **The DTLBProbeCL E2 addendum (ADR §20 G-6)** → DTLBProbeCL §3.1.
 
+**§20 G-7 / G-8 — ReadOperand's vector operand set and WriteBack's `create_vec_load` sink each get an OWNER and a BLOCKING BATCH** → status.md (owner/batch registration) · ReadOperand §3.5 · WriteBack §3. Owner/batch: the dedicated external-spec authoring pass, before Batch-1 (blocking).
+
 **`tlb_hint` and the store TLB transaction table (ADR §20 G-11 / G-11a)** → DTLBProbeCL §2; PSQ §2.
 
 **The zero-participation STORE uop (ADR §20 G-12)** → StoreUnit §3.1a; PSQ §3.8.
@@ -850,3 +852,25 @@ _Avoid_: proposing squash as a fix for the stale path without an order position 
 **G-5's dispatch echo gains its producer — ADR 0033 is integrated (ADR §20 G-39)** → Block §3.5; Parent §1.2b.
 
 **The redirect source is not an LSQ concern (ADR §20 G-40)** → Block §0.
+
+### LSQv2 post-commit audit counts (grill record, 2026-10-11 / 2026-10-14)
+
+**Audit counts:** `cc583ea9d5` (2026-10-11 audit-fix round) — the two post-commit audits found **12 coherence breaks** (coherence audit) and a coverage audit of **7 ADDRESSED · 16 PARTIAL · 12 UNADDRESSED**; `004886cdf8` (2026-10-14 audit-repair round) — **18 findings (9 coherence + 9 coverage)**, all repaired. Full prose lives in `status.md` (2026-10-11 / 2026-10-15 entries); the counts are recorded here so they do not live only in commit messages.
+
+### LSQv2 F6 grill (ADR 0043 §20, 2026-10-16) — the terms this round introduced
+
+**§20 G-50 — `free_store` listener on the VSQ FREE/DEALLOC edge; Parent order 8b fires for squashed pre-STA uops too** → PSQ §1.1; VSQ §3.2; Parent §1.2b.
+
+**§20 G-51 — LoadUnit parks at s3 until its RAR slot is valid** → LoadUnit §3.4; RAR §2/§3.
+
+**§20 G-52 — multi-call NOT allowed; `write_addr`/`alloc_tlb_txn` multi-interface, `fu_real_complete` consolidated `vec[W]`** → PSQ §1.1/§1.3/§2; StoreUnit §1.2/§3.2; Block §3.1.
+
+**§20 G-53 — `set_can_wb` per-cycle number ≥ store retire number per cycle; per-entry retired recording stays open** → VSQ §1.2; PSQ §1.1.
+
+**§20 G-54 — `uop_drained` bound = PSQ pop rate, one vec call up to N `vsq_id`s** → PSQ §3.5; VSQ §3.2.
+
+**§20 G-55 — `reserve_credits` bound = draw rate, one vec call up to 2 (`vsq_id`, `nsLsElem`) pairs** → PSQ §1.1/§3.0.
+
+**§20 G-56 — vector-pattern principle: one call/cycle, fixed-width vec with valid bits, never a variable-length list** → Block §0.
+
+**§20 G-57 — commit load/store retire numbers are configurable; commit width unchanged** → Commit §6.1; Block §2.
