@@ -29,6 +29,13 @@ parsed, not only §20's. §12–§19 rulings (R1–R6, §14 G-1…G-13 + amendme
 §15 R1–R5, the §16–§19 `[g-*]` grill items) carry `Homes:` clauses too, and
 the old §20-only matcher left all of them unchecked.
 
+Hardening TODO (2026-10-18, status.md :2703 TODO (1)): add a parse-count
+coverage assert — parse count must equal the number of ruling bullets in
+ADR §12–§20, else exit 2 rather than 0. A bullet the parser misses must
+never fold silently into the previous bullet's body (the original 25-of-43
+defect class). Not a live defect: the parser currently yields 139 rulings
+incl. id-less bullets.
+
 What this gate checks per ruling
 --------------------------------
   * NO HOMES CLAUSE — a ruling with no `Homes:` clause fails.

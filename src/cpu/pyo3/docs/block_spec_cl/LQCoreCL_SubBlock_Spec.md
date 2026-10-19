@@ -639,7 +639,7 @@ def up_once_dcache_resp_merge():
 - **L1 speculation** — pushed at `T_issue` with `(cluster_id, iq_local_id, seqnum)`; fires early-ack at `T_issue + L1_LAT - ISS_LAT`. If the VA probe returns L1 miss, a NACK undoes the ack.
 - **L2 speculation** — entered only after L1 NACK. Pushed at `T_tlb` (when TLB returns PA and the L2 PA read is issued); fires early-ack at `T_tlb + L2_LAT - ISS_LAT`. Sound because `L2_LAT >= L1_LAT`.
 
-**Requirement (ADR §20 G-58, ISS_LAT merge, as amended by §20 G-61):** `ISS_LAT = 2` (`IQ_WAKE_SELECT_CYCLES` merged into `ISS_LAT`; `WAKE_LEAD = ISS_LAT + 1 = 3`, the `+1` being the NACK-guard cycle — ADR §20 G-61), and `L1_HIT_LAT ≥ 2` — the shift depth `LAT − ISS_LAT` must stay ≥ 0. `block_spec_gem5` keeps `IQ_WAKE_SELECT_CYCLES`, untouched.
+**Requirement (ADR §20 G-58, ISS_LAT merge, as amended by §20 G-61):** `ISS_LAT ∈ [1, 3]` (default 2; canonical `params.py` uses 1), `L1_HIT_LAT ∈ [1, 3]`, `L2_HIT_LAT ∈ [4, 20]` (canonical uses 10), with `L1_HIT_LAT ≥ ISS_LAT` (the shift depth `LAT − ISS_LAT` must stay ≥ 0) and `L2_HIT_LAT ≥ L1_HIT_LAT` (automatic within the ranges, since L2 min 4 > L1 max 3). `IQ_WAKE_SELECT_CYCLES` merged into `ISS_LAT`; `WAKE_LEAD = ISS_LAT + 1` (3 at the default, the `+1` being the NACK-guard cycle — ADR §20 G-61). `block_spec_gem5` keeps `IQ_WAKE_SELECT_CYCLES`, untouched.
 
 **Entry payload:** `(cluster_id, iq_local_id, seqnum)` — the seqnum field (D4 amendment) enables **seqnum-mismatch suppression** at pop: the IQ compares the popped `producer_seqnum` against the entry's `seqnum` and drops the early-complete on mismatch, so a stale slot (entry already completed/squashed) cannot wake dependents.
 
