@@ -52,6 +52,15 @@
   总报告 `docs/reviews/review_2026-10-07-lsqv2-spec-comprehensive.md`,单元明细在
   `docs/reviews/_lsqv2_comprehensive_2026-10-07/A0..A10-*.md`。未经架构师裁决队列(报告 §7)
   前不应进入 Phase 2。
+- **2026-10-20 独立综合评审(只读,基线 ce6fd93f58,主代理直读、未用子代理产出)**:
+  五维(一致/清晰/自包含/自洽/重复冗余)。四个 gate 全 PASS(live=0、38 行 70 比对 0 mismatch、
+  139 clean、41 clean;transport_census 因无 pymtl3 模块不可用);死链 0/97、CRLF 15/15=0、
+  已删 token 无规范性残留。残余缺陷是 **gate 结构上看不见的传播/登记卫生类**:B 0 / M 2 / m 6。
+  M1: Block §6.2 step6+§8 M3 "两个触发" 未跟进 §20 G-42 第三着陆(VSQ §3.2 #1a 已带);
+  M2: ADR Application state 段内 per-entry retired-state 同时列"未着陆/已着陆"(7801354189 已落地)。
+  m: MB §8 #10 引用已废 gathered bytes、`boundary_pos`/`xlate_epoch` 一词两义、
+  TB:186 悬空引用、TB:133 U+2011 同形字符、Parent §6 行号漂移。
+  报告 `docs/reviews/review_2026-10-20-lsqv2-spec-set-independent-comprehensive.md`。
 - **方法论裁决(建议)**:按文件分波(per-file wave)修订在结构上无法保证跨文件传播,
   每一次跨文件核对单元都抓到了同形态缺陷。建议改为 **per-ruling checklist**:
   每条裁决自带「必须出现的文件清单」,以此交付。
